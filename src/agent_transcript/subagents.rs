@@ -13,13 +13,12 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fmt;
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
-use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -273,335 +272,513 @@ struct Job {
     duration_ms: Option<u64>,
 }
 
-/// Lightweight decode of a `wait` tool result for subagent settlement.
-/// Skips `message.content` and opaque job payloads (such as deeply nested
-/// `structured.data`) via `IgnoredAny`, and isolates malformed sibling rows in
-/// `details.jobs` so an incomplete or invalid row never discards valid ones.
-#[derive(Deserialize)]
-struct WaitResultLine {
-    #[serde(default)]
-    timestamp: Option<String>,
-    #[serde(default)]
-    message: WaitResultMessage,
-}
-
-#[derive(Default, Deserialize)]
-struct WaitResultMessage {
-    #[serde(default)]
-    timestamp: Option<u64>,
-    #[serde(default)]
-    details: LenientWaitDetails,
+/// Presence-aware string field for `wait` job identity keys (`agentUrlId`,
+/// `id`, `jobId`). Distinguishes an absent key from a present-but-invalid one
+/// (empty string, `null`, number, bool, object, array) so a malformed
+/// `agentUrlId` never silently falls back to `id`.
+#[derive(Default)]
+enum FieldString {
+    #[default]
+    Missing,
+    Valid(String),
+    Invalid,
 }
 
 #[derive(Default)]
-struct LenientWaitDetails {
-    jobs: Vec<WaitJob>,
-}
-
-impl<'de> Deserialize<'de> for LenientWaitDetails {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct DetailsVisitor;
-        impl<'de> Visitor<'de> for DetailsVisitor {
-            type Value = LenientWaitDetails;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("wait toolResult details")
-            }
-
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(LenientWaitDetails::default())
-            }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(LenientWaitDetails::default())
-            }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(LenientWaitDetails::default())
-            }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(LenientWaitDetails::default())
-            }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(LenientWaitDetails::default())
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(LenientWaitDetails::default())
-            }
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(LenientWaitDetails::default())
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(LenientWaitDetails::default())
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut jobs = Vec::new();
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                    if key == "jobs" {
-                        jobs = map.next_value::<LenientWaitJobs>()?.0;
-                    } else {
-                        let _ = map.next_value::<IgnoredAny>()?;
-                    }
-                }
-                Ok(LenientWaitDetails { jobs })
-            }
-        }
-        deserializer.deserialize_any(DetailsVisitor)
-    }
-}
-
-struct LenientWaitJobs(Vec<WaitJob>);
-
-impl<'de> Deserialize<'de> for LenientWaitJobs {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct JobsVisitor;
-        impl<'de> Visitor<'de> for JobsVisitor {
-            type Value = LenientWaitJobs;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("wait jobs array")
-            }
-
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(LenientWaitJobs(Vec::new()))
-            }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(LenientWaitJobs(Vec::new()))
-            }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(LenientWaitJobs(Vec::new()))
-            }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(LenientWaitJobs(Vec::new()))
-            }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(LenientWaitJobs(Vec::new()))
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(LenientWaitJobs(Vec::new()))
-            }
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(LenientWaitJobs(Vec::new()))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(LenientWaitJobs(Vec::new()))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut jobs = Vec::new();
-                while let Some(MaybeWaitJob(job)) = seq.next_element::<MaybeWaitJob>()? {
-                    if let Some(job) = job {
-                        jobs.push(job);
-                    }
-                }
-                Ok(LenientWaitJobs(jobs))
-            }
-        }
-        deserializer.deserialize_any(JobsVisitor)
-    }
-}
-
-/// Decodes a single string field leniently, consuming any non-string value
-/// (including deeply nested arrays/objects) via `IgnoredAny` without failing
-/// sibling rows.
-struct LenientString(Option<String>);
-
-impl<'de> Deserialize<'de> for LenientString {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct StringVisitor;
-        impl<'de> Visitor<'de> for StringVisitor {
-            type Value = LenientString;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("optional string")
-            }
-
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(LenientString(Some(v.to_owned())))
-            }
-            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
-                Ok(LenientString(Some(v)))
-            }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(LenientString(None))
-            }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(LenientString(None))
-            }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(LenientString(None))
-            }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(LenientString(None))
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(LenientString(None))
-            }
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(LenientString(None))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(LenientString(None))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(LenientString(None))
-            }
-        }
-        deserializer.deserialize_any(StringVisitor)
-    }
-}
-
-/// Decodes a single `u64` field leniently, consuming any non-integer value
-/// without failing sibling rows.
-struct LenientU64(Option<u64>);
-
-impl<'de> Deserialize<'de> for LenientU64 {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct U64Visitor;
-        impl<'de> Visitor<'de> for U64Visitor {
-            type Value = LenientU64;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("optional u64")
-            }
-
-            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                Ok(LenientU64(Some(v)))
-            }
-            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                Ok(LenientU64(u64::try_from(v).ok()))
-            }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(LenientU64(None))
-            }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(LenientU64(None))
-            }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(LenientU64(None))
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(LenientU64(None))
-            }
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(LenientU64(None))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(LenientU64(None))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(LenientU64(None))
-            }
-        }
-        deserializer.deserialize_any(U64Visitor)
-    }
-}
-
 struct WaitJob {
-    id: Option<String>,
+    id: FieldString,
+    job_id: FieldString,
+    agent_url_id: FieldString,
     kind: Option<String>,
     status: Option<String>,
     duration_ms: Option<u64>,
     settled_at_ms: Option<u64>,
-    agent_url_id: Option<String>,
     result_text: Option<String>,
     error_text: Option<String>,
 }
 
-struct MaybeWaitJob(Option<WaitJob>);
+/// One valid terminal `task` job extracted from a `wait` tool result line.
+pub(super) struct SettledWaitJob {
+    pub(super) target_id: String,
+    pub(super) status: TranscriptSubagentStatus,
+    pub(super) duration_ms: Option<u64>,
+    pub(super) settled_at_ms: Option<u64>,
+}
 
-impl<'de> Deserialize<'de> for MaybeWaitJob {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct JobVisitor;
-        impl<'de> Visitor<'de> for JobVisitor {
-            type Value = MaybeWaitJob;
+#[derive(Default)]
+struct WaitResultTimestamps {
+    line_timestamp: Option<String>,
+    message_timestamp: Option<u64>,
+}
 
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("wait job entry")
+/// Iterative (non-recursive) RFC 8259 JSON scanner for `wait` toolResult lines.
+/// Skips arbitrary valid JSON values — including huge exponents like `1e400`
+/// (validated lexically without `f64` conversion) and deeply nested opaque
+/// payloads (explicit container stack, no recursion limit) — so malformed
+/// sibling rows or deep structured payloads never discard valid `task` jobs.
+struct JsonScanner<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonScanner<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.pos += 1;
+        }
+    }
+
+    fn consume_byte(&mut self, expected: u8) -> Result<(), ()> {
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
+    fn skip_literal(&mut self, literal: &[u8]) -> Result<(), ()> {
+        if self.bytes[self.pos..].starts_with(literal) {
+            self.pos += literal.len();
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
+    fn scan_string_span(&mut self) -> Result<(usize, usize, bool), ()> {
+        let start = self.pos;
+        self.consume_byte(b'"')?;
+        let mut has_escape = false;
+        loop {
+            let byte = *self.bytes.get(self.pos).ok_or(())?;
+            match byte {
+                b'"' => {
+                    self.pos += 1;
+                    return Ok((start, self.pos, has_escape));
+                }
+                b'\\' => {
+                    has_escape = true;
+                    self.pos += 1;
+                    let esc = *self.bytes.get(self.pos).ok_or(())?;
+                    match esc {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                            self.pos += 1;
+                        }
+                        b'u' => {
+                            self.pos += 1;
+                            for _ in 0..4 {
+                                if !self.bytes.get(self.pos).is_some_and(u8::is_ascii_hexdigit) {
+                                    return Err(());
+                                }
+                                self.pos += 1;
+                            }
+                        }
+                        _ => return Err(()),
+                    }
+                }
+                0x00..=0x1F => return Err(()),
+                _ => self.pos += 1,
+            }
+        }
+    }
+
+    fn read_string(&mut self) -> Result<Cow<'a, str>, ()> {
+        let (start, end, has_escape) = self.scan_string_span()?;
+        if !has_escape {
+            std::str::from_utf8(&self.bytes[start + 1..end - 1])
+                .map(Cow::Borrowed)
+                .map_err(|_| ())
+        } else {
+            serde_json::from_slice::<String>(&self.bytes[start..end])
+                .map(Cow::Owned)
+                .map_err(|_| ())
+        }
+    }
+
+    fn scan_number_span(&mut self) -> Result<(usize, usize), ()> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(()),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+                return Err(());
+            }
+            while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+                return Err(());
+            }
+            while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        Ok((start, self.pos))
+    }
+
+    fn skip_value(&mut self) -> Result<(), ()> {
+        enum Container {
+            Array,
+            Object,
+        }
+        let mut stack: Vec<Container> = Vec::new();
+        'value: loop {
+            self.skip_ws();
+            match self.peek().ok_or(())? {
+                b'{' => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.peek() == Some(b'}') {
+                        self.pos += 1;
+                    } else {
+                        self.scan_string_span()?;
+                        self.skip_ws();
+                        self.consume_byte(b':')?;
+                        stack.push(Container::Object);
+                        continue 'value;
+                    }
+                }
+                b'[' => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                    } else {
+                        stack.push(Container::Array);
+                        continue 'value;
+                    }
+                }
+                b'"' => {
+                    self.scan_string_span()?;
+                }
+                b't' => self.skip_literal(b"true")?,
+                b'f' => self.skip_literal(b"false")?,
+                b'n' => self.skip_literal(b"null")?,
+                b'-' | b'0'..=b'9' => {
+                    self.scan_number_span()?;
+                }
+                _ => return Err(()),
             }
 
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(MaybeWaitJob(None))
-            }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(MaybeWaitJob(None))
-            }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(MaybeWaitJob(None))
-            }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(MaybeWaitJob(None))
-            }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(MaybeWaitJob(None))
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(MaybeWaitJob(None))
-            }
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(MaybeWaitJob(None))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(MaybeWaitJob(None))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut id = None;
-                let mut job_id = None;
-                let mut kind = None;
-                let mut status = None;
-                let mut duration_ms = None;
-                let mut settled_at_ms = None;
-                let mut agent_url_id = None;
-                let mut result_text = None;
-                let mut error_text = None;
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                    match key.as_ref() {
-                        "id" => id = map.next_value::<LenientString>()?.0,
-                        "jobId" => job_id = map.next_value::<LenientString>()?.0,
-                        "type" => kind = map.next_value::<LenientString>()?.0,
-                        "status" => status = map.next_value::<LenientString>()?.0,
-                        "durationMs" => duration_ms = map.next_value::<LenientU64>()?.0,
-                        "settledAtMs" => settled_at_ms = map.next_value::<LenientU64>()?.0,
-                        "agentUrlId" => agent_url_id = map.next_value::<LenientString>()?.0,
-                        "resultText" => result_text = map.next_value::<LenientString>()?.0,
-                        "errorText" => error_text = map.next_value::<LenientString>()?.0,
-                        _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
+            loop {
+                match stack.last() {
+                    None => return Ok(()),
+                    Some(Container::Array) => {
+                        self.skip_ws();
+                        match self.peek().ok_or(())? {
+                            b',' => {
+                                self.pos += 1;
+                                continue 'value;
+                            }
+                            b']' => {
+                                self.pos += 1;
+                                stack.pop();
+                            }
+                            _ => return Err(()),
+                        }
+                    }
+                    Some(Container::Object) => {
+                        self.skip_ws();
+                        match self.peek().ok_or(())? {
+                            b',' => {
+                                self.pos += 1;
+                                self.skip_ws();
+                                self.scan_string_span()?;
+                                self.skip_ws();
+                                self.consume_byte(b':')?;
+                                continue 'value;
+                            }
+                            b'}' => {
+                                self.pos += 1;
+                                stack.pop();
+                            }
+                            _ => return Err(()),
                         }
                     }
                 }
-                let id = id.or(job_id);
-                if id.is_none() && agent_url_id.is_none() {
-                    return Ok(MaybeWaitJob(None));
-                }
-                Ok(MaybeWaitJob(Some(WaitJob {
-                    id,
-                    kind,
-                    status,
-                    duration_ms,
-                    settled_at_ms,
-                    agent_url_id,
-                    result_text,
-                    error_text,
-                })))
             }
         }
-        deserializer.deserialize_any(JobVisitor)
     }
+
+    fn read_lenient_string(&mut self) -> Result<Option<String>, ()> {
+        self.skip_ws();
+        if self.peek() == Some(b'"') {
+            Ok(Some(self.read_string()?.into_owned()))
+        } else {
+            self.skip_value()?;
+            Ok(None)
+        }
+    }
+
+    fn read_field_string(&mut self) -> Result<FieldString, ()> {
+        self.skip_ws();
+        if self.peek() == Some(b'"') {
+            let value = self.read_string()?.into_owned();
+            if value.is_empty() {
+                Ok(FieldString::Invalid)
+            } else {
+                Ok(FieldString::Valid(value))
+            }
+        } else {
+            self.skip_value()?;
+            Ok(FieldString::Invalid)
+        }
+    }
+
+    fn read_lenient_u64(&mut self) -> Result<Option<u64>, ()> {
+        self.skip_ws();
+        if self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+            let (start, end) = self.scan_number_span()?;
+            let raw = &self.bytes[start..end];
+            let parsed = if raw.iter().all(u8::is_ascii_digit) {
+                std::str::from_utf8(raw)
+                    .ok()
+                    .and_then(|digits| digits.parse::<u64>().ok())
+            } else {
+                None
+            };
+            Ok(parsed)
+        } else {
+            self.skip_value()?;
+            Ok(None)
+        }
+    }
+
+    fn scan_object<F>(&mut self, mut on_field: F) -> Result<ControlFlow<()>, ()>
+    where
+        F: FnMut(&mut Self, &str) -> Result<ControlFlow<()>, ()>,
+    {
+        self.skip_ws();
+        self.consume_byte(b'{')?;
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(ControlFlow::Continue(()));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.read_string()?;
+            self.skip_ws();
+            self.consume_byte(b':')?;
+            if on_field(self, key.as_ref())?.is_break() {
+                return Ok(ControlFlow::Break(()));
+            }
+            self.skip_ws();
+            match self.peek().ok_or(())? {
+                b',' => self.pos += 1,
+                b'}' => {
+                    self.pos += 1;
+                    return Ok(ControlFlow::Continue(()));
+                }
+                _ => return Err(()),
+            }
+        }
+    }
+
+    fn parse_wait_job_object(&mut self) -> Result<Option<SettledWaitJob>, ()> {
+        let mut job = WaitJob::default();
+        let _ = self.scan_object(|scanner, key| {
+            match key {
+                "id" => job.id = scanner.read_field_string()?,
+                "jobId" => job.job_id = scanner.read_field_string()?,
+                "type" => job.kind = scanner.read_lenient_string()?,
+                "status" => job.status = scanner.read_lenient_string()?,
+                "durationMs" => job.duration_ms = scanner.read_lenient_u64()?,
+                "settledAtMs" => job.settled_at_ms = scanner.read_lenient_u64()?,
+                "agentUrlId" => job.agent_url_id = scanner.read_field_string()?,
+                "resultText" => job.result_text = scanner.read_lenient_string()?,
+                "errorText" => job.error_text = scanner.read_lenient_string()?,
+                _ => scanner.skip_value()?,
+            }
+            Ok(ControlFlow::Continue(()))
+        })?;
+        if job.kind.as_deref() != Some("task") {
+            return Ok(None);
+        }
+        let Some(target_id) = wait_job_target_id(&job) else {
+            return Ok(None);
+        };
+        let Some(status) = wait_job_status(&job, target_id) else {
+            return Ok(None);
+        };
+        Ok(Some(SettledWaitJob {
+            target_id: target_id.to_owned(),
+            status,
+            duration_ms: job.duration_ms,
+            settled_at_ms: job.settled_at_ms,
+        }))
+    }
+}
+
+/// Shared streaming decoder for a `wait` toolResult JSONL line. Invokes
+/// `on_terminal_task` once per valid terminal `task` job in `message.details.jobs`.
+/// Returning `ControlFlow::Break(())` stops immediately on the first match.
+fn scan_wait_result_line<F>(body: &[u8], mut on_terminal_task: F) -> Option<WaitResultTimestamps>
+where
+    F: FnMut(SettledWaitJob) -> ControlFlow<()>,
+{
+    if std::str::from_utf8(body).is_err() {
+        return None;
+    }
+    let mut scanner = JsonScanner::new(body);
+    let mut timestamps = WaitResultTimestamps::default();
+    let flow = scanner
+        .scan_object(|scanner, key| match key {
+            "timestamp" => {
+                timestamps.line_timestamp = scanner.read_lenient_string()?;
+                Ok(ControlFlow::Continue(()))
+            }
+            "message" => {
+                scanner.skip_ws();
+                if scanner.peek() != Some(b'{') {
+                    scanner.skip_value()?;
+                    return Ok(ControlFlow::Continue(()));
+                }
+                scanner.scan_object(|scanner, msg_key| match msg_key {
+                    "timestamp" => {
+                        timestamps.message_timestamp = scanner.read_lenient_u64()?;
+                        Ok(ControlFlow::Continue(()))
+                    }
+                    "details" => {
+                        scanner.skip_ws();
+                        if scanner.peek() != Some(b'{') {
+                            scanner.skip_value()?;
+                            return Ok(ControlFlow::Continue(()));
+                        }
+                        scanner.scan_object(|scanner, details_key| match details_key {
+                            "jobs" => {
+                                scanner.skip_ws();
+                                if scanner.peek() != Some(b'[') {
+                                    scanner.skip_value()?;
+                                    return Ok(ControlFlow::Continue(()));
+                                }
+                                scanner.pos += 1;
+                                scanner.skip_ws();
+                                if scanner.peek() == Some(b']') {
+                                    scanner.pos += 1;
+                                    return Ok(ControlFlow::Continue(()));
+                                }
+                                loop {
+                                    scanner.skip_ws();
+                                    if scanner.peek() == Some(b'{') {
+                                        if let Some(settled) = scanner.parse_wait_job_object()? {
+                                            if on_terminal_task(settled).is_break() {
+                                                return Ok(ControlFlow::Break(()));
+                                            }
+                                        }
+                                    } else {
+                                        scanner.skip_value()?;
+                                    }
+                                    scanner.skip_ws();
+                                    match scanner.peek().ok_or(())? {
+                                        b',' => scanner.pos += 1,
+                                        b']' => {
+                                            scanner.pos += 1;
+                                            return Ok(ControlFlow::Continue(()));
+                                        }
+                                        _ => return Err(()),
+                                    }
+                                }
+                            }
+                            _ => {
+                                scanner.skip_value()?;
+                                Ok(ControlFlow::Continue(()))
+                            }
+                        })
+                    }
+                    _ => {
+                        scanner.skip_value()?;
+                        Ok(ControlFlow::Continue(()))
+                    }
+                })
+            }
+            _ => {
+                scanner.skip_value()?;
+                Ok(ControlFlow::Continue(()))
+            }
+        })
+        .ok()?;
+    if flow.is_continue() {
+        scanner.skip_ws();
+        if scanner.pos != scanner.bytes.len() {
+            return None;
+        }
+    }
+    Some(timestamps)
+}
+
+/// True when a `wait` toolResult line contains at least one valid terminal
+/// `task` subagent job. Stops on the first match via the shared streaming
+/// decoder used by settlement.
+pub(super) fn has_terminal_wait_job(body: &[u8]) -> bool {
+    let mut found = false;
+    let _ = scan_wait_result_line(body, |_| {
+        found = true;
+        ControlFlow::Break(())
+    });
+    found
+}
+
+/// Decode all valid terminal `task` jobs and fallback timestamps from a `wait`
+/// toolResult line via the shared streaming decoder.
+fn decode_wait_result_line(body: &[u8]) -> Option<(u64, Vec<SettledWaitJob>)> {
+    let mut jobs = Vec::new();
+    let timestamps = scan_wait_result_line(body, |job| {
+        jobs.push(job);
+        ControlFlow::Continue(())
+    })?;
+    let fallback_ms = normalize::ts_ms(
+        timestamps.message_timestamp,
+        timestamps.line_timestamp.as_deref(),
+    );
+    Some((fallback_ms, jobs))
 }
 
 /// The subagent id a `wait` job settles: `agentUrlId` when present (since omp's
 /// wait allocator can suffix `id` on collision, e.g. `id: "bg_1-2"` with
-/// `agentUrlId: "bg_1"`), falling back to `id` only when `agentUrlId` is absent.
+/// `agentUrlId: "bg_1"`), falling back to `id` (or `jobId`) ONLY when
+/// `agentUrlId` is absent. A present-but-invalid `agentUrlId` (empty string,
+/// `null`, number, bool, object, array) never falls back to `id`.
 fn wait_job_target_id(job: &WaitJob) -> Option<&str> {
-    if let Some(url_id) = job.agent_url_id.as_deref() {
-        return (!url_id.is_empty()).then_some(url_id);
+    match &job.agent_url_id {
+        FieldString::Valid(url_id) => Some(url_id.as_str()),
+        FieldString::Invalid => None,
+        FieldString::Missing => match &job.id {
+            FieldString::Valid(id) => Some(id.as_str()),
+            FieldString::Invalid => None,
+            FieldString::Missing => match &job.job_id {
+                FieldString::Valid(id) => Some(id.as_str()),
+                FieldString::Missing | FieldString::Invalid => None,
+            },
+        },
     }
-    job.id.as_deref().filter(|id| !id.is_empty())
 }
 
 /// Terminal status of a `task` job reported inside an omp `wait` tool result;
@@ -733,25 +910,12 @@ impl View<'_> {
                     {
                         continue;
                     }
-                    let Some(line) = self.parse::<WaitResultLine>(record)? else {
+                    let raw = self.read_record_bytes(record)?;
+                    let Some((fallback_ms, jobs)) = decode_wait_result_line(&raw) else {
                         continue;
                     };
-                    let fallback_ms =
-                        normalize::ts_ms(line.message.timestamp, line.timestamp.as_deref());
-                    for job in line
-                        .message
-                        .details
-                        .jobs
-                        .iter()
-                        .filter(|job| job.kind.as_deref() == Some("task"))
-                    {
-                        let Some(target_id) = wait_job_target_id(job) else {
-                            continue;
-                        };
-                        let Some(status) = wait_job_status(job, target_id) else {
-                            continue;
-                        };
-                        let Some(&slot) = by_id.get(target_id) else {
+                    for job in jobs {
+                        let Some(&slot) = by_id.get(&job.target_id) else {
                             continue;
                         };
                         let spawn = &mut spawns[slot];
@@ -759,7 +923,7 @@ impl View<'_> {
                             continue;
                         }
                         let at_ms = job.settled_at_ms.unwrap_or(fallback_ms);
-                        settle(&mut spawn.subagent, status, at_ms);
+                        settle(&mut spawn.subagent, job.status, at_ms);
                         if let Some(duration) = job.duration_ms {
                             spawn.subagent.duration_ms = Some(duration);
                         }

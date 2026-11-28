@@ -25,8 +25,12 @@ pub enum GramDirection {
 /// API, not per-process authentication (matching the existing flat local trust
 /// model where `from` is caller-supplied). Any local process with access to the
 /// local API socket can pass a granted agent's `caller_pane_id` (and `from`) to
-/// stamp the Gram's `sender` binding and make it guest-visible; relayed and
-/// remote sends cannot, because the relay path records `sender: None`.
+/// stamp the Gram's `sender` binding and make it guest-visible. On the
+/// coordinator side, relayed (`gram.relay`) sends cannot stamp `sender` because
+/// the relay path records `sender: None` on the coordinator's `GramItem`; on
+/// the sending daemon, however, a local caller-supplied `caller_pane_id` can
+/// still cause the sending daemon to record a local guest-visible mirror bound
+/// to that local pane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GramSendParams {
     pub text: String,

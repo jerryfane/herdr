@@ -1094,9 +1094,23 @@ impl FederationPeerManager {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        // 4. Sync configured peer presentations independently of roster contents,
-        //    update display-only presentation on running handles, and spawn a
-        //    poll thread for every newly desired outbound alias.
+        // 4. Update display-only presentation on running handles first, then
+        //    sync configured peer presentations and restamp cached entries
+        //    under the store lock, and spawn poll threads for newly desired
+        //    outbound aliases. Any in-flight poll that read an older handle
+        //    presentation before this write either lands before the store lock
+        //    (and is restamped here) or lands after it (and is stamped from
+        //    `FederationStore::presentations` under the same store lock).
+        for (alias, peer) in &desired_out {
+            if let Some(handle) = handles.get(*alias) {
+                let presentation = PeerPresentation::from_peer(peer);
+                *handle
+                    .presentation
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = presentation;
+                debug!(alias = %alias, "federation peer route unchanged; presentation updated");
+            }
+        }
         {
             let desired_aliases: std::collections::HashSet<&str> =
                 desired.iter().map(|peer| peer.alias.as_str()).collect();
@@ -1115,13 +1129,7 @@ impl FederationPeerManager {
             }
         }
         for (alias, peer) in &desired_out {
-            if let Some(handle) = handles.get(*alias) {
-                let presentation = PeerPresentation::from_peer(peer);
-                *handle
-                    .presentation
-                    .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = presentation;
-                debug!(alias = %alias, "federation peer route unchanged; presentation updated");
+            if handles.contains_key(*alias) {
                 continue;
             }
             if let Some(handle) = self.spawn_peer_poll((*peer).clone(), grants_for(peer, policies))

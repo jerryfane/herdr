@@ -860,6 +860,7 @@ fn pane_stream_request_round_trips_and_defaults() {
             max_frame_bytes: Some(65_536),
             scrollback_lines: Some(200),
             viewer_id: Some("viewer-1".into()),
+            stream_attachment_id: None,
         }),
     };
     let json = serde_json::to_value(&request).unwrap();

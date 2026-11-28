@@ -514,6 +514,13 @@ pub struct PaneStreamParams {
     /// for legacy clients (their leases rely on the TTL backstop).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewer_id: Option<String>,
+    /// Internal only: per-open attachment id minted by the stream server before
+    /// dispatching `pane.stream.open` and echoed on `pane.stream.close` so close
+    /// releases the exact terminal attached at open instead of re-resolving
+    /// `pane_id`.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(crate) stream_attachment_id: Option<u64>,
 }
 
 /// Params for `pane.history`: page further back from a `pane.stream` keyframe

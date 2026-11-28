@@ -446,6 +446,77 @@ async fn server_loop_applies_due_topics_switch_after_harmless_backlog() {
     shutdown_test_runtimes(&mut server);
 }
 
+#[tokio::test]
+async fn api_handler_exhaustive_internal_drain_advances_topics_switch_fence() {
+    let (mut server, terminal_id, _public_pane_id, _pty_rx) =
+        arm_due_topics_switch_server("api-internal-drain-fence");
+    let (api_tx, api_rx) = mpsc::unbounded_channel();
+    server.app.api_rx = api_rx;
+
+    // Queue harmless internal events ahead of the due Topics switch snapshot.
+    for _ in 0..5 {
+        server
+            .app
+            .event_tx
+            .try_send(crate::events::AppEvent::CodexPromptObserved {
+                pane_id: crate::layout::PaneId::from_raw(999_999),
+                ready: false,
+            })
+            .unwrap();
+    }
+    // First step snapshots the fence at `internal_target = internal_read + 5`
+    // and defers the switch while those 5 internal events remain queued.
+    assert!(
+        !server.step_due_topics_switches(Instant::now()),
+        "due switch must defer while pre-fence internal events are queued"
+    );
+    assert!(!server.app.state.terminals[&terminal_id].agent_topics_enabled);
+
+    // An API request runs `drain_all_internal_events_with_forwarding`, draining
+    // all 5 pre-fence internal events through the shared dequeue path.
+    let (respond_to, responses) = std::sync::mpsc::channel();
+    api_tx
+        .send(api::ApiRequestMessage {
+            request: api::schema::Request {
+                id: "list-drains-internal".into(),
+                method: api::schema::Method::WorkspaceList(
+                    api::schema::WorkspaceListParams::default(),
+                ),
+            },
+            respond_to,
+            response_write_complete: None,
+        })
+        .unwrap();
+    server.drain_api_requests_with_shutdown_check();
+    assert!(responses.try_recv().is_ok());
+    assert!(server.app.event_rx.is_empty());
+
+    // Immediately enqueue post-fence internal events so `event_rx` is non-empty
+    // again. Because the API handler's exhaustive internal drain already
+    // advanced the shared monotonic read position past the snapshotted target,
+    // the fence must now be clear and the switch must apply without waiting.
+    for _ in 0..8 {
+        server
+            .app
+            .event_tx
+            .try_send(crate::events::AppEvent::CodexPromptObserved {
+                pane_id: crate::layout::PaneId::from_raw(999_999),
+                ready: false,
+            })
+            .unwrap();
+    }
+    assert!(
+        server.step_due_topics_switches(Instant::now()),
+        "fence must clear after API handler drained all pre-fence internal events"
+    );
+    assert!(server.app.state.terminals[&terminal_id].agent_topics_enabled);
+    assert_eq!(
+        server.app.state.terminals[&terminal_id].topics_switch_pending,
+        None
+    );
+    shutdown_test_runtimes(&mut server);
+}
+
 #[test]
 #[ignore = "manual external API burst scheduling profile"]
 fn external_api_burst_profile() {

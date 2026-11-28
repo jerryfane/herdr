@@ -2573,6 +2573,126 @@ fn wait_settlement_matches_agent_url_id_over_job_id_and_falls_back_only_when_abs
 }
 
 #[test]
+fn wait_settlement_present_invalid_agent_url_id_never_falls_back_to_job_id() {
+    let mut session = Fixture::new("subagents-wait-invalid-agent-url-id");
+    session.user("Invalid agentUrlId must not settle colliding job.id");
+    session.assistant(
+        vec![
+            call("t1", "task", None, json!({"name": "bg_1"})),
+            call("w1", "wait", None, json!({})),
+        ],
+        "toolUse",
+    );
+    session.result(
+        "t1",
+        "task",
+        false,
+        spawn_details(&[
+            ("bg_1-2", "Unrelated live bg_1-2", None),
+            ("bg_2-2", "Unrelated live bg_2-2", None),
+            ("bg_3-2", "Unrelated live bg_3-2", None),
+            ("bg_4-2", "Unrelated live bg_4-2", None),
+            ("bg_5-2", "Unrelated live bg_5-2", None),
+            ("bg_6-2", "Unrelated live bg_6-2", None),
+        ]),
+    );
+
+    session.result(
+        "w1",
+        "wait",
+        false,
+        json!({
+            "jobs": [
+                {"id": "bg_1-2", "agentUrlId": 123, "type": "task", "status": "completed"},
+                {"id": "bg_2-2", "agentUrlId": null, "type": "task", "status": "completed"},
+                {"id": "bg_3-2", "agentUrlId": true, "type": "task", "status": "completed"},
+                {"id": "bg_4-2", "agentUrlId": {}, "type": "task", "status": "completed"},
+                {"id": "bg_5-2", "agentUrlId": [], "type": "task", "status": "completed"},
+                {"id": "bg_6-2", "agentUrlId": "", "type": "task", "status": "completed"}
+            ]
+        }),
+    );
+
+    let page = session.newest();
+    let list = page.subagents.as_ref().unwrap();
+    for id in ["bg_1-2", "bg_2-2", "bg_3-2", "bg_4-2", "bg_5-2", "bg_6-2"] {
+        assert_eq!(
+            list.iter().find(|s| s.id == id).unwrap().status,
+            TranscriptSubagentStatus::Running,
+            "present invalid agentUrlId must not fall back to job.id for {id}"
+        );
+    }
+    let mut idx = super::index::SessionIndex::new(&session.path);
+    let _ = idx.refresh().unwrap();
+    assert!(
+        idx.records
+            .iter()
+            .all(|rec| rec.kind != super::index::Kind::WaitResult),
+        "wait result with only invalid agentUrlId rows must not be classified as Kind::WaitResult"
+    );
+}
+
+#[test]
+fn wait_settlement_survives_1e400_in_malformed_siblings_and_structured_data() {
+    let mut session = Fixture::new("subagents-wait-1e400");
+    session.user("Survive out-of-range f64 numbers");
+    session.assistant(
+        vec![
+            call("t1", "task", None, json!({"name": "Good"})),
+            call("w1", "wait", None, json!({})),
+        ],
+        "toolUse",
+    );
+    session.result(
+        "t1",
+        "task",
+        false,
+        spawn_details(&[
+            ("Good", "Valid completed sibling", None),
+            ("KeepRunning", "Must stay running", None),
+        ]),
+    );
+
+    let parent_id = session.last.clone().unwrap();
+    session.next += 1;
+    let id = format!("e{}", session.next);
+    let ts_ms = session.ms(session.next);
+    let ts_iso = format!("2026-10-23T10:01:{:02}.000Z", session.next % 60);
+    let raw_line = format!(
+        r#"{{"type":"message","id":"{id}","parentId":"{parent_id}","timestamp":"{ts_iso}","message":{{"role":"toolResult","toolCallId":"w1","toolName":"wait","isError":false,"timestamp":{ts_ms},"content":[1e400],"details":{{"structured":{{"data":[1e400,-1e400]}},"jobs":[{{"id":"KeepRunning","type":"task","status":1e400}},{{"id":1e400,"type":"task","status":"completed"}},{{"id":"KeepRunning","agentUrlId":1e400,"type":"task","status":"completed"}},{{"id":"Good","type":"task","status":"completed","elapsedMs":1e400,"durationMs":1e400,"settledAtMs":1e400,"structured":{{"data":1e400}}}}]}}}}}}"#
+    );
+    {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&session.path)
+            .unwrap();
+        writeln!(file, "{raw_line}").unwrap();
+    }
+    session.last = Some(id);
+
+    let mut idx = super::index::SessionIndex::new(&session.path);
+    let _ = idx.refresh().unwrap();
+    assert!(
+        idx.records
+            .iter()
+            .any(|rec| rec.kind == super::index::Kind::WaitResult),
+        "valid sibling must still classify line as Kind::WaitResult despite 1e400"
+    );
+
+    let page = session.newest();
+    let list = page.subagents.as_ref().unwrap();
+    assert_eq!(
+        list.iter().find(|s| s.id == "Good").unwrap().status,
+        TranscriptSubagentStatus::Completed
+    );
+    assert_eq!(
+        list.iter().find(|s| s.id == "KeepRunning").unwrap().status,
+        TranscriptSubagentStatus::Running
+    );
+}
+
+#[test]
 fn wait_settlement_lightweight_decode_property_fuzz_300_seeded_cases() {
     struct SplitMix64(u64);
     impl SplitMix64 {
@@ -2621,22 +2741,26 @@ fn wait_settlement_lightweight_decode_property_fuzz_300_seeded_cases() {
         session.result("t1", "task", false, spawn_details(&spawned_ids));
 
         let mut job_fragments = Vec::new();
+        let mut expected_has_terminal_task = false;
         let row_count = 1 + rng.pick(8);
         for _ in 0..row_count {
-            match rng.pick(5) {
-                // Malformed non-object or incomplete row
+            match rng.pick(6) {
+                // Malformed non-object, 1e400 field, or incomplete row
                 0 => {
-                    let bad = match rng.pick(6) {
+                    let bad = match rng.pick(9) {
                         0 => "null",
                         1 => "123",
                         2 => r#""stray""#,
                         3 => "[]",
                         4 => r#"{"type":"bash","status":"completed"}"#,
-                        _ => r#"{"id":42,"type":true,"status":null}"#,
+                        5 => r#"{"id":42,"type":true,"status":null}"#,
+                        6 => r#"{"id":"bg_1","type":"task","status":1e400}"#,
+                        7 => r#"{"id":1e400,"type":"task","status":"completed"}"#,
+                        _ => "1e400",
                     };
                     job_fragments.push(bad.to_owned());
                 }
-                // Valid task row with colliding `id` and `agentUrlId` + optional deep opaque payload
+                // Valid task row with colliding `id` and `agentUrlId` + optional deep opaque payload + 1e400
                 1 | 2 => {
                     let base = BASES[rng.pick(BASES.len())];
                     let job_id = format!("{base}-2");
@@ -2657,9 +2781,15 @@ fn wait_settlement_lightweight_decode_property_fuzz_300_seeded_cases() {
                     } else {
                         String::new()
                     };
+                    let extra_huge = if rng.pick(3) == 0 {
+                        r#","elapsedMs":1e400"#
+                    } else {
+                        ""
+                    };
                     job_fragments.push(format!(
-                        r#"{{"id":"{job_id}"{url_field},"type":"task","status":"{raw_status}","durationMs":100,"structured":{{"data":{opaque}}}}}"#
+                        r#"{{"id":"{job_id}"{url_field},"type":"task","status":"{raw_status}","durationMs":100{extra_huge},"structured":{{"data":{opaque}}}}}"#
                     ));
+                    expected_has_terminal_task = true;
                     let target = if use_url_id { base } else { job_id.as_str() };
                     if let Some(status) = expected.get_mut(target) {
                         if *status == TranscriptSubagentStatus::Running {
@@ -2680,8 +2810,23 @@ fn wait_settlement_lightweight_decode_property_fuzz_300_seeded_cases() {
                         ));
                     }
                 }
-                // Unknown agentUrlId colliding with live `bg_1-2` — must never fall back
+                // Present non-string / empty agentUrlId colliding with live `bg_1-2` — must never fall back
+                4 => {
+                    let invalid_url = match rng.pick(6) {
+                        0 => "123",
+                        1 => "null",
+                        2 => "true",
+                        3 => "{}",
+                        4 => "1e400",
+                        _ => r#""""#,
+                    };
+                    job_fragments.push(format!(
+                        r#"{{"id":"bg_1-2","agentUrlId":{invalid_url},"type":"task","status":"completed"}}"#
+                    ));
+                }
+                // Unknown string agentUrlId colliding with live `bg_1-2` — valid terminal task row (so index classifies), must never fall back
                 _ => {
+                    expected_has_terminal_task = true;
                     job_fragments.push(
                         r#"{"id":"bg_1-2","agentUrlId":"bg_missing","type":"task","status":"completed"}"#
                             .to_owned(),
@@ -2692,6 +2837,7 @@ fn wait_settlement_lightweight_decode_property_fuzz_300_seeded_cases() {
 
         let top_depth = if rng.pick(3) == 0 { 132 } else { 2 };
         let top_opaque = nested_json_array(top_depth);
+        let top_huge = if rng.pick(2) == 0 { "1e400" } else { "0" };
         let parent_id = session.last.clone().unwrap();
         session.next += 1;
         let id = format!("e{}", session.next);
@@ -2699,7 +2845,7 @@ fn wait_settlement_lightweight_decode_property_fuzz_300_seeded_cases() {
         let ts_iso = format!("2026-10-23T10:02:{:02}.000Z", session.next % 60);
         let jobs_json = job_fragments.join(",");
         let raw_line = format!(
-            r#"{{"type":"message","id":"{id}","parentId":"{parent_id}","timestamp":"{ts_iso}","message":{{"role":"toolResult","toolCallId":"w1","toolName":"wait","isError":false,"timestamp":{ts_ms},"content":{top_opaque},"details":{{"structured":{{"data":{top_opaque}}},"jobs":[{jobs_json}]}}}}}}"#
+            r#"{{"type":"message","id":"{id}","parentId":"{parent_id}","timestamp":"{ts_iso}","message":{{"role":"toolResult","toolCallId":"w1","toolName":"wait","isError":false,"timestamp":{ts_ms},"content":{top_opaque},"details":{{"structured":{{"data":{top_opaque},"huge":{top_huge}}},"jobs":[{jobs_json}]}}}}}}"#
         );
         {
             use std::io::Write as _;
@@ -2710,6 +2856,18 @@ fn wait_settlement_lightweight_decode_property_fuzz_300_seeded_cases() {
             writeln!(file, "{raw_line}").unwrap();
         }
         session.last = Some(id);
+
+        // Assert index classification agrees 100% with settlement extraction!
+        let mut idx = super::index::SessionIndex::new(&session.path);
+        let _ = idx.refresh().unwrap();
+        let indexed_as_wait = idx
+            .records
+            .iter()
+            .any(|rec| rec.kind == super::index::Kind::WaitResult);
+        assert_eq!(
+            indexed_as_wait, expected_has_terminal_task,
+            "case {case} index/settlement classification mismatch: {raw_line}"
+        );
 
         let actual: std::collections::HashMap<String, TranscriptSubagentStatus> = session
             .newest()

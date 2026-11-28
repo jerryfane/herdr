@@ -188,58 +188,38 @@ enum AltScreenReadConflict {
     Defer,
 }
 
-/// Remaining messages in each queue that were already queued when an armed
-/// `when_idle` Topics switch became due. While any count is non-zero, that
-/// switch waits so queued input beyond one bounded batch moves the pane's
-/// input mark first; new arrivals after the snapshot do not starve it.
+/// Target per-queue read positions snapshotted when an armed `when_idle`
+/// Topics switch became due. While any queue's monotonic read position is
+/// behind its target (and the queue is non-empty), that switch waits so queued
+/// input beyond one bounded batch moves the pane's input mark first; new
+/// arrivals after the snapshot do not starve it.
 #[derive(Clone, Copy, Debug)]
 struct TopicsSwitchBacklogFence {
     armed_at: Instant,
-    internal: usize,
-    api: usize,
-    server: usize,
-}
-
-impl TopicsSwitchBacklogFence {
-    fn is_clear(&self) -> bool {
-        self.internal == 0 && self.api == 0 && self.server == 0
-    }
+    internal_target: u64,
+    api_target: u64,
+    server_target: u64,
 }
 
 #[derive(Default)]
 pub(super) struct TopicsSwitchBacklogFences {
+    internal_read: u64,
+    api_read: u64,
+    server_read: u64,
     by_terminal: HashMap<crate::terminal::TerminalId, TopicsSwitchBacklogFence>,
 }
 
 impl TopicsSwitchBacklogFences {
-    pub(super) fn advance_internal(&mut self, drained: usize, queue_emptied: bool) {
-        for fence in self.by_terminal.values_mut() {
-            fence.internal = if queue_emptied {
-                0
-            } else {
-                fence.internal.saturating_sub(drained)
-            };
-        }
+    pub(super) fn note_internal_read(&mut self) {
+        self.internal_read = self.internal_read.saturating_add(1);
     }
 
-    fn advance_api(&mut self, drained: usize, queue_emptied: bool) {
-        for fence in self.by_terminal.values_mut() {
-            fence.api = if queue_emptied {
-                0
-            } else {
-                fence.api.saturating_sub(drained)
-            };
-        }
+    pub(super) fn note_api_read(&mut self) {
+        self.api_read = self.api_read.saturating_add(1);
     }
 
-    fn advance_server(&mut self, drained: usize, queue_emptied: bool) {
-        for fence in self.by_terminal.values_mut() {
-            fence.server = if queue_emptied {
-                0
-            } else {
-                fence.server.saturating_sub(drained)
-            };
-        }
+    pub(super) fn note_server_read(&mut self) {
+        self.server_read = self.server_read.saturating_add(1);
     }
 }
 
@@ -319,6 +299,9 @@ pub struct HeadlessServer {
     server_event_rx: mpsc::Receiver<ServerEvent>,
     /// Sender for server events (cloned for each client thread).
     server_event_tx: mpsc::Sender<ServerEvent>,
+    /// Per-queue monotonic read positions and per-terminal backlog fences for
+    /// armed `when_idle` Topics switches.
+    topics_switch_fences: TopicsSwitchBacklogFences,
 }
 
 #[cfg(windows)]
@@ -476,6 +459,7 @@ impl HeadlessServer {
             server_stop,
             server_event_rx,
             server_event_tx,
+            topics_switch_fences: TopicsSwitchBacklogFences::default(),
         })
     }
 
@@ -505,7 +489,6 @@ impl HeadlessServer {
         let mut needs_render = true;
         let mut needs_full_render = true;
         let mut needs_graphics_render = false;
-        let mut topics_switch_fences = TopicsSwitchBacklogFences::default();
         // Remote agent changes wake the loop so their push notifications go
         // out at once (see `sync_remote_agent_notifications`).
         let federation_changed = self
@@ -549,7 +532,7 @@ impl HeadlessServer {
             }
             // 2. Drain a bounded internal-event batch. API handlers perform an
             // exhaustive forwarding-aware drain before reading pane/runtime state.
-            if self.drain_internal_events_with_forwarding_tracked(&mut topics_switch_fences) {
+            if self.drain_internal_events_with_forwarding() {
                 needs_render = true;
                 needs_full_render = true;
                 needs_graphics_render = false;
@@ -570,7 +553,7 @@ impl HeadlessServer {
             }
 
             // 3. Drain API requests.
-            if self.drain_api_requests_with_shutdown_check_tracked(&mut topics_switch_fences) {
+            if self.drain_api_requests_with_shutdown_check() {
                 needs_render = true;
                 needs_full_render = true;
                 crate::render_prof::event("full_render_cause.api_requests");
@@ -586,7 +569,7 @@ impl HeadlessServer {
             self.accept_client_connections()?;
 
             // 5. Drain server events from client threads.
-            if self.drain_server_events_tracked(&mut topics_switch_fences) {
+            if self.drain_server_events() {
                 needs_render = true;
                 needs_full_render = true;
                 crate::render_prof::event("full_render_cause.server_events");
@@ -615,7 +598,7 @@ impl HeadlessServer {
             // queued before the deadline reaches the PTY (and moves its input mark)
             // before an armed `when_idle` Topics switch decides it saw none, even
             // when a burst spans multiple bounded batches.
-            if self.step_due_topics_switches(Instant::now(), &mut topics_switch_fences) {
+            if self.step_due_topics_switches(Instant::now()) {
                 needs_render = true;
                 needs_full_render = true;
             }
@@ -741,6 +724,13 @@ impl HeadlessServer {
                 }
             };
 
+            match &event {
+                LoopEvent::Internal(_) => self.topics_switch_fences.note_internal_read(),
+                LoopEvent::Api(_) => self.topics_switch_fences.note_api_read(),
+                LoopEvent::ServerEvent(_) => self.topics_switch_fences.note_server_read(),
+                LoopEvent::Timer | LoopEvent::RenderRequested => {}
+            }
+
             if self.should_quit.load(Ordering::Acquire) || self.host_shutdown_requested() {
                 match event {
                     LoopEvent::Internal(ev) => {
@@ -766,7 +756,6 @@ impl HeadlessServer {
             match event {
                 LoopEvent::Timer => {}
                 LoopEvent::Internal(ev) => {
-                    topics_switch_fences.advance_internal(1, false);
                     if self.handle_internal_event_with_forwarding(ev) {
                         needs_render = true;
                         needs_full_render = true;
@@ -774,14 +763,12 @@ impl HeadlessServer {
                     }
                 }
                 LoopEvent::Api(msg) => {
-                    topics_switch_fences.advance_api(1, false);
                     if self.handle_api_request_with_shutdown_check(*msg) {
                         needs_render = true;
                         needs_full_render = true;
                     }
                 }
                 LoopEvent::ServerEvent(ev) => {
-                    topics_switch_fences.advance_server(1, false);
                     if self.handle_server_event_with_render_impact(ev) == RenderImpact::Full {
                         needs_render = true;
                         needs_full_render = true;
@@ -1228,35 +1215,17 @@ impl HeadlessServer {
     }
 
     /// Drains server events from the dedicated channel.
-    #[cfg(test)]
     fn drain_server_events(&mut self) -> bool {
-        self.drain_server_events_inner(None)
-    }
-
-    fn drain_server_events_tracked(&mut self, fences: &mut TopicsSwitchBacklogFences) -> bool {
-        self.drain_server_events_inner(Some(fences))
-    }
-
-    fn drain_server_events_inner(
-        &mut self,
-        fences: Option<&mut TopicsSwitchBacklogFences>,
-    ) -> bool {
         let mut changed = false;
-        let mut drained = 0usize;
-        let mut queue_emptied = false;
         for _ in 0..EXTERNAL_EVENT_DRAIN_LIMIT {
             if self.should_quit.load(Ordering::Acquire) {
                 break;
             }
             let Ok(ev) = self.server_event_rx.try_recv() else {
-                queue_emptied = true;
                 break;
             };
-            drained += 1;
+            self.topics_switch_fences.note_server_read();
             changed |= self.handle_server_event_with_render_impact(ev) == RenderImpact::Full;
-        }
-        if let Some(fences) = fences {
-            fences.advance_server(drained, queue_emptied);
         }
         changed
     }
@@ -1264,37 +1233,45 @@ impl HeadlessServer {
     /// Apply due `when_idle` Topics switches once every event already queued
     /// when each switch became due has been handled, keeping event batches
     /// bounded and preventing post-deadline arrivals from starving the switch.
-    fn step_due_topics_switches(
-        &mut self,
-        now: Instant,
-        fences: &mut TopicsSwitchBacklogFences,
-    ) -> bool {
+    fn step_due_topics_switches(&mut self, now: Instant) -> bool {
         let due = self.app.due_topics_switches(now);
         if due.is_empty() {
-            fences.by_terminal.clear();
+            self.topics_switch_fences.by_terminal.clear();
             return false;
         }
-        fences.by_terminal.retain(|terminal_id, fence| {
-            due.iter()
-                .any(|(due_id, armed_at)| due_id == terminal_id && *armed_at == fence.armed_at)
-        });
+        self.topics_switch_fences
+            .by_terminal
+            .retain(|terminal_id, fence| {
+                due.iter()
+                    .any(|(due_id, armed_at)| due_id == terminal_id && *armed_at == fence.armed_at)
+            });
+        let internal_pos = self.topics_switch_fences.internal_read;
+        let api_pos = self.topics_switch_fences.api_read;
+        let server_pos = self.topics_switch_fences.server_read;
+        let internal_len = self.app.event_rx.len() as u64;
+        let api_len = self.app.api_rx.len() as u64;
+        let server_len = self.server_event_rx.len() as u64;
         let mut ready = HashSet::new();
         for (terminal_id, armed_at) in due {
-            let fence = fences
+            let fence = self
+                .topics_switch_fences
                 .by_terminal
                 .entry(terminal_id.clone())
                 .or_insert_with(|| TopicsSwitchBacklogFence {
                     armed_at,
-                    internal: self.app.event_rx.len(),
-                    api: self.app.api_rx.len(),
-                    server: self.server_event_rx.len(),
+                    internal_target: internal_pos.saturating_add(internal_len),
+                    api_target: api_pos.saturating_add(api_len),
+                    server_target: server_pos.saturating_add(server_len),
                 });
-            if fence.is_clear() {
+            let internal_clear = internal_pos >= fence.internal_target || internal_len == 0;
+            let api_clear = api_pos >= fence.api_target || api_len == 0;
+            let server_clear = server_pos >= fence.server_target || server_len == 0;
+            if internal_clear && api_clear && server_clear {
                 ready.insert(terminal_id);
             }
         }
         for terminal_id in &ready {
-            fences.by_terminal.remove(terminal_id);
+            self.topics_switch_fences.by_terminal.remove(terminal_id);
         }
         self.app.apply_due_topics_switches_for(now, &ready)
     }
@@ -1302,6 +1279,7 @@ impl HeadlessServer {
     async fn reject_late_client_connections(&mut self) {
         self.server_event_rx.close();
         while let Some(event) = self.server_event_rx.recv().await {
+            self.topics_switch_fences.note_server_read();
             if let ServerEvent::ClientConnected { writer, .. }
             | ServerEvent::ClientShellConnected { writer, .. } = event
             {
@@ -3139,38 +3117,17 @@ impl HeadlessServer {
     /// Drains API requests with shutdown awareness.
     ///
     /// During shutdown, remaining requests get a `server_unavailable` error.
-    #[cfg(test)]
     fn drain_api_requests_with_shutdown_check(&mut self) -> bool {
-        self.drain_api_requests_with_shutdown_check_inner(None)
-    }
-
-    fn drain_api_requests_with_shutdown_check_tracked(
-        &mut self,
-        fences: &mut TopicsSwitchBacklogFences,
-    ) -> bool {
-        self.drain_api_requests_with_shutdown_check_inner(Some(fences))
-    }
-
-    fn drain_api_requests_with_shutdown_check_inner(
-        &mut self,
-        fences: Option<&mut TopicsSwitchBacklogFences>,
-    ) -> bool {
         let mut changed = false;
-        let mut drained = 0usize;
-        let mut queue_emptied = false;
         for _ in 0..EXTERNAL_EVENT_DRAIN_LIMIT {
             if self.should_quit.load(Ordering::Acquire) {
                 break;
             }
             let Ok(msg) = self.app.api_rx.try_recv() else {
-                queue_emptied = true;
                 break;
             };
-            drained += 1;
+            self.topics_switch_fences.note_api_read();
             changed |= self.handle_api_request_with_shutdown_check(msg);
-        }
-        if let Some(fences) = fences {
-            fences.advance_api(drained, queue_emptied);
         }
         changed
     }
@@ -3180,6 +3137,7 @@ impl HeadlessServer {
             let Ok(msg) = self.app.api_rx.try_recv() else {
                 break;
             };
+            self.topics_switch_fences.note_api_read();
             self.handle_api_request_with_shutdown_check(msg);
         }
     }

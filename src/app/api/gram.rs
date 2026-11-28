@@ -26,8 +26,11 @@
 //! `caller_pane_id` is accepted from any local API caller (not bound to the
 //! connecting peer), so a local process can supply a granted agent's pane id
 //! (and `from` name) to stamp `GramItem::sender` and produce a guest-visible
-//! Gram; relayed (`gram.relay`) and remote sends cannot because the relay path
-//! stores `sender: None`.
+//! Gram. On the coordinator side, relayed (`gram.relay`) sends cannot stamp
+//! `GramItem::sender` because the relay path stores `sender: None` on the
+//! coordinator's `GramItem`; on the sending daemon, however, a local
+//! `caller_pane_id` can still produce a local guest-visible mirror bound to
+//! that local pane.
 //!
 //! The `gram.delete` and `gram.get_file` audience checks carry the same caveat:
 //! an agent that supplies its caller pane may only delete or download a message

@@ -672,8 +672,7 @@ impl AppState {
                 continue;
             }
             if self.terminals.remove(&terminal_id).is_some() {
-                self.pty_stream_viewers
-                    .retain(|(tid, _), _| tid != &terminal_id);
+                self.pty_stream_viewers.remove(&terminal_id);
                 // A grant may now follow its agent recreated elsewhere.
                 self.agents_changed = true;
                 if !self.terminal_runtime_shutdowns.contains(&terminal_id) {
