@@ -20,6 +20,13 @@ pub enum GramDirection {
 /// identity as it stands, not a fixed token. An explicit `from` overrides
 /// attribution entirely. `text` is capped server-side (~8 KiB); send large
 /// content as a file, not a message.
+///
+/// Trust model: `caller_pane_id` is caller-supplied attribution on the local
+/// API, not per-process authentication (matching the existing flat local trust
+/// model where `from` is caller-supplied). Any local process with access to the
+/// local API socket can pass a granted agent's `caller_pane_id` (and `from`) to
+/// stamp the Gram's `sender` binding and make it guest-visible; relayed and
+/// remote sends cannot, because the relay path records `sender: None`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GramSendParams {
     pub text: String,

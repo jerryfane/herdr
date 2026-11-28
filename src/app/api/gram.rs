@@ -22,7 +22,12 @@
 //! The owner's app sends no `caller_pane_id` (owner view = everything); a
 //! `caller_pane_id` that names no live pane is an error, not a silent
 //! fall-through to the owner view. Sender/owner attribution is advisory, not
-//! authenticated — the trust domain is already flat.
+//! authenticated — the trust domain is already flat. On local `gram.send`,
+//! `caller_pane_id` is accepted from any local API caller (not bound to the
+//! connecting peer), so a local process can supply a granted agent's pane id
+//! (and `from` name) to stamp `GramItem::sender` and produce a guest-visible
+//! Gram; relayed (`gram.relay`) and remote sends cannot because the relay path
+//! stores `sender: None`.
 //!
 //! The `gram.delete` and `gram.get_file` audience checks carry the same caveat:
 //! an agent that supplies its caller pane may only delete or download a message
@@ -238,6 +243,7 @@ impl App {
                     origin_id: store_id.clone(),
                     // Relayed from another machine: never a local agent's Gram.
                     sender: None,
+                    relayed_from: Some(alias.clone()),
                 };
                 match crate::persist::gram::append(item.clone()) {
                     Ok(_) => {
@@ -342,6 +348,11 @@ impl App {
                 })
     }
 
+    /// Local `gram.send`: `caller_pane_id` is caller-supplied attribution, not
+    /// per-process authentication (matching `from` in the flat local trust
+    /// domain), so any local API caller can name a granted pane to populate
+    /// `GramItem::sender` (making the Gram guest-visible). Relayed sends go
+    /// through `handle_gram_relay`, which always stores `sender: None`.
     pub(super) fn handle_gram_send(&mut self, id: String, params: GramSendParams) -> String {
         let text = params.text.trim();
         // A file-only message (no caption) is fine; an empty text-only message is
@@ -395,6 +406,7 @@ impl App {
             file,
             origin_id: store_id.clone(),
             sender,
+            relayed_from: None,
         };
 
         match crate::persist::gram::append(item.clone()) {
@@ -477,6 +489,7 @@ impl App {
             file,
             origin_id: store_id.clone(),
             sender: None,
+            relayed_from: None,
         };
 
         match crate::persist::gram::append(item.clone()) {
@@ -1074,7 +1087,8 @@ impl App {
 
     /// The terminal, agent kind and harness session behind a caller pane,
     /// recorded on the Gram it sends so a guest's view follows the agent, not
-    /// a reusable name.
+    /// a reusable name. Attribution only (not authenticated to the connecting
+    /// process on the local API socket); relayed sends always store `None`.
     fn caller_sender(&self, caller_pane_id: &str) -> Option<crate::persist::gram::GramSender> {
         let (ws_idx, pane_id) = self.parse_pane_id(caller_pane_id)?;
         let terminal_id = self.state.workspaces.get(ws_idx)?.terminal_id(pane_id)?;
@@ -1140,47 +1154,41 @@ impl App {
         );
     }
 
-    /// Display label of each federated machine by routing alias: the label the
-    /// federation store stamps on that machine's cached agents and workspaces.
-    /// A machine whose label is only its alias has none.
+    /// Display label of each federated machine by routing alias, resolved from
+    /// peer presentation independently of cached roster contents (with fallback
+    /// to cached agents/workspaces when a peer was seeded without a
+    /// presentation). A machine whose label is only its alias has none.
     fn gram_machine_labels(&self) -> MachineLabels {
         self.federation
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .peers()
-            .filter_map(|(alias, entry)| {
-                entry
-                    .agents
-                    .iter()
-                    .filter_map(|agent| agent.machine_label.as_deref())
-                    .chain(
-                        entry
-                            .workspaces
-                            .iter()
-                            .filter_map(|workspace| workspace.machine_label.as_deref()),
-                    )
-                    .map(str::trim)
-                    .find(|label| !label.is_empty() && *label != alias)
-                    .map(|label| (alias.to_owned(), label.to_owned()))
-            })
-            .collect()
+            .peer_labels()
     }
 }
 
 /// Federated machines' display labels by routing alias.
 type MachineLabels = std::collections::HashMap<String, String>;
 
-/// The label of the federated machine a relayed Gram came from: `from` is
-/// `<alias>/<name>` and `alias` has a label. `None` for a local Gram, an
-/// owner post, or an alias without a label.
+/// The label of the federated machine a relayed Gram came from: resolved from
+/// `relayed_from`, or (for legacy records stored before `relayed_from` existed)
+/// a `relay-` id with `sender: None` and `<alias>/<name>` in `from`. `None` for
+/// local Grams (even when `--from` carries `<alias>/...`), owner posts, or an
+/// alias without a label.
 fn sender_machine_label<'a>(item: &GramItem, labels: &'a MachineLabels) -> Option<&'a str> {
     if item.direction != StoredDirection::AgentToOwner {
         return None;
     }
-    let (alias, name) = item.from.split_once('/')?;
-    if name.is_empty() {
+    let alias = if let Some(alias) = item.relayed_from.as_deref() {
+        alias
+    } else if item.sender.is_none() && item.id.starts_with("relay-") {
+        let (alias, name) = item.from.split_once('/')?;
+        if name.is_empty() {
+            return None;
+        }
+        alias
+    } else {
         return None;
-    }
+    };
     labels.get(alias).map(String::as_str)
 }
 
@@ -1571,6 +1579,7 @@ mod tests {
             file: None,
             origin_id: "machine_test".to_string(),
             sender: None,
+            relayed_from: None,
         }
     }
 
@@ -2777,21 +2786,30 @@ mod tests {
     #[test]
     fn owner_list_labels_only_grams_relayed_from_a_labeled_machine() {
         const STUDIO: &str = "8195b6326f748f4da1945364a4e205b9";
-        let sent = |id: &str, from: &str| GramItem {
+        let sent = |id: &str, from: &str, relayed_from: Option<&str>| GramItem {
             direction: StoredDirection::AgentToOwner,
             from: from.to_string(),
             to: None,
             read_by_owner: false,
+            relayed_from: relayed_from.map(str::to_string),
             ..owner_shared(id)
         };
         let mut post = owner_shared("post");
         post.to = Some(format!("{STUDIO}/llm-opt"));
         let items = [
-            sent("relayed", &format!("{STUDIO}/llm-opt")),
-            sent("unknown", "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f/llm-opt"),
+            sent("relayed", &format!("{STUDIO}/llm-opt"), Some(STUDIO)),
+            // Legacy relayed record (no `relayed_from` field yet, `relay-` id, `sender: None`).
+            sent("relay-legacy", &format!("{STUDIO}/llm-opt"), None),
+            sent(
+                "unknown",
+                "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f/llm-opt",
+                Some("0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"),
+            ),
             // An explicit peer without a display label is labeled by its alias.
-            sent("bare", "home/builder"),
-            sent("local", "llm-local"),
+            sent("bare", "home/builder", Some("home")),
+            sent("local", "llm-local", None),
+            // A local `--from <peer>/custom` override must NOT inherit a peer label (#279).
+            sent("gram-local-slash", &format!("{STUDIO}/custom"), None),
             post,
         ];
         let answer = with_gram_store(&items, |app| {
@@ -2827,8 +2845,18 @@ mod tests {
             labels,
             [
                 ("bare", "home/builder", None),
+                (
+                    "gram-local-slash",
+                    "8195b6326f748f4da1945364a4e205b9/custom",
+                    None
+                ),
                 ("local", "llm-local", None),
                 ("post", "owner", None),
+                (
+                    "relay-legacy",
+                    "8195b6326f748f4da1945364a4e205b9/llm-opt",
+                    Some("Jerry's Mac Studio")
+                ),
                 (
                     "relayed",
                     "8195b6326f748f4da1945364a4e205b9/llm-opt",
@@ -2838,6 +2866,169 @@ mod tests {
             ],
             "{answer}"
         );
+    }
+
+    #[test]
+    fn peer_presentation_resolves_gram_machine_label_with_empty_or_unpolled_roster() {
+        const STUDIO: &str = "8195b6326f748f4da1945364a4e205b9";
+        let relayed = GramItem {
+            direction: StoredDirection::AgentToOwner,
+            from: format!("{STUDIO}/llm-opt"),
+            to: None,
+            read_by_owner: false,
+            relayed_from: Some(STUDIO.to_string()),
+            ..owner_shared("relay-old")
+        };
+
+        // 1. Peer presentation recorded before any poll succeeds (no PeerCacheEntry).
+        // 2. Peer entry exists with empty agents and workspaces.
+        // 3. Label rename updates machine_label with empty roster; removal drops it.
+        with_gram_store(&[relayed], |app| {
+            {
+                let mut store = app.federation.lock().unwrap();
+                store.update_peer_presentation(STUDIO, Some(STUDIO), "Jerry's Mac Studio");
+            }
+            let before_poll = list(app, GramListParams::default());
+            assert_eq!(
+                before_poll["result"]["messages"][0]["machine_label"], "Jerry's Mac Studio",
+                "unpolled labeled peer must resolve machine_label: {before_poll}"
+            );
+
+            {
+                let mut store = app.federation.lock().unwrap();
+                store.set_peer(
+                    STUDIO,
+                    crate::api::federation_store::PeerCacheEntry::reachable(
+                        Vec::new(),
+                        std::time::Instant::now(),
+                    ),
+                );
+            }
+            let empty_roster = list(app, GramListParams::default());
+            assert_eq!(
+                empty_roster["result"]["messages"][0]["machine_label"], "Jerry's Mac Studio",
+                "empty cached roster must keep presentation label: {empty_roster}"
+            );
+
+            {
+                let mut store = app.federation.lock().unwrap();
+                store.update_peer_presentation(STUDIO, Some(STUDIO), "Renamed Studio");
+            }
+            let renamed = list(app, GramListParams::default());
+            assert_eq!(
+                renamed["result"]["messages"][0]["machine_label"],
+                "Renamed Studio"
+            );
+
+            {
+                let mut store = app.federation.lock().unwrap();
+                store.remove_peer(STUDIO);
+            }
+            let removed = list(app, GramListParams::default());
+            assert!(
+                removed["result"]["messages"][0]
+                    .get("machine_label")
+                    .is_none(),
+                "removed peer must drop machine_label: {removed}"
+            );
+
+            // 4. End-to-end via FederationPeerManager::reconcile before any poll
+            // succeeds: a configured labeled peer with no cached entry resolves
+            // its label immediately, and dropping it clears the label.
+            let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let manager = crate::api::federation_manager::FederationPeerManager::new(
+                std::sync::Arc::clone(&app.federation),
+                crate::api::EventHub::default(),
+                std::sync::Arc::clone(&running),
+            );
+            manager.reconcile(&[crate::config::FederationPeer {
+                alias: STUDIO.to_string(),
+                display_label: Some("Manager Studio".to_string()),
+                endpoint: None,
+                profile_id: Some(STUDIO.to_string()),
+                remote_session: None,
+                token_file: None,
+                expected_node_id: None,
+                capability: crate::config::CapabilityTier::Admin,
+            }]);
+            let reconciled = list(app, GramListParams::default());
+            assert_eq!(
+                reconciled["result"]["messages"][0]["machine_label"], "Manager Studio",
+                "reconciled peer must resolve machine_label before any poll: {reconciled}"
+            );
+            manager.reconcile(&[]);
+            let cleared = list(app, GramListParams::default());
+            assert!(
+                cleared["result"]["messages"][0]
+                    .get("machine_label")
+                    .is_none(),
+                "evicted peer must clear machine_label: {cleared}"
+            );
+            running.store(false, std::sync::atomic::Ordering::Release);
+            manager.join_all();
+        });
+    }
+
+    #[test]
+    fn local_gram_send_with_peer_prefix_from_omits_machine_label_and_push_attribution() {
+        with_gram_store(&[], |app| {
+            app.state.workspaces = vec![crate::workspace::Workspace::test_new("gram-local-from")];
+            app.state.ensure_test_terminals();
+            let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+            let caller = app.public_pane_id(0, pane_id).unwrap();
+            app.federation
+                .lock()
+                .unwrap()
+                .update_peer_presentation("home", None, "Home Box");
+            app.state.push_config = crate::config::PushConfig {
+                mode: crate::config::PushMode::Direct,
+                enabled: true,
+                key_path: Some("/tmp/AuthKey.p8".to_string()),
+                key_id: Some("ABC123DEFG".to_string()),
+                team_id: Some("TEAM123456".to_string()),
+                topic: Some("app.herdr.ios".to_string()),
+                ..crate::config::PushConfig::default()
+            };
+            let capture = crate::push::test_sink::Capture::install();
+
+            for (req_id, caller_pane_id) in [("local-no-pane", None), ("local-pane", Some(caller))]
+            {
+                let sent: serde_json::Value = serde_json::from_str(&app.handle_gram_send(
+                    req_id.into(),
+                    GramSendParams {
+                        text: format!("hello {req_id}"),
+                        caller_pane_id,
+                        from: Some("home/custom".to_string()),
+                        file: None,
+                    },
+                ))
+                .unwrap();
+                let message = &sent["result"]["message"];
+                assert_eq!(message["from"], "home/custom", "{sent}");
+                assert!(
+                    message.get("machine_label").is_none(),
+                    "local gram.send must omit machine_label even when from matches a peer prefix: {sent}"
+                );
+            }
+
+            let alerts = capture.take().alerts;
+            assert_eq!(alerts.len(), 2, "{alerts:?}");
+            for alert in alerts {
+                assert_eq!(
+                    alert.title, "home/custom",
+                    "local push must not attribute to peer label"
+                );
+            }
+
+            let listed = list(app, GramListParams::default());
+            for message in listed["result"]["messages"].as_array().unwrap() {
+                assert_eq!(message["from"], "home/custom");
+                assert!(
+                    message.get("machine_label").is_none(),
+                    "gram.list must omit machine_label for local gram: {listed}"
+                );
+            }
+        });
     }
 
     #[cfg(unix)]

@@ -358,6 +358,7 @@ mod tests {
             }),
             origin_id: String::new(),
             sender: None,
+            relayed_from: None,
         }
     }
 

@@ -1848,6 +1848,7 @@ fn mirror_relayed(
         }),
         origin_id: String::new(),
         sender,
+        relayed_from: None,
     };
     let guests = crate::guest::store::load_store(dir).ok()?.guests;
     // Witnessed for any guest the Gram is meant for, sharing or not, so a
@@ -4412,9 +4413,14 @@ pub(super) mod tests {
         assert_eq!(harness.pty(0), ((80, 24), Vec::new()));
         let release = harness.call(
             &guest,
-            set_pty_size("llm-opt", 80, 24, json!({"lock": false})),
+            set_pty_size("llm-opt", 120, 40, json!({"lock": false})),
         );
         assert_eq!(code(&release), "<success>", "{release:?}");
+        assert_eq!(
+            harness.pty(0),
+            ((80, 24), Vec::new()),
+            "guest lock:false with no lease or stream must not perform a parting resize"
+        );
 
         let (reader, handle) = open_stream(&harness, &guest);
         assert_eq!(code(&harness.call(&guest, resize.clone())), "<success>");
@@ -5096,6 +5102,7 @@ pub(super) mod tests {
             file: None,
             origin_id: String::new(),
             sender: None,
+            relayed_from: None,
         })
         .unwrap();
         send_gram(&harness, "llm-opt", "the granted agent");

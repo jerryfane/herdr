@@ -257,6 +257,10 @@ pub enum RemotePaneEvent {
 #[derive(Debug, Default)]
 pub struct FederationStore {
     peers: HashMap<String, PeerCacheEntry>,
+    /// Peer presentations kept independently of cached agents/workspaces so
+    /// configured, labeled peers still resolve their display label before a
+    /// successful poll or when their cached roster is empty.
+    presentations: HashMap<String, crate::api::federation_manager::PeerPresentation>,
     /// Bumped by every write that can change a remote agent's status, label,
     /// presence or reachability, so the app loop re-reads the store only after
     /// one (see [`Self::revision`]).
@@ -626,9 +630,18 @@ impl FederationStore {
         self.changed.notify_one();
     }
 
-    /// Update mutable saved-profile presentation on cached agents without
-    /// disturbing transport generation, reachability, status, or last-seen time.
+    /// Update mutable saved-profile presentation on the store and on any cached
+    /// agents/workspaces without disturbing transport generation, reachability,
+    /// status, or last-seen time. Recorded even before a peer has a cached
+    /// roster entry so labeled peers resolve their display label immediately.
     pub fn update_peer_presentation(&mut self, alias: &str, profile_id: Option<&str>, label: &str) {
+        self.presentations.insert(
+            alias.to_owned(),
+            crate::api::federation_manager::PeerPresentation {
+                profile_id: profile_id.map(str::to_owned),
+                label: label.to_owned(),
+            },
+        );
         let Some(entry) = self.peers.get_mut(alias) else {
             return;
         };
@@ -640,6 +653,48 @@ impl FederationStore {
             workspace.machine_profile_id = profile_id.map(str::to_owned);
             workspace.machine_label = Some(label.to_owned());
         }
+    }
+
+    /// Keep only presentations for currently configured peer aliases.
+    pub fn retain_peer_presentations(&mut self, aliases: &HashSet<&str>) {
+        self.presentations
+            .retain(|alias, _| aliases.contains(alias.as_str()));
+    }
+
+    /// Display label of each federated machine by routing alias, resolved from
+    /// its peer presentation independently of cached agents or workspaces.
+    /// Falls back to cached agents/workspaces for peers populated directly in
+    /// the store without a presentation. A machine whose label is only its
+    /// alias has none.
+    pub fn peer_labels(&self) -> HashMap<String, String> {
+        let mut labels = HashMap::new();
+        for (alias, presentation) in &self.presentations {
+            let label = presentation.label.trim();
+            if !label.is_empty() && label != alias {
+                labels.insert(alias.clone(), label.to_owned());
+            }
+        }
+        for (alias, entry) in &self.peers {
+            if self.presentations.contains_key(alias) {
+                continue;
+            }
+            if let Some(label) = entry
+                .agents
+                .iter()
+                .filter_map(|agent| agent.machine_label.as_deref())
+                .chain(
+                    entry
+                        .workspaces
+                        .iter()
+                        .filter_map(|workspace| workspace.machine_label.as_deref()),
+                )
+                .map(str::trim)
+                .find(|label| !label.is_empty() && *label != alias)
+            {
+                labels.insert(alias.clone(), label.to_owned());
+            }
+        }
+        labels
     }
 
     /// Mark a peer's reachability without disturbing its last-known agents.
@@ -682,6 +737,7 @@ impl FederationStore {
     /// manager's `reconcile` when a peer is dropped or re-pointed, so a removed
     /// peer's last-known agents never linger past the reload.
     pub fn remove_peer(&mut self, alias: &str) {
+        self.presentations.remove(alias);
         if self.peers.remove(alias).is_some() {
             self.touch();
         }

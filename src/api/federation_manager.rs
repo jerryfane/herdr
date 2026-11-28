@@ -1094,23 +1094,33 @@ impl FederationPeerManager {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        // 4. Update display-only presentation in place, or spawn a poll thread
-        //    for every newly desired outbound alias.
+        // 4. Sync configured peer presentations independently of roster contents,
+        //    update display-only presentation on running handles, and spawn a
+        //    poll thread for every newly desired outbound alias.
+        {
+            let desired_aliases: std::collections::HashSet<&str> =
+                desired.iter().map(|peer| peer.alias.as_str()).collect();
+            let mut store = self
+                .store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            store.retain_peer_presentations(&desired_aliases);
+            for peer in desired {
+                let presentation = PeerPresentation::from_peer(peer);
+                store.update_peer_presentation(
+                    &peer.alias,
+                    presentation.profile_id.as_deref(),
+                    &presentation.label,
+                );
+            }
+        }
         for (alias, peer) in &desired_out {
             if let Some(handle) = handles.get(*alias) {
                 let presentation = PeerPresentation::from_peer(peer);
                 *handle
                     .presentation
                     .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = presentation.clone();
-                self.store
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .update_peer_presentation(
-                        alias,
-                        presentation.profile_id.as_deref(),
-                        &presentation.label,
-                    );
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = presentation;
                 debug!(alias = %alias, "federation peer route unchanged; presentation updated");
                 continue;
             }

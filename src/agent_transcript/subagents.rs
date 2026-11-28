@@ -11,12 +11,15 @@
 //! the newest tool intent comes from that file's tail, which also settles a
 //! subagent when neither `async-result` nor `wait` settled it in the parent.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt;
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -270,29 +273,340 @@ struct Job {
     duration_ms: Option<u64>,
 }
 
+/// Lightweight decode of a `wait` tool result for subagent settlement.
+/// Skips `message.content` and opaque job payloads (such as deeply nested
+/// `structured.data`) via `IgnoredAny`, and isolates malformed sibling rows in
+/// `details.jobs` so an incomplete or invalid row never discards valid ones.
 #[derive(Deserialize)]
-struct WaitJob {
-    #[serde(alias = "jobId")]
-    id: String,
-    #[serde(rename = "type", default)]
-    kind: Option<String>,
+struct WaitResultLine {
     #[serde(default)]
+    timestamp: Option<String>,
+    #[serde(default)]
+    message: WaitResultMessage,
+}
+
+#[derive(Default, Deserialize)]
+struct WaitResultMessage {
+    #[serde(default)]
+    timestamp: Option<u64>,
+    #[serde(default)]
+    details: LenientWaitDetails,
+}
+
+#[derive(Default)]
+struct LenientWaitDetails {
+    jobs: Vec<WaitJob>,
+}
+
+impl<'de> Deserialize<'de> for LenientWaitDetails {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct DetailsVisitor;
+        impl<'de> Visitor<'de> for DetailsVisitor {
+            type Value = LenientWaitDetails;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("wait toolResult details")
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientWaitDetails::default())
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientWaitDetails::default())
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientWaitDetails::default())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientWaitDetails::default())
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LenientWaitDetails::default())
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientWaitDetails::default())
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientWaitDetails::default())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LenientWaitDetails::default())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut jobs = Vec::new();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if key == "jobs" {
+                        jobs = map.next_value::<LenientWaitJobs>()?.0;
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(LenientWaitDetails { jobs })
+            }
+        }
+        deserializer.deserialize_any(DetailsVisitor)
+    }
+}
+
+struct LenientWaitJobs(Vec<WaitJob>);
+
+impl<'de> Deserialize<'de> for LenientWaitJobs {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct JobsVisitor;
+        impl<'de> Visitor<'de> for JobsVisitor {
+            type Value = LenientWaitJobs;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("wait jobs array")
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientWaitJobs(Vec::new()))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientWaitJobs(Vec::new()))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientWaitJobs(Vec::new()))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientWaitJobs(Vec::new()))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LenientWaitJobs(Vec::new()))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientWaitJobs(Vec::new()))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientWaitJobs(Vec::new()))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(LenientWaitJobs(Vec::new()))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut jobs = Vec::new();
+                while let Some(MaybeWaitJob(job)) = seq.next_element::<MaybeWaitJob>()? {
+                    if let Some(job) = job {
+                        jobs.push(job);
+                    }
+                }
+                Ok(LenientWaitJobs(jobs))
+            }
+        }
+        deserializer.deserialize_any(JobsVisitor)
+    }
+}
+
+/// Decodes a single string field leniently, consuming any non-string value
+/// (including deeply nested arrays/objects) via `IgnoredAny` without failing
+/// sibling rows.
+struct LenientString(Option<String>);
+
+impl<'de> Deserialize<'de> for LenientString {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct StringVisitor;
+        impl<'de> Visitor<'de> for StringVisitor {
+            type Value = LenientString;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("optional string")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(LenientString(Some(v.to_owned())))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(LenientString(Some(v)))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientString(None))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientString(None))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientString(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientString(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientString(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientString(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LenientString(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(LenientString(None))
+            }
+        }
+        deserializer.deserialize_any(StringVisitor)
+    }
+}
+
+/// Decodes a single `u64` field leniently, consuming any non-integer value
+/// without failing sibling rows.
+struct LenientU64(Option<u64>);
+
+impl<'de> Deserialize<'de> for LenientU64 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct U64Visitor;
+        impl<'de> Visitor<'de> for U64Visitor {
+            type Value = LenientU64;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("optional u64")
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(LenientU64(Some(v)))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(LenientU64(u64::try_from(v).ok()))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientU64(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientU64(None))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LenientU64(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientU64(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientU64(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LenientU64(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(LenientU64(None))
+            }
+        }
+        deserializer.deserialize_any(U64Visitor)
+    }
+}
+
+struct WaitJob {
+    id: Option<String>,
+    kind: Option<String>,
     status: Option<String>,
-    #[serde(rename = "durationMs", default)]
     duration_ms: Option<u64>,
-    #[serde(rename = "settledAtMs", default)]
     settled_at_ms: Option<u64>,
-    #[serde(rename = "agentUrlId", default)]
     agent_url_id: Option<String>,
-    #[serde(rename = "resultText", default)]
     result_text: Option<String>,
-    #[serde(rename = "errorText", default)]
     error_text: Option<String>,
+}
+
+struct MaybeWaitJob(Option<WaitJob>);
+
+impl<'de> Deserialize<'de> for MaybeWaitJob {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct JobVisitor;
+        impl<'de> Visitor<'de> for JobVisitor {
+            type Value = MaybeWaitJob;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("wait job entry")
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(MaybeWaitJob(None))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(MaybeWaitJob(None))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(MaybeWaitJob(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(MaybeWaitJob(None))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(MaybeWaitJob(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(MaybeWaitJob(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(MaybeWaitJob(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(MaybeWaitJob(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut id = None;
+                let mut job_id = None;
+                let mut kind = None;
+                let mut status = None;
+                let mut duration_ms = None;
+                let mut settled_at_ms = None;
+                let mut agent_url_id = None;
+                let mut result_text = None;
+                let mut error_text = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "id" => id = map.next_value::<LenientString>()?.0,
+                        "jobId" => job_id = map.next_value::<LenientString>()?.0,
+                        "type" => kind = map.next_value::<LenientString>()?.0,
+                        "status" => status = map.next_value::<LenientString>()?.0,
+                        "durationMs" => duration_ms = map.next_value::<LenientU64>()?.0,
+                        "settledAtMs" => settled_at_ms = map.next_value::<LenientU64>()?.0,
+                        "agentUrlId" => agent_url_id = map.next_value::<LenientString>()?.0,
+                        "resultText" => result_text = map.next_value::<LenientString>()?.0,
+                        "errorText" => error_text = map.next_value::<LenientString>()?.0,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                let id = id.or(job_id);
+                if id.is_none() && agent_url_id.is_none() {
+                    return Ok(MaybeWaitJob(None));
+                }
+                Ok(MaybeWaitJob(Some(WaitJob {
+                    id,
+                    kind,
+                    status,
+                    duration_ms,
+                    settled_at_ms,
+                    agent_url_id,
+                    result_text,
+                    error_text,
+                })))
+            }
+        }
+        deserializer.deserialize_any(JobVisitor)
+    }
+}
+
+/// The subagent id a `wait` job settles: `agentUrlId` when present (since omp's
+/// wait allocator can suffix `id` on collision, e.g. `id: "bg_1-2"` with
+/// `agentUrlId: "bg_1"`), falling back to `id` only when `agentUrlId` is absent.
+fn wait_job_target_id(job: &WaitJob) -> Option<&str> {
+    if let Some(url_id) = job.agent_url_id.as_deref() {
+        return (!url_id.is_empty()).then_some(url_id);
+    }
+    job.id.as_deref().filter(|id| !id.is_empty())
 }
 
 /// Terminal status of a `task` job reported inside an omp `wait` tool result;
 /// `None` while the job is still pending or running.
-fn wait_job_status(job: &WaitJob) -> Option<TranscriptSubagentStatus> {
+fn wait_job_status(job: &WaitJob, target_id: &str) -> Option<TranscriptSubagentStatus> {
     let raw = job.status.as_deref()?;
     if matches!(raw, "" | "pending" | "running") {
         return None;
@@ -303,11 +617,7 @@ fn wait_job_status(job: &WaitJob) -> Option<TranscriptSubagentStatus> {
             return None;
         }
         let first_tag = trimmed.find('>').map(|end| &trimmed[..=end])?;
-        normalize::task_result_status(first_tag, &job.id).or_else(|| {
-            job.agent_url_id
-                .as_deref()
-                .and_then(|url_id| normalize::task_result_status(first_tag, url_id))
-        })
+        normalize::task_result_status(first_tag, target_id)
     };
     Some(match raw {
         "completed" => TranscriptSubagentStatus::Completed,
@@ -423,26 +733,25 @@ impl View<'_> {
                     {
                         continue;
                     }
-                    let Some(line) = self.parse::<ResultLine>(record)? else {
+                    let Some(line) = self.parse::<WaitResultLine>(record)? else {
                         continue;
                     };
-                    let jobs = line
-                        .message
-                        .details
-                        .as_ref()
-                        .and_then(|details| details.get("jobs"))
-                        .and_then(|jobs| Vec::<WaitJob>::deserialize(jobs).ok())
-                        .unwrap_or_default();
                     let fallback_ms =
                         normalize::ts_ms(line.message.timestamp, line.timestamp.as_deref());
-                    for job in jobs
+                    for job in line
+                        .message
+                        .details
+                        .jobs
                         .iter()
                         .filter(|job| job.kind.as_deref() == Some("task"))
                     {
-                        let Some(status) = wait_job_status(job) else {
+                        let Some(target_id) = wait_job_target_id(job) else {
                             continue;
                         };
-                        let Some(&slot) = by_id.get(&job.id) else {
+                        let Some(status) = wait_job_status(job, target_id) else {
+                            continue;
+                        };
+                        let Some(&slot) = by_id.get(target_id) else {
                             continue;
                         };
                         let spawn = &mut spawns[slot];

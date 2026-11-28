@@ -709,9 +709,15 @@ impl HeadlessServer {
     ///   `ServerMessage::Notify { kind: Sound }` to the foreground client.
     /// - Detect when a toast is set on AppState and forward as
     ///   `ServerMessage::Notify` to the foreground client for terminal/system delivery.
-    pub(super) fn drain_internal_events_with_forwarding(&mut self) -> bool {
-        self.drain_internal_events_with_forwarding_up_to(crate::app::APP_EVENT_DRAIN_LIMIT)
-            .1
+    pub(super) fn drain_internal_events_with_forwarding_tracked(
+        &mut self,
+        fences: &mut super::TopicsSwitchBacklogFences,
+    ) -> bool {
+        self.drain_internal_events_with_forwarding_up_to_inner(
+            crate::app::APP_EVENT_DRAIN_LIMIT,
+            Some(fences),
+        )
+        .1
     }
 
     pub(super) fn drain_all_internal_events_with_forwarding(&mut self) -> bool {
@@ -731,17 +737,32 @@ impl HeadlessServer {
         &mut self,
         limit: usize,
     ) -> (bool, bool) {
+        self.drain_internal_events_with_forwarding_up_to_inner(limit, None)
+    }
+
+    fn drain_internal_events_with_forwarding_up_to_inner(
+        &mut self,
+        limit: usize,
+        fences: Option<&mut super::TopicsSwitchBacklogFences>,
+    ) -> (bool, bool) {
         let mut had_event = false;
         let mut changed = false;
+        let mut drained = 0usize;
+        let mut queue_emptied = false;
         for _ in 0..limit {
             if self.host_shutdown_requested() {
                 break;
             }
             let Ok(ev) = self.app.event_rx.try_recv() else {
+                queue_emptied = true;
                 break;
             };
             had_event = true;
+            drained += 1;
             changed |= self.handle_internal_event_with_forwarding(ev);
+        }
+        if let Some(fences) = fences {
+            fences.advance_internal(drained, queue_emptied);
         }
         (had_event, changed)
     }

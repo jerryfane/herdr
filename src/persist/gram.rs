@@ -146,8 +146,23 @@ pub struct GramItem {
     /// relayed or remote messages, sends without a caller pane, and records
     /// from older builds. Guests see an agent's Grams only through this, never
     /// by the `from` name alone.
+    ///
+    /// Trust model: on local `gram.send`, `caller_pane_id` is caller-supplied
+    /// attribution, not per-process authentication (matching the flat local
+    /// trust domain where `from` is caller-supplied and local processes can
+    /// read `gram.json` directly). A local API caller can supply a granted
+    /// agent's `caller_pane_id` to populate `sender` and produce a
+    /// guest-visible Gram; relayed and remote sends cannot because the relay
+    /// path stores `sender: None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender: Option<GramSender>,
+    /// Routing alias of the federation peer that relayed this `agent_to_owner`
+    /// message, recorded server-side by `gram.relay`. `None` for local Grams
+    /// (even when `--from` carries `<alias>/...`) and owner posts, so local
+    /// Grams never inherit a peer's `machine_label`. Absent on records written
+    /// by older builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relayed_from: Option<String>,
 }
 
 /// Who sent a local agent's gram: its terminal's public id, the agent kind
@@ -469,6 +484,7 @@ mod tests {
             file: None,
             origin_id: String::new(),
             sender: None,
+            relayed_from: None,
         }
     }
 

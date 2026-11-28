@@ -203,29 +203,229 @@ fn suggestion_id(body: &[u8]) -> Option<Box<str>> {
 }
 
 #[derive(Deserialize)]
-struct WaitHead<'a> {
-    #[serde(borrow, default)]
-    message: Option<WaitMessageHead<'a>>,
+struct WaitHead {
+    #[serde(default)]
+    message: Option<WaitMessageHead>,
 }
 
 #[derive(Deserialize)]
-struct WaitMessageHead<'a> {
-    #[serde(borrow, default)]
-    details: Option<WaitDetailsHead<'a>>,
+struct WaitMessageHead {
+    #[serde(default)]
+    details: WaitDetailsHead,
 }
 
-#[derive(Deserialize)]
-struct WaitDetailsHead<'a> {
-    #[serde(borrow, default)]
-    jobs: Option<Vec<WaitJobHead<'a>>>,
+#[derive(Default)]
+struct WaitDetailsHead {
+    settles_task: bool,
 }
 
-#[derive(Deserialize)]
-struct WaitJobHead<'a> {
-    #[serde(rename = "type", borrow, default)]
-    kind: Option<Cow<'a, str>>,
-    #[serde(borrow, default)]
-    status: Option<Cow<'a, str>>,
+impl<'de> Deserialize<'de> for WaitDetailsHead {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
+        struct DetailsVisitor;
+        impl<'de> Visitor<'de> for DetailsVisitor {
+            type Value = WaitDetailsHead;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("wait toolResult details")
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(WaitDetailsHead::default())
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(WaitDetailsHead::default())
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(WaitDetailsHead::default())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(WaitDetailsHead::default())
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(WaitDetailsHead::default())
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(WaitDetailsHead::default())
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(WaitDetailsHead::default())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(WaitDetailsHead::default())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut settles_task = false;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if key == "jobs" {
+                        settles_task |= map.next_value::<WaitJobsProbe>()?.0;
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(WaitDetailsHead { settles_task })
+            }
+        }
+        deserializer.deserialize_any(DetailsVisitor)
+    }
+}
+
+struct WaitJobsProbe(bool);
+
+impl<'de> Deserialize<'de> for WaitJobsProbe {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
+        struct JobsVisitor;
+        impl<'de> Visitor<'de> for JobsVisitor {
+            type Value = WaitJobsProbe;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("wait jobs array")
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(WaitJobsProbe(false))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(WaitJobsProbe(false))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(WaitJobsProbe(false))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(WaitJobsProbe(false))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(WaitJobsProbe(false))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(WaitJobsProbe(false))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(WaitJobsProbe(false))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(WaitJobsProbe(false))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut found = false;
+                while let Some(WaitJobProbe(settles)) = seq.next_element::<WaitJobProbe>()? {
+                    found |= settles;
+                }
+                Ok(WaitJobsProbe(found))
+            }
+        }
+        deserializer.deserialize_any(JobsVisitor)
+    }
+}
+
+struct WaitJobProbe(bool);
+
+impl<'de> Deserialize<'de> for WaitJobProbe {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
+        struct OptStr(Option<String>);
+        impl<'de> Deserialize<'de> for OptStr {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct StrVisitor;
+                impl<'de> Visitor<'de> for StrVisitor {
+                    type Value = OptStr;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("optional string")
+                    }
+                    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                        Ok(OptStr(Some(v.to_owned())))
+                    }
+                    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                        Ok(OptStr(Some(v)))
+                    }
+                    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                        Ok(OptStr(None))
+                    }
+                    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                        Ok(OptStr(None))
+                    }
+                    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                        Ok(OptStr(None))
+                    }
+                    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                        Ok(OptStr(None))
+                    }
+                    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(OptStr(None))
+                    }
+                    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(OptStr(None))
+                    }
+                    fn visit_seq<A: SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while seq.next_element::<IgnoredAny>()?.is_some() {}
+                        Ok(OptStr(None))
+                    }
+                    fn visit_map<A: MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                        Ok(OptStr(None))
+                    }
+                }
+                deserializer.deserialize_any(StrVisitor)
+            }
+        }
+        struct JobVisitor;
+        impl<'de> Visitor<'de> for JobVisitor {
+            type Value = WaitJobProbe;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("wait job entry")
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(WaitJobProbe(false))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(WaitJobProbe(false))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(WaitJobProbe(false))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(WaitJobProbe(false))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(WaitJobProbe(false))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(WaitJobProbe(false))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(WaitJobProbe(false))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(WaitJobProbe(false))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut kind = None;
+                let mut status = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "type" => kind = map.next_value::<OptStr>()?.0,
+                        "status" => status = map.next_value::<OptStr>()?.0,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                let settles = kind.as_deref() == Some("task")
+                    && matches!(
+                        status.as_deref(),
+                        Some(status) if !matches!(status, "" | "pending" | "running")
+                    );
+                Ok(WaitJobProbe(settles))
+            }
+        }
+        deserializer.deserialize_any(JobVisitor)
+    }
 }
 
 /// True when a `wait` tool result's `details.jobs` reports at least one
@@ -235,17 +435,7 @@ fn wait_settles_task(body: &[u8]) -> bool {
         return false;
     };
     head.message
-        .and_then(|message| message.details)
-        .and_then(|details| details.jobs)
-        .is_some_and(|jobs| {
-            jobs.iter().any(|job| {
-                job.kind.as_deref() == Some("task")
-                    && matches!(
-                        job.status.as_deref(),
-                        Some(status) if !matches!(status, "" | "pending" | "running")
-                    )
-            })
-        })
+        .is_some_and(|message| message.details.settles_task)
 }
 
 impl SessionIndex {
