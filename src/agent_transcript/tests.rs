@@ -2693,6 +2693,89 @@ fn wait_settlement_survives_1e400_in_malformed_siblings_and_structured_data() {
 }
 
 #[test]
+fn wait_settlement_survives_lone_surrogate_in_either_row_order() {
+    for (order_label, sibling_first) in [
+        ("surrogate-before-valid", false),
+        ("valid-before-surrogate", true),
+    ] {
+        let mut session = Fixture::new(&format!("subagents-wait-surrogate-{order_label}"));
+        session.user("Survive escaped lone UTF-16 surrogates from JSON.stringify");
+        session.assistant(
+            vec![
+                call("t1", "task", None, json!({"name": "Good"})),
+                call("w1", "wait", None, json!({})),
+            ],
+            "toolUse",
+        );
+        session.result(
+            "t1",
+            "task",
+            false,
+            spawn_details(&[
+                ("Good", "Valid completed sibling", None),
+                ("KeepRunning", "Must stay running", None),
+            ]),
+        );
+
+        let valid_row = r#"{"id":"Good","type":"task","status":"completed","durationMs":250}"#;
+        let surrogate_rows = [
+            // Escaped lone surrogate in resultText, errorText, status, and unknown key
+            r#"{"id":"KeepRunning","type":"task","status":"\ud800","resultText":"prefix \ud800 suffix","errorText":"\udfff","\ud800":"ignored"}"#,
+            // Escaped lone surrogate in agentUrlId must stay invalid and NEVER fall back to job.id
+            r#"{"id":"KeepRunning","agentUrlId":"\ud800","type":"task","status":"completed","resultText":"\ud800"}"#,
+            // Escaped lone surrogate in id
+            r#"{"id":"\ud800","type":"task","status":"completed"}"#,
+        ]
+        .join(",");
+        let jobs_json = if sibling_first {
+            format!("{valid_row},{surrogate_rows}")
+        } else {
+            format!("{surrogate_rows},{valid_row}")
+        };
+
+        let parent_id = session.last.clone().unwrap();
+        session.next += 1;
+        let id = format!("e{}", session.next);
+        let ts_ms = session.ms(session.next);
+        let ts_iso = format!("2026-10-23T10:01:{:02}.000Z", session.next % 60);
+        let raw_line = format!(
+            r#"{{"type":"message","id":"{id}","parentId":"{parent_id}","timestamp":"{ts_iso}","message":{{"role":"toolResult","toolCallId":"w1","toolName":"wait","isError":false,"timestamp":{ts_ms},"content":[],"details":{{"jobs":[{jobs_json}]}}}}}}"#
+        );
+        {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&session.path)
+                .unwrap();
+            writeln!(file, "{raw_line}").unwrap();
+        }
+        session.last = Some(id);
+
+        let mut idx = super::index::SessionIndex::new(&session.path);
+        let _ = idx.refresh().unwrap();
+        assert!(
+            idx.records
+                .iter()
+                .any(|rec| rec.kind == super::index::Kind::WaitResult),
+            "{order_label}: valid sibling must classify line as Kind::WaitResult"
+        );
+
+        let page = session.newest();
+        let list = page.subagents.as_ref().unwrap();
+        assert_eq!(
+            list.iter().find(|s| s.id == "Good").unwrap().status,
+            TranscriptSubagentStatus::Completed,
+            "{order_label}: valid sibling must still settle"
+        );
+        assert_eq!(
+            list.iter().find(|s| s.id == "KeepRunning").unwrap().status,
+            TranscriptSubagentStatus::Running,
+            "{order_label}: lone surrogate agentUrlId/status must never settle KeepRunning"
+        );
+    }
+}
+
+#[test]
 fn wait_settlement_lightweight_decode_property_fuzz_300_seeded_cases() {
     struct SplitMix64(u64);
     impl SplitMix64 {
@@ -2745,9 +2828,9 @@ fn wait_settlement_lightweight_decode_property_fuzz_300_seeded_cases() {
         let row_count = 1 + rng.pick(8);
         for _ in 0..row_count {
             match rng.pick(6) {
-                // Malformed non-object, 1e400 field, or incomplete row
+                // Malformed non-object, 1e400 field, lone surrogate, or incomplete row
                 0 => {
-                    let bad = match rng.pick(9) {
+                    let bad = match rng.pick(11) {
                         0 => "null",
                         1 => "123",
                         2 => r#""stray""#,
@@ -2756,6 +2839,10 @@ fn wait_settlement_lightweight_decode_property_fuzz_300_seeded_cases() {
                         5 => r#"{"id":42,"type":true,"status":null}"#,
                         6 => r#"{"id":"bg_1","type":"task","status":1e400}"#,
                         7 => r#"{"id":1e400,"type":"task","status":"completed"}"#,
+                        8 => {
+                            r#"{"id":"bg_1","type":"task","status":"\ud800","resultText":"bad \ud800"}"#
+                        }
+                        9 => r#"{"\ud800":1,"id":"\udfff","type":"task","status":"completed"}"#,
                         _ => "1e400",
                     };
                     job_fragments.push(bad.to_owned());
@@ -2810,14 +2897,15 @@ fn wait_settlement_lightweight_decode_property_fuzz_300_seeded_cases() {
                         ));
                     }
                 }
-                // Present non-string / empty agentUrlId colliding with live `bg_1-2` — must never fall back
+                // Present non-string / empty / lone-surrogate agentUrlId colliding with live `bg_1-2` — must never fall back
                 4 => {
-                    let invalid_url = match rng.pick(6) {
+                    let invalid_url = match rng.pick(7) {
                         0 => "123",
                         1 => "null",
                         2 => "true",
                         3 => "{}",
                         4 => "1e400",
+                        5 => r#""\ud800""#,
                         _ => r#""""#,
                     };
                     job_fragments.push(format!(

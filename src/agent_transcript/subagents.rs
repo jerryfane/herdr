@@ -391,16 +391,22 @@ impl<'a> JsonScanner<'a> {
         }
     }
 
-    fn read_string(&mut self) -> Result<Cow<'a, str>, ()> {
+    /// Consume a lexically valid JSON string and try to decode it as Rust
+    /// UTF-8. Returns `Err(())` only for invalid JSON string syntax. Returns
+    /// `Ok(None)` when the string is lexically valid JSON (for example, an
+    /// escaped lone UTF-16 surrogate like `\ud800` produced by
+    /// `JSON.stringify`) that cannot be represented as a Rust `String`, so the
+    /// failure stays local to that field/key instead of aborting sibling rows.
+    fn read_decoded_string(&mut self) -> Result<Option<Cow<'a, str>>, ()> {
         let (start, end, has_escape) = self.scan_string_span()?;
         if !has_escape {
-            std::str::from_utf8(&self.bytes[start + 1..end - 1])
-                .map(Cow::Borrowed)
-                .map_err(|_| ())
+            Ok(std::str::from_utf8(&self.bytes[start + 1..end - 1])
+                .ok()
+                .map(Cow::Borrowed))
         } else {
-            serde_json::from_slice::<String>(&self.bytes[start..end])
-                .map(Cow::Owned)
-                .map_err(|_| ())
+            Ok(serde_json::from_slice::<String>(&self.bytes[start..end])
+                .ok()
+                .map(Cow::Owned))
         }
     }
 
@@ -530,7 +536,7 @@ impl<'a> JsonScanner<'a> {
     fn read_lenient_string(&mut self) -> Result<Option<String>, ()> {
         self.skip_ws();
         if self.peek() == Some(b'"') {
-            Ok(Some(self.read_string()?.into_owned()))
+            Ok(self.read_decoded_string()?.map(Cow::into_owned))
         } else {
             self.skip_value()?;
             Ok(None)
@@ -540,11 +546,9 @@ impl<'a> JsonScanner<'a> {
     fn read_field_string(&mut self) -> Result<FieldString, ()> {
         self.skip_ws();
         if self.peek() == Some(b'"') {
-            let value = self.read_string()?.into_owned();
-            if value.is_empty() {
-                Ok(FieldString::Invalid)
-            } else {
-                Ok(FieldString::Valid(value))
+            match self.read_decoded_string()? {
+                Some(value) if !value.is_empty() => Ok(FieldString::Valid(value.into_owned())),
+                _ => Ok(FieldString::Invalid),
             }
         } else {
             self.skip_value()?;
@@ -584,11 +588,18 @@ impl<'a> JsonScanner<'a> {
         }
         loop {
             self.skip_ws();
-            let key = self.read_string()?;
+            let key = self.read_decoded_string()?;
             self.skip_ws();
             self.consume_byte(b':')?;
-            if on_field(self, key.as_ref())?.is_break() {
-                return Ok(ControlFlow::Break(()));
+            match key {
+                Some(key) => {
+                    if on_field(self, key.as_ref())?.is_break() {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                }
+                None => {
+                    self.skip_value()?;
+                }
             }
             self.skip_ws();
             match self.peek().ok_or(())? {
