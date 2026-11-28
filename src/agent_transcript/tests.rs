@@ -2255,6 +2255,322 @@ fn a_subagent_reports_its_own_files_newest_intent_and_end() {
 }
 
 #[test]
+fn wait_tool_results_settle_subagents_without_child_files() {
+    let mut session = Fixture::new("subagents-wait");
+    session.user("Fix issues");
+    session.assistant(
+        vec![
+            call(
+                "t1",
+                "task",
+                None,
+                json!({"name": "Done", "agent": "task", "task": "Complete me"}),
+            ),
+            call("w0", "wait", None, json!({"timeout": 5})),
+            call("w1", "wait", None, json!({"timeout": 60})),
+        ],
+        "toolUse",
+    );
+    session.result(
+        "t1",
+        "task",
+        false,
+        spawn_details(&[
+            ("Done", "Complete me", None),
+            ("Boom", "Fail me", None),
+            ("Cancel-2", "Cancel me", None),
+            ("StillGoing", "Keep running", None),
+        ]),
+    );
+    // Polling tick (`status: "running"`) and non-task (`type: "bash"`) jobs must
+    // leave every task subagent running.
+    session.result(
+        "w0",
+        "wait",
+        false,
+        json!({
+            "jobs": [
+                {"id": "Done", "type": "task", "status": "running", "durationMs": 1_000},
+                {"id": "Boom", "type": "bash", "status": "completed", "durationMs": 500}
+            ]
+        }),
+    );
+    assert_eq!(
+        subagent_states(&session.newest()),
+        vec![
+            ("Done".into(), TranscriptSubagentStatus::Running),
+            ("Boom".into(), TranscriptSubagentStatus::Running),
+            ("Cancel-2".into(), TranscriptSubagentStatus::Running),
+            ("StillGoing".into(), TranscriptSubagentStatus::Running),
+        ]
+    );
+
+    // Terminal `wait` toolResult settles `Done`, `Boom`, and `Cancel-2` even though
+    // none of them has a child `.jsonl` file on disk.
+    let settled_at = T0_MS + 99_500;
+    session.result(
+        "w1",
+        "wait",
+        false,
+        json!({
+            "jobs": [
+                {
+                    "id": "Done",
+                    "type": "task",
+                    "status": "completed",
+                    "durationMs": 12_345,
+                    "settledAtMs": settled_at,
+                    "resultText": "Example prose quoting <task-result id=\"Done\" status=\"failed\"> should not override completed"
+                },
+                {
+                    "id": "Boom",
+                    "type": "task",
+                    "status": "failed",
+                    "durationMs": 4_200,
+                    "errorText": "<task-result id=\"Boom\" agent=\"task\" status=\"failed (exit 1)\"></task-result>"
+                },
+                {
+                    "id": "Cancel-2",
+                    "type": "task",
+                    "status": "failed",
+                    "durationMs": 2_100,
+                    "agentUrlId": "Cancel",
+                    "errorText": "<task-result id=\"Cancel\" agent=\"task\" status=\"cancelled\"></task-result>"
+                },
+                {
+                    "id": "StillGoing",
+                    "type": "task",
+                    "status": "running",
+                    "durationMs": 15_000
+                }
+            ]
+        }),
+    );
+    let wait_ts = session.ms(session.next);
+    let page = session.newest();
+    let list = page.subagents.as_ref().unwrap();
+    let find = |id: &str| list.iter().find(|s| s.id == id).unwrap();
+
+    assert_eq!(find("StillGoing").status, TranscriptSubagentStatus::Running);
+    assert_eq!(find("Done").status, TranscriptSubagentStatus::Completed);
+    assert_eq!(find("Done").finished_ms, Some(settled_at));
+    assert_eq!(find("Done").duration_ms, Some(12_345));
+    assert!(!find("Done").has_transcript);
+
+    assert_eq!(find("Boom").status, TranscriptSubagentStatus::Failed);
+    assert_eq!(find("Boom").finished_ms, Some(wait_ts));
+    assert_eq!(find("Boom").duration_ms, Some(4_200));
+
+    assert_eq!(find("Cancel-2").status, TranscriptSubagentStatus::Aborted);
+    assert_eq!(find("Cancel-2").finished_ms, Some(wait_ts));
+    assert_eq!(find("Cancel-2").duration_ms, Some(2_100));
+
+    // A later user turn drops the three settled subagents and keeps only `StillGoing`,
+    // then a subsequent `wait` settles `StillGoing` and leaves `subagents == None`.
+    session.user("Next turn");
+    assert_eq!(
+        subagent_states(&session.newest()),
+        vec![("StillGoing".into(), TranscriptSubagentStatus::Running)]
+    );
+    session.assistant(vec![call("w2", "wait", None, json!({}))], "toolUse");
+    session.result(
+        "w2",
+        "wait",
+        false,
+        json!({
+            "jobs": [
+                {"id": "StillGoing", "type": "task", "status": "completed", "durationMs": 25_000}
+            ]
+        }),
+    );
+    assert_eq!(session.newest().subagents, None);
+
+    // Re-spawning a previously settled ID puts it back in Running until settled again.
+    session.assistant(
+        vec![call(
+            "t2",
+            "task",
+            None,
+            json!({"name": "Done", "agent": "task", "task": "Second run"}),
+        )],
+        "toolUse",
+    );
+    session.result(
+        "t2",
+        "task",
+        false,
+        spawn_details(&[("Done", "Second run", None)]),
+    );
+    assert_eq!(
+        subagent_states(&session.newest()),
+        vec![("Done".into(), TranscriptSubagentStatus::Running)]
+    );
+}
+
+#[test]
+fn subagents_state_machine_property_fuzz_250_seeded_sessions() {
+    struct SplitMix64(u64);
+    impl SplitMix64 {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn pick(&mut self, bound: usize) -> usize {
+            (self.next() as usize) % bound
+        }
+    }
+
+    const IDS: &[&str] = &["Alpha", "Beta", "Gamma", "Delta"];
+    let mut rng = SplitMix64(0x5EED_2026_u64);
+
+    for case in 0..250 {
+        let mut session = Fixture::new(&format!("subagents-fuzz-{case}"));
+        let mut expected: std::collections::HashMap<String, (TranscriptSubagentStatus, usize)> =
+            std::collections::HashMap::new();
+        let mut turn = 0usize;
+        let mut call_seq = 0usize;
+        let steps = 4 + rng.pick(16);
+
+        session.user("Start");
+        for _ in 0..steps {
+            let id = IDS[rng.pick(IDS.len())];
+            match rng.pick(8) {
+                // Background spawn
+                0 | 1 => {
+                    call_seq += 1;
+                    let cid = format!("c{call_seq}");
+                    session.assistant(
+                        vec![call(&cid, "task", None, json!({"name": id}))],
+                        "toolUse",
+                    );
+                    session.result(&cid, "task", false, spawn_details(&[(id, "work", None)]));
+                    expected.insert(id.to_owned(), (TranscriptSubagentStatus::Running, turn));
+                }
+                // `wait` polling tick (`running`) — must not settle anything
+                2 => {
+                    call_seq += 1;
+                    let cid = format!("c{call_seq}");
+                    session.assistant(vec![call(&cid, "wait", None, json!({}))], "toolUse");
+                    session.result(
+                        &cid,
+                        "wait",
+                        false,
+                        json!({"jobs": [{"id": id, "type": "task", "status": "running", "durationMs": 500}]}),
+                    );
+                }
+                // `wait` terminal settlement (completed / failed / cancelled)
+                3 | 4 => {
+                    call_seq += 1;
+                    let cid = format!("c{call_seq}");
+                    let (raw_status, error_text, want) = match rng.pick(3) {
+                        0 => (
+                            "completed",
+                            Value::Null,
+                            TranscriptSubagentStatus::Completed,
+                        ),
+                        1 => (
+                            "failed",
+                            json!(format!(
+                                "<task-result id=\"{id}\" status=\"failed\"></task-result>"
+                            )),
+                            TranscriptSubagentStatus::Failed,
+                        ),
+                        _ => (
+                            "failed",
+                            json!(format!(
+                                "<task-result id=\"{id}\" status=\"cancelled\"></task-result>"
+                            )),
+                            TranscriptSubagentStatus::Aborted,
+                        ),
+                    };
+                    session.assistant(vec![call(&cid, "wait", None, json!({}))], "toolUse");
+                    session.result(
+                        &cid,
+                        "wait",
+                        false,
+                        json!({"jobs": [{
+                            "id": id,
+                            "type": "task",
+                            "status": raw_status,
+                            "durationMs": 1_234,
+                            "errorText": error_text
+                        }]}),
+                    );
+                    if let Some((st, _)) = expected.get_mut(id) {
+                        if *st == TranscriptSubagentStatus::Running {
+                            *st = want;
+                        }
+                    }
+                }
+                // `async-result` settlement
+                5 => {
+                    let (raw, want) = if rng.pick(2) == 0 {
+                        ("completed", TranscriptSubagentStatus::Completed)
+                    } else {
+                        ("failed", TranscriptSubagentStatus::Failed)
+                    };
+                    session.push(json!({
+                        "type": "custom_message",
+                        "customType": "async-result",
+                        "content": format!("<task-result id=\"{id}\" agent=\"task\" status=\"{raw}\"></task-result>"),
+                        "details": {"jobs": [{"jobId": id, "type": "task", "durationMs": 999}]}
+                    }));
+                    if let Some((st, _)) = expected.get_mut(id) {
+                        if *st == TranscriptSubagentStatus::Running {
+                            *st = want;
+                        }
+                    }
+                }
+                // New user turn
+                6 => {
+                    turn += 1;
+                    session.user(&format!("Turn {turn}"));
+                }
+                // `/clear` reset boundary
+                _ => {
+                    session.push(json!({"type": "reset_boundary"}));
+                    expected.clear();
+                    turn += 1;
+                }
+            }
+        }
+
+        let page = session.newest();
+        let actual: std::collections::HashMap<String, TranscriptSubagentStatus> = page
+            .subagents
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| {
+                if s.status != TranscriptSubagentStatus::Running {
+                    assert!(
+                        s.finished_ms.is_some(),
+                        "case {case}: settled {} lacks finished_ms",
+                        s.id
+                    );
+                    assert!(
+                        s.duration_ms.is_some(),
+                        "case {case}: settled {} lacks duration_ms",
+                        s.id
+                    );
+                }
+                (s.id, s.status)
+            })
+            .collect();
+        let want: std::collections::HashMap<String, TranscriptSubagentStatus> = expected
+            .into_iter()
+            .filter(|(_, (st, spawned_turn))| {
+                *st == TranscriptSubagentStatus::Running || *spawned_turn == turn
+            })
+            .map(|(id, (st, _))| (id, st))
+            .collect();
+        assert_eq!(actual, want, "case {case}: state mismatch");
+    }
+}
+
+#[test]
 fn the_subagent_param_pages_only_a_real_child_of_the_session() {
     let mut session = Fixture::new("subagents-page");
     session.user("Review it");

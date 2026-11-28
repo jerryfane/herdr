@@ -998,6 +998,7 @@ impl View<'_> {
                     | Kind::Assistant
                     | Kind::ToolResult
                     | Kind::TaskResult
+                    | Kind::WaitResult
                     | Kind::TodoResult
                     | Kind::Compaction
                     | Kind::ResetBoundary
@@ -1068,6 +1069,7 @@ impl View<'_> {
                                     | Kind::Assistant
                                     | Kind::ToolResult
                                     | Kind::TaskResult
+                                    | Kind::WaitResult
                                     | Kind::TodoResult
                                     | Kind::Compaction
                                     | Kind::ResetBoundary
@@ -1090,6 +1092,7 @@ impl View<'_> {
                 | Kind::Assistant
                 | Kind::ToolResult
                 | Kind::TaskResult
+                | Kind::WaitResult
                 | Kind::TodoResult
                 | Kind::Compaction
                 | Kind::ResetBoundary => return Ok(None),
@@ -1407,6 +1410,7 @@ impl View<'_> {
                 Kind::Suggestion => entries.extend(self.suggestion_entry(record)?),
                 Kind::ToolResult
                 | Kind::TaskResult
+                | Kind::WaitResult
                 | Kind::ResetBoundary
                 | Kind::SessionExit
                 | Kind::Hidden

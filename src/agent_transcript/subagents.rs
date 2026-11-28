@@ -1,15 +1,15 @@
 //! The subagents an omp agent spawned with its `task` tool, rebuilt from its
 //! session file and each subagent's own one.
 //!
-//! omp records a subagent in three places. The `task` tool result (written at
+//! omp records a subagent in four places. The `task` tool result (written at
 //! spawn) lists each one in `details.progress` and, for a background spawn,
-//! says `details.async.state: "running"`. An `async-result` note settles it:
-//! `details.jobs[]` names the job (`type: "task"`) and its `<task-result>`
-//! envelope carries the status. Its conversation is an ordinary omp session
-//! file at `<parent session path without .jsonl>/<id>.jsonl`, whose header
-//! names the parent in `parentSession`. omp persists no progress beyond the
-//! spawn, so the newest tool intent comes from that file's tail, which also
-//! settles a subagent whose `async-result` a `hub wait` consumed.
+//! says `details.async.state: "running"`. An `async-result` note or a `wait`
+//! tool result (`details.jobs[]` with `type: "task"` and a terminal `status`)
+//! settles it. Its conversation is an ordinary omp session file at
+//! `<parent session path without .jsonl>/<id>.jsonl`, whose header names the
+//! parent in `parentSession`. omp persists no progress beyond the spawn, so
+//! the newest tool intent comes from that file's tail, which also settles a
+//! subagent when neither `async-result` nor `wait` settled it in the parent.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -270,6 +270,60 @@ struct Job {
     duration_ms: Option<u64>,
 }
 
+#[derive(Deserialize)]
+struct WaitJob {
+    #[serde(alias = "jobId")]
+    id: String,
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(rename = "durationMs", default)]
+    duration_ms: Option<u64>,
+    #[serde(rename = "settledAtMs", default)]
+    settled_at_ms: Option<u64>,
+    #[serde(rename = "agentUrlId", default)]
+    agent_url_id: Option<String>,
+    #[serde(rename = "resultText", default)]
+    result_text: Option<String>,
+    #[serde(rename = "errorText", default)]
+    error_text: Option<String>,
+}
+
+/// Terminal status of a `task` job reported inside an omp `wait` tool result;
+/// `None` while the job is still pending or running.
+fn wait_job_status(job: &WaitJob) -> Option<TranscriptSubagentStatus> {
+    let raw = job.status.as_deref()?;
+    if matches!(raw, "" | "pending" | "running") {
+        return None;
+    }
+    let envelope_status = |text: Option<&str>| -> Option<TranscriptSubagentStatus> {
+        let trimmed = text?.trim_start();
+        if !trimmed.starts_with("<task-result ") {
+            return None;
+        }
+        let first_tag = trimmed.find('>').map(|end| &trimmed[..=end])?;
+        normalize::task_result_status(first_tag, &job.id).or_else(|| {
+            job.agent_url_id
+                .as_deref()
+                .and_then(|url_id| normalize::task_result_status(first_tag, url_id))
+        })
+    };
+    Some(match raw {
+        "completed" => TranscriptSubagentStatus::Completed,
+        "cancelled" | "aborted" => TranscriptSubagentStatus::Aborted,
+        failed if failed.starts_with("failed") || failed.ends_with("failed") => {
+            match envelope_status(job.error_text.as_deref()) {
+                Some(TranscriptSubagentStatus::Aborted) => TranscriptSubagentStatus::Aborted,
+                _ => TranscriptSubagentStatus::Failed,
+            }
+        }
+        _ => envelope_status(job.result_text.as_deref())
+            .or_else(|| envelope_status(job.error_text.as_deref()))
+            .unwrap_or(TranscriptSubagentStatus::Unknown),
+    })
+}
+
 struct Spawn {
     subagent: TranscriptSubagent,
     /// Branch position of the `task` result that spawned it.
@@ -356,6 +410,46 @@ impl View<'_> {
                         }
                         let status = normalize::task_result_status(&text, &job.job_id)
                             .unwrap_or(TranscriptSubagentStatus::Unknown);
+                        settle(&mut spawn.subagent, status, at_ms);
+                        if let Some(duration) = job.duration_ms {
+                            spawn.subagent.duration_ms = Some(duration);
+                        }
+                    }
+                }
+                Kind::WaitResult => {
+                    if !spawns
+                        .iter()
+                        .any(|spawn| spawn.subagent.status == TranscriptSubagentStatus::Running)
+                    {
+                        continue;
+                    }
+                    let Some(line) = self.parse::<ResultLine>(record)? else {
+                        continue;
+                    };
+                    let jobs = line
+                        .message
+                        .details
+                        .as_ref()
+                        .and_then(|details| details.get("jobs"))
+                        .and_then(|jobs| Vec::<WaitJob>::deserialize(jobs).ok())
+                        .unwrap_or_default();
+                    let fallback_ms =
+                        normalize::ts_ms(line.message.timestamp, line.timestamp.as_deref());
+                    for job in jobs
+                        .iter()
+                        .filter(|job| job.kind.as_deref() == Some("task"))
+                    {
+                        let Some(status) = wait_job_status(job) else {
+                            continue;
+                        };
+                        let Some(&slot) = by_id.get(&job.id) else {
+                            continue;
+                        };
+                        let spawn = &mut spawns[slot];
+                        if spawn.subagent.status != TranscriptSubagentStatus::Running {
+                            continue;
+                        }
+                        let at_ms = job.settled_at_ms.unwrap_or(fallback_ms);
                         settle(&mut spawn.subagent, status, at_ms);
                         if let Some(duration) = job.duration_ms {
                             spawn.subagent.duration_ms = Some(duration);

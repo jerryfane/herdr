@@ -42,6 +42,10 @@ pub(super) enum Kind {
     TodoResult,
     /// A `task` tool result: the subagents a call spawned.
     TaskResult,
+    /// A `wait` tool result whose `details.jobs` settles at least one `task`
+    /// subagent. Polling-only `wait` results stay `ToolResult` so paging never
+    /// re-parses them.
+    WaitResult,
     /// A `custom_message` shown to the user.
     Note,
     /// An `async-result` note: shown like any note, and it settles the
@@ -72,6 +76,7 @@ impl Kind {
             self,
             Kind::ToolResult
                 | Kind::TaskResult
+                | Kind::WaitResult
                 | Kind::Hidden
                 | Kind::ResetBoundary
                 | Kind::SessionExit
@@ -195,6 +200,52 @@ fn suggestion_id(body: &[u8]) -> Option<Box<str>> {
     let head = serde_json::from_slice::<SuggestionHead>(body).ok()?;
     let id = head.details.or(head.data)?.id?;
     (!id.is_empty()).then(|| id.as_ref().into())
+}
+
+#[derive(Deserialize)]
+struct WaitHead<'a> {
+    #[serde(borrow, default)]
+    message: Option<WaitMessageHead<'a>>,
+}
+
+#[derive(Deserialize)]
+struct WaitMessageHead<'a> {
+    #[serde(borrow, default)]
+    details: Option<WaitDetailsHead<'a>>,
+}
+
+#[derive(Deserialize)]
+struct WaitDetailsHead<'a> {
+    #[serde(borrow, default)]
+    jobs: Option<Vec<WaitJobHead<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct WaitJobHead<'a> {
+    #[serde(rename = "type", borrow, default)]
+    kind: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    status: Option<Cow<'a, str>>,
+}
+
+/// True when a `wait` tool result's `details.jobs` reports at least one
+/// settled (`status` other than `pending`/`running`) `task` subagent.
+fn wait_settles_task(body: &[u8]) -> bool {
+    let Ok(head) = serde_json::from_slice::<WaitHead>(body) else {
+        return false;
+    };
+    head.message
+        .and_then(|message| message.details)
+        .and_then(|details| details.jobs)
+        .is_some_and(|jobs| {
+            jobs.iter().any(|job| {
+                job.kind.as_deref() == Some("task")
+                    && matches!(
+                        job.status.as_deref(),
+                        Some(status) if !matches!(status, "" | "pending" | "running")
+                    )
+            })
+        })
 }
 
 impl SessionIndex {
@@ -366,6 +417,7 @@ impl SessionIndex {
                         match message.and_then(|m| m.tool_name.as_deref()) {
                             Some("todo") => Kind::TodoResult,
                             Some("task") => Kind::TaskResult,
+                            Some("wait") if wait_settles_task(body) => Kind::WaitResult,
                             _ => Kind::ToolResult,
                         }
                     }
@@ -412,7 +464,7 @@ impl SessionIndex {
             }
             _ => Kind::Hidden,
         };
-        let failed = matches!(kind, Kind::ToolResult | Kind::TaskResult)
+        let failed = matches!(kind, Kind::ToolResult | Kind::TaskResult | Kind::WaitResult)
             && head
                 .message
                 .as_ref()
