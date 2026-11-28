@@ -889,7 +889,8 @@ fn poll_once_into_cache(
             let mut rejected = 0usize;
             let presentation = presentation
                 .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
             let prefixed = snapshot
                 .agents
                 .into_iter()
@@ -929,7 +930,6 @@ fn poll_once_into_cache(
                 PeerCacheEntry::reachable_observed(prefixed, Instant::now(), snapshot.observation),
                 poll_started,
             );
-            drop(presentation);
             reachability
         }
         Err(err) => {
@@ -6679,6 +6679,78 @@ mod federation_tests {
         }
 
         manager.join_all();
+        peer_srv.shutdown();
+    }
+
+    #[test]
+    fn poll_holding_stale_presentation_cannot_revert_renamed_peer_labels() {
+        let peer_srv = SeededPeer::spawn("builder");
+        let cache = Arc::new(Mutex::new(FederationStore::default()));
+        let running = Arc::new(AtomicBool::new(true));
+        let peer_stop = Arc::new(AtomicBool::new(false));
+        let token = std::fs::read_to_string(&peer_srv.token_path)
+            .expect("read token")
+            .trim()
+            .to_owned();
+        let client = tcp_client(peer_srv.addr, Some(&token));
+
+        // Reconcile has already updated the store's authoritative presentation
+        // to "After" while an in-flight poll still holds a stale handle
+        // presentation ("Before").
+        cache.lock().expect("cache lock").update_peer_presentation(
+            "home",
+            Some("prof-home"),
+            "After",
+        );
+        let stale_presentation = Arc::new(RwLock::new(PeerPresentation {
+            profile_id: Some("prof-home".into()),
+            label: "Before".into(),
+        }));
+        let mut tracker = ReachabilityTracker::default();
+        let reachability = poll_once_into_cache(
+            &client,
+            "home",
+            None,
+            None,
+            &stale_presentation,
+            &cache,
+            &mut tracker,
+            &running,
+            &peer_stop,
+        );
+        assert_eq!(reachability, Reachability::Reachable);
+
+        let mut ws_refresh = WorkspaceRefresh::default();
+        refresh_workspaces_into_cache(
+            &client,
+            "home",
+            &stale_presentation,
+            &cache,
+            &mut ws_refresh,
+            Instant::now(),
+            &running,
+            &peer_stop,
+        );
+
+        let store = cache.lock().expect("cache lock");
+        assert_eq!(
+            store.peer_labels().get("home").map(String::as_str),
+            Some("After")
+        );
+        let entry = store.peer("home").expect("peer cached");
+        assert_eq!(entry.agents.len(), 1);
+        assert_eq!(entry.agents[0].machine_label.as_deref(), Some("After"));
+        assert_eq!(
+            entry.agents[0].machine_profile_id.as_deref(),
+            Some("prof-home")
+        );
+        assert!(!entry.workspaces.is_empty());
+        assert_eq!(entry.workspaces[0].machine_label.as_deref(), Some("After"));
+        assert_eq!(
+            entry.workspaces[0].machine_profile_id.as_deref(),
+            Some("prof-home")
+        );
+        drop(store);
         peer_srv.shutdown();
     }
 

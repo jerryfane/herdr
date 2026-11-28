@@ -10,7 +10,7 @@
 //! emits `exited` when the runtime is gone. On exit it dispatches
 //! `PaneStreamClose` to release the viewer.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -308,11 +308,13 @@ fn skip_to_keyframe(behind: bool, backlog: u64) -> bool {
 pub(super) fn serve_watched(
     stream: &mut ApiStream,
     request_id: String,
-    params: PaneStreamParams,
+    mut params: PaneStreamParams,
     api_tx: &ApiRequestSender,
     running: &Arc<AtomicBool>,
     watch: Option<StreamWatch<'_>>,
 ) -> std::io::Result<()> {
+    static NEXT_ATTACHMENT_ID: AtomicU64 = AtomicU64::new(1);
+    let attachment_id = NEXT_ATTACHMENT_ID.fetch_add(1, Ordering::Relaxed);
     let pane_id = params.pane_id.clone();
     // Capture the viewer id from the OPEN params before they are moved into the
     // open request, so the synthesized close can drop exactly this viewer's width
@@ -321,6 +323,7 @@ pub(super) fn serve_watched(
     let viewer_id = params.viewer_id.clone();
     let max_frame_bytes = clamp_max_frame_bytes(params.max_frame_bytes);
     let history_lines = keyframe_history_lines(&params);
+    params.stream_attachment_id = Some(attachment_id);
 
     // Validate + attach + publish the ring on the app loop.
     let open_response = dispatch_to_app_with_timeout(
@@ -335,16 +338,17 @@ pub(super) fn serve_watched(
     // The open request has been *sent* to the app queue. Even if we timed out
     // waiting for its reply, the app may still process it later and attach a
     // viewer/ring. So on EVERY exit path — including a failed or timed-out open —
-    // dispatch a matching close. Both messages travel the same FIFO channel, so
-    // a late open is always followed by this close and cannot leak an attach. On
-    // a genuine synchronous failure (e.g. pane_not_found) no ring was created and
-    // the close is a harmless no-op.
+    // dispatch a matching close carrying the same `attachment_id`. Both
+    // messages travel the same FIFO channel, so a late open is always followed
+    // by this close releasing the exact attached terminal, while a synchronous
+    // open failure leaves no attachment record and the close is a true no-op.
     let result = if api_response_outcome(&open_response) == "ok" {
         let mut writer = FrameWriter::new(stream, running);
         let result = serve_attached(
             &mut writer,
             &request_id,
             &pane_id,
+            attachment_id,
             max_frame_bytes,
             history_lines,
             running,
@@ -357,20 +361,24 @@ pub(super) fn serve_watched(
     } else {
         write_text_line_allow_disconnect(stream, &open_response)
     };
-    dispatch_close(&pane_id, viewer_id, api_tx);
+    dispatch_close(&pane_id, viewer_id, attachment_id, api_tx);
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_attached(
     writer: &mut FrameWriter<'_>,
     request_id: &str,
     pane_id: &str,
+    attachment_id: u64,
     max_frame_bytes: usize,
     history_lines: usize,
     running: &Arc<AtomicBool>,
     mut watch: Option<StreamWatch<'_>>,
 ) -> std::io::Result<()> {
-    let Some(ring) = output_registry::lookup(pane_id) else {
+    let Some(ring) = output_registry::lookup_attachment(attachment_id)
+        .or_else(|| output_registry::lookup(pane_id))
+    else {
         // The ring vanished between attach and lookup (pane closed). Report it
         // rather than silently hanging.
         return writer
@@ -572,7 +580,12 @@ fn emit_watched<T: serde::Serialize>(
     writer.write_json(value)
 }
 
-fn dispatch_close(pane_id: &str, viewer_id: Option<String>, api_tx: &ApiRequestSender) {
+fn dispatch_close(
+    pane_id: &str,
+    viewer_id: Option<String>,
+    attachment_id: u64,
+    api_tx: &ApiRequestSender,
+) {
     let _response = dispatch_to_app_with_timeout(
         Request {
             id: format!("pane.stream.close:{pane_id}"),
@@ -585,6 +598,7 @@ fn dispatch_close(pane_id: &str, viewer_id: Option<String>, api_tx: &ApiRequestS
                 scrollback_lines: None,
                 // Threaded from the open so the close drops this viewer's lease.
                 viewer_id,
+                stream_attachment_id: Some(attachment_id),
             }),
         },
         api_tx,
@@ -930,6 +944,7 @@ mod tests {
             max_frame_bytes: None,
             scrollback_lines,
             viewer_id: None,
+            stream_attachment_id: None,
         };
         assert_eq!(keyframe_history_lines(&params(true, None)), 0);
         assert_eq!(keyframe_history_lines(&params(true, Some(400))), 400);

@@ -257,6 +257,10 @@ pub enum RemotePaneEvent {
 #[derive(Debug, Default)]
 pub struct FederationStore {
     peers: HashMap<String, PeerCacheEntry>,
+    /// Peer presentations kept independently of cached agents/workspaces so
+    /// configured, labeled peers still resolve their display label before a
+    /// successful poll or when their cached roster is empty.
+    presentations: HashMap<String, crate::api::federation_manager::PeerPresentation>,
     /// Bumped by every write that can change a remote agent's status, label,
     /// presence or reachability, so the app loop re-reads the store only after
     /// one (see [`Self::revision`]).
@@ -338,6 +342,17 @@ impl FederationStore {
         entry.completions.retain(|pane_id, known| {
             known.accepted_at > poll_started || agents.iter().any(|agent| agent.pane_id == *pane_id)
         });
+        // Stamp from the store's authoritative presentation under this lock so
+        // an in-flight poll that read an older handle presentation before a
+        // reconcile rename can never revert cached agent labels.
+        if let Some(presentation) = self.presentations.get(&alias) {
+            for agent in &mut entry.agents {
+                agent
+                    .machine_profile_id
+                    .clone_from(&presentation.profile_id);
+                agent.machine_label = Some(presentation.label.clone());
+            }
+        }
         self.peers.insert(alias, entry);
         self.touch();
     }
@@ -589,7 +604,18 @@ impl FederationStore {
     /// Replace a peer's cached workspaces (already alias-qualified). A no-op
     /// for an alias with no entry: the agent poll creates the entry first, and
     /// an evicted alias must not reappear.
-    pub fn set_peer_workspaces(&mut self, alias: &str, workspaces: Vec<WorkspaceInfo>) {
+    pub fn set_peer_workspaces(&mut self, alias: &str, mut workspaces: Vec<WorkspaceInfo>) {
+        // Stamp from the store's authoritative presentation under this lock so
+        // an in-flight workspace poll holding an older presentation cannot
+        // revert cached workspace labels after a rename.
+        if let Some(presentation) = self.presentations.get(alias) {
+            for workspace in &mut workspaces {
+                workspace
+                    .machine_profile_id
+                    .clone_from(&presentation.profile_id);
+                workspace.machine_label = Some(presentation.label.clone());
+            }
+        }
         if let Some(entry) = self.peers.get_mut(alias) {
             entry.workspaces = workspaces;
         }
@@ -626,9 +652,18 @@ impl FederationStore {
         self.changed.notify_one();
     }
 
-    /// Update mutable saved-profile presentation on cached agents without
-    /// disturbing transport generation, reachability, status, or last-seen time.
+    /// Update mutable saved-profile presentation on the store and on any cached
+    /// agents/workspaces without disturbing transport generation, reachability,
+    /// status, or last-seen time. Recorded even before a peer has a cached
+    /// roster entry so labeled peers resolve their display label immediately.
     pub fn update_peer_presentation(&mut self, alias: &str, profile_id: Option<&str>, label: &str) {
+        self.presentations.insert(
+            alias.to_owned(),
+            crate::api::federation_manager::PeerPresentation {
+                profile_id: profile_id.map(str::to_owned),
+                label: label.to_owned(),
+            },
+        );
         let Some(entry) = self.peers.get_mut(alias) else {
             return;
         };
@@ -640,6 +675,48 @@ impl FederationStore {
             workspace.machine_profile_id = profile_id.map(str::to_owned);
             workspace.machine_label = Some(label.to_owned());
         }
+    }
+
+    /// Keep only presentations for currently configured peer aliases.
+    pub fn retain_peer_presentations(&mut self, aliases: &HashSet<&str>) {
+        self.presentations
+            .retain(|alias, _| aliases.contains(alias.as_str()));
+    }
+
+    /// Display label of each federated machine by routing alias, resolved from
+    /// its peer presentation independently of cached agents or workspaces.
+    /// Falls back to cached agents/workspaces for peers populated directly in
+    /// the store without a presentation. A machine whose label is only its
+    /// alias has none.
+    pub fn peer_labels(&self) -> HashMap<String, String> {
+        let mut labels = HashMap::new();
+        for (alias, presentation) in &self.presentations {
+            let label = presentation.label.trim();
+            if !label.is_empty() && label != alias {
+                labels.insert(alias.clone(), label.to_owned());
+            }
+        }
+        for (alias, entry) in &self.peers {
+            if self.presentations.contains_key(alias) {
+                continue;
+            }
+            if let Some(label) = entry
+                .agents
+                .iter()
+                .filter_map(|agent| agent.machine_label.as_deref())
+                .chain(
+                    entry
+                        .workspaces
+                        .iter()
+                        .filter_map(|workspace| workspace.machine_label.as_deref()),
+                )
+                .map(str::trim)
+                .find(|label| !label.is_empty() && *label != alias)
+            {
+                labels.insert(alias.clone(), label.to_owned());
+            }
+        }
+        labels
     }
 
     /// Mark a peer's reachability without disturbing its last-known agents.
@@ -682,6 +759,7 @@ impl FederationStore {
     /// manager's `reconcile` when a peer is dropped or re-pointed, so a removed
     /// peer's last-known agents never linger past the reload.
     pub fn remove_peer(&mut self, alias: &str) {
+        self.presentations.remove(alias);
         if self.peers.remove(alias).is_some() {
             self.touch();
         }
@@ -2017,5 +2095,68 @@ mod tests {
         (working.turn_epoch, working.turn) = (Some(4), Some(2));
         assert!(store.relay_status("home", &mut working, reset_at));
         assert_eq!((working.turn_epoch, working.turn), (Some(4), Some(2)));
+    }
+
+    #[test]
+    fn stale_poll_cannot_revert_peer_rename_in_agents_or_workspaces() {
+        let mut store = FederationStore::default();
+        let t0 = Instant::now();
+
+        // Initial presentation and cached snapshot under "Old Box".
+        store.update_peer_presentation("home", Some("prof-1"), "Old Box");
+        let mut initial_agent = agent(AgentStatus::Idle, "home/p1");
+        initial_agent.machine_profile_id = Some("prof-1".into());
+        initial_agent.machine_label = Some("Old Box".into());
+        store.set_polled_peer(
+            "home",
+            PeerCacheEntry::reachable(vec![initial_agent], t0),
+            t0,
+        );
+        let mut initial_ws = workspace("home/w1", 1, AgentStatus::Idle);
+        initial_ws.machine_profile_id = Some("prof-1".into());
+        initial_ws.machine_label = Some("Old Box".into());
+        store.set_peer_workspaces("home", vec![initial_ws]);
+
+        // An in-flight poll prepared agents & workspaces stamped with the old
+        // presentation before reconcile renamed the peer to "New Box".
+        let mut stale_agent = agent(AgentStatus::Working, "home/p1");
+        stale_agent.machine_profile_id = Some("prof-1".into());
+        stale_agent.machine_label = Some("Old Box".into());
+        let mut stale_ws = workspace("home/w1", 1, AgentStatus::Working);
+        stale_ws.machine_profile_id = Some("prof-1".into());
+        stale_ws.machine_label = Some("Old Box".into());
+
+        // Reconcile renames the peer in the store before the in-flight poll publishes.
+        store.update_peer_presentation("home", Some("prof-1"), "New Box");
+        assert_eq!(
+            store.peer_labels().get("home").map(String::as_str),
+            Some("New Box")
+        );
+
+        // Now the stale poll publishes its old-labeled agents and workspaces.
+        store.set_polled_peer("home", PeerCacheEntry::reachable(vec![stale_agent], t0), t0);
+        store.set_peer_workspaces("home", vec![stale_ws]);
+
+        // Both Gram (`peer_labels`) and the cached roster/workspaces must keep "New Box".
+        assert_eq!(
+            store.peer_labels().get("home").map(String::as_str),
+            Some("New Box")
+        );
+        let entry = store.peer("home").expect("peer cached");
+        assert_eq!(entry.agents.len(), 1);
+        assert_eq!(entry.agents[0].machine_label.as_deref(), Some("New Box"));
+        assert_eq!(
+            entry.agents[0].machine_profile_id.as_deref(),
+            Some("prof-1")
+        );
+        assert_eq!(entry.workspaces.len(), 1);
+        assert_eq!(
+            entry.workspaces[0].machine_label.as_deref(),
+            Some("New Box")
+        );
+        assert_eq!(
+            entry.workspaces[0].machine_profile_id.as_deref(),
+            Some("prof-1")
+        );
     }
 }

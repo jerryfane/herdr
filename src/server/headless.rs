@@ -188,6 +188,41 @@ enum AltScreenReadConflict {
     Defer,
 }
 
+/// Target per-queue read positions snapshotted when an armed `when_idle`
+/// Topics switch became due. While any queue's monotonic read position is
+/// behind its target (and the queue is non-empty), that switch waits so queued
+/// input beyond one bounded batch moves the pane's input mark first; new
+/// arrivals after the snapshot do not starve it.
+#[derive(Clone, Copy, Debug)]
+struct TopicsSwitchBacklogFence {
+    armed_at: Instant,
+    internal_target: u64,
+    api_target: u64,
+    server_target: u64,
+}
+
+#[derive(Default)]
+pub(super) struct TopicsSwitchBacklogFences {
+    internal_read: u64,
+    api_read: u64,
+    server_read: u64,
+    by_terminal: HashMap<crate::terminal::TerminalId, TopicsSwitchBacklogFence>,
+}
+
+impl TopicsSwitchBacklogFences {
+    pub(super) fn note_internal_read(&mut self) {
+        self.internal_read = self.internal_read.saturating_add(1);
+    }
+
+    pub(super) fn note_api_read(&mut self) {
+        self.api_read = self.api_read.saturating_add(1);
+    }
+
+    pub(super) fn note_server_read(&mut self) {
+        self.server_read = self.server_read.saturating_add(1);
+    }
+}
+
 /// The headless server — runs the herdr event loop without a real terminal.
 pub struct HeadlessServer {
     app: app::App,
@@ -264,6 +299,9 @@ pub struct HeadlessServer {
     server_event_rx: mpsc::Receiver<ServerEvent>,
     /// Sender for server events (cloned for each client thread).
     server_event_tx: mpsc::Sender<ServerEvent>,
+    /// Per-queue monotonic read positions and per-terminal backlog fences for
+    /// armed `when_idle` Topics switches.
+    topics_switch_fences: TopicsSwitchBacklogFences,
 }
 
 #[cfg(windows)]
@@ -421,6 +459,7 @@ impl HeadlessServer {
             server_stop,
             server_event_rx,
             server_event_tx,
+            topics_switch_fences: TopicsSwitchBacklogFences::default(),
         })
     }
 
@@ -556,9 +595,10 @@ impl HeadlessServer {
             }
 
             // After the API, client-input and server-event drains: input already
-            // queued this tick reaches the PTY (and moves its input mark) before an
-            // armed `when_idle` Topics switch decides it saw none.
-            if self.app.apply_due_topics_switches(Instant::now()) {
+            // queued before the deadline reaches the PTY (and moves its input mark)
+            // before an armed `when_idle` Topics switch decides it saw none, even
+            // when a burst spans multiple bounded batches.
+            if self.step_due_topics_switches(Instant::now()) {
                 needs_render = true;
                 needs_full_render = true;
             }
@@ -683,6 +723,13 @@ impl HeadlessServer {
                     _ = self.app.render_notify.notified() => LoopEvent::RenderRequested,
                 }
             };
+
+            match &event {
+                LoopEvent::Internal(_) => self.topics_switch_fences.note_internal_read(),
+                LoopEvent::Api(_) => self.topics_switch_fences.note_api_read(),
+                LoopEvent::ServerEvent(_) => self.topics_switch_fences.note_server_read(),
+                LoopEvent::Timer | LoopEvent::RenderRequested => {}
+            }
 
             if self.should_quit.load(Ordering::Acquire) || self.host_shutdown_requested() {
                 match event {
@@ -1177,14 +1224,62 @@ impl HeadlessServer {
             let Ok(ev) = self.server_event_rx.try_recv() else {
                 break;
             };
+            self.topics_switch_fences.note_server_read();
             changed |= self.handle_server_event_with_render_impact(ev) == RenderImpact::Full;
         }
         changed
     }
 
+    /// Apply due `when_idle` Topics switches once every event already queued
+    /// when each switch became due has been handled, keeping event batches
+    /// bounded and preventing post-deadline arrivals from starving the switch.
+    fn step_due_topics_switches(&mut self, now: Instant) -> bool {
+        let due = self.app.due_topics_switches(now);
+        if due.is_empty() {
+            self.topics_switch_fences.by_terminal.clear();
+            return false;
+        }
+        self.topics_switch_fences
+            .by_terminal
+            .retain(|terminal_id, fence| {
+                due.iter()
+                    .any(|(due_id, armed_at)| due_id == terminal_id && *armed_at == fence.armed_at)
+            });
+        let internal_pos = self.topics_switch_fences.internal_read;
+        let api_pos = self.topics_switch_fences.api_read;
+        let server_pos = self.topics_switch_fences.server_read;
+        let internal_len = self.app.event_rx.len() as u64;
+        let api_len = self.app.api_rx.len() as u64;
+        let server_len = self.server_event_rx.len() as u64;
+        let mut ready = HashSet::new();
+        for (terminal_id, armed_at) in due {
+            let fence = self
+                .topics_switch_fences
+                .by_terminal
+                .entry(terminal_id.clone())
+                .or_insert_with(|| TopicsSwitchBacklogFence {
+                    armed_at,
+                    internal_target: internal_pos.saturating_add(internal_len),
+                    api_target: api_pos.saturating_add(api_len),
+                    server_target: server_pos.saturating_add(server_len),
+                });
+            let internal_clear = internal_pos >= fence.internal_target || internal_len == 0;
+            let api_clear = api_pos >= fence.api_target || api_len == 0;
+            let server_clear = server_pos >= fence.server_target || server_len == 0;
+            if internal_clear && api_clear && server_clear {
+                ready.insert(terminal_id);
+            }
+        }
+        for terminal_id in &ready {
+            self.topics_switch_fences.by_terminal.remove(terminal_id);
+        }
+        self.app.apply_due_topics_switches_for(now, &ready)
+    }
+
     async fn reject_late_client_connections(&mut self) {
         self.server_event_rx.close();
         while let Some(event) = self.server_event_rx.recv().await {
+            self.topics_switch_fences.note_server_read();
             if let ServerEvent::ClientConnected { writer, .. }
             | ServerEvent::ClientShellConnected { writer, .. } = event
             {
@@ -3031,6 +3126,7 @@ impl HeadlessServer {
             let Ok(msg) = self.app.api_rx.try_recv() else {
                 break;
             };
+            self.topics_switch_fences.note_api_read();
             changed |= self.handle_api_request_with_shutdown_check(msg);
         }
         changed
@@ -3041,6 +3137,7 @@ impl HeadlessServer {
             let Ok(msg) = self.app.api_rx.try_recv() else {
                 break;
             };
+            self.topics_switch_fences.note_api_read();
             self.handle_api_request_with_shutdown_check(msg);
         }
     }

@@ -943,34 +943,42 @@ impl App {
             self.reconcile_pty_lease_size(ws_idx, pane_id, &terminal_id, now, true);
         } else {
             // Release only this viewer's lease.
-            self.state.remove_pty_width_lease(&terminal_id, &viewer);
-            if self
-                .state
-                .pty_width_leases
-                .get(&terminal_id)
-                .is_some_and(|viewers| !viewers.is_empty())
-            {
-                // Other viewers remain: apply the widest remaining immediately. A
-                // narrow viewer releasing must NOT shrink a pane a wider viewer
-                // still holds (the arbiter keeps the widest).
-                self.reconcile_pty_lease_size(ws_idx, pane_id, &terminal_id, now, true);
-            } else {
-                // No lease remains: apply the caller's requested size once as the
-                // parting handoff and report it. No lock persists, so the TUI
-                // reclaims the layout width via the render gate on the next frame
-                // (this is not an orphan pin). Clear any pending shrink first.
-                self.state.pty_pending_shrinks.remove(&terminal_id);
-                if let Some(runtime) = self.state.runtime_for_pane_in_workspace(
-                    &self.terminal_runtimes,
-                    ws_idx,
-                    pane_id,
-                ) {
-                    runtime.resize(
-                        params.rows,
-                        params.cols,
-                        params.cell_width_px.unwrap_or(0),
-                        params.cell_height_px.unwrap_or(0),
-                    );
+            let released_lease = self.state.remove_pty_width_lease(&terminal_id, &viewer);
+            // A stream-gated viewer (such as a guest) with neither an open
+            // stream nor a lease to release must not trigger a parting resize
+            // or disrupt another viewer's debounced shrink.
+            let skip_parting = params.require_stream
+                && !released_lease
+                && !self.state.has_stream_viewer(&terminal_id, &viewer);
+            if !skip_parting {
+                if self
+                    .state
+                    .pty_width_leases
+                    .get(&terminal_id)
+                    .is_some_and(|viewers| !viewers.is_empty())
+                {
+                    // Other viewers remain: apply the widest remaining immediately. A
+                    // narrow viewer releasing must NOT shrink a pane a wider viewer
+                    // still holds (the arbiter keeps the widest).
+                    self.reconcile_pty_lease_size(ws_idx, pane_id, &terminal_id, now, true);
+                } else {
+                    // No lease remains: apply the caller's requested size once as the
+                    // parting handoff and report it. No lock persists, so the TUI
+                    // reclaims the layout width via the render gate on the next frame
+                    // (this is not an orphan pin). Clear any pending shrink first.
+                    self.state.pty_pending_shrinks.remove(&terminal_id);
+                    if let Some(runtime) = self.state.runtime_for_pane_in_workspace(
+                        &self.terminal_runtimes,
+                        ws_idx,
+                        pane_id,
+                    ) {
+                        runtime.resize(
+                            params.rows,
+                            params.cols,
+                            params.cell_width_px.unwrap_or(0),
+                            params.cell_height_px.unwrap_or(0),
+                        );
+                    }
                 }
             }
         }
@@ -1012,6 +1020,9 @@ impl App {
         let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };
+        let Some(terminal_id) = self.state.terminal_id_for_pane(ws_idx, pane_id) else {
+            return pane_not_found(id, &public_pane_id);
+        };
         let Some(runtime) =
             self.state
                 .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
@@ -1020,16 +1031,25 @@ impl App {
         };
         let ring = runtime.attach_output_stream(crate::pane::OUTPUT_RING_CAPACITY_BYTES);
         crate::api::output_registry::register(&params.pane_id, &ring);
+        if let Some(attachment_id) = params.stream_attachment_id {
+            crate::api::output_registry::register_attachment(attachment_id, &ring);
+            self.state.pty_stream_attachments.insert(
+                attachment_id,
+                crate::app::state::PtyStreamAttachment {
+                    pane_id_key: params.pane_id.clone(),
+                    terminal_id: terminal_id.clone(),
+                    ring: std::sync::Arc::downgrade(&ring),
+                    viewer_id: params.viewer_id.clone(),
+                },
+            );
+        }
         // No width-lease state is created at open: a lease is only minted by
         // `pane.set_pty_size`. The viewer's identity (`params.viewer_id`) is
         // carried through to the matching close (see the stream server), which is
         // where the lease liveness tie is honoured by dropping that viewer's lease
         // once its last stream closes (#137).
         if let Some(viewer_id) = params.viewer_id.as_deref() {
-            if let Some(terminal_id) = self.state.terminal_id_for_pane(ws_idx, pane_id) {
-                self.state
-                    .open_stream_viewer(&params.pane_id, viewer_id, terminal_id);
-            }
+            self.state.open_stream_viewer(terminal_id, viewer_id);
         }
         encode_success(id, ResponseResult::Ok {})
     }
@@ -1037,19 +1057,65 @@ impl App {
     /// Internal close for `pane.stream`: detaches one viewer and, once the last
     /// leaves, unpublishes the ring (which also stops the read hot-path tap).
     /// When the close carries a `viewer_id` (threaded from the open, #137) and
-    /// is that viewer's last open stream on the pane, it also drops the viewer's
-    /// width lease — the PRIMARY liveness signal — and re-runs the arbiter so the
-    /// pane shrinks (debounced) to the next-widest viewer, or the TUI reclaims
-    /// the layout width once the last lease is gone.
+    /// is that viewer's last open stream on the terminal, it also drops the
+    /// viewer's width lease — the PRIMARY liveness signal — and re-runs the
+    /// arbiter so the pane shrinks (debounced) to the next-widest viewer, or
+    /// the TUI reclaims the layout width once the last lease is gone.
     pub(super) fn handle_pane_stream_close(
         &mut self,
         id: String,
         params: PaneStreamParams,
     ) -> String {
-        let last_viewer_stream = params
-            .viewer_id
-            .as_deref()
-            .map(|viewer_id| self.state.close_stream_viewer(&params.pane_id, viewer_id));
+        if let Some(attachment_id) = params.stream_attachment_id {
+            crate::api::output_registry::unregister_attachment(attachment_id);
+            let Some(attachment) = self.state.pty_stream_attachments.remove(&attachment_id) else {
+                // Open never attached (e.g. pane_not_found), so close is a no-op
+                // and must never disturb another stream using the same spelling.
+                return encode_success(id, ResponseResult::Ok {});
+            };
+            let location = self
+                .state
+                .pane_location_for_terminal(&attachment.terminal_id);
+            let remaining = location
+                .and_then(|(ws_idx, pane_id)| {
+                    self.state.runtime_for_pane_in_workspace(
+                        &self.terminal_runtimes,
+                        ws_idx,
+                        pane_id,
+                    )
+                })
+                .or_else(|| self.terminal_runtimes.get(&attachment.terminal_id))
+                .map(|runtime| runtime.detach_output_stream());
+            if remaining.is_none_or(|count| count == 0) {
+                crate::api::output_registry::unregister_if_same(
+                    &attachment.pane_id_key,
+                    &attachment.ring,
+                );
+            }
+            if let Some(viewer_id) = attachment.viewer_id.as_deref() {
+                if self
+                    .state
+                    .close_stream_viewer(&attachment.terminal_id, viewer_id)
+                    && self
+                        .state
+                        .remove_pty_width_lease(&attachment.terminal_id, viewer_id)
+                {
+                    if let Some((ws_idx, pane_id)) = location {
+                        // A viewer leaving is a lease DROP: the shrink to the
+                        // next-widest viewer is debounced, not immediate.
+                        self.reconcile_pty_lease_size(
+                            ws_idx,
+                            pane_id,
+                            &attachment.terminal_id,
+                            std::time::Instant::now(),
+                            false,
+                        );
+                    }
+                }
+            }
+            return encode_success(id, ResponseResult::Ok {});
+        }
+
         match self.parse_pane_id(&params.pane_id) {
             Some((ws_idx, pane_id)) => {
                 let remaining = self
@@ -1061,11 +1127,11 @@ impl App {
                 if remaining.is_none_or(|count| count == 0) {
                     crate::api::output_registry::unregister(&params.pane_id);
                 }
-                if let (Some(viewer_id), Some(true)) =
-                    (params.viewer_id.as_deref(), last_viewer_stream)
-                {
+                if let Some(viewer_id) = params.viewer_id.as_deref() {
                     if let Some(terminal_id) = self.state.terminal_id_for_pane(ws_idx, pane_id) {
-                        if self.state.remove_pty_width_lease(&terminal_id, viewer_id) {
+                        if self.state.close_stream_viewer(&terminal_id, viewer_id)
+                            && self.state.remove_pty_width_lease(&terminal_id, viewer_id)
+                        {
                             // A viewer leaving is a lease DROP: the shrink to the
                             // next-widest viewer is debounced, not immediate.
                             self.reconcile_pty_lease_size(
@@ -3136,7 +3202,18 @@ mod tests {
             max_frame_bytes: None,
             scrollback_lines: None,
             viewer_id: viewer_id.map(str::to_string),
+            stream_attachment_id: None,
         }
+    }
+
+    fn stream_params_attached(
+        public_pane_id: &str,
+        viewer_id: Option<&str>,
+        attachment_id: u64,
+    ) -> PaneStreamParams {
+        let mut params = stream_params(public_pane_id, viewer_id);
+        params.stream_attachment_id = Some(attachment_id);
+        params
     }
 
     fn pty_size(app: &App, pane_id: PaneId) -> (u16, u16) {
@@ -3448,6 +3525,146 @@ mod tests {
         app.handle_pane_stream_close("close-a".into(), stream_params(&public_pane_id, Some("A")));
         assert!(!app.state.pty_geometry_externally_owned(&terminal_id));
         assert_eq!(app.state.effective_pty_size(&terminal_id), None);
+    }
+
+    #[tokio::test]
+    async fn pty_stream_viewers_shares_count_across_pane_id_spellings() {
+        let (mut app, public_pane_id, _rx) = app_with_send_key_runtime(64);
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.terminal_id_for_pane(0, pane_id).unwrap();
+        let alt_spelling = format!("p_{}", pane_id.raw());
+        assert_ne!(alt_spelling, public_pane_id);
+
+        // Viewer A opens two concurrent streams on the SAME pane under two
+        // different pane-id spellings, and holds a width lease.
+        app.handle_pane_stream_open("open-1".into(), stream_params(&public_pane_id, Some("A")));
+        app.handle_pane_stream_open("open-2".into(), stream_params(&alt_spelling, Some("A")));
+        app.handle_pane_set_pty_size(
+            "lease-a".into(),
+            set_pty_params(&public_pane_id, 130, 42, true, Some("A")),
+        );
+        assert!(app.state.pty_geometry_externally_owned(&terminal_id));
+
+        // Closing the stream under the first spelling must NOT drop the lease
+        // while the second spelling's stream still watches the same terminal.
+        app.handle_pane_stream_close("close-1".into(), stream_params(&public_pane_id, Some("A")));
+        assert!(app.state.has_stream_viewer(&terminal_id, "A"));
+        assert!(app.state.pty_geometry_externally_owned(&terminal_id));
+
+        // Closing the second stream drops the viewer's last stream and its lease.
+        app.handle_pane_stream_close("close-2".into(), stream_params(&alt_spelling, Some("A")));
+        assert!(!app.state.has_stream_viewer(&terminal_id, "A"));
+        assert!(!app.state.pty_geometry_externally_owned(&terminal_id));
+    }
+
+    #[tokio::test]
+    async fn pty_stream_close_after_workspace_reorder_releases_original_terminal() {
+        let (mut app, _pane_a_public, _rx_a) = app_with_send_key_runtime(64);
+        let mut ws_b = crate::workspace::Workspace::test_new("ws-b");
+        let pane_b = ws_b.tabs[0].root_pane;
+        let (runtime_b, _rx_b) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        ws_b.test_runtimes.insert(pane_b, runtime_b);
+        app.state.workspaces.push(ws_b);
+        app.state.ensure_test_terminals();
+
+        let pane_a = app.state.workspaces[0].tabs[0].root_pane;
+        let tid_a = app.state.terminal_id_for_pane(0, pane_a).unwrap();
+        let tid_b = app.state.terminal_id_for_pane(1, pane_b).unwrap();
+        assert_ne!(tid_a, tid_b);
+        assert_eq!(app.parse_pane_id("1-1"), Some((0, pane_a)));
+        assert_eq!(app.parse_pane_id("2-1"), Some((1, pane_b)));
+
+        // Viewer A opens a stream via ordinal `1-1` (terminal A) and acquires a lease on A.
+        app.handle_pane_stream_open(
+            "open-a".into(),
+            stream_params_attached("1-1", Some("A"), 101),
+        );
+        app.handle_pane_set_pty_size(
+            "lease-a".into(),
+            set_pty_params("1-1", 130, 40, true, Some("A")),
+        );
+        assert!(app.state.has_stream_viewer(&tid_a, "A"));
+        assert!(app.state.pty_geometry_externally_owned(&tid_a));
+
+        // Reorder workspaces so workspace B moves to index 0: ordinal `1-1` now resolves to B!
+        let ws_b_id = app.state.workspaces[1].id.clone();
+        let move_resp = app.handle_workspace_move(
+            "move-b".into(),
+            crate::api::schema::WorkspaceMoveParams {
+                workspace_id: ws_b_id,
+                insert_index: 0,
+            },
+        );
+        let _: SuccessResponse = serde_json::from_str(&move_resp).expect("workspace.move succeeds");
+        assert_eq!(app.parse_pane_id("1-1"), Some((0, pane_b)));
+        assert_eq!(app.parse_pane_id("2-1"), Some((1, pane_a)));
+
+        // Viewer A opens a second stream via ordinal `1-1` (now terminal B) and acquires a lease on B.
+        app.handle_pane_stream_open(
+            "open-b".into(),
+            stream_params_attached("1-1", Some("A"), 102),
+        );
+        app.handle_pane_set_pty_size(
+            "lease-b".into(),
+            set_pty_params("1-1", 140, 44, true, Some("A")),
+        );
+        assert!(app.state.has_stream_viewer(&tid_b, "A"));
+        assert!(app.state.pty_geometry_externally_owned(&tid_b));
+
+        // Closing the FIRST stream (opened when `1-1` meant A) must release A
+        // and leave B's viewer count, width lease, and live output ring intact.
+        app.handle_pane_stream_close(
+            "close-a".into(),
+            stream_params_attached("1-1", Some("A"), 101),
+        );
+        assert!(!app.state.has_stream_viewer(&tid_a, "A"));
+        assert!(!app.state.pty_geometry_externally_owned(&tid_a));
+        assert!(
+            app.state.has_stream_viewer(&tid_b, "A"),
+            "closing A's stream must not decrement B's viewer count"
+        );
+        assert!(
+            app.state.pty_geometry_externally_owned(&tid_b),
+            "closing A's stream must not release B's width lease"
+        );
+        assert!(
+            crate::api::output_registry::lookup_attachment(102).is_some(),
+            "B's attachment ring must remain live"
+        );
+        assert!(
+            crate::api::output_registry::lookup("1-1").is_some(),
+            "closing A's stream must not unpublish B's live ring under 1-1"
+        );
+
+        // Closing the second stream finally releases B.
+        app.handle_pane_stream_close(
+            "close-b".into(),
+            stream_params_attached("1-1", Some("A"), 102),
+        );
+        assert!(!app.state.has_stream_viewer(&tid_b, "A"));
+        assert!(!app.state.pty_geometry_externally_owned(&tid_b));
+        assert!(crate::api::output_registry::lookup_attachment(102).is_none());
+    }
+
+    #[tokio::test]
+    async fn require_stream_unlock_without_lease_or_stream_skips_parting_resize() {
+        let (mut app, public_pane_id, _rx) = app_with_send_key_runtime(64);
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let initial = pty_size(&app, pane_id);
+
+        let mut params = set_pty_params(&public_pane_id, 120, 40, false, Some("guest-1"));
+        params.require_stream = true;
+        let response = app.handle_pane_set_pty_size("guest-unlock".into(), params);
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        let ResponseResult::PanePtySize {
+            cols, rows, locked, ..
+        } = success.result
+        else {
+            panic!("expected pane pty size response");
+        };
+        assert_eq!((rows, cols), initial);
+        assert!(!locked);
+        assert_eq!(pty_size(&app, pane_id), initial);
     }
 
     #[tokio::test]

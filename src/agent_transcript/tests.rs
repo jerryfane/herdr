@@ -2278,7 +2278,7 @@ fn wait_tool_results_settle_subagents_without_child_files() {
         spawn_details(&[
             ("Done", "Complete me", None),
             ("Boom", "Fail me", None),
-            ("Cancel-2", "Cancel me", None),
+            ("Cancel", "Cancel me", None),
             ("StillGoing", "Keep running", None),
         ]),
     );
@@ -2300,12 +2300,13 @@ fn wait_tool_results_settle_subagents_without_child_files() {
         vec![
             ("Done".into(), TranscriptSubagentStatus::Running),
             ("Boom".into(), TranscriptSubagentStatus::Running),
-            ("Cancel-2".into(), TranscriptSubagentStatus::Running),
+            ("Cancel".into(), TranscriptSubagentStatus::Running),
             ("StillGoing".into(), TranscriptSubagentStatus::Running),
         ]
     );
 
-    // Terminal `wait` toolResult settles `Done`, `Boom`, and `Cancel-2` even though
+    // Terminal `wait` toolResult settles `Done`, `Boom`, and `Cancel` (whose wait
+    // job id collided as `Cancel-2` with `agentUrlId: "Cancel"`) even though
     // none of them has a child `.jsonl` file on disk.
     let settled_at = T0_MS + 99_500;
     session.result(
@@ -2361,9 +2362,9 @@ fn wait_tool_results_settle_subagents_without_child_files() {
     assert_eq!(find("Boom").finished_ms, Some(wait_ts));
     assert_eq!(find("Boom").duration_ms, Some(4_200));
 
-    assert_eq!(find("Cancel-2").status, TranscriptSubagentStatus::Aborted);
-    assert_eq!(find("Cancel-2").finished_ms, Some(wait_ts));
-    assert_eq!(find("Cancel-2").duration_ms, Some(2_100));
+    assert_eq!(find("Cancel").status, TranscriptSubagentStatus::Aborted);
+    assert_eq!(find("Cancel").finished_ms, Some(wait_ts));
+    assert_eq!(find("Cancel").duration_ms, Some(2_100));
 
     // A later user turn drops the three settled subagents and keeps only `StillGoing`,
     // then a subsequent `wait` settles `StillGoing` and leaves `subagents == None`.
@@ -2404,6 +2405,571 @@ fn wait_tool_results_settle_subagents_without_child_files() {
     assert_eq!(
         subagent_states(&session.newest()),
         vec![("Done".into(), TranscriptSubagentStatus::Running)]
+    );
+}
+
+fn nested_json_array(depth: usize) -> String {
+    let mut out = String::with_capacity(depth * 2 + 1);
+    for _ in 0..depth {
+        out.push('[');
+    }
+    out.push('0');
+    for _ in 0..depth {
+        out.push(']');
+    }
+    out
+}
+
+#[test]
+fn wait_settlement_skips_deeply_nested_opaque_payloads_and_isolates_malformed_rows() {
+    let mut session = Fixture::new("subagents-wait-lightweight");
+    session.user("Run background work");
+    session.assistant(
+        vec![
+            call("t1", "task", None, json!({"name": "Deep"})),
+            call("w1", "wait", None, json!({"timeout": 60})),
+        ],
+        "toolUse",
+    );
+    session.result(
+        "t1",
+        "task",
+        false,
+        spawn_details(&[
+            ("Deep", "Deeply nested payload", None),
+            ("Sibling", "Valid sibling next to malformed rows", None),
+        ]),
+    );
+
+    // Write a raw JSONL wait toolResult carrying a 135-level nested JSON array
+    // in `details.structured.data`, another in a job's `structured.data`, and
+    // incomplete/malformed sibling rows alongside valid task rows.
+    let deep = nested_json_array(135);
+    let parent_id = session.last.clone().unwrap();
+    session.next += 1;
+    let id = format!("e{}", session.next);
+    let ts_ms = session.ms(session.next);
+    let ts_iso = format!("2026-10-23T10:01:{:02}.000Z", session.next % 60);
+    let raw_line = format!(
+        r#"{{"type":"message","id":"{id}","parentId":"{parent_id}","timestamp":"{ts_iso}","message":{{"role":"toolResult","toolCallId":"w1","toolName":"wait","isError":false,"timestamp":{ts_ms},"content":{deep},"details":{{"structured":{{"data":{deep}}},"jobs":[null,42,{{"type":"bash","status":"completed"}},{{"id":123,"type":"task","status":"completed"}},{{"id":"Deep","type":"task","status":"completed","durationMs":1234,"structured":{{"data":{deep}}}}},{{"id":"BrokenSibling","type":999,"status":["bad"]}},{{"id":"Sibling","type":"task","status":"failed","durationMs":"not-a-number","errorText":"<task-result id=\"Sibling\" status=\"cancelled\"></task-result>"}}]}}}}}}"#
+    );
+    {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&session.path)
+            .unwrap();
+        writeln!(file, "{raw_line}").unwrap();
+    }
+    session.last = Some(id);
+
+    let page = session.newest();
+    let list = page.subagents.as_ref().unwrap();
+    let find = |name: &str| list.iter().find(|s| s.id == name).unwrap();
+    assert_eq!(find("Deep").status, TranscriptSubagentStatus::Completed);
+    assert_eq!(find("Deep").duration_ms, Some(1234));
+    assert_eq!(find("Sibling").status, TranscriptSubagentStatus::Aborted);
+}
+
+#[test]
+fn wait_settlement_matches_agent_url_id_over_job_id_and_falls_back_only_when_absent() {
+    let mut session = Fixture::new("subagents-wait-agent-url-id");
+    session.user("Collide ids");
+    session.assistant(
+        vec![
+            call("t1", "task", None, json!({"name": "bg_1"})),
+            call("w1", "wait", None, json!({})),
+            call("w2", "wait", None, json!({})),
+            call("w3", "wait", None, json!({})),
+        ],
+        "toolUse",
+    );
+    session.result(
+        "t1",
+        "task",
+        false,
+        spawn_details(&[
+            ("bg_1", "Real bg_1", None),
+            ("bg_1-2", "Unrelated bg_1-2", None),
+            ("bg_2", "Fallback bg_2", None),
+            ("bg_3-2", "Unrelated bg_3-2", None),
+        ]),
+    );
+
+    // Wrong-match & missing-match case: OMP produced `id: "bg_1-2", agentUrlId: "bg_1"`.
+    // Must settle `bg_1` and leave unrelated `bg_1-2` Running.
+    session.result(
+        "w1",
+        "wait",
+        false,
+        json!({
+            "jobs": [{
+                "id": "bg_1-2",
+                "agentUrlId": "bg_1",
+                "type": "task",
+                "status": "completed",
+                "durationMs": 500
+            }]
+        }),
+    );
+    assert_eq!(
+        subagent_states(&session.newest()),
+        vec![
+            ("bg_1-2".into(), TranscriptSubagentStatus::Running),
+            ("bg_2".into(), TranscriptSubagentStatus::Running),
+            ("bg_3-2".into(), TranscriptSubagentStatus::Running),
+            ("bg_1".into(), TranscriptSubagentStatus::Completed),
+        ]
+    );
+
+    // Absent-target with `agentUrlId` present: `bg_3` was never spawned, `bg_3-2` is
+    // running. Because `agentUrlId` is present, must NOT fall back to `id: "bg_3-2"`.
+    session.result(
+        "w2",
+        "wait",
+        false,
+        json!({
+            "jobs": [{
+                "id": "bg_3-2",
+                "agentUrlId": "bg_3",
+                "type": "task",
+                "status": "completed",
+                "durationMs": 600
+            }]
+        }),
+    );
+    let page = session.newest();
+    let list = page.subagents.as_ref().unwrap();
+    assert_eq!(
+        list.iter().find(|s| s.id == "bg_3-2").unwrap().status,
+        TranscriptSubagentStatus::Running,
+        "must not fall back to job.id when agentUrlId is present"
+    );
+
+    // Fallback when `agentUrlId` is absent: matches `job.id`.
+    session.result(
+        "w3",
+        "wait",
+        false,
+        json!({
+            "jobs": [{
+                "id": "bg_2",
+                "type": "task",
+                "status": "completed",
+                "durationMs": 700
+            }]
+        }),
+    );
+    let page = session.newest();
+    let list = page.subagents.as_ref().unwrap();
+    assert_eq!(
+        list.iter().find(|s| s.id == "bg_2").unwrap().status,
+        TranscriptSubagentStatus::Completed
+    );
+    assert_eq!(
+        list.iter().find(|s| s.id == "bg_1-2").unwrap().status,
+        TranscriptSubagentStatus::Running
+    );
+}
+
+#[test]
+fn wait_settlement_present_invalid_agent_url_id_never_falls_back_to_job_id() {
+    let mut session = Fixture::new("subagents-wait-invalid-agent-url-id");
+    session.user("Invalid agentUrlId must not settle colliding job.id");
+    session.assistant(
+        vec![
+            call("t1", "task", None, json!({"name": "bg_1"})),
+            call("w1", "wait", None, json!({})),
+        ],
+        "toolUse",
+    );
+    session.result(
+        "t1",
+        "task",
+        false,
+        spawn_details(&[
+            ("bg_1-2", "Unrelated live bg_1-2", None),
+            ("bg_2-2", "Unrelated live bg_2-2", None),
+            ("bg_3-2", "Unrelated live bg_3-2", None),
+            ("bg_4-2", "Unrelated live bg_4-2", None),
+            ("bg_5-2", "Unrelated live bg_5-2", None),
+            ("bg_6-2", "Unrelated live bg_6-2", None),
+        ]),
+    );
+
+    session.result(
+        "w1",
+        "wait",
+        false,
+        json!({
+            "jobs": [
+                {"id": "bg_1-2", "agentUrlId": 123, "type": "task", "status": "completed"},
+                {"id": "bg_2-2", "agentUrlId": null, "type": "task", "status": "completed"},
+                {"id": "bg_3-2", "agentUrlId": true, "type": "task", "status": "completed"},
+                {"id": "bg_4-2", "agentUrlId": {}, "type": "task", "status": "completed"},
+                {"id": "bg_5-2", "agentUrlId": [], "type": "task", "status": "completed"},
+                {"id": "bg_6-2", "agentUrlId": "", "type": "task", "status": "completed"}
+            ]
+        }),
+    );
+
+    let page = session.newest();
+    let list = page.subagents.as_ref().unwrap();
+    for id in ["bg_1-2", "bg_2-2", "bg_3-2", "bg_4-2", "bg_5-2", "bg_6-2"] {
+        assert_eq!(
+            list.iter().find(|s| s.id == id).unwrap().status,
+            TranscriptSubagentStatus::Running,
+            "present invalid agentUrlId must not fall back to job.id for {id}"
+        );
+    }
+    let mut idx = super::index::SessionIndex::new(&session.path);
+    let _ = idx.refresh().unwrap();
+    assert!(
+        idx.records
+            .iter()
+            .all(|rec| rec.kind != super::index::Kind::WaitResult),
+        "wait result with only invalid agentUrlId rows must not be classified as Kind::WaitResult"
+    );
+}
+
+#[test]
+fn wait_settlement_survives_1e400_in_malformed_siblings_and_structured_data() {
+    let mut session = Fixture::new("subagents-wait-1e400");
+    session.user("Survive out-of-range f64 numbers");
+    session.assistant(
+        vec![
+            call("t1", "task", None, json!({"name": "Good"})),
+            call("w1", "wait", None, json!({})),
+        ],
+        "toolUse",
+    );
+    session.result(
+        "t1",
+        "task",
+        false,
+        spawn_details(&[
+            ("Good", "Valid completed sibling", None),
+            ("KeepRunning", "Must stay running", None),
+        ]),
+    );
+
+    let parent_id = session.last.clone().unwrap();
+    session.next += 1;
+    let id = format!("e{}", session.next);
+    let ts_ms = session.ms(session.next);
+    let ts_iso = format!("2026-10-23T10:01:{:02}.000Z", session.next % 60);
+    let raw_line = format!(
+        r#"{{"type":"message","id":"{id}","parentId":"{parent_id}","timestamp":"{ts_iso}","message":{{"role":"toolResult","toolCallId":"w1","toolName":"wait","isError":false,"timestamp":{ts_ms},"content":[1e400],"details":{{"structured":{{"data":[1e400,-1e400]}},"jobs":[{{"id":"KeepRunning","type":"task","status":1e400}},{{"id":1e400,"type":"task","status":"completed"}},{{"id":"KeepRunning","agentUrlId":1e400,"type":"task","status":"completed"}},{{"id":"Good","type":"task","status":"completed","elapsedMs":1e400,"durationMs":1e400,"settledAtMs":1e400,"structured":{{"data":1e400}}}}]}}}}}}"#
+    );
+    {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&session.path)
+            .unwrap();
+        writeln!(file, "{raw_line}").unwrap();
+    }
+    session.last = Some(id);
+
+    let mut idx = super::index::SessionIndex::new(&session.path);
+    let _ = idx.refresh().unwrap();
+    assert!(
+        idx.records
+            .iter()
+            .any(|rec| rec.kind == super::index::Kind::WaitResult),
+        "valid sibling must still classify line as Kind::WaitResult despite 1e400"
+    );
+
+    let page = session.newest();
+    let list = page.subagents.as_ref().unwrap();
+    assert_eq!(
+        list.iter().find(|s| s.id == "Good").unwrap().status,
+        TranscriptSubagentStatus::Completed
+    );
+    assert_eq!(
+        list.iter().find(|s| s.id == "KeepRunning").unwrap().status,
+        TranscriptSubagentStatus::Running
+    );
+}
+
+#[test]
+fn wait_settlement_survives_lone_surrogate_in_either_row_order() {
+    for (order_label, sibling_first) in [
+        ("surrogate-before-valid", false),
+        ("valid-before-surrogate", true),
+    ] {
+        let mut session = Fixture::new(&format!("subagents-wait-surrogate-{order_label}"));
+        session.user("Survive escaped lone UTF-16 surrogates from JSON.stringify");
+        session.assistant(
+            vec![
+                call("t1", "task", None, json!({"name": "Good"})),
+                call("w1", "wait", None, json!({})),
+            ],
+            "toolUse",
+        );
+        session.result(
+            "t1",
+            "task",
+            false,
+            spawn_details(&[
+                ("Good", "Valid completed sibling", None),
+                ("KeepRunning", "Must stay running", None),
+            ]),
+        );
+
+        let valid_row = r#"{"id":"Good","type":"task","status":"completed","durationMs":250}"#;
+        let surrogate_rows = [
+            // Escaped lone surrogate in resultText, errorText, status, and unknown key
+            r#"{"id":"KeepRunning","type":"task","status":"\ud800","resultText":"prefix \ud800 suffix","errorText":"\udfff","\ud800":"ignored"}"#,
+            // Escaped lone surrogate in agentUrlId must stay invalid and NEVER fall back to job.id
+            r#"{"id":"KeepRunning","agentUrlId":"\ud800","type":"task","status":"completed","resultText":"\ud800"}"#,
+            // Escaped lone surrogate in id
+            r#"{"id":"\ud800","type":"task","status":"completed"}"#,
+        ]
+        .join(",");
+        let jobs_json = if sibling_first {
+            format!("{valid_row},{surrogate_rows}")
+        } else {
+            format!("{surrogate_rows},{valid_row}")
+        };
+
+        let parent_id = session.last.clone().unwrap();
+        session.next += 1;
+        let id = format!("e{}", session.next);
+        let ts_ms = session.ms(session.next);
+        let ts_iso = format!("2026-10-23T10:01:{:02}.000Z", session.next % 60);
+        let raw_line = format!(
+            r#"{{"type":"message","id":"{id}","parentId":"{parent_id}","timestamp":"{ts_iso}","message":{{"role":"toolResult","toolCallId":"w1","toolName":"wait","isError":false,"timestamp":{ts_ms},"content":[],"details":{{"jobs":[{jobs_json}]}}}}}}"#
+        );
+        {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&session.path)
+                .unwrap();
+            writeln!(file, "{raw_line}").unwrap();
+        }
+        session.last = Some(id);
+
+        let mut idx = super::index::SessionIndex::new(&session.path);
+        let _ = idx.refresh().unwrap();
+        assert!(
+            idx.records
+                .iter()
+                .any(|rec| rec.kind == super::index::Kind::WaitResult),
+            "{order_label}: valid sibling must classify line as Kind::WaitResult"
+        );
+
+        let page = session.newest();
+        let list = page.subagents.as_ref().unwrap();
+        assert_eq!(
+            list.iter().find(|s| s.id == "Good").unwrap().status,
+            TranscriptSubagentStatus::Completed,
+            "{order_label}: valid sibling must still settle"
+        );
+        assert_eq!(
+            list.iter().find(|s| s.id == "KeepRunning").unwrap().status,
+            TranscriptSubagentStatus::Running,
+            "{order_label}: lone surrogate agentUrlId/status must never settle KeepRunning"
+        );
+    }
+}
+
+#[test]
+fn wait_settlement_lightweight_decode_property_fuzz_300_seeded_cases() {
+    struct SplitMix64(u64);
+    impl SplitMix64 {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn pick(&mut self, bound: usize) -> usize {
+            (self.next() as usize) % bound
+        }
+    }
+
+    let start = std::time::Instant::now();
+    let mut rng = SplitMix64(0x0054_7548_2026_u64);
+    const BASES: &[&str] = &["bg_1", "bg_2", "bg_3"];
+
+    for case in 0..300 {
+        let mut session = Fixture::new(&format!("wait-decode-fuzz-{case}"));
+        session.user("Fuzz wait settlement");
+        let mut spawned_ids: Vec<(&str, &str, Option<&str>)> = Vec::new();
+        let mut expected: std::collections::HashMap<String, TranscriptSubagentStatus> =
+            std::collections::HashMap::new();
+        for &base in BASES {
+            spawned_ids.push((base, "work", None));
+            expected.insert(base.to_owned(), TranscriptSubagentStatus::Running);
+            if rng.pick(2) == 0 {
+                let suffixed: &'static str = match base {
+                    "bg_1" => "bg_1-2",
+                    "bg_2" => "bg_2-2",
+                    _ => "bg_3-2",
+                };
+                spawned_ids.push((suffixed, "unrelated", None));
+                expected.insert(suffixed.to_owned(), TranscriptSubagentStatus::Running);
+            }
+        }
+        session.assistant(
+            vec![
+                call("t1", "task", None, json!({"name": "batch"})),
+                call("w1", "wait", None, json!({})),
+            ],
+            "toolUse",
+        );
+        session.result("t1", "task", false, spawn_details(&spawned_ids));
+
+        let mut job_fragments = Vec::new();
+        let mut expected_has_terminal_task = false;
+        let row_count = 1 + rng.pick(8);
+        for _ in 0..row_count {
+            match rng.pick(6) {
+                // Malformed non-object, 1e400 field, lone surrogate, or incomplete row
+                0 => {
+                    let bad = match rng.pick(11) {
+                        0 => "null",
+                        1 => "123",
+                        2 => r#""stray""#,
+                        3 => "[]",
+                        4 => r#"{"type":"bash","status":"completed"}"#,
+                        5 => r#"{"id":42,"type":true,"status":null}"#,
+                        6 => r#"{"id":"bg_1","type":"task","status":1e400}"#,
+                        7 => r#"{"id":1e400,"type":"task","status":"completed"}"#,
+                        8 => {
+                            r#"{"id":"bg_1","type":"task","status":"\ud800","resultText":"bad \ud800"}"#
+                        }
+                        9 => r#"{"\ud800":1,"id":"\udfff","type":"task","status":"completed"}"#,
+                        _ => "1e400",
+                    };
+                    job_fragments.push(bad.to_owned());
+                }
+                // Valid task row with colliding `id` and `agentUrlId` + optional deep opaque payload + 1e400
+                1 | 2 => {
+                    let base = BASES[rng.pick(BASES.len())];
+                    let job_id = format!("{base}-2");
+                    let use_url_id = rng.pick(3) != 0;
+                    let (raw_status, want) = match rng.pick(3) {
+                        0 => ("completed", TranscriptSubagentStatus::Completed),
+                        1 => ("failed", TranscriptSubagentStatus::Failed),
+                        _ => ("cancelled", TranscriptSubagentStatus::Aborted),
+                    };
+                    let depth = if rng.pick(3) == 0 {
+                        130 + rng.pick(25)
+                    } else {
+                        rng.pick(8)
+                    };
+                    let opaque = nested_json_array(depth);
+                    let url_field = if use_url_id {
+                        format!(r#","agentUrlId":"{base}""#)
+                    } else {
+                        String::new()
+                    };
+                    let extra_huge = if rng.pick(3) == 0 {
+                        r#","elapsedMs":1e400"#
+                    } else {
+                        ""
+                    };
+                    job_fragments.push(format!(
+                        r#"{{"id":"{job_id}"{url_field},"type":"task","status":"{raw_status}","durationMs":100{extra_huge},"structured":{{"data":{opaque}}}}}"#
+                    ));
+                    expected_has_terminal_task = true;
+                    let target = if use_url_id { base } else { job_id.as_str() };
+                    if let Some(status) = expected.get_mut(target) {
+                        if *status == TranscriptSubagentStatus::Running {
+                            *status = want;
+                        }
+                    }
+                }
+                // Running task row or bash row — must not settle
+                3 => {
+                    let base = BASES[rng.pick(BASES.len())];
+                    if rng.pick(2) == 0 {
+                        job_fragments.push(format!(
+                            r#"{{"id":"{base}","type":"task","status":"running"}}"#
+                        ));
+                    } else {
+                        job_fragments.push(format!(
+                            r#"{{"id":"{base}","type":"bash","status":"completed"}}"#
+                        ));
+                    }
+                }
+                // Present non-string / empty / lone-surrogate agentUrlId colliding with live `bg_1-2` — must never fall back
+                4 => {
+                    let invalid_url = match rng.pick(7) {
+                        0 => "123",
+                        1 => "null",
+                        2 => "true",
+                        3 => "{}",
+                        4 => "1e400",
+                        5 => r#""\ud800""#,
+                        _ => r#""""#,
+                    };
+                    job_fragments.push(format!(
+                        r#"{{"id":"bg_1-2","agentUrlId":{invalid_url},"type":"task","status":"completed"}}"#
+                    ));
+                }
+                // Unknown string agentUrlId colliding with live `bg_1-2` — valid terminal task row (so index classifies), must never fall back
+                _ => {
+                    expected_has_terminal_task = true;
+                    job_fragments.push(
+                        r#"{"id":"bg_1-2","agentUrlId":"bg_missing","type":"task","status":"completed"}"#
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+
+        let top_depth = if rng.pick(3) == 0 { 132 } else { 2 };
+        let top_opaque = nested_json_array(top_depth);
+        let top_huge = if rng.pick(2) == 0 { "1e400" } else { "0" };
+        let parent_id = session.last.clone().unwrap();
+        session.next += 1;
+        let id = format!("e{}", session.next);
+        let ts_ms = session.ms(session.next);
+        let ts_iso = format!("2026-10-23T10:02:{:02}.000Z", session.next % 60);
+        let jobs_json = job_fragments.join(",");
+        let raw_line = format!(
+            r#"{{"type":"message","id":"{id}","parentId":"{parent_id}","timestamp":"{ts_iso}","message":{{"role":"toolResult","toolCallId":"w1","toolName":"wait","isError":false,"timestamp":{ts_ms},"content":{top_opaque},"details":{{"structured":{{"data":{top_opaque},"huge":{top_huge}}},"jobs":[{jobs_json}]}}}}}}"#
+        );
+        {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&session.path)
+                .unwrap();
+            writeln!(file, "{raw_line}").unwrap();
+        }
+        session.last = Some(id);
+
+        // Assert index classification agrees 100% with settlement extraction!
+        let mut idx = super::index::SessionIndex::new(&session.path);
+        let _ = idx.refresh().unwrap();
+        let indexed_as_wait = idx
+            .records
+            .iter()
+            .any(|rec| rec.kind == super::index::Kind::WaitResult);
+        assert_eq!(
+            indexed_as_wait, expected_has_terminal_task,
+            "case {case} index/settlement classification mismatch: {raw_line}"
+        );
+
+        let actual: std::collections::HashMap<String, TranscriptSubagentStatus> = session
+            .newest()
+            .subagents
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| (s.id, s.status))
+            .collect();
+        assert_eq!(actual, expected, "case {case} mismatch: {raw_line}");
+    }
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(15),
+        "300 seeded cases exceeded bounded runtime: {:?}",
+        start.elapsed()
     );
 }
 

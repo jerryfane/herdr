@@ -1094,24 +1094,42 @@ impl FederationPeerManager {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        // 4. Update display-only presentation in place, or spawn a poll thread
-        //    for every newly desired outbound alias.
+        // 4. Update display-only presentation on running handles first, then
+        //    sync configured peer presentations and restamp cached entries
+        //    under the store lock, and spawn poll threads for newly desired
+        //    outbound aliases. Any in-flight poll that read an older handle
+        //    presentation before this write either lands before the store lock
+        //    (and is restamped here) or lands after it (and is stamped from
+        //    `FederationStore::presentations` under the same store lock).
         for (alias, peer) in &desired_out {
             if let Some(handle) = handles.get(*alias) {
                 let presentation = PeerPresentation::from_peer(peer);
                 *handle
                     .presentation
                     .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = presentation.clone();
-                self.store
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .update_peer_presentation(
-                        alias,
-                        presentation.profile_id.as_deref(),
-                        &presentation.label,
-                    );
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = presentation;
                 debug!(alias = %alias, "federation peer route unchanged; presentation updated");
+            }
+        }
+        {
+            let desired_aliases: std::collections::HashSet<&str> =
+                desired.iter().map(|peer| peer.alias.as_str()).collect();
+            let mut store = self
+                .store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            store.retain_peer_presentations(&desired_aliases);
+            for peer in desired {
+                let presentation = PeerPresentation::from_peer(peer);
+                store.update_peer_presentation(
+                    &peer.alias,
+                    presentation.profile_id.as_deref(),
+                    &presentation.label,
+                );
+            }
+        }
+        for (alias, peer) in &desired_out {
+            if handles.contains_key(*alias) {
                 continue;
             }
             if let Some(handle) = self.spawn_peer_poll((*peer).clone(), grants_for(peer, policies))

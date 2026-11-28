@@ -740,6 +740,7 @@ impl HeadlessServer {
             let Ok(ev) = self.app.event_rx.try_recv() else {
                 break;
             };
+            self.topics_switch_fences.note_internal_read();
             had_event = true;
             changed |= self.handle_internal_event_with_forwarding(ev);
         }

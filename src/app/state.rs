@@ -840,6 +840,17 @@ pub(crate) const PTY_LEASE_TTL_MAX_MS: u64 = 86_400_000;
 /// SIGWINCH thrash as viewers come and go. Grows always apply immediately.
 pub(crate) const PTY_SHRINK_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// One active `pane.stream` attachment recorded at open time so close always
+/// releases the exact terminal, output ring, and viewer attached at open even
+/// if the pane's ordinal spelling (e.g. `1-1`) was rebound by `workspace.move`.
+#[derive(Clone)]
+pub(crate) struct PtyStreamAttachment {
+    pub(crate) pane_id_key: String,
+    pub(crate) terminal_id: crate::terminal::TerminalId,
+    pub(crate) ring: std::sync::Weak<crate::pane::OutputRing>,
+    pub(crate) viewer_id: Option<ViewerId>,
+}
+
 pub struct AppState {
     pub terminals:
         std::collections::HashMap<crate::terminal::TerminalId, crate::terminal::TerminalState>,
@@ -860,12 +871,19 @@ pub struct AppState {
     /// terminal; swept alongside lease TTL expiry off the render path.
     pub pty_pending_shrinks:
         std::collections::HashMap<crate::terminal::TerminalId, PtyPendingShrink>,
-    /// Open `pane.stream`s that carry a viewer id, keyed by the pane id each was
-    /// opened with and its viewer: the terminal it attached to and how many
-    /// such streams are open. A viewer's lease drops when its LAST stream
-    /// closes, so an overlapping reconnect does not drop it.
-    pub(crate) pty_stream_viewers:
-        std::collections::HashMap<(String, ViewerId), (crate::terminal::TerminalId, usize)>,
+    /// Open `pane.stream`s that carry a viewer id, keyed by the resolved
+    /// terminal id then viewer: how many such streams are open. Keying by
+    /// terminal id ensures concurrent streams opened under different pane-id
+    /// spellings (`p_3`, `<ws>:p<n>`, aliases) share one count, so a viewer's
+    /// lease drops only when its LAST stream on that terminal closes.
+    pub(crate) pty_stream_viewers: std::collections::HashMap<
+        crate::terminal::TerminalId,
+        std::collections::HashMap<ViewerId, usize>,
+    >,
+    /// Active `pane.stream` attachments keyed by the stream server's minted
+    /// attachment id so close releases the original terminal and ring instead
+    /// of re-resolving `pane_id`.
+    pub(crate) pty_stream_attachments: std::collections::HashMap<u64, PtyStreamAttachment>,
     pub(crate) pane_id_aliases: std::collections::HashMap<u32, PaneId>,
     pub(crate) public_pane_id_aliases: std::collections::HashMap<String, PaneId>,
     pub workspaces: Vec<Workspace>,
@@ -1092,32 +1110,41 @@ impl AppState {
         removed
     }
 
-    /// Count one more `pane.stream` open for `viewer` on `pane_id` (the id the
-    /// stream was opened with), attached to `terminal_id`.
+    /// Count one more `pane.stream` open for `viewer` on `terminal_id`.
     pub(crate) fn open_stream_viewer(
         &mut self,
-        pane_id: &str,
-        viewer: &str,
         terminal_id: crate::terminal::TerminalId,
+        viewer: &str,
     ) {
-        self.pty_stream_viewers
-            .entry((pane_id.to_string(), viewer.to_string()))
-            .or_insert((terminal_id, 0))
-            .1 += 1;
+        *self
+            .pty_stream_viewers
+            .entry(terminal_id)
+            .or_default()
+            .entry(viewer.to_string())
+            .or_insert(0) += 1;
     }
 
-    /// Count one `pane.stream` closed for `viewer` on `pane_id`. Returns true
-    /// when it was the viewer's last stream there (or none was counted).
-    pub(crate) fn close_stream_viewer(&mut self, pane_id: &str, viewer: &str) -> bool {
-        let key = (pane_id.to_string(), viewer.to_string());
-        let Some((_, open)) = self.pty_stream_viewers.get_mut(&key) else {
+    /// Count one `pane.stream` closed for `viewer` on `terminal_id`. Returns
+    /// true when it was the viewer's last stream there (or none was counted).
+    pub(crate) fn close_stream_viewer(
+        &mut self,
+        terminal_id: &crate::terminal::TerminalId,
+        viewer: &str,
+    ) -> bool {
+        let Some(viewers) = self.pty_stream_viewers.get_mut(terminal_id) else {
+            return true;
+        };
+        let Some(open) = viewers.get_mut(viewer) else {
             return true;
         };
         *open -= 1;
         if *open > 0 {
             return false;
         }
-        self.pty_stream_viewers.remove(&key);
+        viewers.remove(viewer);
+        if viewers.is_empty() {
+            self.pty_stream_viewers.remove(terminal_id);
+        }
         true
     }
 
@@ -1128,10 +1155,28 @@ impl AppState {
         viewer: &str,
     ) -> bool {
         self.pty_stream_viewers
-            .iter()
-            .any(|((_, open_viewer), (open_terminal, _))| {
-                open_viewer == viewer && open_terminal == terminal_id
-            })
+            .get(terminal_id)
+            .and_then(|viewers| viewers.get(viewer))
+            .is_some_and(|&open| open > 0)
+    }
+
+    /// Locate the `(workspace, pane)` currently hosting `terminal_id`, if any.
+    pub(crate) fn pane_location_for_terminal(
+        &self,
+        terminal_id: &crate::terminal::TerminalId,
+    ) -> Option<(usize, PaneId)> {
+        for (ws_idx, ws) in self.workspaces.iter().enumerate() {
+            for tab in &ws.tabs {
+                for pane_id in tab.layout.pane_ids() {
+                    if let Some(pane) = ws.pane_state(pane_id) {
+                        if pane.attached_terminal_id == *terminal_id {
+                            return Some((ws_idx, pane_id));
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// The width arbiter: among a terminal's non-expired leases, return the
@@ -1282,6 +1327,7 @@ impl AppState {
             direct_attach_resize_locks: std::collections::HashSet::new(),
             pty_width_leases: std::collections::HashMap::new(),
             pty_stream_viewers: std::collections::HashMap::new(),
+            pty_stream_attachments: std::collections::HashMap::new(),
             pty_pending_shrinks: std::collections::HashMap::new(),
             pane_id_aliases: std::collections::HashMap::new(),
             public_pane_id_aliases: std::collections::HashMap::new(),

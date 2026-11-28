@@ -202,50 +202,11 @@ fn suggestion_id(body: &[u8]) -> Option<Box<str>> {
     (!id.is_empty()).then(|| id.as_ref().into())
 }
 
-#[derive(Deserialize)]
-struct WaitHead<'a> {
-    #[serde(borrow, default)]
-    message: Option<WaitMessageHead<'a>>,
-}
-
-#[derive(Deserialize)]
-struct WaitMessageHead<'a> {
-    #[serde(borrow, default)]
-    details: Option<WaitDetailsHead<'a>>,
-}
-
-#[derive(Deserialize)]
-struct WaitDetailsHead<'a> {
-    #[serde(borrow, default)]
-    jobs: Option<Vec<WaitJobHead<'a>>>,
-}
-
-#[derive(Deserialize)]
-struct WaitJobHead<'a> {
-    #[serde(rename = "type", borrow, default)]
-    kind: Option<Cow<'a, str>>,
-    #[serde(borrow, default)]
-    status: Option<Cow<'a, str>>,
-}
-
 /// True when a `wait` tool result's `details.jobs` reports at least one
-/// settled (`status` other than `pending`/`running`) `task` subagent.
+/// settled (`status` other than `pending`/`running`) `task` subagent with a
+/// valid target id. Shares the streaming decoder with `subagents`.
 fn wait_settles_task(body: &[u8]) -> bool {
-    let Ok(head) = serde_json::from_slice::<WaitHead>(body) else {
-        return false;
-    };
-    head.message
-        .and_then(|message| message.details)
-        .and_then(|details| details.jobs)
-        .is_some_and(|jobs| {
-            jobs.iter().any(|job| {
-                job.kind.as_deref() == Some("task")
-                    && matches!(
-                        job.status.as_deref(),
-                        Some(status) if !matches!(status, "" | "pending" | "running")
-                    )
-            })
-        })
+    super::subagents::has_terminal_wait_job(body)
 }
 
 impl SessionIndex {

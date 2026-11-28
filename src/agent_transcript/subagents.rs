@@ -11,9 +11,11 @@
 //! the newest tool intent comes from that file's tail, which also settles a
 //! subagent when neither `async-result` nor `wait` settled it in the parent.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
@@ -270,29 +272,529 @@ struct Job {
     duration_ms: Option<u64>,
 }
 
-#[derive(Deserialize)]
+/// Presence-aware string field for `wait` job identity keys (`agentUrlId`,
+/// `id`, `jobId`). Distinguishes an absent key from a present-but-invalid one
+/// (empty string, `null`, number, bool, object, array) so a malformed
+/// `agentUrlId` never silently falls back to `id`.
+#[derive(Default)]
+enum FieldString {
+    #[default]
+    Missing,
+    Valid(String),
+    Invalid,
+}
+
+#[derive(Default)]
 struct WaitJob {
-    #[serde(alias = "jobId")]
-    id: String,
-    #[serde(rename = "type", default)]
+    id: FieldString,
+    job_id: FieldString,
+    agent_url_id: FieldString,
     kind: Option<String>,
-    #[serde(default)]
     status: Option<String>,
-    #[serde(rename = "durationMs", default)]
     duration_ms: Option<u64>,
-    #[serde(rename = "settledAtMs", default)]
     settled_at_ms: Option<u64>,
-    #[serde(rename = "agentUrlId", default)]
-    agent_url_id: Option<String>,
-    #[serde(rename = "resultText", default)]
     result_text: Option<String>,
-    #[serde(rename = "errorText", default)]
     error_text: Option<String>,
+}
+
+/// One valid terminal `task` job extracted from a `wait` tool result line.
+pub(super) struct SettledWaitJob {
+    pub(super) target_id: String,
+    pub(super) status: TranscriptSubagentStatus,
+    pub(super) duration_ms: Option<u64>,
+    pub(super) settled_at_ms: Option<u64>,
+}
+
+#[derive(Default)]
+struct WaitResultTimestamps {
+    line_timestamp: Option<String>,
+    message_timestamp: Option<u64>,
+}
+
+/// Iterative (non-recursive) RFC 8259 JSON scanner for `wait` toolResult lines.
+/// Skips arbitrary valid JSON values — including huge exponents like `1e400`
+/// (validated lexically without `f64` conversion) and deeply nested opaque
+/// payloads (explicit container stack, no recursion limit) — so malformed
+/// sibling rows or deep structured payloads never discard valid `task` jobs.
+struct JsonScanner<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonScanner<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.pos += 1;
+        }
+    }
+
+    fn consume_byte(&mut self, expected: u8) -> Result<(), ()> {
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
+    fn skip_literal(&mut self, literal: &[u8]) -> Result<(), ()> {
+        if self.bytes[self.pos..].starts_with(literal) {
+            self.pos += literal.len();
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
+    fn scan_string_span(&mut self) -> Result<(usize, usize, bool), ()> {
+        let start = self.pos;
+        self.consume_byte(b'"')?;
+        let mut has_escape = false;
+        loop {
+            let byte = *self.bytes.get(self.pos).ok_or(())?;
+            match byte {
+                b'"' => {
+                    self.pos += 1;
+                    return Ok((start, self.pos, has_escape));
+                }
+                b'\\' => {
+                    has_escape = true;
+                    self.pos += 1;
+                    let esc = *self.bytes.get(self.pos).ok_or(())?;
+                    match esc {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                            self.pos += 1;
+                        }
+                        b'u' => {
+                            self.pos += 1;
+                            for _ in 0..4 {
+                                if !self.bytes.get(self.pos).is_some_and(u8::is_ascii_hexdigit) {
+                                    return Err(());
+                                }
+                                self.pos += 1;
+                            }
+                        }
+                        _ => return Err(()),
+                    }
+                }
+                0x00..=0x1F => return Err(()),
+                _ => self.pos += 1,
+            }
+        }
+    }
+
+    /// Consume a lexically valid JSON string and try to decode it as Rust
+    /// UTF-8. Returns `Err(())` only for invalid JSON string syntax. Returns
+    /// `Ok(None)` when the string is lexically valid JSON (for example, an
+    /// escaped lone UTF-16 surrogate like `\ud800` produced by
+    /// `JSON.stringify`) that cannot be represented as a Rust `String`, so the
+    /// failure stays local to that field/key instead of aborting sibling rows.
+    fn read_decoded_string(&mut self) -> Result<Option<Cow<'a, str>>, ()> {
+        let (start, end, has_escape) = self.scan_string_span()?;
+        if !has_escape {
+            Ok(std::str::from_utf8(&self.bytes[start + 1..end - 1])
+                .ok()
+                .map(Cow::Borrowed))
+        } else {
+            Ok(serde_json::from_slice::<String>(&self.bytes[start..end])
+                .ok()
+                .map(Cow::Owned))
+        }
+    }
+
+    fn scan_number_span(&mut self) -> Result<(usize, usize), ()> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(()),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+                return Err(());
+            }
+            while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+                return Err(());
+            }
+            while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        Ok((start, self.pos))
+    }
+
+    fn skip_value(&mut self) -> Result<(), ()> {
+        enum Container {
+            Array,
+            Object,
+        }
+        let mut stack: Vec<Container> = Vec::new();
+        'value: loop {
+            self.skip_ws();
+            match self.peek().ok_or(())? {
+                b'{' => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.peek() == Some(b'}') {
+                        self.pos += 1;
+                    } else {
+                        self.scan_string_span()?;
+                        self.skip_ws();
+                        self.consume_byte(b':')?;
+                        stack.push(Container::Object);
+                        continue 'value;
+                    }
+                }
+                b'[' => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                    } else {
+                        stack.push(Container::Array);
+                        continue 'value;
+                    }
+                }
+                b'"' => {
+                    self.scan_string_span()?;
+                }
+                b't' => self.skip_literal(b"true")?,
+                b'f' => self.skip_literal(b"false")?,
+                b'n' => self.skip_literal(b"null")?,
+                b'-' | b'0'..=b'9' => {
+                    self.scan_number_span()?;
+                }
+                _ => return Err(()),
+            }
+
+            loop {
+                match stack.last() {
+                    None => return Ok(()),
+                    Some(Container::Array) => {
+                        self.skip_ws();
+                        match self.peek().ok_or(())? {
+                            b',' => {
+                                self.pos += 1;
+                                continue 'value;
+                            }
+                            b']' => {
+                                self.pos += 1;
+                                stack.pop();
+                            }
+                            _ => return Err(()),
+                        }
+                    }
+                    Some(Container::Object) => {
+                        self.skip_ws();
+                        match self.peek().ok_or(())? {
+                            b',' => {
+                                self.pos += 1;
+                                self.skip_ws();
+                                self.scan_string_span()?;
+                                self.skip_ws();
+                                self.consume_byte(b':')?;
+                                continue 'value;
+                            }
+                            b'}' => {
+                                self.pos += 1;
+                                stack.pop();
+                            }
+                            _ => return Err(()),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn read_lenient_string(&mut self) -> Result<Option<String>, ()> {
+        self.skip_ws();
+        if self.peek() == Some(b'"') {
+            Ok(self.read_decoded_string()?.map(Cow::into_owned))
+        } else {
+            self.skip_value()?;
+            Ok(None)
+        }
+    }
+
+    fn read_field_string(&mut self) -> Result<FieldString, ()> {
+        self.skip_ws();
+        if self.peek() == Some(b'"') {
+            match self.read_decoded_string()? {
+                Some(value) if !value.is_empty() => Ok(FieldString::Valid(value.into_owned())),
+                _ => Ok(FieldString::Invalid),
+            }
+        } else {
+            self.skip_value()?;
+            Ok(FieldString::Invalid)
+        }
+    }
+
+    fn read_lenient_u64(&mut self) -> Result<Option<u64>, ()> {
+        self.skip_ws();
+        if self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+            let (start, end) = self.scan_number_span()?;
+            let raw = &self.bytes[start..end];
+            let parsed = if raw.iter().all(u8::is_ascii_digit) {
+                std::str::from_utf8(raw)
+                    .ok()
+                    .and_then(|digits| digits.parse::<u64>().ok())
+            } else {
+                None
+            };
+            Ok(parsed)
+        } else {
+            self.skip_value()?;
+            Ok(None)
+        }
+    }
+
+    fn scan_object<F>(&mut self, mut on_field: F) -> Result<ControlFlow<()>, ()>
+    where
+        F: FnMut(&mut Self, &str) -> Result<ControlFlow<()>, ()>,
+    {
+        self.skip_ws();
+        self.consume_byte(b'{')?;
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(ControlFlow::Continue(()));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.read_decoded_string()?;
+            self.skip_ws();
+            self.consume_byte(b':')?;
+            match key {
+                Some(key) => {
+                    if on_field(self, key.as_ref())?.is_break() {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                }
+                None => {
+                    self.skip_value()?;
+                }
+            }
+            self.skip_ws();
+            match self.peek().ok_or(())? {
+                b',' => self.pos += 1,
+                b'}' => {
+                    self.pos += 1;
+                    return Ok(ControlFlow::Continue(()));
+                }
+                _ => return Err(()),
+            }
+        }
+    }
+
+    fn parse_wait_job_object(&mut self) -> Result<Option<SettledWaitJob>, ()> {
+        let mut job = WaitJob::default();
+        let _ = self.scan_object(|scanner, key| {
+            match key {
+                "id" => job.id = scanner.read_field_string()?,
+                "jobId" => job.job_id = scanner.read_field_string()?,
+                "type" => job.kind = scanner.read_lenient_string()?,
+                "status" => job.status = scanner.read_lenient_string()?,
+                "durationMs" => job.duration_ms = scanner.read_lenient_u64()?,
+                "settledAtMs" => job.settled_at_ms = scanner.read_lenient_u64()?,
+                "agentUrlId" => job.agent_url_id = scanner.read_field_string()?,
+                "resultText" => job.result_text = scanner.read_lenient_string()?,
+                "errorText" => job.error_text = scanner.read_lenient_string()?,
+                _ => scanner.skip_value()?,
+            }
+            Ok(ControlFlow::Continue(()))
+        })?;
+        if job.kind.as_deref() != Some("task") {
+            return Ok(None);
+        }
+        let Some(target_id) = wait_job_target_id(&job) else {
+            return Ok(None);
+        };
+        let Some(status) = wait_job_status(&job, target_id) else {
+            return Ok(None);
+        };
+        Ok(Some(SettledWaitJob {
+            target_id: target_id.to_owned(),
+            status,
+            duration_ms: job.duration_ms,
+            settled_at_ms: job.settled_at_ms,
+        }))
+    }
+}
+
+/// Shared streaming decoder for a `wait` toolResult JSONL line. Invokes
+/// `on_terminal_task` once per valid terminal `task` job in `message.details.jobs`.
+/// Returning `ControlFlow::Break(())` stops immediately on the first match.
+fn scan_wait_result_line<F>(body: &[u8], mut on_terminal_task: F) -> Option<WaitResultTimestamps>
+where
+    F: FnMut(SettledWaitJob) -> ControlFlow<()>,
+{
+    if std::str::from_utf8(body).is_err() {
+        return None;
+    }
+    let mut scanner = JsonScanner::new(body);
+    let mut timestamps = WaitResultTimestamps::default();
+    let flow = scanner
+        .scan_object(|scanner, key| match key {
+            "timestamp" => {
+                timestamps.line_timestamp = scanner.read_lenient_string()?;
+                Ok(ControlFlow::Continue(()))
+            }
+            "message" => {
+                scanner.skip_ws();
+                if scanner.peek() != Some(b'{') {
+                    scanner.skip_value()?;
+                    return Ok(ControlFlow::Continue(()));
+                }
+                scanner.scan_object(|scanner, msg_key| match msg_key {
+                    "timestamp" => {
+                        timestamps.message_timestamp = scanner.read_lenient_u64()?;
+                        Ok(ControlFlow::Continue(()))
+                    }
+                    "details" => {
+                        scanner.skip_ws();
+                        if scanner.peek() != Some(b'{') {
+                            scanner.skip_value()?;
+                            return Ok(ControlFlow::Continue(()));
+                        }
+                        scanner.scan_object(|scanner, details_key| match details_key {
+                            "jobs" => {
+                                scanner.skip_ws();
+                                if scanner.peek() != Some(b'[') {
+                                    scanner.skip_value()?;
+                                    return Ok(ControlFlow::Continue(()));
+                                }
+                                scanner.pos += 1;
+                                scanner.skip_ws();
+                                if scanner.peek() == Some(b']') {
+                                    scanner.pos += 1;
+                                    return Ok(ControlFlow::Continue(()));
+                                }
+                                loop {
+                                    scanner.skip_ws();
+                                    if scanner.peek() == Some(b'{') {
+                                        if let Some(settled) = scanner.parse_wait_job_object()? {
+                                            if on_terminal_task(settled).is_break() {
+                                                return Ok(ControlFlow::Break(()));
+                                            }
+                                        }
+                                    } else {
+                                        scanner.skip_value()?;
+                                    }
+                                    scanner.skip_ws();
+                                    match scanner.peek().ok_or(())? {
+                                        b',' => scanner.pos += 1,
+                                        b']' => {
+                                            scanner.pos += 1;
+                                            return Ok(ControlFlow::Continue(()));
+                                        }
+                                        _ => return Err(()),
+                                    }
+                                }
+                            }
+                            _ => {
+                                scanner.skip_value()?;
+                                Ok(ControlFlow::Continue(()))
+                            }
+                        })
+                    }
+                    _ => {
+                        scanner.skip_value()?;
+                        Ok(ControlFlow::Continue(()))
+                    }
+                })
+            }
+            _ => {
+                scanner.skip_value()?;
+                Ok(ControlFlow::Continue(()))
+            }
+        })
+        .ok()?;
+    if flow.is_continue() {
+        scanner.skip_ws();
+        if scanner.pos != scanner.bytes.len() {
+            return None;
+        }
+    }
+    Some(timestamps)
+}
+
+/// True when a `wait` toolResult line contains at least one valid terminal
+/// `task` subagent job. Stops on the first match via the shared streaming
+/// decoder used by settlement.
+pub(super) fn has_terminal_wait_job(body: &[u8]) -> bool {
+    let mut found = false;
+    let _ = scan_wait_result_line(body, |_| {
+        found = true;
+        ControlFlow::Break(())
+    });
+    found
+}
+
+/// Decode all valid terminal `task` jobs and fallback timestamps from a `wait`
+/// toolResult line via the shared streaming decoder.
+fn decode_wait_result_line(body: &[u8]) -> Option<(u64, Vec<SettledWaitJob>)> {
+    let mut jobs = Vec::new();
+    let timestamps = scan_wait_result_line(body, |job| {
+        jobs.push(job);
+        ControlFlow::Continue(())
+    })?;
+    let fallback_ms = normalize::ts_ms(
+        timestamps.message_timestamp,
+        timestamps.line_timestamp.as_deref(),
+    );
+    Some((fallback_ms, jobs))
+}
+
+/// The subagent id a `wait` job settles: `agentUrlId` when present (since omp's
+/// wait allocator can suffix `id` on collision, e.g. `id: "bg_1-2"` with
+/// `agentUrlId: "bg_1"`), falling back to `id` (or `jobId`) ONLY when
+/// `agentUrlId` is absent. A present-but-invalid `agentUrlId` (empty string,
+/// `null`, number, bool, object, array) never falls back to `id`.
+fn wait_job_target_id(job: &WaitJob) -> Option<&str> {
+    match &job.agent_url_id {
+        FieldString::Valid(url_id) => Some(url_id.as_str()),
+        FieldString::Invalid => None,
+        FieldString::Missing => match &job.id {
+            FieldString::Valid(id) => Some(id.as_str()),
+            FieldString::Invalid => None,
+            FieldString::Missing => match &job.job_id {
+                FieldString::Valid(id) => Some(id.as_str()),
+                FieldString::Missing | FieldString::Invalid => None,
+            },
+        },
+    }
 }
 
 /// Terminal status of a `task` job reported inside an omp `wait` tool result;
 /// `None` while the job is still pending or running.
-fn wait_job_status(job: &WaitJob) -> Option<TranscriptSubagentStatus> {
+fn wait_job_status(job: &WaitJob, target_id: &str) -> Option<TranscriptSubagentStatus> {
     let raw = job.status.as_deref()?;
     if matches!(raw, "" | "pending" | "running") {
         return None;
@@ -303,11 +805,7 @@ fn wait_job_status(job: &WaitJob) -> Option<TranscriptSubagentStatus> {
             return None;
         }
         let first_tag = trimmed.find('>').map(|end| &trimmed[..=end])?;
-        normalize::task_result_status(first_tag, &job.id).or_else(|| {
-            job.agent_url_id
-                .as_deref()
-                .and_then(|url_id| normalize::task_result_status(first_tag, url_id))
-        })
+        normalize::task_result_status(first_tag, target_id)
     };
     Some(match raw {
         "completed" => TranscriptSubagentStatus::Completed,
@@ -423,26 +921,12 @@ impl View<'_> {
                     {
                         continue;
                     }
-                    let Some(line) = self.parse::<ResultLine>(record)? else {
+                    let raw = self.read_record_bytes(record)?;
+                    let Some((fallback_ms, jobs)) = decode_wait_result_line(&raw) else {
                         continue;
                     };
-                    let jobs = line
-                        .message
-                        .details
-                        .as_ref()
-                        .and_then(|details| details.get("jobs"))
-                        .and_then(|jobs| Vec::<WaitJob>::deserialize(jobs).ok())
-                        .unwrap_or_default();
-                    let fallback_ms =
-                        normalize::ts_ms(line.message.timestamp, line.timestamp.as_deref());
-                    for job in jobs
-                        .iter()
-                        .filter(|job| job.kind.as_deref() == Some("task"))
-                    {
-                        let Some(status) = wait_job_status(job) else {
-                            continue;
-                        };
-                        let Some(&slot) = by_id.get(&job.id) else {
+                    for job in jobs {
+                        let Some(&slot) = by_id.get(&job.target_id) else {
                             continue;
                         };
                         let spawn = &mut spawns[slot];
@@ -450,7 +934,7 @@ impl View<'_> {
                             continue;
                         }
                         let at_ms = job.settled_at_ms.unwrap_or(fallback_ms);
-                        settle(&mut spawn.subagent, status, at_ms);
+                        settle(&mut spawn.subagent, job.status, at_ms);
                         if let Some(duration) = job.duration_ms {
                             spawn.subagent.duration_ms = Some(duration);
                         }

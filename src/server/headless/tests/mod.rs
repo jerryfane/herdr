@@ -141,6 +141,7 @@ fn test_headless_server_with_event_hub(event_hub: api::EventHub) -> HeadlessServ
         server_stop,
         server_event_rx,
         server_event_tx,
+        topics_switch_fences: TopicsSwitchBacklogFences::default(),
     }
 }
 

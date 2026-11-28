@@ -920,6 +920,19 @@ impl App {
             .map(|armed| armed + TOPICS_SWITCH_QUIET)
     }
 
+    /// Armed `when_idle` Topics switches whose quiet window has elapsed at `now`,
+    /// paired with the instant each was armed.
+    pub(crate) fn due_topics_switches(
+        &self,
+        now: std::time::Instant,
+    ) -> Vec<(crate::terminal::TerminalId, std::time::Instant)> {
+        self.topics_switch_armed
+            .iter()
+            .filter(|(_, (armed, _))| now >= *armed + TOPICS_SWITCH_QUIET)
+            .map(|(terminal_id, (armed, _))| (terminal_id.clone(), *armed))
+            .collect()
+    }
+
     /// Relaunch every agent whose armed `when_idle` Topics switch has been quiet
     /// for [`TOPICS_SWITCH_QUIET`]. Just before, it checks again that nothing would
     /// be cut: the agent still reports idle, no prompt submission is unresolved,
@@ -928,11 +941,36 @@ impl App {
     /// working or blocked to idle (never re-armed on a timer, so text left unsent
     /// in the composer is never lost). A relaunch that fails leaves it pending too.
     /// Returns whether any relaunched.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn apply_due_topics_switches(&mut self, now: std::time::Instant) -> bool {
+        self.apply_due_topics_switches_matching(now, |_| true)
+    }
+
+    /// [`Self::apply_due_topics_switches`] restricted to terminals in `ready`.
+    /// Used by the headless loop so a due switch waits until pre-deadline queued
+    /// work beyond one bounded batch has been drained before checking input marks.
+    pub(crate) fn apply_due_topics_switches_for(
+        &mut self,
+        now: std::time::Instant,
+        ready: &std::collections::HashSet<crate::terminal::TerminalId>,
+    ) -> bool {
+        if ready.is_empty() {
+            return false;
+        }
+        self.apply_due_topics_switches_matching(now, |terminal_id| ready.contains(terminal_id))
+    }
+
+    fn apply_due_topics_switches_matching(
+        &mut self,
+        now: std::time::Instant,
+        mut allow: impl FnMut(&crate::terminal::TerminalId) -> bool,
+    ) -> bool {
         let due: Vec<_> = self
             .topics_switch_armed
             .iter()
-            .filter(|(_, (armed, _))| now >= *armed + TOPICS_SWITCH_QUIET)
+            .filter(|(terminal_id, (armed, _))| {
+                now >= *armed + TOPICS_SWITCH_QUIET && allow(terminal_id)
+            })
             .map(|(terminal_id, (_, mark))| (terminal_id.clone(), *mark))
             .collect();
         let mut relaunched = false;

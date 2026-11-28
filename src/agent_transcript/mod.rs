@@ -661,12 +661,17 @@ impl View<'_> {
         &self,
         record: u32,
     ) -> Result<Option<T>, TranscriptError> {
+        let line = self.read_record_bytes(record)?;
+        Ok(serde_json::from_slice(&line).ok())
+    }
+
+    /// Read one record's raw JSONL bytes (without trailing newline).
+    fn read_record_bytes(&self, record: u32) -> Result<Vec<u8>, TranscriptError> {
         let mut file = self
             .file
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let line = read_line(&mut file, self.index.record(record))?;
-        Ok(serde_json::from_slice(&line).ok())
+        Ok(read_line(&mut file, self.index.record(record))?)
     }
 
     /// Branch positions and ids of the user turns the remembered non-owner
