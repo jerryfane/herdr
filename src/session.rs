@@ -707,11 +707,15 @@ mod tests {
         let listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
         listener.set_nonblocking(true).unwrap();
         let socket_for_thread = socket_path.clone();
+        let release_listener = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release_for_thread = std::sync::Arc::clone(&release_listener);
         let handle = std::thread::spawn(move || {
-            let mut stopped_at: Option<Instant> = None;
+            let mut safety_deadline: Option<Instant> = None;
             loop {
-                if let Some(at) = stopped_at {
-                    if Instant::now() >= at {
+                if let Some(at) = safety_deadline {
+                    if release_for_thread.load(std::sync::atomic::Ordering::Acquire)
+                        || Instant::now() >= at
+                    {
                         break;
                     }
                 }
@@ -728,7 +732,8 @@ mod tests {
                                 let _ = stream
                                     .write_all(b"{\"id\":\"cli:session:stop\",\"result\":{}}\n");
                                 let _ = stream.flush();
-                                stopped_at = Some(Instant::now() + Duration::from_millis(90));
+                                safety_deadline =
+                                    Some(Instant::now() + Duration::from_millis(1500));
                             }
                         }
                     }
@@ -749,7 +754,10 @@ mod tests {
             Duration::from_secs(2),
             Duration::from_millis(20),
             "server",
-            |message| progress.push(message.to_string()),
+            |message| {
+                progress.push(message.to_string());
+                release_listener.store(true, std::sync::atomic::Ordering::Release);
+            },
         )
         .expect("server should stop before timeout");
 
