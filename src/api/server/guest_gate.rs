@@ -995,14 +995,20 @@ fn serve_request(
             let GrantState::Live(agent) = state else {
                 return paused(stream);
             };
+            let raw_text = params.text.clone();
             guest.audit(
                 GuestAuditEvent::Prompt,
                 Some(method),
-                Some(params.text.clone()),
+                Some(raw_text.clone()),
                 None,
             );
             params.target = agent.pane_id;
-            params.text = format!("{}{}", guest.label(), params.text);
+            params.text = format!("{}{}", guest.label(), raw_text);
+            params.guest_prompt = Some(crate::api::schema::GuestPromptContext {
+                id: guest.guest_id.clone(),
+                name: guest.name.clone(),
+                raw_text,
+            });
             let response = prompt_agent(id.clone(), params, stream, api_tx, event_hub, running)?
                 .map(|response| guest_reply(&id, &response, project_prompted));
             finish_wait_response(stream, response, &id, method, false)
@@ -2345,6 +2351,8 @@ pub(super) mod tests {
             json!({"id": "d", "method": "guest.revoke", "params": {"guest_id": guest.guest_id}}),
             json!({"id": "d", "method": "guest.audit", "params": {}}),
             json!({"id": "d", "method": "guest.update", "params": {"machine_label": "Hacked"}}),
+            json!({"id": "d", "method": "prompt_log.list", "params": {"include_guests": true}}),
+            json!({"id": "d", "method": "prompt_log.mark_read", "params": {"all": true}}),
             json!({"id": "d", "method": "owner_access.info", "params": {}}),
             json!({"id": "d", "method": "owner_access.list", "params": {}}),
             json!({"id": "d", "method": "owner_access.add", "params": {"device_pub": "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI", "device_name": "Chrome", "ttl_secs": 3600, "account_statement": "a.b.c", "approved_by": "Mac"}}),

@@ -1252,11 +1252,48 @@ impl App {
             true,
             true,
         );
+        let agent_was_working = self
+            .state
+            .workspaces
+            .get(ws_idx)
+            .and_then(|workspace| workspace.terminal_id(pane_id))
+            .and_then(|terminal_id| self.state.terminals.get(terminal_id))
+            .is_some_and(|terminal| terminal.state == crate::detect::AgentState::Working);
         self.record_pane_input_source(ws_idx, pane_id, params.input_source);
         // Report the agent as it stands after the composer write was recorded;
         // the validated snapshot only covers a pane that vanished meanwhile, so
         // no error is returned once bytes have been queued.
         let agent = self.agent_info(ws_idx, pane_id).unwrap_or(agent);
+        if let Some(guest) = params.guest_prompt.as_ref() {
+            self.state.prompt_log.record_chat_prompt(
+                crate::app::actions::current_unix_ms(),
+                agent.pane_id.clone(),
+                agent.terminal_id.clone(),
+                agent.agent.clone(),
+                agent.name.clone(),
+                crate::api::schema::PromptLogAuthor::Guest,
+                Some(crate::api::schema::PromptLogGuest {
+                    id: guest.id.clone(),
+                    name: guest.name.clone(),
+                }),
+                &guest.raw_text,
+                agent_was_working,
+            );
+            self.emit_prompt_log_changed_if_needed();
+        } else if params.input_source == Some(crate::api::schema::InputSource::App) {
+            self.state.prompt_log.record_chat_prompt(
+                crate::app::actions::current_unix_ms(),
+                agent.pane_id.clone(),
+                agent.terminal_id.clone(),
+                agent.agent.clone(),
+                agent.name.clone(),
+                crate::api::schema::PromptLogAuthor::Owner,
+                None,
+                &params.text,
+                agent_was_working,
+            );
+            self.emit_prompt_log_changed_if_needed();
+        }
         Ok((id, agent, completion, outcome))
     }
 
@@ -2375,6 +2412,7 @@ mod tests {
                 text: "A != B".into(),
                 wait: None,
                 input_source: None,
+                guest_prompt: None,
             },
         );
         let success: SuccessResponse = serde_json::from_str(&response).unwrap();
@@ -2475,6 +2513,7 @@ mod tests {
             "req",
             AgentPromptParams {
                 input_source: None,
+                guest_prompt: None,
                 target: public_pane_id,
                 text: "A != B".into(),
                 wait: None,
@@ -2519,6 +2558,7 @@ mod tests {
             "req-raw",
             AgentPromptParams {
                 input_source: None,
+                guest_prompt: None,
                 target: "reviewer".into(),
                 text: "A != B".into(),
                 wait: None,
@@ -2543,6 +2583,7 @@ mod tests {
             "req-label",
             AgentPromptParams {
                 input_source: None,
+                guest_prompt: None,
                 target: "opencode".into(),
                 text: "wrong target".into(),
                 wait: None,
@@ -2730,6 +2771,7 @@ mod tests {
             "req",
             AgentPromptParams {
                 input_source: None,
+                guest_prompt: None,
                 target,
                 text: "api prompt".into(),
                 wait: None,
@@ -2810,6 +2852,7 @@ mod tests {
             "req-a",
             AgentPromptParams {
                 input_source: None,
+                guest_prompt: None,
                 target: target.clone(),
                 text: "prompt a".into(),
                 wait: None,
@@ -2832,6 +2875,7 @@ mod tests {
             "req-b",
             AgentPromptParams {
                 input_source: None,
+                guest_prompt: None,
                 target,
                 text: "prompt b".into(),
                 wait: None,
@@ -2884,6 +2928,7 @@ mod tests {
             "req",
             AgentPromptParams {
                 input_source: None,
+                guest_prompt: None,
                 target,
                 text: "stranded text".into(),
                 wait: None,
@@ -2948,6 +2993,7 @@ mod tests {
             "req",
             AgentPromptParams {
                 input_source: None,
+                guest_prompt: None,
                 target: "reviewer".into(),
                 text: "hello".into(),
                 wait: None,
@@ -2983,6 +3029,7 @@ mod tests {
                 "req",
                 AgentPromptParams {
                     input_source: None,
+                    guest_prompt: None,
                     target: target.into(),
                     text: text.into(),
                     wait: None,
@@ -3017,6 +3064,7 @@ mod tests {
             "req",
             AgentPromptParams {
                 input_source: None,
+                guest_prompt: None,
                 target: "reviewer".into(),
                 text: "unrelated prompt".into(),
                 wait: None,
@@ -3058,6 +3106,7 @@ mod tests {
             "req",
             AgentPromptParams {
                 input_source: None,
+                guest_prompt: None,
                 target: "reviewer".into(),
                 text: "A != B".into(),
                 wait: None,
@@ -3140,6 +3189,7 @@ mod tests {
             "req-pending",
             AgentPromptParams {
                 input_source: None,
+                guest_prompt: None,
                 target: "reviewer".into(),
                 text: "A != B".into(),
                 wait: None,
@@ -5614,6 +5664,7 @@ mod tests {
                 text: "publish the next lenscale build".into(),
                 wait: None,
                 input_source: None,
+                guest_prompt: None,
             },
         )
         .recv_timeout(Duration::from_secs(2))
@@ -5739,6 +5790,7 @@ mod tests {
                 text: "now the changelog".into(),
                 wait: None,
                 input_source: None,
+                guest_prompt: None,
             },
         );
         assert!(response.contains("\"result\""), "{response}");
@@ -8177,6 +8229,7 @@ mod tests {
                         text: text.into(),
                         wait: None,
                         input_source,
+                        guest_prompt: None,
                     },
                 );
                 assert!(response.contains("\"result\""), "{response}");
@@ -8342,6 +8395,7 @@ mod tests {
                     text: "continue".into(),
                     wait: None,
                     input_source: None,
+                    guest_prompt: None,
                 },
             );
             assert!(response.contains("\"error\""), "{response}");
@@ -8403,6 +8457,7 @@ mod tests {
                     text: "one more".into(),
                     wait: None,
                     input_source: None,
+                    guest_prompt: None,
                 },
             )
             .recv_timeout(Duration::from_secs(1))

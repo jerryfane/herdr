@@ -10,10 +10,16 @@ enum SessionSaveJob {
     },
 }
 
+struct BackgroundSaveBatch {
+    session: Option<SessionSaveJob>,
+    prompt_log: Option<crate::persist::prompt_log::PromptLogSnapshot>,
+}
+
 impl App {
     pub(super) fn schedule_session_save(&mut self) {
         if self.policy.persist_session {
             self.pane_exit_checkpoint_pending = false;
+            self.prompt_log_only_save = false;
             self.session_save_deadline = Some(Instant::now() + SESSION_SAVE_DEBOUNCE);
         }
     }
@@ -22,6 +28,12 @@ impl App {
         if self.state.session_dirty {
             self.state.session_dirty = false;
             self.schedule_session_save();
+        } else if self.policy.persist_session
+            && self.state.prompt_log.is_dirty()
+            && self.session_save_deadline.is_none()
+        {
+            self.prompt_log_only_save = true;
+            self.session_save_deadline = Some(Instant::now() + SESSION_SAVE_DEBOUNCE);
         }
     }
 
@@ -68,7 +80,10 @@ impl App {
             return;
         }
 
-        if self.pane_exit_checkpoint_pending && !self.state.session_dirty {
+        if self.pane_exit_checkpoint_pending
+            && !self.state.session_dirty
+            && !self.state.prompt_log.is_dirty()
+        {
             self.session_save_deadline = None;
             return;
         }
@@ -79,18 +94,36 @@ impl App {
             return;
         }
 
-        let job = self.capture_session_save_job();
+        // A deadline set only for the prompt log skips the session snapshot.
+        let save_session = !self.prompt_log_only_save || self.state.session_dirty;
+        self.state.session_dirty = false;
+        self.prompt_log_only_save = false;
+        let batch = BackgroundSaveBatch {
+            session: save_session.then(|| self.capture_session_save_job()),
+            prompt_log: self.state.prompt_log.dirty_snapshot(),
+        };
+        if batch.session.is_none() && batch.prompt_log.is_none() {
+            self.session_save_deadline = None;
+            return;
+        }
         self.pane_exit_checkpoint_pending = false;
         self.session_save_deadline = None;
         let writer = self.session_writer.clone();
         match std::thread::Builder::new()
             .name("herdr-session-save".into())
-            .spawn(move || run_session_save_job(job, &writer))
+            .spawn(move || run_save_batch(batch, &writer))
         {
-            Ok(thread) => self.session_save_thread = Some(thread),
+            Ok(thread) => {
+                self.state.prompt_log.clear_dirty();
+                self.session_save_thread = Some(thread);
+            }
             Err(err) => {
                 tracing::warn!(err = %err, "failed to spawn session save thread; saving inline");
-                run_session_save_job(self.capture_session_save_job(), &self.session_writer);
+                let inline_batch = BackgroundSaveBatch {
+                    session: save_session.then(|| self.capture_session_save_job()),
+                    prompt_log: self.state.prompt_log.take_dirty_snapshot(),
+                };
+                run_save_batch(inline_batch, &self.session_writer);
             }
         }
     }
@@ -105,8 +138,13 @@ impl App {
             return;
         }
 
-        run_session_save_job(self.capture_session_save_job(), &self.session_writer);
+        let batch = BackgroundSaveBatch {
+            session: Some(self.capture_session_save_job()),
+            prompt_log: self.state.prompt_log.take_dirty_snapshot(),
+        };
+        run_save_batch(batch, &self.session_writer);
         self.pane_exit_checkpoint_pending = false;
+        self.prompt_log_only_save = false;
         self.session_save_deadline = None;
     }
 
@@ -129,11 +167,28 @@ impl App {
     }
 
     pub(crate) fn save_session_on_shutdown(&mut self) {
-        if self.pane_exit_checkpoint_pending && !self.state.session_dirty {
+        if self.pane_exit_checkpoint_pending
+            && !self.state.session_dirty
+            && !self.state.prompt_log.is_dirty()
+        {
             self.session_save_deadline = None;
             return;
         }
         self.save_session_now();
+    }
+}
+
+fn run_save_batch(
+    batch: BackgroundSaveBatch,
+    writer: &std::sync::Mutex<crate::persist::SessionWriter>,
+) {
+    if let Some(job) = batch.session {
+        run_session_save_job(job, writer);
+    }
+    if let Some(snapshot) = batch.prompt_log {
+        if let Err(err) = crate::persist::prompt_log::save_snapshot(&snapshot) {
+            tracing::warn!(err = %err, "failed to save prompt log");
+        }
     }
 }
 

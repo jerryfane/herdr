@@ -212,6 +212,7 @@ fn agent_start_and_prompt_requests_round_trip() {
         id: "prompt".into(),
         method: Method::AgentPrompt(AgentPromptParams {
             input_source: None,
+            guest_prompt: None,
             target: "reviewer".into(),
             text: "review this".into(),
             wait: None,
@@ -228,6 +229,7 @@ fn agent_start_and_prompt_requests_round_trip() {
         id: "prompt-and-wait".into(),
         method: Method::AgentPrompt(AgentPromptParams {
             input_source: None,
+            guest_prompt: None,
             target: "reviewer".into(),
             text: "review this".into(),
             wait: Some(AgentPromptWaitOptions {
@@ -1318,6 +1320,7 @@ fn success_response_round_trips() {
                 pair_add_key: false,
                 transcript_relay_entries: false,
                 transcript_agy: false,
+                prompt_log: false,
             }),
         },
     };

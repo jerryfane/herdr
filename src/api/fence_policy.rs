@@ -317,5 +317,13 @@ mod topic_tests {
                 );
             }
         }
+        assert_eq!(
+            access(r#"{"id":"1","method":"prompt_log.list","params":{}}"#),
+            FencedAccess::Denied
+        );
+        assert_eq!(
+            access(r#"{"id":"2","method":"prompt_log.mark_read","params":{"all":true}}"#),
+            FencedAccess::Denied
+        );
     }
 }

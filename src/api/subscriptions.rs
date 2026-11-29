@@ -319,6 +319,9 @@ impl ActiveSubscription {
             Subscription::AgentTopicsChanged {} => {
                 Ok(event_subscription(EventKind::AgentTopicsChanged))
             }
+            Subscription::PromptLogChanged {} => {
+                Ok(event_subscription(EventKind::PromptLogChanged))
+            }
             Subscription::PaneOutputMatched {
                 pane_id,
                 source,

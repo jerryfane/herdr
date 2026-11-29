@@ -108,6 +108,7 @@ Raw socket method names use dot notation:
 | Server | `ping`, `server.stop`, `server.reload_config`, `server.agent_manifests`, `server.reload_agent_manifests` |
 | Notification | `notification.show`, `notifications.register_device`, `notifications.unregister_device`, `notifications.status` |
 | Gram | `gram.send`, `gram.post`, `gram.list`, `gram.grab`, `gram.mark_read`, `gram.delete`, `gram.upload_chunk`, `gram.upload.discard`, `gram.get_file`, `gram.relay_status` |
+| Prompt log | `prompt_log.list`, `prompt_log.mark_read` (owner only; denied to federation peers, guests, and fenced callers) |
 | Guest | `guest.invite.create`, `guest.list`, `guest.update`, `guest.revoke`, `guest.remove_device`, `guest.audit` (owner only; denied to federation peers and guests) |
 | Owner access | `owner_access.info`, `owner_access.list`, `owner_access.add`, `owner_access.renew`, `owner_access.remove` (owner only, this machine only; denied to federation peers, guests and fenced callers) |
 | Device keys | `pair.add_key`, `pair.keys.list`, `pair.keys.remove` (owner's own connection only, this machine only; denied to federation peers, guests, owner browsers and fenced callers) |

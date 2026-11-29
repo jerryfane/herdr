@@ -216,7 +216,12 @@ pub struct App {
     pub(crate) missing_dir_wait_window: Duration,
     pub(crate) session_save_deadline: Option<Instant>,
     pub(crate) session_save_thread: Option<std::thread::JoinHandle<()>>,
+    /// The pending save deadline was set only for a dirty prompt log.
+    prompt_log_only_save: bool,
     session_writer: Arc<std::sync::Mutex<crate::persist::SessionWriter>>,
+    last_emitted_prompt_log_revision: u64,
+    prompt_log_text_in_flight: HashSet<String>,
+    prompt_log_text_last_attempt: HashMap<String, Instant>,
     pane_exit_checkpoint_pending: bool,
     server_hangup_probe: fn() -> bool,
     pub(crate) detached_process_children: Vec<std::process::Child>,
@@ -570,6 +575,13 @@ impl App {
         let theme_runtime = theme_runtime_config(config, true);
         let (theme_palette, theme_name) = resolve_effective_theme(&theme_runtime, None);
 
+        let prompt_log = if policy.persist_session {
+            crate::persist::prompt_log::load(actions::current_unix_ms())
+        } else {
+            crate::persist::prompt_log::PromptLog::default()
+        };
+        let last_emitted_prompt_log_revision = prompt_log.revision();
+
         let mut state = AppState {
             terminals: std::collections::HashMap::new(),
             direct_attach_resize_locks: std::collections::HashSet::new(),
@@ -658,6 +670,7 @@ impl App {
             host_terminal_theme: crate::terminal_theme::TerminalTheme::default(),
             host_cell_size: crate::kitty_graphics::HostCellSize::default(),
             session_dirty: false,
+            prompt_log,
             // Restored or handed-over agents: grants whose terminal did not
             // come back follow them on the first scheduled pass.
             agents_changed: true,
@@ -771,7 +784,11 @@ impl App {
             ),
             session_save_deadline: None,
             session_save_thread: None,
+            prompt_log_only_save: false,
             session_writer,
+            last_emitted_prompt_log_revision,
+            prompt_log_text_in_flight: HashSet::new(),
+            prompt_log_text_last_attempt: HashMap::new(),
             pane_exit_checkpoint_pending: false,
             #[cfg(not(test))]
             server_hangup_probe: crate::platform::server_hangup_is_recent,

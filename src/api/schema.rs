@@ -16,6 +16,7 @@ pub mod owner_access;
 pub mod pair;
 pub mod panes;
 pub mod plugins;
+pub mod prompt_log;
 pub mod response;
 pub mod server;
 pub mod session;
@@ -41,6 +42,7 @@ pub use owner_access::*;
 pub use pair::*;
 pub use panes::*;
 pub use plugins::*;
+pub use prompt_log::*;
 pub use response::*;
 pub use server::*;
 pub use session::*;
@@ -125,6 +127,9 @@ operations::define_operations! {
     #[serde(skip)]
     #[schemars(skip)]
     GuestAgentProbe(GuestAgentProbeParams) => "guest.agent_probe", false, false, cfg(unix);
+    /// Owner only: prompt history log (`prompt_log.list`, `prompt_log.mark_read`).
+    PromptLogList(PromptLogListParams) => "prompt_log.list", false, false;
+    PromptLogMarkRead(PromptLogMarkReadParams) => "prompt_log.mark_read", false, false;
     ClientWindowTitleSet(ClientWindowTitleSetParams) => "client.window_title.set", false, false;
     ClientWindowTitleClear(EmptyParams) => "client.window_title.clear", false, false;
     ClientShellSurfaceSet(ClientShellSurfaceSetParams) => "client_shell.surface.set", false, true;

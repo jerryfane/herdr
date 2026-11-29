@@ -268,6 +268,12 @@ pub enum AppEvent {
         account_id: String,
         usage: Option<(crate::api::schema::AccountUsage, bool)>,
     },
+    /// A background transcript lookup for a terminal-typed prompt finished.
+    /// `text` is `None` when not yet found, clearing the in-flight marker.
+    PromptLogTextResolved {
+        entry_id: String,
+        text: Option<String>,
+    },
     /// A plugin action or event command finished.
     PluginCommandFinished {
         log_id: String,

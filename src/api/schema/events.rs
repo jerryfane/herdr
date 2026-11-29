@@ -108,6 +108,9 @@ pub enum Subscription {
     /// An omp agent's topic changed (servers advertising `agent_topics`).
     #[serde(rename = "agent.topics.changed")]
     AgentTopicsChanged {},
+    /// The server's prompt log changed (servers advertising `prompt_log`).
+    #[serde(rename = "prompt_log.changed")]
+    PromptLogChanged {},
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -246,6 +249,7 @@ pub enum EventKind {
     PaneTurnCompleted,
     LayoutUpdated,
     AgentTopicsChanged,
+    PromptLogChanged,
 }
 
 impl EventKind {
@@ -279,6 +283,7 @@ impl EventKind {
             EventKind::PaneTurnCompleted => "pane.turn_completed",
             EventKind::LayoutUpdated => "layout.updated",
             EventKind::AgentTopicsChanged => "agent.topics.changed",
+            EventKind::PromptLogChanged => "prompt_log.changed",
         }
     }
 }
@@ -313,6 +318,7 @@ pub const KNOWN_EVENT_KINDS: &[EventKind] = &[
     EventKind::PaneTurnCompleted,
     EventKind::LayoutUpdated,
     EventKind::AgentTopicsChanged,
+    EventKind::PromptLogChanged,
 ];
 
 pub const PLUGIN_HOOK_EVENT_KINDS: &[EventKind] = &[
@@ -717,5 +723,9 @@ pub enum EventData {
         /// `seed_too_large`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         code: Option<String>,
+    },
+    /// The server's prompt log changed (`prompt_log.changed`).
+    PromptLogChanged {
+        revision: u64,
     },
 }

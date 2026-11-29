@@ -2693,6 +2693,7 @@ mod tests {
                 pair_add_key: false,
                 transcript_relay_entries: false,
                 transcript_agy: false,
+                prompt_log: false,
             }),
         };
         let missing_baseline = crate::api::RuntimeStatus {
@@ -2804,6 +2805,7 @@ mod tests {
                     pair_add_key: false,
                     transcript_relay_entries: false,
                     transcript_agy: false,
+                    prompt_log: false,
                 }),
             },
         };
@@ -3102,6 +3104,7 @@ mod tests {
                     pair_add_key: false,
                     transcript_relay_entries: false,
                     transcript_agy: false,
+                    prompt_log: false,
                 }),
             },
         };

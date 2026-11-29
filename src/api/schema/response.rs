@@ -460,6 +460,16 @@ pub enum ResponseResult {
     GuestAudit {
         entries: Vec<super::guest::GuestAuditEntry>,
     },
+    PromptLogList {
+        entries: Vec<super::prompt_log::PromptLogListEntry>,
+        open: u32,
+        unread: u32,
+        revision: u64,
+    },
+    PromptLogMarkedRead {
+        marked: u32,
+        revision: u64,
+    },
     /// This machine's relay identity for owner access. Never includes
     /// secrets.
     OwnerAccessInfo {

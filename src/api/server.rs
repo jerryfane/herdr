@@ -281,6 +281,7 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         pair_add_key: cfg!(unix),
         transcript_relay_entries: true,
         transcript_agy: true,
+        prompt_log: true,
     })
 }
 
@@ -1799,6 +1800,30 @@ fn handle_principal_connection(
 
     // Owner-only `pair.*`, local to this machine, refused as `owner_access.*` is.
     if let Some(result) = pair_keys::maybe_handle(&mut stream, &request, changes_ui) {
+        return result;
+    }
+
+    // Owner-only `prompt_log.*` per-machine routing: when `machine` names a
+    // saved SSH machine alias, forward the call over its bridge (with `machine`
+    // stripped), matching `guest.*`. Without `machine`, dispatch locally.
+    let prompt_log_machine = match &mut request.method {
+        Method::PromptLogList(params) => params.machine.take(),
+        Method::PromptLogMarkRead(params) => params.machine.take(),
+        _ => None,
+    };
+    if let Some(alias) = prompt_log_machine {
+        let response =
+            guest_owner::route_to_saved_machine(&alias, &request, federation_peers, running);
+        let result = write_text_line_allow_disconnect(&mut stream, &response);
+        match &result {
+            Ok(()) => crate::logging::api_request_completed(
+                &request.id,
+                method,
+                api_response_outcome(&response),
+                changes_ui,
+            ),
+            Err(err) => crate::logging::api_request_failed(&request.id, method, &err.to_string()),
+        }
         return result;
     }
 
@@ -3503,6 +3528,7 @@ fn caller_timeout_dispatch_uses_timeout_error() {
             id: "prompt-timeout".into(),
             method: Method::AgentPrompt(crate::api::schema::AgentPromptParams {
                 input_source: None,
+                guest_prompt: None,
                 target: "reviewer".into(),
                 text: "review this".into(),
                 wait: None,
@@ -4102,6 +4128,7 @@ mod tests {
                 pair_add_key: false,
                 transcript_relay_entries: false,
                 transcript_agy: false,
+                prompt_log: false,
             }),
             None,
             None,
@@ -5752,6 +5779,8 @@ mod federation_tests {
             ("plugin.pane.focus", Denied),
             ("plugin.pane.close", Denied),
             ("product_announcement.dismiss", Denied),
+            ("prompt_log.list", Denied),
+            ("prompt_log.mark_read", Denied),
             ("release_notes.dismiss", Denied),
         ];
 
@@ -5867,6 +5896,7 @@ mod federation_tests {
             "prompt",
             Method::AgentPrompt(AgentPromptParams {
                 input_source: None,
+                guest_prompt: None,
                 target: "a".into(),
                 text: "hi".into(),
                 wait: None,
@@ -5930,6 +5960,7 @@ mod federation_tests {
             "prompt",
             Method::AgentPrompt(AgentPromptParams {
                 input_source: None,
+                guest_prompt: None,
                 target: "a".into(),
                 text: "hi".into(),
                 wait: None,
@@ -8061,6 +8092,7 @@ mod federation_tests {
         // Agent methods carry the target in `target`; a rewrite is reflected.
         let mut prompt = Method::AgentPrompt(AgentPromptParams {
             input_source: None,
+            guest_prompt: None,
             target: "remote/a".into(),
             text: "hi".into(),
             wait: None,

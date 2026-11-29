@@ -72,6 +72,8 @@ const CHAT: &[&str] = &[
     "gram.upload_chunk",
     "gram.upload.discard",
     "gram.delete",
+    "prompt_log.list",
+    "prompt_log.mark_read",
     "events.subscribe",
 ];
 
@@ -133,6 +135,7 @@ const CHAT_EVENTS: &[&str] = &[
     "pane.closed",
     "pane.exited",
     "agent.topics.changed",
+    "prompt_log.changed",
 ];
 
 /// Capabilities an owner browser's `ping` reports: only what this gate
@@ -159,6 +162,7 @@ const CHAT_CAPABILITIES: &[&str] = &[
     "pane_stream_resync",
     "gram_thumbnails",
     "owner_browser_origin",
+    "prompt_log",
 ];
 const TERMINAL_CAPABILITIES: &[&str] = &[
     "pane_input_stream",
@@ -591,11 +595,17 @@ fn serve_request(
             write_text_line_allow_disconnect(stream, &response)?;
             Ok(false)
         }
+        method @ (Method::PromptLogList(_) | Method::PromptLogMarkRead(_)) => {
+            if routes_to_machine(&method) {
+                return forbidden(stream);
+            }
+            pass(stream, id, method, api_tx)
+        }
         method => pass(stream, id, method, api_tx),
     }
 }
 
-/// A `guest.*` call that names a saved SSH machine to run on.
+/// A `guest.*` or `prompt_log.*` call that names a saved SSH machine to run on.
 fn routes_to_machine(method: &Method) -> bool {
     match method {
         Method::GuestInviteCreate(params) => params.machine.is_some(),
@@ -604,6 +614,8 @@ fn routes_to_machine(method: &Method) -> bool {
         Method::GuestRevoke(params) => params.machine.is_some(),
         Method::GuestRemoveDevice(params) => params.machine.is_some(),
         Method::GuestAudit(params) => params.machine.is_some(),
+        Method::PromptLogList(params) => params.machine.is_some(),
+        Method::PromptLogMarkRead(params) => params.machine.is_some(),
         _ => false,
     }
 }

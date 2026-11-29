@@ -53,7 +53,7 @@ pub(super) fn maybe_handle(
 
 /// Forward to a saved SSH machine through its bridge. Explicit TCP peers are
 /// not owner channels, so they are refused.
-fn route_to_saved_machine(
+pub(super) fn route_to_saved_machine(
     alias: &str,
     request: &Request,
     peers: &HashMap<String, PeerRoute>,
@@ -294,6 +294,49 @@ mod tests {
         assert!(response.contains(r#""state":"up""#), "{response}");
         let forwarded: serde_json::Value = serde_json::from_str(&remote.join().unwrap()).unwrap();
         assert_eq!(forwarded["method"], "guest.list");
+        assert!(forwarded["params"].get("machine").is_none(), "{forwarded}");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn prompt_log_machine_routing_forwards_over_saved_ssh_bridge() {
+        use crate::api::schema::PromptLogListParams;
+
+        let running = Arc::new(AtomicBool::new(true));
+        let path = std::env::temp_dir().join(format!(
+            "herdr-prompt-log-route-{}-{}",
+            std::process::id(),
+            crate::guest::store::now_ms()
+        ));
+        let listener = crate::ipc::bind_local_listener(&path).unwrap();
+        let remote = std::thread::spawn(move || {
+            use interprocess::local_socket::traits::Listener as _;
+            let mut stream = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut stream).read_line(&mut line).unwrap();
+            writeln!(
+                stream,
+                r#"{{"id":"pl","result":{{"type":"prompt_log_list","entries":[],"open":0,"unread":0,"revision":3}}}}"#
+            )
+            .unwrap();
+            line
+        });
+        let saved = PeerRoute::for_test(ConnectionTarget::SocketPath(path.clone()));
+        let peers = HashMap::from([("studio".to_string(), saved)]);
+        let req = Request {
+            id: "pl".into(),
+            method: Method::PromptLogList(PromptLogListParams {
+                include_guests: true,
+                limit: Some(50),
+                before_id: None,
+                machine: None,
+            }),
+        };
+        let response = route_to_saved_machine("studio", &req, &peers, &running);
+        assert!(response.contains(r#""revision":3"#), "{response}");
+        let forwarded: serde_json::Value = serde_json::from_str(&remote.join().unwrap()).unwrap();
+        assert_eq!(forwarded["method"], "prompt_log.list");
+        assert_eq!(forwarded["params"]["include_guests"], true);
         assert!(forwarded["params"].get("machine").is_none(), "{forwarded}");
         let _ = std::fs::remove_file(path);
     }
