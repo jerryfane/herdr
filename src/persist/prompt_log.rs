@@ -97,9 +97,11 @@ pub struct PromptLog {
     /// Chat entries whose Enter has not been acknowledged yet. Hidden from
     /// `list` and snapshots; they only hold their place in the turn order.
     pending: HashSet<String>,
-    /// Queued chat entries that queued only behind a logged `working` entry
-    /// (the agent was idle at submit). If that entry's submission fails, the
-    /// first of them becomes the turn the agent is actually running.
+    /// Queued chat entries with no unlogged turn ahead of them: they queued
+    /// only behind a logged `working` entry (the agent was idle at submit), or
+    /// were still pending when the turn ahead of them finished. The oldest
+    /// queued entry takes the turn once it is acknowledged, is one of these,
+    /// and nothing on its terminal is `working` (see [`Self::advance_ready`]).
     queued_behind_log: HashSet<String>,
     new_terminal_entries: Vec<NewTerminalEntry>,
     /// When the oldest entry passes [`MAX_AGE_MS`].
@@ -172,7 +174,14 @@ impl PromptLog {
         text: &str,
         agent_was_working: bool,
     ) -> String {
-        let state = if agent_was_working || self.has_working(&terminal_id) {
+        // Any open entry is ahead of this one, including a queued entry still
+        // waiting for its Enter after the turn ahead of it finished.
+        let state = if agent_was_working
+            || self
+                .entries
+                .iter()
+                .any(|entry| entry.terminal_id == terminal_id && entry.state.is_open())
+        {
             PromptLogState::Queued
         } else {
             PromptLogState::Working
@@ -205,14 +214,22 @@ impl PromptLog {
     }
 
     /// Resolve a pending chat entry from its submission result. A delivered
-    /// prompt becomes visible; a failed one is removed, and if it held the
-    /// turn the first entry queued only behind it takes the turn over.
-    /// Returns true if the visible log changed.
+    /// prompt becomes visible; a failed one is removed. Either way, a queued
+    /// entry with nothing left ahead of it takes the turn
+    /// ([`Self::advance_ready`]). Returns true if the visible log changed.
     pub fn settle_chat_prompt(&mut self, entry_id: &str, delivered: bool, now_ms: u64) -> bool {
         if !self.pending.remove(entry_id) {
             return false;
         }
         if delivered {
+            if let Some(terminal_id) = self
+                .entries
+                .iter()
+                .find(|entry| entry.id == entry_id)
+                .map(|entry| entry.terminal_id.clone())
+            {
+                self.advance_ready(&terminal_id);
+            }
             self.bump(now_ms);
             return true;
         }
@@ -222,19 +239,30 @@ impl PromptLog {
         };
         let removed = self.entries.remove(idx);
         self.refresh_expiry();
-        if removed.state != PromptLogState::Working || self.has_working(&removed.terminal_id) {
+        if !self.advance_ready(&removed.terminal_id) {
+            return false;
+        }
+        self.bump(now_ms);
+        true
+    }
+
+    /// Promote the oldest `queued` entry on `terminal_id` to `working` when
+    /// nothing there is `working`, its Enter was acknowledged, and no unlogged
+    /// turn is ahead of it (it is in `queued_behind_log`). A pending entry
+    /// keeps its state until its submission result. Returns true if promoted.
+    fn advance_ready(&mut self, terminal_id: &str) -> bool {
+        if self.has_working(terminal_id) {
             return false;
         }
         let Some(next) = self.entries.iter_mut().find(|entry| {
-            entry.terminal_id == removed.terminal_id && entry.state == PromptLogState::Queued
+            entry.terminal_id == terminal_id && entry.state == PromptLogState::Queued
         }) else {
             return false;
         };
-        if !self.queued_behind_log.remove(&next.id) {
+        if self.pending.contains(&next.id) || !self.queued_behind_log.remove(&next.id) {
             return false;
         }
         next.state = PromptLogState::Working;
-        self.bump(now_ms);
         true
     }
 
@@ -243,6 +271,7 @@ impl PromptLog {
     /// Returns the new entry id if one was created, or `None` if an open chat
     /// entry already owns this turn. `after_unix_ms` is when the agent became
     /// idle; the entry's text lookup ignores transcript prompts before it.
+    /// When it is unknown no lookup is queued and the entry stays textless.
     pub fn record_terminal_prompt(
         &mut self,
         now_ms: u64,
@@ -250,7 +279,7 @@ impl PromptLog {
         terminal_id: String,
         agent: Option<String>,
         agent_name: Option<String>,
-        after_unix_ms: u64,
+        after_unix_ms: Option<u64>,
     ) -> Option<String> {
         if self.has_open_chat_entry(&terminal_id) {
             return None;
@@ -261,11 +290,13 @@ impl PromptLog {
             return None;
         }
         let id = new_id(now_ms);
-        self.new_terminal_entries.push(NewTerminalEntry {
-            entry_id: id.clone(),
-            terminal_id: terminal_id.clone(),
-            after_unix_ms,
-        });
+        if let Some(after_unix_ms) = after_unix_ms {
+            self.new_terminal_entries.push(NewTerminalEntry {
+                entry_id: id.clone(),
+                terminal_id: terminal_id.clone(),
+                after_unix_ms,
+            });
+        }
         self.entries.push(PromptLogEntry {
             id: id.clone(),
             created_unix_ms: now_ms,
@@ -298,7 +329,10 @@ impl PromptLog {
     /// if no `working` entry remains, the oldest `queued` entry takes the next
     /// turn. When no logged entry was working (an unlogged turn finished, e.g.
     /// one typed while a queued chat prompt waited), only the queue advances:
-    /// that turn's reply belongs to no entry. Returns true if any entry changed.
+    /// that turn's reply belongs to no entry. A still-pending queued entry is
+    /// not promoted: nothing runs ahead of the queue any more, so its settle
+    /// (or, if its Enter fails, the next entry's) promotes it.
+    /// Returns true if any entry changed.
     pub fn complete_turn(
         &mut self,
         terminal_id: &str,
@@ -324,12 +358,24 @@ impl PromptLog {
             changed = true;
         }
         if !self.has_working(terminal_id) {
-            if let Some(queued) = self.entries.iter_mut().find(|entry| {
+            if let Some(idx) = self.entries.iter().position(|entry| {
                 entry.terminal_id == terminal_id && entry.state == PromptLogState::Queued
             }) {
-                queued.state = PromptLogState::Working;
-                self.queued_behind_log.remove(&queued.id);
-                changed = true;
+                if self.pending.contains(&self.entries[idx].id) {
+                    let queued_ids = self.entries[idx..]
+                        .iter()
+                        .filter(|entry| {
+                            entry.terminal_id == terminal_id
+                                && entry.state == PromptLogState::Queued
+                        })
+                        .map(|entry| entry.id.clone());
+                    self.queued_behind_log.extend(queued_ids);
+                } else {
+                    let queued = &mut self.entries[idx];
+                    queued.state = PromptLogState::Working;
+                    self.queued_behind_log.remove(&queued.id);
+                    changed = true;
+                }
             }
         }
         if changed {
@@ -451,7 +497,7 @@ impl PromptLog {
         before_id: Option<&str>,
         max_bytes: usize,
         needs_you_terminals: &HashSet<&str>,
-    ) -> PromptLogListView {
+    ) -> Result<PromptLogListView, &'static str> {
         // Identify the oldest open entry per terminal_id (among listed entries).
         let mut oldest_open_by_terminal: HashMap<&str, &str> = HashMap::new();
         let mut open: u32 = 0;
@@ -510,13 +556,19 @@ impl PromptLog {
             entries.push(listed);
         }
 
-        PromptLogListView {
+        // An unknown cursor (evicted, expired, or never listed) must not read
+        // as the last page: the caller restarts from the newest page.
+        if !past_cursor {
+            return Err("before_id is not an entry in this list");
+        }
+
+        Ok(PromptLogListView {
             entries,
             open,
             unread,
             revision: self.revision,
             next_before_id,
-        }
+        })
     }
 
     /// The sorted `terminal_id`s whose oldest open entry carries `needs_you`
@@ -837,12 +889,14 @@ mod tests {
         // Pending entries are neither listed, counted, nor saved.
         assert_eq!(log.revision(), rev);
         assert!(log.dirty_snapshot().is_none());
-        let view = log.list(true, None, None, LIST_PAGE_MAX_BYTES, &HashSet::new());
+        let view = log
+            .list(true, None, None, LIST_PAGE_MAX_BYTES, &HashSet::new())
+            .unwrap();
         assert!(view.entries.is_empty());
         assert_eq!(view.open, 0);
         // A pending working entry still owns the turn: no terminal duplicate.
         assert!(log
-            .record_terminal_prompt(1_200, "w1:p1".into(), "term-1".into(), None, None, 0)
+            .record_terminal_prompt(1_200, "w1:p1".into(), "term-1".into(), None, None, Some(0))
             .is_none());
 
         // `behind` is acknowledged first, then `failed` reports a write error.
@@ -904,6 +958,57 @@ mod tests {
     }
 
     #[test]
+    fn pending_queued_entry_takes_the_turn_only_once_its_enter_lands() {
+        let mut log = PromptLog::default();
+        // Two prompts sent while the agent is busy with an unlogged turn.
+        let refused = pending_chat(&mut log, 1_000, "term-1", PromptLogAuthor::Owner, "a", true);
+        let next = pending_chat(&mut log, 1_100, "term-1", PromptLogAuthor::Owner, "b", true);
+        // That turn finishes before either Enter result: nothing is promoted.
+        log.complete_turn("term-1", TurnOutcome::Completed, 1_200, Some("earlier"));
+        assert_eq!(state_of(&log, &refused), Some(PromptLogState::Queued));
+        assert_eq!(state_of(&log, &next), Some(PromptLogState::Queued));
+        // The submission guard refuses the first Enter; the second lands on
+        // the idle agent and runs.
+        assert!(!log.settle_chat_prompt(&refused, false, 1_300));
+        assert!(log.settle_chat_prompt(&next, true, 1_400));
+        assert_eq!(state_of(&log, &next), Some(PromptLogState::Working));
+        // Its completion stores its own reply.
+        assert!(log.complete_turn("term-1", TurnOutcome::Completed, 1_500, Some("b done")));
+        let entry = &log.entries()[0];
+        assert_eq!(
+            (entry.id.as_str(), entry.state),
+            (next.as_str(), PromptLogState::Replied)
+        );
+        assert_eq!(entry.reply.as_deref(), Some("b done"));
+
+        // A pending entry whose Enter lands after the turn ahead finished runs
+        // then; a prompt sent in between queues behind it.
+        let first = pending_chat(&mut log, 2_000, "term-1", PromptLogAuthor::Owner, "c", true);
+        log.complete_turn("term-1", TurnOutcome::Completed, 2_100, Some("unlogged"));
+        let second = pending_chat(
+            &mut log,
+            2_150,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "d",
+            false,
+        );
+        assert_eq!(state_of(&log, &second), Some(PromptLogState::Queued));
+        assert!(log.settle_chat_prompt(&first, true, 2_200));
+        assert!(log.settle_chat_prompt(&second, true, 2_250));
+        assert_eq!(state_of(&log, &first), Some(PromptLogState::Working));
+        assert_eq!(state_of(&log, &second), Some(PromptLogState::Queued));
+        assert!(log.complete_turn("term-1", TurnOutcome::Completed, 2_300, Some("c done")));
+        let first_entry = log
+            .entries()
+            .iter()
+            .find(|entry| entry.id == first)
+            .unwrap();
+        assert_eq!(first_entry.reply.as_deref(), Some("c done"));
+        assert_eq!(state_of(&log, &second), Some(PromptLogState::Working));
+    }
+
+    #[test]
     fn terminal_typing_creates_textless_entry_and_skips_when_chat_waiting() {
         let mut log = PromptLog::default();
         let term_id = log
@@ -913,7 +1018,7 @@ mod tests {
                 "term-1".into(),
                 Some("omp".into()),
                 Some("jarvis".into()),
-                400,
+                Some(400),
             )
             .expect("terminal entry created");
         assert_eq!(log.entries().len(), 1);
@@ -952,7 +1057,7 @@ mod tests {
             false,
         );
         assert!(log
-            .record_terminal_prompt(2_100, "w1:p2".into(), "term-2".into(), None, None, 0)
+            .record_terminal_prompt(2_100, "w1:p2".into(), "term-2".into(), None, None, Some(0))
             .is_none());
     }
 
@@ -1155,7 +1260,9 @@ mod tests {
         let needs_you: HashSet<&str> = ["term-1"].into_iter().collect();
 
         // Default: exclude guests.
-        let view = log.list(false, None, None, LIST_PAGE_MAX_BYTES, &needs_you);
+        let view = log
+            .list(false, None, None, LIST_PAGE_MAX_BYTES, &needs_you)
+            .unwrap();
         assert_eq!(view.entries.len(), 2);
         assert_eq!(view.open, 2);
         assert_eq!(view.unread, 0);
@@ -1168,26 +1275,48 @@ mod tests {
         assert_eq!(log.needs_you_projection(&needs_you), vec!["term-1"]);
 
         // Include guests: guest entry appears newest first and counts toward unread.
-        let view_all = log.list(true, None, None, LIST_PAGE_MAX_BYTES, &needs_you);
+        let view_all = log
+            .list(true, None, None, LIST_PAGE_MAX_BYTES, &needs_you)
+            .unwrap();
         assert_eq!(view_all.entries.len(), 3);
         assert_eq!(view_all.entries[0].entry.id, id_guest);
         assert_eq!(view_all.open, 2);
         assert_eq!(view_all.unread, 1);
 
         // Pagination with before_id and limit; the cursor names the next page.
-        let page2 = log.list(
-            true,
-            Some(1),
-            Some(&id_guest),
-            LIST_PAGE_MAX_BYTES,
-            &needs_you,
-        );
+        let page2 = log
+            .list(
+                true,
+                Some(1),
+                Some(&id_guest),
+                LIST_PAGE_MAX_BYTES,
+                &needs_you,
+            )
+            .unwrap();
         assert_eq!(page2.entries.len(), 1);
         assert_eq!(page2.entries[0].entry.id, id2);
         assert_eq!(page2.next_before_id.as_deref(), Some(id2.as_str()));
-        let page3 = log.list(true, Some(1), Some(&id2), LIST_PAGE_MAX_BYTES, &needs_you);
+        let page3 = log
+            .list(true, Some(1), Some(&id2), LIST_PAGE_MAX_BYTES, &needs_you)
+            .unwrap();
         assert_eq!(page3.entries[0].entry.id, id1);
         assert_eq!(page3.next_before_id, None);
+
+        // A cursor that is not a listed entry is an error, not an empty last
+        // page: evicted or expired ids, and guest ids when guests are hidden.
+        for cursor in ["missing-id", id_guest.as_str()] {
+            assert_eq!(
+                log.list(
+                    false,
+                    Some(1),
+                    Some(cursor),
+                    LIST_PAGE_MAX_BYTES,
+                    &needs_you
+                ),
+                Err("before_id is not an entry in this list"),
+                "{cursor}"
+            );
+        }
     }
 
     #[test]
@@ -1219,13 +1348,15 @@ mod tests {
         let mut before_id: Option<String> = None;
         let mut pages = 0;
         loop {
-            let view = log.list(
-                false,
-                Some(MAX_ENTRIES as u32),
-                before_id.as_deref(),
-                LIST_PAGE_MAX_BYTES,
-                &HashSet::new(),
-            );
+            let view = log
+                .list(
+                    false,
+                    Some(MAX_ENTRIES as u32),
+                    before_id.as_deref(),
+                    LIST_PAGE_MAX_BYTES,
+                    &HashSet::new(),
+                )
+                .unwrap();
             let response = crate::api::schema::ResponseResult::PromptLogList {
                 entries: view.entries.clone(),
                 open: view.open,

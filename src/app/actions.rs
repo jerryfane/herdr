@@ -19,10 +19,6 @@ use super::state::{
     ToastKind, ToastNotification, ToastTarget,
 };
 
-/// How far back a terminal-typed prompt's transcript lookup reaches when the
-/// agent's idle start is unknown.
-const TERMINAL_PROMPT_UNKNOWN_IDLE_MS: u64 = 60_000;
-
 fn is_background_completion_transition(prev_state: AgentState, new_state: AgentState) -> bool {
     matches!(new_state, AgentState::Idle)
         && matches!(prev_state, AgentState::Working | AgentState::Blocked)
@@ -1870,8 +1866,9 @@ impl AppState {
         if change.previous_state != change.state {
             self.next_agent_state_change_seq += 1;
             let transition_now_ms = current_unix_ms();
-            // (agent label, agent name, when the idle state it left began).
-            let mut terminal_prompt_meta: Option<(Option<String>, Option<String>, u64)> = None;
+            // (agent label, agent name, when the idle state it left began, if known).
+            let mut terminal_prompt_meta: Option<(Option<String>, Option<String>, Option<u64>)> =
+                None;
             if let Some(terminal) = self.terminals.get_mut(&terminal_id) {
                 terminal.last_agent_state_change_seq = Some(self.next_agent_state_change_seq);
                 // Stamp when this status began, so the app can render a compact
@@ -1891,14 +1888,14 @@ impl AppState {
                     && change.agent_label.is_some()
                 {
                     // The typed prompt was sent after the agent went idle, so
-                    // the transcript lookup for its text starts there.
-                    let idle_since_ms = previous_status_since_ms.unwrap_or_else(|| {
-                        transition_now_ms.saturating_sub(TERMINAL_PROMPT_UNKNOWN_IDLE_MS)
-                    });
+                    // the transcript lookup for its text starts there. With no
+                    // idle stamp (e.g. a restored agent preset to idle) any
+                    // window could match an earlier prompt, so the entry stays
+                    // textless.
                     terminal_prompt_meta = Some((
                         change.agent_label.clone(),
                         terminal.agent_name.clone(),
-                        idle_since_ms,
+                        previous_status_since_ms,
                     ));
                 }
                 if is_background_completion_transition(change.previous_state, change.state)
@@ -5371,5 +5368,52 @@ mod tests {
             state.prompt_log.entries()[2].state,
             crate::api::schema::PromptLogState::Gone
         );
+    }
+
+    #[test]
+    fn terminal_prompt_after_restore_preset_idle_stays_textless() {
+        let mut state = app_with_workspaces(&["dev"]);
+        let pane_id = *state.workspaces[0].panes.keys().next().unwrap();
+        let terminal_id = state.workspaces[0]
+            .panes
+            .get(&pane_id)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        // Session restore presets the resumed agent to idle and drops the
+        // mutation, so its idle start is never stamped.
+        let terminal = state.terminals.get_mut(&terminal_id).unwrap();
+        let _ = terminal.set_detected_state_with_screen_signals_at(
+            Some(Agent::Omp),
+            AgentState::Idle,
+            false,
+            false,
+            false,
+            false,
+            std::time::Instant::now(),
+        );
+        assert_eq!(terminal.agent_status_since_unix_ms, None);
+        terminal.record_input_origin(crate::terminal::TurnOrigin::Mine);
+
+        state.handle_app_event(AppEvent::StateChanged {
+            pane_id,
+            runtime_epoch: None,
+            agent: Some(Agent::Omp),
+            state: AgentState::Working,
+            visible_blocker: false,
+            visible_working: true,
+            process_exited: false,
+            observed_at: std::time::Instant::now(),
+        });
+
+        // The typed turn is logged, but with no known idle start any
+        // transcript window could hold an earlier prompt: no text lookup.
+        assert_eq!(state.prompt_log.entries().len(), 1);
+        assert_eq!(
+            state.prompt_log.entries()[0].via,
+            crate::api::schema::PromptLogVia::Terminal
+        );
+        assert_eq!(state.prompt_log.entries()[0].text, None);
+        assert!(state.prompt_log.take_new_terminal_entries().is_empty());
     }
 }

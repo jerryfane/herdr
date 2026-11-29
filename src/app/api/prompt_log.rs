@@ -14,7 +14,7 @@ use crate::api::schema::{
     ResponseResult, TranscriptAuthor, TranscriptEntry,
 };
 use crate::app::actions::current_unix_ms;
-use crate::app::api::responses::encode_success;
+use crate::app::api::responses::{encode_error, encode_success};
 use crate::app::api::transcript::TranscriptSource;
 use crate::app::App;
 use crate::detect::AgentState;
@@ -109,13 +109,16 @@ impl App {
         params: PromptLogListParams,
     ) -> String {
         let needs_you_terminals = self.prompt_log_needs_you_terminals();
-        let view = self.state.prompt_log.list(
+        let view = match self.state.prompt_log.list(
             params.include_guests,
             params.limit,
             params.before_id.as_deref(),
             LIST_PAGE_MAX_BYTES,
             &needs_you_terminals,
-        );
+        ) {
+            Ok(view) => view,
+            Err(message) => return encode_error(id, "invalid_params", message),
+        };
 
         encode_success(
             id,
@@ -476,7 +479,7 @@ mod tests {
                 terminal_id.into(),
                 Some("omp".into()),
                 None,
-                now_ms.saturating_sub(1_000),
+                Some(now_ms.saturating_sub(1_000)),
             )
             .expect("terminal entry recorded")
     }
@@ -714,5 +717,29 @@ mod tests {
 
         assert!(app.state.prompt_log.entries().is_empty());
         assert!(prompt_log_events(&event_hub).is_empty());
+    }
+
+    #[test]
+    fn prompt_log_list_rejects_a_cursor_that_is_not_listed() {
+        let (mut app, _event_hub) = test_app();
+        let terminal_id = first_terminal_id(&app);
+        let entry_id = record_terminal_entry(&mut app, &terminal_id, current_unix_ms());
+        let list = |app: &mut App, before_id: &str| -> serde_json::Value {
+            let params = PromptLogListParams {
+                before_id: Some(before_id.to_owned()),
+                ..PromptLogListParams::default()
+            };
+            serde_json::from_str(&app.handle_prompt_log_list("l".into(), params)).unwrap()
+        };
+
+        let last_page = list(&mut app, &entry_id);
+        assert_eq!(last_page["result"]["entries"], serde_json::json!([]));
+
+        let stale = list(&mut app, "evicted-id");
+        assert_eq!(stale["error"]["code"], "invalid_params", "{stale}");
+        assert_eq!(
+            stale["error"]["message"], "before_id is not an entry in this list",
+            "{stale}"
+        );
     }
 }

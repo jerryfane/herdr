@@ -97,7 +97,9 @@ pub struct PromptLogListParams {
     /// Maximum entries to return (1 to 500). Default: 200.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
-    /// Return only entries strictly older than this entry id.
+    /// Return only entries strictly older than this entry id. It must be an
+    /// entry in the same listed set, else the call answers `invalid_params`
+    /// (restart from the newest page).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_id: Option<String>,
     /// Saved SSH machine alias to route this call to (coordinator only).

@@ -6257,7 +6257,7 @@
           "description": "`prompt_log.list`: list recorded prompts newest first.",
           "properties": {
             "before_id": {
-              "description": "Return only entries strictly older than this entry id.",
+              "description": "Return only entries strictly older than this entry id. It must be an\nentry in the same listed set, else the call answers `invalid_params`\n(restart from the newest page).",
               "type": [
                 "string",
                 "null"
