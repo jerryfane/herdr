@@ -5301,22 +5301,35 @@ fn antigravity_cli_hook_resume_command_keeps_agy_session_flags() {
                 command
             }
         };
-        let status = command
+        let mut child = command
             .env("HOOK", &hook)
             .env("PAYLOAD", &payload)
             .env("HERDR_ENV", "1")
             .env("HERDR_PANE_ID", "w1:p2")
             .env("HERDR_SOCKET_PATH", &socket)
-            .status()
+            .spawn()
             .unwrap();
-        assert!(status.success());
 
-        // The hook has exited, so its report is already queued on the socket.
+        // Read while the hook runs, as Herdr does: a report larger than the
+        // socket buffer (8 KiB on macOS) blocks the hook until it is read.
         listener.set_nonblocking(true).unwrap();
-        let (mut stream, _) = listener.accept().expect("the hook reported the session");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => panic!("the hook did not report the session: {err}"),
+            }
+        };
         stream.set_nonblocking(false).unwrap();
         let mut request = String::new();
         stream.read_to_string(&mut request).unwrap();
+        assert!(child.wait().unwrap().success());
         let request: Value = serde_json::from_str(request.trim()).unwrap();
         assert_eq!(request["method"], "pane.report_agent_session");
         assert_eq!(request["params"]["agent_session_id"], conversation_id);
