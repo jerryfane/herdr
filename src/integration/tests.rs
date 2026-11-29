@@ -5269,7 +5269,13 @@ fn antigravity_cli_hook_resume_command_keeps_agy_session_flags() {
     )
     .unwrap();
     fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
-    let socket = base.join("s.sock");
+    // macOS temp dirs are too long for a Unix socket path, so reuse the
+    // unique `<pid>-<nanos>` suffix under /tmp.
+    let unique = base.file_name().unwrap().to_string_lossy().into_owned();
+    let socket = PathBuf::from(format!(
+        "/tmp/herdr-agy-{}.sock",
+        unique.trim_start_matches("herdr-integration-install-test-")
+    ));
     let listener = UnixListener::bind(&socket).unwrap();
 
     let status = Command::new(&fake_agy)
@@ -5321,6 +5327,7 @@ fn antigravity_cli_hook_resume_command_keeps_agy_session_flags() {
         ])
     );
 
+    let _ = fs::remove_file(&socket);
     let _ = fs::remove_dir_all(base);
 }
 
