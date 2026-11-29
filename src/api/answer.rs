@@ -601,20 +601,12 @@ fn answer_agy(
         })?
         .filter(|ask| ask.id == params.ask_id)
         .ok_or_else(|| error("ask_not_pending", "the agent is not waiting on this ask"))?;
-    let question = match pending.questions.as_slice() {
-        [only]
-            if !only.multi
-                && crate::agent_transcript::agy::agy_form_drivable(&pending.questions) =>
-        {
-            only
-        }
-        _ => {
-            return Err(error(
-                "ask_unsupported",
-                "only a single single-select question can be answered",
-            ));
-        }
-    };
+    let question = drivable_question(&pending).ok_or_else(|| {
+        error(
+            "ask_unsupported",
+            "only a single single-select question can be answered",
+        )
+    })?;
     let target = question
         .options
         .iter()

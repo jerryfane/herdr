@@ -1181,6 +1181,19 @@ fn agy_answer_single_select_moves_cursor_and_confirms_in_db() {
         "is_multi_select": false,
         "options": ["(Recommended) Main", "Preview", "Canary"]
     }]));
+    let db_path = h.fake.lock().unwrap().db_path.clone();
+
+    // 1-question single-select agy ask surfaces as a plain answerable PendingAsk.
+    let pending = crate::agent_transcript::agy::pending_ask(&db_path)
+        .unwrap()
+        .expect("pending ask");
+    assert_eq!(pending.id, h.ask_id);
+    assert!(pending.form.is_none());
+    assert!(pending.answerable);
+    assert!(!pending.form_answerable);
+    assert!(pending.dismissable);
+    assert_eq!(pending.questions[0].recommended, Some(0));
+
     let params = AgentAnswerParams {
         target: h.pane_id.clone(),
         ask_id: h.ask_id.clone(),
@@ -1190,11 +1203,187 @@ fn agy_answer_single_select_moves_cursor_and_confirms_in_db() {
     assert_eq!(res["result"]["status"], "answered", "{res}");
     assert_eq!(h.fake.lock().unwrap().keys, ["down", "down", "enter"]);
 
+    // Settled transcript entry is a plain Ask with clean answer string (no question prefix).
+    let page = crate::agent_transcript::agy::read_page(
+        &db_path,
+        &crate::agent_transcript::PageRequest::default(),
+    )
+    .unwrap();
+    assert!(page.pending_ask.is_none());
+    assert!(matches!(
+        page.entries.last(),
+        Some(crate::api::schema::TranscriptEntry::Ask {
+            id,
+            answer: Some(ans),
+            form: None,
+            form_answer: None,
+            form_status: None,
+            ..
+        }) if id == &h.ask_id && ans == &["Canary"]
+    ));
+
     // Second attempt on same ask_id is refused by claim without pressing any keys.
     let before_keys = h.fake.lock().unwrap().keys.len();
     let again = run_agy_app(&h, |tx| answer_response("r2".into(), &params, tx, FAST));
     assert_eq!(error_code(&again), "ask_not_pending");
     assert_eq!(h.fake.lock().unwrap().keys.len(), before_keys);
+}
+
+#[test]
+fn agy_answer_plain_single_select_exact_match_gating_and_dismiss() {
+    // 1) Invalid / non-exact option labels rejected before any key, then row-0
+    //    (Recommended) option submits cleanly with just Enter.
+    let h = agy_harness(json!([{
+        "question": "Which branch?",
+        "is_multi_select": false,
+        "options": ["(Recommended) Main", "Preview"]
+    }]));
+    for bad_opt in ["Main", "preview", "Write-in...", "Custom"] {
+        let params = AgentAnswerParams {
+            target: h.pane_id.clone(),
+            ask_id: h.ask_id.clone(),
+            option: bad_opt.into(),
+        };
+        let res = run_agy_app(&h, |tx| answer_response("bad".into(), &params, tx, FAST));
+        assert_eq!(error_code(&res), "invalid_request", "{bad_opt}");
+    }
+    assert!(h.fake.lock().unwrap().keys.is_empty());
+
+    let ok_params = AgentAnswerParams {
+        target: h.pane_id.clone(),
+        ask_id: h.ask_id.clone(),
+        option: "(Recommended) Main".into(),
+    };
+    let ok = run_agy_app(&h, |tx| answer_response("ok".into(), &ok_params, tx, FAST));
+    assert_eq!(ok["result"]["status"], "answered", "{ok}");
+    assert_eq!(h.fake.lock().unwrap().keys, ["enter"]);
+
+    // 2) Single-select dismiss sends one Esc and renders plain cancelled Ask entry.
+    let h_dismiss = agy_harness(json!([{
+        "question": "Proceed?",
+        "is_multi_select": false,
+        "options": ["Yes", "No"]
+    }]));
+    let dismiss_db = h_dismiss.fake.lock().unwrap().db_path.clone();
+    let d_params = AgentDismissAskParams {
+        target: h_dismiss.pane_id.clone(),
+        ask_id: h_dismiss.ask_id.clone(),
+    };
+    let d_res = run_agy_app(&h_dismiss, |tx| {
+        dismiss_response("d1".into(), &d_params, tx, FAST)
+    });
+    assert_eq!(d_res["result"]["dismissed"], true, "{d_res}");
+    assert_eq!(h_dismiss.fake.lock().unwrap().keys, ["escape"]);
+    let d_page = crate::agent_transcript::agy::read_page(
+        &dismiss_db,
+        &crate::agent_transcript::PageRequest::default(),
+    )
+    .unwrap();
+    assert!(d_page.pending_ask.is_none());
+    assert!(matches!(
+        d_page.entries.last(),
+        Some(crate::api::schema::TranscriptEntry::Ask {
+            id,
+            answer: None,
+            form: None,
+            form_answer: None,
+            form_status: Some(crate::api::schema::AskFormStatus::Cancelled),
+            ..
+        }) if id == &h_dismiss.ask_id
+    ));
+
+    // 3) Multi-select, multi-question, and duplicate-option asks refuse agent.answer
+    //    with ask_unsupported before any key.
+    let h_multi = agy_harness(json!([{
+        "question": "Targets?",
+        "is_multi_select": true,
+        "options": ["Desktop", "iOS"]
+    }]));
+    let multi_pending =
+        crate::agent_transcript::agy::pending_ask(&h_multi.fake.lock().unwrap().db_path)
+            .unwrap()
+            .unwrap();
+    assert!(multi_pending.form.is_some());
+    assert!(multi_pending.form_answerable);
+    assert!(!multi_pending.answerable);
+    let p_multi = AgentAnswerParams {
+        target: h_multi.pane_id.clone(),
+        ask_id: h_multi.ask_id.clone(),
+        option: "Desktop".into(),
+    };
+    assert_eq!(
+        error_code(&run_agy_app(&h_multi, |tx| answer_response(
+            "m1".into(),
+            &p_multi,
+            tx,
+            FAST
+        ))),
+        "ask_unsupported"
+    );
+    assert!(h_multi.fake.lock().unwrap().keys.is_empty());
+
+    let h_two_q = agy_harness(json!([
+        {
+            "question": "First?",
+            "is_multi_select": false,
+            "options": ["A", "B"]
+        },
+        {
+            "question": "Second?",
+            "is_multi_select": false,
+            "options": ["X", "Y"]
+        }
+    ]));
+    let two_q_pending =
+        crate::agent_transcript::agy::pending_ask(&h_two_q.fake.lock().unwrap().db_path)
+            .unwrap()
+            .unwrap();
+    assert!(two_q_pending.form.is_some());
+    assert!(two_q_pending.form_answerable);
+    assert!(!two_q_pending.answerable);
+    let p_two_q = AgentAnswerParams {
+        target: h_two_q.pane_id.clone(),
+        ask_id: h_two_q.ask_id.clone(),
+        option: "A".into(),
+    };
+    assert_eq!(
+        error_code(&run_agy_app(&h_two_q, |tx| answer_response(
+            "m2".into(),
+            &p_two_q,
+            tx,
+            FAST
+        ))),
+        "ask_unsupported"
+    );
+    assert!(h_two_q.fake.lock().unwrap().keys.is_empty());
+
+    let h_dup = agy_harness(json!([{
+        "question": "Ambiguous?",
+        "is_multi_select": false,
+        "options": ["Same", "Same"]
+    }]));
+    let dup_pending =
+        crate::agent_transcript::agy::pending_ask(&h_dup.fake.lock().unwrap().db_path)
+            .unwrap()
+            .unwrap();
+    assert!(dup_pending.form.is_none());
+    assert!(!dup_pending.answerable);
+    assert!(!dup_pending.form_answerable);
+    let p_dup = AgentAnswerParams {
+        target: h_dup.pane_id.clone(),
+        ask_id: h_dup.ask_id.clone(),
+        option: "Same".into(),
+    };
+    assert_eq!(
+        error_code(&run_agy_app(&h_dup, |tx| answer_response(
+            "dup1".into(),
+            &p_dup,
+            tx,
+            FAST
+        ))),
+        "ask_unsupported"
+    );
+    assert!(h_dup.fake.lock().unwrap().keys.is_empty());
 }
 
 #[test]
