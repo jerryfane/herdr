@@ -1,12 +1,14 @@
-//! Drives omp's HTML form `ask` (omp ≥ 18.18.3, upstream
-//! `packages/tui/src/html-form/dialog.ts`) with keys.
+//! Drives omp's HTML form `ask` (both omp 18.x `dialog.ts` flat/paged panels
+//! and omp 19.2+ `html-form/model.ts` + `styles/forms/html-form.ts` folded
+//! one-field-at-a-time panels) with keys.
 //!
 //! The terminal form has one focus stop per enabled option row of a radio,
 //! checkbox or multi-select group (then the group's Other row), one per
 //! dropdown (single `<select>`) and text field, then Submit. ↑/↓ move one stop;
-//! Tab jumps to the next field's first stop; Enter on a radio option picks it
-//! and moves on; Space toggles a checkbox; typing on an Other row or a text
-//! field edits it; ←/→ change a dropdown; Enter on Submit submits.
+//! Tab jumps to the next field (its first stop on omp 18.x, or its
+//! default-checked option on omp 19.2+); Space toggles/picks a choice; typing
+//! on an Other row or a text field edits it; ←/→ change a dropdown; Enter on
+//! Submit submits.
 //!
 //! [`plan`] validates the requested values and settles every field's
 //! target. [`drive`] checks the form is untouched ([`start_state`]), then sets
@@ -400,61 +402,109 @@ struct Row {
     text: String,
 }
 
-fn parse_row(line: &str) -> Row {
-    let line = trim_right_edge(line.trim_start_matches(LEFT_EDGE));
-    let (focused, rest) = match line.chars().next() {
-        Some(glyph) if CURSOR_GLYPHS.contains(&glyph) => {
-            let rest = &line[glyph.len_utf8()..];
-            // An ascii `>` cursor only counts when a space follows it.
-            if rest.starts_with(' ') {
-                (true, rest.trim_start_matches(' '))
-            } else {
-                (false, line)
-            }
+/// Strip one panel left border (`│ ` / `| `) if present, reporting whether a
+/// panel border was stripped. Keeping the inner column origin intact lets
+/// [`parse_row`] tell a folded unanswered field (`│ ○ Question`) apart from
+/// an unfocused option row (`│   ○ Option`, indented by the 2-cell cursor slot).
+fn strip_panel_left(line: &str) -> (&str, bool) {
+    let trimmed = line.trim_start_matches(' ');
+    for edge in ['│', '|', '┃', '║'] {
+        if let Some(rest) = trimmed.strip_prefix(edge) {
+            return (rest.strip_prefix(' ').unwrap_or(rest), true);
         }
-        _ => (false, line),
+    }
+    (line, false)
+}
+
+fn cursor_split(text: &str) -> Option<&str> {
+    let glyph = text.chars().next()?;
+    if !CURSOR_GLYPHS.contains(&glyph) {
+        return None;
+    }
+    let rest = &text[glyph.len_utf8()..];
+    if rest.starts_with(' ') {
+        Some(rest.trim_start_matches(' '))
+    } else if rest.is_empty() && glyph != '>' {
+        // omp 19.2+ draws an unlabeled focused text/dropdown row as `│ ❯   │`,
+        // which trims to `❯` after stripping the right border.
+        Some("")
+    } else {
+        None
+    }
+}
+
+fn parse_row(line: &str) -> Row {
+    let line = trim_right_edge(line);
+    let (inner, boxed) = strip_panel_left(line);
+    let (focused, in_slot, rest) = if boxed {
+        if let Some(after) = cursor_split(inner) {
+            (true, true, after)
+        } else if inner.starts_with("  ") {
+            (false, true, inner.trim_start_matches(' '))
+        } else {
+            (false, false, inner)
+        }
+    } else {
+        let trimmed = inner.trim_start_matches(' ');
+        let indent = inner.len() - trimmed.len();
+        if let Some(after) = cursor_split(trimmed) {
+            (true, true, after)
+        } else {
+            (false, indent >= 2, trimmed)
+        }
     };
-    for (selected, unselected) in RADIO_MARKERS.into_iter().chain(CHECKBOX_MARKERS) {
-        for (marker, is_selected) in [(selected, true), (unselected, false)] {
-            if let Some(text) = rest
-                .strip_prefix(marker)
-                .and_then(|text| text.strip_prefix(' '))
-            {
-                return Row {
-                    focused,
-                    marker: Some(is_selected),
-                    text: one_line(text),
-                };
+    if in_slot {
+        for (selected, unselected) in RADIO_MARKERS.into_iter().chain(CHECKBOX_MARKERS) {
+            for (marker, is_selected) in [(selected, true), (unselected, false)] {
+                if let Some(text) = rest
+                    .strip_prefix(marker)
+                    .and_then(|text| text.strip_prefix(' '))
+                {
+                    return Row {
+                        focused,
+                        marker: Some(is_selected),
+                        text: one_line(text),
+                    };
+                }
             }
         }
     }
     Row {
         focused,
         marker: None,
-        text: one_line(rest),
+        text: one_line(rest.trim_start_matches(LEFT_EDGE)),
     }
 }
 
-fn rows_of(screen: &str) -> Vec<Row> {
-    screen.lines().map(parse_row).collect()
-}
-
 /// Whether an option row's text is `label` as omp draws it: the whole first
-/// line, or (a wrapped label) a prefix of it ending at a word.
+/// line (omp 18.x) or flattened single line (omp 19.2+ replaces `\n` with a
+/// space), a prefix ending at a word boundary when wrapped, or truncated with
+/// `…` in a narrow pane.
 fn reads_as_label(text: &str, label: &str) -> bool {
-    let label = first_line(label);
-    !text.is_empty()
-        && (text == label || (label.starts_with(text) && label[text.len()..].starts_with(' ')))
+    let matches_line = |full: &str| {
+        !text.is_empty()
+            && (text == full
+                || (full.starts_with(text) && full[text.len()..].starts_with(' '))
+                || text
+                    .strip_suffix('…')
+                    .is_some_and(|cut| !cut.is_empty() && full.starts_with(cut)))
+    };
+    matches_line(&first_line(label)) || matches_line(&one_line(label))
 }
 
 /// The synthetic Other row's text (after `Other: `), `None` when the row is
-/// not an Other row. An empty Other shows its placeholder.
+/// not an Other row. An empty Other shows its placeholder (possibly cut with
+/// `…` in a narrow pane).
 fn other_text(text: &str) -> Option<&str> {
     let rest = text
         .strip_prefix(OTHER_LABEL)?
         .strip_prefix(':')?
         .trim_start();
-    Some(if rest == OTHER_PLACEHOLDER { "" } else { rest })
+    let is_placeholder = rest == OTHER_PLACEHOLDER
+        || rest
+            .strip_suffix('…')
+            .is_some_and(|cut| !cut.is_empty() && OTHER_PLACEHOLDER.starts_with(cut));
+    Some(if is_placeholder { "" } else { rest })
 }
 
 /// An option row the untouched form draws, in screen order.
@@ -510,10 +560,75 @@ fn expected_rows(form: &ParsedForm) -> (Vec<ExpectedRow>, Vec<(Stop, usize)>) {
     (rows, stops)
 }
 
-/// How many rows from `start` the label `label` takes: omp wraps it at the
-/// panel width (at a space, or inside a long word), and the last row may add
-/// the required star and a number field's bounds. An empty label is one row
-/// holding just the cursor. `None` when the rows do not read as the label.
+/// The option rows of one open choice field as omp 19.2+ draws it
+/// (`styles/forms/html-form.ts:299`, `model.ts:415-421`): enabled options
+/// only (disabled options are hidden), then Other.
+fn expected_rows_omp19_field(
+    form: &ParsedForm,
+    field: usize,
+) -> (Vec<ExpectedRow>, Vec<(Stop, usize)>) {
+    let mut rows = Vec::new();
+    let mut stops = Vec::new();
+    let Some(choice) = form.fields.get(field).and_then(|entry| entry.choice()) else {
+        return (rows, stops);
+    };
+    if choice.is_dropdown() {
+        return (rows, stops);
+    }
+    let checked = choice.initial_checked();
+    for (option, entry) in choice.options.iter().enumerate() {
+        if entry.disabled {
+            continue;
+        }
+        stops.push((Stop::Option { field, option }, rows.len()));
+        rows.push(ExpectedRow {
+            label: entry.label.clone(),
+            other: false,
+            selected: checked.contains(&option),
+        });
+    }
+    if choice.other {
+        stops.push((Stop::Other { field }, rows.len()));
+        rows.push(ExpectedRow {
+            label: String::new(),
+            other: true,
+            selected: false,
+        });
+    }
+    (rows, stops)
+}
+
+/// The stop index omp 19.2+ focuses when opening a field (`model.ts:439-451`,
+/// `#enter(index, "answer")`): for a non-dropdown choice field, its first
+/// enabled pre-checked option; otherwise its first stop.
+fn omp19_field_initial_stop(
+    form: &ParsedForm,
+    stops: &[Stop],
+    own: std::ops::Range<usize>,
+) -> usize {
+    let Some(field) = stops[own.start].field() else {
+        return own.start;
+    };
+    let Some(choice) = form.fields[field].choice() else {
+        return own.start;
+    };
+    if choice.is_dropdown() {
+        return own.start;
+    }
+    let checked = choice.initial_checked();
+    own.clone()
+        .find(|&index| {
+            matches!(stops[index], Stop::Option { option, .. } if checked.contains(&option))
+        })
+        .unwrap_or(own.start)
+}
+
+/// How many rows from `start` the label `label` takes: omp 18.x wraps it at
+/// the panel width (at a space, or inside a long word), omp 19.2+ truncates
+/// it to one line with `…` (`labelLine`, `styles/forms/html-form.ts:286`),
+/// and the last row may add the required star and a number field's bounds.
+/// An empty label is one row holding just the cursor. `None` when the rows
+/// do not read as the label.
 fn label_rows(rows: &[Row], start: usize, label: &str) -> Option<usize> {
     let label = one_line(label);
     let first = rows.get(start)?;
@@ -539,6 +654,16 @@ fn label_rows(rows: &[Row], start: usize, label: &str) -> Option<usize> {
             }
         } else if let Some(suffix) = text.strip_prefix(rest) {
             return is_label_suffix(suffix).then_some(offset + 1);
+        } else if offset == 0 {
+            if let Some(cut) = text.strip_suffix('…') {
+                if !cut.is_empty()
+                    && (rest.starts_with(cut)
+                        || cut.strip_prefix(rest).is_some_and(is_label_suffix))
+                {
+                    return Some(1);
+                }
+            }
+            return None;
         } else {
             return None;
         }
@@ -591,21 +716,38 @@ fn is_rule(line: &str, left: [char; 2]) -> bool {
         .is_some_and(|rest| rest.starts_with(BOX_HORIZONTAL))
 }
 
-/// The ask panel on the screen: its top border (with the page, see
-/// [`panel_top`]) and its bottom border. omp builds it as the body, a
-/// `PanelDivider` rule, then a one-row footer (dialog.ts:362-366), closed by
-/// `bottomBorder` (chrome/overlay-box.ts:41-44). Under the ascii preset the
-/// divider and the bottom border are both `+---+`; the bottom is the first
-/// one no panel row (`│`/`|`) follows.
+/// Which omp HTML-form terminal layout the screen shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormStyle {
+    /// omp 18.x (`dialog.ts`): all fields expanded (or paged), with a
+    /// divider and footer row inside the box; focus opens/Tabs to stop 0.
+    Legacy,
+    /// omp 19.2+ (`html-form/model.ts` + `styles/forms/html-form.ts`): one
+    /// field open at a time, other fields folded (`✓`/`○`/`!`), no in-box
+    /// footer; focus opens/Tabs to a choice field's pre-checked option.
+    Folded,
+    /// Unboxed screen (or truncated panel without its bottom border).
+    Unknown,
+}
+
+/// The ask panel on the screen: its top border (with page or progress, see
+/// [`panel_top`]), its bottom border, and which layout it uses. omp 18.x
+/// builds it as the body, a `PanelDivider` rule, then a one-row footer
+/// (`dialog.ts:362-366`), closed by `bottomBorder` (`overlay-box.ts:41-44`).
+/// omp 19.2+ uses `boxRows` (`panels/common.ts:131-150`) with no in-box
+/// footer. Under the ascii preset the divider and the bottom border are both
+/// `+---+`; the bottom is the first one no panel row (`│`/`|`) follows.
 struct Panel {
     top: usize,
     page: Option<(usize, usize)>,
+    progress: Option<(usize, usize)>,
     bottom: usize,
+    style: FormStyle,
 }
 
 fn panel(lines: &[&str]) -> Option<Panel> {
-    let (top, page) = panel_top(lines)?;
-    let bottom = (top + 1..lines.len())
+    let top_info = panel_top(lines)?;
+    let bottom = (top_info.index + 1..lines.len())
         .find(|&index| {
             is_rule(lines[index], BOX_BOTTOM_LEFT)
                 && !lines
@@ -613,7 +755,35 @@ fn panel(lines: &[&str]) -> Option<Panel> {
                     .is_some_and(|next| next.trim_start().starts_with(BOX_VERTICAL))
         })
         .unwrap_or(lines.len() - 1);
-    Some(Panel { top, page, bottom })
+    let has_bottom_border = is_rule(lines[bottom], BOX_BOTTOM_LEFT);
+    let mut panel = Panel {
+        top: top_info.index,
+        page: top_info.page,
+        progress: top_info.progress,
+        bottom,
+        style: FormStyle::Unknown,
+    };
+    let has_footer = panel.footer(lines).is_some();
+    let has_closed_box = has_bottom_border
+        && bottom > top_info.index + 1
+        && lines[top_info.index + 1..bottom]
+            .iter()
+            .all(|line| line.trim_end().ends_with(BOX_VERTICAL));
+    panel.style = if has_footer || top_info.page.is_some() {
+        FormStyle::Legacy
+    } else if top_info.omp19_header || (!has_footer && has_closed_box) {
+        FormStyle::Folded
+    } else {
+        FormStyle::Unknown
+    };
+    Some(panel)
+}
+
+fn panel_slice<'a>(lines: &'a [&'a str], panel: Option<&Panel>) -> &'a [&'a str] {
+    match panel {
+        Some(panel) => &lines[panel.top..=panel.bottom],
+        None => lines,
+    }
 }
 
 impl Panel {
@@ -626,14 +796,39 @@ impl Panel {
     }
 }
 
-/// The form panel's title (`DEFAULT_TITLE`, dialog.ts:124).
+/// The form panel's title (`DEFAULT_TITLE`, dialog.ts:124; `title`,
+/// `styles/forms/html-form.ts:616-620`).
 const ASK_TITLE: &str = "Ask";
+/// Right corner of the panel's top border (`boxRound.topRight`: unicode/nerd
+/// `╮`, ascii `+`).
+const BOX_TOP_RIGHT: [char; 2] = ['╮', '+'];
 
-/// The ask panel's top border: its line index, and the page it shows as
-/// `(page, pages)` (1-based) when omp paged the form. The title is `Ask`,
-/// `Ask (30s)` while a timeout counts down, then ` · 2/3` on a paged form
-/// (`render` and `#titleText`, dialog.ts:598-605, :1247-1250).
-fn panel_top(lines: &[&str]) -> Option<(usize, Option<(usize, usize)>)> {
+struct PanelTop {
+    index: usize,
+    page: Option<(usize, usize)>,
+    progress: Option<(usize, usize)>,
+    /// True when the header carries omp 19.2+'s ` · N of M answered` progress
+    /// (full or narrow-pane truncated).
+    omp19_header: bool,
+}
+
+fn strip_countdown(text: &str) -> &str {
+    text.strip_prefix(" (")
+        .and_then(|rest| rest.split_once("s)"))
+        .filter(|(secs, _)| !secs.is_empty() && secs.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(text, |(_, after)| after)
+}
+
+/// The ask panel's top border: its line index, and either the page
+/// `(page, pages)` (omp 18.x paged form) or progress `(answered, total)`
+/// (omp 19.2+ multi-field form).
+///
+/// Supported titles:
+/// - `Ask` / `Ask (30s)`
+/// - `Ask · 2/3` / `Ask (30s) · 2/3` (omp 18.x)
+/// - `Ask · 1 of 2 answered` / `Ask · 1 of 2 answered (30s)` (omp 19.2+)
+/// - Narrow-pane truncated `Ask · 1 of 2 ans…╮` / `Ask · 1 of 2...+`
+fn panel_top(lines: &[&str]) -> Option<PanelTop> {
     lines.iter().enumerate().rev().find_map(|(index, line)| {
         let title = line
             .trim_start()
@@ -641,22 +836,116 @@ fn panel_top(lines: &[&str]) -> Option<(usize, Option<(usize, usize)>)> {
             .strip_prefix(BOX_HORIZONTAL)?
             .strip_prefix(' ')?
             .strip_prefix(ASK_TITLE)?;
-        let title = match title.strip_prefix(" (") {
-            Some(countdown) => countdown.split_once("s)")?.1,
-            None => title,
-        };
+        let title = strip_countdown(title);
         if title
             .strip_prefix(' ')
-            .is_some_and(|rule| rule.starts_with(BOX_HORIZONTAL))
+            .is_some_and(|rule| rule.starts_with(BOX_HORIZONTAL) || rule.starts_with(BOX_TOP_RIGHT))
         {
-            return Some((index, None));
+            return Some(PanelTop {
+                index,
+                page: None,
+                progress: None,
+                omp19_header: false,
+            });
         }
-        let (page, rest) = title.strip_prefix(" · ")?.split_once('/')?;
-        let pages: String = rest.chars().take_while(char::is_ascii_digit).collect();
-        let page = page.parse().ok()?;
-        let pages = pages.parse().ok()?;
-        Some((index, Some((page, pages))))
+        let after_dot = title.strip_prefix(" · ")?;
+        if let Some((page, rest)) = after_dot.split_once('/') {
+            let pages: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            if let (Ok(page), Ok(pages)) = (page.parse(), pages.parse()) {
+                return Some(PanelTop {
+                    index,
+                    page: Some((page, pages)),
+                    progress: None,
+                    omp19_header: false,
+                });
+            }
+        }
+        if let Some((answered, rest)) = after_dot.split_once(" of ") {
+            if let Ok(answered) = answered.parse() {
+                if let Some((total, rest)) = rest.split_once(" answered") {
+                    if let Ok(total) = total.parse() {
+                        let rest = strip_countdown(rest);
+                        let valid_tail = rest.strip_prefix(' ').is_some_and(|rule| {
+                            rule.starts_with(BOX_HORIZONTAL) || rule.starts_with(BOX_TOP_RIGHT)
+                        }) || rest.trim_end().ends_with(BOX_TOP_RIGHT);
+                        if valid_tail {
+                            return Some(PanelTop {
+                                index,
+                                page: None,
+                                progress: Some((answered, total)),
+                                omp19_header: true,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        // Narrow pane: `boxRows` truncated ` Ask · N of M answered ` with `…` / `...`.
+        let trimmed = after_dot.trim_end();
+        if after_dot
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_digit())
+            && trimmed
+                .strip_suffix(BOX_TOP_RIGHT)
+                .is_some_and(|body| body.ends_with('…') || body.ends_with("..."))
+        {
+            return Some(PanelTop {
+                index,
+                page: None,
+                progress: None,
+                omp19_header: true,
+            });
+        }
+        None
     })
+}
+
+/// Whether `field` is reachable by keyboard (`model.ts:424-426`).
+fn is_reachable(form: &ParsedForm, field: usize) -> bool {
+    match &form.fields[field].kind {
+        FieldKind::Text(_) => true,
+        FieldKind::Choice(choice) => {
+            choice.options.iter().any(|o| !o.disabled) || (choice.other && !choice.is_dropdown())
+        }
+    }
+}
+
+/// Initial `(answered, total)` progress omp 19.2+ shows in the header
+/// (`model.ts:363-367`), plus whether `answered` is exact (false when a
+/// prefilled text field carries `pattern` or `type="url"`, whose validation
+/// omp owns).
+fn expected_omp19_progress(form: &ParsedForm) -> (usize, usize, bool) {
+    let mut total = 0;
+    let mut answered = 0;
+    let mut exact = true;
+    for (index, field) in form.fields.iter().enumerate() {
+        if field.name.is_empty() || !is_reachable(form, index) {
+            continue;
+        }
+        total += 1;
+        if let FieldKind::Text(input) = &field.kind {
+            if !input.value.trim().is_empty()
+                && (input.pattern.is_some() || input.input_type == "url")
+            {
+                exact = false;
+            }
+        }
+        let value = match &field.kind {
+            FieldKind::Text(input) => Some(text_value(input, &input.value)),
+            FieldKind::Choice(choice) => choice_value(choice, &choice.initial_checked(), None),
+        };
+        let non_empty = match &value {
+            None => false,
+            Some(FormValue::Text(t)) => !t.is_empty(),
+            Some(FormValue::List(items)) => !items.is_empty(),
+            Some(FormValue::Number(_)) => true,
+        };
+        if non_empty && field_error(field, value.as_ref()).is_none() {
+            answered += 1;
+        }
+    }
+    (answered, total, exact)
 }
 
 /// Why a screen does not show the form as it opens ([`start_state`]); the
@@ -700,29 +989,108 @@ impl std::fmt::Display for NotAtStart {
     }
 }
 
-/// Whether `screen` shows the form as it opens: the focus on its first stop,
-/// and every visible option row (Other included) in its default state, read
-/// in exactly one way against the rows the untouched form draws. Only the
-/// starting focus matters to the drive (it sets every field outright and
-/// checks each one as it goes); the rest refuses a form someone is filling
-/// in the terminal.
-pub(crate) fn start_state(screen: &str, form: &ParsedForm) -> Result<(), NotAtStart> {
+fn align_expected(rows: &[Row], markers: &[usize], expected: &[ExpectedRow]) -> Vec<usize> {
+    (0..expected.len())
+        .filter(|&start| {
+            markers.len() <= expected.len() - start
+                && markers
+                    .iter()
+                    .zip(&expected[start..])
+                    .all(|(&row, want)| want.matches(&rows[row]))
+        })
+        .collect()
+}
+
+fn check_choice_start(
+    rows: &[Row],
+    markers: &[usize],
+    focused_markers: &[usize],
+    expected: &[ExpectedRow],
+    stop_rows: &[(Stop, usize)],
+    want_stop: Stop,
+    want_index: usize,
+) -> Result<usize, NotAtStart> {
+    let want = stop_rows
+        .iter()
+        .find(|(candidate, _)| *candidate == want_stop)
+        .map(|(_, row)| *row)
+        .ok_or(NotAtStart::OptionsChanged)?;
+    let focused = match focused_markers {
+        [focused] => *focused,
+        [] if rows.iter().any(|row| row.focused) => return Err(NotAtStart::FocusNotFirst),
+        [] => return Err(NotAtStart::NoFocus),
+        _ => return Err(NotAtStart::SeveralFocused),
+    };
+    let alignments = align_expected(rows, markers, expected);
+    match alignments.as_slice() {
+        [start] if want >= *start && markers.get(want - start) == Some(&focused) => Ok(want_index),
+        [_] => Err(NotAtStart::FocusNotFirst),
+        [] => Err(NotAtStart::OptionsChanged),
+        _ => Err(NotAtStart::OptionsAmbiguous),
+    }
+}
+
+/// Whether a screen with `rows` shows dropdown `field` focused (handling both
+/// labeled dropdowns and unlabeled dropdowns in omp 18.x's 1-row form and
+/// omp 19.2+'s 2-row empty-label + value-row form).
+fn select_focused(rows: &[Row], label: &str, option_count: usize) -> bool {
+    if one_line(label).is_empty() {
+        let mut one_row = rows.iter().filter(|row| {
+            row.focused && dropdown_position(&row.text, Some(option_count)).is_some()
+        });
+        if one_row.next().is_some() && one_row.next().is_none() {
+            return true;
+        }
+        return focused_label(rows, label)
+            .and_then(|(start, count)| rows.get(start + count))
+            .is_some_and(|row| dropdown_position(&row.text, Some(option_count)).is_some());
+    }
+    focused_label(rows, label).is_some()
+}
+
+/// Whether `screen` shows the form as it opens, returning the actual focused
+/// stop index in [`stops`] (`0` on omp 18.x, or the first field's pre-checked
+/// option stop on omp 19.2+), and checking every visible option row (Other
+/// included) is in its default state. Only the starting focus matters to the
+/// drive (it sets every field outright and checks each one as it goes); the
+/// rest refuses a form someone is filling in the terminal.
+#[cfg(test)]
+pub(crate) fn start_state(screen: &str, form: &ParsedForm) -> Result<usize, NotAtStart> {
+    start_state_with_style(screen, form).map(|(at, _)| at)
+}
+
+fn start_state_with_style(
+    screen: &str,
+    form: &ParsedForm,
+) -> Result<(usize, FormStyle), NotAtStart> {
     let stops = stops(form);
     let lines: Vec<&str> = screen.lines().collect();
     let panel = panel(&lines);
+    let style = panel.as_ref().map_or(FormStyle::Unknown, |p| p.style);
     // Only the panel's rows count when it is on screen: the composer under
     // it shows its own `❯` (with a draft after it).
-    let rows = rows_of(&match &panel {
-        Some(panel) => lines[panel.top..=panel.bottom].join("\n"),
-        None => screen.to_owned(),
-    });
-    // No focused row inside the panel: omp shows a page the focus is not on
-    // (it opened on context before the first stop, or someone paged).
+    let rows: Vec<Row> = panel_slice(&lines, panel.as_ref())
+        .iter()
+        .map(|line| parse_row(line))
+        .collect();
+    // No focused row inside the panel: omp 18.x shows a context page the
+    // focus is not on, or omp 19.2+ gave keys to a composer draft.
     let focused = rows.iter().any(|row| row.focused);
-    match panel.and_then(|panel| panel.page) {
-        _ if focused => {}
-        Some((page, pages)) => return Err(NotAtStart::FocusOffPage { page, pages }),
-        None => return Err(NotAtStart::NoPanel),
+    if !focused {
+        return Err(match panel {
+            Some(Panel {
+                page: Some((page, pages)),
+                ..
+            }) => NotAtStart::FocusOffPage { page, pages },
+            Some(_) => NotAtStart::NoFocus,
+            None => NotAtStart::NoPanel,
+        });
+    }
+    if let Some((answered, total)) = panel.as_ref().and_then(|p| p.progress) {
+        let (want_answered, want_total, exact) = expected_omp19_progress(form);
+        if total != want_total || (exact && answered != want_answered) {
+            return Err(NotAtStart::OptionsChanged);
+        }
     }
     let markers: Vec<usize> = (0..rows.len())
         .filter(|index| rows[*index].marker.is_some())
@@ -732,55 +1100,77 @@ pub(crate) fn start_state(screen: &str, form: &ParsedForm) -> Result<(), NotAtSt
         .copied()
         .filter(|index| rows[*index].focused)
         .collect();
-    let (expected, stop_rows) = expected_rows(form);
-    // Every place the visible option rows, all of them in order, line up
-    // with the expected ones (a paged form shows a window of them).
-    let alignments: Vec<usize> = (0..expected.len())
-        .filter(|&start| {
-            markers.len() <= expected.len() - start
-                && markers
-                    .iter()
-                    .zip(&expected[start..])
-                    .all(|(&row, want)| want.matches(&rows[row]))
-        })
-        .collect();
-    let aligned = || match alignments.as_slice() {
-        _ if markers.is_empty() => Ok(()),
-        [] => Err(NotAtStart::OptionsChanged),
-        [_] => Ok(()),
-        _ => Err(NotAtStart::OptionsAmbiguous),
-    };
     match stops[0] {
-        stop @ (Stop::Option { .. } | Stop::Other { .. }) => {
-            let want = stop_rows
+        Stop::Option { field, .. } | Stop::Other { field } => {
+            let first_end = stops
                 .iter()
-                .find(|(candidate, _)| *candidate == stop)
-                .map(|(_, row)| *row)
-                .ok_or(NotAtStart::OptionsChanged)?;
-            let focused = match focused_markers.as_slice() {
-                [focused] => *focused,
-                [] if rows.iter().any(|row| row.focused) => return Err(NotAtStart::FocusNotFirst),
-                [] => return Err(NotAtStart::NoFocus),
-                _ => return Err(NotAtStart::SeveralFocused),
+                .take_while(|stop| stop.field() == Some(field))
+                .count();
+            let omp19_start = omp19_field_initial_stop(form, &stops, 0..first_end);
+            let check_legacy = || {
+                let (expected, stop_rows) = expected_rows(form);
+                check_choice_start(
+                    &rows,
+                    &markers,
+                    &focused_markers,
+                    &expected,
+                    &stop_rows,
+                    stops[0],
+                    0,
+                )
             };
-            match alignments.as_slice() {
-                [start] if want >= *start && markers.get(want - start) == Some(&focused) => Ok(()),
-                [_] => Err(NotAtStart::FocusNotFirst),
-                _ => aligned(),
+            let check_folded = || {
+                let (expected, stop_rows) = expected_rows_omp19_field(form, field);
+                check_choice_start(
+                    &rows,
+                    &markers,
+                    &focused_markers,
+                    &expected,
+                    &stop_rows,
+                    stops[omp19_start],
+                    omp19_start,
+                )
+            };
+            match style {
+                FormStyle::Legacy => check_legacy().map(|at| (at, FormStyle::Legacy)),
+                FormStyle::Folded => check_folded().map(|at| (at, FormStyle::Folded)),
+                FormStyle::Unknown => match check_legacy() {
+                    Ok(at) => Ok((at, FormStyle::Unknown)),
+                    Err(legacy_err) => check_folded()
+                        .map(|at| (at, FormStyle::Folded))
+                        .map_err(|_| legacy_err),
+                },
             }
         }
         Stop::Text { field } | Stop::Select { field } => {
             if !focused_markers.is_empty() {
                 return Err(NotAtStart::FocusNotFirst);
             }
-            if focused_label(&rows, &form.fields[field].label).is_none() {
-                return Err(if rows.iter().any(|row| row.focused) {
-                    NotAtStart::FocusNotFirst
-                } else {
-                    NotAtStart::NoFocus
-                });
+            let ok = match stops[0] {
+                Stop::Select { .. } => {
+                    let count = form.fields[field].choice().map_or(0, |c| c.options.len());
+                    select_focused(&rows, &form.fields[field].label, count)
+                }
+                _ => focused_label(&rows, &form.fields[field].label).is_some(),
+            };
+            if !ok {
+                return Err(NotAtStart::FocusNotFirst);
             }
-            aligned()
+            if style == FormStyle::Folded {
+                if !markers.is_empty() {
+                    return Err(NotAtStart::OptionsChanged);
+                }
+                return Ok((0, FormStyle::Folded));
+            }
+            if markers.is_empty() {
+                return Ok((0, style));
+            }
+            let (expected, _) = expected_rows(form);
+            match align_expected(&rows, &markers, &expected).as_slice() {
+                [] => Err(NotAtStart::OptionsChanged),
+                [_] => Ok((0, style)),
+                _ => Err(NotAtStart::OptionsAmbiguous),
+            }
         }
         Stop::Submit => {
             if !focused_markers.is_empty() {
@@ -790,7 +1180,7 @@ pub(crate) fn start_state(screen: &str, form: &ParsedForm) -> Result<(), NotAtSt
                 .iter()
                 .any(|row| row.focused && row.text.starts_with(SUBMIT_LABEL))
             {
-                Ok(())
+                Ok((0, style))
             } else {
                 Err(NotAtStart::NoFocus)
             }
@@ -821,7 +1211,12 @@ enum Seen {
 
 /// The focused stop as `stop`, if the screen shows that stop focused.
 fn seen(screen: &str, form: &ParsedForm, stop: Stop) -> Option<Seen> {
-    let rows = rows_of(screen);
+    let lines: Vec<&str> = screen.lines().collect();
+    let panel = panel(&lines);
+    let rows: Vec<Row> = panel_slice(&lines, panel.as_ref())
+        .iter()
+        .map(|line| parse_row(line))
+        .collect();
     let focused_markers: Vec<&Row> = rows
         .iter()
         .filter(|row| row.focused && row.marker.is_some())
@@ -855,23 +1250,29 @@ fn seen(screen: &str, form: &ParsedForm, stop: Stop) -> Option<Seen> {
             Some(Seen::Text(rows.get(start + count)?.text.clone()))
         }
         Stop::Select { field } => {
+            let choice = form.fields[field].choice()?;
             if !focused_markers.is_empty() {
                 return None;
             }
             let label = &form.fields[field].label;
             let row = if one_line(label).is_empty() {
-                // An unlabeled dropdown is one row: cursor, then the value.
+                // omp 18.x draws an unlabeled dropdown on one row (`❯ ‹ val › 1/n`);
+                // omp 19.2+ draws an empty focused label row (`❯`) then `  │ ‹ val › 1/n`.
                 let mut found = rows
                     .iter()
                     .filter(|row| row.focused && row.text.starts_with('‹'));
-                let row = found.next()?;
-                found.next().is_none().then_some(row)?
+                if let Some(first) = found.next() {
+                    found.next().is_none().then_some(first)?
+                } else {
+                    let (start, count) = focused_label(&rows, label)?;
+                    rows.get(start + count)?
+                }
             } else {
                 let (start, count) = focused_label(&rows, label)?;
                 rows.get(start + count)?
             };
             Some(Seen::Select {
-                position: dropdown_position(&row.text)?,
+                position: dropdown_position(&row.text, Some(choice.options.len()))?,
             })
         }
         Stop::Submit => (focused_markers.is_empty()
@@ -883,22 +1284,83 @@ fn seen(screen: &str, form: &ParsedForm, stop: Stop) -> Option<Seen> {
 }
 
 /// `‹ value ›  i/n`: the position `i`, `Some(None)` for `—` (nothing
-/// chosen), `None` when the row is not a dropdown row.
-fn dropdown_position(text: &str) -> Option<Option<usize>> {
+/// chosen), `None` when the row is not a dropdown row or `n` does not match
+/// `expected_total`.
+fn dropdown_position(text: &str, expected_total: Option<usize>) -> Option<Option<usize>> {
     let rest = text.strip_prefix('‹')?;
     let (_, after) = rest.rsplit_once('›')?;
     let token = after.split_whitespace().next();
     match token.and_then(|token| token.split_once('/')) {
-        Some((at, _)) => Some(Some(at.parse().ok()?)),
+        Some((at, total_raw)) => {
+            let at: usize = at.parse().ok()?;
+            let total_digits: String = total_raw.chars().take_while(char::is_ascii_digit).collect();
+            let total: usize = total_digits.parse().ok()?;
+            if expected_total.is_some_and(|want| total != want) || at == 0 || at > total {
+                return None;
+            }
+            Some(Some(at))
+        }
         None => Some(None),
     }
 }
 
 /// Whether a text field's value row shows it empty: blank, or its
-/// placeholder.
+/// placeholder (possibly truncated with `…` in a narrow pane).
 fn is_empty_text(row: &str, placeholder: &str) -> bool {
     let placeholder = one_line(placeholder);
-    row.is_empty() || (!placeholder.is_empty() && placeholder.starts_with(row))
+    if row.is_empty() {
+        return true;
+    }
+    if placeholder.is_empty() {
+        return false;
+    }
+    if placeholder.starts_with(row) {
+        return true;
+    }
+    row.strip_suffix('…')
+        .is_some_and(|cut| !cut.is_empty() && placeholder.starts_with(cut))
+}
+
+/// Minimum rows omp 19.2+ draws for a focused textarea (`styles/forms/html-form.ts:466`).
+const OMP19_TEXTAREA_MIN_ROWS: usize = 4;
+/// Caret bar omp 19.2+ draws after the text on the caret's row (`styles/forms/html-form.ts:474,487`).
+const OMP19_TEXTAREA_CARET: char = '▏';
+
+/// Strip the outer panel frame (`│ ` / ` │`) and the textarea's own rail
+/// (`  │ `) from one textarea row, plus the optional 1-cell scrollbar track/thumb
+/// (`█` / `│`) on a scrolled omp 19.2+ panel.
+fn strip_textarea_row(line: &str, has_scrollbar: bool) -> Option<String> {
+    let rest = line.trim_start().strip_prefix(BOX_VERTICAL)?;
+    let rest = rest.strip_prefix("   ")?.strip_prefix(BOX_VERTICAL)?;
+    let rest = rest.strip_prefix(' ')?;
+    let rest = rest.trim_end_matches(' ').strip_suffix(BOX_VERTICAL)?;
+    let rest = rest.strip_suffix(' ')?;
+    let rest = if has_scrollbar {
+        rest.strip_suffix('█')
+            .or_else(|| rest.strip_suffix(BOX_VERTICAL))?
+    } else {
+        rest
+    };
+    Some(rest.to_owned())
+}
+
+/// Whether every interior row of a folded omp 19.2+ panel ends with a 1-cell
+/// scrollbar (`█` or `│`) right before ` │` (`styles/forms/html-form.ts:693-694`).
+fn has_panel_scrollbar(panel_lines: &[&str], panel: Option<&Panel>) -> bool {
+    let Some(panel) = panel else {
+        return false;
+    };
+    if panel.style != FormStyle::Folded || panel_lines.len() <= 2 {
+        return false;
+    }
+    let interior = &panel_lines[1..panel_lines.len() - 1];
+    !interior.is_empty()
+        && interior.iter().all(|line| {
+            line.trim_end_matches(' ')
+                .strip_suffix(BOX_VERTICAL)
+                .and_then(|rest| rest.strip_suffix(' '))
+                .is_some_and(|rest| rest.ends_with('█') || rest.ends_with(BOX_VERTICAL))
+        })
 }
 
 /// The rows of the focused textarea `field`'s editor, raw: the `height`
@@ -908,28 +1370,83 @@ fn is_empty_text(row: &str, placeholder: &str) -> bool {
 /// (`#textFieldLines`, dialog.ts:1369-1375), the editor's row padded to the
 /// field's inner width, then the panel's ` │`; every `│` is the symbol
 /// preset's `boxRound.vertical` (`BOX_VERTICAL`). All rows have that width.
+#[cfg(test)]
 fn editor_rows(
     screen: &str,
     form: &ParsedForm,
     field: usize,
     height: usize,
 ) -> Option<Vec<String>> {
-    let lines: Vec<&str> = screen.lines().collect();
-    let rows = rows_of(screen);
+    editor_rows_for_style(screen, form, field, FormStyle::Legacy, height)
+}
+
+fn editor_rows_for_style(
+    screen: &str,
+    form: &ParsedForm,
+    field: usize,
+    style: FormStyle,
+    height: usize,
+) -> Option<Vec<String>> {
+    let all_lines: Vec<&str> = screen.lines().collect();
+    let panel = panel(&all_lines);
+    let lines = panel_slice(&all_lines, panel.as_ref());
+    let rows: Vec<Row> = lines.iter().map(|line| parse_row(line)).collect();
     let (start, count) = focused_label(&rows, &form.fields[field].label)?;
-    let values = lines.get(start + count..start + count + height)?;
-    let rows: Vec<String> = values
+    let scrollbar = has_panel_scrollbar(lines, panel.as_ref());
+    let collected: Vec<String> = match style {
+        FormStyle::Legacy => {
+            let values = lines.get(start + count..start + count + height)?;
+            values
+                .iter()
+                .map(|line| strip_textarea_row(line, false))
+                .collect::<Option<_>>()?
+        }
+        FormStyle::Folded => {
+            let after = lines.get(start + count..)?;
+            let mut out = Vec::new();
+            for line in after {
+                match strip_textarea_row(line, scrollbar) {
+                    Some(row) => out.push(row),
+                    None => break,
+                }
+            }
+            if out.is_empty() {
+                return None;
+            }
+            out
+        }
+        FormStyle::Unknown => {
+            if let Some(values) = lines.get(start + count..start + count + height) {
+                if let Some(fixed) = values
+                    .iter()
+                    .map(|line| strip_textarea_row(line, false))
+                    .collect::<Option<Vec<_>>>()
+                {
+                    fixed
+                } else {
+                    let after = lines.get(start + count..)?;
+                    let mut out = Vec::new();
+                    for line in after {
+                        match strip_textarea_row(line, false) {
+                            Some(row) => out.push(row),
+                            None => break,
+                        }
+                    }
+                    if out.is_empty() {
+                        return None;
+                    }
+                    out
+                }
+            } else {
+                return None;
+            }
+        }
+    };
+    let width = cells(collected.first()?);
+    collected
         .iter()
-        .map(|line| {
-            let rest = line.trim_start().strip_prefix(BOX_VERTICAL)?;
-            let rest = rest.strip_prefix("   ")?.strip_prefix(BOX_VERTICAL)?;
-            let rest = rest.strip_prefix(' ')?;
-            let rest = rest.trim_end_matches(' ').strip_suffix(BOX_VERTICAL)?;
-            Some(rest.strip_suffix(' ')?.to_owned())
-        })
-        .collect::<Option<_>>()?;
-    let width = cells(rows.first()?);
-    rows.iter().all(|row| cells(row) == width).then_some(rows)
+        .all(|row| cells(row) == width)
+        .then_some(collected)
 }
 
 fn cells(text: &str) -> usize {
@@ -940,11 +1457,11 @@ fn cells(text: &str) -> usize {
 const PLACEHOLDER_MIN_GAP: usize = 2;
 
 /// The rows an empty focused textarea of `width` cells and `height` rows
-/// shows. With the hardware cursor omp's form uses nothing is drawn at the
-/// caret, and the placeholder (the raw attribute, `editor.placeholder`,
-/// dialog.ts:677) is painted flush right on the first row when at least
-/// `PLACEHOLDER_MIN_GAP` cells stay free before it, else not at all: omp
-/// does not truncate it (`hintTail`, editor.ts:1627-1630).
+/// shows on omp 18.x. With the hardware cursor omp's form uses nothing is
+/// drawn at the caret, and the placeholder (the raw attribute,
+/// `editor.placeholder`, dialog.ts:677) is painted flush right on the first
+/// row when at least `PLACEHOLDER_MIN_GAP` cells stay free before it, else
+/// not at all: omp does not truncate it (`hintTail`, editor.ts:1627-1630).
 fn empty_rows(placeholder: &str, width: usize, height: usize) -> Vec<String> {
     let blank = " ".repeat(width);
     let mut rows = vec![blank; height];
@@ -953,6 +1470,114 @@ fn empty_rows(placeholder: &str, width: usize, height: usize) -> Vec<String> {
         rows[0] = format!("{}{placeholder}", " ".repeat(width - shown));
     }
     rows
+}
+
+/// The rows an empty focused textarea of `room` cells shows on omp 19.2+
+/// (`styles/forms/html-form.ts:466,483-488`): `max(4, 1)` rows, with `▏` at
+/// column 0 of row 0 and the placeholder flush right when `room - 1 - cells(ph) >= 1`.
+fn empty_rows_omp19(placeholder: &str, room: usize) -> Vec<String> {
+    let blank = " ".repeat(room);
+    let mut rows = vec![blank; OMP19_TEXTAREA_MIN_ROWS];
+    let shown = cells(placeholder);
+    if !placeholder.is_empty() && room >= shown + 2 {
+        let gap = room - 1 - shown;
+        rows[0] = format!("{OMP19_TEXTAREA_CARET}{}{placeholder}", " ".repeat(gap));
+    } else if room >= 1 {
+        rows[0] = format!("{OMP19_TEXTAREA_CARET}{}", " ".repeat(room - 1));
+    }
+    rows
+}
+
+/// Port of omp 19.2+'s `wrapLine` (`packages/tui/src/term/painters/editor.ts:87-153`).
+fn wrap_line_omp19(line: &str, width: usize) -> Vec<String> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let all: Vec<(usize, &str, usize)> = line
+        .grapheme_indices(true)
+        .map(|(at, g)| (at, g, cells(g)))
+        .collect();
+    let total: usize = all.iter().map(|(_, _, w)| *w).sum();
+    if total <= width || width == 0 {
+        return vec![line.to_owned()];
+    }
+    let is_ws = |g: &str| g.chars().all(char::is_whitespace);
+    let mut chunks: Vec<String> = Vec::new();
+    let mut start = 0;
+    let mut row_width = 0;
+    let mut word_end = 0;
+    let mut i = 0;
+    while i < all.len() {
+        let blank = is_ws(all[i].1);
+        let mut j = i;
+        let mut token_width = 0;
+        while j < all.len() && is_ws(all[j].1) == blank {
+            token_width += all[j].2;
+            j += 1;
+        }
+        let token_start = all[i].0;
+        let token_end = if j < all.len() { all[j].0 } else { line.len() };
+        if blank {
+            if row_width + token_width <= width {
+                row_width += token_width;
+            } else if j >= all.len() {
+                chunks.push(line[start..word_end].to_owned());
+                return chunks;
+            } else {
+                chunks.push(line[start..word_end].to_owned());
+                start = token_end;
+                row_width = 0;
+                word_end = token_end;
+            }
+        } else if row_width + token_width <= width {
+            row_width += token_width;
+            word_end = token_end;
+        } else if token_width <= width {
+            chunks.push(line[start..word_end].to_owned());
+            start = token_start;
+            row_width = token_width;
+            word_end = token_end;
+        } else {
+            for (k, &(at, g, w)) in all.iter().enumerate().take(j).skip(i) {
+                if row_width + w > width && row_width > 0 {
+                    let text_end = if k == i { word_end } else { at };
+                    chunks.push(line[start..text_end].to_owned());
+                    start = at;
+                    row_width = 0;
+                }
+                row_width += w;
+                word_end = at + g.len();
+            }
+        }
+        i = j;
+    }
+    chunks.push(line[start..].to_owned());
+    chunks
+}
+
+/// The rows a focused omp 19.2+ textarea of `room` cells shows holding `text`
+/// with the caret at the end of `text` (right after pasting), plus the number
+/// of content rows (`visual_count`): wrapped at `room - 1` (`textareaWrap`),
+/// `▏` appended to the last visual row, padded to `room`, and grown to at
+/// least 4 rows (`styles/forms/html-form.ts:460-492`).
+fn layout_rows_omp19(text: &str, room: usize) -> (Vec<String>, usize) {
+    let wrap_width = room.saturating_sub(1).max(1);
+    let mut rows: Vec<String> = text
+        .split('\n')
+        .flat_map(|line| wrap_line_omp19(line, wrap_width))
+        .collect();
+    let visual_count = rows.len();
+    if let Some(last) = rows.last_mut() {
+        last.push(OMP19_TEXTAREA_CARET);
+    }
+    let mut padded: Vec<String> = rows
+        .into_iter()
+        .map(|row| {
+            let pad = room.saturating_sub(cells(&row));
+            format!("{row}{}", " ".repeat(pad))
+        })
+        .collect();
+    let shown = padded.len().max(OMP19_TEXTAREA_MIN_ROWS);
+    padded.resize(shown, " ".repeat(room));
+    (padded, visual_count)
 }
 
 /// The rows a focused textarea of `width` cells shows holding `text`, each
@@ -1236,11 +1861,15 @@ struct Driver<'a, P> {
     pane: &'a mut P,
     form: &'a ParsedForm,
     stops: Vec<Stop>,
+    /// Detected layout style of the terminal form.
+    style: FormStyle,
     /// The stop the focus is on.
     at: usize,
     /// Keys sent and screens read for the current field.
     keys_sent: usize,
     reads: usize,
+    /// Most recent screen read, used to wait past stale pre-Tab frames on omp 19.2+.
+    last_screen: Option<String>,
 }
 
 impl<P: FormPane> Driver<'_, P> {
@@ -1273,7 +1902,9 @@ impl<P: FormPane> Driver<'_, P> {
                 "a field took more screen reads than herdr makes for one field; stopped without submitting (answer in the terminal)",
             ));
         }
-        Ok(self.pane.read_screen()?)
+        let screen = self.pane.read_screen()?;
+        self.last_screen = Some(screen.clone());
+        Ok(screen)
     }
 
     /// Move the focus to stop `to` with ↑/↓ (one stop each).
@@ -1395,17 +2026,28 @@ impl<P: FormPane> Driver<'_, P> {
         let name = self.form.fields[field].name.clone();
         self.until(stop, |_| true)?;
         let height = input.height();
-        // The editor's width (`editor_rows` returns rows of one width),
-        // read before anything is sent: an answer that would not show whole,
-        // or whose rows could not be told from the empty editor's
-        // placeholder, is refused while the draft is intact.
-        let width = match self.editor_shows(field, height, |_| true)? {
-            ReadBack::Shows(rows) => cells(&rows[0]),
+        // The editor's width (`editor_rows_for_style` returns rows of one
+        // width), read before anything is sent: an answer that would not
+        // show whole, or whose rows could not be told from the empty
+        // editor's placeholder, is refused while the draft is intact.
+        let initial_rows = match self.editor_shows(field, height, |_| true)? {
+            ReadBack::Shows(rows) => rows,
             ReadBack::Differs(rows) => return Err(self.misread(stop, rows)),
         };
-        let empty = empty_rows(&input.placeholder, width, height);
-        let want = if text.is_empty() {
-            empty.clone()
+        let width = cells(&initial_rows[0]);
+        let omp19_editor = self.style == FormStyle::Folded
+            || initial_rows
+                .iter()
+                .any(|row| row.contains(OMP19_TEXTAREA_CARET));
+        let empty = if omp19_editor {
+            empty_rows_omp19(&input.placeholder, width)
+        } else {
+            empty_rows(&input.placeholder, width, height)
+        };
+        let (want, want_min_visible) = if text.is_empty() {
+            (empty.clone(), 1)
+        } else if omp19_editor {
+            layout_rows_omp19(text, width)
         } else {
             let mut rows = layout_rows(text, width);
             // More rows than the editor shows would scroll.
@@ -1413,7 +2055,8 @@ impl<P: FormPane> Driver<'_, P> {
                 return Err(refused(&name, TOO_LONG));
             }
             rows.resize(height, " ".repeat(width));
-            rows
+            let len = rows.len();
+            (rows, len)
         };
         if !text.is_empty() && want == empty {
             return Err(refused(
@@ -1443,12 +2086,28 @@ impl<P: FormPane> Driver<'_, P> {
         let mut keys = vec!["ctrl+e"];
         keys.extend(std::iter::repeat_n("ctrl+u", 2 * lines));
         self.keys(keys)?;
-        match self.editor_shows(field, height, |rows| rows == empty.as_slice())? {
+        // In omp 19.2+, `styles/forms/html-form.ts:491` scrolls a textarea in
+        // a short panel so `caretRow` is the bottom visible row, clipping any
+        // trailing blank padding rows below the caret. Row 0 (`▏` + placeholder)
+        // when empty, and all `want_min_visible` content rows when non-empty,
+        // must still match cell-for-cell.
+        let matches_rows = |shown: &[String], expected: &[String], min_visible: usize| {
+            if omp19_editor {
+                shown.len() >= min_visible
+                    && shown.len() <= expected.len()
+                    && shown == &expected[..shown.len()]
+            } else {
+                shown == expected
+            }
+        };
+        match self.editor_shows(field, height, |rows| matches_rows(rows, &empty, 1))? {
             ReadBack::Shows(_) => {}
             ReadBack::Differs(rows) => return Err(self.misread(stop, rows)),
         }
         self.type_text(text)?;
-        match self.editor_shows(field, height, |rows| rows == want.as_slice())? {
+        match self.editor_shows(field, height, |rows| {
+            matches_rows(rows, &want, want_min_visible)
+        })? {
             ReadBack::Shows(_) => Ok(()),
             ReadBack::Differs(rows) => Err(self.misread(stop, rows)),
         }
@@ -1484,12 +2143,74 @@ impl<P: FormPane> Driver<'_, P> {
                 self.pane.pause();
             }
             let screen = self.read()?;
-            last = editor_rows(&screen, self.form, field, height);
+            last = editor_rows_for_style(&screen, self.form, field, self.style, height);
             if let Some(rows) = last.take_if(|rows| done(rows)) {
                 return Ok(ReadBack::Shows(rows));
             }
         }
         Ok(ReadBack::Differs(last))
+    }
+
+    /// Resolve which stop of the field starting at `end` actually received
+    /// focus after `Tab`: omp 18.x always lands on `end` (the field's first
+    /// stop), whereas omp 19.2+ calls `#enter(target, "answer")` and lands on
+    /// the field's first enabled pre-checked option. On omp 19.2+, also wait
+    /// past any stale pre-Tab frame (`before_tab`) so two adjacent identical
+    /// fields (e.g. unlabeled `<select>`s) never mistake the previous field's
+    /// unredrawn frame for the next field.
+    fn land_on_next_field(
+        &mut self,
+        end: usize,
+        before_tab: Option<&str>,
+    ) -> Result<usize, DriveError> {
+        let Some(next_field) = self.stops[end].field() else {
+            return Ok(end);
+        };
+        let next_end = end
+            + self.stops[end..]
+                .iter()
+                .take_while(|stop| stop.field() == Some(next_field))
+                .count();
+        let omp19_stop = omp19_field_initial_stop(self.form, &self.stops, end..next_end);
+        if self.style == FormStyle::Legacy {
+            return Ok(end);
+        }
+        if self.style == FormStyle::Folded {
+            let target = self.stops[omp19_stop];
+            for read in 0..SETTLE_READS {
+                if read > 0 {
+                    self.pane.pause();
+                }
+                let screen = self.read()?;
+                if before_tab.is_some_and(|prev| prev == screen) {
+                    continue;
+                }
+                if seen(&screen, self.form, target).is_some() {
+                    return Ok(omp19_stop);
+                }
+            }
+            return Err(self.displaced(target));
+        }
+        if omp19_stop == end {
+            return Ok(end);
+        }
+        // Unboxed / unknown style: wait until either omp 19.2+'s pre-checked
+        // option or omp 18.x's first stop shows focused.
+        for read in 0..SETTLE_READS {
+            if read > 0 {
+                self.pane.pause();
+            }
+            let screen = self.read()?;
+            if seen(&screen, self.form, self.stops[omp19_stop])
+                == Some(Seen::Option { selected: true })
+            {
+                return Ok(omp19_stop);
+            }
+            if seen(&screen, self.form, self.stops[end]) == Some(Seen::Option { selected: false }) {
+                return Ok(end);
+            }
+        }
+        Err(self.displaced(self.stops[end]))
     }
 
     fn type_text(&mut self, text: &str) -> Result<(), DriveError> {
@@ -1636,19 +2357,24 @@ pub(crate) fn drive(
     form: &ParsedForm,
     plan: &Plan,
 ) -> Result<(), DriveError> {
-    let draft_seen = bring_to_start(pane, form)?;
+    let start = bring_to_start(pane, form)?;
     let mut driver = Driver {
         pane,
         form,
         stops: stops(form),
-        at: 0,
+        style: start.style,
+        at: start.at,
         keys_sent: 0,
         reads: 0,
+        last_screen: None,
     };
-    // A draft herdr did not see (its hint cut off in a very narrow pane)
-    // would take typed keys; ↑ releases it, and on the first stop ↑ goes
-    // nowhere (`#moveStop`, dialog.ts:1125-1134).
-    if !draft_seen {
+    // On omp 18.x, a draft herdr did not see (its hint cut off in a very
+    // narrow pane) would take typed keys; ↑ releases it, and on stop 0 ↑ goes
+    // nowhere (`#moveStop`, dialog.ts:1125-1134). On omp 19.2+, a composer
+    // draft leaves the form unfocused (refused by `start_state`), and when
+    // field 0 opened on a pre-checked option (`start.at > 0`) ↑ would move
+    // focus off that option.
+    if !start.draft_seen && start.at == 0 && start.style != FormStyle::Folded {
         driver.keys(vec!["up"])?;
     }
     while let Some(field) = driver.stops[driver.at].field() {
@@ -1665,9 +2391,12 @@ pub(crate) fn drive(
         driver.keys_sent = 0;
         driver.reads = 0;
         driver.field(field, start..end, &plan.targets[field])?;
-        // Tab leaves the field from any of its stops for the next field's first.
+        // Tab leaves the field from any of its stops for the next field:
+        // omp 18.x lands on `end` (the next field's first stop), while
+        // omp 19.2+ lands on its pre-checked option (`#enter(target, "answer")`).
+        let before_tab = driver.last_screen.clone();
         driver.keys(vec!["tab"])?;
-        driver.at = end;
+        driver.at = driver.land_on_next_field(end, before_tab.as_deref())?;
     }
     driver.keys_sent = 0;
     driver.reads = 0;
@@ -1677,6 +2406,12 @@ pub(crate) fn drive(
 
 /// Screen reads [`drive`] makes while the form may still be drawing.
 const START_READS: usize = 3;
+
+struct StartPosition {
+    draft_seen: bool,
+    at: usize,
+    style: FormStyle,
+}
 
 /// Bring the untouched form to where [`drive`] starts, one observed state
 /// at a time, and check it is untouched ([`start_state`]). Each key is sent
@@ -1691,8 +2426,12 @@ const START_READS: usize = 3;
 ///    :598-603): ↑ only brings the focus's page into view
 ///    (dialog.ts:486-500).
 ///
-/// Returns whether a draft was seen and released.
-fn bring_to_start(pane: &mut impl FormPane, form: &ParsedForm) -> Result<bool, DriveError> {
+/// Returns whether a draft was seen and released, the focused starting stop
+/// index, and the detected form layout style.
+fn bring_to_start(
+    pane: &mut impl FormPane,
+    form: &ParsedForm,
+) -> Result<StartPosition, DriveError> {
     let mut reads = 0;
     let mut released = false;
     let mut revealed = false;
@@ -1720,8 +2459,14 @@ fn bring_to_start(pane: &mut impl FormPane, form: &ParsedForm) -> Result<bool, D
             }
             continue;
         }
-        match start_state(&screen, form) {
-            Ok(()) => return Ok(released),
+        match start_state_with_style(&screen, form) {
+            Ok((at, style)) => {
+                return Ok(StartPosition {
+                    draft_seen: released,
+                    at,
+                    style,
+                });
+            }
             Err(NotAtStart::FocusOffPage { .. }) if !revealed => {
                 pane.send(&Action::Keys(vec!["up"]))?;
                 revealed = true;
@@ -1790,7 +2535,12 @@ pub(crate) fn submit_error(screen: &str, form: &ParsedForm) -> Option<(String, S
         "At most",
         "Required",
     ];
-    let rows = rows_of(screen);
+    let lines: Vec<&str> = screen.lines().collect();
+    let panel = panel(&lines);
+    let rows: Vec<Row> = panel_slice(&lines, panel.as_ref())
+        .iter()
+        .map(|line| parse_row(line))
+        .collect();
     for field in &form.fields {
         let FieldKind::Text(input) = &field.kind else {
             continue;
