@@ -1725,28 +1725,47 @@ mod tests {
         );
         assert_eq!(restore(&[Some(&inline), None]), [false, true]);
 
-        // The conversation is what agy would open: a prompt that happens to
-        // match is not a selector, and the last selector wins.
-        let prompt = command(&["-i", "conversation-1", "--conversation", "other"]);
-        let reselected = command(&["--conversation", "conversation-1", "--conversation=other"]);
-        assert_eq!(restore(&[None, Some(&prompt)]), [false, false]);
+        // The conversation is what agy would open: across `--conversation`,
+        // `--resume` and `-r`, the last selector wins.
+        let reselected = command(&["--conversation", "conversation-1", "--resume=other"]);
+        let selected_last = command(&["--conversation=other", "-r", "conversation-1"]);
         assert_eq!(restore(&[None, Some(&reselected)]), [false, false]);
-        assert_eq!(restore(&[Some(&prompt), Some(&reselected)]), [false, true]);
-
-        // A command agy would reject, or one Herdr cannot read, keeps its own
-        // directory-and-argv key, so it cannot hold back the native restore.
-        let unknown = command(&["--future-flag", "--conversation", "conversation-1"]);
-        let rejected = command(&["--sandbox=typo", "--conversation=conversation-1"]);
-        let print = command(&["-p", "hi", "--conversation", "conversation-1"]);
+        assert_eq!(restore(&[None, Some(&selected_last)]), [false, true]);
+        let short = command(&["-r", "conversation-1"]);
+        let long = command(&["--resume=conversation-1"]);
         assert_eq!(
-            restore(&[Some(&unknown), Some(&rejected), Some(&print), None]),
-            [false, false, false, false]
+            restore(&[None, Some(&short), Some(&long)]),
+            [false, true, true]
         );
 
         // The Windows executable name selects the same conversation.
         let mut windows = command(&["--sandbox=false", "--conversation=conversation-1"]);
         windows.argv[0] = "agy.exe".into();
         assert_eq!(restore(&[None, Some(&windows)]), [false, true]);
+
+        // Only the commands the hooks build are keyed by their conversation.
+        // Anything else, including commands agy would reject, keeps its own
+        // directory-and-argv key, so it cannot hold back the native restore.
+        let rejected = [
+            &["--future-flag", "--conversation", "conversation-1"][..],
+            &["--sandbox=typo", "--conversation=conversation-1"],
+            &["-p", "hi", "--conversation", "conversation-1"],
+            &["-i", "hello", "--conversation", "conversation-1"],
+            &["--settings=missing.json", "--conversation=conversation-1"],
+            &["--conversation=conversation-1", "version"],
+            &["--conversation=conversation-1", "--", "version"],
+            &["--conversation=conversation-1", "-"],
+            &["--conversation"],
+        ];
+        for args in rejected {
+            let mut windows = command(args);
+            windows.argv[0] = "agy.exe".into();
+            assert_eq!(
+                restore(&[Some(&command(args)), Some(&windows), None]),
+                [false, false, false],
+                "{args:?}"
+            );
+        }
     }
 
     #[test]

@@ -43,10 +43,10 @@ impl ReportedAgentResume {
     /// its key is the directory and the command.
     pub fn plan(&self, cwd: &Path) -> AgentResumePlan {
         let session_key = reported_resume_session(&self.source, &self.agent, &self.argv)
-            .and_then(|value| {
-                session_ref_from_snapshot(&self.source, &self.agent, AgentSessionRefKind::Id, value)
-            })
-            .map(|persisted| dedupe_key(&self.source, &self.agent, &persisted.session_ref));
+            .filter(|value| valid_session_id(value))
+            .map(|value| {
+                session_dedupe_key(&self.source, &self.agent, AgentSessionRefKind::Id, value)
+            });
         AgentResumePlan {
             agent: self.agent.clone(),
             argv: self.argv.clone(),
@@ -342,10 +342,11 @@ pub fn plan(source: &str, agent: &str, session_ref: &AgentSessionRef) -> Option<
 }
 
 pub fn dedupe_key(source: &str, agent: &str, session_ref: &AgentSessionRef) -> String {
-    format!(
-        "{source}\u{0}{agent}\u{0}{:?}\u{0}{}",
-        session_ref.kind, session_ref.value
-    )
+    session_dedupe_key(source, agent, session_ref.kind, &session_ref.value)
+}
+
+fn session_dedupe_key(source: &str, agent: &str, kind: AgentSessionRefKind, value: &str) -> String {
+    format!("{source}\u{0}{agent}\u{0}{kind:?}\u{0}{value}")
 }
 
 /// The session a reported resume command selects, when Herdr can read it from
@@ -357,43 +358,22 @@ fn reported_resume_session<'a>(source: &str, agent: &str, argv: &'a [String]) ->
     }
 }
 
-/// agy flags that take a value, from the agy CLI reference. Print-mode flags
-/// are left out: such a command answers a prompt and exits instead of
-/// reopening the conversation.
-const AGY_VALUE_FLAGS: &[&str] = &[
-    "add-dir",
-    "agent",
-    "conversation",
-    "effort",
-    "i",
-    "log-file",
-    "mode",
-    "model",
-    "project",
-    "prompt-interactive",
-    "r",
-    "resume",
-    "settings",
-];
-const AGY_SWITCHES: &[&str] = &[
-    "c",
-    "continue",
-    "dangerously-skip-permissions",
-    "disable-slash-commands",
-    "new-project",
-    "remote-agent",
-    "remote-control",
-    "sandbox",
-];
+/// The launch flags the agy hooks copy into a resume command. Keying is
+/// limited to commands built from these and a conversation selector, so every
+/// command keyed by its conversation is one the hooks produce from a launch
+/// that already ran.
+const AGY_KEPT_SWITCHES: &[&str] = &["dangerously-skip-permissions", "sandbox"];
+const AGY_KEPT_VALUES: &[&str] = &["agent", "effort", "mode", "model"];
+const AGY_SELECTORS: &[&str] = &["conversation", "resume", "r"];
 /// The values Go's `strconv.ParseBool` accepts for `--switch=value`.
 const GO_BOOLS: &[&str] = &[
     "1", "t", "T", "TRUE", "true", "True", "0", "f", "F", "FALSE", "false", "False",
 ];
 
-/// The conversation `agy` would open, read with Go flag rules: the last
-/// `--conversation` wins and parsing stops at the first non-flag argument. A
-/// flag agy would reject, or one Herdr does not know, makes the command
-/// unreadable.
+/// The conversation an `agy` resume command opens: the last `--conversation`,
+/// `--resume` or `-r` wins, as with Go flags. Any other flag, an operand, or
+/// a switch value Go would refuse makes the command unreadable, so it keeps
+/// its own key.
 fn agy_conversation_selector(argv: &[String]) -> Option<&str> {
     let (command, args) = argv.split_first()?;
     if command != "agy" && command != "agy.exe" {
@@ -402,28 +382,29 @@ fn agy_conversation_selector(argv: &[String]) -> Option<&str> {
     let mut args = args.iter();
     let mut selector = None;
     while let Some(arg) = args.next() {
-        if arg == "-" || arg == "--" || !arg.starts_with('-') {
-            break;
-        }
-        let flag = arg.strip_prefix("--").unwrap_or(&arg[1..]);
+        let flag = arg
+            .strip_prefix("--")
+            .or_else(|| arg.strip_prefix('-'))
+            .filter(|flag| !flag.is_empty() && !flag.starts_with('-'))?;
         let (name, inline) = match flag.split_once('=') {
             Some((name, value)) => (name, Some(value)),
             None => (flag, None),
         };
-        if AGY_SWITCHES.contains(&name) {
+        if AGY_KEPT_SWITCHES.contains(&name) {
             if inline.is_some_and(|value| !GO_BOOLS.contains(&value)) {
                 return None;
             }
             continue;
         }
-        if !AGY_VALUE_FLAGS.contains(&name) {
+        let selects = AGY_SELECTORS.contains(&name);
+        if !selects && !AGY_KEPT_VALUES.contains(&name) {
             return None;
         }
         let value = match inline {
             Some(value) => value,
             None => args.next()?.as_str(),
         };
-        if name == "conversation" {
+        if selects {
             selector = Some(value);
         }
     }

@@ -2621,8 +2621,10 @@ impl TerminalState {
         self.reported_resume_revision
     }
 
-    /// Drops the command once a different agent holds the pane.
-    pub fn reconcile_reported_resume(&mut self) {
+    /// Drops the command once a different agent holds the pane, or once the
+    /// pane moves to another session: the command resumes the session it was
+    /// reported with, and a report of the new session may carry none.
+    pub fn reconcile_reported_resume(&mut self, session_changed: bool) {
         let Some(resume) = self.reported_resume.as_ref() else {
             return;
         };
@@ -2632,7 +2634,7 @@ impl TerminalState {
         let other_process = self
             .detected_agent
             .is_some_and(|agent| crate::detect::agent_label(agent) != resume.agent);
-        if other_authority || other_process {
+        if session_changed || other_authority || other_process {
             self.set_reported_resume(None);
         }
     }

@@ -5376,8 +5376,20 @@ fn antigravity_cli_hook_resume_command_keeps_agy_session_flags() {
     let request = report(None, "conv-123");
     assert!(request["params"].get("resume_argv").is_none());
 
-    // The hook carries exactly the commands Herdr's validator accepts, and
-    // still reports the session when it leaves the command out.
+    assert_agy_resume_boundaries(|flags, conversation_id| {
+        report(Some(flags), conversation_id)["params"]
+            .get("resume_argv")
+            .map(|argv| serde_json::from_value(argv.clone()).unwrap())
+    });
+
+    let _ = fs::remove_file(&socket);
+    let _ = fs::remove_dir_all(base);
+}
+
+/// Both agy hooks carry exactly the commands Herdr's validator accepts, and
+/// still report the session when they leave the command out. `report` runs a
+/// hook under an agy launched with `flags` and returns the reported command.
+fn assert_agy_resume_boundaries(mut report: impl FnMut(&[&str], &str) -> Option<Vec<String>>) {
     let sandboxes = |count: usize| vec!["--sandbox"; count];
     let long_id = |len: usize| "c".repeat(len);
     let cases: Vec<(Vec<&str>, String)> = vec![
@@ -5396,20 +5408,94 @@ fn antigravity_cli_hook_resume_command_keeps_agy_session_flags() {
             .chain(["--conversation", conversation_id.as_str()])
             .map(String::from)
             .collect();
-        let request = report(Some(flags), conversation_id);
+        let reported = report(flags, conversation_id);
         if crate::agent_resume::validate_resume_argv(&expected).is_ok() {
             accepted += 1;
-            assert_eq!(request["params"]["resume_argv"], json!(expected));
+            assert_eq!(reported, Some(expected));
         } else {
-            assert!(request["params"].get("resume_argv").is_none());
+            assert_eq!(
+                reported,
+                None,
+                "{} flags, id {conversation_id:?}",
+                flags.len()
+            );
         }
     }
     assert_eq!(
         accepted, 2,
         "each limit has one accepted and one refused case"
     );
+}
 
-    let _ = fs::remove_file(&socket);
+/// The PowerShell hook finds agy's command line through CIM; a stand-in
+/// `Get-CimInstance` hands it a fixed agy command line.
+#[cfg(windows)]
+#[test]
+fn antigravity_cli_windows_hook_resume_command_follows_the_validator() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let base = unique_base_without_clearing_env();
+    fs::create_dir_all(&base).unwrap();
+    let hook = base.join(ANTIGRAVITY_CLI_HOOK_INSTALL_NAME);
+    fs::write(&hook, ANTIGRAVITY_CLI_HOOK_ASSET).unwrap();
+    let wrapper = base.join("under-agy.ps1");
+    fs::write(
+        &wrapper,
+        "function Get-CimInstance { [pscustomobject]@{ CommandLine = $env:HERDR_TEST_AGY_COMMAND_LINE; ParentProcessId = 0 } }\n& $env:HERDR_TEST_HOOK session\n",
+    )
+    .unwrap();
+    let capture = base.join("args.json");
+    let fake_herdr = base.join("herdr-capture.ps1");
+    fs::write(
+        &fake_herdr,
+        "[System.IO.File]::WriteAllText($env:HERDR_TEST_CAPTURE, (ConvertTo-Json -InputObject @($args) -Compress), [System.Text.UTF8Encoding]::new($false))\n",
+    )
+    .unwrap();
+
+    assert_agy_resume_boundaries(|flags, conversation_id| {
+        let _ = fs::remove_file(&capture);
+        let mut child = Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&wrapper)
+            .env("HERDR_TEST_HOOK", &hook)
+            .env(
+                "HERDR_TEST_AGY_COMMAND_LINE",
+                format!("C:\\tools\\agy.exe {}", flags.join(" ")),
+            )
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w1:p2")
+            .env("HERDR_BIN_PATH", &fake_herdr)
+            .env("HERDR_TEST_CAPTURE", &capture)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                json!({ "conversationId": conversation_id })
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "hook failed: stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let args: Vec<String> =
+            serde_json::from_str(&fs::read_to_string(&capture).unwrap()).unwrap();
+        assert!(args.contains(&"report-agent-session".to_string()));
+        assert!(args.contains(&conversation_id.to_string()));
+        let separator = args.iter().position(|arg| arg == "--")?;
+        Some(args[separator + 1..].to_vec())
+    });
+
     let _ = fs::remove_dir_all(base);
 }
 
