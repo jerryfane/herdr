@@ -313,7 +313,7 @@ Herdr uses `~/.gemini/config/` by default, or `ANTIGRAVITY_CLI_CONFIG_DIR` when 
 
 This session-only integration reports the pane's current conversation, but not agent state. Herdr keeps deriving working, idle, and blocked from what Antigravity CLI draws on screen.
 
-The hook runs on `PreInvocation`, so Herdr learns the conversation once the first prompt is sent. From then on Herdr can resume the pane with `agy --conversation <id>` after a Herdr server restart.
+The hook runs on `PreInvocation`, so Herdr learns the conversation once the first prompt is sent. From then on Herdr can resume the pane with `agy --conversation <id>` after a Herdr server restart. From integration version `5`, the resume command keeps the session flags agy was launched with: `--dangerously-skip-permissions`, `--sandbox`, `--mode`, `--model`, `--effort`, and `--agent`. For example, a pane started with `agy --dangerously-skip-permissions` resumes with `agy --dangerously-skip-permissions --conversation <id>`.
 
 ## Grok CLI
 
