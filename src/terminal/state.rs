@@ -336,6 +336,8 @@ pub struct TerminalState {
     pub(crate) reported_agent_session_path: Option<ReportedAgentSessionPath>,
     pub(crate) reported_agent_session_runtime: Option<ReportedAgentSessionRuntime>,
     reported_resume: Option<crate::agent_resume::ReportedAgentResume>,
+    /// The session the pane held when the resume command was stored.
+    reported_resume_session: Option<crate::agent_resume::AgentSessionRef>,
     reported_resume_revision: u64,
     pub terminal_title: Option<String>,
     pub manual_label: Option<String>,
@@ -471,6 +473,7 @@ impl TerminalState {
             reported_agent_session_path: None,
             reported_agent_session_runtime: None,
             reported_resume: None,
+            reported_resume_session: None,
             reported_resume_revision: 0,
             terminal_title: None,
             manual_label: None,
@@ -2622,9 +2625,10 @@ impl TerminalState {
     }
 
     /// Drops the command once a different agent holds the pane, or once the
-    /// pane moves to another session: the command resumes the session it was
-    /// reported with, and a report of the new session may carry none.
-    pub fn reconcile_reported_resume(&mut self, session_changed: bool) {
+    /// pane holds a different session than the one the command was reported
+    /// with: a report of the new session may carry no command. A report that
+    /// names no session keeps it.
+    pub fn reconcile_reported_resume(&mut self) {
         let Some(resume) = self.reported_resume.as_ref() else {
             return;
         };
@@ -2634,7 +2638,12 @@ impl TerminalState {
         let other_process = self
             .detected_agent
             .is_some_and(|agent| crate::detect::agent_label(agent) != resume.agent);
-        if session_changed || other_authority || other_process {
+        let other_session = self
+            .reported_resume_session
+            .as_ref()
+            .zip(self.current_session_ref())
+            .is_some_and(|(reported, current)| reported != current);
+        if other_authority || other_process || other_session {
             self.set_reported_resume(None);
         }
     }
@@ -2644,10 +2653,26 @@ impl TerminalState {
     }
 
     fn set_reported_resume(&mut self, resume: Option<crate::agent_resume::ReportedAgentResume>) {
+        self.reported_resume_session = resume
+            .as_ref()
+            .and_then(|_| self.current_session_ref().cloned());
         if self.reported_resume != resume {
             self.reported_resume = resume;
             self.reported_resume_revision += 1;
         }
+    }
+
+    /// The session the pane holds, borrowed; see
+    /// `current_session_identity_for_persistence`.
+    fn current_session_ref(&self) -> Option<&crate::agent_resume::AgentSessionRef> {
+        self.hook_authority
+            .as_ref()
+            .and_then(|authority| authority.session_ref.as_ref())
+            .or_else(|| {
+                self.persisted_agent_session
+                    .as_ref()
+                    .map(|session| &session.session_ref)
+            })
     }
 
     fn forget_reported_resume_of(&mut self, source: &str, agent_label: &str) {

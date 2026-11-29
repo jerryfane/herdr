@@ -5390,6 +5390,38 @@ fn antigravity_cli_hook_resume_command_keeps_agy_session_flags() {
 /// still report the session when they leave the command out. `report` runs a
 /// hook under an agy launched with `flags` and returns the reported command.
 fn assert_agy_resume_boundaries(mut report: impl FnMut(&[&str], &str) -> Option<Vec<String>>) {
+    // A command carrying every flag the hook keeps restores the conversation
+    // once, together with Herdr's own restore of it.
+    let every_kept_flag = [
+        "--dangerously-skip-permissions",
+        "--sandbox",
+        "--agent",
+        "a",
+        "--effort",
+        "high",
+        "--mode",
+        "m",
+        "--model",
+        "gemini-x",
+    ];
+    let argv = report(&every_kept_flag, "conv-1").expect("the hook reports the command");
+    assert_eq!(argv.len(), every_kept_flag.len() + 3, "{argv:?}");
+    let resume = crate::agent_resume::ReportedAgentResume {
+        source: "herdr:antigravity_cli".into(),
+        agent: "agy".into(),
+        argv,
+    };
+    assert_eq!(
+        resume.plan(Path::new("/project")).dedupe_key,
+        crate::agent_resume::dedupe_key(
+            "herdr:antigravity_cli",
+            "agy",
+            &crate::agent_resume::AgentSessionRef::id("conv-1").unwrap()
+        ),
+        "{:?}",
+        resume.argv
+    );
+
     let sandboxes = |count: usize| vec!["--sandbox"; count];
     let long_id = |len: usize| "c".repeat(len);
     let cases: Vec<(Vec<&str>, String)> = vec![

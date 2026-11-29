@@ -1810,11 +1810,7 @@ impl AppState {
             let had_completion = terminal.last_agent_completion_seq.is_some() || !previous_seen;
             let resume_revision = terminal.reported_resume_revision();
             let mutation = update(terminal);
-            terminal.reconcile_reported_resume(
-                mutation
-                    .as_ref()
-                    .is_some_and(|mutation| mutation.session_ref_changed),
-            );
+            terminal.reconcile_reported_resume();
             // Resume-only changes return no mutation but must still be saved.
             if terminal.reported_resume_revision() != resume_revision {
                 self.session_dirty = true;
@@ -4081,6 +4077,44 @@ mod tests {
         report_session(&mut state, 3, "session-b");
         assert!(state.terminals[&terminal_id].reported_resume().is_none());
         assert!(state.session_dirty);
+    }
+
+    #[test]
+    fn reported_resume_survives_a_state_report_that_names_no_session() {
+        let mut state = app_with_workspaces(&["one"]);
+        let (pane_id, terminal_id) = first_pane_terminal(&state);
+        state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_detected_state(Some(Agent::Pi), AgentState::Idle);
+        let report_state = |state: &mut AppState, seq: u64, agent_state, session: Option<&str>| {
+            state.handle_app_event(AppEvent::HookStateReported {
+                pane_id,
+                source: "herdr:pi".into(),
+                agent_label: "pi".into(),
+                state: agent_state,
+                message: None,
+                seq: Some(seq),
+                session_ref: session
+                    .map(|session| crate::agent_resume::AgentSessionRef::id(session).unwrap()),
+                session_cursor: None,
+                process_pid: None,
+            });
+        };
+        report_state(&mut state, 1, AgentState::Idle, Some("session-a"));
+        state.handle_app_event(AppEvent::AgentResumeReported {
+            pane_id,
+            source: "herdr:pi".into(),
+            agent_label: "pi".into(),
+            seq: Some(1),
+            argv: vec!["pi".into(), "--session".into(), "session-a".into()],
+        });
+        assert!(state.terminals[&terminal_id].reported_resume().is_some());
+
+        report_state(&mut state, 2, AgentState::Working, Some("session-a"));
+        report_state(&mut state, 3, AgentState::Idle, None);
+        assert!(state.terminals[&terminal_id].reported_resume().is_some());
     }
 
     #[test]
