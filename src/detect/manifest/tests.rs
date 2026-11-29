@@ -1107,6 +1107,62 @@ fn devin_manifest_detects_idle_working_and_blocked_states() {
 }
 
 #[test]
+fn antigravity_manifest_detects_background_tasks_without_prompt_false_positives() {
+    let narrow_tray = explain(
+        Agent::Antigravity,
+        "Waiting for completion.\n\n────────────────────────────────────────────────────\n>\n────────────────────────────────────────────────────\n  ● [07:44:58] ssh -o ConnectTimeout=8 -o... running\n────────────────────────────────────────────────────\n? for shortcuts                 Gemini 4 Neon · high",
+    );
+    assert_eq!(narrow_tray.state, AgentState::Working);
+    assert!(narrow_tray.visible_working);
+    assert_eq!(
+        narrow_tray.matched_rule.as_ref().map(|r| r.id.as_str()),
+        Some("background_task_tray_working")
+    );
+
+    let wide_footer_tasks = explain(
+        Agent::Antigravity,
+        "────────────────────────────────────────────────────\n>\n────────────────────────────────────────────────────\n? for shortcuts        Gemini 4 Neon · high · 1 task(s) · /tasks",
+    );
+    assert_eq!(wide_footer_tasks.state, AgentState::Working);
+    assert!(wide_footer_tasks.visible_working);
+    assert_eq!(
+        wide_footer_tasks
+            .matched_rule
+            .as_ref()
+            .map(|r| r.id.as_str()),
+        Some("background_task_footer_working")
+    );
+
+    let wide_footer_subagents = explain(
+        Agent::Antigravity,
+        "────────────────────────────────────────────────────\n>\n────────────────────────────────────────────────────\n? for shortcuts        Gemini 4 Neon · high · 2 subagent(s)",
+    );
+    assert_eq!(wide_footer_subagents.state, AgentState::Working);
+    assert!(wide_footer_subagents.visible_working);
+
+    let idle_with_prose_above = explain(
+        Agent::Antigravity,
+        "  ● [07:44:58] ssh -o ConnectTimeout=8 -o... running\nDone.\n────────────────────────────────────────────────────\n>\n────────────────────────────────────────────────────\n? for shortcuts                 Gemini 4 Neon · high",
+    );
+    assert_eq!(idle_with_prose_above.state, AgentState::Idle);
+    assert!(!idle_with_prose_above.visible_working);
+
+    let idle_with_pasted_draft_in_prompt = explain(
+        Agent::Antigravity,
+        "────────────────────────────────────────────────────\n> check this:\n  ● [07:44:58] ssh -o ConnectTimeout=8 -o... running\n────────────────────────────────────────────────────\n? for shortcuts                 Gemini 4 Neon · high",
+    );
+    assert_eq!(idle_with_pasted_draft_in_prompt.state, AgentState::Idle);
+    assert!(!idle_with_pasted_draft_in_prompt.visible_working);
+
+    let blocked_beats_background = explain(
+        Agent::Antigravity,
+        "  ● [07:44:58] ssh -o ConnectTimeout=8 -o... running\n────────────────────────────────────────────────────\n↑/↓ Navigate · enter Select · esc Skip\n? for shortcuts · 1 task(s)",
+    );
+    assert_eq!(blocked_beats_background.state, AgentState::Blocked);
+    assert!(blocked_beats_background.visible_blocker);
+}
+
+#[test]
 fn manifest_validation_rejects_unknown_fields_empty_rules_invalid_regions_and_regexes() {
     assert!(parse_manifest(
         r#"

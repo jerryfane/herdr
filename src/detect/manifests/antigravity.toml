@@ -1,11 +1,11 @@
 id = "agy"
-version = "2026.10.05.1"
+version = "2026.11.29.1"
 min_engine_version = 1
-updated_at = "2026-10-05T00:00:00Z"
+updated_at = "2026-11-29T00:00:00Z"
 aliases = ["antigravity", "antigravity-cli"]
 
 # Evidence: Antigravity CLI 1.2.17 live pane reads, plus reporter captures
-# from 1.1.28 through 1.2.16.
+# from 1.1.28 through 1.2.16 and 2026-11-29 live dev2306 panes.
 #
 # Dialogs replace the prompt box and end with a key-hint row directly above
 # the "esc to cancel" footer:
@@ -22,9 +22,11 @@ aliases = ["antigravity", "antigravity-cli"]
 # directly under the prompt box's bottom border. The idle footer reads
 # "? for shortcuts".
 #
-# Background tasks and subagents show "· N task(s)" in the footer and a task
-# panel under the prompt box. Once the agent is back at its prompt they do
-# not count as working.
+# Background tasks and subagents show an active-items tray between horizontal
+# rules directly below the prompt box (e.g. "● [07:44:58] ... running") and,
+# on wider terminals, "· N task(s)" / "· N subagent(s)" in the footer. While
+# any background task or subagent is actively running, the agent counts as
+# working even when back at its prompt.
 
 [[rules]]
 id = "permission_prompt"
@@ -78,3 +80,19 @@ priority = 100
 region = "bottom_non_empty_lines(12)"
 visible_working = true
 line_regex = ['^\s*[\u2801-\u28FF]+\s+\S']
+
+[[rules]]
+id = "background_task_tray_working"
+state = "working"
+priority = 90
+region = "bottom_non_empty_lines(10)"
+visible_working = true
+regex = ['(?m)^\s*─{3,}\s*\n(?:[ \t]*[^>\s\n][^\n]*\n){0,6}?[ \t]*●\s+.*\b(?:running|working)\s*\n(?:[^\n]*\n){0,6}?\s*─{3,}\s*\n[^\n]*(?:\?\s+for shortcuts|esc to cancel)']
+
+[[rules]]
+id = "background_task_footer_working"
+state = "working"
+priority = 85
+region = "bottom_non_empty_lines(2)"
+visible_working = true
+regex = ['(?m)^\s*─{3,}\s*\n[^\n]*·\s+[1-9]\d*\s+(?:task|subagent)\(s\)(?:\s|$)']
