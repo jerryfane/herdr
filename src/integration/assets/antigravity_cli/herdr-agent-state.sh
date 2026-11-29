@@ -25,10 +25,12 @@ emit_and_exit() {
 command -v python3 >/dev/null 2>&1 || emit_and_exit
 
 python3 -c '
+import ctypes
 import json
 import os
 import re
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -40,8 +42,9 @@ import unicodedata
 KEEP_SWITCHES = {"dangerously-skip-permissions", "sandbox"}
 KEEP_VALUES = {"agent", "effort", "mode", "model"}
 SKIP_VALUES = {
-    "add-dir", "conversation", "input-format", "json-schema", "log-file",
-    "output-format", "print-timeout", "project", "r", "resume", "settings",
+    "add-dir", "conversation", "i", "input-format", "json-schema", "log-file",
+    "output-format", "p", "print", "print-timeout", "project", "prompt",
+    "prompt-interactive", "r", "resume", "settings",
 }
 SAFE_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+=-]*\Z")
 AGY_NAMES = {"agy", "agy.exe"}
@@ -59,6 +62,27 @@ def text(name):
     value = payload.get(name)
     return value if isinstance(value, str) and value else None
 
+def darwin_argv(pid):
+    # sysctl KERN_PROCARGS2: argc, the executable path, padding, then argv.
+    libc = ctypes.CDLL(None, use_errno=True)
+    mib = (ctypes.c_int * 3)(1, 49, pid)
+    size = ctypes.c_size_t(0)
+    if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0:
+        return None
+    buf = ctypes.create_string_buffer(size.value)
+    if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+        return None
+    raw = buf.raw[:size.value]
+    argc = struct.unpack_from("i", raw)[0]
+    rest = raw[4:]
+    start = rest.index(b"\0")
+    while start < len(rest) and rest[start] == 0:
+        start += 1
+    parts = rest[start:].split(b"\0", argc)
+    if argc < 1 or len(parts) <= argc:
+        return None
+    return [arg.decode("utf-8", "replace") for arg in parts[:argc]]
+
 def process_argv(pid):
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as handle:
@@ -69,13 +93,17 @@ def process_argv(pid):
         return argv, int(stat[stat.rindex(b")") + 1:].split()[1])
     except (OSError, ValueError, IndexError):
         pass
-    # Without procfs only the joined command line is available.
+    # A joined command line loses argument boundaries, so only an exact argv
+    # counts; without one no flags are carried over.
+    if sys.platform != "darwin":
+        return None, None
     try:
-        out = subprocess.run(
-            ["ps", "-ww", "-o", "ppid=", "-o", "args=", "-p", str(pid)],
+        argv = darwin_argv(pid)
+        parent = int(subprocess.run(
+            ["ps", "-o", "ppid=", "-p", str(pid)],
             capture_output=True, text=True, timeout=2,
-        ).stdout.split(None, 1)
-        return out[1].split(), int(out[0])
+        ).stdout)
+        return argv, parent
     except Exception:
         return None, None
 
@@ -96,6 +124,8 @@ def launch_flags():
         if pid <= 1:
             return []
         argv, parent = process_argv(pid)
+        if argv is None:
+            return []
         args = agy_args(argv)
         if args is not None:
             return session_flags(args)

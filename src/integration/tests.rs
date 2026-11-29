@@ -5259,7 +5259,6 @@ fn antigravity_cli_hook_resume_command_keeps_agy_session_flags() {
     let hook = base.join(ANTIGRAVITY_CLI_HOOK_INSTALL_NAME);
     fs::write(&hook, ANTIGRAVITY_CLI_HOOK_ASSET).unwrap();
     let payload = base.join("payload.json");
-    fs::write(&payload, r#"{"conversationId":"conv-123"}"#).unwrap();
     // agy runs its hooks as child processes, so this stand-in runs the hook as
     // its child too; the kernel starts it as `sh <dir>/agy <flags>`.
     let fake_agy = base.join("agy");
@@ -5278,41 +5277,53 @@ fn antigravity_cli_hook_resume_command_keeps_agy_session_flags() {
     ));
     let listener = UnixListener::bind(&socket).unwrap();
 
-    let status = Command::new(&fake_agy)
-        .args([
-            "--dangerously-skip-permissions",
-            "--model",
-            "gemini-x",
-            "--effort=high",
-            "--conversation=old-id",
-            "--project",
-            "p1",
-            "--mode",
-            "it's",
-            "first-prompt",
-            "--sandbox",
-        ])
-        .env("HOOK", &hook)
-        .env("PAYLOAD", &payload)
-        .env("HERDR_ENV", "1")
-        .env("HERDR_PANE_ID", "w1:p2")
-        .env("HERDR_SOCKET_PATH", &socket)
-        .status()
+    let report = |conversation_id: &str| -> Value {
+        fs::write(
+            &payload,
+            json!({ "conversationId": conversation_id }).to_string(),
+        )
         .unwrap();
-    assert!(status.success());
+        let status = Command::new(&fake_agy)
+            .args([
+                "--dangerously-skip-permissions",
+                "--model",
+                "gemini-x",
+                "--effort=high",
+                "--conversation=old-id",
+                "--project",
+                "p1",
+                "-i",
+                "--sandbox",
+                "--mode",
+                "it's",
+                "first-prompt",
+                "--sandbox",
+            ])
+            .env("HOOK", &hook)
+            .env("PAYLOAD", &payload)
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w1:p2")
+            .env("HERDR_SOCKET_PATH", &socket)
+            .status()
+            .unwrap();
+        assert!(status.success());
 
-    // The hook has exited, so its report is already queued on the socket.
-    listener.set_nonblocking(true).unwrap();
-    let (mut stream, _) = listener.accept().expect("the hook reported the session");
-    stream.set_nonblocking(false).unwrap();
-    let mut request = String::new();
-    stream.read_to_string(&mut request).unwrap();
-    let request: Value = serde_json::from_str(request.trim()).unwrap();
-    assert_eq!(request["method"], "pane.report_agent_session");
-    assert_eq!(request["params"]["agent_session_id"], "conv-123");
-    // The old conversation, the project and the prompt are not session flags,
-    // a value Herdr cannot carry is dropped, and flags after the first
-    // non-flag argument are not agy's.
+        // The hook has exited, so its report is already queued on the socket.
+        listener.set_nonblocking(true).unwrap();
+        let (mut stream, _) = listener.accept().expect("the hook reported the session");
+        stream.set_nonblocking(false).unwrap();
+        let mut request = String::new();
+        stream.read_to_string(&mut request).unwrap();
+        let request: Value = serde_json::from_str(request.trim()).unwrap();
+        assert_eq!(request["method"], "pane.report_agent_session");
+        assert_eq!(request["params"]["agent_session_id"], conversation_id);
+        request
+    };
+
+    // The old conversation, the project and the prompts are not session
+    // flags, even a prompt that looks like a flag; a value Herdr cannot carry
+    // is dropped, and flags after the first non-flag argument are not agy's.
+    let request = report("conv-123");
     assert_eq!(
         request["params"]["resume_argv"],
         json!([
@@ -5326,6 +5337,16 @@ fn antigravity_cli_hook_resume_command_keeps_agy_session_flags() {
             "conv-123"
         ])
     );
+    let argv: Vec<String> =
+        serde_json::from_value(request["params"]["resume_argv"].clone()).unwrap();
+    assert!(crate::agent_resume::validate_resume_argv(&argv).is_ok());
+
+    // A command Herdr would refuse is left out, so the session report itself
+    // is still accepted.
+    let request = report("conv-it's");
+    assert!(request["params"].get("resume_argv").is_none());
+    let refused: Vec<String> = vec!["agy".into(), "--conversation".into(), "conv-it's".into()];
+    assert!(crate::agent_resume::validate_resume_argv(&refused).is_err());
 
     let _ = fs::remove_file(&socket);
     let _ = fs::remove_dir_all(base);

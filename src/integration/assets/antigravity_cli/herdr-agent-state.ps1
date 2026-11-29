@@ -42,17 +42,51 @@ if ([string]::IsNullOrWhiteSpace($conversationId)) { Exit-Hook }
 $keepSwitches = @("dangerously-skip-permissions", "sandbox")
 $keepValues = @("agent", "effort", "mode", "model")
 $skipValues = @(
-    "add-dir", "conversation", "input-format", "json-schema", "log-file",
-    "output-format", "print-timeout", "project", "r", "resume", "settings"
+    "add-dir", "conversation", "i", "input-format", "json-schema", "log-file",
+    "output-format", "p", "print", "print-timeout", "project", "prompt",
+    "prompt-interactive", "r", "resume", "settings"
 )
 $safeValue = '^[A-Za-z0-9][A-Za-z0-9._:/@+=-]*$'
 $agyNames = @("agy", "agy.exe")
 $interpreters = '^(node|bun|deno|python3?|sh|bash|zsh)(\.exe)?$'
 
 # Each function writes its words to the pipeline; callers collect them with @().
+# Splits a Windows command line the way agy, a Go program, reads its own
+# arguments: backslashes escape only quotes, and `""` inside quotes is a quote.
 function Split-CommandLine([string]$Line) {
-    foreach ($match in [regex]::Matches($Line, '"([^"]*)"|(\S+)')) {
-        if ($match.Groups[1].Success) { $match.Groups[1].Value } else { $match.Groups[2].Value }
+    $backslash = [char]92
+    $quote = [char]34
+    $index = 0
+    while ($index -lt $Line.Length) {
+        if ($Line[$index] -eq [char]32 -or $Line[$index] -eq [char]9) { $index++; continue }
+        $word = New-Object System.Text.StringBuilder
+        $inQuote = $false
+        $slashes = 0
+        while ($index -lt $Line.Length) {
+            $c = $Line[$index]
+            if (($c -eq [char]32 -or $c -eq [char]9) -and -not $inQuote) { break }
+            $index++
+            if ($c -eq $backslash) { $slashes++; continue }
+            if ($c -eq $quote) {
+                [void]$word.Append($backslash, [int][math]::Floor($slashes / 2))
+                if ($slashes % 2 -eq 0) {
+                    if ($inQuote -and $index -lt $Line.Length -and $Line[$index] -eq $quote) {
+                        [void]$word.Append($quote)
+                        $index++
+                    }
+                    $inQuote = -not $inQuote
+                } else {
+                    [void]$word.Append($quote)
+                }
+                $slashes = 0
+                continue
+            }
+            [void]$word.Append($backslash, $slashes)
+            $slashes = 0
+            [void]$word.Append($c)
+        }
+        [void]$word.Append($backslash, $slashes)
+        $word.ToString()
     }
 }
 

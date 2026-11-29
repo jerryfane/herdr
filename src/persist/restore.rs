@@ -892,7 +892,28 @@ fn pane_restore_startup<'a>(
     let restore_plan = if !agent_restore.enabled {
         None
     } else if let Some(resume) = reported_resume {
-        Some(reported_resume_from_snapshot(resume).plan(cwd))
+        let mut plan = reported_resume_from_snapshot(resume).plan(cwd);
+        // A reported command that names the pane's known session resumes that
+        // session, so it deduplicates with every other restore of it, whatever
+        // flags the command carries.
+        if let Some(session_key) = session
+            .filter(|session| {
+                session.source == resume.source
+                    && session.agent == resume.agent
+                    && resume.argv.iter().any(|arg| *arg == session.value)
+            })
+            .and_then(|session| {
+                let persisted = persisted_agent_session_from_snapshot(session)?;
+                Some(crate::agent_resume::dedupe_key(
+                    &session.source,
+                    &session.agent,
+                    &persisted.session_ref,
+                ))
+            })
+        {
+            plan.dedupe_key = session_key;
+        }
+        Some(plan)
     } else {
         session.and_then(|session| restore_plan_for_snapshot(session, true))
     };
@@ -1676,6 +1697,53 @@ mod tests {
         );
         assert!(startup.restore_plan.is_none());
         assert_eq!(startup.initial_history_ansi, Some("RESTORED_HISTORY\r\n"));
+    }
+
+    #[test]
+    fn pane_restore_startup_deduplicates_a_reported_resume_by_its_session() {
+        let session = super::super::snapshot::PaneAgentSessionSnapshot {
+            source: "herdr:antigravity_cli".into(),
+            agent: "agy".into(),
+            kind: crate::agent_resume::AgentSessionRefKind::Id,
+            value: "conversation-1".into(),
+        };
+        let reported = |flags: &[&str]| super::super::snapshot::PaneAgentResumeSnapshot {
+            source: "herdr:antigravity_cli".into(),
+            agent: "agy".into(),
+            argv: std::iter::once("agy")
+                .chain(flags.iter().copied())
+                .chain(["--conversation", "conversation-1"])
+                .map(String::from)
+                .collect(),
+        };
+        let skip = reported(&["--dangerously-skip-permissions"]);
+        let model = reported(&["--model", "m"]);
+        let cwd = std::path::Path::new("/project");
+
+        let mut resumed = HashSet::new();
+        let mut agent_restore = AgentRestoreState {
+            enabled: true,
+            resumed_sessions: &mut resumed,
+        };
+        let first = pane_restore_startup(Some(&session), None, cwd, None, &mut agent_restore);
+        assert!(first.restore_plan.is_some());
+        let reported_copy =
+            pane_restore_startup(Some(&session), Some(&skip), cwd, None, &mut agent_restore);
+        assert!(reported_copy.duplicate_agent_session);
+
+        let mut resumed = HashSet::new();
+        let mut agent_restore = AgentRestoreState {
+            enabled: true,
+            resumed_sessions: &mut resumed,
+        };
+        let first =
+            pane_restore_startup(Some(&session), Some(&skip), cwd, None, &mut agent_restore);
+        assert_eq!(first.restore_plan.unwrap().argv, skip.argv);
+        let other_flags =
+            pane_restore_startup(Some(&session), Some(&model), cwd, None, &mut agent_restore);
+        assert!(other_flags.duplicate_agent_session);
+        let native = pane_restore_startup(Some(&session), None, cwd, None, &mut agent_restore);
+        assert!(native.duplicate_agent_session);
     }
 
     #[test]
