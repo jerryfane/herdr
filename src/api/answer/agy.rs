@@ -1,0 +1,682 @@
+//! Reads Antigravity CLI's (`agy`) `AskQuestionModel` off a pane screen and
+//! drives it with verified keystrokes.
+//!
+//! Verified against `/root/.local/bin/agy` (`third_party/jetski/cli/model/ask_question.go`):
+//! - Header for multi-question asks: `Question <k>/<n>: <question>`
+//! - Highlighted row prefix: `> ` (unhighlighted: `  `)
+//! - 1-indexed rows:
+//!   - Single-select: `1. <option>` (or `1. ✓ <option>` if previously answered)
+//!   - Multi-select:  `1. [ ] <option>` / `1. [x] <option>`
+//!   - Trailing row:  `<len+1>. Write-in...`
+//! - Active write-in editor displays `Your answer:` below the list.
+//! - Keys:
+//!   - `up` / `down`: move cursor (clamped at `0..=options.len()`, no wrap)
+//!   - `space`: toggle checkbox on highlighted option (`multi` only, `cursor < options.len()`)
+//!   - `enter`: on `Write-in...` opens editor; in editor saves write-in and advances/submits;
+//!     otherwise commits single-select choice or multi-select checkboxes and advances/submits
+//!   - `escape`: in editor exits editor; otherwise skips the current question (`A<k>: User Skipped`)
+//!     and advances to the next question or submits on the last question.
+
+use std::collections::BTreeMap;
+
+use crate::agent_transcript::agy::{agy_ask_form, agy_form_drivable};
+use crate::api::schema::{AskFormValue, AskQuestion, ErrorBody};
+
+use super::form::{Action, FormPane};
+use super::selector::{trim_right_edge, LEFT_EDGE, SETTLE_POLLS};
+
+/// Cursor glyphs accepted for `agy`'s highlighted option row (`> ` by default).
+const AGY_CURSOR_GLYPHS: [char; 3] = ['>', '❯', '▸'];
+
+/// Target answer for one `agy` question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QuestionTarget {
+    /// 0-based indices into `question.options`, sorted ascending.
+    pub(crate) checked: Vec<usize>,
+    /// Optional single-line write-in ("Other") text.
+    pub(crate) other: Option<String>,
+}
+
+/// Validated plan for answering all questions of an `agy` `ask_question` call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgyPlan {
+    pub(crate) targets: Vec<QuestionTarget>,
+    /// Expected `(1-based question number, formatted answer text)` pairs as
+    /// `agy` writes them (`A<n>: <comma-space joined selections/write-in>`).
+    pub(crate) expected: Vec<(usize, String)>,
+}
+
+/// Visible state of one `agy` question on screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgyQuestionView {
+    /// Highlighted row index (`0..options.len()` for options, `options.len()` for Write-in).
+    pub(crate) highlighted: usize,
+    /// Checkbox state per option (`options.len()` entries; all `false` for single-select).
+    pub(crate) checked: Vec<bool>,
+    /// True when the `Your answer:` write-in editor is currently focused.
+    pub(crate) write_in_focused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AgyScreenError {
+    NotFound,
+    Ambiguous,
+    WrongQuestion { found: usize, expected: usize },
+}
+
+fn invalid(name: &str, reason: impl std::fmt::Display) -> ErrorBody {
+    ErrorBody {
+        code: "ask_form_invalid".into(),
+        message: format!("{name}: {reason}"),
+    }
+}
+
+fn ui_error(message: impl Into<String>) -> ErrorBody {
+    ErrorBody {
+        code: "ask_ui_not_found".into(),
+        message: message.into(),
+    }
+}
+
+fn screen_error_body(err: &AgyScreenError, total_q: usize) -> ErrorBody {
+    match err {
+        AgyScreenError::NotFound => ui_error(
+            "could not find the ask dialog on screen; answer in the terminal",
+        ),
+        AgyScreenError::Ambiguous => ui_error(
+            "more than one matching ask dialog appeared on screen; answer in the terminal",
+        ),
+        AgyScreenError::WrongQuestion { found, expected } => ui_error(format!(
+            "the ask dialog is on question {found}/{total_q} instead of {expected}/{total_q}; answer in the terminal"
+        )),
+    }
+}
+
+/// Validate `agent.answer_form` values against `questions` and compute the
+/// driving plan + expected confirmation strings.
+pub(crate) fn plan_form(
+    questions: &[AskQuestion],
+    values: &BTreeMap<String, AskFormValue>,
+) -> Result<AgyPlan, ErrorBody> {
+    if !agy_form_drivable(questions) {
+        return Err(ErrorBody {
+            code: "ask_unsupported".into(),
+            message: "this ask cannot be driven from the app; answer in the terminal".into(),
+        });
+    }
+    let form = agy_ask_form(questions);
+    for name in values.keys() {
+        if !form.fields.iter().any(|field| field.name == *name) {
+            return Err(invalid(name, "unknown field"));
+        }
+    }
+
+    let mut targets = Vec::with_capacity(questions.len());
+    let mut expected = Vec::with_capacity(questions.len());
+
+    for (idx, (question, field)) in questions.iter().zip(&form.fields).enumerate() {
+        let name = &field.name;
+        let target = match values.get(name) {
+            None => {
+                let default_checked: Vec<usize> = field
+                    .options
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(opt_idx, opt)| opt.checked.then_some(opt_idx))
+                    .collect();
+                if default_checked.is_empty() {
+                    return Err(invalid(name, "choose one option or Other"));
+                }
+                QuestionTarget {
+                    checked: default_checked,
+                    other: None,
+                }
+            }
+            Some(value) => {
+                if value.text.is_some() {
+                    return Err(invalid(
+                        name,
+                        "a choice field takes options or other, not text",
+                    ));
+                }
+                let mut checked = Vec::new();
+                for raw in value.options.as_deref().unwrap_or_default() {
+                    let Some(pos) = question.options.iter().position(|opt| opt == raw) else {
+                        return Err(invalid(name, format!("unknown option {raw:?}")));
+                    };
+                    if !checked.contains(&pos) {
+                        checked.push(pos);
+                    }
+                }
+                checked.sort_unstable();
+                let other = match value.other.as_deref().map(str::trim) {
+                    Some("") | None => None,
+                    Some(text) if text.chars().any(char::is_control) => {
+                        return Err(invalid(name, "Other takes a single line of plain text"));
+                    }
+                    Some(text) => Some(text.to_owned()),
+                };
+                if question.multi {
+                    if checked.is_empty() && other.is_none() {
+                        return Err(invalid(name, "choose at least one option or Other"));
+                    }
+                } else {
+                    match (checked.len(), &other) {
+                        (0, None) => return Err(invalid(name, "choose one option or Other")),
+                        (0, Some(_)) | (1, None) => {}
+                        (1, Some(_)) => {
+                            return Err(invalid(name, "choose one option or Other, not both"))
+                        }
+                        _ => return Err(invalid(name, "choose only one option")),
+                    }
+                }
+                QuestionTarget { checked, other }
+            }
+        };
+
+        let mut parts: Vec<String> = target
+            .checked
+            .iter()
+            .map(|&opt_idx| question.options[opt_idx].clone())
+            .collect();
+        if let Some(other) = &target.other {
+            parts.push(other.clone());
+        }
+        expected.push((idx + 1, parts.join(", ")));
+        targets.push(target);
+    }
+
+    Ok(AgyPlan { targets, expected })
+}
+
+/// Compare `agy`'s recorded `(question_number, answer)` pairs against the plan.
+pub(crate) fn answers_match(expected: &[(usize, String)], recorded: &[(usize, String)]) -> bool {
+    expected.len() == recorded.len()
+        && expected
+            .iter()
+            .zip(recorded)
+            .all(|((e_num, e_txt), (r_num, r_txt))| e_num == r_num && e_txt.trim() == r_txt.trim())
+}
+
+/// True when `screen` shows `agy`'s focused write-in input header (`Your answer:`).
+pub(crate) fn screen_has_write_in_prompt(screen: &str) -> bool {
+    screen.lines().any(|line| {
+        let trimmed = trim_right_edge(line).trim_start_matches(LEFT_EDGE).trim();
+        trimmed == "Your answer:" || trimmed.starts_with("Your answer:")
+    })
+}
+
+/// Parse `Question <k>/<total>:` from `screen`, returning the 1-based `<k>` when
+/// uniquely present for `total`.
+fn visible_question_number(screen: &str, total: usize) -> Option<usize> {
+    let suffix = format!("/{total}:");
+    let mut found = None;
+    for line in screen.lines() {
+        let trimmed = trim_right_edge(line).trim_start_matches(LEFT_EDGE).trim();
+        let Some(rest) = trimmed.strip_prefix("Question ") else {
+            continue;
+        };
+        let Some((digits, _)) = rest.split_once(&suffix) else {
+            continue;
+        };
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(num) = digits.parse::<usize>() {
+                if (1..=total).contains(&num) {
+                    if found.is_some() && found != Some(num) {
+                        return None;
+                    }
+                    found = Some(num);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Locate `question` (at 0-based `question_idx` of `total_questions`) on `screen`.
+pub(crate) fn locate_question(
+    screen: &str,
+    question_idx: usize,
+    total_questions: usize,
+    question: &AskQuestion,
+) -> Result<AgyQuestionView, AgyScreenError> {
+    let expected_num = question_idx + 1;
+    if total_questions > 1 {
+        match visible_question_number(screen, total_questions) {
+            Some(found) if found != expected_num => {
+                return Err(AgyScreenError::WrongQuestion {
+                    found,
+                    expected: expected_num,
+                });
+            }
+            None => return Err(AgyScreenError::NotFound),
+            Some(_) => {}
+        }
+    }
+
+    let lines: Vec<&str> = screen.lines().map(trim_right_edge).collect();
+    let expected_labels: Vec<String> = question.options.iter().map(|opt| normalize(opt)).collect();
+    let total_rows = question.options.len() + 1;
+    let write_in_focused = screen_has_write_in_prompt(screen);
+
+    let mut found: Option<AgyQuestionView> = None;
+
+    for (index, line) in lines.iter().enumerate() {
+        let Some((edge, hi_row)) = parse_highlighted_row(line) else {
+            continue;
+        };
+        if hi_row.number == 0 || hi_row.number > total_rows {
+            continue;
+        }
+        let block = collect_block(&lines, index, edge, hi_row, total_rows);
+        if block.rows.len() != total_rows {
+            continue;
+        }
+        let mut valid = true;
+        let mut checked = vec![false; question.options.len()];
+        for (row_idx, row) in block.rows.iter().enumerate() {
+            if row.number != row_idx + 1 {
+                valid = false;
+                break;
+            }
+            if row_idx < question.options.len() {
+                if question.multi {
+                    let Some(is_checked) = row.checked else {
+                        valid = false;
+                        break;
+                    };
+                    checked[row_idx] = is_checked;
+                } else if row.checked.is_some() {
+                    valid = false;
+                    break;
+                }
+                if !row_shows_label(&row.label, &expected_labels[row_idx]) {
+                    valid = false;
+                    break;
+                }
+            } else {
+                // Trailing Write-in row.
+                if row.checked.is_some() || row.label.is_empty() {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if !valid {
+            continue;
+        }
+        if found.is_some() {
+            return Err(AgyScreenError::Ambiguous);
+        }
+        found = Some(AgyQuestionView {
+            highlighted: block.highlighted,
+            checked,
+            write_in_focused,
+        });
+    }
+
+    found.ok_or(AgyScreenError::NotFound)
+}
+
+#[derive(Debug, Clone)]
+struct ParsedRow {
+    number: usize,
+    checked: Option<bool>,
+    label: String,
+}
+
+struct ParsedBlock {
+    rows: Vec<ParsedRow>,
+    highlighted: usize,
+}
+
+fn parse_highlighted_row(line: &str) -> Option<(&str, ParsedRow)> {
+    let rest = line.trim_start_matches(LEFT_EDGE);
+    let edge = &line[..line.len() - rest.len()];
+    let mut chars = rest.chars();
+    let glyph = chars.next()?;
+    if !AGY_CURSOR_GLYPHS.contains(&glyph) || chars.next() != Some(' ') {
+        return None;
+    }
+    let after_cursor = &rest[glyph.len_utf8() + 1..];
+    let row = parse_numbered_body(after_cursor)?;
+    Some((edge, row))
+}
+
+enum SiblingLine {
+    Row(ParsedRow),
+    Continuation,
+    End,
+}
+
+fn parse_sibling_row(line: &str, edge: &str) -> SiblingLine {
+    let Some(after_edge) = line.strip_prefix(edge) else {
+        return SiblingLine::End;
+    };
+    let Some(after_slot) = after_edge.strip_prefix("  ") else {
+        return SiblingLine::End;
+    };
+    if after_slot.trim().is_empty() {
+        return SiblingLine::End;
+    }
+    if let Some(row) = parse_numbered_body(after_slot) {
+        return SiblingLine::Row(row);
+    }
+    if after_slot.starts_with(char::is_whitespace) {
+        SiblingLine::Continuation
+    } else {
+        SiblingLine::End
+    }
+}
+
+fn parse_numbered_body(text: &str) -> Option<ParsedRow> {
+    let (digits, rest) = text.split_once(". ")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let number = digits.parse::<usize>().ok()?;
+    if number == 0 {
+        return None;
+    }
+    let (checked, rest) = if let Some(after) = rest.strip_prefix("[x] ") {
+        (Some(true), after)
+    } else if let Some(after) = rest.strip_prefix("[X] ") {
+        (Some(true), after)
+    } else if let Some(after) = rest.strip_prefix("[ ] ") {
+        (Some(false), after)
+    } else {
+        (None, rest)
+    };
+    let rest = rest.strip_prefix("✓ ").unwrap_or(rest);
+    Some(ParsedRow {
+        number,
+        checked,
+        label: normalize(rest),
+    })
+}
+
+fn collect_block(
+    lines: &[&str],
+    hi_index: usize,
+    edge: &str,
+    hi_row: ParsedRow,
+    max_rows: usize,
+) -> ParsedBlock {
+    let mut above = Vec::new();
+    let mut expected_prev = hi_row.number.saturating_sub(1);
+    for line in lines[..hi_index].iter().rev() {
+        if expected_prev == 0 {
+            break;
+        }
+        match parse_sibling_row(line, edge) {
+            SiblingLine::Row(row) if row.number == expected_prev => {
+                above.push(row);
+                expected_prev = expected_prev.saturating_sub(1);
+            }
+            SiblingLine::Continuation => {}
+            SiblingLine::Row(_) | SiblingLine::End => break,
+        }
+    }
+    above.reverse();
+    let highlighted = above.len();
+    let mut rows = above;
+    let mut expected_next = hi_row.number + 1;
+    rows.push(hi_row);
+    for line in &lines[(hi_index + 1)..] {
+        if expected_next > max_rows {
+            break;
+        }
+        match parse_sibling_row(line, edge) {
+            SiblingLine::Row(row) if row.number == expected_next => {
+                rows.push(row);
+                expected_next += 1;
+            }
+            SiblingLine::Continuation => {}
+            SiblingLine::Row(_) | SiblingLine::End => break,
+        }
+    }
+    ParsedBlock { rows, highlighted }
+}
+
+fn normalize(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(['`', '*'], "")
+}
+
+fn row_shows_label(row: &str, label: &str) -> bool {
+    if row == label {
+        return true;
+    }
+    let cut = row
+        .strip_suffix('…')
+        .or_else(|| row.strip_suffix("..."))
+        .unwrap_or(row)
+        .trim_end();
+    !cut.is_empty() && label.starts_with(cut)
+}
+
+fn settle_question(
+    pane: &mut impl FormPane,
+    q_idx: usize,
+    total_q: usize,
+    question: &AskQuestion,
+    predicate: impl Fn(&AgyQuestionView) -> bool,
+) -> Result<Result<AgyQuestionView, Option<AgyScreenError>>, ErrorBody> {
+    let mut last_err = Some(AgyScreenError::NotFound);
+    for poll in 0..SETTLE_POLLS {
+        if poll > 0 {
+            pane.pause();
+        }
+        let screen = pane.read_screen()?;
+        match locate_question(&screen, q_idx, total_q, question) {
+            Ok(view) if predicate(&view) => return Ok(Ok(view)),
+            Ok(_) => last_err = None,
+            Err(err @ AgyScreenError::WrongQuestion { .. }) => return Ok(Err(Some(err))),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Ok(Err(last_err))
+}
+
+fn move_cursor(
+    pane: &mut impl FormPane,
+    q_idx: usize,
+    total_q: usize,
+    question: &AskQuestion,
+    current: usize,
+    target: usize,
+) -> Result<AgyQuestionView, ErrorBody> {
+    if current == target {
+        return match settle_question(pane, q_idx, total_q, question, |v| {
+            !v.write_in_focused && v.highlighted == target
+        })? {
+            Ok(view) => Ok(view),
+            Err(Some(err)) => Err(screen_error_body(&err, total_q)),
+            Err(None) => Err(ui_error("ask dialog highlight moved unexpectedly")),
+        };
+    }
+    let presses = target.abs_diff(current);
+    let key = if target > current { "down" } else { "up" };
+    pane.send(&Action::Keys(vec![key; presses]))?;
+    match settle_question(pane, q_idx, total_q, question, |v| {
+        !v.write_in_focused && v.highlighted == target
+    })? {
+        Ok(view) => Ok(view),
+        Err(Some(err)) => Err(screen_error_body(&err, total_q)),
+        Err(None) => Err(ui_error(format!(
+            "ask dialog highlight did not land on row {}",
+            target + 1
+        ))),
+    }
+}
+
+fn enter_write_in_and_submit(
+    pane: &mut impl FormPane,
+    q_idx: usize,
+    total_q: usize,
+    question: &AskQuestion,
+    current_highlighted: usize,
+    text: &str,
+) -> Result<(), ErrorBody> {
+    let write_in_row = question.options.len();
+    move_cursor(
+        pane,
+        q_idx,
+        total_q,
+        question,
+        current_highlighted,
+        write_in_row,
+    )?;
+    pane.send(&Action::Keys(vec!["enter"]))?;
+
+    let mut opened = false;
+    for poll in 0..SETTLE_POLLS {
+        if poll > 0 {
+            pane.pause();
+        }
+        let screen = pane.read_screen()?;
+        if screen_has_write_in_prompt(&screen) {
+            opened = true;
+            break;
+        }
+    }
+    if !opened {
+        return Err(ui_error(
+            "ask dialog did not open the Write-in editor; answer in the terminal",
+        ));
+    }
+
+    pane.send(&Action::Text(text.to_owned()))?;
+    pane.pause();
+    pane.send(&Action::Keys(vec!["enter"]))?;
+    Ok(())
+}
+
+/// Drive every question of `plan` through `agy`'s `AskQuestionModel`.
+/// Calls `on_submit_started` right before sending the first mutating keystroke
+/// so callers can hold/keep claims appropriately.
+pub(crate) fn drive_form(
+    pane: &mut impl FormPane,
+    questions: &[AskQuestion],
+    plan: &AgyPlan,
+    mut on_mutating_key: impl FnMut(),
+) -> Result<(), ErrorBody> {
+    let total = questions.len();
+    let mut mutated = false;
+    let mut mark_mutated = || {
+        if !mutated {
+            mutated = true;
+            on_mutating_key();
+        }
+    };
+
+    for (q_idx, (question, target)) in questions.iter().zip(&plan.targets).enumerate() {
+        let mut view = match settle_question(pane, q_idx, total, question, |_| true)? {
+            Ok(view) => view,
+            Err(Some(err)) => return Err(screen_error_body(&err, total)),
+            Err(None) => {
+                return Err(ui_error(
+                    "could not verify the ask dialog on screen; answer in the terminal",
+                ));
+            }
+        };
+        if view.write_in_focused {
+            return Err(ui_error(
+                "the ask dialog has an active write-in editor in the terminal; answer in the terminal",
+            ));
+        }
+
+        if question.multi {
+            for opt_idx in 0..question.options.len() {
+                let want = target.checked.contains(&opt_idx);
+                if view.checked[opt_idx] != want {
+                    let _ = move_cursor(pane, q_idx, total, question, view.highlighted, opt_idx)?;
+                    mark_mutated();
+                    pane.send(&Action::Keys(vec!["space"]))?;
+                    view = match settle_question(pane, q_idx, total, question, |v| {
+                        !v.write_in_focused
+                            && v.highlighted == opt_idx
+                            && v.checked.get(opt_idx) == Some(&want)
+                    })? {
+                        Ok(v) => v,
+                        Err(Some(err)) => return Err(screen_error_body(&err, total)),
+                        Err(None) => {
+                            return Err(ui_error(format!(
+                                "checkbox {} did not toggle as expected",
+                                opt_idx + 1
+                            )));
+                        }
+                    };
+                }
+            }
+            if let Some(other) = &target.other {
+                mark_mutated();
+                enter_write_in_and_submit(pane, q_idx, total, question, view.highlighted, other)?;
+            } else {
+                // Pressing Enter on the Write-in row would open the write-in editor
+                // instead of submitting checkboxes; step off it first if needed.
+                if view.highlighted >= question.options.len() {
+                    let safe_row = question.options.len().saturating_sub(1);
+                    move_cursor(pane, q_idx, total, question, view.highlighted, safe_row)?;
+                }
+                mark_mutated();
+                pane.send(&Action::Keys(vec!["enter"]))?;
+            }
+        } else if let Some(other) = &target.other {
+            mark_mutated();
+            enter_write_in_and_submit(pane, q_idx, total, question, view.highlighted, other)?;
+        } else {
+            let opt_idx = target.checked[0];
+            move_cursor(pane, q_idx, total, question, view.highlighted, opt_idx)?;
+            mark_mutated();
+            pane.send(&Action::Keys(vec!["enter"]))?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Dismiss an `agy` pending ask by sending `escape` once per question starting
+/// from question 1 (in `agy`, Esc skips the current question and advances; on
+/// the last question it submits all skipped questions as `A<n>: User Skipped`).
+/// Refuses if the user already opened the write-in editor or moved past
+/// question 1 in the terminal, so a partial answer is never submitted.
+pub(crate) fn drive_dismiss(
+    pane: &mut impl FormPane,
+    questions: &[AskQuestion],
+    mut on_escape_sent: impl FnMut(),
+) -> Result<(), ErrorBody> {
+    if questions.is_empty() {
+        return Err(ErrorBody {
+            code: "ask_unsupported".into(),
+            message: "the pending ask has no questions to dismiss".into(),
+        });
+    }
+    let total = questions.len();
+
+    let mut sent = false;
+    for (q_idx, question) in questions.iter().enumerate() {
+        let view = match settle_question(pane, q_idx, total, question, |_| true)? {
+            Ok(view) => view,
+            Err(Some(err)) => return Err(screen_error_body(&err, total)),
+            Err(None) => {
+                return Err(ui_error(
+                    "could not find the ask dialog on screen; cancel it in the terminal",
+                ));
+            }
+        };
+        if view.write_in_focused {
+            return Err(ui_error(
+                "the ask dialog has an active write-in editor in the terminal; cancel it in the terminal",
+            ));
+        }
+        pane.send(&Action::Keys(vec!["escape"]))?;
+        if !sent {
+            sent = true;
+            on_escape_sent();
+        }
+    }
+    Ok(())
+}
