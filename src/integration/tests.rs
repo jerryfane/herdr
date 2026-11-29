@@ -5243,8 +5243,89 @@ fn install_antigravity_cli_writes_hook_and_updates_hooks_json() {
     let _ = fs::remove_dir_all(base);
 }
 
+/// A restored pane must run agy the way it was launched, for example still
+/// with `--dangerously-skip-permissions`, so the hook reports a resume command
+/// built from the running agy's own session flags.
+#[cfg(unix)]
 #[test]
-fn antigravity_cli_v3_install_is_outdated_until_reinstalled() {
+fn antigravity_cli_hook_resume_command_keeps_agy_session_flags() {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::process::Command;
+
+    let base = unique_base_without_clearing_env();
+    fs::create_dir_all(&base).unwrap();
+    let hook = base.join(ANTIGRAVITY_CLI_HOOK_INSTALL_NAME);
+    fs::write(&hook, ANTIGRAVITY_CLI_HOOK_ASSET).unwrap();
+    let payload = base.join("payload.json");
+    fs::write(&payload, r#"{"conversationId":"conv-123"}"#).unwrap();
+    // agy runs its hooks as child processes, so this stand-in runs the hook as
+    // its child too; the kernel starts it as `sh <dir>/agy <flags>`.
+    let fake_agy = base.join("agy");
+    fs::write(
+        &fake_agy,
+        "#!/bin/sh\nsh \"$HOOK\" session < \"$PAYLOAD\" > /dev/null\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    let socket = base.join("s.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+
+    let status = Command::new(&fake_agy)
+        .args([
+            "--dangerously-skip-permissions",
+            "--model",
+            "gemini-x",
+            "--effort=high",
+            "--conversation=old-id",
+            "--project",
+            "p1",
+            "--mode",
+            "it's",
+            "first-prompt",
+            "--sandbox",
+        ])
+        .env("HOOK", &hook)
+        .env("PAYLOAD", &payload)
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p2")
+        .env("HERDR_SOCKET_PATH", &socket)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    // The hook has exited, so its report is already queued on the socket.
+    listener.set_nonblocking(true).unwrap();
+    let (mut stream, _) = listener.accept().expect("the hook reported the session");
+    stream.set_nonblocking(false).unwrap();
+    let mut request = String::new();
+    stream.read_to_string(&mut request).unwrap();
+    let request: Value = serde_json::from_str(request.trim()).unwrap();
+    assert_eq!(request["method"], "pane.report_agent_session");
+    assert_eq!(request["params"]["agent_session_id"], "conv-123");
+    // The old conversation, the project and the prompt are not session flags,
+    // a value Herdr cannot carry is dropped, and flags after the first
+    // non-flag argument are not agy's.
+    assert_eq!(
+        request["params"]["resume_argv"],
+        json!([
+            "agy",
+            "--dangerously-skip-permissions",
+            "--model",
+            "gemini-x",
+            "--effort",
+            "high",
+            "--conversation",
+            "conv-123"
+        ])
+    );
+
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn antigravity_cli_v4_install_is_outdated_until_reinstalled() {
     let _lock = integration_env_lock();
     let base = unique_base();
     let agy_dir = base.join(".gemini").join("config");
@@ -5253,7 +5334,7 @@ fn antigravity_cli_v3_install_is_outdated_until_reinstalled() {
     fs::write(
         hook_dir.join(ANTIGRAVITY_CLI_HOOK_INSTALL_NAME),
         ANTIGRAVITY_CLI_HOOK_ASSET
-            .replace("HERDR_INTEGRATION_VERSION=4", "HERDR_INTEGRATION_VERSION=3"),
+            .replace("HERDR_INTEGRATION_VERSION=5", "HERDR_INTEGRATION_VERSION=4"),
     )
     .unwrap();
     std::env::set_var(ANTIGRAVITY_CLI_CONFIG_DIR_ENV_VAR, &agy_dir);
@@ -5266,8 +5347,8 @@ fn antigravity_cli_v3_install_is_outdated_until_reinstalled() {
     };
     let outdated = status();
     assert_eq!(outdated.state, IntegrationStatusKind::Outdated);
-    assert_eq!(outdated.installed_version, Some(3));
-    assert_eq!(outdated.expected_version, 4);
+    assert_eq!(outdated.installed_version, Some(4));
+    assert_eq!(outdated.expected_version, 5);
 
     install_antigravity_cli().unwrap();
     assert_eq!(status().state, IntegrationStatusKind::Current);

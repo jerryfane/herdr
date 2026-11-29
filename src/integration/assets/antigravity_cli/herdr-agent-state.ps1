@@ -2,10 +2,11 @@
 # managed by herdr; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # HERDR_INTEGRATION_ID=antigravity_cli
-# HERDR_INTEGRATION_VERSION=4
+# HERDR_INTEGRATION_VERSION=5
 
-# Session-only: this hook reports the Antigravity conversation so Herdr can
-# resume the pane. Lifecycle state comes from Herdr's screen detection.
+# Session-only: this hook reports the Antigravity conversation, and the command
+# that resumes it, so Herdr can resume the pane. Lifecycle state comes from
+# Herdr's screen detection.
 
 param([string]$Action = "")
 
@@ -35,6 +36,87 @@ if ($null -eq $payload) { Exit-Hook }
 $conversationId = if ($payload.conversationId -is [string]) { $payload.conversationId } else { $null }
 if ([string]::IsNullOrWhiteSpace($conversationId)) { Exit-Hook }
 
+# Launch flags that set how the session runs, so a resumed pane runs the same
+# way, for example still without permission prompts. Flags that pick a
+# conversation, a prompt, or print mode are left out.
+$keepSwitches = @("dangerously-skip-permissions", "sandbox")
+$keepValues = @("agent", "effort", "mode", "model")
+$skipValues = @(
+    "add-dir", "conversation", "input-format", "json-schema", "log-file",
+    "output-format", "print-timeout", "project", "r", "resume", "settings"
+)
+$safeValue = '^[A-Za-z0-9][A-Za-z0-9._:/@+=-]*$'
+$agyNames = @("agy", "agy.exe")
+$interpreters = '^(node|bun|deno|python3?|sh|bash|zsh)(\.exe)?$'
+
+# Each function writes its words to the pipeline; callers collect them with @().
+function Split-CommandLine([string]$Line) {
+    foreach ($match in [regex]::Matches($Line, '"([^"]*)"|(\S+)')) {
+        if ($match.Groups[1].Success) { $match.Groups[1].Value } else { $match.Groups[2].Value }
+    }
+}
+
+# How many leading words name agy itself, or 0 when the command is not agy.
+function Get-AgyCommandLength([string[]]$Argv) {
+    if ($Argv.Count -eq 0) { return 0 }
+    $name = [System.IO.Path]::GetFileName($Argv[0]).ToLowerInvariant()
+    if ($agyNames -contains $name) { return 1 }
+    # agy run as a script, for example `node C:\path\to\agy`.
+    if ($Argv.Count -gt 1 -and $name -match $interpreters -and
+        $agyNames -contains [System.IO.Path]::GetFileName($Argv[1]).ToLowerInvariant()) {
+        return 2
+    }
+    return 0
+}
+
+# Go flag syntax: one or two dashes, `--name=value` or `--name value`, and
+# parsing stops at the first argument that is not a flag.
+function Get-SessionFlags([string[]]$Arguments) {
+    $kept = New-Object System.Collections.Generic.List[string]
+    $index = 0
+    while ($index -lt $Arguments.Count) {
+        $arg = $Arguments[$index]
+        $index++
+        if ($arg -eq "-" -or $arg -eq "--" -or -not $arg.StartsWith("-")) { break }
+        $flag = $arg.TrimStart("-")
+        $split = $flag.IndexOf("=")
+        $hasValue = $split -ge 0
+        $name = if ($hasValue) { $flag.Substring(0, $split) } else { $flag }
+        $value = if ($hasValue) { $flag.Substring($split + 1) } else { $null }
+        if ($keepSwitches -ccontains $name) {
+            if (-not $hasValue) { $kept.Add("--$name") }
+            elseif ($value -cmatch $safeValue) { $kept.Add("--$name=$value") }
+        } elseif ($keepValues -ccontains $name -or $skipValues -ccontains $name) {
+            if (-not $hasValue) {
+                if ($index -ge $Arguments.Count) { break }
+                $value = $Arguments[$index]
+                $index++
+            }
+            if ($keepValues -ccontains $name -and $value -cmatch $safeValue) {
+                $kept.Add("--$name")
+                $kept.Add($value)
+            }
+        }
+    }
+    $kept
+}
+
+function Get-LaunchFlags {
+    $processId = $PID
+    for ($depth = 0; $depth -lt 8; $depth++) {
+        $process = Get-CimInstance Win32_Process -Filter "ProcessId=$processId" -ErrorAction Stop
+        if ($null -eq $process) { return }
+        $argv = @(Split-CommandLine "$($process.CommandLine)")
+        $skip = Get-AgyCommandLength $argv
+        if ($skip -gt 0) {
+            Get-SessionFlags @($argv | Select-Object -Skip $skip)
+            return
+        }
+        $processId = [int]$process.ParentProcessId
+        if ($processId -le 0) { return }
+    }
+}
+
 $seq = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
 $herdr = if ([string]::IsNullOrWhiteSpace($env:HERDR_BIN_PATH)) { "herdr" } else { $env:HERDR_BIN_PATH }
 try {
@@ -53,6 +135,16 @@ try {
     )
     if ($payload.transcriptPath -is [string] -and -not [string]::IsNullOrWhiteSpace($payload.transcriptPath)) {
         $sessionArgs += @("--agent-session-path", "$($payload.transcriptPath)")
+    }
+    # Herdr rejects the whole report when the command breaks its rules, so a
+    # conversation id it cannot carry leaves Herdr to its built-in command.
+    $launchFlags = @()
+    try { $launchFlags = @(Get-LaunchFlags) } catch { }
+    $resumeArgv = @("agy") + $launchFlags + @("--conversation", "$conversationId")
+    $resumeBytes = ($resumeArgv | ForEach-Object { [System.Text.Encoding]::UTF8.GetByteCount($_) } | Measure-Object -Sum).Sum
+    $resumeInvalid = @($resumeArgv | Where-Object { $_ -match "[\p{Cc}']" }).Count -gt 0
+    if ($resumeArgv.Count -le 64 -and $resumeBytes -le 8192 -and -not $resumeInvalid) {
+        $sessionArgs += @("--") + $resumeArgv
     }
     & $herdr @sessionArgs 2>$null | Out-Null
 } catch {
