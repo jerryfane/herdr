@@ -82,6 +82,10 @@ pub(crate) struct AppPolicy {
     pub(crate) persist_session: bool,
     pub(crate) persist_plugin_registry: bool,
     pub(crate) background_updates: bool,
+    /// The agent processes of the previous server keep running under this one
+    /// (a live handoff), so state that tracks their turns, such as open prompt
+    /// log entries, stays valid. False for every fresh start.
+    pub(crate) inherits_live_agents: bool,
 }
 
 impl AppPolicy {
@@ -90,6 +94,7 @@ impl AppPolicy {
         persist_session: true,
         persist_plugin_registry: true,
         background_updates: true,
+        inherits_live_agents: false,
     };
 
     #[cfg(test)]
@@ -98,6 +103,7 @@ impl AppPolicy {
         persist_session: false,
         persist_plugin_registry: false,
         background_updates: false,
+        inherits_live_agents: false,
     };
 
     #[cfg(unix)]
@@ -106,6 +112,7 @@ impl AppPolicy {
         persist_session: true,
         persist_plugin_registry: true,
         background_updates: true,
+        inherits_live_agents: true,
     };
 }
 
@@ -216,7 +223,24 @@ pub struct App {
     pub(crate) missing_dir_wait_window: Duration,
     pub(crate) session_save_deadline: Option<Instant>,
     pub(crate) session_save_thread: Option<std::thread::JoinHandle<()>>,
+    /// The pending save deadline was set only for a dirty prompt log.
+    prompt_log_only_save: bool,
     session_writer: Arc<std::sync::Mutex<crate::persist::SessionWriter>>,
+    /// Directory holding `prompt-log.json`: the session data dir, like `session.json`.
+    prompt_log_dir: std::path::PathBuf,
+    /// Revisions the save thread committed or failed to write.
+    prompt_log_save_status: Arc<session::PromptLogSaveStatus>,
+    /// Revision last announced by `prompt_log.changed`.
+    last_emitted_prompt_log_revision: u64,
+    /// Cheap signature of the live needs-you terminals, to skip recomputing
+    /// the `needs_you` projection when nothing it reads changed.
+    prompt_log_needs_you_signature: u64,
+    /// Hash of the last announced `needs_you` projection.
+    prompt_log_needs_you_projection: u64,
+    /// Transcript text lookups for terminal-typed entries, bound at creation.
+    prompt_log_text_lookups: HashMap<String, api::prompt_log::PromptLogTextLookup>,
+    /// Next prompt log expiry or text lookup retry.
+    prompt_log_deadline: Option<Instant>,
     pane_exit_checkpoint_pending: bool,
     server_hangup_probe: fn() -> bool,
     pub(crate) detached_process_children: Vec<std::process::Child>,
@@ -570,6 +594,22 @@ impl App {
         let theme_runtime = theme_runtime_config(config, true);
         let (theme_palette, theme_name) = resolve_effective_theme(&theme_runtime, None);
 
+        let prompt_log_dir = crate::session::data_dir();
+        let prompt_log = if policy.persist_session {
+            let now_ms = actions::current_unix_ms();
+            let mut prompt_log = crate::persist::prompt_log::load_in(&prompt_log_dir, now_ms);
+            // Any start that does not inherit the previous server's running
+            // agents runs new agent processes: the turns and queued input of
+            // its open entries are gone. A live handoff keeps them.
+            if !policy.inherits_live_agents {
+                prompt_log.mark_open_entries_gone(now_ms);
+            }
+            prompt_log
+        } else {
+            crate::persist::prompt_log::PromptLog::default()
+        };
+        let last_emitted_prompt_log_revision = prompt_log.revision();
+
         let mut state = AppState {
             terminals: std::collections::HashMap::new(),
             direct_attach_resize_locks: std::collections::HashSet::new(),
@@ -658,6 +698,7 @@ impl App {
             host_terminal_theme: crate::terminal_theme::TerminalTheme::default(),
             host_cell_size: crate::kitty_graphics::HostCellSize::default(),
             session_dirty: false,
+            prompt_log,
             // Restored or handed-over agents: grants whose terminal did not
             // come back follow them on the first scheduled pass.
             agents_changed: true,
@@ -771,7 +812,15 @@ impl App {
             ),
             session_save_deadline: None,
             session_save_thread: None,
+            prompt_log_only_save: false,
             session_writer,
+            prompt_log_dir,
+            prompt_log_save_status: Arc::default(),
+            last_emitted_prompt_log_revision,
+            prompt_log_needs_you_signature: 0,
+            prompt_log_needs_you_projection: 0,
+            prompt_log_text_lookups: HashMap::new(),
+            prompt_log_deadline: None,
             pane_exit_checkpoint_pending: false,
             #[cfg(not(test))]
             server_hangup_probe: crate::platform::server_hangup_is_recent,

@@ -429,6 +429,7 @@ fn handle_request(
                 id: "reverse:agent.prompt".into(),
                 method: Method::AgentPrompt(AgentPromptParams {
                     input_source: None,
+                    guest_prompt: None,
                     target: target_agent.pane_id.clone(),
                     text,
                     wait: None,

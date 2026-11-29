@@ -1270,6 +1270,7 @@ mod tests {
             name.into(),
             crate::api::schema::AgentPromptParams {
                 input_source: None,
+                guest_prompt: None,
                 target: "reviewer".into(),
                 text: text.into(),
                 wait: Some(crate::api::schema::AgentPromptWaitOptions {

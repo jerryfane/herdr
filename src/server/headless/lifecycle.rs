@@ -64,6 +64,17 @@ impl HeadlessServer {
             ));
         }
         info!(?supervision, "live handoff allowed");
+        // The replacement loads the prompt log from disk while it restores (the
+        // session itself travels in the manifest), and this server saves
+        // nothing once the handoff commits: write every change now, before
+        // anything is handed over or torn down. The app does not run again
+        // until the handoff commits or rolls back, so nothing changes the log
+        // in between. A failed write is an ordinary handoff failure.
+        if let Err(err) = self.app.save_prompt_log_now() {
+            return Err(io::Error::other(format!(
+                "can't save the prompt log before the handoff: {err}"
+            )));
+        }
         drop(self.guest_link.take());
         let result = self.export_live_handoff(params, supervision.hands_over_main_pid());
         if result.is_err() {

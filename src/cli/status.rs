@@ -463,6 +463,7 @@ mod tests {
                 pair_add_key: false,
                 transcript_relay_entries: false,
                 transcript_agy: false,
+                prompt_log: false,
             }),
         }
     }

@@ -41,6 +41,15 @@ pub struct ApiWorktreeRemoveRequest {
     pub respond_to: std::sync::mpsc::Sender<String>,
 }
 
+/// What a background transcript read found for one terminal-typed prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptLogTextPage {
+    /// The transcript session the page came from.
+    pub session_id: String,
+    /// Owner prompts inside the lookup window, oldest first: `(ts_ms, text)`.
+    pub prompts: Vec<(u64, String)>,
+}
+
 #[derive(Debug)]
 pub struct WorktreeRemoveResult {
     pub workspace_id: String,
@@ -268,6 +277,15 @@ pub enum AppEvent {
         account_id: String,
         usage: Option<(crate::api::schema::AccountUsage, bool)>,
     },
+    /// A background transcript read for a terminal-typed prompt finished.
+    /// `page` is `None` when the transcript could not be read.
+    PromptLogTextResolved {
+        entry_id: String,
+        page: Option<PromptLogTextPage>,
+    },
+    /// The `agent.prompt` submission behind a pending chat prompt log entry
+    /// finished: `delivered` is true once Enter reached the agent.
+    PromptLogSubmissionSettled { entry_id: String, delivered: bool },
     /// A plugin action or event command finished.
     PluginCommandFinished {
         log_id: String,

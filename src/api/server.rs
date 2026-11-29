@@ -104,7 +104,7 @@ const FEDERATION_POLL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// generous, and a (malicious or faulty) peer returning a larger line is degraded
 /// rather than allowed to drive unbounded allocation — an OOM — on the polling
 /// home daemon.
-const FEDERATION_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+pub(crate) const FEDERATION_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Upper bound on the randomized backoff added after a failed poll.
 const FEDERATION_POLL_MAX_JITTER: Duration = Duration::from_secs(2);
 /// Total wall-clock bound on a single proxied federation request's response read.
@@ -281,6 +281,7 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         pair_add_key: cfg!(unix),
         transcript_relay_entries: true,
         transcript_agy: true,
+        prompt_log: true,
     })
 }
 
@@ -1686,10 +1687,13 @@ fn handle_principal_connection(
     // or that requires a higher tier than this peer holds, is refused before any
     // dispatch or stream is set up.
     if let Some(peer) = &federation {
-        let permitted = matches!(
-            federation_access(method),
-            FederationAccess::AllowedAt(required) if required <= peer.tier
-        );
+        // `prompt_log.changed` is owner-only at every tier, like the
+        // `prompt_log.*` methods it announces.
+        let permitted = !crate::api::subscriptions::owner_only_subscription(&request.method)
+            && matches!(
+                federation_access(method),
+                FederationAccess::AllowedAt(required) if required <= peer.tier
+            );
         if !permitted {
             warn!(
                 method,
@@ -1778,8 +1782,9 @@ fn handle_principal_connection(
         return result;
     }
 
-    // Owner-only guest RPCs. Federation peers were refused above (the method
-    // table denies every guest.*), and guests never get here.
+    // Owner-only guest RPCs and saved-machine `prompt_log.*` routing.
+    // Federation peers were refused above (the method table denies every
+    // guest.* and prompt_log.*), and guests never get here.
     if let Some(result) = guest_owner::maybe_handle(
         &mut stream,
         &mut request,
@@ -3503,6 +3508,7 @@ fn caller_timeout_dispatch_uses_timeout_error() {
             id: "prompt-timeout".into(),
             method: Method::AgentPrompt(crate::api::schema::AgentPromptParams {
                 input_source: None,
+                guest_prompt: None,
                 target: "reviewer".into(),
                 text: "review this".into(),
                 wait: None,
@@ -4102,6 +4108,7 @@ mod tests {
                 pair_add_key: false,
                 transcript_relay_entries: false,
                 transcript_agy: false,
+                prompt_log: false,
             }),
             None,
             None,
@@ -5752,6 +5759,8 @@ mod federation_tests {
             ("plugin.pane.focus", Denied),
             ("plugin.pane.close", Denied),
             ("product_announcement.dismiss", Denied),
+            ("prompt_log.list", Denied),
+            ("prompt_log.mark_read", Denied),
             ("release_notes.dismiss", Denied),
         ];
 
@@ -5867,6 +5876,7 @@ mod federation_tests {
             "prompt",
             Method::AgentPrompt(AgentPromptParams {
                 input_source: None,
+                guest_prompt: None,
                 target: "a".into(),
                 text: "hi".into(),
                 wait: None,
@@ -5920,6 +5930,37 @@ mod federation_tests {
     }
 
     #[test]
+    fn prompt_log_changed_subscription_is_forbidden_at_every_tier() {
+        for tier in [
+            CapabilityTier::Observe,
+            CapabilityTier::Interact,
+            CapabilityTier::Admin,
+        ] {
+            let mut fed = start_federation(one_peer("peer", tier));
+            let mut stream = raw_hello(fed.addr, "peer");
+            send_request(
+                &mut stream,
+                "sub",
+                Method::EventsSubscribe(crate::api::schema::EventsSubscribeParams {
+                    subscriptions: vec![
+                        crate::api::schema::Subscription::PaneClosed {},
+                        crate::api::schema::Subscription::PromptLogChanged {},
+                    ],
+                    events_v2: false,
+                    local_only: false,
+                }),
+            );
+            let resp = read_json_line(&stream);
+            assert_eq!(resp["error"]["code"], "forbidden", "{tier:?}: {resp}");
+            assert_eq!(resp["id"], "sub");
+            assert!(
+                fed.api_rx.try_recv().is_err(),
+                "{tier:?}: a forbidden subscription reached the dispatch path"
+            );
+        }
+    }
+
+    #[test]
     fn interact_peer_allows_prompt_and_denies_admin() {
         let mut fed = start_federation(one_peer("act", CapabilityTier::Interact));
 
@@ -5930,6 +5971,7 @@ mod federation_tests {
             "prompt",
             Method::AgentPrompt(AgentPromptParams {
                 input_source: None,
+                guest_prompt: None,
                 target: "a".into(),
                 text: "hi".into(),
                 wait: None,
@@ -8061,6 +8103,7 @@ mod federation_tests {
         // Agent methods carry the target in `target`; a rewrite is reflected.
         let mut prompt = Method::AgentPrompt(AgentPromptParams {
             input_source: None,
+            guest_prompt: None,
             target: "remote/a".into(),
             text: "hi".into(),
             wait: None,

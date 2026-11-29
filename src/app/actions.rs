@@ -672,6 +672,8 @@ impl AppState {
                 continue;
             }
             if self.terminals.remove(&terminal_id).is_some() {
+                self.prompt_log
+                    .mark_terminal_gone(terminal_id.as_str(), current_unix_ms());
                 self.pty_stream_viewers.remove(&terminal_id);
                 // A grant may now follow its agent recreated elsewhere.
                 self.agents_changed = true;
@@ -1756,6 +1758,8 @@ impl AppState {
             #[cfg(unix)]
             AppEvent::AgentTopicsChanged { .. } => Vec::new(),
             AppEvent::UsageRefreshed { .. } => Vec::new(),
+            AppEvent::PromptLogTextResolved { .. }
+            | AppEvent::PromptLogSubmissionSettled { .. } => Vec::new(),
             AppEvent::PluginCommandFinished { .. } => Vec::new(),
             // The server-owned App wrapper intercepts transfer worker results
             // before delegating ordinary state events to this pure state layer.
@@ -1861,22 +1865,44 @@ impl AppState {
             || (change.state == AgentState::Idle && suppress_acquisition_completion);
         if change.previous_state != change.state {
             self.next_agent_state_change_seq += 1;
+            let transition_now_ms = current_unix_ms();
+            // (agent label, agent name, when the idle state it left began, if known).
+            let mut terminal_prompt_meta: Option<(Option<String>, Option<String>, Option<u64>)> =
+                None;
             if let Some(terminal) = self.terminals.get_mut(&terminal_id) {
                 terminal.last_agent_state_change_seq = Some(self.next_agent_state_change_seq);
                 // Stamp when this status began, so the app can render a compact
                 // "time in current state" badge (#173). Only here, inside the
                 // previous_state != state guard, so a same-status refresh never resets it.
-                terminal.agent_status_since_unix_ms = Some(current_unix_ms());
+                let previous_status_since_ms = terminal
+                    .agent_status_since_unix_ms
+                    .replace(transition_now_ms);
                 // A delivered non-owner prompt becomes durable here, so the
                 // next session save keeps it.
                 if terminal.other_prompts.prune() {
                     self.session_dirty = true;
                 }
+                if change.previous_state == AgentState::Idle
+                    && change.state == AgentState::Working
+                    && terminal.turn_origin == Some(crate::terminal::TurnOrigin::Mine)
+                    && change.agent_label.is_some()
+                {
+                    // The typed prompt was sent after the agent went idle, so
+                    // the transcript lookup for its text starts there. With no
+                    // idle stamp (e.g. a restored agent preset to idle) any
+                    // window could match an earlier prompt, so the entry stays
+                    // textless.
+                    terminal_prompt_meta = Some((
+                        change.agent_label.clone(),
+                        terminal.agent_name.clone(),
+                        previous_status_since_ms,
+                    ));
+                }
                 if is_background_completion_transition(change.previous_state, change.state)
                     && (change.previous_agent_label.is_some() || change.agent_label.is_some())
                 {
                     completed_turn = Some(terminal.record_completed_turn_at(
-                        current_unix_ms(),
+                        transition_now_ms,
                         previous_turn_context,
                         now,
                     ));
@@ -1885,6 +1911,35 @@ impl AppState {
                     && is_completion_transition(&change))
                 .then_some(self.next_agent_state_change_seq);
             }
+            if let Some((agent_label, agent_name, idle_since_ms)) = terminal_prompt_meta {
+                if let Some(public_pane_id) = self.workspaces.get(ws_idx).and_then(|ws| {
+                    ws.public_pane_number(pane_id)
+                        .map(|n| crate::workspace::public_pane_id_for_number(&ws.id, n))
+                }) {
+                    self.prompt_log.record_terminal_prompt(
+                        transition_now_ms,
+                        public_pane_id,
+                        terminal_id.as_str().to_owned(),
+                        agent_label,
+                        agent_name,
+                        idle_since_ms,
+                    );
+                }
+            }
+            if agent_released {
+                self.prompt_log
+                    .mark_terminal_gone(terminal_id.as_str(), transition_now_ms);
+            } else if let Some(record) = &completed_turn {
+                self.prompt_log.complete_turn(
+                    terminal_id.as_str(),
+                    record.outcome,
+                    record.completed_unix_ms,
+                    record.message.as_deref(),
+                );
+            }
+        } else if agent_released {
+            self.prompt_log
+                .mark_terminal_gone(terminal_id.as_str(), current_unix_ms());
         }
         let (turn, turn_epoch) = self
             .terminals
@@ -5254,5 +5309,153 @@ mod tests {
         assert!(!deferred);
         assert_eq!(state.workspaces.len(), 1);
         assert_eq!(state.workspaces[0].display_name(), "notes");
+    }
+
+    #[test]
+    fn prompt_log_state_machine_terminal_typing_completion_abort_and_close() {
+        let mut state = app_with_workspaces(&["dev"]);
+        let pane_id = *state.workspaces[0].panes.keys().next().unwrap();
+        let terminal_id = state.workspaces[0]
+            .panes
+            .get(&pane_id)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+
+        let make_state_change = |agent_state: AgentState| AppEvent::StateChanged {
+            pane_id,
+            runtime_epoch: None,
+            agent: Some(Agent::Omp),
+            state: agent_state,
+            visible_blocker: false,
+            visible_working: agent_state == AgentState::Working,
+            process_exited: false,
+            observed_at: std::time::Instant::now(),
+        };
+
+        state.handle_app_event(make_state_change(AgentState::Idle));
+        assert!(state.prompt_log.entries().is_empty());
+
+        // Script / other agent input -> Idle -> Working does NOT log a prompt.
+        state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .record_input_origin(crate::terminal::TurnOrigin::Other);
+        state.handle_app_event(make_state_change(AgentState::Working));
+        assert!(state.prompt_log.entries().is_empty());
+        state.handle_app_event(make_state_change(AgentState::Idle));
+        let idle_since_ms = state.terminals[&terminal_id]
+            .agent_status_since_unix_ms
+            .expect("idle stamped");
+
+        // Owner typing in terminal -> Idle -> Working logs a textless Working entry.
+        state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .record_input_origin(crate::terminal::TurnOrigin::Mine);
+        state.handle_app_event(make_state_change(AgentState::Working));
+        assert_eq!(state.prompt_log.entries().len(), 1);
+        assert_eq!(
+            state.prompt_log.entries()[0].via,
+            crate::api::schema::PromptLogVia::Terminal
+        );
+        assert_eq!(state.prompt_log.entries()[0].text, None);
+        assert_eq!(
+            state.prompt_log.entries()[0].state,
+            crate::api::schema::PromptLogState::Working
+        );
+        // Its text lookup starts where the agent went idle.
+        let new_entries = state.prompt_log.take_new_terminal_entries();
+        assert_eq!(new_entries.len(), 1);
+        assert_eq!(new_entries[0].after_unix_ms, idle_since_ms);
+
+        // Turn completes normally -> Replied.
+        state.handle_app_event(make_state_change(AgentState::Idle));
+        assert_eq!(
+            state.prompt_log.entries()[0].state,
+            crate::api::schema::PromptLogState::Replied
+        );
+
+        // Second owner terminal turn, aborted -> Stopped.
+        state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .record_input_origin(crate::terminal::TurnOrigin::Mine);
+        state.handle_app_event(make_state_change(AgentState::Working));
+        assert_eq!(state.prompt_log.entries().len(), 2);
+        state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .mark_turn_aborted();
+        state.handle_app_event(make_state_change(AgentState::Idle));
+        assert_eq!(
+            state.prompt_log.entries()[1].state,
+            crate::api::schema::PromptLogState::Stopped
+        );
+
+        // Third owner terminal turn, then pane closes -> Gone.
+        state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .record_input_origin(crate::terminal::TurnOrigin::Mine);
+        state.handle_app_event(make_state_change(AgentState::Working));
+        assert_eq!(state.prompt_log.entries().len(), 3);
+        state.close_pane();
+        assert_eq!(
+            state.prompt_log.entries()[2].state,
+            crate::api::schema::PromptLogState::Gone
+        );
+    }
+
+    #[test]
+    fn terminal_prompt_after_restore_preset_idle_stays_textless() {
+        let mut state = app_with_workspaces(&["dev"]);
+        let pane_id = *state.workspaces[0].panes.keys().next().unwrap();
+        let terminal_id = state.workspaces[0]
+            .panes
+            .get(&pane_id)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        // Session restore presets the resumed agent to idle and drops the
+        // mutation, so its idle start is never stamped.
+        let terminal = state.terminals.get_mut(&terminal_id).unwrap();
+        let _ = terminal.set_detected_state_with_screen_signals_at(
+            Some(Agent::Omp),
+            AgentState::Idle,
+            false,
+            false,
+            false,
+            false,
+            std::time::Instant::now(),
+        );
+        assert_eq!(terminal.agent_status_since_unix_ms, None);
+        terminal.record_input_origin(crate::terminal::TurnOrigin::Mine);
+
+        state.handle_app_event(AppEvent::StateChanged {
+            pane_id,
+            runtime_epoch: None,
+            agent: Some(Agent::Omp),
+            state: AgentState::Working,
+            visible_blocker: false,
+            visible_working: true,
+            process_exited: false,
+            observed_at: std::time::Instant::now(),
+        });
+
+        // The typed turn is logged, but with no known idle start any
+        // transcript window could hold an earlier prompt: no text lookup.
+        assert_eq!(state.prompt_log.entries().len(), 1);
+        assert_eq!(
+            state.prompt_log.entries()[0].via,
+            crate::api::schema::PromptLogVia::Terminal
+        );
+        assert_eq!(state.prompt_log.entries()[0].text, None);
+        assert!(state.prompt_log.take_new_terminal_entries().is_empty());
     }
 }

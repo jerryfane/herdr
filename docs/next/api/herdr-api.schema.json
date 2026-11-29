@@ -1047,6 +1047,25 @@
                 "reason"
               ],
               "type": "object"
+            },
+            {
+              "description": "The server's prompt log changed (`prompt_log.changed`).",
+              "properties": {
+                "revision": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "prompt_log_changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "revision"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -1079,7 +1098,8 @@
             "pane_agent_status_changed",
             "pane_turn_completed",
             "layout_updated",
-            "agent_topics_changed"
+            "agent_topics_changed",
+            "prompt_log_changed"
           ],
           "type": "string"
         },
@@ -6233,6 +6253,68 @@
           ],
           "type": "object"
         },
+        "PromptLogListParams": {
+          "description": "`prompt_log.list`: list recorded prompts newest first.",
+          "properties": {
+            "before_id": {
+              "description": "Return only entries strictly older than this entry id. It must be an\nentry in the same listed set, else the call answers `invalid_params`\n(restart from the newest page).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "include_guests": {
+              "default": false,
+              "description": "Include guest-authored prompts. Default: false.",
+              "type": "boolean"
+            },
+            "limit": {
+              "description": "Maximum entries to return (1 to 500). Default: 200.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "machine": {
+              "description": "Saved SSH machine alias to route this call to (coordinator only).",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "PromptLogMarkReadParams": {
+          "description": "`prompt_log.mark_read`: mark finished prompt log entries as read.",
+          "properties": {
+            "all": {
+              "default": false,
+              "description": "Mark all finished entries read.",
+              "type": "boolean"
+            },
+            "ids": {
+              "description": "Specific entry ids to mark read.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "machine": {
+              "description": "Saved SSH machine alias to route this call to (coordinator only).",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "ReadFormat": {
           "enum": [
             "text",
@@ -6717,6 +6799,19 @@
               "properties": {
                 "type": {
                   "const": "agent.topics.changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The server's prompt log changed (servers advertising `prompt_log`).",
+              "properties": {
+                "type": {
+                  "const": "prompt_log.changed",
                   "type": "string"
                 }
               },
@@ -7912,6 +8007,39 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/PairKeysRemoveParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Owner only: prompt history log (`prompt_log.list`, `prompt_log.mark_read`).",
+          "properties": {
+            "method": {
+              "const": "prompt_log.list",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PromptLogListParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "prompt_log.mark_read",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PromptLogMarkReadParams"
             }
           },
           "required": [
@@ -11726,6 +11854,25 @@
                 "reason"
               ],
               "type": "object"
+            },
+            {
+              "description": "The server's prompt log changed (`prompt_log.changed`).",
+              "properties": {
+                "revision": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "prompt_log_changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "revision"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -11773,7 +11920,8 @@
             "pane_agent_status_changed",
             "pane_turn_completed",
             "layout_updated",
-            "agent_topics_changed"
+            "agent_topics_changed",
+            "prompt_log_changed"
           ],
           "type": "string"
         },
@@ -15168,6 +15316,25 @@
                 "reason"
               ],
               "type": "object"
+            },
+            {
+              "description": "The server's prompt log changed (`prompt_log.changed`).",
+              "properties": {
+                "revision": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "prompt_log_changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "revision"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -15215,7 +15382,8 @@
             "pane_agent_status_changed",
             "pane_turn_completed",
             "layout_updated",
-            "agent_topics_changed"
+            "agent_topics_changed",
+            "prompt_log_changed"
           ],
           "type": "string"
         },
@@ -18135,6 +18303,147 @@
             }
           ]
         },
+        "PromptLogAuthor": {
+          "description": "Who authored a logged prompt.",
+          "enum": [
+            "owner",
+            "guest"
+          ],
+          "type": "string"
+        },
+        "PromptLogGuest": {
+          "description": "Guest attribution on a `guest`-authored prompt log entry.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "name"
+          ],
+          "type": "object"
+        },
+        "PromptLogListEntry": {
+          "description": "One entry in `prompt_log.list`, adding the live non-persisted `needs_you`\nflag (true when the pane is blocked or has input pending and this is the\npane's oldest open entry).",
+          "properties": {
+            "agent": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "agent_name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "author": {
+              "$ref": "#/schemas/success_response/$defs/PromptLogAuthor"
+            },
+            "created_unix_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "guest": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/PromptLogGuest"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "id": {
+              "description": "Server-unique id (`pl-<unix_ms hex>-<seq hex>`).",
+              "type": "string"
+            },
+            "needs_you": {
+              "type": "boolean"
+            },
+            "pane_id": {
+              "description": "Public pane id at creation.",
+              "type": "string"
+            },
+            "read": {
+              "default": false,
+              "description": "Owner marked this finished entry read.",
+              "type": "boolean"
+            },
+            "replied_unix_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "reply": {
+              "description": "Turn message preview (at most 512 bytes) when the agent reports one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "state": {
+              "$ref": "#/schemas/success_response/$defs/PromptLogState"
+            },
+            "terminal_id": {
+              "description": "Stable terminal identity (survives restore and live handoff).",
+              "type": "string"
+            },
+            "text": {
+              "description": "Prompt text (`None` until resolved from transcript for terminal prompts);\ntruncated to at most 4 KiB.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "text_truncated": {
+              "default": false,
+              "type": "boolean"
+            },
+            "via": {
+              "$ref": "#/schemas/success_response/$defs/PromptLogVia"
+            }
+          },
+          "required": [
+            "id",
+            "created_unix_ms",
+            "pane_id",
+            "terminal_id",
+            "author",
+            "via",
+            "state",
+            "needs_you"
+          ],
+          "type": "object"
+        },
+        "PromptLogState": {
+          "description": "Lifecycle state of a prompt log entry.",
+          "enum": [
+            "queued",
+            "working",
+            "replied",
+            "stopped",
+            "gone"
+          ],
+          "type": "string"
+        },
+        "PromptLogVia": {
+          "description": "How a prompt reached the agent.",
+          "enum": [
+            "chat",
+            "terminal"
+          ],
+          "type": "string"
+        },
         "PushMode": {
           "description": "Delivery path for remote push. `Auto` prefers direct APNs when the key config\nis complete and otherwise uses the relay for capability-bearing devices.",
           "enum": [
@@ -19960,6 +20269,74 @@
               "type": "object"
             },
             {
+              "properties": {
+                "entries": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/PromptLogListEntry"
+                  },
+                  "type": "array"
+                },
+                "next_before_id": {
+                  "description": "`before_id` for the next (older) page; absent on the last page.\nPages are bounded by entry count and by encoded size.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "open": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "revision": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "prompt_log_list",
+                  "type": "string"
+                },
+                "unread": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "type",
+                "entries",
+                "open",
+                "unread",
+                "revision"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "marked": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "revision": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "prompt_log_marked_read",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "marked",
+                "revision"
+              ],
+              "type": "object"
+            },
+            {
               "description": "This machine's relay identity for owner access. Never includes\nsecrets.",
               "properties": {
                 "host_id": {
@@ -21200,6 +21577,11 @@
             "pane_stream_resync": {
               "default": false,
               "description": "`pane.stream` waits out a slow reader (60 s without progress instead of\n5 s), sends a reader that falls behind a `lagged` keyframe instead of\nthe backlog, and ends with a `stream_stalled` or `stream_failed` error\nline instead of closing without a word.",
+              "type": "boolean"
+            },
+            "prompt_log": {
+              "default": false,
+              "description": "Serves `prompt_log.list`, `prompt_log.mark_read`, and the\n`prompt_log.changed` subscription event.",
               "type": "boolean"
             },
             "rename_preconditions": {

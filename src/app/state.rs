@@ -981,6 +981,8 @@ pub struct AppState {
     pub(crate) host_cell_size: crate::kitty_graphics::HostCellSize,
     /// Set when a persisted session snapshot would change.
     pub session_dirty: bool,
+    /// Persistent log of owner and guest prompts sent to agents.
+    pub prompt_log: crate::persist::prompt_log::PromptLog,
     /// Set with `session_dirty`, when an agent's kind or session changes, and
     /// at startup: a terminal, an agent or its session may have changed, so
     /// guest grants follow recreated agents again (see
@@ -1412,6 +1414,7 @@ impl AppState {
             host_terminal_theme: TerminalTheme::default(),
             host_cell_size: crate::kitty_graphics::HostCellSize::default(),
             session_dirty: false,
+            prompt_log: crate::persist::prompt_log::PromptLog::default(),
             agents_changed: false,
             terminal_runtime_shutdowns: Vec::new(),
             retaken_agent_names: Vec::new(),

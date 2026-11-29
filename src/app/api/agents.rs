@@ -437,17 +437,28 @@ impl App {
         // fails the request while nothing has been sent yet.
         let (handoff_tx, handoff_rx) = std::sync::mpsc::channel::<PromptSubmission>();
         let waiter_respond_to = respond_to.clone();
+        let event_tx = self.event_tx.clone();
         let spawned = crate::thread_spawn::spawn_named("herdr-agent-prompt", move || {
-            let Ok((id, agent, completion, outcome)) = handoff_rx.recv() else {
+            let Ok((id, agent, completion, outcome, prompt_log_entry)) = handoff_rx.recv() else {
                 return;
             };
             let result = completion.recv();
             // The completion is the submission's own report: Ok once Enter was
             // written. Anything else drops the handle, which reports failure.
             // Either way the record is resolved before the caller hears back.
-            match (outcome, &result) {
-                (Some(outcome), Ok(Ok(()))) => outcome.delivered(),
+            let delivered = matches!(result, Ok(Ok(())));
+            match (outcome, delivered) {
+                (Some(outcome), true) => outcome.delivered(),
                 (outcome, _) => drop(outcome),
+            }
+            if let Some(entry_id) = prompt_log_entry {
+                let settled = crate::events::AppEvent::PromptLogSubmissionSettled {
+                    entry_id,
+                    delivered,
+                };
+                if event_tx.blocking_send(settled).is_err() {
+                    tracing::debug!("app event channel closed before a prompt log entry settled");
+                }
             }
             let response = match result {
                 Ok(Ok(())) => encode_success(
@@ -476,7 +487,16 @@ impl App {
         }
         match self.submit_agent_prompt(validated, &params) {
             Ok(submission) => {
-                let _ = handoff_tx.send(submission);
+                if let Err(std::sync::mpsc::SendError(submission)) = handoff_tx.send(submission) {
+                    // The waiter is gone: nobody will report this submission.
+                    if let Some(entry_id) = submission.4 {
+                        self.state.prompt_log.settle_chat_prompt(
+                            &entry_id,
+                            false,
+                            crate::app::actions::current_unix_ms(),
+                        );
+                    }
+                }
             }
             Err(response) => {
                 let _ = respond_to.send(response);
@@ -1252,12 +1272,51 @@ impl App {
             true,
             true,
         );
+        let agent_was_working = self
+            .state
+            .workspaces
+            .get(ws_idx)
+            .and_then(|workspace| workspace.terminal_id(pane_id))
+            .and_then(|terminal_id| self.state.terminals.get(terminal_id))
+            .is_some_and(|terminal| terminal.state == crate::detect::AgentState::Working);
         self.record_pane_input_source(ws_idx, pane_id, params.input_source);
         // Report the agent as it stands after the composer write was recorded;
         // the validated snapshot only covers a pane that vanished meanwhile, so
         // no error is returned once bytes have been queued.
         let agent = self.agent_info(ws_idx, pane_id).unwrap_or(agent);
-        Ok((id, agent, completion, outcome))
+        // The entry stays pending until the waiter reports whether Enter
+        // reached the agent (`AppEvent::PromptLogSubmissionSettled`).
+        let prompt_log_entry = if let Some(guest) = params.guest_prompt.as_ref() {
+            Some(self.state.prompt_log.record_chat_prompt(
+                crate::app::actions::current_unix_ms(),
+                agent.pane_id.clone(),
+                agent.terminal_id.clone(),
+                agent.agent.clone(),
+                agent.name.clone(),
+                crate::api::schema::PromptLogAuthor::Guest,
+                Some(crate::api::schema::PromptLogGuest {
+                    id: guest.id.clone(),
+                    name: guest.name.clone(),
+                }),
+                &guest.raw_text,
+                agent_was_working,
+            ))
+        } else if params.input_source == Some(crate::api::schema::InputSource::App) {
+            Some(self.state.prompt_log.record_chat_prompt(
+                crate::app::actions::current_unix_ms(),
+                agent.pane_id.clone(),
+                agent.terminal_id.clone(),
+                agent.agent.clone(),
+                agent.name.clone(),
+                crate::api::schema::PromptLogAuthor::Owner,
+                None,
+                &params.text,
+                agent_was_working,
+            ))
+        } else {
+            None
+        };
+        Ok((id, agent, completion, outcome, prompt_log_entry))
     }
 
     pub(super) fn handle_agent_read(
@@ -1492,6 +1551,8 @@ type PromptSubmission = (
     crate::api::schema::AgentInfo,
     std::sync::mpsc::Receiver<std::io::Result<()>>,
     Option<crate::agent_transcript::PromptOutcome>,
+    // The pending prompt log entry this submission settles.
+    Option<String>,
 );
 
 struct ValidatedAgentPrompt {
@@ -2375,6 +2436,7 @@ mod tests {
                 text: "A != B".into(),
                 wait: None,
                 input_source: None,
+                guest_prompt: None,
             },
         );
         let success: SuccessResponse = serde_json::from_str(&response).unwrap();
@@ -2475,6 +2537,7 @@ mod tests {
             "req",
             AgentPromptParams {
                 input_source: None,
+                guest_prompt: None,
                 target: public_pane_id,
                 text: "A != B".into(),
                 wait: None,
@@ -2519,6 +2582,7 @@ mod tests {
             "req-raw",
             AgentPromptParams {
                 input_source: None,
+                guest_prompt: None,
                 target: "reviewer".into(),
                 text: "A != B".into(),
                 wait: None,
@@ -2543,6 +2607,7 @@ mod tests {
             "req-label",
             AgentPromptParams {
                 input_source: None,
+                guest_prompt: None,
                 target: "opencode".into(),
                 text: "wrong target".into(),
                 wait: None,
@@ -2730,6 +2795,7 @@ mod tests {
             "req",
             AgentPromptParams {
                 input_source: None,
+                guest_prompt: None,
                 target,
                 text: "api prompt".into(),
                 wait: None,
@@ -2810,6 +2876,7 @@ mod tests {
             "req-a",
             AgentPromptParams {
                 input_source: None,
+                guest_prompt: None,
                 target: target.clone(),
                 text: "prompt a".into(),
                 wait: None,
@@ -2832,6 +2899,7 @@ mod tests {
             "req-b",
             AgentPromptParams {
                 input_source: None,
+                guest_prompt: None,
                 target,
                 text: "prompt b".into(),
                 wait: None,
@@ -2884,6 +2952,7 @@ mod tests {
             "req",
             AgentPromptParams {
                 input_source: None,
+                guest_prompt: None,
                 target,
                 text: "stranded text".into(),
                 wait: None,
@@ -2948,6 +3017,7 @@ mod tests {
             "req",
             AgentPromptParams {
                 input_source: None,
+                guest_prompt: None,
                 target: "reviewer".into(),
                 text: "hello".into(),
                 wait: None,
@@ -2983,6 +3053,7 @@ mod tests {
                 "req",
                 AgentPromptParams {
                     input_source: None,
+                    guest_prompt: None,
                     target: target.into(),
                     text: text.into(),
                     wait: None,
@@ -3017,6 +3088,7 @@ mod tests {
             "req",
             AgentPromptParams {
                 input_source: None,
+                guest_prompt: None,
                 target: "reviewer".into(),
                 text: "unrelated prompt".into(),
                 wait: None,
@@ -3058,6 +3130,7 @@ mod tests {
             "req",
             AgentPromptParams {
                 input_source: None,
+                guest_prompt: None,
                 target: "reviewer".into(),
                 text: "A != B".into(),
                 wait: None,
@@ -3140,6 +3213,7 @@ mod tests {
             "req-pending",
             AgentPromptParams {
                 input_source: None,
+                guest_prompt: None,
                 target: "reviewer".into(),
                 text: "A != B".into(),
                 wait: None,
@@ -5614,6 +5688,7 @@ mod tests {
                 text: "publish the next lenscale build".into(),
                 wait: None,
                 input_source: None,
+                guest_prompt: None,
             },
         )
         .recv_timeout(Duration::from_secs(2))
@@ -5739,6 +5814,7 @@ mod tests {
                 text: "now the changelog".into(),
                 wait: None,
                 input_source: None,
+                guest_prompt: None,
             },
         );
         assert!(response.contains("\"result\""), "{response}");
@@ -8177,6 +8253,7 @@ mod tests {
                         text: text.into(),
                         wait: None,
                         input_source,
+                        guest_prompt: None,
                     },
                 );
                 assert!(response.contains("\"result\""), "{response}");
@@ -8342,6 +8419,7 @@ mod tests {
                     text: "continue".into(),
                     wait: None,
                     input_source: None,
+                    guest_prompt: None,
                 },
             );
             assert!(response.contains("\"error\""), "{response}");
@@ -8403,6 +8481,7 @@ mod tests {
                     text: "one more".into(),
                     wait: None,
                     input_source: None,
+                    guest_prompt: None,
                 },
             )
             .recv_timeout(Duration::from_secs(1))

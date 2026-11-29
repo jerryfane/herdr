@@ -14,6 +14,7 @@ pub mod gram_thumbs;
 mod io;
 pub mod machine;
 pub mod plugin_registry;
+pub mod prompt_log;
 mod restore;
 mod snapshot;
 pub mod staged_build;

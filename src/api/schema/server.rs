@@ -229,4 +229,8 @@ pub struct ServerCapabilities {
     /// when this is true.
     #[serde(default)]
     pub transcript_agy: bool,
+    /// Serves `prompt_log.list`, `prompt_log.mark_read`, and the
+    /// `prompt_log.changed` subscription event.
+    #[serde(default)]
+    pub prompt_log: bool,
 }

@@ -460,6 +460,20 @@ pub enum ResponseResult {
     GuestAudit {
         entries: Vec<super::guest::GuestAuditEntry>,
     },
+    PromptLogList {
+        entries: Vec<super::prompt_log::PromptLogListEntry>,
+        open: u32,
+        unread: u32,
+        revision: u64,
+        /// `before_id` for the next (older) page; absent on the last page.
+        /// Pages are bounded by entry count and by encoded size.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_before_id: Option<String>,
+    },
+    PromptLogMarkedRead {
+        marked: u32,
+        revision: u64,
+    },
     /// This machine's relay identity for owner access. Never includes
     /// secrets.
     OwnerAccessInfo {

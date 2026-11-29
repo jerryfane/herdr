@@ -19,6 +19,19 @@ use crate::api::{ApiRequestSender, EventHub};
 /// becoming `idle` when a pane is seen.
 const ALL_PANES_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
 
+/// True for an `events.subscribe` naming an owner-only event stream:
+/// `prompt_log.changed` follows the owner's prompt log, which only the owner
+/// may read (`prompt_log.list`), so fenced and federation callers are refused.
+pub(crate) fn owner_only_subscription(method: &Method) -> bool {
+    let Method::EventsSubscribe(params) = method else {
+        return false;
+    };
+    params
+        .subscriptions
+        .iter()
+        .any(|subscription| matches!(subscription, Subscription::PromptLogChanged {}))
+}
+
 /// A line one subscription produced during a stream tick.
 pub(super) struct SubscriptionLine {
     pub(super) seq: u64,
@@ -318,6 +331,9 @@ impl ActiveSubscription {
             Subscription::LayoutUpdated {} => Ok(event_subscription(EventKind::LayoutUpdated)),
             Subscription::AgentTopicsChanged {} => {
                 Ok(event_subscription(EventKind::AgentTopicsChanged))
+            }
+            Subscription::PromptLogChanged {} => {
+                Ok(event_subscription(EventKind::PromptLogChanged))
             }
             Subscription::PaneOutputMatched {
                 pane_id,

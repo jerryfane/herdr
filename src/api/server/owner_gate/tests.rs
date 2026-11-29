@@ -201,6 +201,8 @@ const TABLE: &[(&str, &str)] = &[
     ("agent.topics.accept_suggestion", "chat"),
     ("agent.topics.dismiss_suggestion", "chat"),
     ("agent.topics.organise", "chat"),
+    ("prompt_log.list", "chat"),
+    ("prompt_log.mark_read", "chat"),
 ];
 
 #[test]

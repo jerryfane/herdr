@@ -13,6 +13,7 @@ mod layouts;
 mod machines;
 mod panes;
 pub(crate) mod plugins;
+pub(crate) mod prompt_log;
 pub(super) mod remote_push;
 pub(super) mod responses;
 mod session;
@@ -73,6 +74,19 @@ impl App {
                 self.handle_usage_refreshed(account_id, usage);
                 // Live usage is surfaced only through the `accounts.list` API,
                 // never the TUI, so it never dirties a render.
+                false
+            }
+            AppEvent::PromptLogTextResolved { entry_id, page } => {
+                self.handle_prompt_log_text_resolved(entry_id, page);
+                // Prompt log updates are API-only and never dirty a TUI render.
+                false
+            }
+            AppEvent::PromptLogSubmissionSettled {
+                entry_id,
+                delivered,
+            } => {
+                self.handle_prompt_log_submission_settled(&entry_id, delivered);
+                // Prompt log updates are API-only and never dirty a TUI render.
                 false
             }
             AppEvent::AgentSessionTransferPrepared {
@@ -428,6 +442,20 @@ impl App {
             return Vec::new();
         }
 
+        if let AppEvent::PromptLogTextResolved { entry_id, page } = ev {
+            self.handle_prompt_log_text_resolved(entry_id, page);
+            return Vec::new();
+        }
+
+        if let AppEvent::PromptLogSubmissionSettled {
+            entry_id,
+            delivered,
+        } = ev
+        {
+            self.handle_prompt_log_submission_settled(&entry_id, delivered);
+            return Vec::new();
+        }
+
         if let AppEvent::PluginCommandFinished {
             log_id,
             finished_unix_ms,
@@ -600,7 +628,11 @@ impl App {
         };
 
         if let AppEvent::PaneDied { pane_id, .. } = &ev {
-            if let Some((ws_idx, _)) = self.find_pane(*pane_id) {
+            if let Some((ws_idx, pane)) = self.find_pane(*pane_id) {
+                let terminal_id = pane.attached_terminal_id.as_str().to_owned();
+                self.state
+                    .prompt_log
+                    .mark_terminal_gone(&terminal_id, crate::app::actions::current_unix_ms());
                 if let Some(public_pane_id) = self.public_pane_id(ws_idx, *pane_id) {
                     self.emit_event(crate::api::schema::EventEnvelope {
                         event: crate::api::schema::EventKind::PaneExited,
@@ -1673,6 +1705,12 @@ impl App {
             #[cfg(unix)]
             Method::GuestAgentProbe(params) => {
                 return self.handle_guest_agent_probe(request.id, params);
+            }
+            Method::PromptLogList(params) => {
+                return self.handle_prompt_log_list(request.id, params);
+            }
+            Method::PromptLogMarkRead(params) => {
+                return self.handle_prompt_log_mark_read(request.id, params);
             }
             Method::GramRelay(params) => {
                 #[cfg(unix)]

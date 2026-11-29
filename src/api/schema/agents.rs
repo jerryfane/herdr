@@ -486,6 +486,10 @@ cli_params! {
         /// only); absent for scripts, the CLI and other agents.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub input_source: Option<super::InputSource> => Field::new(None::<super::InputSource>),
+        /// Server-only guest attribution attached by `guest_gate`; never on the wire.
+        #[serde(skip)]
+        #[schemars(skip)]
+        pub(crate) guest_prompt: Option<super::GuestPromptContext> => Field::new(None::<super::GuestPromptContext>),
     }
 }
 

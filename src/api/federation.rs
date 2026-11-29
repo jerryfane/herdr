@@ -418,6 +418,10 @@ mod tests {
         assert_eq!(avatar_set.access, AllowedAt(CapabilityTier::Admin));
         assert!(avatar_set.outbound_routable);
         // Default-deny for anything unlisted, including an unknown/new name.
+        assert_eq!(federation_access("prompt_log.list"), Denied);
+        assert_eq!(federation_access("prompt_log.mark_read"), Denied);
+        assert!(!federation_method_policy("prompt_log.list").outbound_routable);
+        assert!(!federation_method_policy("prompt_log.mark_read").outbound_routable);
         assert_eq!(federation_access("server.stop"), Denied);
         assert_eq!(federation_access("agent.start"), Denied);
         assert_eq!(federation_access("agent.transfer_session"), Denied);
