@@ -1,9 +1,12 @@
-//! Persistent prompt log store (`~/.config/herdr/prompt-log.json`).
+//! Persistent prompt log store (`prompt-log.json` in the session data dir).
 //!
 //! Records owner and guest prompts sent to agents, tracks their reply state by
 //! stable `terminal_id` and order (surviving restarts, restores, and live
 //! handoffs), and persists off the main loop using a `.prompt-log.lock` sidecar
 //! and atomic owner-only writes (mirroring [`crate::persist::gram`]).
+//!
+//! The store lives next to `session.json` ([`crate::session::data_dir`]), so a
+//! named session keeps its own log.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
@@ -33,6 +36,10 @@ pub const MAX_TEXT_BYTES: usize = 4 * 1024;
 pub const MAX_REPLY_BYTES: usize = 512;
 /// Default page size for `prompt_log.list`.
 pub const DEFAULT_LIST_LIMIT: u32 = 200;
+/// Encoded-size budget for the entries of one `prompt_log.list` page: half of
+/// the 1 MiB response cap a saved-machine or federation bridge enforces
+/// (`FEDERATION_MAX_RESPONSE_BYTES`), leaving ample room for the envelope.
+pub const LIST_PAGE_MAX_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PromptLogFile {
@@ -50,6 +57,12 @@ pub(crate) struct PromptLogSnapshot {
     entries: Vec<PromptLogEntry>,
 }
 
+impl PromptLogSnapshot {
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+
 /// Result of querying `PromptLog::list`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PromptLogListView {
@@ -57,16 +70,40 @@ pub(crate) struct PromptLogListView {
     pub open: u32,
     pub unread: u32,
     pub revision: u64,
+    /// `before_id` for the next page when older entries remain.
+    pub next_before_id: Option<String>,
+}
+
+/// A terminal entry created since the last [`PromptLog::take_new_terminal_entries`],
+/// with the transcript watermark its text lookup must stay after.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NewTerminalEntry {
+    pub entry_id: String,
+    pub terminal_id: String,
+    /// The prompt was written after this instant (the start of the idle state
+    /// the agent left), so earlier transcript prompts are never this one.
+    pub after_unix_ms: u64,
 }
 
 /// In-memory prompt log owned by `AppState`. Pure data; disk I/O happens only
-/// through [`load`] on boot and [`save_snapshot`] on a background thread.
+/// through [`load_in`] on boot and [`save_snapshot_in`] on a background thread.
 #[derive(Debug, Clone, Default)]
 pub struct PromptLog {
     /// Stored oldest-first.
     entries: Vec<PromptLogEntry>,
     revision: u64,
-    dirty: bool,
+    /// Latest revision known to be on disk.
+    saved_revision: u64,
+    /// Chat entries whose Enter has not been acknowledged yet. Hidden from
+    /// `list` and snapshots; they only hold their place in the turn order.
+    pending: HashSet<String>,
+    /// Queued chat entries that queued only behind a logged `working` entry
+    /// (the agent was idle at submit). If that entry's submission fails, the
+    /// first of them becomes the turn the agent is actually running.
+    queued_behind_log: HashSet<String>,
+    new_terminal_entries: Vec<NewTerminalEntry>,
+    /// When the oldest entry passes [`MAX_AGE_MS`].
+    next_expiry_unix_ms: Option<u64>,
 }
 
 impl PromptLog {
@@ -75,7 +112,7 @@ impl PromptLog {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        self.revision != self.saved_revision
     }
 
     #[cfg(test)]
@@ -84,26 +121,26 @@ impl PromptLog {
     }
 
     pub(crate) fn dirty_snapshot(&self) -> Option<PromptLogSnapshot> {
-        if !self.dirty {
+        if !self.is_dirty() {
             return None;
         }
         Some(PromptLogSnapshot {
             revision: self.revision,
-            entries: self.entries.clone(),
+            entries: self
+                .entries
+                .iter()
+                .filter(|entry| !self.pending.contains(&entry.id))
+                .cloned()
+                .collect(),
         })
     }
 
-    pub(crate) fn clear_dirty(&mut self) {
-        self.dirty = false;
+    /// Record that `revision` is committed to disk.
+    pub(crate) fn mark_saved(&mut self, revision: u64) {
+        self.saved_revision = self.saved_revision.max(revision).min(self.revision);
     }
 
-    pub(crate) fn take_dirty_snapshot(&mut self) -> Option<PromptLogSnapshot> {
-        let snapshot = self.dirty_snapshot()?;
-        self.clear_dirty();
-        Some(snapshot)
-    }
-
-    /// True if `terminal_id` has an open (`queued` or `working`) entry.
+    /// True if `terminal_id` has a `working` entry (pending ones included).
     pub fn has_working(&self, terminal_id: &str) -> bool {
         self.entries
             .iter()
@@ -119,7 +156,9 @@ impl PromptLog {
         })
     }
 
-    /// Record a prompt sent via `agent.prompt` (owner `input_source: app` or guest).
+    /// Record a prompt sent via `agent.prompt` (owner `input_source: app` or
+    /// guest). The entry stays pending (unlisted, unsaved) until
+    /// [`Self::settle_chat_prompt`] reports whether Enter reached the agent.
     #[allow(clippy::too_many_arguments)]
     pub fn record_chat_prompt(
         &mut self,
@@ -140,6 +179,10 @@ impl PromptLog {
         };
         let (truncated_text, text_truncated) = truncate_text(text);
         let id = new_id(now_ms);
+        self.pending.insert(id.clone());
+        if state == PromptLogState::Queued && !agent_was_working {
+            self.queued_behind_log.insert(id.clone());
+        }
         self.entries.push(PromptLogEntry {
             id: id.clone(),
             created_unix_ms: now_ms,
@@ -157,14 +200,49 @@ impl PromptLog {
             reply: None,
             read: false,
         });
-        self.bump(now_ms);
+        self.refresh_expiry();
         id
+    }
+
+    /// Resolve a pending chat entry from its submission result. A delivered
+    /// prompt becomes visible; a failed one is removed, and if it held the
+    /// turn the first entry queued only behind it takes the turn over.
+    /// Returns true if the visible log changed.
+    pub fn settle_chat_prompt(&mut self, entry_id: &str, delivered: bool, now_ms: u64) -> bool {
+        if !self.pending.remove(entry_id) {
+            return false;
+        }
+        if delivered {
+            self.bump(now_ms);
+            return true;
+        }
+        self.queued_behind_log.remove(entry_id);
+        let Some(idx) = self.entries.iter().position(|entry| entry.id == entry_id) else {
+            return false;
+        };
+        let removed = self.entries.remove(idx);
+        self.refresh_expiry();
+        if removed.state != PromptLogState::Working || self.has_working(&removed.terminal_id) {
+            return false;
+        }
+        let Some(next) = self.entries.iter_mut().find(|entry| {
+            entry.terminal_id == removed.terminal_id && entry.state == PromptLogState::Queued
+        }) else {
+            return false;
+        };
+        if !self.queued_behind_log.remove(&next.id) {
+            return false;
+        }
+        next.state = PromptLogState::Working;
+        self.bump(now_ms);
+        true
     }
 
     /// Record a prompt typed by the owner in a terminal (`Idle -> Working` with
     /// `TurnOrigin::Mine` and no waiting chat entry for `terminal_id`).
     /// Returns the new entry id if one was created, or `None` if an open chat
-    /// entry already owns this turn.
+    /// entry already owns this turn. `after_unix_ms` is when the agent became
+    /// idle; the entry's text lookup ignores transcript prompts before it.
     pub fn record_terminal_prompt(
         &mut self,
         now_ms: u64,
@@ -172,6 +250,7 @@ impl PromptLog {
         terminal_id: String,
         agent: Option<String>,
         agent_name: Option<String>,
+        after_unix_ms: u64,
     ) -> Option<String> {
         if self.has_open_chat_entry(&terminal_id) {
             return None;
@@ -182,6 +261,11 @@ impl PromptLog {
             return None;
         }
         let id = new_id(now_ms);
+        self.new_terminal_entries.push(NewTerminalEntry {
+            entry_id: id.clone(),
+            terminal_id: terminal_id.clone(),
+            after_unix_ms,
+        });
         self.entries.push(PromptLogEntry {
             id: id.clone(),
             created_unix_ms: now_ms,
@@ -203,8 +287,18 @@ impl PromptLog {
         Some(id)
     }
 
-    /// Complete the oldest `working` entry for `terminal_id` and promote the
-    /// next `queued` entry (if any) to `working`. Returns true if any entry changed.
+    /// Terminal entries created since the last call.
+    pub(crate) fn take_new_terminal_entries(&mut self) -> Vec<NewTerminalEntry> {
+        std::mem::take(&mut self.new_terminal_entries)
+    }
+
+    /// Complete the turn the agent just finished on `terminal_id`.
+    ///
+    /// The oldest acknowledged `working` entry gets the outcome and reply. Then,
+    /// if no `working` entry remains, the oldest `queued` entry takes the next
+    /// turn. When no logged entry was working (an unlogged turn finished, e.g.
+    /// one typed while a queued chat prompt waited), only the queue advances:
+    /// that turn's reply belongs to no entry. Returns true if any entry changed.
     pub fn complete_turn(
         &mut self,
         terminal_id: &str,
@@ -212,33 +306,36 @@ impl PromptLog {
         completed_unix_ms: u64,
         message: Option<&str>,
     ) -> bool {
-        let Some(working_idx) = self.entries.iter().position(|entry| {
-            entry.terminal_id == terminal_id && entry.state == PromptLogState::Working
-        }) else {
-            return false;
-        };
-        let next_state = match outcome {
-            TurnOutcome::Aborted => PromptLogState::Stopped,
-            TurnOutcome::Completed => PromptLogState::Replied,
-        };
-        let reply = message
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(truncate_reply);
-        if let Some(entry) = self.entries.get_mut(working_idx) {
-            entry.state = next_state;
-            entry.replied_unix_ms = Some(completed_unix_ms);
-            entry.reply = reply;
+        let mut changed = false;
+        if let Some(working) = self.entries.iter_mut().find(|entry| {
+            entry.terminal_id == terminal_id
+                && entry.state == PromptLogState::Working
+                && !self.pending.contains(&entry.id)
+        }) {
+            working.state = match outcome {
+                TurnOutcome::Aborted => PromptLogState::Stopped,
+                TurnOutcome::Completed => PromptLogState::Replied,
+            };
+            working.replied_unix_ms = Some(completed_unix_ms);
+            working.reply = message
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(truncate_reply);
+            changed = true;
         }
-        if let Some(queued) = self
-            .entries
-            .iter_mut()
-            .find(|entry| entry.terminal_id == terminal_id && entry.state == PromptLogState::Queued)
-        {
-            queued.state = PromptLogState::Working;
+        if !self.has_working(terminal_id) {
+            if let Some(queued) = self.entries.iter_mut().find(|entry| {
+                entry.terminal_id == terminal_id && entry.state == PromptLogState::Queued
+            }) {
+                queued.state = PromptLogState::Working;
+                self.queued_behind_log.remove(&queued.id);
+                changed = true;
+            }
         }
-        self.bump(completed_unix_ms);
-        true
+        if changed {
+            self.bump(completed_unix_ms);
+        }
+        changed
     }
 
     /// Mark all open (`working` / `queued`) entries for `terminal_id` as `gone`
@@ -248,6 +345,7 @@ impl PromptLog {
         for entry in &mut self.entries {
             if entry.terminal_id == terminal_id && entry.state.is_open() {
                 entry.state = PromptLogState::Gone;
+                self.queued_behind_log.remove(&entry.id);
                 changed = true;
             }
         }
@@ -257,6 +355,13 @@ impl PromptLog {
         changed
     }
 
+    /// The terminal-authored entry `entry_id` while its `text` is still unknown.
+    pub(crate) fn unresolved_terminal_entry(&self, entry_id: &str) -> Option<&PromptLogEntry> {
+        self.entries.iter().find(|entry| {
+            entry.id == entry_id && entry.via == PromptLogVia::Terminal && entry.text.is_none()
+        })
+    }
+
     /// Cache resolved transcript text into a terminal-authored entry whose
     /// `text` is still `None`. Returns true if updated.
     pub fn fill_text(&mut self, entry_id: &str, text: &str, now_ms: u64) -> bool {
@@ -264,11 +369,9 @@ impl PromptLog {
         if trimmed.is_empty() {
             return false;
         }
-        let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|entry| entry.id == entry_id && entry.text.is_none())
-        else {
+        let Some(entry) = self.entries.iter_mut().find(|entry| {
+            entry.id == entry_id && entry.via == PromptLogVia::Terminal && entry.text.is_none()
+        }) else {
             return false;
         };
         let (truncated, was_truncated) = truncate_text(trimmed);
@@ -284,7 +387,7 @@ impl PromptLog {
         let mut marked: u32 = 0;
         if all {
             for entry in &mut self.entries {
-                if !entry.state.is_open() && !entry.read {
+                if !entry.state.is_open() && !entry.read && !self.pending.contains(&entry.id) {
                     entry.read = true;
                     marked = marked.saturating_add(1);
                 }
@@ -292,7 +395,11 @@ impl PromptLog {
         } else if let Some(ids) = ids {
             let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
             for entry in &mut self.entries {
-                if wanted.contains(entry.id.as_str()) && !entry.state.is_open() && !entry.read {
+                if wanted.contains(entry.id.as_str())
+                    && !entry.state.is_open()
+                    && !entry.read
+                    && !self.pending.contains(&entry.id)
+                {
                     entry.read = true;
                     marked = marked.saturating_add(1);
                 }
@@ -304,23 +411,54 @@ impl PromptLog {
         (marked, self.revision)
     }
 
-    /// Build a newest-first page for `prompt_log.list`.
-    /// `needs_you_terminals` contains the `terminal_id`s whose live pane is
-    /// currently blocked or has `input_pending`.
+    /// Drop entries past [`MAX_AGE_MS`] once the oldest one is due. Returns
+    /// true if entries were dropped (the revision is bumped and the store dirty).
+    pub(crate) fn expire_due(&mut self, now_ms: u64) -> bool {
+        if self
+            .next_expiry_unix_ms
+            .is_none_or(|due_ms| now_ms < due_ms)
+        {
+            return false;
+        }
+        let before = self.entries.len();
+        self.normalize(now_ms);
+        if self.entries.len() == before {
+            return false;
+        }
+        self.revision = self.revision.saturating_add(1);
+        true
+    }
+
+    /// When the oldest entry expires.
+    pub(crate) fn next_expiry_unix_ms(&self) -> Option<u64> {
+        self.next_expiry_unix_ms
+    }
+
+    fn is_listed(&self, entry: &PromptLogEntry, include_guests: bool) -> bool {
+        (include_guests || entry.author != PromptLogAuthor::Guest)
+            && !self.pending.contains(&entry.id)
+    }
+
+    /// Build a newest-first page for `prompt_log.list`: at most `limit`
+    /// entries whose encoded size stays within `max_bytes` (one entry is
+    /// always returned, so a page never stalls). `needs_you_terminals`
+    /// contains the `terminal_id`s whose live pane is currently blocked or has
+    /// `input_pending`.
     pub(crate) fn list(
         &self,
         include_guests: bool,
         limit: Option<u32>,
         before_id: Option<&str>,
+        max_bytes: usize,
         needs_you_terminals: &HashSet<&str>,
     ) -> PromptLogListView {
-        // Identify the oldest open entry per terminal_id (among visible entries).
+        // Identify the oldest open entry per terminal_id (among listed entries).
         let mut oldest_open_by_terminal: HashMap<&str, &str> = HashMap::new();
         let mut open: u32 = 0;
         let mut unread: u32 = 0;
 
         for entry in &self.entries {
-            if !include_guests && entry.author == PromptLogAuthor::Guest {
+            if !self.is_listed(entry, include_guests) {
                 continue;
             }
             if entry.state.is_open() {
@@ -337,11 +475,13 @@ impl PromptLog {
             .unwrap_or(DEFAULT_LIST_LIMIT)
             .clamp(1, MAX_ENTRIES as u32) as usize;
 
-        let mut entries = Vec::new();
+        let mut entries: Vec<PromptLogListEntry> = Vec::new();
+        let mut used_bytes = 0usize;
+        let mut next_before_id = None;
         let mut past_cursor = before_id.is_none();
 
         for entry in self.entries.iter().rev() {
-            if !include_guests && entry.author == PromptLogAuthor::Guest {
+            if !self.is_listed(entry, include_guests) {
                 continue;
             }
             if !past_cursor {
@@ -350,18 +490,24 @@ impl PromptLog {
                 }
                 continue;
             }
-            if entries.len() >= max_entries {
-                break;
-            }
             let is_oldest_open = oldest_open_by_terminal
                 .get(entry.terminal_id.as_str())
                 .is_some_and(|oldest_id| *oldest_id == entry.id.as_str());
-            let needs_you =
-                is_oldest_open && needs_you_terminals.contains(entry.terminal_id.as_str());
-            entries.push(PromptLogListEntry {
+            let listed = PromptLogListEntry {
                 entry: entry.clone(),
-                needs_you,
-            });
+                needs_you: is_oldest_open
+                    && needs_you_terminals.contains(entry.terminal_id.as_str()),
+            };
+            // `+ 1` for the separating comma.
+            let size = crate::agent_transcript::json_len(&listed) + 1;
+            let full = entries.len() >= max_entries
+                || (!entries.is_empty() && used_bytes + size > max_bytes);
+            if full {
+                next_before_id = entries.last().map(|last| last.entry.id.clone());
+                break;
+            }
+            used_bytes += size;
+            entries.push(listed);
         }
 
         PromptLogListView {
@@ -369,30 +515,67 @@ impl PromptLog {
             open,
             unread,
             revision: self.revision,
+            next_before_id,
         }
     }
 
-    /// Return `(entry_id, terminal_id, created_unix_ms)` for terminal entries
-    /// whose `text` is still `None`, newest first.
-    pub(crate) fn unresolved_terminal_entries(&self) -> Vec<(String, String, u64)> {
-        self.entries
+    /// The sorted `terminal_id`s whose oldest open entry carries `needs_you`
+    /// for the given live needs-you terminals. Changes here alter `list`
+    /// output without a revision bump.
+    pub(crate) fn needs_you_projection<'a>(
+        &'a self,
+        needs_you_terminals: &HashSet<&str>,
+    ) -> Vec<&'a str> {
+        let mut terminals: Vec<&str> = self
+            .entries
             .iter()
-            .rev()
-            .filter(|entry| entry.via == PromptLogVia::Terminal && entry.text.is_none())
-            .map(|entry| {
-                (
-                    entry.id.clone(),
-                    entry.terminal_id.clone(),
-                    entry.created_unix_ms,
-                )
+            .filter(|entry| {
+                entry.state.is_open()
+                    && !self.pending.contains(&entry.id)
+                    && needs_you_terminals.contains(entry.terminal_id.as_str())
             })
-            .collect()
+            .map(|entry| entry.terminal_id.as_str())
+            .collect();
+        terminals.sort_unstable();
+        terminals.dedup();
+        terminals
     }
 
     fn bump(&mut self, now_ms: u64) {
-        normalize(&mut self.entries, now_ms);
+        self.normalize(now_ms);
         self.revision = self.revision.saturating_add(1);
-        self.dirty = true;
+    }
+
+    /// Apply retention (age, then count) and drop bookkeeping for removed entries.
+    fn normalize(&mut self, now_ms: u64) {
+        let cutoff = now_ms.saturating_sub(MAX_AGE_MS);
+        self.entries.retain(|entry| entry.created_unix_ms >= cutoff);
+        if self.entries.len() > MAX_ENTRIES {
+            let excess = self.entries.len() - MAX_ENTRIES;
+            self.entries.drain(0..excess);
+        }
+        if !self.pending.is_empty()
+            || !self.queued_behind_log.is_empty()
+            || !self.new_terminal_entries.is_empty()
+        {
+            let ids: HashSet<&str> = self.entries.iter().map(|entry| entry.id.as_str()).collect();
+            self.pending.retain(|id| ids.contains(id.as_str()));
+            self.queued_behind_log
+                .retain(|id| ids.contains(id.as_str()));
+            self.new_terminal_entries
+                .retain(|new| ids.contains(new.entry_id.as_str()));
+        }
+        self.refresh_expiry();
+    }
+
+    fn refresh_expiry(&mut self) {
+        // An entry is kept while `created >= now - MAX_AGE_MS`.
+        self.next_expiry_unix_ms = self
+            .entries
+            .iter()
+            .map(|entry| entry.created_unix_ms)
+            .min()
+            .map(|created_ms| created_ms.saturating_add(MAX_AGE_MS).saturating_add(1));
     }
 }
 
@@ -430,19 +613,6 @@ fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
         end -= 1;
     }
     end
-}
-
-fn normalize(entries: &mut Vec<PromptLogEntry>, now_ms: u64) {
-    let cutoff = now_ms.saturating_sub(MAX_AGE_MS);
-    entries.retain(|entry| entry.created_unix_ms >= cutoff);
-    if entries.len() > MAX_ENTRIES {
-        let excess = entries.len() - MAX_ENTRIES;
-        entries.drain(0..excess);
-    }
-}
-
-fn config_base() -> PathBuf {
-    crate::config::config_dir()
 }
 
 fn store_path_in(dir: &Path) -> PathBuf {
@@ -488,25 +658,17 @@ fn write_atomic_owner_only(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()?;
     drop(file);
 
-    #[cfg(windows)]
-    if path.exists() {
-        if let Err(err) = std::fs::remove_file(path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-    }
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
+    // Replaces the old file in one step on every platform; a failure leaves
+    // the previous log intact.
+    if let Err(err) = crate::platform::replace_file(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
     Ok(())
 }
 
-/// Load the prompt log from `~/.config/herdr/prompt-log.json` leniently.
-pub fn load(now_ms: u64) -> PromptLog {
-    load_in(&config_base(), now_ms)
-}
-
+/// Load the prompt log from `dir` leniently. Entries past retention are
+/// dropped and the store comes back dirty, so the next save persists the drop.
 pub fn load_in(dir: &Path, now_ms: u64) -> PromptLog {
     let path = store_path_in(dir);
     let content = match std::fs::read_to_string(&path) {
@@ -517,27 +679,29 @@ pub fn load_in(dir: &Path, now_ms: u64) -> PromptLog {
             return PromptLog::default();
         }
     };
-    let mut parsed: PromptLogFile = match serde_json::from_str(&content) {
+    let parsed: PromptLogFile = match serde_json::from_str(&content) {
         Ok(parsed) => parsed,
         Err(err) => {
             warn!(path = %path.display(), err = %err, "failed to parse prompt log; starting empty");
             return PromptLog::default();
         }
     };
-    normalize(&mut parsed.entries, now_ms);
-    PromptLog {
+    let stored = parsed.entries.len();
+    let mut log = PromptLog {
         entries: parsed.entries,
         revision: parsed.revision,
-        dirty: false,
+        saved_revision: parsed.revision,
+        ..PromptLog::default()
+    };
+    log.normalize(now_ms);
+    if log.entries.len() != stored {
+        log.revision = log.revision.saturating_add(1);
     }
+    log
 }
 
-/// Persist a snapshot to `~/.config/herdr/prompt-log.json` under the lock
-/// sidecar with an atomic owner-only write.
-pub(crate) fn save_snapshot(snapshot: &PromptLogSnapshot) -> std::io::Result<()> {
-    save_snapshot_in(&config_base(), snapshot)
-}
-
+/// Persist a snapshot to `dir` under the lock sidecar with an atomic
+/// owner-only write.
 pub(crate) fn save_snapshot_in(dir: &Path, snapshot: &PromptLogSnapshot) -> std::io::Result<()> {
     with_lock_in(dir, || {
         let path = store_path_in(dir);
@@ -554,28 +718,78 @@ pub(crate) fn save_snapshot_in(dir: &Path, snapshot: &PromptLogSnapshot) -> std:
 mod tests {
     use super::*;
 
+    /// Record a chat prompt and acknowledge its submission.
+    fn chat(
+        log: &mut PromptLog,
+        now_ms: u64,
+        terminal_id: &str,
+        author: PromptLogAuthor,
+        text: &str,
+        agent_was_working: bool,
+    ) -> String {
+        let id = pending_chat(log, now_ms, terminal_id, author, text, agent_was_working);
+        assert!(log.settle_chat_prompt(&id, true, now_ms));
+        id
+    }
+
+    fn pending_chat(
+        log: &mut PromptLog,
+        now_ms: u64,
+        terminal_id: &str,
+        author: PromptLogAuthor,
+        text: &str,
+        agent_was_working: bool,
+    ) -> String {
+        let guest = (author == PromptLogAuthor::Guest).then(|| PromptLogGuest {
+            id: "g-1".into(),
+            name: "alice".into(),
+        });
+        log.record_chat_prompt(
+            now_ms,
+            "w1:p1".into(),
+            terminal_id.into(),
+            Some("omp".into()),
+            Some("jarvis".into()),
+            author,
+            guest,
+            text,
+            agent_was_working,
+        )
+    }
+
+    fn state_of(log: &PromptLog, id: &str) -> Option<PromptLogState> {
+        log.entries()
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.state)
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-prompt-log-{tag}-{}-{}",
+            std::process::id(),
+            new_id(5_000)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn record_chat_queued_vs_working_and_turn_completion() {
         let mut log = PromptLog::default();
-        let id1 = log.record_chat_prompt(
+        let id1 = chat(
+            &mut log,
             1_000,
-            "w1:p1".into(),
-            "term-1".into(),
-            Some("omp".into()),
-            Some("jarvis".into()),
+            "term-1",
             PromptLogAuthor::Owner,
-            None,
             "first prompt",
             false,
         );
-        let id2 = log.record_chat_prompt(
+        let id2 = chat(
+            &mut log,
             2_000,
-            "w1:p1".into(),
-            "term-1".into(),
-            Some("omp".into()),
-            Some("jarvis".into()),
+            "term-1",
             PromptLogAuthor::Owner,
-            None,
             "second prompt",
             true,
         );
@@ -599,6 +813,97 @@ mod tests {
     }
 
     #[test]
+    fn unacknowledged_chat_prompt_is_hidden_and_removed_when_enter_fails() {
+        let mut log = PromptLog::default();
+        let rev = log.revision();
+        let failed = pending_chat(
+            &mut log,
+            1_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "a",
+            false,
+        );
+        // Queued only behind the pending entry: the agent was idle at submit.
+        let behind = pending_chat(
+            &mut log,
+            1_100,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "b",
+            false,
+        );
+        assert_eq!(state_of(&log, &behind), Some(PromptLogState::Queued));
+        // Pending entries are neither listed, counted, nor saved.
+        assert_eq!(log.revision(), rev);
+        assert!(log.dirty_snapshot().is_none());
+        let view = log.list(true, None, None, LIST_PAGE_MAX_BYTES, &HashSet::new());
+        assert!(view.entries.is_empty());
+        assert_eq!(view.open, 0);
+        // A pending working entry still owns the turn: no terminal duplicate.
+        assert!(log
+            .record_terminal_prompt(1_200, "w1:p1".into(), "term-1".into(), None, None, 0)
+            .is_none());
+
+        // `behind` is acknowledged first, then `failed` reports a write error.
+        assert!(log.settle_chat_prompt(&behind, true, 1_300));
+        assert!(log.settle_chat_prompt(&failed, false, 1_400));
+        assert_eq!(state_of(&log, &failed), None);
+        // The agent is running `behind`'s turn now.
+        assert_eq!(state_of(&log, &behind), Some(PromptLogState::Working));
+        let snapshot = log.dirty_snapshot().expect("dirty");
+        assert_eq!(snapshot.entries.len(), 1);
+
+        // A failed prompt queued behind a busy agent is just dropped.
+        let busy = pending_chat(&mut log, 2_000, "term-1", PromptLogAuthor::Owner, "c", true);
+        assert!(!log.settle_chat_prompt(&busy, false, 2_100));
+        assert_eq!(state_of(&log, &busy), None);
+        assert_eq!(state_of(&log, &behind), Some(PromptLogState::Working));
+        // Settling twice is a no-op.
+        assert!(!log.settle_chat_prompt(&busy, true, 2_200));
+    }
+
+    #[test]
+    fn unlogged_turn_completion_advances_the_queue_without_a_reply() {
+        let mut log = PromptLog::default();
+        // The agent is busy with a turn the log never saw (e.g. typed while
+        // the chat prompt below waited): the chat prompt queues.
+        let queued = chat(&mut log, 1_000, "term-1", PromptLogAuthor::Owner, "q", true);
+        assert_eq!(state_of(&log, &queued), Some(PromptLogState::Queued));
+
+        // The unlogged turn completes: its reply belongs to no entry, but the
+        // queued prompt now runs.
+        assert!(log.complete_turn("term-1", TurnOutcome::Completed, 2_000, Some("other")));
+        let entry = &log.entries()[0];
+        assert_eq!(entry.state, PromptLogState::Working);
+        assert_eq!(entry.reply, None);
+        assert_eq!(entry.replied_unix_ms, None);
+
+        // Its own turn then completes it.
+        assert!(log.complete_turn("term-1", TurnOutcome::Completed, 3_000, Some("mine")));
+        assert_eq!(log.entries()[0].state, PromptLogState::Replied);
+        assert_eq!(log.entries()[0].reply.as_deref(), Some("mine"));
+
+        // Nothing open: completion changes nothing.
+        let rev = log.revision();
+        assert!(!log.complete_turn("term-1", TurnOutcome::Completed, 4_000, None));
+        assert_eq!(log.revision(), rev);
+
+        // A pending working entry is not completed by a turn that finished
+        // before its Enter was acknowledged.
+        let pending = pending_chat(
+            &mut log,
+            5_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "p",
+            false,
+        );
+        assert!(!log.complete_turn("term-1", TurnOutcome::Completed, 5_100, None));
+        assert_eq!(state_of(&log, &pending), Some(PromptLogState::Working));
+    }
+
+    #[test]
     fn terminal_typing_creates_textless_entry_and_skips_when_chat_waiting() {
         let mut log = PromptLog::default();
         let term_id = log
@@ -608,6 +913,7 @@ mod tests {
                 "term-1".into(),
                 Some("omp".into()),
                 Some("jarvis".into()),
+                400,
             )
             .expect("terminal entry created");
         assert_eq!(log.entries().len(), 1);
@@ -615,74 +921,67 @@ mod tests {
         assert_eq!(log.entries()[0].text, None);
         assert!(!log.entries()[0].text_truncated);
         assert_eq!(log.entries()[0].state, PromptLogState::Working);
+        assert_eq!(
+            log.take_new_terminal_entries(),
+            vec![NewTerminalEntry {
+                entry_id: term_id.clone(),
+                terminal_id: "term-1".into(),
+                after_unix_ms: 400,
+            }]
+        );
+        assert!(log.take_new_terminal_entries().is_empty());
+        assert!(log.unresolved_terminal_entry(&term_id).is_some());
 
         // Filling text from transcript caches it and bumps revision.
         let rev_before = log.revision();
         assert!(log.fill_text(&term_id, "fix the bug", 1_500));
         assert_eq!(log.entries()[0].text.as_deref(), Some("fix the bug"));
         assert!(log.revision() > rev_before);
+        assert!(log.unresolved_terminal_entry(&term_id).is_none());
 
         // Second fill is a no-op once text is cached.
         assert!(!log.fill_text(&term_id, "other", 1_600));
 
         // If a chat entry is already open for a terminal, terminal typing does not create a duplicate.
-        log.record_chat_prompt(
+        chat(
+            &mut log,
             2_000,
-            "w1:p2".into(),
-            "term-2".into(),
-            Some("claude".into()),
-            None,
+            "term-2",
             PromptLogAuthor::Owner,
-            None,
-            "chat prompt",
+            "chat",
             false,
         );
         assert!(log
-            .record_terminal_prompt(
-                2_100,
-                "w1:p2".into(),
-                "term-2".into(),
-                Some("claude".into()),
-                None,
-            )
+            .record_terminal_prompt(2_100, "w1:p2".into(), "term-2".into(), None, None, 0)
             .is_none());
     }
 
     #[test]
     fn exit_marks_open_entries_gone_and_leaves_finished_entries_intact() {
         let mut log = PromptLog::default();
-        log.record_chat_prompt(
+        chat(
+            &mut log,
             1_000,
-            "w1:p1".into(),
-            "term-1".into(),
-            Some("omp".into()),
-            None,
+            "term-1",
             PromptLogAuthor::Owner,
-            None,
-            "done one",
+            "done",
             false,
         );
         log.complete_turn("term-1", TurnOutcome::Completed, 1_500, Some("ok"));
-        log.record_chat_prompt(
+        chat(
+            &mut log,
             2_000,
-            "w1:p1".into(),
-            "term-1".into(),
-            Some("omp".into()),
-            None,
+            "term-1",
             PromptLogAuthor::Owner,
-            None,
-            "working one",
+            "working",
             false,
         );
-        log.record_chat_prompt(
+        chat(
+            &mut log,
             2_100,
-            "w1:p1".into(),
-            "term-1".into(),
-            Some("omp".into()),
-            None,
+            "term-1",
             PromptLogAuthor::Owner,
-            None,
-            "queued one",
+            "queued",
             true,
         );
 
@@ -697,14 +996,11 @@ mod tests {
         let mut log = PromptLog::default();
         let base_ms: u64 = 100 * 24 * 60 * 60 * 1000;
         // Very old entry (> 30 days) is dropped when a new entry arrives.
-        log.record_chat_prompt(
+        chat(
+            &mut log,
             base_ms - MAX_AGE_MS - 10_000,
-            "w1:p1".into(),
-            "term-old".into(),
-            None,
-            None,
+            "term-old",
             PromptLogAuthor::Owner,
-            None,
             "ancient",
             false,
         );
@@ -712,14 +1008,11 @@ mod tests {
 
         // Long UTF-8 text (> 4 KiB) is truncated cleanly on a char boundary.
         let long_text = "é".repeat(MAX_TEXT_BYTES); // 2 bytes each -> 8 KiB
-        log.record_chat_prompt(
+        chat(
+            &mut log,
             base_ms,
-            "w1:p1".into(),
-            "term-long".into(),
-            None,
-            None,
+            "term-long",
             PromptLogAuthor::Owner,
-            None,
             &long_text,
             false,
         );
@@ -742,14 +1035,11 @@ mod tests {
 
         // Count cap: 500 entries max.
         for i in 0..(MAX_ENTRIES + 25) {
-            log.record_chat_prompt(
+            chat(
+                &mut log,
                 base_ms + 10 + i as u64,
-                "w1:p1".into(),
-                format!("term-{i}"),
-                None,
-                None,
+                &format!("term-{i}"),
                 PromptLogAuthor::Owner,
-                None,
                 &format!("msg {i}"),
                 false,
             );
@@ -762,41 +1052,101 @@ mod tests {
     }
 
     #[test]
+    fn expiry_runs_when_due_without_a_mutation() {
+        let mut log = PromptLog::default();
+        let old = chat(
+            &mut log,
+            1_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "old",
+            false,
+        );
+        chat(
+            &mut log,
+            5_000,
+            "term-2",
+            PromptLogAuthor::Owner,
+            "new",
+            false,
+        );
+        log.mark_saved(log.revision());
+        assert_eq!(log.next_expiry_unix_ms(), Some(1_000 + MAX_AGE_MS + 1));
+
+        // Not due yet: nothing happens.
+        assert!(!log.expire_due(1_000 + MAX_AGE_MS));
+        assert!(!log.is_dirty());
+
+        // Due: the old entry is dropped and the drop is dirty (persisted).
+        assert!(log.expire_due(1_000 + MAX_AGE_MS + 1));
+        assert_eq!(state_of(&log, &old), None);
+        assert_eq!(log.entries().len(), 1);
+        assert!(log.is_dirty());
+        assert_eq!(log.next_expiry_unix_ms(), Some(5_000 + MAX_AGE_MS + 1));
+    }
+
+    #[test]
+    fn load_drops_expired_rows_and_marks_the_store_dirty() {
+        let dir = temp_dir("load-expiry");
+        let mut log = PromptLog::default();
+        chat(
+            &mut log,
+            1_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "old",
+            false,
+        );
+        chat(
+            &mut log,
+            9_000,
+            "term-2",
+            PromptLogAuthor::Owner,
+            "new",
+            false,
+        );
+        save_snapshot_in(&dir, &log.dirty_snapshot().expect("dirty")).unwrap();
+
+        let fresh = load_in(&dir, 2_000);
+        assert!(!fresh.is_dirty());
+        assert_eq!(fresh.revision(), log.revision());
+
+        let mut loaded = load_in(&dir, 1_000 + MAX_AGE_MS + 1);
+        assert_eq!(loaded.entries().len(), 1);
+        assert!(loaded.is_dirty());
+        let snapshot = loaded.dirty_snapshot().expect("expiry is persisted");
+        assert!(snapshot.revision() > log.revision());
+        save_snapshot_in(&dir, &snapshot).unwrap();
+        loaded.mark_saved(snapshot.revision());
+        assert!(!loaded.is_dirty());
+        assert_eq!(load_in(&dir, 1_000 + MAX_AGE_MS + 1).entries().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn list_filters_guests_computes_needs_you_and_paginates() {
         let mut log = PromptLog::default();
-        let id1 = log.record_chat_prompt(
+        let id1 = chat(
+            &mut log,
             1_000,
-            "w1:p1".into(),
-            "term-1".into(),
-            Some("omp".into()),
-            Some("jarvis".into()),
+            "term-1",
             PromptLogAuthor::Owner,
-            None,
             "owner 1",
             false,
         );
-        let id2 = log.record_chat_prompt(
+        let id2 = chat(
+            &mut log,
             2_000,
-            "w1:p1".into(),
-            "term-1".into(),
-            Some("omp".into()),
-            Some("jarvis".into()),
+            "term-1",
             PromptLogAuthor::Owner,
-            None,
-            "owner 2 queued",
+            "owner 2",
             true,
         );
-        let id_guest = log.record_chat_prompt(
+        let id_guest = chat(
+            &mut log,
             3_000,
-            "w1:p2".into(),
-            "term-2".into(),
-            Some("claude".into()),
-            Some("bob".into()),
+            "term-2",
             PromptLogAuthor::Guest,
-            Some(PromptLogGuest {
-                id: "g-1".into(),
-                name: "alice".into(),
-            }),
             "guest hi",
             false,
         );
@@ -805,63 +1155,134 @@ mod tests {
         let needs_you: HashSet<&str> = ["term-1"].into_iter().collect();
 
         // Default: exclude guests.
-        let view = log.list(false, None, None, &needs_you);
+        let view = log.list(false, None, None, LIST_PAGE_MAX_BYTES, &needs_you);
         assert_eq!(view.entries.len(), 2);
         assert_eq!(view.open, 2);
         assert_eq!(view.unread, 0);
+        assert_eq!(view.next_before_id, None);
         // Newest first: id2 then id1. Only oldest open (id1) has needs_you=true.
         assert_eq!(view.entries[0].entry.id, id2);
         assert!(!view.entries[0].needs_you);
         assert_eq!(view.entries[1].entry.id, id1);
         assert!(view.entries[1].needs_you);
+        assert_eq!(log.needs_you_projection(&needs_you), vec!["term-1"]);
 
         // Include guests: guest entry appears newest first and counts toward unread.
-        let view_all = log.list(true, None, None, &needs_you);
+        let view_all = log.list(true, None, None, LIST_PAGE_MAX_BYTES, &needs_you);
         assert_eq!(view_all.entries.len(), 3);
         assert_eq!(view_all.entries[0].entry.id, id_guest);
         assert_eq!(view_all.open, 2);
         assert_eq!(view_all.unread, 1);
 
-        // Pagination with before_id and limit.
-        let page2 = log.list(true, Some(1), Some(&id_guest), &needs_you);
+        // Pagination with before_id and limit; the cursor names the next page.
+        let page2 = log.list(
+            true,
+            Some(1),
+            Some(&id_guest),
+            LIST_PAGE_MAX_BYTES,
+            &needs_you,
+        );
         assert_eq!(page2.entries.len(), 1);
         assert_eq!(page2.entries[0].entry.id, id2);
+        assert_eq!(page2.next_before_id.as_deref(), Some(id2.as_str()));
+        let page3 = log.list(true, Some(1), Some(&id2), LIST_PAGE_MAX_BYTES, &needs_you);
+        assert_eq!(page3.entries[0].entry.id, id1);
+        assert_eq!(page3.next_before_id, None);
+    }
+
+    #[test]
+    fn list_pages_stay_under_the_bridge_response_cap() {
+        // Worst case: every entry at the text and reply caps, made of a
+        // character JSON escapes to six bytes.
+        let mut log = PromptLog::default();
+        let text = "\u{1}".repeat(MAX_TEXT_BYTES);
+        let reply = "\u{1}".repeat(MAX_REPLY_BYTES);
+        for i in 0..MAX_ENTRIES {
+            let id = chat(
+                &mut log,
+                1_000 + i as u64,
+                &format!("term-{i}"),
+                PromptLogAuthor::Owner,
+                &text,
+                false,
+            );
+            assert!(log.complete_turn(
+                &format!("term-{i}"),
+                TurnOutcome::Completed,
+                2_000 + i as u64,
+                Some(&reply),
+            ));
+            assert_eq!(state_of(&log, &id), Some(PromptLogState::Replied));
+        }
+
+        let mut seen = HashSet::new();
+        let mut before_id: Option<String> = None;
+        let mut pages = 0;
+        loop {
+            let view = log.list(
+                false,
+                Some(MAX_ENTRIES as u32),
+                before_id.as_deref(),
+                LIST_PAGE_MAX_BYTES,
+                &HashSet::new(),
+            );
+            let response = crate::api::schema::ResponseResult::PromptLogList {
+                entries: view.entries.clone(),
+                open: view.open,
+                unread: view.unread,
+                revision: view.revision,
+                next_before_id: view.next_before_id.clone(),
+            };
+            let encoded = serde_json::to_vec(&crate::api::schema::SuccessResponse {
+                id: "page".into(),
+                result: response,
+            })
+            .unwrap();
+            assert!(
+                encoded.len() < crate::api::FEDERATION_MAX_RESPONSE_BYTES,
+                "page of {} entries is {} bytes",
+                view.entries.len(),
+                encoded.len()
+            );
+            assert!(!view.entries.is_empty());
+            for listed in &view.entries {
+                assert!(seen.insert(listed.entry.id.clone()), "entry listed twice");
+            }
+            pages += 1;
+            match view.next_before_id {
+                Some(next) => before_id = Some(next),
+                None => break,
+            }
+        }
+        assert!(pages > 1);
+        assert_eq!(seen.len(), MAX_ENTRIES);
     }
 
     #[test]
     fn mark_read_by_ids_and_all_only_affects_finished_entries() {
         let mut log = PromptLog::default();
-        let open_id = log.record_chat_prompt(
+        let open_id = chat(
+            &mut log,
             1_000,
-            "w1:p1".into(),
-            "term-1".into(),
-            None,
-            None,
+            "term-1",
             PromptLogAuthor::Owner,
-            None,
-            "still working",
+            "open",
             false,
         );
-        let done_1 = log.record_chat_prompt(
+        let done_1 = chat(
+            &mut log,
             2_000,
-            "w1:p2".into(),
-            "term-2".into(),
-            None,
-            None,
+            "term-2",
             PromptLogAuthor::Owner,
-            None,
             "done 1",
             false,
         );
         log.complete_turn("term-2", TurnOutcome::Completed, 2_500, None);
-        let done_2 = log.record_chat_prompt(
+        let done_2 = chat(
+            &mut log,
             3_000,
-            "w1:p3".into(),
-            "term-3".into(),
-            None,
-            None,
+            "term-3",
             PromptLogAuthor::Owner,
-            None,
             "done 2",
             false,
         );
@@ -890,27 +1311,22 @@ mod tests {
 
     #[test]
     fn persist_round_trip_with_lock_and_owner_only_permissions() {
-        let dir = std::env::temp_dir().join(format!(
-            "herdr-prompt-log-test-{}-{}",
-            std::process::id(),
-            new_id(5_000)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_dir("round-trip");
         let mut log = PromptLog::default();
-        log.record_chat_prompt(
+        chat(
+            &mut log,
             5_000,
-            "w1:p1".into(),
-            "term-1".into(),
-            Some("omp".into()),
-            Some("jarvis".into()),
+            "term-1",
             PromptLogAuthor::Owner,
-            None,
             "persist me",
             false,
         );
-        let snap = log.take_dirty_snapshot().expect("dirty snapshot");
-        assert!(!log.is_dirty());
+        let snap = log.dirty_snapshot().expect("dirty snapshot");
+        // Taking a snapshot does not mark it saved; only a committed write does.
+        assert!(log.is_dirty());
         save_snapshot_in(&dir, &snap).unwrap();
+        log.mark_saved(snap.revision());
+        assert!(!log.is_dirty());
 
         #[cfg(unix)]
         {
@@ -923,9 +1339,44 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
+        // Saving again replaces the file in place.
+        chat(
+            &mut log,
+            5_100,
+            "term-2",
+            PromptLogAuthor::Owner,
+            "again",
+            false,
+        );
+        save_snapshot_in(&dir, &log.dirty_snapshot().expect("dirty")).unwrap();
+        assert!(!dir.join("prompt-log.json.tmp").exists());
+
         let loaded = load_in(&dir, 6_000);
         assert_eq!(loaded.revision(), log.revision());
         assert_eq!(loaded.entries(), log.entries());
+        assert!(!loaded.is_dirty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_log_dirty() {
+        let dir = temp_dir("failed-write");
+        // The store path is a directory, so the replace step fails.
+        std::fs::create_dir_all(store_path_in(&dir).join("blocker")).unwrap();
+        let mut log = PromptLog::default();
+        chat(
+            &mut log,
+            5_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "keep me",
+            false,
+        );
+        let snap = log.dirty_snapshot().expect("dirty snapshot");
+        assert!(save_snapshot_in(&dir, &snap).is_err());
+        assert!(log.is_dirty());
+        assert!(log.dirty_snapshot().is_some());
+        assert!(!dir.join("prompt-log.json.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

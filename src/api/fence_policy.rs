@@ -70,6 +70,8 @@ pub(crate) fn fenced_access(method: &Method) -> FencedAccess {
         // The internal open handshake of a fenced input stream is checked as an
         // own-pane request (it validates the pane without writing to it).
         Method::PaneInputStreamOpen(p) => Own(Pane(Some(p.pane_id.clone()))),
+        // The prompt log is owner-only; so is the event announcing it.
+        other if super::subscriptions::owner_only_subscription(other) => FencedAccess::Denied,
         other => access_by_name(other.operation().name),
     }
 }
@@ -324,6 +326,18 @@ mod topic_tests {
         assert_eq!(
             access(r#"{"id":"2","method":"prompt_log.mark_read","params":{"all":true}}"#),
             FencedAccess::Denied
+        );
+        assert_eq!(
+            access(
+                r#"{"id":"3","method":"events.subscribe","params":{"subscriptions":[{"type":"workspace.created"},{"type":"prompt_log.changed"}]}}"#
+            ),
+            FencedAccess::Denied
+        );
+        assert_eq!(
+            access(
+                r#"{"id":"4","method":"events.subscribe","params":{"subscriptions":[{"type":"workspace.created"}]}}"#
+            ),
+            FencedAccess::Read
         );
     }
 }

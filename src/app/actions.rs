@@ -19,6 +19,10 @@ use super::state::{
     ToastKind, ToastNotification, ToastTarget,
 };
 
+/// How far back a terminal-typed prompt's transcript lookup reaches when the
+/// agent's idle start is unknown.
+const TERMINAL_PROMPT_UNKNOWN_IDLE_MS: u64 = 60_000;
+
 fn is_background_completion_transition(prev_state: AgentState, new_state: AgentState) -> bool {
     matches!(new_state, AgentState::Idle)
         && matches!(prev_state, AgentState::Working | AgentState::Blocked)
@@ -1758,7 +1762,8 @@ impl AppState {
             #[cfg(unix)]
             AppEvent::AgentTopicsChanged { .. } => Vec::new(),
             AppEvent::UsageRefreshed { .. } => Vec::new(),
-            AppEvent::PromptLogTextResolved { .. } => Vec::new(),
+            AppEvent::PromptLogTextResolved { .. }
+            | AppEvent::PromptLogSubmissionSettled { .. } => Vec::new(),
             AppEvent::PluginCommandFinished { .. } => Vec::new(),
             // The server-owned App wrapper intercepts transfer worker results
             // before delegating ordinary state events to this pure state layer.
@@ -1865,13 +1870,16 @@ impl AppState {
         if change.previous_state != change.state {
             self.next_agent_state_change_seq += 1;
             let transition_now_ms = current_unix_ms();
-            let mut terminal_prompt_meta: Option<(Option<String>, Option<String>)> = None;
+            // (agent label, agent name, when the idle state it left began).
+            let mut terminal_prompt_meta: Option<(Option<String>, Option<String>, u64)> = None;
             if let Some(terminal) = self.terminals.get_mut(&terminal_id) {
                 terminal.last_agent_state_change_seq = Some(self.next_agent_state_change_seq);
                 // Stamp when this status began, so the app can render a compact
                 // "time in current state" badge (#173). Only here, inside the
                 // previous_state != state guard, so a same-status refresh never resets it.
-                terminal.agent_status_since_unix_ms = Some(transition_now_ms);
+                let previous_status_since_ms = terminal
+                    .agent_status_since_unix_ms
+                    .replace(transition_now_ms);
                 // A delivered non-owner prompt becomes durable here, so the
                 // next session save keeps it.
                 if terminal.other_prompts.prune() {
@@ -1882,8 +1890,16 @@ impl AppState {
                     && terminal.turn_origin == Some(crate::terminal::TurnOrigin::Mine)
                     && change.agent_label.is_some()
                 {
-                    terminal_prompt_meta =
-                        Some((change.agent_label.clone(), terminal.agent_name.clone()));
+                    // The typed prompt was sent after the agent went idle, so
+                    // the transcript lookup for its text starts there.
+                    let idle_since_ms = previous_status_since_ms.unwrap_or_else(|| {
+                        transition_now_ms.saturating_sub(TERMINAL_PROMPT_UNKNOWN_IDLE_MS)
+                    });
+                    terminal_prompt_meta = Some((
+                        change.agent_label.clone(),
+                        terminal.agent_name.clone(),
+                        idle_since_ms,
+                    ));
                 }
                 if is_background_completion_transition(change.previous_state, change.state)
                     && (change.previous_agent_label.is_some() || change.agent_label.is_some())
@@ -1898,7 +1914,7 @@ impl AppState {
                     && is_completion_transition(&change))
                 .then_some(self.next_agent_state_change_seq);
             }
-            if let Some((agent_label, agent_name)) = terminal_prompt_meta {
+            if let Some((agent_label, agent_name, idle_since_ms)) = terminal_prompt_meta {
                 if let Some(public_pane_id) = self.workspaces.get(ws_idx).and_then(|ws| {
                     ws.public_pane_number(pane_id)
                         .map(|n| crate::workspace::public_pane_id_for_number(&ws.id, n))
@@ -1909,6 +1925,7 @@ impl AppState {
                         terminal_id.as_str().to_owned(),
                         agent_label,
                         agent_name,
+                        idle_since_ms,
                     );
                 }
             }
@@ -5289,6 +5306,9 @@ mod tests {
         state.handle_app_event(make_state_change(AgentState::Working));
         assert!(state.prompt_log.entries().is_empty());
         state.handle_app_event(make_state_change(AgentState::Idle));
+        let idle_since_ms = state.terminals[&terminal_id]
+            .agent_status_since_unix_ms
+            .expect("idle stamped");
 
         // Owner typing in terminal -> Idle -> Working logs a textless Working entry.
         state
@@ -5307,6 +5327,10 @@ mod tests {
             state.prompt_log.entries()[0].state,
             crate::api::schema::PromptLogState::Working
         );
+        // Its text lookup starts where the agent went idle.
+        let new_entries = state.prompt_log.take_new_terminal_entries();
+        assert_eq!(new_entries.len(), 1);
+        assert_eq!(new_entries[0].after_unix_ms, idle_since_ms);
 
         // Turn completes normally -> Replied.
         state.handle_app_event(make_state_change(AgentState::Idle));

@@ -104,7 +104,7 @@ const FEDERATION_POLL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// generous, and a (malicious or faulty) peer returning a larger line is degraded
 /// rather than allowed to drive unbounded allocation — an OOM — on the polling
 /// home daemon.
-const FEDERATION_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+pub(crate) const FEDERATION_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Upper bound on the randomized backoff added after a failed poll.
 const FEDERATION_POLL_MAX_JITTER: Duration = Duration::from_secs(2);
 /// Total wall-clock bound on a single proxied federation request's response read.
@@ -1687,10 +1687,13 @@ fn handle_principal_connection(
     // or that requires a higher tier than this peer holds, is refused before any
     // dispatch or stream is set up.
     if let Some(peer) = &federation {
-        let permitted = matches!(
-            federation_access(method),
-            FederationAccess::AllowedAt(required) if required <= peer.tier
-        );
+        // `prompt_log.changed` is owner-only at every tier, like the
+        // `prompt_log.*` methods it announces.
+        let permitted = !crate::api::subscriptions::owner_only_subscription(&request.method)
+            && matches!(
+                federation_access(method),
+                FederationAccess::AllowedAt(required) if required <= peer.tier
+            );
         if !permitted {
             warn!(
                 method,
@@ -1779,8 +1782,9 @@ fn handle_principal_connection(
         return result;
     }
 
-    // Owner-only guest RPCs. Federation peers were refused above (the method
-    // table denies every guest.*), and guests never get here.
+    // Owner-only guest RPCs and saved-machine `prompt_log.*` routing.
+    // Federation peers were refused above (the method table denies every
+    // guest.* and prompt_log.*), and guests never get here.
     if let Some(result) = guest_owner::maybe_handle(
         &mut stream,
         &mut request,
@@ -1800,30 +1804,6 @@ fn handle_principal_connection(
 
     // Owner-only `pair.*`, local to this machine, refused as `owner_access.*` is.
     if let Some(result) = pair_keys::maybe_handle(&mut stream, &request, changes_ui) {
-        return result;
-    }
-
-    // Owner-only `prompt_log.*` per-machine routing: when `machine` names a
-    // saved SSH machine alias, forward the call over its bridge (with `machine`
-    // stripped), matching `guest.*`. Without `machine`, dispatch locally.
-    let prompt_log_machine = match &mut request.method {
-        Method::PromptLogList(params) => params.machine.take(),
-        Method::PromptLogMarkRead(params) => params.machine.take(),
-        _ => None,
-    };
-    if let Some(alias) = prompt_log_machine {
-        let response =
-            guest_owner::route_to_saved_machine(&alias, &request, federation_peers, running);
-        let result = write_text_line_allow_disconnect(&mut stream, &response);
-        match &result {
-            Ok(()) => crate::logging::api_request_completed(
-                &request.id,
-                method,
-                api_response_outcome(&response),
-                changes_ui,
-            ),
-            Err(err) => crate::logging::api_request_failed(&request.id, method, &err.to_string()),
-        }
         return result;
     }
 
@@ -5947,6 +5927,37 @@ mod federation_tests {
             fed.api_rx.try_recv().is_err(),
             "a forbidden federated call reached the dispatch path"
         );
+    }
+
+    #[test]
+    fn prompt_log_changed_subscription_is_forbidden_at_every_tier() {
+        for tier in [
+            CapabilityTier::Observe,
+            CapabilityTier::Interact,
+            CapabilityTier::Admin,
+        ] {
+            let mut fed = start_federation(one_peer("peer", tier));
+            let mut stream = raw_hello(fed.addr, "peer");
+            send_request(
+                &mut stream,
+                "sub",
+                Method::EventsSubscribe(crate::api::schema::EventsSubscribeParams {
+                    subscriptions: vec![
+                        crate::api::schema::Subscription::PaneClosed {},
+                        crate::api::schema::Subscription::PromptLogChanged {},
+                    ],
+                    events_v2: false,
+                    local_only: false,
+                }),
+            );
+            let resp = read_json_line(&stream);
+            assert_eq!(resp["error"]["code"], "forbidden", "{tier:?}: {resp}");
+            assert_eq!(resp["id"], "sub");
+            assert!(
+                fed.api_rx.try_recv().is_err(),
+                "{tier:?}: a forbidden subscription reached the dispatch path"
+            );
+        }
     }
 
     #[test]

@@ -20276,6 +20276,13 @@
                   },
                   "type": "array"
                 },
+                "next_before_id": {
+                  "description": "`before_id` for the next (older) page; absent on the last page.\nPages are bounded by entry count and by encoded size.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "open": {
                   "format": "uint32",
                   "minimum": 0,

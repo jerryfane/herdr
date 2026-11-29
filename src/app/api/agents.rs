@@ -437,17 +437,28 @@ impl App {
         // fails the request while nothing has been sent yet.
         let (handoff_tx, handoff_rx) = std::sync::mpsc::channel::<PromptSubmission>();
         let waiter_respond_to = respond_to.clone();
+        let event_tx = self.event_tx.clone();
         let spawned = crate::thread_spawn::spawn_named("herdr-agent-prompt", move || {
-            let Ok((id, agent, completion, outcome)) = handoff_rx.recv() else {
+            let Ok((id, agent, completion, outcome, prompt_log_entry)) = handoff_rx.recv() else {
                 return;
             };
             let result = completion.recv();
             // The completion is the submission's own report: Ok once Enter was
             // written. Anything else drops the handle, which reports failure.
             // Either way the record is resolved before the caller hears back.
-            match (outcome, &result) {
-                (Some(outcome), Ok(Ok(()))) => outcome.delivered(),
+            let delivered = matches!(result, Ok(Ok(())));
+            match (outcome, delivered) {
+                (Some(outcome), true) => outcome.delivered(),
                 (outcome, _) => drop(outcome),
+            }
+            if let Some(entry_id) = prompt_log_entry {
+                let settled = crate::events::AppEvent::PromptLogSubmissionSettled {
+                    entry_id,
+                    delivered,
+                };
+                if event_tx.blocking_send(settled).is_err() {
+                    tracing::debug!("app event channel closed before a prompt log entry settled");
+                }
             }
             let response = match result {
                 Ok(Ok(())) => encode_success(
@@ -476,7 +487,16 @@ impl App {
         }
         match self.submit_agent_prompt(validated, &params) {
             Ok(submission) => {
-                let _ = handoff_tx.send(submission);
+                if let Err(std::sync::mpsc::SendError(submission)) = handoff_tx.send(submission) {
+                    // The waiter is gone: nobody will report this submission.
+                    if let Some(entry_id) = submission.4 {
+                        self.state.prompt_log.settle_chat_prompt(
+                            &entry_id,
+                            false,
+                            crate::app::actions::current_unix_ms(),
+                        );
+                    }
+                }
             }
             Err(response) => {
                 let _ = respond_to.send(response);
@@ -1264,8 +1284,10 @@ impl App {
         // the validated snapshot only covers a pane that vanished meanwhile, so
         // no error is returned once bytes have been queued.
         let agent = self.agent_info(ws_idx, pane_id).unwrap_or(agent);
-        if let Some(guest) = params.guest_prompt.as_ref() {
-            self.state.prompt_log.record_chat_prompt(
+        // The entry stays pending until the waiter reports whether Enter
+        // reached the agent (`AppEvent::PromptLogSubmissionSettled`).
+        let prompt_log_entry = if let Some(guest) = params.guest_prompt.as_ref() {
+            Some(self.state.prompt_log.record_chat_prompt(
                 crate::app::actions::current_unix_ms(),
                 agent.pane_id.clone(),
                 agent.terminal_id.clone(),
@@ -1278,10 +1300,9 @@ impl App {
                 }),
                 &guest.raw_text,
                 agent_was_working,
-            );
-            self.emit_prompt_log_changed_if_needed();
+            ))
         } else if params.input_source == Some(crate::api::schema::InputSource::App) {
-            self.state.prompt_log.record_chat_prompt(
+            Some(self.state.prompt_log.record_chat_prompt(
                 crate::app::actions::current_unix_ms(),
                 agent.pane_id.clone(),
                 agent.terminal_id.clone(),
@@ -1291,10 +1312,11 @@ impl App {
                 None,
                 &params.text,
                 agent_was_working,
-            );
-            self.emit_prompt_log_changed_if_needed();
-        }
-        Ok((id, agent, completion, outcome))
+            ))
+        } else {
+            None
+        };
+        Ok((id, agent, completion, outcome, prompt_log_entry))
     }
 
     pub(super) fn handle_agent_read(
@@ -1529,6 +1551,8 @@ type PromptSubmission = (
     crate::api::schema::AgentInfo,
     std::sync::mpsc::Receiver<std::io::Result<()>>,
     Option<crate::agent_transcript::PromptOutcome>,
+    // The pending prompt log entry this submission settles.
+    Option<String>,
 );
 
 struct ValidatedAgentPrompt {

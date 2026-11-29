@@ -1,6 +1,8 @@
-//! Owner-only `guest.*` RPCs. Federation peers never reach this (the method
-//! table denies every `guest.*`) and guests never reach it (their gate is an
-//! allowlist). A `machine` alias routes the call to that saved SSH machine.
+//! Owner-only `guest.*` RPCs, and saved-machine routing for owner-only
+//! `prompt_log.*`. Federation peers never reach this (the method table denies
+//! every `guest.*` and `prompt_log.*`) and guests never reach it (their gate
+//! is an allowlist). A `machine` alias routes the call to that saved SSH
+//! machine; a `prompt_log.*` call without one goes on to the app dispatch.
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
@@ -31,6 +33,8 @@ pub(super) fn maybe_handle(
         Method::GuestUpdate(params) => params.machine.take(),
         Method::GuestRemoveDevice(params) => params.machine.take(),
         Method::GuestAudit(params) => params.machine.take(),
+        Method::PromptLogList(params) => Some(params.machine.take()?),
+        Method::PromptLogMarkRead(params) => Some(params.machine.take()?),
         _ => return None,
     };
     let method = api_method_name(&request.method);
@@ -53,7 +57,7 @@ pub(super) fn maybe_handle(
 
 /// Forward to a saved SSH machine through its bridge. Explicit TCP peers are
 /// not owner channels, so they are refused.
-pub(super) fn route_to_saved_machine(
+fn route_to_saved_machine(
     alias: &str,
     request: &Request,
     peers: &HashMap<String, PeerRoute>,
@@ -300,9 +304,28 @@ mod tests {
 
     #[test]
     fn prompt_log_machine_routing_forwards_over_saved_ssh_bridge() {
-        use crate::api::schema::PromptLogListParams;
+        use std::os::unix::net::UnixStream;
 
         let running = Arc::new(AtomicBool::new(true));
+        let (api_tx, mut api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (client, server) = UnixStream::pair().unwrap();
+        let mut stream = ApiStream::Local(crate::ipc::LocalStream::from(
+            interprocess::os::unix::uds_local_socket::Stream::from(server),
+        ));
+        let parse = |json: &str| serde_json::from_str::<Request>(json).unwrap();
+
+        // Without `machine` the call is left to the app dispatch.
+        let mut local = parse(r#"{"id":"pl","method":"prompt_log.list","params":{}}"#);
+        assert!(maybe_handle(
+            &mut stream,
+            &mut local,
+            &HashMap::new(),
+            &api_tx,
+            &running,
+            false
+        )
+        .is_none());
+
         let path = std::env::temp_dir().join(format!(
             "herdr-prompt-log-route-{}-{}",
             std::process::id(),
@@ -323,21 +346,21 @@ mod tests {
         });
         let saved = PeerRoute::for_test(ConnectionTarget::SocketPath(path.clone()));
         let peers = HashMap::from([("studio".to_string(), saved)]);
-        let req = Request {
-            id: "pl".into(),
-            method: Method::PromptLogList(PromptLogListParams {
-                include_guests: true,
-                limit: Some(50),
-                before_id: None,
-                machine: None,
-            }),
-        };
-        let response = route_to_saved_machine("studio", &req, &peers, &running);
+        let mut routed = parse(
+            r#"{"id":"pl","method":"prompt_log.list","params":{"include_guests":true,"limit":50,"machine":"studio"}}"#,
+        );
+        maybe_handle(&mut stream, &mut routed, &peers, &api_tx, &running, false)
+            .expect("a machine-routed prompt_log call is handled here")
+            .unwrap();
+
+        let mut response = String::new();
+        BufReader::new(client).read_line(&mut response).unwrap();
         assert!(response.contains(r#""revision":3"#), "{response}");
         let forwarded: serde_json::Value = serde_json::from_str(&remote.join().unwrap()).unwrap();
         assert_eq!(forwarded["method"], "prompt_log.list");
         assert_eq!(forwarded["params"]["include_guests"], true);
         assert!(forwarded["params"].get("machine").is_none(), "{forwarded}");
+        assert!(api_rx.try_recv().is_err(), "nothing reached the local app");
         let _ = std::fs::remove_file(path);
     }
 }

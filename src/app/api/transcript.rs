@@ -36,6 +36,53 @@ pub(crate) struct TranscriptSource {
     pub(crate) other_prompts: Vec<agent_transcript::OtherPrompt>,
 }
 
+/// Why [`TranscriptSource::read_page`] returned no page.
+#[derive(Debug)]
+pub(crate) enum TranscriptReadError {
+    /// The agy agent has not opened a conversation database yet.
+    NoConversation,
+    Read(agent_transcript::TranscriptError),
+}
+
+impl TranscriptSource {
+    /// Read one page of this agent's transcript. Disk I/O: call it on a
+    /// worker thread, never on the main loop.
+    pub(crate) fn read_page(
+        &self,
+        request: &PageRequest,
+    ) -> Result<agent_transcript::Page, TranscriptReadError> {
+        match &self.kind {
+            TranscriptKind::Omp { path } => {
+                agent_transcript::read_page(path, request).map_err(TranscriptReadError::Read)
+            }
+            TranscriptKind::Agy {
+                shell_pid,
+                reported_session_id,
+                reported_session_path,
+                #[cfg(test)]
+                direct_path,
+            } => {
+                #[cfg(test)]
+                let db_path = direct_path.clone().or_else(|| {
+                    agent_transcript::agy::resolve_db_path(
+                        *shell_pid,
+                        reported_session_id.as_deref(),
+                        reported_session_path.as_deref(),
+                    )
+                });
+                #[cfg(not(test))]
+                let db_path = agent_transcript::agy::resolve_db_path(
+                    *shell_pid,
+                    reported_session_id.as_deref(),
+                    reported_session_path.as_deref(),
+                );
+                let path = db_path.ok_or(TranscriptReadError::NoConversation)?;
+                agent_transcript::agy::read_page(&path, request).map_err(TranscriptReadError::Read)
+            }
+        }
+    }
+}
+
 impl App {
     /// The session backing `target` (an agent name or pane id, as `agent.read`
     /// resolves it). Supports omp (reported session JSONL) and agy (live
@@ -195,42 +242,7 @@ fn transcript_response(
         topic: params.topic,
         relay_entries: params.relay_entries,
     };
-    let page = match &source.kind {
-        TranscriptKind::Omp { path } => agent_transcript::read_page(path, &request),
-        TranscriptKind::Agy {
-            shell_pid,
-            reported_session_id,
-            reported_session_path,
-            #[cfg(test)]
-            direct_path,
-        } => {
-            #[cfg(test)]
-            let db_path = direct_path.clone().or_else(|| {
-                agent_transcript::agy::resolve_db_path(
-                    *shell_pid,
-                    reported_session_id.as_deref(),
-                    reported_session_path.as_deref(),
-                )
-            });
-            #[cfg(not(test))]
-            let db_path = agent_transcript::agy::resolve_db_path(
-                *shell_pid,
-                reported_session_id.as_deref(),
-                reported_session_path.as_deref(),
-            );
-            match db_path {
-                Some(path) => agent_transcript::agy::read_page(&path, &request),
-                None => {
-                    return encode_error(
-                        id,
-                        "transcript_unsupported",
-                        "the agent has not opened a conversation database",
-                    );
-                }
-            }
-        }
-    };
-    match page {
+    match source.read_page(&request) {
         Ok(page) => encode_success(
             id,
             ResponseResult::AgentTranscript {
@@ -250,7 +262,12 @@ fn transcript_response(
                 relay_entries: page.relay_entries,
             },
         ),
-        Err(error) => encode_error(id, error.code(), error.message()),
+        Err(TranscriptReadError::NoConversation) => encode_error(
+            id,
+            "transcript_unsupported",
+            "the agent has not opened a conversation database",
+        ),
+        Err(TranscriptReadError::Read(error)) => encode_error(id, error.code(), error.message()),
     }
 }
 

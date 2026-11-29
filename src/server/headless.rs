@@ -586,6 +586,9 @@ impl HeadlessServer {
                 needs_graphics_render = false;
                 crate::render_prof::event("full_render_cause.scheduled_tasks");
             }
+            // The prompt log publishes, expires, saves and looks up text in
+            // one place, after every mutation this tick could make.
+            self.app.sync_prompt_log();
 
             self.poll_pending_alt_screen_reads(now);
             if self.process_deferred_alt_screen_reads() {
