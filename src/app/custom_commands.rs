@@ -761,11 +761,13 @@ mod tests {
         let success: crate::api::schema::SuccessResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(success.result, crate::api::schema::ResponseResult::Ok {});
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !path.exists() && std::time::Instant::now() < deadline {
+        let mut last_read = std::fs::read_to_string(&path);
+        while last_read.as_deref().ok() != Some("invoked") && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
+            last_read = std::fs::read_to_string(&path);
         }
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "invoked");
-        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(last_read.unwrap(), "invoked");
     }
 
     #[test]

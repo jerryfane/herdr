@@ -11,7 +11,8 @@ pub const SESSION_ENV_VAR: &str = "HERDR_SESSION";
 pub const DEFAULT_SESSION_NAME: &str = "default";
 
 const MAX_SESSION_NAME_LEN: usize = 64;
-const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+const STOP_PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 const STOP_WAIT_POLL: Duration = Duration::from_millis(25);
 const MIN_SOCKET_TIMEOUT: Duration = Duration::from_millis(1);
 
@@ -256,22 +257,32 @@ pub fn parse_target_name(name: &str) -> Result<Option<String>, String> {
     normalize_name(name)
 }
 
-pub fn stop_session(name: Option<&str>) -> Result<SessionInfo, String> {
-    stop_session_with_timeout(name, STOP_WAIT_TIMEOUT)
+pub fn validate_stop_timeout_ms(timeout_ms: u64) -> Result<Duration, String> {
+    if timeout_ms == 0 {
+        return Err("invalid value for --timeout: must be at least 1".to_string());
+    }
+    let timeout = Duration::from_millis(timeout_ms);
+    if Instant::now().checked_add(timeout).is_none() {
+        return Err("invalid value for --timeout: duration is out of range".to_string());
+    }
+    Ok(timeout)
 }
 
-pub(crate) fn stop_active_server() -> Result<(), String> {
+pub(crate) fn stop_active_server_with_timeout(timeout: Duration) -> Result<(), String> {
     let socket_path = active_api_socket_path();
     let client_socket_path = crate::server::socket_paths::client_socket_path();
     stop_socket_with_timeout(
         socket_path.clone(),
         vec![socket_path, client_socket_path],
-        STOP_WAIT_TIMEOUT,
+        timeout,
         "server",
     )
 }
 
-fn stop_session_with_timeout(name: Option<&str>, timeout: Duration) -> Result<SessionInfo, String> {
+pub fn stop_session_with_timeout(
+    name: Option<&str>,
+    timeout: Duration,
+) -> Result<SessionInfo, String> {
     let socket_path = api_socket_path_for(name);
     let client_socket_path = client_socket_path_for(name);
     let label = format!("session {}", name.unwrap_or(DEFAULT_SESSION_NAME));
@@ -290,7 +301,28 @@ fn stop_socket_with_timeout(
     timeout: Duration,
     label: &str,
 ) -> Result<(), String> {
-    let deadline = Instant::now() + timeout;
+    stop_socket_with_progress(
+        socket_path,
+        stopped_socket_paths,
+        timeout,
+        STOP_PROGRESS_INTERVAL,
+        label,
+        |message| eprintln!("{message}"),
+    )
+}
+
+fn stop_socket_with_progress(
+    socket_path: PathBuf,
+    stopped_socket_paths: Vec<PathBuf>,
+    timeout: Duration,
+    progress_interval: Duration,
+    label: &str,
+    on_progress: impl FnMut(&str),
+) -> Result<(), String> {
+    let started = Instant::now();
+    let deadline = started
+        .checked_add(timeout)
+        .ok_or_else(|| format!("{label} stop timeout is out of range"))?;
     let request = serde_json::json!({
         "id": "cli:session:stop",
         "method": "server.stop",
@@ -308,16 +340,18 @@ fn stop_socket_with_timeout(
             return Err(error.to_string());
         }
     }
-    if !wait_until_stopped_until(&stopped_socket_paths, deadline) {
-        let reachable = reachable_socket_paths(&stopped_socket_paths);
+    if let Err(reachable) = wait_until_stopped_with_progress(
+        &stopped_socket_paths,
+        started,
+        deadline,
+        progress_interval,
+        label,
+        on_progress,
+    ) {
         return Err(format!(
             "{label} did not stop within {}ms; sockets are still reachable at {}",
             timeout.as_millis(),
-            reachable
-                .iter()
-                .map(|path| path.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
+            format_socket_paths(&reachable)
         ));
     }
     Ok(())
@@ -443,14 +477,47 @@ fn is_running_at(socket_path: &Path) -> bool {
     socket_path.exists() && crate::ipc::connect_local_stream(socket_path).is_ok()
 }
 
-fn wait_until_stopped_until(socket_paths: &[PathBuf], deadline: Instant) -> bool {
-    while Instant::now() < deadline {
-        if socket_paths.iter().all(|path| !is_running_at(path)) {
-            return true;
+fn wait_until_stopped_with_progress(
+    socket_paths: &[PathBuf],
+    started: Instant,
+    deadline: Instant,
+    progress_interval: Duration,
+    label: &str,
+    mut on_progress: impl FnMut(&str),
+) -> Result<(), Vec<PathBuf>> {
+    let mut next_progress = (!progress_interval.is_zero())
+        .then(|| started.checked_add(progress_interval))
+        .flatten();
+    loop {
+        let reachable = reachable_socket_paths(socket_paths);
+        if reachable.is_empty() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(reachable);
+        }
+        if let Some(report_at) = next_progress {
+            if now >= report_at {
+                let elapsed_secs = now.saturating_duration_since(started).as_secs();
+                let remaining_secs = deadline.saturating_duration_since(now).as_secs();
+                on_progress(&format!(
+                    "waiting for {label} to stop ({elapsed_secs}s elapsed, {remaining_secs}s remaining; sockets still reachable: {})",
+                    format_socket_paths(&reachable)
+                ));
+                next_progress = now.checked_add(progress_interval);
+            }
         }
         std::thread::sleep(STOP_WAIT_POLL.min(time_until(deadline)));
     }
-    socket_paths.iter().all(|path| !is_running_at(path))
+}
+
+fn format_socket_paths(socket_paths: &[PathBuf]) -> String {
+    socket_paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn reachable_socket_paths(socket_paths: &[PathBuf]) -> Vec<PathBuf> {
@@ -616,7 +683,88 @@ mod tests {
 
     #[test]
     fn stop_wait_timeout_allows_slow_graceful_shutdown() {
-        assert_eq!(STOP_WAIT_TIMEOUT, Duration::from_secs(15));
+        assert_eq!(STOP_WAIT_TIMEOUT, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn validate_stop_timeout_ms_rejects_zero_and_accepts_positive_values() {
+        assert!(validate_stop_timeout_ms(0).is_err());
+        assert_eq!(
+            validate_stop_timeout_ms(1).unwrap(),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            validate_stop_timeout_ms(120_000).unwrap(),
+            Duration::from_secs(120)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_socket_with_progress_reports_draining_sockets_and_succeeds_when_closed() {
+        let socket_path = unique_test_path("stop-progress");
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let socket_for_thread = socket_path.clone();
+        let handle = std::thread::spawn(move || {
+            let mut stopped_at: Option<Instant> = None;
+            loop {
+                if let Some(at) = stopped_at {
+                    if Instant::now() >= at {
+                        break;
+                    }
+                }
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                        if let Ok(reader_stream) = stream.try_clone() {
+                            let mut request = String::new();
+                            if matches!(
+                                BufReader::new(reader_stream).read_line(&mut request),
+                                Ok(n) if n > 0 && request.contains("server.stop")
+                            ) {
+                                let _ = stream
+                                    .write_all(b"{\"id\":\"cli:session:stop\",\"result\":{}}\n");
+                                let _ = stream.flush();
+                                stopped_at = Some(Instant::now() + Duration::from_millis(90));
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(listener);
+            let _ = std::fs::remove_file(&socket_for_thread);
+        });
+
+        let mut progress = Vec::new();
+        stop_socket_with_progress(
+            socket_path.clone(),
+            vec![socket_path.clone()],
+            Duration::from_secs(2),
+            Duration::from_millis(20),
+            "server",
+            |message| progress.push(message.to_string()),
+        )
+        .expect("server should stop before timeout");
+
+        handle.join().unwrap();
+        assert!(
+            !progress.is_empty(),
+            "slow drain should emit at least one progress update"
+        );
+        assert!(
+            progress.iter().all(|line| {
+                line.contains("waiting for server to stop")
+                    && line.contains(socket_path.to_string_lossy().as_ref())
+            }),
+            "unexpected progress lines: {progress:?}"
+        );
     }
 
     #[test]
@@ -1100,6 +1248,8 @@ mod tests {
             while keep_running_for_thread.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
                         if let Ok(reader_stream) = stream.try_clone() {
                             let mut request = String::new();
                             match BufReader::new(reader_stream).read_line(&mut request) {

@@ -505,27 +505,92 @@ fn session_list(args: &[String]) -> std::io::Result<i32> {
     Ok(0)
 }
 
+const SESSION_STOP_USAGE: &str =
+    "usage: herdr session stop <name> [--json] [--force] [--timeout <MS>]";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionStopOptions {
+    name: String,
+    json: bool,
+    force: bool,
+    timeout: std::time::Duration,
+}
+
+fn parse_session_stop_args(args: &[String]) -> Result<SessionStopOptions, String> {
+    let mut name = None;
+    let mut json = false;
+    let mut force = false;
+    let mut timeout = crate::session::STOP_WAIT_TIMEOUT;
+    let mut options_ended = false;
+    let mut index = 0;
+
+    while index < args.len() {
+        let arg = &args[index];
+        if !options_ended && arg == "--" {
+            options_ended = true;
+            index += 1;
+            continue;
+        }
+        if !options_ended && arg == "--json" {
+            json = true;
+            index += 1;
+            continue;
+        }
+        if !options_ended && arg == "--force" {
+            force = true;
+            index += 1;
+            continue;
+        }
+        if !options_ended && arg == "--timeout" {
+            let Some(value) = args.get(index + 1) else {
+                return Err("missing value for --timeout".to_string());
+            };
+            let timeout_ms = parse_u64_flag("--timeout", value).map_err(|err| err.to_string())?;
+            timeout = crate::session::validate_stop_timeout_ms(timeout_ms)?;
+            index += 2;
+            continue;
+        }
+        if !options_ended {
+            if let Some(value) = arg.strip_prefix("--timeout=") {
+                let timeout_ms =
+                    parse_u64_flag("--timeout", value).map_err(|err| err.to_string())?;
+                timeout = crate::session::validate_stop_timeout_ms(timeout_ms)?;
+                index += 1;
+                continue;
+            }
+        }
+        if name.is_none() {
+            name = Some(arg.clone());
+            index += 1;
+        } else {
+            return Err(SESSION_STOP_USAGE.to_string());
+        }
+    }
+
+    let Some(name) = name else {
+        return Err(SESSION_STOP_USAGE.to_string());
+    };
+    Ok(SessionStopOptions {
+        name,
+        json,
+        force,
+        timeout,
+    })
+}
+
 fn session_stop(args: &[String]) -> std::io::Result<i32> {
-    let options_end = args
-        .iter()
-        .position(|arg| arg == "--")
-        .unwrap_or(args.len());
-    let force = args[..options_end].iter().any(|arg| arg == "--force");
-    let args: Vec<String> = args
-        .iter()
-        .enumerate()
-        .filter(|(index, arg)| *index >= options_end || *arg != "--force")
-        .map(|(_, arg)| arg.clone())
-        .collect();
-    let (name, json) = match parse_session_name_and_json(
-        &args,
-        "usage: herdr session stop <name> [--json] [--force]",
-    ) {
-        Ok(parsed) => parsed,
-        Err(code) => return Ok(code),
+    let options = match parse_session_stop_args(args) {
+        Ok(options) => options,
+        Err(err) => {
+            eprintln!("{err}");
+            if err != SESSION_STOP_USAGE {
+                eprintln!("{SESSION_STOP_USAGE}");
+            }
+            return Ok(2);
+        }
     };
 
-    let target = match crate::session::parse_target_name(&name) {
+    let target = match crate::session::parse_target_name(&options.name) {
         Ok(target) => target,
         Err(message) => {
             print_session_error("invalid_session_name", &message);
@@ -540,14 +605,14 @@ fn session_stop(args: &[String]) -> std::io::Result<i32> {
                 .as_deref()
                 .unwrap_or(crate::session::DEFAULT_SESSION_NAME)
         ),
-        force,
+        options.force,
     ) {
         print_session_error("stop_refused_hosting_server", &message);
         return Ok(1);
     }
-    match crate::session::stop_session(target.as_deref()) {
+    match crate::session::stop_session_with_timeout(target.as_deref(), options.timeout) {
         Ok(session) => {
-            if json {
+            if options.json {
                 _print_json(&serde_json::json!({
                     "stopped": true,
                     "session": session,
@@ -1057,7 +1122,7 @@ fn print_session_help() {
     eprintln!("herdr session commands:");
     eprintln!("  herdr session list [--json]");
     eprintln!("  herdr session attach <name>");
-    eprintln!("  herdr session stop <name> [--json] [--force]");
+    eprintln!("  herdr session stop <name> [--json] [--force] [--timeout <MS>]");
     eprintln!("  herdr session delete <name> [--json]");
     eprintln!("  use 'default' as <name> to target the default session for stop");
     eprintln!("  inside a pane, stop refuses the session hosting it unless --force is given");
@@ -1203,6 +1268,67 @@ mod tests {
             assert_eq!(
                 super::parse_session_name_and_json(&["--".to_string(), name.to_string()], "usage",),
                 Ok((name.to_string(), false))
+            );
+        }
+    }
+
+    #[test]
+    fn session_stop_parser_handles_timeout_force_json_and_option_terminator() {
+        let to_args = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            super::parse_session_stop_args(&to_args(&["work"])).unwrap(),
+            super::SessionStopOptions {
+                name: "work".to_string(),
+                json: false,
+                force: false,
+                timeout: crate::session::STOP_WAIT_TIMEOUT,
+            }
+        );
+        assert_eq!(
+            super::parse_session_stop_args(&to_args(&[
+                "work",
+                "--json",
+                "--force",
+                "--timeout",
+                "90000"
+            ]))
+            .unwrap(),
+            super::SessionStopOptions {
+                name: "work".to_string(),
+                json: true,
+                force: true,
+                timeout: std::time::Duration::from_secs(90),
+            }
+        );
+        assert_eq!(
+            super::parse_session_stop_args(&to_args(&["--timeout=250", "work"])).unwrap(),
+            super::SessionStopOptions {
+                name: "work".to_string(),
+                json: false,
+                force: false,
+                timeout: std::time::Duration::from_millis(250),
+            }
+        );
+        assert_eq!(
+            super::parse_session_stop_args(&to_args(&["--", "--timeout=250"])).unwrap(),
+            super::SessionStopOptions {
+                name: "--timeout=250".to_string(),
+                json: false,
+                force: false,
+                timeout: crate::session::STOP_WAIT_TIMEOUT,
+            }
+        );
+        for invalid in [
+            &[][..],
+            &["work", "--timeout"][..],
+            &["work", "--timeout", "0"][..],
+            &["work", "--timeout=bad"][..],
+            &["work", "extra"][..],
+        ] {
+            assert!(
+                super::parse_session_stop_args(&to_args(invalid)).is_err(),
+                "expected invalid args to fail: {invalid:?}"
             );
         }
     }
