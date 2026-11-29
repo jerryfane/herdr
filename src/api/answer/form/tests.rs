@@ -114,7 +114,7 @@ fn the_screen_check_wants_the_untouched_form() {
         Database\n\
         ❯ ◉ Postgres\n    ○ MySQL\n    ○ Oracle\n    ○ SQLite\n    ○ Other: type your own\n\
         Tools\n    ☑ CI\n    ☐ Terraform\n    ☐ Nix\n    ☐ Other: type your own\n  Submit";
-    assert_eq!(start_state(start, &form), Ok(()));
+    assert_eq!(start_state(start, &form), Ok(0));
     let moved = start.replace("❯ ◉ Postgres\n    ○ MySQL", "  ◉ Postgres\n❯ ○ MySQL");
     assert_eq!(start_state(&moved, &form), Err(NotAtStart::FocusNotFirst));
     let changed = start.replace("☐ Terraform", "☑ Terraform");
@@ -971,7 +971,7 @@ fn wrapped_labels_are_followed() {
         <label><input type="radio" name="p" value="b"> Short</label></form>"#;
     let mut dialog = Dialog::new(html);
     dialog.width = 24;
-    assert_eq!(start_state(&dialog.render(), &dialog.form), Ok(()));
+    assert_eq!(start_state(&dialog.render(), &dialog.form), Ok(0));
     let submitted = answer(
         &mut dialog,
         values(&[
@@ -1103,7 +1103,7 @@ fn the_screen_check_needs_the_whole_label() {
         lines.push("│   ○ Other: type your own │".into());
         lines.join("\n")
     };
-    assert_eq!(start_state(&rows(0), &form), Ok(()));
+    assert_eq!(start_state(&rows(0), &form), Ok(0));
     assert_eq!(start_state(&rows(2), &form), Err(NotAtStart::FocusNotFirst));
 }
 
@@ -1118,7 +1118,7 @@ fn an_option_labelled_other_is_an_ordinary_row() {
     assert!(!choice_other(&form));
     assert_eq!(
         start_state(&screen(&["❯ ◉ A", "  ○ Other: skip", "  Submit"]), &form),
-        Ok(())
+        Ok(0)
     );
 }
 
@@ -1136,7 +1136,7 @@ fn other_can_be_the_first_stop() {
     assert_eq!(stops(&form)[0], Stop::Other { field: 0 });
     // Focused and empty, omp draws a cursor block before the placeholder.
     let start = screen(&["  ○ A", "  ○ B", "❯ ○ Other:  type your own", "  Submit"]);
-    assert_eq!(start_state(&start, &form), Ok(()));
+    assert_eq!(start_state(&start, &form), Ok(0));
     let typed = screen(&["  ○ A", "  ○ B", "❯ ○ Other: x", "  Submit"]);
     assert_eq!(start_state(&typed, &form), Err(NotAtStart::OptionsChanged));
 }
@@ -1622,7 +1622,7 @@ fn a_real_ascii_preset_screen_is_read() {
     let fixture: serde_json::Value = serde_json::from_str(OMP_ASCII).unwrap();
     let form = parse(fixture["html"].as_str().unwrap());
     let start = fixture["start_screen"].as_str().unwrap();
-    assert_eq!(start_state(start, &form), Ok(()), "{start}");
+    assert_eq!(start_state(start, &form), Ok(0), "{start}");
     let focused = fixture["textarea_focused_screen"].as_str().unwrap();
     let field = form
         .fields
@@ -1771,7 +1771,7 @@ fn real_context_pages_read_as_the_focus_off_page() {
             "{size}: {opened}"
         );
         let revealed = fixture["after_up_screen"].as_str().unwrap();
-        assert_eq!(start_state(revealed, &form), Ok(()), "{size}: {revealed}");
+        assert_eq!(start_state(revealed, &form), Ok(0), "{size}: {revealed}");
     }
 }
 
@@ -1915,7 +1915,7 @@ fn a_real_draft_on_a_context_page_is_released_then_revealed() {
         start_state(released, &form),
         Err(NotAtStart::FocusOffPage { page: 1, .. })
     ));
-    assert_eq!(start_state(revealed, &form), Ok(()));
+    assert_eq!(start_state(revealed, &form), Ok(0));
     let mut pane = Screens::new(&[opened, released, revealed]);
     let planned = plan(&form, &BTreeMap::new()).unwrap();
     let _ = drive(&mut pane, &form, &planned);
@@ -1971,4 +1971,1482 @@ fn the_guard_hint_outside_the_footer_is_not_a_draft() {
     assert_eq!(pane.sent.first(), Some(&up), "{:?}", pane.sent);
     assert_ne!(pane.sent.get(1), Some(&up), "{:?}", pane.sent);
     assert!(pane.sent.len() > 1, "{:?}", pane.sent);
+}
+
+// ─── omp 19.2+ folded HTML form simulator & tests ────────────────────────────
+
+const OMP19_OTHER_ROW: isize = -1;
+
+#[derive(Clone, Copy)]
+enum Omp19Enter {
+    Answer,
+    First,
+    Last,
+}
+
+/// Faithful in-memory model + terminal painter of omp 19.2+'s HTML form dialog
+/// (`packages/coding-agent/src/ui/forms/html-form/model.ts` +
+/// `packages/coding-agent/src/ui/styles/forms/html-form.ts` +
+/// `packages/coding-agent/src/ui/styles/panels/common.ts`).
+struct Omp19Dialog {
+    form: ParsedForm,
+    /// `Some(field_idx)` or `None` for the Submit row.
+    active: Option<usize>,
+    /// Highlighted row of the active choice field: option index or `OMP19_OTHER_ROW`.
+    row: isize,
+    checked: Vec<Vec<usize>>,
+    other: Vec<String>,
+    other_cursor: Vec<usize>,
+    other_chosen: Vec<bool>,
+    text: Vec<String>,
+    text_cursor: Vec<usize>,
+    focused: bool,
+    width: usize,
+    terminal_rows: usize,
+    countdown_secs: Option<usize>,
+    redraw_lag: usize,
+    stale: Option<(String, usize)>,
+    wrap_width: usize,
+    keys: Vec<String>,
+    submitted: Option<Vec<(String, Option<FormValue>)>>,
+}
+
+impl Omp19Dialog {
+    fn new(html: &str) -> Self {
+        let form = parse(html);
+        let count = form.fields.len();
+        let mut checked = vec![Vec::new(); count];
+        let mut text = vec![String::new(); count];
+        for (i, field) in form.fields.iter().enumerate() {
+            match &field.kind {
+                FieldKind::Choice(choice) => checked[i] = choice.initial_checked(),
+                FieldKind::Text(input) => text[i] = input.value.clone(),
+            }
+        }
+        let mut dialog = Self {
+            form,
+            active: None,
+            row: 0,
+            checked,
+            other: vec![String::new(); count],
+            other_cursor: vec![0; count],
+            other_chosen: vec![false; count],
+            text,
+            text_cursor: vec![0; count],
+            focused: true,
+            width: 80,
+            terminal_rows: 40,
+            countdown_secs: None,
+            redraw_lag: 0,
+            stale: None,
+            wrap_width: 71,
+            keys: Vec::new(),
+            submitted: None,
+        };
+        let first = (0..dialog.form.fields.len()).find(|&i| dialog.reachable(i));
+        if let Some(first) = first {
+            dialog.enter(first, Omp19Enter::Answer);
+        }
+        dialog
+    }
+
+    fn rows_of_field(&self, index: usize) -> Vec<isize> {
+        let FieldKind::Choice(choice) = &self.form.fields[index].kind else {
+            return Vec::new();
+        };
+        let mut out: Vec<isize> = choice
+            .options
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| !o.disabled)
+            .map(|(i, _)| i as isize)
+            .collect();
+        if choice.other && !choice.is_dropdown() {
+            out.push(OMP19_OTHER_ROW);
+        }
+        out
+    }
+
+    fn reachable(&self, index: usize) -> bool {
+        matches!(self.form.fields[index].kind, FieldKind::Text(_))
+            || !self.rows_of_field(index).is_empty()
+    }
+
+    fn field_from(&self, from: isize, delta: isize) -> Option<usize> {
+        let mut idx = from + delta;
+        while idx >= 0 && (idx as usize) < self.form.fields.len() {
+            if self.reachable(idx as usize) {
+                return Some(idx as usize);
+            }
+            idx += delta;
+        }
+        None
+    }
+
+    fn enter(&mut self, index: usize, at: Omp19Enter) {
+        let mut row = 0isize;
+        if let FieldKind::Choice(choice) = &self.form.fields[index].kind {
+            let rows = self.rows_of_field(index);
+            if choice.is_dropdown() {
+                row = self.checked[index]
+                    .first()
+                    .copied()
+                    .map(|i| i as isize)
+                    .or_else(|| rows.first().copied())
+                    .unwrap_or(0);
+            } else {
+                row = match at {
+                    Omp19Enter::First => *rows.first().unwrap_or(&0),
+                    Omp19Enter::Last => *rows.last().unwrap_or(&0),
+                    Omp19Enter::Answer => {
+                        let has_other = choice.other
+                            && !self.other[index].trim().is_empty()
+                            && (choice.multi || self.checked[index].is_empty());
+                        rows.iter()
+                            .copied()
+                            .find(|&opt| opt >= 0 && self.checked[index].contains(&(opt as usize)))
+                            .unwrap_or_else(|| {
+                                if has_other {
+                                    OMP19_OTHER_ROW
+                                } else {
+                                    *rows.first().unwrap_or(&0)
+                                }
+                            })
+                    }
+                };
+            }
+        }
+        self.active = Some(index);
+        self.row = row;
+    }
+
+    fn next_field(&mut self) {
+        let Some(active) = self.active else {
+            return;
+        };
+        match self.field_from(active as isize, 1) {
+            Some(target) => self.enter(target, Omp19Enter::Answer),
+            None => self.active = None,
+        }
+    }
+
+    fn prev_field(&mut self) {
+        let from = self
+            .active
+            .map_or(self.form.fields.len() as isize, |i| i as isize);
+        match self.field_from(from, -1) {
+            Some(target) => self.enter(target, Omp19Enter::Answer),
+            None => {
+                if let Some(active) = self.active {
+                    self.enter(active, Omp19Enter::Answer);
+                }
+            }
+        }
+    }
+
+    fn move_step(&mut self, delta: isize) {
+        if let Some(active) = self.active {
+            let is_dd = self.form.fields[active]
+                .choice()
+                .is_some_and(Choice::is_dropdown);
+            if !is_dd {
+                let rows = self.rows_of_field(active);
+                if let Some(pos) = rows.iter().position(|&r| r == self.row) {
+                    let next = pos as isize + delta;
+                    if next >= 0 && (next as usize) < rows.len() {
+                        self.row = rows[next as usize];
+                        return;
+                    }
+                }
+            }
+        }
+        let from = self
+            .active
+            .map_or(self.form.fields.len() as isize, |i| i as isize);
+        match self.field_from(from, delta) {
+            Some(target) => self.enter(
+                target,
+                if delta < 0 {
+                    Omp19Enter::Last
+                } else {
+                    Omp19Enter::First
+                },
+            ),
+            None if delta > 0 && self.active.is_some() => self.active = None,
+            None => {}
+        }
+    }
+
+    fn pick(&mut self, field: usize, option: usize) {
+        let FieldKind::Choice(choice) = &self.form.fields[field].kind else {
+            return;
+        };
+        if choice.options.get(option).is_none_or(|o| o.disabled) {
+            return;
+        }
+        if choice.multi {
+            if let Some(pos) = self.checked[field].iter().position(|&o| o == option) {
+                self.checked[field].remove(pos);
+            } else {
+                self.checked[field].push(option);
+                self.checked[field].sort_unstable();
+            }
+        } else {
+            self.checked[field] = vec![option];
+            self.other_chosen[field] = false;
+        }
+    }
+
+    fn value(&self, index: usize) -> Option<FormValue> {
+        match &self.form.fields[index].kind {
+            FieldKind::Text(input) => Some(text_value(input, &self.text[index])),
+            FieldKind::Choice(choice) => choice_value(
+                choice,
+                &self.checked[index],
+                self.other_chosen[index].then_some(self.other[index].as_str()),
+            ),
+        }
+    }
+
+    fn answered(&self, index: usize) -> bool {
+        let value = self.value(index);
+        let non_empty = match &value {
+            None => false,
+            Some(FormValue::Text(t)) => !t.is_empty(),
+            Some(FormValue::List(items)) => !items.is_empty(),
+            Some(FormValue::Number(_)) => true,
+        };
+        non_empty && field_error(&self.form.fields[index], value.as_ref()).is_none()
+    }
+
+    fn progress(&self) -> Option<String> {
+        let named: Vec<usize> = (0..self.form.fields.len())
+            .filter(|&i| !self.form.fields[i].name.is_empty() && self.reachable(i))
+            .collect();
+        if named.len() < 2 {
+            return None;
+        }
+        let done = named.iter().filter(|&&i| self.answered(i)).count();
+        Some(format!("{done} of {} answered", named.len()))
+    }
+
+    fn question(&self, index: usize) -> String {
+        let field = &self.form.fields[index];
+        if !field.label.is_empty() {
+            return one_line(&field.label);
+        }
+        for section in &self.form.sections {
+            let mut caption = String::new();
+            for block in &section.blocks {
+                match block {
+                    Block::Field(i) if *i == index => {
+                        if !caption.is_empty() {
+                            return one_line(&caption);
+                        }
+                        if !section.title.is_empty() {
+                            return one_line(&section.title);
+                        }
+                        return field.name.clone();
+                    }
+                    Block::Text { text, .. } => caption = text.clone(),
+                    _ => caption.clear(),
+                }
+            }
+        }
+        field.name.clone()
+    }
+
+    fn sim_wrap_line(line: &str, width: usize) -> Vec<String> {
+        use unicode_segmentation::UnicodeSegmentation;
+        let all: Vec<(usize, &str, usize)> = line
+            .grapheme_indices(true)
+            .map(|(at, g)| (at, g, cells(g)))
+            .collect();
+        let total: usize = all.iter().map(|(_, _, w)| *w).sum();
+        if total <= width || width == 0 {
+            return vec![line.to_owned()];
+        }
+        let is_ws = |g: &str| g.chars().all(char::is_whitespace);
+        let mut chunks = Vec::new();
+        let mut start = 0;
+        let mut row_width = 0;
+        let mut word_end = 0;
+        let mut i = 0;
+        while i < all.len() {
+            let blank = is_ws(all[i].1);
+            let mut j = i;
+            let mut token_width = 0;
+            while j < all.len() && is_ws(all[j].1) == blank {
+                token_width += all[j].2;
+                j += 1;
+            }
+            let token_start = all[i].0;
+            let token_end = if j < all.len() { all[j].0 } else { line.len() };
+            if blank {
+                if row_width + token_width <= width {
+                    row_width += token_width;
+                } else if j >= all.len() {
+                    chunks.push(line[start..word_end].to_owned());
+                    return chunks;
+                } else {
+                    chunks.push(line[start..word_end].to_owned());
+                    start = token_end;
+                    row_width = 0;
+                    word_end = token_end;
+                }
+            } else if row_width + token_width <= width {
+                row_width += token_width;
+                word_end = token_end;
+            } else if token_width <= width {
+                chunks.push(line[start..word_end].to_owned());
+                start = token_start;
+                row_width = token_width;
+                word_end = token_end;
+            } else {
+                for (k, &(at, g, w)) in all.iter().enumerate().take(j).skip(i) {
+                    if row_width + w > width && row_width > 0 {
+                        let text_end = if k == i { word_end } else { at };
+                        chunks.push(line[start..text_end].to_owned());
+                        start = at;
+                        row_width = 0;
+                    }
+                    row_width += w;
+                    word_end = at + g.len();
+                }
+            }
+            i = j;
+        }
+        chunks.push(line[start..].to_owned());
+        chunks
+    }
+
+    fn textarea_visual_rows(text: &str, wrap_w: usize) -> Vec<(usize, usize, String)> {
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        for line in text.split('\n') {
+            let chunks = Self::sim_wrap_line(line, wrap_w.max(1));
+            let mut pos = 0usize;
+            for chunk in chunks {
+                let start = offset + pos;
+                let text_end = start + chunk.len();
+                out.push((start, text_end, chunk.clone()));
+                pos += chunk.len();
+                while pos < line.len() && line[pos..].starts_with(char::is_whitespace) {
+                    let ch = line[pos..].chars().next().unwrap();
+                    pos += ch.len_utf8();
+                }
+            }
+            offset += line.len() + 1;
+        }
+        out
+    }
+
+    fn caret_row_of(rows: &[(usize, usize, String)], cursor: usize) -> usize {
+        for (i, &(start, text_end, _)) in rows.iter().enumerate() {
+            let next_start = rows.get(i + 1).map_or(usize::MAX, |r| r.0);
+            if cursor >= start && (cursor <= text_end || cursor < next_start) {
+                return i;
+            }
+        }
+        rows.len().saturating_sub(1)
+    }
+
+    fn submit(&mut self) {
+        let data: Vec<Option<FormValue>> =
+            (0..self.form.fields.len()).map(|i| self.value(i)).collect();
+        self.submitted = Some(self.form.submission(&data));
+    }
+
+    fn press(&mut self, key: &str) {
+        self.keys.push(key.to_owned());
+        if !self.focused {
+            return;
+        }
+        if self.redraw_lag > 0 && self.stale.is_none() {
+            self.stale = Some((self.render(), self.redraw_lag));
+        }
+        let Some(active) = self.active else {
+            match key {
+                "enter" => self.submit(),
+                "tab" => self.focused = false,
+                "shift+tab" => self.prev_field(),
+                "up" => self.move_step(-1),
+                _ => {}
+            }
+            return;
+        };
+        if key == "tab" {
+            self.next_field();
+            return;
+        }
+        if key == "shift+tab" {
+            self.prev_field();
+            return;
+        }
+        match self.form.fields[active].kind.clone() {
+            FieldKind::Text(input) => match key {
+                "up" | "down" => {
+                    if input.multiline {
+                        let rows = Self::textarea_visual_rows(&self.text[active], self.wrap_width);
+                        let r = Self::caret_row_of(&rows, self.text_cursor[active]);
+                        let target = r as isize + if key == "up" { -1 } else { 1 };
+                        if target >= 0 && (target as usize) < rows.len() {
+                            self.text_cursor[active] = rows[target as usize].0;
+                            return;
+                        }
+                    }
+                    self.move_step(if key == "up" { -1 } else { 1 });
+                }
+                "ctrl+e" => self.text_cursor[active] = self.text[active].len(),
+                "ctrl+u" => {
+                    let c = self.text_cursor[active].min(self.text[active].len());
+                    self.text[active] = self.text[active][c..].to_owned();
+                    self.text_cursor[active] = 0;
+                }
+                "enter" => self.next_field(),
+                _ => {}
+            },
+            FieldKind::Choice(choice) if choice.is_dropdown() => {
+                let options = self.rows_of_field(active);
+                let chosen = self.checked[active]
+                    .first()
+                    .copied()
+                    .map(|i| i as isize)
+                    .or_else(|| options.first().copied())
+                    .unwrap_or(0);
+                let at = options.iter().position(|&o| o == chosen).unwrap_or(0) as isize;
+                match key {
+                    "left" | "right" => {
+                        let next_pos = (at + if key == "left" { -1 } else { 1 })
+                            .clamp(0, options.len() as isize - 1)
+                            as usize;
+                        let opt = options[next_pos] as usize;
+                        self.pick(active, opt);
+                        self.row = opt as isize;
+                    }
+                    "up" => self.move_step(-1),
+                    "down" => self.move_step(1),
+                    "enter" => self.next_field(),
+                    _ => {}
+                }
+            }
+            FieldKind::Choice(choice) => {
+                if key == "up" || key == "down" {
+                    self.move_step(if key == "up" { -1 } else { 1 });
+                    return;
+                }
+                if self.row == OMP19_OTHER_ROW {
+                    match key {
+                        "ctrl+e" => self.other_cursor[active] = self.other[active].len(),
+                        "ctrl+u" => {
+                            let c = self.other_cursor[active].min(self.other[active].len());
+                            self.other[active] = self.other[active][c..].to_owned();
+                            self.other_cursor[active] = 0;
+                        }
+                        "enter" => {
+                            if !choice.multi && !self.other[active].trim().is_empty() {
+                                self.checked[active].clear();
+                                self.other_chosen[active] = true;
+                            }
+                            self.next_field();
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                match key {
+                    "space" => self.pick(active, self.row as usize),
+                    "enter" => {
+                        if !choice.multi || self.checked[active].is_empty() {
+                            self.pick(active, self.row as usize);
+                        }
+                        self.next_field();
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn paste(&mut self, text: &str) {
+        self.keys.push(format!("text:{text}"));
+        if !self.focused {
+            return;
+        }
+        let Some(active) = self.active else {
+            return;
+        };
+        match &self.form.fields[active].kind {
+            FieldKind::Text(input) => {
+                let flat = if input.multiline {
+                    text.replace("\r\n", "\n").replace('\r', "\n")
+                } else {
+                    text.replace("\r\n", " ").replace(['\r', '\n'], " ")
+                };
+                let c = self.text_cursor[active].min(self.text[active].len());
+                self.text[active].insert_str(c, &flat);
+                self.text_cursor[active] = c + flat.len();
+            }
+            FieldKind::Choice(choice) if !choice.is_dropdown() && self.row == OMP19_OTHER_ROW => {
+                let flat = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+                let c = self.other_cursor[active].min(self.other[active].len());
+                self.other[active].insert_str(c, &flat);
+                self.other_cursor[active] = c + flat.len();
+                let typed = !self.other[active].trim().is_empty();
+                if choice.multi {
+                    self.other_chosen[active] = typed || self.other_chosen[active];
+                } else if typed {
+                    self.checked[active].clear();
+                    self.other_chosen[active] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn truncate_cells(text: &str, max: usize, ellipsis: &str) -> String {
+        if cells(text) <= max {
+            return text.to_owned();
+        }
+        let ell_w = cells(ellipsis);
+        let budget = max.saturating_sub(ell_w);
+        let mut out = String::new();
+        let mut w = 0;
+        for ch in text.chars() {
+            let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if w + cw > budget {
+                break;
+            }
+            out.push(ch);
+            w += cw;
+        }
+        if cells(&out) + ell_w <= max {
+            out.push_str(ellipsis);
+        }
+        out
+    }
+
+    fn pad_cells(text: &str, width: usize) -> String {
+        let cut = Self::truncate_cells(text, width, "");
+        let pad = width.saturating_sub(cells(&cut));
+        format!("{cut}{}", " ".repeat(pad))
+    }
+
+    fn build_column(&self, col_width: usize) -> (Vec<String>, usize, usize) {
+        let mut lines: Vec<String> = Vec::new();
+        let mut focus_start = 0usize;
+        let mut focus_end = 0usize;
+        for (index, field) in self.form.fields.iter().enumerate() {
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            if self.active != Some(index) {
+                // Folded field (`styles/forms/html-form.ts:237-269`)
+                let mark = if self.answered(index) { "✓" } else { "○" };
+                let q =
+                    Self::truncate_cells(&self.question(index), col_width.saturating_sub(2), "…");
+                lines.push(format!("{mark} {q}"));
+                match &field.kind {
+                    FieldKind::Text(input) => {
+                        let shown = if input.input_type == "password" {
+                            "•".repeat(self.text[index].chars().count())
+                        } else {
+                            one_line(&self.text[index])
+                        };
+                        let shown = if shown.is_empty() {
+                            if input.placeholder.is_empty() {
+                                "type your answer".to_owned()
+                            } else {
+                                input.placeholder.clone()
+                            }
+                        } else {
+                            shown
+                        };
+                        lines.push(format!(
+                            "  {}",
+                            Self::truncate_cells(&shown, col_width.saturating_sub(2), "…")
+                        ));
+                    }
+                    FieldKind::Choice(choice) => {
+                        let mut chips: Vec<String> = Vec::new();
+                        for (opt_i, opt) in choice.options.iter().enumerate() {
+                            if opt.disabled && !self.checked[index].contains(&opt_i) {
+                                continue;
+                            }
+                            let label = one_line(&opt.label);
+                            if self.checked[index].contains(&opt_i) {
+                                chips.push(format!(" ✓ {label} "));
+                            } else {
+                                chips.push(format!(" {label} "));
+                            }
+                        }
+                        if choice.other
+                            && self.other_chosen[index]
+                            && !self.other[index].trim().is_empty()
+                        {
+                            chips.push(format!(" ✓ Other: {} ", one_line(&self.other[index])));
+                        }
+                        lines.push(format!(
+                            "  {}",
+                            Self::truncate_cells(
+                                &chips.join(" "),
+                                col_width.saturating_sub(2),
+                                "…"
+                            )
+                        ));
+                    }
+                }
+                continue;
+            }
+            // Open field (`styles/forms/html-form.ts:420-510`)
+            focus_start = lines.len();
+            let pointer = if self.focused { "❯ " } else { "  " };
+            let mut label_text = one_line(&field.label);
+            if field.required {
+                label_text.push_str(" *");
+            }
+            if let FieldKind::Text(input) = &field.kind {
+                if input.input_type == "number" && (input.min.is_some() || input.max.is_some()) {
+                    let range = match (input.min, input.max) {
+                        (Some(lo), Some(hi)) => format!("{lo}–{hi}"),
+                        (Some(lo), None) => format!("≥ {lo}"),
+                        (None, Some(hi)) => format!("≤ {hi}"),
+                        (None, None) => String::new(),
+                    };
+                    label_text.push_str(&format!("  {range}"));
+                }
+            }
+            match &field.kind {
+                FieldKind::Choice(choice) if !choice.is_dropdown() => {
+                    if !field.label.is_empty() {
+                        lines.push(Self::truncate_cells(
+                            &format!("{pointer}{label_text}"),
+                            col_width,
+                            "…",
+                        ));
+                    }
+                    for row in self.rows_of_field(index) {
+                        let selected = self.focused && self.row == row;
+                        if selected {
+                            focus_start = lines.len();
+                        }
+                        let cursor = if selected { "❯ " } else { "  " };
+                        if row == OMP19_OTHER_ROW {
+                            let on =
+                                self.other_chosen[index] && !self.other[index].trim().is_empty();
+                            let glyph = if choice.multi {
+                                if on {
+                                    "☑"
+                                } else {
+                                    "☐"
+                                }
+                            } else if on {
+                                "◉"
+                            } else {
+                                "○"
+                            };
+                            let editing = self.row == OMP19_OTHER_ROW;
+                            let text_shown = if editing {
+                                if self.other[index].is_empty() {
+                                    format!(" {OTHER_PLACEHOLDER}")
+                                } else {
+                                    format!("{} ", self.other[index].replace('\n', " "))
+                                }
+                            } else if self.other[index].is_empty() {
+                                OTHER_PLACEHOLDER.to_owned()
+                            } else {
+                                self.other[index].replace('\n', " ")
+                            };
+                            lines.push(Self::truncate_cells(
+                                &format!("{cursor}{glyph} Other: {text_shown}"),
+                                col_width,
+                                "…",
+                            ));
+                        } else {
+                            let opt_i = row as usize;
+                            let checked = self.checked[index].contains(&opt_i);
+                            let glyph = if choice.multi {
+                                if checked {
+                                    "☑"
+                                } else {
+                                    "☐"
+                                }
+                            } else if checked {
+                                "◉"
+                            } else {
+                                "○"
+                            };
+                            let flat = choice.options[opt_i].label.replace('\n', " ");
+                            lines.push(Self::truncate_cells(
+                                &format!("{cursor}{glyph} {flat}"),
+                                col_width,
+                                "…",
+                            ));
+                        }
+                        if selected {
+                            focus_end = lines.len();
+                        }
+                    }
+                }
+                FieldKind::Choice(choice) => {
+                    lines.push(Self::truncate_cells(
+                        &format!("{pointer}{label_text}"),
+                        col_width,
+                        "…",
+                    ));
+                    let chosen = self.checked[index].first().copied().unwrap_or(0);
+                    let counter = format!("  {}/{}", chosen + 1, choice.options.len());
+                    let room = col_width.saturating_sub(8 + counter.len()).max(1);
+                    let shown =
+                        Self::truncate_cells(&one_line(&choice.options[chosen].label), room, "…");
+                    lines.push(Self::truncate_cells(
+                        &format!("  │ ‹ {shown} ›{counter}"),
+                        col_width,
+                        "…",
+                    ));
+                    focus_end = lines.len();
+                }
+                FieldKind::Text(input) => {
+                    lines.push(Self::truncate_cells(
+                        &format!("{pointer}{label_text}"),
+                        col_width,
+                        "…",
+                    ));
+                    if input.multiline {
+                        let room = col_width.saturating_sub(4).max(1);
+                        let wrap_w = col_width.saturating_sub(5).max(1);
+                        let rows = Self::textarea_visual_rows(&self.text[index], wrap_w);
+                        let caret_r = Self::caret_row_of(&rows, self.text_cursor[index]);
+                        let shown = rows.len().max(4);
+                        for r in 0..shown {
+                            let mut content = rows
+                                .get(r)
+                                .map(|(_, _, part)| part.clone())
+                                .unwrap_or_default();
+                            if self.text[index].is_empty() && r == 0 {
+                                let ph = &input.placeholder;
+                                let ph_w = cells(ph);
+                                if !ph.is_empty() && room >= ph_w + 2 {
+                                    let gap = room - 1 - ph_w;
+                                    content = format!("▏{}{ph}", " ".repeat(gap));
+                                } else {
+                                    content = "▏".to_owned();
+                                }
+                            } else if let Some((_, text_end, _)) = rows.get(r) {
+                                if r == caret_r
+                                    && self.focused
+                                    && self.text_cursor[index] >= *text_end
+                                {
+                                    content.push('▏');
+                                }
+                            }
+                            lines.push(Self::truncate_cells(
+                                &format!("  │ {content}"),
+                                col_width,
+                                "…",
+                            ));
+                            if r == caret_r {
+                                focus_end = lines.len();
+                            }
+                        }
+                    } else {
+                        let raw = if input.input_type == "password" {
+                            "•".repeat(self.text[index].chars().count())
+                        } else {
+                            self.text[index].replace('\n', " ")
+                        };
+                        let shown = if raw.is_empty() {
+                            format!(" {}", input.placeholder)
+                        } else {
+                            format!("{raw} ")
+                        };
+                        lines.push(Self::truncate_cells(
+                            &format!("  │ {shown}"),
+                            col_width,
+                            "…",
+                        ));
+                        focus_end = lines.len();
+                    }
+                }
+            }
+            focus_end = focus_end.max(focus_start + 1);
+        }
+        lines.push(String::new());
+        let submit_focused = self.active.is_none() && self.focused;
+        if self.active.is_none() {
+            focus_start = lines.len();
+        }
+        lines.push(Self::truncate_cells(
+            if submit_focused {
+                "❯ Submit"
+            } else {
+                "  Submit"
+            },
+            col_width,
+            "…",
+        ));
+        if self.active.is_none() {
+            focus_end = lines.len();
+        }
+        (lines, focus_start, focus_end)
+    }
+
+    fn render(&mut self) -> String {
+        let inner = self.width.saturating_sub(4);
+        let limit = ((self.terminal_rows as f64 * 0.7).floor() as usize)
+            .saturating_sub(2)
+            .max(1);
+        let (mut lines, mut focus_start, mut focus_end) = self.build_column(inner);
+        let overflow = lines.len() > limit;
+        let col_w = if overflow {
+            inner.saturating_sub(1)
+        } else {
+            inner
+        };
+        if overflow {
+            let rebuilt = self.build_column(col_w);
+            lines = rebuilt.0;
+            focus_start = rebuilt.1;
+            focus_end = rebuilt.2;
+        }
+        self.wrap_width = col_w.saturating_sub(5).max(1);
+        let rows = lines.len().min(limit);
+        let max_offset = lines.len().saturating_sub(rows);
+        let offset = if focus_end <= rows {
+            0
+        } else if focus_end.saturating_sub(focus_start) <= 1 {
+            focus_start.min(max_offset)
+        } else {
+            focus_end.saturating_sub(rows).min(max_offset)
+        };
+        let scrolls = lines.len() > rows;
+        let thumb = if scrolls {
+            ((rows * rows) / lines.len()).max(1)
+        } else {
+            0
+        };
+        let thumb_at = if scrolls {
+            ((offset as f64 / max_offset.max(1) as f64) * (rows - thumb) as f64).round() as usize
+        } else {
+            0
+        };
+        let mut head = String::from("Ask");
+        if let Some(progress) = self.progress() {
+            head.push_str(&format!(" · {progress}"));
+        }
+        if let Some(secs) = self.countdown_secs {
+            head.push_str(&format!(" ({secs}s)"));
+        }
+        let label = Self::truncate_cells(&format!(" {head} "), inner, "…");
+        let fill = self.width.saturating_sub(3 + cells(&label));
+        let mut out = vec![
+            "❯ earlier transcript prompt".to_owned(),
+            format!("╭─{label}{}╮", "─".repeat(fill)),
+        ];
+        for i in 0..rows {
+            let line = lines.get(offset + i).map_or("", String::as_str);
+            let body = if !scrolls {
+                Self::pad_cells(line, inner)
+            } else {
+                let bar = if i >= thumb_at && i < thumb_at + thumb {
+                    "█"
+                } else {
+                    "│"
+                };
+                format!("{}{bar}", Self::pad_cells(line, inner.saturating_sub(1)))
+            };
+            out.push(format!("│ {body} │"));
+        }
+        out.push(format!("╰{}╯", "─".repeat(self.width.saturating_sub(2))));
+        out.push(if self.focused {
+            "❯ ".to_owned()
+        } else {
+            "❯ half-written composer draft".to_owned()
+        });
+        out.join("\n")
+    }
+}
+
+impl FormPane for Omp19Dialog {
+    fn read_screen(&mut self) -> Result<String, ErrorBody> {
+        if let Some((screen, remaining)) = self.stale.take() {
+            if remaining > 1 {
+                self.stale = Some((screen.clone(), remaining - 1));
+            }
+            return Ok(screen);
+        }
+        Ok(self.render())
+    }
+
+    fn send(&mut self, action: &Action) -> Result<(), ErrorBody> {
+        match action {
+            Action::Keys(keys) => {
+                for key in keys {
+                    self.press(key);
+                }
+            }
+            Action::Text(text) => self.paste(text),
+        }
+        Ok(())
+    }
+
+    fn pause(&mut self) {}
+}
+
+fn answer_omp19(
+    dialog: &mut Omp19Dialog,
+    values: BTreeMap<String, AskFormValue>,
+) -> Result<Vec<(String, Option<FormValue>)>, ErrorBody> {
+    let form = dialog.form.clone();
+    let planned = plan(&form, &values)?;
+    drive(dialog, &form, &planned)?;
+    let submitted = dialog.submitted.clone().expect("drive submitted");
+    assert_eq!(submitted, planned.expected);
+    Ok(submitted)
+}
+
+#[test]
+fn omp19_owner_reproduction_status_and_modal_other() {
+    let html = r#"<form>
+<fieldset><legend>Status</legend>
+<label><input type="radio" name="status" value="approved" checked> Approved</label>
+<label><input type="radio" name="status" value="later"> Later</label>
+</fieldset>
+<fieldset><legend>Modal</legend>
+<label><input type="radio" name="modal" value="now"> I'll add it now</label>
+<label><input type="radio" name="modal" value="later" checked> Later</label>
+</fieldset>
+</form>"#;
+    let mut dialog = Omp19Dialog::new(html);
+    let screen = dialog.render();
+    assert!(screen.contains("Ask · 2 of 2 answered"), "{screen}");
+    assert_eq!(start_state(&screen, &dialog.form), Ok(0));
+    let submitted = answer_omp19(
+        &mut dialog,
+        values(&[
+            ("status", options(&["approved"])),
+            (
+                "modal",
+                AskFormValue {
+                    other: Some("Use a bottom sheet instead".into()),
+                    ..AskFormValue::default()
+                },
+            ),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(value(&submitted, "status"), txt("approved"));
+    assert_eq!(
+        value(&submitted, "modal"),
+        txt("Use a bottom sheet instead")
+    );
+}
+
+#[test]
+fn omp19_field0_opens_on_non_zero_prechecked_option() {
+    let html = r#"<form>
+<fieldset><legend>Release</legend>
+<label><input type="radio" name="release" value="now"> Ship now</label>
+<label><input type="radio" name="release" value="canary"> Canary first</label>
+<label><input type="radio" name="release" value="later" checked> Later (Recommended)</label>
+</fieldset>
+<fieldset><legend>Channel</legend>
+<label><input type="radio" name="channel" value="stable"> Stable</label>
+<label><input type="radio" name="channel" value="beta" checked> Beta</label>
+</fieldset>
+</form>"#;
+    let mut dialog = Omp19Dialog::new(html);
+    let screen = dialog.render();
+    assert_eq!(start_state(&screen, &dialog.form), Ok(2));
+
+    // Moving focus off the pre-checked initial stop is refused without sending keys.
+    dialog.press("up");
+    let moved_screen = dialog.render();
+    assert_eq!(
+        start_state(&moved_screen, &dialog.form),
+        Err(NotAtStart::FocusNotFirst)
+    );
+
+    // Fresh dialog: answer picking option 0 on field 0 and keeping default on field 1.
+    let mut dialog = Omp19Dialog::new(html);
+    let submitted = answer_omp19(&mut dialog, values(&[("release", options(&["now"]))])).unwrap();
+    assert_eq!(value(&submitted, "release"), txt("now"));
+    assert_eq!(value(&submitted, "channel"), txt("beta"));
+    // Must not send an opening `up` that would displace focus off stop 2.
+    assert_ne!(dialog.keys.first().map(String::as_str), Some("up"));
+}
+
+#[test]
+fn omp19_folded_unanswered_fields_and_identical_yes_no_fields() {
+    let html = r#"<form>
+<fieldset><legend>Deploy API?</legend>
+<label><input type="radio" name="api" value="yes"> Yes</label>
+<label><input type="radio" name="api" value="no"> No</label>
+</fieldset>
+<fieldset><legend>Deploy Worker?</legend>
+<label><input type="radio" name="worker" value="yes"> Yes</label>
+<label><input type="radio" name="worker" value="no"> No</label>
+</fieldset>
+<fieldset><legend>Run migrations?</legend>
+<label><input type="radio" name="migrate" value="yes"> Yes</label>
+<label><input type="radio" name="migrate" value="no"> No</label>
+</fieldset>
+</form>"#;
+    let mut dialog = Omp19Dialog::new(html);
+    let screen = dialog.render();
+    assert!(screen.contains("│ ○ Deploy Worker?"), "{screen}");
+    assert!(screen.contains("│ ○ Run migrations?"), "{screen}");
+    assert_eq!(start_state(&screen, &dialog.form), Ok(0));
+
+    let submitted = answer_omp19(
+        &mut dialog,
+        values(&[
+            ("api", options(&["yes"])),
+            ("worker", options(&["no"])),
+            (
+                "migrate",
+                AskFormValue {
+                    other: Some("Only dry-run".into()),
+                    ..AskFormValue::default()
+                },
+            ),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(value(&submitted, "api"), txt("yes"));
+    assert_eq!(value(&submitted, "worker"), txt("no"));
+    assert_eq!(value(&submitted, "migrate"), txt("Only dry-run"));
+}
+
+#[test]
+fn omp19_every_control_type_including_disabled_unlabeled_select_and_textarea() {
+    let html = r#"<form>
+<fieldset><legend>Database</legend>
+<label><input type="radio" name="db" value="x" disabled> Oracle</label>
+<label><input type="radio" name="db" value="pg"> Postgres</label>
+<label><input type="radio" name="db" value="my" checked> MySQL</label>
+</fieldset>
+<label>Tools <select multiple name="tools">
+<option value="ci" selected>CI</option>
+<option value="tf">Terraform</option>
+<option value="nx" disabled>Nix</option>
+<option value="bz">Bazel</option>
+</select></label>
+<select name="region">
+<option value="us" disabled>US</option>
+<option value="eu">EU</option>
+<option value="ap" selected>AP</option>
+</select>
+<label>Very long field label that truncates in a narrow pane <input name="note" value="old" placeholder="enter note"></label>
+<label>Secret <input type="password" name="pw" value="oldpw" placeholder="token"></label>
+<label>Bio <textarea name="bio" rows="2" placeholder="Write bio">Line 1\nLine 2</textarea></label>
+<label>Details <textarea name="details" rows="6" placeholder="Add details">Prefill</textarea></label>
+</form>"#;
+    let mut dialog = Omp19Dialog::new(html);
+    dialog.width = 44;
+    dialog.terminal_rows = 16; // Forces scrollbar (`█`/`│`) AND narrow-pane truncation!
+    dialog.countdown_secs = Some(30);
+    let screen = dialog.render();
+    assert_eq!(start_state(&screen, &dialog.form), Ok(1));
+
+    let submitted = answer_omp19(
+        &mut dialog,
+        values(&[
+            ("db", options(&["pg"])),
+            ("tools", options(&["tf", "bz"])),
+            ("region", options(&["eu"])),
+            ("note", text("fresh note")),
+            ("pw", text("s3cr3t")),
+            ("bio", text("Alpha\nBeta")),
+            ("details", text("One\nTwo\nThree")),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(value(&submitted, "db"), txt("pg"));
+    assert_eq!(
+        value(&submitted, "tools"),
+        Some(FormValue::List(vec!["tf".into(), "bz".into()]))
+    );
+    assert_eq!(value(&submitted, "region"), txt("eu"));
+    assert_eq!(value(&submitted, "note"), txt("fresh note"));
+    assert_eq!(value(&submitted, "pw"), txt("s3cr3t"));
+    assert_eq!(value(&submitted, "bio"), txt("Alpha\nBeta"));
+    assert_eq!(value(&submitted, "details"), txt("One\nTwo\nThree"));
+}
+
+#[test]
+fn omp19_safety_invariants_refuse_modified_or_unfocused_form() {
+    let html = r#"<form>
+<fieldset><legend>Status</legend>
+<label><input type="radio" name="status" value="approved" checked> Approved</label>
+<label><input type="radio" name="status" value="later"> Later</label>
+</fieldset>
+<fieldset><legend>Modal</legend>
+<label><input type="radio" name="modal" value="now"> I'll add it now</label>
+<label><input type="radio" name="modal" value="later"> Later</label>
+</fieldset>
+</form>"#;
+
+    // 1. Composer holds a draft (`focused = false`): refused with NoFocus, zero keys sent.
+    let mut unfocused = Omp19Dialog::new(html);
+    unfocused.focused = false;
+    let screen = unfocused.render();
+    assert_eq!(
+        start_state(&screen, &unfocused.form),
+        Err(NotAtStart::NoFocus)
+    );
+    let form = unfocused.form.clone();
+    let planned = plan(&form, &values(&[("modal", options(&["now"]))])).unwrap();
+    let err = drive(&mut unfocused, &form, &planned).unwrap_err();
+    assert_eq!(err.moved, Some(Moved::NotAtStart(NotAtStart::NoFocus)));
+    assert!(unfocused.keys.is_empty());
+
+    // 2. User already answered folded field 1 and tabbed back to field 0: header shows `2 of 2`.
+    let mut answered_other = Omp19Dialog::new(html);
+    answered_other.press("tab");
+    answered_other.press("space");
+    answered_other.press("shift+tab");
+    answered_other.keys.clear();
+    let screen = answered_other.render();
+    assert!(screen.contains("2 of 2 answered"), "{screen}");
+    assert_eq!(
+        start_state(&screen, &answered_other.form),
+        Err(NotAtStart::OptionsChanged)
+    );
+
+    // 3. User typed into field 0's Other and moved focus back to option 0.
+    let mut typed = Omp19Dialog::new(html);
+    typed.press("down");
+    typed.press("down");
+    typed.paste("custom");
+    typed.press("up");
+    typed.press("up");
+    let screen = typed.render();
+    assert_eq!(
+        start_state(&screen, &typed.form),
+        Err(NotAtStart::OptionsChanged)
+    );
+
+    // 4. User tabbed onto field 1.
+    let mut on_second = Omp19Dialog::new(html);
+    on_second.press("tab");
+    let screen = on_second.render();
+    assert_eq!(
+        start_state(&screen, &on_second.form),
+        Err(NotAtStart::OptionsChanged)
+    );
+}
+
+#[test]
+fn omp19_seeded_property_fuzz_250_forms() {
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn range(&mut self, lo: usize, hi: usize) -> usize {
+            lo + (self.next() as usize % (hi - lo + 1))
+        }
+        fn coin(&mut self) -> bool {
+            self.next() & 1 == 1
+        }
+    }
+
+    let mut rng = Rng(0x0019_0201_FEED_FACE);
+    for case in 0..250 {
+        let field_count = rng.range(1, 5);
+        let mut html = String::from("<form>");
+        let mut target_values: BTreeMap<String, AskFormValue> = BTreeMap::new();
+        let repeated_labels = rng.coin();
+
+        for f in 0..field_count {
+            let name = format!("f{f}");
+            // Textareas cannot be edited when they are field 0 (`plan` refuses them).
+            let kind = if f == 0 {
+                rng.range(0, 4)
+            } else {
+                rng.range(0, 5)
+            };
+            match kind {
+                // Radio group
+                0 => {
+                    let n_opts = rng.range(2, 4);
+                    let disabled_idx = if n_opts >= 3 && rng.coin() {
+                        Some(rng.range(0, n_opts - 1))
+                    } else {
+                        None
+                    };
+                    let enabled: Vec<usize> =
+                        (0..n_opts).filter(|&i| disabled_idx != Some(i)).collect();
+                    let checked_idx = if rng.coin() {
+                        Some(enabled[rng.range(0, enabled.len() - 1)])
+                    } else {
+                        None
+                    };
+                    html.push_str(&format!("<fieldset><legend>Question {f}</legend>"));
+                    for i in 0..n_opts {
+                        let label = if repeated_labels {
+                            format!("Choice {i}")
+                        } else {
+                            format!("F{f} Option {i}")
+                        };
+                        let dis = if disabled_idx == Some(i) {
+                            " disabled"
+                        } else {
+                            ""
+                        };
+                        let chk = if checked_idx == Some(i) {
+                            " checked"
+                        } else {
+                            ""
+                        };
+                        html.push_str(&format!(
+                            r#"<label><input type="radio" name="{name}" value="v{i}"{chk}{dis}> {label}</label>"#
+                        ));
+                    }
+                    html.push_str("</fieldset>");
+                    match rng.range(0, 2) {
+                        0 if checked_idx.is_some() => { /* omit: keep default */ }
+                        1 => {
+                            target_values.insert(
+                                name,
+                                AskFormValue {
+                                    other: Some(format!("custom {case}-{f}")),
+                                    ..AskFormValue::default()
+                                },
+                            );
+                        }
+                        _ => {
+                            let pick = enabled[rng.range(0, enabled.len() - 1)];
+                            target_values.insert(name, options(&[&format!("v{pick}")]));
+                        }
+                    }
+                }
+                // Checkbox group (or labeled <select multiple>)
+                1 => {
+                    let as_select = rng.coin();
+                    let n_opts = rng.range(2, 4);
+                    let disabled_idx = if n_opts >= 3 && rng.coin() {
+                        Some(rng.range(0, n_opts - 1))
+                    } else {
+                        None
+                    };
+                    let enabled: Vec<usize> =
+                        (0..n_opts).filter(|&i| disabled_idx != Some(i)).collect();
+                    if as_select {
+                        html.push_str(&format!(
+                            r#"<label>Multi {f} <select multiple name="{name}">"#
+                        ));
+                        for i in 0..n_opts {
+                            let dis = if disabled_idx == Some(i) {
+                                " disabled"
+                            } else {
+                                ""
+                            };
+                            let sel = if disabled_idx != Some(i) && rng.coin() {
+                                " selected"
+                            } else {
+                                ""
+                            };
+                            html.push_str(&format!(
+                                r#"<option value="m{i}"{sel}{dis}>Item {i}</option>"#
+                            ));
+                        }
+                        html.push_str("</select></label>");
+                    } else {
+                        html.push_str(&format!("<fieldset><legend>Checks {f}</legend>"));
+                        for i in 0..n_opts {
+                            let dis = if disabled_idx == Some(i) {
+                                " disabled"
+                            } else {
+                                ""
+                            };
+                            let chk = if disabled_idx != Some(i) && rng.coin() {
+                                " checked"
+                            } else {
+                                ""
+                            };
+                            html.push_str(&format!(
+                                r#"<label><input type="checkbox" name="{name}" value="m{i}"{chk}{dis}> Check {i}</label>"#
+                            ));
+                        }
+                        html.push_str("</fieldset>");
+                    }
+                    let mut chosen: Vec<String> = enabled
+                        .iter()
+                        .filter(|_| rng.coin())
+                        .map(|&i| format!("m{i}"))
+                        .collect();
+                    let other_val = if !as_select && rng.coin() {
+                        Some(format!("extra-{f}"))
+                    } else {
+                        None
+                    };
+                    if chosen.is_empty() && other_val.is_none() {
+                        chosen.push(format!("m{}", enabled[0]));
+                    }
+                    target_values.insert(
+                        name,
+                        AskFormValue {
+                            options: Some(chosen),
+                            other: other_val,
+                            ..AskFormValue::default()
+                        },
+                    );
+                }
+                // Single <select> dropdown (labeled or unlabeled)
+                2 => {
+                    let unlabeled = rng.coin();
+                    let n_opts = rng.range(2, 5);
+                    let disabled_idx = if n_opts >= 3 && rng.coin() {
+                        Some(rng.range(0, n_opts - 1))
+                    } else {
+                        None
+                    };
+                    let enabled: Vec<usize> =
+                        (0..n_opts).filter(|&i| disabled_idx != Some(i)).collect();
+                    let selected_idx = enabled[rng.range(0, enabled.len() - 1)];
+                    if !unlabeled {
+                        html.push_str(&format!("<label>Select {f} "));
+                    }
+                    html.push_str(&format!(r#"<select name="{name}">"#));
+                    for i in 0..n_opts {
+                        let dis = if disabled_idx == Some(i) {
+                            " disabled"
+                        } else {
+                            ""
+                        };
+                        let sel = if i == selected_idx { " selected" } else { "" };
+                        html.push_str(&format!(
+                            r#"<option value="s{i}"{sel}{dis}>Opt {i}</option>"#
+                        ));
+                    }
+                    html.push_str("</select>");
+                    if !unlabeled {
+                        html.push_str("</label>");
+                    }
+                    let pick = enabled[rng.range(0, enabled.len() - 1)];
+                    target_values.insert(name, options(&[&format!("s{pick}")]));
+                }
+                // Single-line text / password / number
+                3 | 4 => {
+                    let input_type = match rng.range(0, 2) {
+                        0 => "text",
+                        1 => "password",
+                        _ => "number",
+                    };
+                    let prefill = if rng.coin() {
+                        if input_type == "number" {
+                            "12"
+                        } else {
+                            "old"
+                        }
+                    } else {
+                        ""
+                    };
+                    let placeholder = if rng.coin() { "type here" } else { "" };
+                    let label = if rng.coin() {
+                        format!("Field {f} with a longer label for truncation checks")
+                    } else {
+                        format!("Input {f}")
+                    };
+                    html.push_str(&format!(
+                        r#"<label>{label} <input type="{input_type}" name="{name}" value="{prefill}" placeholder="{placeholder}"></label>"#
+                    ));
+                    let new_val = if input_type == "number" {
+                        format!("{}", rng.range(1, 999))
+                    } else if rng.coin() {
+                        String::new()
+                    } else {
+                        format!("val-{case}-{f}")
+                    };
+                    target_values.insert(name, text(&new_val));
+                }
+                // Multi-line <textarea> (only when f > 0)
+                _ => {
+                    let rows_attr = rng.range(2, 6);
+                    let prefill = match rng.range(0, 2) {
+                        0 => "",
+                        1 => "single prefill",
+                        _ => "first line\nsecond line",
+                    };
+                    let placeholder = if rng.coin() { "notes" } else { "" };
+                    html.push_str(&format!(
+                        r#"<label>Area {f} <textarea name="{name}" rows="{rows_attr}" placeholder="{placeholder}">{prefill}</textarea></label>"#
+                    ));
+                    if rng.coin() {
+                        // Edit textarea
+                        let new_text = match rng.range(0, 2) {
+                            0 => String::new(),
+                            1 => format!("line A {case}"),
+                            _ => format!("line 1 {case}\nline 2 {f}"),
+                        };
+                        target_values.insert(name, text(&new_text));
+                    }
+                    // else omit: Target::Keep
+                }
+            }
+        }
+        html.push_str("</form>");
+
+        let mut dialog = Omp19Dialog::new(&html);
+        dialog.width = rng.range(36, 100);
+        dialog.terminal_rows = rng.range(18, 40);
+        if rng.coin() {
+            dialog.countdown_secs = Some(rng.range(5, 60));
+        }
+        dialog.redraw_lag = rng.range(0, 2);
+
+        let screen = dialog.render();
+        let form = dialog.form.clone();
+        let all_stops = stops(&form);
+        let expected_start = match all_stops[0].field() {
+            Some(f0) => {
+                let f0_end = all_stops
+                    .iter()
+                    .take_while(|s| s.field() == Some(f0))
+                    .count();
+                match form.fields[f0].choice() {
+                    Some(choice) if !choice.is_dropdown() => {
+                        let checked = choice.initial_checked();
+                        (0..f0_end)
+                            .find(|&idx| {
+                                matches!(all_stops[idx], Stop::Option { option, .. } if checked.contains(&option))
+                            })
+                            .unwrap_or(0)
+                    }
+                    _ => 0,
+                }
+            }
+            None => 0,
+        };
+        assert_eq!(
+            start_state(&screen, &form),
+            Ok(expected_start),
+            "case {case} start_state failed (width={}, rows={}):\n{html}\n{screen}",
+            dialog.width,
+            dialog.terminal_rows
+        );
+        let planned = plan(&form, &target_values)
+            .unwrap_or_else(|e| panic!("case {case} plan failed: {e:?}\n{html}"));
+        drive(&mut dialog, &form, &planned).unwrap_or_else(|e| {
+            let rendered = dialog.render();
+            panic!(
+                "case {case} drive failed: {e:?}\nwidth={} rows={} lag={}\nhtml={html}\nkeys={:?}\nscreen:\n{rendered}",
+                dialog.width,
+                dialog.terminal_rows,
+                dialog.redraw_lag,
+                dialog.keys,
+            )
+        });
+        assert_eq!(
+            dialog.submitted.as_ref(),
+            Some(&planned.expected),
+            "case {case} submission mismatch\n{html}"
+        );
+    }
 }
