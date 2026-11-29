@@ -569,6 +569,90 @@ fn server_stop_command_shuts_down_running_server() {
 }
 
 #[test]
+fn server_stop_timeout_flag_fails_fast_and_validates_bounds() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let base = unique_test_dir();
+    let runtime_dir = base.join("runtime");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    let socket_path = runtime_dir.join("herdr.sock");
+
+    let invalid = run_cli(&socket_path, &["server", "stop", "--timeout", "0"]);
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr).contains("at least 1"),
+        "stderr: {}",
+        String::from_utf8_lossy(&invalid.stderr)
+    );
+
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let keep_running = Arc::new(AtomicBool::new(true));
+    let keep_running_thread = keep_running.clone();
+    let handle = std::thread::spawn(move || {
+        while keep_running_thread.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                    if let Ok(reader_stream) = stream.try_clone() {
+                        let mut request = String::new();
+                        if matches!(
+                            BufReader::new(reader_stream).read_line(&mut request),
+                            Ok(n) if n > 0 && request.contains("server.stop")
+                        ) {
+                            let _ =
+                                stream.write_all(b"{\"id\":\"cli:session:stop\",\"result\":{}}\n");
+                            let _ = stream.flush();
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let started = Instant::now();
+    let timed_out = run_cli(
+        &socket_path,
+        &["server", "stop", "--force", "--timeout=120"],
+    );
+    let elapsed = started.elapsed();
+
+    keep_running.store(false, Ordering::Relaxed);
+    handle.join().unwrap();
+    cleanup_test_base(&base);
+
+    assert_eq!(timed_out.status.code(), Some(1));
+    assert!(
+        timed_out.stdout.is_empty(),
+        "stdout: {}",
+        String::from_utf8_lossy(&timed_out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&timed_out.stderr);
+    assert!(
+        stderr.contains("server did not stop within 120ms"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(socket_path.to_string_lossy().as_ref()),
+        "stderr: {stderr}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "custom 120ms timeout should fail fast, took {elapsed:?}"
+    );
+}
+
+#[test]
 fn server_stop_then_restart_restores_pane_history() {
     let base = unique_test_dir();
     let config_home = base.join("config");

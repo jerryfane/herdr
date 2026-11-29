@@ -208,7 +208,8 @@ fn server_command() -> Command {
         .subcommand(
             Command::new("stop")
                 .about("Stop the running server")
-                .arg(force_stop_flag()),
+                .arg(force_stop_flag())
+                .arg(stop_timeout_option()),
         )
         .subcommand(Command::new("reload-config").about("Reload config in the running server"))
         .subcommand(
@@ -460,7 +461,8 @@ fn session_command() -> Command {
                 .about("Stop a session")
                 .arg(required("name", "NAME"))
                 .arg(json_flag())
-                .arg(force_stop_flag()),
+                .arg(force_stop_flag())
+                .arg(stop_timeout_option()),
         )
         .subcommand(
             Command::new("delete")
@@ -516,6 +518,11 @@ fn json_flag() -> Arg {
 
 fn force_stop_flag() -> Arg {
     flag("force").help("Stop it even when it hosts the pane this runs in")
+}
+
+fn stop_timeout_option() -> Arg {
+    option("timeout", "MS")
+        .help("Wait up to this many milliseconds for the server to stop (default: 60000)")
 }
 
 fn help_flag() -> Arg {
@@ -941,6 +948,16 @@ mod tests {
             ),
             "pane send-text is missing its next-step hint: {pane_send_text}"
         );
+    }
+
+    #[test]
+    fn spec_includes_stop_timeout_on_server_and_session_stop() {
+        let cmd = super::command();
+        for path in [&["server", "stop"][..], &["session", "stop"][..]] {
+            let stop = command_path(&cmd, path);
+            assert!(has_option(stop, "timeout"), "missing --timeout on {path:?}");
+            assert!(has_option(stop, "force"), "missing --force on {path:?}");
+        }
     }
 
     #[test]

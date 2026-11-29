@@ -1,6 +1,42 @@
+use std::time::Duration;
+
 use super::projection::{self, ParseError};
 use crate::api::schema::server::ServerLiveHandoffProjection;
 use crate::api::schema::{EmptyParams, Method, Request, ServerLiveHandoffParams};
+
+const SERVER_STOP_USAGE: &str = "usage: herdr server stop [--force] [--timeout <MS>]";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ServerStopOptions {
+    force: bool,
+    timeout: Duration,
+}
+
+fn parse_server_stop_args(args: &[String]) -> Result<ServerStopOptions, String> {
+    let expanded = super::expand_equals_args(args, &["--timeout"]);
+    let mut force = false;
+    let mut timeout = crate::session::STOP_WAIT_TIMEOUT;
+    let mut index = 0;
+    while index < expanded.len() {
+        match expanded[index].as_str() {
+            "--force" => {
+                force = true;
+                index += 1;
+            }
+            "--timeout" => {
+                let Some(value) = expanded.get(index + 1) else {
+                    return Err("missing value for --timeout".to_string());
+                };
+                let timeout_ms =
+                    super::parse_u64_flag("--timeout", value).map_err(|err| err.to_string())?;
+                timeout = crate::session::validate_stop_timeout_ms(timeout_ms)?;
+                index += 2;
+            }
+            _ => return Err(SERVER_STOP_USAGE.to_string()),
+        }
+    }
+    Ok(ServerStopOptions { force, timeout })
+}
 
 pub(super) fn run_server_command(args: &[String]) -> std::io::Result<Option<i32>> {
     #[cfg(windows)]
@@ -36,11 +72,13 @@ pub(super) fn run_server_command(args: &[String]) -> std::io::Result<Option<i32>
 }
 
 fn server_stop(args: &[String]) -> std::io::Result<i32> {
-    let force = match args {
-        [] => false,
-        [flag] if flag == "--force" => true,
-        _ => {
-            eprintln!("usage: herdr server stop [--force]");
+    let options = match parse_server_stop_args(args) {
+        Ok(options) => options,
+        Err(err) => {
+            eprintln!("{err}");
+            if err != SERVER_STOP_USAGE {
+                eprintln!("{SERVER_STOP_USAGE}");
+            }
             return Ok(2);
         }
     };
@@ -51,11 +89,11 @@ fn server_stop(args: &[String]) -> std::io::Result<i32> {
 
     let socket_path = crate::session::active_api_socket_path();
     let socket_source = crate::session::active_api_socket_source();
-    if let Err(err) = super::stop_guard::check(&socket_path, &socket_source, force) {
+    if let Err(err) = super::stop_guard::check(&socket_path, &socket_source, options.force) {
         eprintln!("{err}");
         return Ok(1);
     }
-    match crate::session::stop_active_server() {
+    match crate::session::stop_active_server_with_timeout(options.timeout) {
         Ok(()) => Ok(0),
         Err(err) => {
             eprintln!("{err}");
@@ -284,7 +322,7 @@ fn print_server_help() {
     eprintln!("  herdr server                run as headless server");
     #[cfg(windows)]
     eprintln!("  herdr server --allow-unelevated-clients  allow ordinary same-account clients to control an elevated server");
-    eprintln!("  herdr server stop [--force]  stop the running server via the API socket; --force also stops the server hosting this pane");
+    eprintln!("  herdr server stop [--force] [--timeout <MS>]  stop the running server via the API socket; --force also stops the server hosting this pane");
     eprintln!("  herdr server live-handoff   hand off live panes to a new local server");
     eprintln!("  herdr server reload-config  reload config.toml in the running server");
     eprintln!("  herdr server agent-manifests [--json]  show agent detection manifest status");
@@ -414,5 +452,53 @@ mod tests {
         );
         assert_eq!(params.expected_protocol, Some(9));
         assert_eq!(params.expected_version.as_deref(), Some("0.6.2"));
+    }
+
+    #[test]
+    fn server_stop_args_default_to_session_timeout_and_accept_force_and_timeout() {
+        let to_args = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            parse_server_stop_args(&[]).unwrap(),
+            ServerStopOptions {
+                force: false,
+                timeout: crate::session::STOP_WAIT_TIMEOUT,
+            }
+        );
+        assert_eq!(
+            parse_server_stop_args(&to_args(&["--force"])).unwrap(),
+            ServerStopOptions {
+                force: true,
+                timeout: crate::session::STOP_WAIT_TIMEOUT,
+            }
+        );
+        assert_eq!(
+            parse_server_stop_args(&to_args(&["--timeout", "90000"])).unwrap(),
+            ServerStopOptions {
+                force: false,
+                timeout: Duration::from_secs(90),
+            }
+        );
+        assert_eq!(
+            parse_server_stop_args(&to_args(&["--timeout=250", "--force"])).unwrap(),
+            ServerStopOptions {
+                force: true,
+                timeout: Duration::from_millis(250),
+            }
+        );
+        for invalid in [
+            &["--timeout"][..],
+            &["--timeout", "0"][..],
+            &["--timeout=0"][..],
+            &["--timeout", "abc"][..],
+            &["--timeout=-5"][..],
+            &["--unknown"][..],
+            &["extra"][..],
+        ] {
+            assert!(
+                parse_server_stop_args(&to_args(invalid)).is_err(),
+                "expected invalid args to fail: {invalid:?}"
+            );
+        }
     }
 }
