@@ -189,6 +189,104 @@ fn completed_handoff_disables_only_old_server_session_persistence() {
     assert!(server.app.policy.background_updates);
 }
 
+#[cfg(unix)]
+#[test]
+fn live_handoff_saves_the_prompt_log_before_spawning_the_replacement() {
+    let _guard = crate::config::test_config_env_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    struct RestoreEnv([(&'static str, Option<std::ffi::OsString>); 2]);
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            for (key, previous) in &self.0 {
+                match previous {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+    let _env = RestoreEnv(
+        ["XDG_CONFIG_HOME", crate::session::SESSION_ENV_VAR]
+            .map(|key| (key, std::env::var_os(key))),
+    );
+    let config_home = std::env::temp_dir().join(format!(
+        "hpl-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    std::env::set_var("XDG_CONFIG_HOME", &config_home);
+    // A named session keeps off the guest link a failed handoff restarts.
+    std::env::set_var(crate::session::SESSION_ENV_VAR, "ho");
+    // The handoff socket lives in the session data dir a server already has.
+    fs::create_dir_all(crate::session::data_dir()).unwrap();
+
+    let mut server = test_headless_server();
+    server.app.policy.persist_session = true;
+    let now_ms = u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let id = server.app.state.prompt_log.record_chat_prompt(
+        now_ms,
+        "w1:p1".into(),
+        "term-1".into(),
+        None,
+        None,
+        crate::api::schema::PromptLogAuthor::Owner,
+        None,
+        "not saved yet",
+        true,
+    );
+    assert!(server
+        .app
+        .state
+        .prompt_log
+        .settle_chat_prompt(&id, true, now_ms));
+    assert!(server.app.state.prompt_log.is_dirty());
+
+    // The replacement cannot start, so the handoff stops at the spawn: by
+    // then the prompt log a replacement would load is already on disk.
+    let err = server
+        .perform_supervised_live_handoff(
+            crate::api::schema::ServerLiveHandoffParams {
+                import_exe: Some(
+                    config_home
+                        .join("missing-herdr")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                expected_protocol: None,
+                expected_version: None,
+            },
+            crate::server::supervision::Supervision::None,
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("failed to spawn handoff import server"),
+        "{err}"
+    );
+    assert!(!server.app.state.prompt_log.is_dirty());
+    let loaded = crate::persist::prompt_log::load_in(&crate::session::data_dir(), now_ms);
+    assert_eq!(loaded.revision(), server.app.state.prompt_log.revision());
+    assert_eq!(
+        loaded
+            .entries()
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.state),
+        Some(crate::api::schema::PromptLogState::Queued)
+    );
+    let _ = std::fs::remove_dir_all(&config_home);
+}
+
 #[test]
 fn default_headless_size_is_effective_without_clients() {
     let server = test_headless_server();

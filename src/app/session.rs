@@ -197,6 +197,29 @@ impl App {
         self.session_save_deadline = None;
     }
 
+    /// Write the prompt log to disk now, ahead of a live handoff: the
+    /// replacement server loads it from disk while it restores, and this one
+    /// saves nothing once the handoff commits. An in-flight background save
+    /// finishes first, so its older snapshot cannot land after this one.
+    pub(crate) fn save_prompt_log_now(&mut self) {
+        if let Some(thread) = self.session_save_thread.take() {
+            let _ = thread.join();
+        }
+        self.apply_prompt_log_save_status();
+        if !self.policy.persist_session {
+            return;
+        }
+        let Some(prompt_log) = self.capture_prompt_log_save() else {
+            return;
+        };
+        let batch = BackgroundSaveBatch {
+            session: None,
+            prompt_log: Some(prompt_log),
+        };
+        run_save_batch(batch, &self.session_writer);
+        self.apply_prompt_log_save_status();
+    }
+
     pub(crate) fn checkpoint_session_before_pane_exit(&mut self) {
         if !self.policy.persist_session
             || (self.pane_exit_checkpoint_pending && !self.state.session_dirty)
@@ -277,7 +300,8 @@ fn run_session_save_job(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::schema::PromptLogAuthor;
+    use crate::api::schema::{PromptLogAuthor, PromptLogState};
+    use crate::app::AppPolicy;
 
     /// Points config (and so session data) at a fresh temp dir for one test.
     struct ConfigHome {
@@ -315,21 +339,25 @@ mod tests {
         }
     }
 
-    fn persisting_app() -> App {
+    fn app_with_policy(policy: AppPolicy) -> App {
         let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
         App::new(
             &crate::config::Config::default(),
-            crate::app::AppPolicy {
-                persist_session: true,
-                ..crate::app::AppPolicy::TEST
-            },
+            policy,
             None,
             api_rx,
             crate::api::EventHub::default(),
         )
     }
 
-    fn record_and_settle(app: &mut App, terminal_id: &str, now_ms: u64) {
+    fn persisting_app() -> App {
+        app_with_policy(AppPolicy {
+            persist_session: true,
+            ..AppPolicy::TEST
+        })
+    }
+
+    fn record_and_settle(app: &mut App, terminal_id: &str, now_ms: u64) -> String {
         let id = app.state.prompt_log.record_chat_prompt(
             now_ms,
             "w1:p1".into(),
@@ -342,6 +370,41 @@ mod tests {
             false,
         );
         assert!(app.state.prompt_log.settle_chat_prompt(&id, true, now_ms));
+        id
+    }
+
+    /// Save a chat prompt acknowledged while the agent was busy with an
+    /// unlogged turn, as the store holds it when the server stops before that
+    /// turn finishes.
+    fn save_queued_prompt(now_ms: u64) -> String {
+        let mut log = crate::persist::prompt_log::PromptLog::default();
+        let id = log.record_chat_prompt(
+            now_ms,
+            "w1:p1".into(),
+            "term-1".into(),
+            None,
+            None,
+            PromptLogAuthor::Owner,
+            None,
+            "queued",
+            true,
+        );
+        assert!(log.settle_chat_prompt(&id, true, now_ms));
+        crate::persist::prompt_log::save_snapshot_in(
+            &crate::session::data_dir(),
+            &log.dirty_snapshot().expect("dirty"),
+        )
+        .unwrap();
+        id
+    }
+
+    fn prompt_state(app: &App, id: &str) -> Option<PromptLogState> {
+        app.state
+            .prompt_log
+            .entries()
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.state)
     }
 
     fn join_save_thread(app: &mut App) {
@@ -440,6 +503,57 @@ mod tests {
         assert!(!app.state.prompt_log.is_dirty());
         let loaded = crate::persist::prompt_log::load_in(&app.prompt_log_dir, 2_000);
         assert_eq!(loaded.revision(), app.state.prompt_log.revision());
+        drop(home);
+    }
+
+    #[test]
+    fn cold_start_retires_saved_open_prompts_so_the_next_prompt_gets_its_own_reply() {
+        let home = ConfigHome::new("cold-start", None);
+        let now_ms = crate::app::actions::current_unix_ms();
+        let stale = save_queued_prompt(now_ms);
+        let mut app = app_with_policy(AppPolicy {
+            restore_session: true,
+            persist_session: true,
+            ..AppPolicy::TEST
+        });
+
+        // The restarted agent is idle and lost the queued input: the next
+        // prompt runs at once and its completion stores its own reply.
+        let next = record_and_settle(&mut app, "term-1", now_ms + 1_000);
+        assert_eq!(prompt_state(&app, &next), Some(PromptLogState::Working));
+        assert!(app.state.prompt_log.complete_turn(
+            "term-1",
+            crate::terminal::TurnOutcome::Completed,
+            now_ms + 2_000,
+            Some("next done"),
+        ));
+        let entry = app
+            .state
+            .prompt_log
+            .entries()
+            .iter()
+            .find(|entry| entry.id == next)
+            .unwrap();
+        assert_eq!(entry.state, PromptLogState::Replied);
+        assert_eq!(entry.reply.as_deref(), Some("next done"));
+        assert_eq!(prompt_state(&app, &stale), Some(PromptLogState::Gone));
+        drop(home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_handoff_keeps_saved_open_prompts() {
+        let home = ConfigHome::new("handoff", None);
+        let queued = save_queued_prompt(crate::app::actions::current_unix_ms());
+        // Boot like the handoff replacement server: its agents keep running.
+        let handoff = AppPolicy::HANDOFF_REPLACEMENT;
+        let app = app_with_policy(AppPolicy {
+            restore_session: handoff.restore_session,
+            persist_session: handoff.persist_session,
+            ..AppPolicy::TEST
+        });
+        assert_eq!(prompt_state(&app, &queued), Some(PromptLogState::Queued));
+        assert!(!app.state.prompt_log.is_dirty());
         drop(home);
     }
 }

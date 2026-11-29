@@ -112,6 +112,11 @@ impl HeadlessServer {
         self.handoff_in_progress = true;
         self.disconnect_all_clients_for_handoff();
         let _ = reject_pending_client_connections(&self.client_listener);
+        // The replacement loads the prompt log from disk while it restores (the
+        // session itself travels in the manifest), and this server saves
+        // nothing once the handoff commits: write every change now, before the
+        // replacement is spawned.
+        self.app.save_prompt_log_now();
 
         let mut paused_terminal_ids = Vec::new();
         for terminal_id in pane_by_terminal.keys() {

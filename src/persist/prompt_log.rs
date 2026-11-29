@@ -99,9 +99,10 @@ pub struct PromptLog {
     pending: HashSet<String>,
     /// Queued chat entries with no unlogged turn ahead of them: they queued
     /// only behind a logged `working` entry (the agent was idle at submit), or
-    /// were still pending when the turn ahead of them finished. The oldest
-    /// queued entry takes the turn once it is acknowledged, is one of these,
-    /// and nothing on its terminal is `working` (see [`Self::advance_ready`]).
+    /// were queued when the turn ahead of the queue finished
+    /// ([`Self::complete_turn`]). The oldest queued entry takes the turn once
+    /// it is acknowledged, is one of these, and nothing on its terminal is
+    /// `working` (see [`Self::advance_ready`]).
     queued_behind_log: HashSet<String>,
     new_terminal_entries: Vec<NewTerminalEntry>,
     /// When the oldest entry passes [`MAX_AGE_MS`].
@@ -249,7 +250,8 @@ impl PromptLog {
     /// Promote the oldest `queued` entry on `terminal_id` to `working` when
     /// nothing there is `working`, its Enter was acknowledged, and no unlogged
     /// turn is ahead of it (it is in `queued_behind_log`). A pending entry
-    /// keeps its state until its submission result. Returns true if promoted.
+    /// keeps its state until its submission result. The one promotion path for
+    /// settlement and turn completion. Returns true if promoted.
     fn advance_ready(&mut self, terminal_id: &str) -> bool {
         if self.has_working(terminal_id) {
             return false;
@@ -325,13 +327,14 @@ impl PromptLog {
 
     /// Complete the turn the agent just finished on `terminal_id`.
     ///
-    /// The oldest acknowledged `working` entry gets the outcome and reply. Then,
-    /// if no `working` entry remains, the oldest `queued` entry takes the next
-    /// turn. When no logged entry was working (an unlogged turn finished, e.g.
-    /// one typed while a queued chat prompt waited), only the queue advances:
-    /// that turn's reply belongs to no entry. A still-pending queued entry is
-    /// not promoted: nothing runs ahead of the queue any more, so its settle
-    /// (or, if its Enter fails, the next entry's) promotes it.
+    /// The oldest acknowledged `working` entry gets the outcome and reply. If no
+    /// `working` entry remains, nothing runs ahead of the queue any more: every
+    /// `queued` entry is recorded as behind the log only, and the oldest one
+    /// takes the next turn through [`Self::advance_ready`] once its Enter is
+    /// acknowledged (a still-pending one is promoted by its settle or, if its
+    /// Enter fails, by the next entry's). When no logged entry was working (an
+    /// unlogged turn finished, e.g. one typed while a queued chat prompt
+    /// waited), only the queue advances: that turn's reply belongs to no entry.
     /// Returns true if any entry changed.
     pub fn complete_turn(
         &mut self,
@@ -358,25 +361,15 @@ impl PromptLog {
             changed = true;
         }
         if !self.has_working(terminal_id) {
-            if let Some(idx) = self.entries.iter().position(|entry| {
-                entry.terminal_id == terminal_id && entry.state == PromptLogState::Queued
-            }) {
-                if self.pending.contains(&self.entries[idx].id) {
-                    let queued_ids = self.entries[idx..]
-                        .iter()
-                        .filter(|entry| {
-                            entry.terminal_id == terminal_id
-                                && entry.state == PromptLogState::Queued
-                        })
-                        .map(|entry| entry.id.clone());
-                    self.queued_behind_log.extend(queued_ids);
-                } else {
-                    let queued = &mut self.entries[idx];
-                    queued.state = PromptLogState::Working;
-                    self.queued_behind_log.remove(&queued.id);
-                    changed = true;
-                }
-            }
+            self.queued_behind_log.extend(
+                self.entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.terminal_id == terminal_id && entry.state == PromptLogState::Queued
+                    })
+                    .map(|entry| entry.id.clone()),
+            );
+            changed |= self.advance_ready(terminal_id);
         }
         if changed {
             self.bump(completed_unix_ms);
@@ -387,9 +380,21 @@ impl PromptLog {
     /// Mark all open (`working` / `queued`) entries for `terminal_id` as `gone`
     /// when the agent exits or the pane closes. Returns true if any entry changed.
     pub fn mark_terminal_gone(&mut self, terminal_id: &str, now_ms: u64) -> bool {
+        self.mark_open_gone(|entry| entry.terminal_id == terminal_id, now_ms)
+    }
+
+    /// Mark every open (`working` / `queued`) entry as `gone` after a cold
+    /// start: the agents run as new processes, so the turns and queued input
+    /// those entries waited on did not survive. A live handoff keeps them, as
+    /// its agents keep running. Returns true if any entry changed.
+    pub fn mark_open_entries_gone(&mut self, now_ms: u64) -> bool {
+        self.mark_open_gone(|_| true, now_ms)
+    }
+
+    fn mark_open_gone(&mut self, matches: impl Fn(&PromptLogEntry) -> bool, now_ms: u64) -> bool {
         let mut changed = false;
         for entry in &mut self.entries {
-            if entry.terminal_id == terminal_id && entry.state.is_open() {
+            if entry.state.is_open() && matches(entry) {
                 entry.state = PromptLogState::Gone;
                 self.queued_behind_log.remove(&entry.id);
                 changed = true;
@@ -721,6 +726,8 @@ fn write_atomic_owner_only(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Load the prompt log from `dir` leniently. Entries past retention are
 /// dropped and the store comes back dirty, so the next save persists the drop.
+/// Open entries load as saved, for a live handoff whose agents keep running;
+/// a cold start retires them ([`PromptLog::mark_open_entries_gone`]).
 pub fn load_in(dir: &Path, now_ms: u64) -> PromptLog {
     let path = store_path_in(dir);
     let content = match std::fs::read_to_string(&path) {
@@ -1486,6 +1493,61 @@ mod tests {
         assert_eq!(loaded.revision(), log.revision());
         assert_eq!(loaded.entries(), log.entries());
         assert!(!loaded.is_dirty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cold_start_retires_open_entries_so_the_next_prompt_gets_its_own_reply() {
+        let dir = temp_dir("cold-start");
+        let mut log = PromptLog::default();
+        // Saved while one agent was busy with an unlogged turn (so the prompt
+        // queued) and another ran a logged prompt.
+        let stale = chat(&mut log, 1_000, "term-1", PromptLogAuthor::Owner, "q", true);
+        let running = chat(
+            &mut log,
+            1_100,
+            "term-2",
+            PromptLogAuthor::Owner,
+            "w",
+            false,
+        );
+        assert_eq!(state_of(&log, &stale), Some(PromptLogState::Queued));
+        assert_eq!(state_of(&log, &running), Some(PromptLogState::Working));
+        save_snapshot_in(&dir, &log.dirty_snapshot().expect("dirty")).unwrap();
+
+        // A live handoff loads them as saved: its agents keep running.
+        let handed_off = load_in(&dir, 2_000);
+        assert_eq!(state_of(&handed_off, &stale), Some(PromptLogState::Queued));
+        assert_eq!(
+            state_of(&handed_off, &running),
+            Some(PromptLogState::Working)
+        );
+        assert!(!handed_off.is_dirty());
+
+        // A cold start retires them. The restarted agent is idle: the next
+        // prompt runs at once and its completion stores its own reply.
+        let mut log = load_in(&dir, 2_000);
+        let retired = log.mark_open_entries_gone(2_000);
+        let next = chat(
+            &mut log,
+            3_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "n",
+            false,
+        );
+        assert_eq!(state_of(&log, &next), Some(PromptLogState::Working));
+        assert!(log.complete_turn("term-1", TurnOutcome::Completed, 3_100, Some("n done")));
+        let entry = log.entries().iter().find(|entry| entry.id == next).unwrap();
+        assert_eq!(entry.state, PromptLogState::Replied);
+        assert_eq!(entry.reply.as_deref(), Some("n done"));
+        assert!(retired);
+        assert_eq!(state_of(&log, &stale), Some(PromptLogState::Gone));
+        assert_eq!(state_of(&log, &running), Some(PromptLogState::Gone));
+        // A prompt typed in the other agent is logged again.
+        assert!(log
+            .record_terminal_prompt(3_200, "w1:p2".into(), "term-2".into(), None, None, None)
+            .is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

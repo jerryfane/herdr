@@ -589,7 +589,16 @@ impl App {
 
         let prompt_log_dir = crate::session::data_dir();
         let prompt_log = if policy.persist_session {
-            crate::persist::prompt_log::load_in(&prompt_log_dir, actions::current_unix_ms())
+            let now_ms = actions::current_unix_ms();
+            let mut prompt_log = crate::persist::prompt_log::load_in(&prompt_log_dir, now_ms);
+            // A cold start (one that restores the saved session) runs new agent
+            // processes: the turns and queued input of the previous server's
+            // open entries are gone. A live handoff restores from its handoff
+            // snapshot instead and keeps them, as its agents keep running.
+            if policy.restore_session {
+                prompt_log.mark_open_entries_gone(now_ms);
+            }
+            prompt_log
         } else {
             crate::persist::prompt_log::PromptLog::default()
         };
