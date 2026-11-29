@@ -3,10 +3,11 @@
 # managed by herdr; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # HERDR_INTEGRATION_ID=antigravity_cli
-# HERDR_INTEGRATION_VERSION=4
+# HERDR_INTEGRATION_VERSION=5
 
-# Session-only: this hook reports the Antigravity conversation so Herdr can
-# resume the pane. Lifecycle state comes from Herdr's screen detection.
+# Session-only: this hook reports the Antigravity conversation, and the command
+# that resumes it, so Herdr can resume the pane. Lifecycle state comes from
+# Herdr's screen detection.
 
 set -eu
 
@@ -24,11 +25,30 @@ emit_and_exit() {
 command -v python3 >/dev/null 2>&1 || emit_and_exit
 
 python3 -c '
+import ctypes
 import json
 import os
+import re
 import socket
+import struct
+import subprocess
 import sys
 import time
+import unicodedata
+
+# Launch flags that set how the session runs, so a resumed pane runs the same
+# way, for example still without permission prompts. Flags that pick a
+# conversation, a prompt, or print mode are left out.
+KEEP_SWITCHES = {"dangerously-skip-permissions", "sandbox"}
+KEEP_VALUES = {"agent", "effort", "mode", "model"}
+SKIP_VALUES = {
+    "add-dir", "conversation", "i", "input-format", "json-schema", "log-file",
+    "output-format", "p", "print", "print-timeout", "project", "prompt",
+    "prompt-interactive", "r", "resume", "settings",
+}
+SAFE_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+=-]*\Z")
+AGY_NAMES = {"agy", "agy.exe"}
+INTERPRETERS = re.compile(r"(node|bun|deno|python3?|sh|bash|zsh)(\.exe)?\Z")
 
 try:
     payload = json.load(sys.stdin)
@@ -41,6 +61,105 @@ if not isinstance(payload, dict):
 def text(name):
     value = payload.get(name)
     return value if isinstance(value, str) and value else None
+
+def darwin_argv(pid):
+    # sysctl KERN_PROCARGS2: argc, the executable path, padding, then argv.
+    libc = ctypes.CDLL(None, use_errno=True)
+    mib = (ctypes.c_int * 3)(1, 49, pid)
+    size = ctypes.c_size_t(0)
+    if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0:
+        return None
+    buf = ctypes.create_string_buffer(size.value)
+    if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+        return None
+    raw = buf.raw[:size.value]
+    argc = struct.unpack_from("i", raw)[0]
+    rest = raw[4:]
+    start = rest.index(b"\0")
+    while start < len(rest) and rest[start] == 0:
+        start += 1
+    parts = rest[start:].split(b"\0", argc)
+    if argc < 1 or len(parts) <= argc:
+        return None
+    return [arg.decode("utf-8", "replace") for arg in parts[:argc]]
+
+def process_argv(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as handle:
+            raw = handle.read()
+        with open(f"/proc/{pid}/stat", "rb") as handle:
+            stat = handle.read()
+        argv = [arg.decode("utf-8", "replace") for arg in raw.rstrip(b"\0").split(b"\0")]
+        return argv, int(stat[stat.rindex(b")") + 1:].split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    # A joined command line loses argument boundaries, so only an exact argv
+    # counts; without one no flags are carried over.
+    if sys.platform != "darwin":
+        return None, None
+    try:
+        argv = darwin_argv(pid)
+        parent = int(subprocess.run(
+            ["ps", "-o", "ppid=", "-p", str(pid)],
+            capture_output=True, text=True, timeout=2,
+        ).stdout)
+        return argv, parent
+    except Exception:
+        return None, None
+
+def agy_args(argv):
+    if not argv:
+        return None
+    if os.path.basename(argv[0]) in AGY_NAMES:
+        return argv[1:]
+    # agy run as a script, for example `node /path/to/agy`.
+    if len(argv) > 1 and INTERPRETERS.match(os.path.basename(argv[0])) \
+            and os.path.basename(argv[1]) in AGY_NAMES:
+        return argv[2:]
+    return None
+
+# The session flags of the running agy, or None when its argv cannot be found.
+def launch_flags():
+    pid = os.getppid()
+    for _ in range(8):
+        if pid <= 1:
+            return None
+        argv, parent = process_argv(pid)
+        if argv is None:
+            return None
+        args = agy_args(argv)
+        if args is not None:
+            return session_flags(args)
+        if parent is None:
+            return None
+        pid = parent
+    return None
+
+def session_flags(args):
+    # Go flag syntax: one or two dashes, `--name=value` or `--name value`,
+    # and parsing stops at the first argument that is not a flag.
+    kept = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        index += 1
+        if arg in ("-", "--") or not arg.startswith("-"):
+            break
+        name, has_value, value = arg.lstrip("-").partition("=")
+        if name in KEEP_SWITCHES:
+            if not has_value:
+                kept.append("--" + name)
+            elif SAFE_VALUE.match(value):
+                kept.append(f"--{name}={value}")
+        elif name in KEEP_VALUES or name in SKIP_VALUES:
+            if not has_value:
+                if index >= len(args):
+                    break
+                value = args[index]
+                index += 1
+            if name in KEEP_VALUES and SAFE_VALUE.match(value):
+                kept += ["--" + name, value]
+    return kept
 
 session_id = text("conversationId")
 if session_id is None:
@@ -58,6 +177,22 @@ params = {
 transcript_path = text("transcriptPath")
 if transcript_path is not None:
     params["agent_session_path"] = transcript_path
+
+# Without the argv of agy the command is unknown, so it is left out rather than
+# replacing one reported earlier. Herdr rejects the whole report when the
+# command breaks its rules, so a conversation id it cannot carry is left out
+# too; Herdr then uses its built-in command.
+flags = launch_flags()
+resume_argv = None if flags is None else ["agy", *flags, "--conversation", session_id]
+if resume_argv is not None and (
+    len(resume_argv) <= 64
+    and sum(len(arg.encode()) for arg in resume_argv) <= 8192
+    and not any(
+        chr(39) in arg or any(unicodedata.category(ch) == "Cc" for ch in arg)
+        for arg in resume_argv
+    )
+):
+    params["resume_argv"] = resume_argv
 
 request = json.dumps({
     "id": f"herdr:antigravity_cli:{seq}",

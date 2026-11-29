@@ -36,19 +36,29 @@ pub struct ReportedAgentResume {
 }
 
 impl ReportedAgentResume {
-    /// The same command can name different sessions in different directories,
-    /// for example `agent --continue`, so the directory is part of its identity.
+    /// A command that selects a session Herdr can read resumes that session,
+    /// so it shares that session's key with every other restore of it,
+    /// whatever flags it carries. Any other command can name different
+    /// sessions in different directories, for example `agent --continue`, so
+    /// its key is the directory and the command.
     pub fn plan(&self, cwd: &Path) -> AgentResumePlan {
+        let session_key = reported_resume_session(&self.source, &self.agent, &self.argv)
+            .filter(|value| valid_session_id(value))
+            .map(|value| {
+                session_dedupe_key(&self.source, &self.agent, AgentSessionRefKind::Id, value)
+            });
         AgentResumePlan {
             agent: self.agent.clone(),
             argv: self.argv.clone(),
-            dedupe_key: format!(
-                "{}\u{0}{}\u{0}{}\u{0}argv\u{0}{}",
-                self.source,
-                self.agent,
-                cwd.display(),
-                self.argv.join("\u{0}")
-            ),
+            dedupe_key: session_key.unwrap_or_else(|| {
+                format!(
+                    "{}\u{0}{}\u{0}{}\u{0}argv\u{0}{}",
+                    self.source,
+                    self.agent,
+                    cwd.display(),
+                    self.argv.join("\u{0}")
+                )
+            }),
         }
     }
 }
@@ -332,10 +342,73 @@ pub fn plan(source: &str, agent: &str, session_ref: &AgentSessionRef) -> Option<
 }
 
 pub fn dedupe_key(source: &str, agent: &str, session_ref: &AgentSessionRef) -> String {
-    format!(
-        "{source}\u{0}{agent}\u{0}{:?}\u{0}{}",
-        session_ref.kind, session_ref.value
-    )
+    session_dedupe_key(source, agent, session_ref.kind, &session_ref.value)
+}
+
+fn session_dedupe_key(source: &str, agent: &str, kind: AgentSessionRefKind, value: &str) -> String {
+    format!("{source}\u{0}{agent}\u{0}{kind:?}\u{0}{value}")
+}
+
+/// The session a reported resume command selects, when Herdr can read it from
+/// the command.
+fn reported_resume_session<'a>(source: &str, agent: &str, argv: &'a [String]) -> Option<&'a str> {
+    match (source, agent) {
+        ("herdr:antigravity_cli", "agy") => agy_conversation_selector(argv),
+        _ => None,
+    }
+}
+
+/// The launch flags the agy hooks copy into a resume command. Keying is
+/// limited to commands built from these and a conversation selector, so every
+/// command keyed by its conversation is one the hooks produce from a launch
+/// that already ran.
+const AGY_KEPT_SWITCHES: &[&str] = &["dangerously-skip-permissions", "sandbox"];
+const AGY_KEPT_VALUES: &[&str] = &["agent", "effort", "mode", "model"];
+const AGY_SELECTORS: &[&str] = &["conversation", "resume", "r"];
+/// The values Go's `strconv.ParseBool` accepts for `--switch=value`.
+const GO_BOOLS: &[&str] = &[
+    "1", "t", "T", "TRUE", "true", "True", "0", "f", "F", "FALSE", "false", "False",
+];
+
+/// The conversation an `agy` resume command opens: the last `--conversation`,
+/// `--resume` or `-r` wins, as with Go flags. Any other flag, an operand, or
+/// a switch value Go would refuse makes the command unreadable, so it keeps
+/// its own key.
+fn agy_conversation_selector(argv: &[String]) -> Option<&str> {
+    let (command, args) = argv.split_first()?;
+    if command != "agy" && command != "agy.exe" {
+        return None;
+    }
+    let mut args = args.iter();
+    let mut selector = None;
+    while let Some(arg) = args.next() {
+        let flag = arg
+            .strip_prefix("--")
+            .or_else(|| arg.strip_prefix('-'))
+            .filter(|flag| !flag.is_empty() && !flag.starts_with('-'))?;
+        let (name, inline) = match flag.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (flag, None),
+        };
+        if AGY_KEPT_SWITCHES.contains(&name) {
+            if inline.is_some_and(|value| !GO_BOOLS.contains(&value)) {
+                return None;
+            }
+            continue;
+        }
+        let selects = AGY_SELECTORS.contains(&name);
+        if !selects && !AGY_KEPT_VALUES.contains(&name) {
+            return None;
+        }
+        let value = match inline {
+            Some(value) => value,
+            None => args.next()?.as_str(),
+        };
+        if selects {
+            selector = Some(value);
+        }
+    }
+    selector
 }
 
 pub(crate) fn is_official_agent_source(source: &str, agent: &str) -> bool {

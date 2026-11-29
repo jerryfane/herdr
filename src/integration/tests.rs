@@ -5243,8 +5243,313 @@ fn install_antigravity_cli_writes_hook_and_updates_hooks_json() {
     let _ = fs::remove_dir_all(base);
 }
 
+/// A restored pane must run agy the way it was launched, for example still
+/// with `--dangerously-skip-permissions`, so the hook reports a resume command
+/// built from the running agy's own session flags.
+#[cfg(unix)]
 #[test]
-fn antigravity_cli_v3_install_is_outdated_until_reinstalled() {
+fn antigravity_cli_hook_resume_command_keeps_agy_session_flags() {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::process::Command;
+
+    let base = unique_base_without_clearing_env();
+    fs::create_dir_all(&base).unwrap();
+    let hook = base.join(ANTIGRAVITY_CLI_HOOK_INSTALL_NAME);
+    fs::write(&hook, ANTIGRAVITY_CLI_HOOK_ASSET).unwrap();
+    let payload = base.join("payload.json");
+    // agy runs its hooks as child processes, so this stand-in runs the hook as
+    // its child too; the kernel starts it as `sh <dir>/agy <flags>`.
+    let fake_agy = base.join("agy");
+    fs::write(
+        &fake_agy,
+        "#!/bin/sh\nsh \"$HOOK\" session < \"$PAYLOAD\" > /dev/null\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    // macOS temp dirs are too long for a Unix socket path, so reuse the
+    // unique `<pid>-<nanos>` suffix under /tmp.
+    let unique = base.file_name().unwrap().to_string_lossy().into_owned();
+    let socket = PathBuf::from(format!(
+        "/tmp/herdr-agy-{}.sock",
+        unique.trim_start_matches("herdr-integration-install-test-")
+    ));
+    let listener = UnixListener::bind(&socket).unwrap();
+
+    // `launch` is agy's argv after the command name; None runs the hook with no
+    // agy among its ancestors.
+    let report = |launch: Option<&[&str]>, conversation_id: &str| -> Value {
+        fs::write(
+            &payload,
+            json!({ "conversationId": conversation_id }).to_string(),
+        )
+        .unwrap();
+        let mut command = match launch {
+            Some(args) => {
+                let mut command = Command::new(&fake_agy);
+                command.args(args);
+                command
+            }
+            None => {
+                let mut command = Command::new("sh");
+                command
+                    .arg(&hook)
+                    .arg("session")
+                    .stdin(fs::File::open(&payload).unwrap())
+                    .stdout(std::process::Stdio::null());
+                command
+            }
+        };
+        let mut child = command
+            .env("HOOK", &hook)
+            .env("PAYLOAD", &payload)
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w1:p2")
+            .env("HERDR_SOCKET_PATH", &socket)
+            .spawn()
+            .unwrap();
+
+        // Read while the hook runs, as Herdr does: a report larger than the
+        // socket buffer (8 KiB on macOS) blocks the hook until it is read.
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => panic!("the hook did not report the session: {err}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        let mut request = String::new();
+        stream.read_to_string(&mut request).unwrap();
+        assert!(child.wait().unwrap().success());
+        let request: Value = serde_json::from_str(request.trim()).unwrap();
+        assert_eq!(request["method"], "pane.report_agent_session");
+        assert_eq!(request["params"]["agent_session_id"], conversation_id);
+        request
+    };
+
+    // The old conversation, the project and the prompts are not session
+    // flags, even a prompt that looks like a flag; a value Herdr cannot carry
+    // is dropped, and flags after the first non-flag argument are not agy's.
+    let request = report(
+        Some(&[
+            "--dangerously-skip-permissions",
+            "--model",
+            "gemini-x",
+            "--effort=high",
+            "--conversation=old-id",
+            "--project",
+            "p1",
+            "-i",
+            "--sandbox",
+            "--mode",
+            "it's",
+            "first-prompt",
+            "--sandbox",
+        ]),
+        "conv-123",
+    );
+    assert_eq!(
+        request["params"]["resume_argv"],
+        json!([
+            "agy",
+            "--dangerously-skip-permissions",
+            "--model",
+            "gemini-x",
+            "--effort",
+            "high",
+            "--conversation",
+            "conv-123"
+        ])
+    );
+
+    // Without agy's own argv the command is unknown, so none is reported and
+    // an earlier one is kept.
+    let request = report(None, "conv-123");
+    assert!(request["params"].get("resume_argv").is_none());
+
+    assert_agy_resume_boundaries(|flags, conversation_id| {
+        report(Some(flags), conversation_id)["params"]
+            .get("resume_argv")
+            .map(|argv| serde_json::from_value(argv.clone()).unwrap())
+    });
+
+    let _ = fs::remove_file(&socket);
+    let _ = fs::remove_dir_all(base);
+}
+
+/// Both agy hooks carry exactly the commands Herdr's validator accepts, and
+/// still report the session when they leave the command out. `report` runs a
+/// hook under an agy launched with `flags` and returns the reported command.
+fn assert_agy_resume_boundaries(mut report: impl FnMut(&[&str], &str) -> Option<Vec<String>>) {
+    // A command carrying every flag the hook keeps restores the conversation
+    // once, together with Herdr's own restore of it. The flags come from the
+    // hook's own declaration, so a newly kept flag is tested here too.
+    let kept = |declaration: &str| -> Vec<String> {
+        let line = ANTIGRAVITY_CLI_HOOK_ASSET
+            .lines()
+            .find(|line| {
+                line.trim_start()
+                    .trim_start_matches('$')
+                    .replace('_', "")
+                    .to_ascii_lowercase()
+                    .starts_with(declaration)
+            })
+            .unwrap_or_else(|| panic!("the hook declares {declaration}"));
+        let names: Vec<String> = line
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .map(String::from)
+            .collect();
+        assert!(!names.is_empty(), "{line}");
+        names
+    };
+    let mut every_kept_flag: Vec<String> = kept("keepswitches")
+        .into_iter()
+        .map(|name| format!("--{name}"))
+        .collect();
+    for name in kept("keepvalues") {
+        every_kept_flag.extend([format!("--{name}"), format!("{name}-value")]);
+    }
+    let every_kept_flag: Vec<&str> = every_kept_flag.iter().map(String::as_str).collect();
+    let argv = report(&every_kept_flag, "conv-1").expect("the hook reports the command");
+    assert_eq!(argv.len(), every_kept_flag.len() + 3, "{argv:?}");
+    let resume = crate::agent_resume::ReportedAgentResume {
+        source: "herdr:antigravity_cli".into(),
+        agent: "agy".into(),
+        argv,
+    };
+    assert_eq!(
+        resume.plan(Path::new("/project")).dedupe_key,
+        crate::agent_resume::dedupe_key(
+            "herdr:antigravity_cli",
+            "agy",
+            &crate::agent_resume::AgentSessionRef::id("conv-1").unwrap()
+        ),
+        "{:?}",
+        resume.argv
+    );
+
+    let sandboxes = |count: usize| vec!["--sandbox"; count];
+    let long_id = |len: usize| "c".repeat(len);
+    let cases: Vec<(Vec<&str>, String)> = vec![
+        (sandboxes(61), "conv-1".into()),
+        (sandboxes(62), "conv-1".into()),
+        (Vec::new(), long_id(8192 - "agy--conversation".len())),
+        (Vec::new(), long_id(8193 - "agy--conversation".len())),
+        (Vec::new(), "conv-it's".into()),
+        (Vec::new(), "conv\u{7}1".into()),
+        (Vec::new(), "conv\u{85}1".into()),
+    ];
+    let mut accepted = 0;
+    for (flags, conversation_id) in &cases {
+        let expected: Vec<String> = std::iter::once("agy")
+            .chain(flags.iter().copied())
+            .chain(["--conversation", conversation_id.as_str()])
+            .map(String::from)
+            .collect();
+        let reported = report(flags, conversation_id);
+        if crate::agent_resume::validate_resume_argv(&expected).is_ok() {
+            accepted += 1;
+            assert_eq!(reported, Some(expected));
+        } else {
+            assert_eq!(
+                reported,
+                None,
+                "{} flags, id {conversation_id:?}",
+                flags.len()
+            );
+        }
+    }
+    assert_eq!(
+        accepted, 2,
+        "each limit has one accepted and one refused case"
+    );
+}
+
+/// The PowerShell hook finds agy's command line through CIM; a stand-in
+/// `Get-CimInstance` hands it a fixed agy command line.
+#[cfg(windows)]
+#[test]
+fn antigravity_cli_windows_hook_resume_command_follows_the_validator() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let base = unique_base_without_clearing_env();
+    fs::create_dir_all(&base).unwrap();
+    let hook = base.join(ANTIGRAVITY_CLI_HOOK_INSTALL_NAME);
+    fs::write(&hook, ANTIGRAVITY_CLI_HOOK_ASSET).unwrap();
+    let wrapper = base.join("under-agy.ps1");
+    fs::write(
+        &wrapper,
+        "function Get-CimInstance { [pscustomobject]@{ CommandLine = $env:HERDR_TEST_AGY_COMMAND_LINE; ParentProcessId = 0 } }\n& $env:HERDR_TEST_HOOK session\n",
+    )
+    .unwrap();
+    let capture = base.join("args.json");
+    let fake_herdr = base.join("herdr-capture.ps1");
+    fs::write(
+        &fake_herdr,
+        "[System.IO.File]::WriteAllText($env:HERDR_TEST_CAPTURE, (ConvertTo-Json -InputObject @($args) -Compress), [System.Text.UTF8Encoding]::new($false))\n",
+    )
+    .unwrap();
+
+    assert_agy_resume_boundaries(|flags, conversation_id| {
+        let _ = fs::remove_file(&capture);
+        let mut child = Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&wrapper)
+            .env("HERDR_TEST_HOOK", &hook)
+            .env(
+                "HERDR_TEST_AGY_COMMAND_LINE",
+                format!("C:\\tools\\agy.exe {}", flags.join(" ")),
+            )
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w1:p2")
+            .env("HERDR_BIN_PATH", &fake_herdr)
+            .env("HERDR_TEST_CAPTURE", &capture)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                json!({ "conversationId": conversation_id })
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "hook failed: stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let args: Vec<String> =
+            serde_json::from_str(&fs::read_to_string(&capture).unwrap()).unwrap();
+        assert!(args.contains(&"report-agent-session".to_string()));
+        assert!(args.contains(&conversation_id.to_string()));
+        let separator = args.iter().position(|arg| arg == "--")?;
+        Some(args[separator + 1..].to_vec())
+    });
+
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn antigravity_cli_v4_install_is_outdated_until_reinstalled() {
     let _lock = integration_env_lock();
     let base = unique_base();
     let agy_dir = base.join(".gemini").join("config");
@@ -5253,7 +5558,7 @@ fn antigravity_cli_v3_install_is_outdated_until_reinstalled() {
     fs::write(
         hook_dir.join(ANTIGRAVITY_CLI_HOOK_INSTALL_NAME),
         ANTIGRAVITY_CLI_HOOK_ASSET
-            .replace("HERDR_INTEGRATION_VERSION=4", "HERDR_INTEGRATION_VERSION=3"),
+            .replace("HERDR_INTEGRATION_VERSION=5", "HERDR_INTEGRATION_VERSION=4"),
     )
     .unwrap();
     std::env::set_var(ANTIGRAVITY_CLI_CONFIG_DIR_ENV_VAR, &agy_dir);
@@ -5266,8 +5571,8 @@ fn antigravity_cli_v3_install_is_outdated_until_reinstalled() {
     };
     let outdated = status();
     assert_eq!(outdated.state, IntegrationStatusKind::Outdated);
-    assert_eq!(outdated.installed_version, Some(3));
-    assert_eq!(outdated.expected_version, 4);
+    assert_eq!(outdated.installed_version, Some(4));
+    assert_eq!(outdated.expected_version, 5);
 
     install_antigravity_cli().unwrap();
     assert_eq!(status().state, IntegrationStatusKind::Current);

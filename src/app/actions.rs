@@ -4038,6 +4038,48 @@ mod tests {
     }
 
     #[test]
+    fn reported_resume_is_dropped_when_the_agent_moves_to_another_session() {
+        let mut state = app_with_workspaces(&["one"]);
+        let (pane_id, terminal_id) = first_pane_terminal(&state);
+        state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_detected_state(Some(Agent::Antigravity), AgentState::Idle);
+        let report_session = |state: &mut AppState, seq: u64, session: &str| {
+            state.handle_app_event(AppEvent::AgentSessionReported {
+                pane_id,
+                source: "herdr:antigravity_cli".into(),
+                agent_label: "agy".into(),
+                seq: Some(seq),
+                session_ref: Some(crate::agent_resume::AgentSessionRef::id(session).unwrap()),
+                session_path: None,
+                session_cursor: None,
+                process_pid: None,
+                session_start_source: None,
+            });
+        };
+        report_session(&mut state, 1, "session-a");
+        state.handle_app_event(AppEvent::AgentResumeReported {
+            pane_id,
+            source: "herdr:antigravity_cli".into(),
+            agent_label: "agy".into(),
+            seq: Some(1),
+            argv: vec!["agy".into(), "--conversation".into(), "session-a".into()],
+        });
+        assert!(state.terminals[&terminal_id].reported_resume().is_some());
+
+        // A report of the same session without a command keeps it.
+        report_session(&mut state, 2, "session-a");
+        assert!(state.terminals[&terminal_id].reported_resume().is_some());
+
+        state.session_dirty = false;
+        report_session(&mut state, 3, "session-b");
+        assert!(state.terminals[&terminal_id].reported_resume().is_none());
+        assert!(state.session_dirty);
+    }
+
+    #[test]
     fn reported_resume_is_dropped_and_saved_when_another_agent_takes_the_pane() {
         let mut state = app_with_workspaces(&["one"]);
         let (pane_id, terminal_id) = first_pane_terminal(&state);
