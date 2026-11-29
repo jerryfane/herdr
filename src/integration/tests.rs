@@ -5391,19 +5391,36 @@ fn antigravity_cli_hook_resume_command_keeps_agy_session_flags() {
 /// hook under an agy launched with `flags` and returns the reported command.
 fn assert_agy_resume_boundaries(mut report: impl FnMut(&[&str], &str) -> Option<Vec<String>>) {
     // A command carrying every flag the hook keeps restores the conversation
-    // once, together with Herdr's own restore of it.
-    let every_kept_flag = [
-        "--dangerously-skip-permissions",
-        "--sandbox",
-        "--agent",
-        "a",
-        "--effort",
-        "high",
-        "--mode",
-        "m",
-        "--model",
-        "gemini-x",
-    ];
+    // once, together with Herdr's own restore of it. The flags come from the
+    // hook's own declaration, so a newly kept flag is tested here too.
+    let kept = |declaration: &str| -> Vec<String> {
+        let line = ANTIGRAVITY_CLI_HOOK_ASSET
+            .lines()
+            .find(|line| {
+                line.trim_start()
+                    .trim_start_matches('$')
+                    .replace('_', "")
+                    .to_ascii_lowercase()
+                    .starts_with(declaration)
+            })
+            .unwrap_or_else(|| panic!("the hook declares {declaration}"));
+        let names: Vec<String> = line
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .map(String::from)
+            .collect();
+        assert!(!names.is_empty(), "{line}");
+        names
+    };
+    let mut every_kept_flag: Vec<String> = kept("keepswitches")
+        .into_iter()
+        .map(|name| format!("--{name}"))
+        .collect();
+    for name in kept("keepvalues") {
+        every_kept_flag.extend([format!("--{name}"), format!("{name}-value")]);
+    }
+    let every_kept_flag: Vec<&str> = every_kept_flag.iter().map(String::as_str).collect();
     let argv = report(&every_kept_flag, "conv-1").expect("the hook reports the command");
     assert_eq!(argv.len(), every_kept_flag.len() + 3, "{argv:?}");
     let resume = crate::agent_resume::ReportedAgentResume {

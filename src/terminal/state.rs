@@ -1850,24 +1850,39 @@ impl TerminalState {
         crate::agent_resume::AgentSessionRefKind,
         String,
     )> {
-        if let Some(authority) = self.hook_authority.as_ref() {
-            if let Some(session_ref) = authority.session_ref.as_ref() {
-                return Some((
-                    authority.source.clone(),
-                    authority.agent_label.clone(),
-                    session_ref.kind,
-                    session_ref.value.clone(),
-                ));
-            }
-        }
-        self.persisted_agent_session.as_ref().map(|session| {
+        self.current_session().map(|(source, agent, session_ref)| {
             (
-                session.source.clone(),
-                session.agent.clone(),
-                session.session_ref.kind,
-                session.session_ref.value.clone(),
+                source.to_string(),
+                agent.to_string(),
+                session_ref.kind,
+                session_ref.value.clone(),
             )
         })
+    }
+
+    /// The pane's source, agent and session: the hook authority's session
+    /// when it reported one, otherwise the persisted session.
+    fn current_session(&self) -> Option<(&str, &str, &crate::agent_resume::AgentSessionRef)> {
+        self.hook_authority
+            .as_ref()
+            .and_then(|authority| {
+                authority.session_ref.as_ref().map(|session_ref| {
+                    (
+                        authority.source.as_str(),
+                        authority.agent_label.as_str(),
+                        session_ref,
+                    )
+                })
+            })
+            .or_else(|| {
+                self.persisted_agent_session.as_ref().map(|session| {
+                    (
+                        session.source.as_str(),
+                        session.agent.as_str(),
+                        &session.session_ref,
+                    )
+                })
+            })
     }
 
     fn current_session_owner_conflicts(&self, source: &str, agent_label: &str) -> bool {
@@ -2641,8 +2656,8 @@ impl TerminalState {
         let other_session = self
             .reported_resume_session
             .as_ref()
-            .zip(self.current_session_ref())
-            .is_some_and(|(reported, current)| reported != current);
+            .zip(self.current_session())
+            .is_some_and(|(reported, (_, _, current))| reported != current);
         if other_authority || other_process || other_session {
             self.set_reported_resume(None);
         }
@@ -2652,27 +2667,25 @@ impl TerminalState {
         self.set_reported_resume(Some(resume));
     }
 
+    /// Binds the command to the session the pane holds. A command the same
+    /// reporter refreshes while the pane names no session keeps its binding,
+    /// so a later switch to another session still drops it.
     fn set_reported_resume(&mut self, resume: Option<crate::agent_resume::ReportedAgentResume>) {
-        self.reported_resume_session = resume
-            .as_ref()
-            .and_then(|_| self.current_session_ref().cloned());
+        let binding = resume.as_ref().and_then(|new| {
+            self.current_session()
+                .map(|(_, _, session_ref)| session_ref.clone())
+                .or_else(|| {
+                    self.reported_resume
+                        .as_ref()
+                        .filter(|old| old.source == new.source && old.agent == new.agent)
+                        .and(self.reported_resume_session.clone())
+                })
+        });
+        self.reported_resume_session = binding;
         if self.reported_resume != resume {
             self.reported_resume = resume;
             self.reported_resume_revision += 1;
         }
-    }
-
-    /// The session the pane holds, borrowed; see
-    /// `current_session_identity_for_persistence`.
-    fn current_session_ref(&self) -> Option<&crate::agent_resume::AgentSessionRef> {
-        self.hook_authority
-            .as_ref()
-            .and_then(|authority| authority.session_ref.as_ref())
-            .or_else(|| {
-                self.persisted_agent_session
-                    .as_ref()
-                    .map(|session| &session.session_ref)
-            })
     }
 
     fn forget_reported_resume_of(&mut self, source: &str, agent_label: &str) {
@@ -3902,6 +3915,49 @@ mod tests {
                 crate::agent_resume::AgentSessionRef::path(new_session)
             );
         }
+    }
+
+    #[test]
+    fn reported_resume_keeps_its_session_through_reports_that_name_none() {
+        let mut terminal = test_terminal();
+        let report = |terminal: &mut TerminalState, session: Option<&str>, seq| {
+            terminal.set_hook_authority_with_session_ref(
+                "herdr:claude".into(),
+                "claude".into(),
+                AgentState::Working,
+                None,
+                session.and_then(crate::agent_resume::AgentSessionRef::id),
+                Some(seq),
+            )
+        };
+        let resume = |model: &str| -> Vec<String> {
+            ["claude", "--resume", "claude-a", "--model", model]
+                .map(String::from)
+                .to_vec()
+        };
+        report(&mut terminal, Some("claude-a"), 20);
+        assert!(terminal.record_reported_resume("herdr:claude", "claude", Some(20), resume("x")));
+
+        // A state report that names no session keeps the command, and a
+        // refresh then still belongs to the first session.
+        assert!(report(&mut terminal, None, 21).is_some());
+        assert!(terminal.current_session().is_none());
+        terminal.reconcile_reported_resume();
+        assert!(terminal.reported_resume().is_some());
+        assert!(terminal.record_reported_resume("herdr:claude", "claude", Some(21), resume("y")));
+
+        // Moving to another session drops it.
+        assert!(terminal
+            .set_agent_session_ref_for_session_start(
+                "herdr:claude".into(),
+                "claude".into(),
+                crate::agent_resume::AgentSessionRef::id("claude-b"),
+                Some(22),
+                Some("clear".into()),
+            )
+            .is_some());
+        terminal.reconcile_reported_resume();
+        assert!(terminal.reported_resume().is_none());
     }
 
     #[test]
