@@ -9,7 +9,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
 use rusqlite::{Connection, OpenFlags};
@@ -17,9 +18,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::api::schema::{
-    AskFormStatus, PendingAsk, TranscriptEntry, TranscriptModel, TranscriptNoteSource,
-    TranscriptPlanItem, TranscriptStepStatus, TranscriptTaskStatus, TranscriptTurnStatus,
-    TranscriptWorking,
+    AskForm, AskFormAnswer, AskFormField, AskFormFieldKind, AskFormOption, AskFormStatus,
+    AskQuestion, PendingAsk, TranscriptEntry, TranscriptModel, TranscriptNoteSource,
+    TranscriptPlanItem, TranscriptStepStatus, TranscriptSubagent, TranscriptSubagentStatus,
+    TranscriptTaskStatus, TranscriptTurnStatus, TranscriptWorking,
 };
 
 use super::normalize::{self, DETAIL_MAX_CHARS, NOTE_BODY_MAX_CHARS};
@@ -42,6 +44,16 @@ const STATUS_ERROR: i64 = 7;
 const STATUS_GENERATING: i64 = 8;
 
 const CURSOR_VERSION: &str = "agy1";
+
+/// Subagents one page lists at most (matches omp `subagents.rs`).
+const MAX_SUBAGENTS: usize = 20;
+/// Bounded child `.db` inspection cache size.
+const CACHED_CHILD_DBS: usize = 256;
+/// Server restart notice emitted by `agy` when prior subagents were stopped.
+const SERVER_RESTART_NOTICE: &str =
+    "All your subagents and background tasks have been stopped due to server restart.";
+/// Value `agy` records when a question is skipped with Esc.
+pub(crate) const AGY_USER_SKIPPED: &str = "User Skipped";
 
 const AGY_DETAIL_KEYS: &[&str] = &[
     "CommandLine",
@@ -501,7 +513,8 @@ enum StepPayload {
         kv_args: Vec<(String, String)>,
         ui_verb: Option<String>,
         error_message: Option<String>,
-        ask_answer: Option<Vec<String>>,
+        ask_answer: Option<Vec<(usize, String)>>,
+        spawned_subagent_id: Option<String>,
     },
     Ephemeral {
         tag: String,
@@ -683,7 +696,9 @@ fn decode_step_row(
             let mut kv_args = Vec::new();
             let mut ui_verb = None;
             let mut ask_answer = None;
+            let mut spawned_subagent_id = None;
             let is_ask = meta.tool_name.as_deref() == Some("ask_question");
+            let is_invoke_subagent = meta.tool_name.as_deref() == Some("invoke_subagent");
             if let Some(g_fields) = pb_bytes(&payload_fields, 140).and_then(decode_pb) {
                 for field in &g_fields {
                     if field.num == 1 {
@@ -699,7 +714,11 @@ fn decode_step_row(
                             if let Some(res) = decode_pb(b) {
                                 if is_ask {
                                     if let Some(text) = pb_str(&res, 1) {
-                                        ask_answer = parse_agy_ask_answers(text);
+                                        ask_answer = parse_agy_ask_answers_numbered(text);
+                                    }
+                                } else if is_invoke_subagent {
+                                    if let Some(text) = pb_str(&res, 1) {
+                                        spawned_subagent_id = extract_spawned_subagent_id(text);
                                     }
                                 }
                                 if let Some(ui) = pb_bytes(&res, 3).and_then(decode_pb) {
@@ -723,6 +742,7 @@ fn decode_step_row(
                 ui_verb,
                 error_message,
                 ask_answer,
+                spawned_subagent_id,
             }
         }
         STEP_TYPE_EPHEMERAL => {
@@ -834,11 +854,34 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
     if request.topic.is_some() {
         return Err(TranscriptError::TopicNotFound);
     }
-    if request.subagent.is_some() {
-        return Err(TranscriptError::SubagentNotFound);
-    }
 
     let limit = request.limit.unwrap_or(DEFAULT_TURNS).clamp(1, MAX_TURNS) as usize;
+    if let Some(sub_id) = request.subagent.as_deref() {
+        if !is_valid_subagent_id(sub_id) || !path.exists() {
+            return Err(TranscriptError::SubagentNotFound);
+        }
+        let (parent_session_id, parent_steps, _) = load_conversation(path)?;
+        if sub_id == parent_session_id || !has_spawned_subagent(&parent_steps, sub_id) {
+            return Err(TranscriptError::SubagentNotFound);
+        }
+        let child_path = child_db_path(path, sub_id).ok_or(TranscriptError::SubagentNotFound)?;
+        let child_request = PageRequest {
+            subagent: None,
+            other_prompts: Vec::new(),
+            ..request.clone()
+        };
+        let (child_session_id, child_steps, child_model) = load_conversation(&child_path)?;
+        let mut page = page_steps_with_db(
+            &child_session_id,
+            &child_steps,
+            &child_request,
+            limit,
+            Some(&child_path),
+        )?;
+        page.model = child_model;
+        return Ok(page);
+    }
+
     if !path.exists() {
         if path.parent().is_some_and(Path::is_dir) {
             return empty_page(path, request);
@@ -850,9 +893,44 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
     }
 
     let (session_id, steps, model) = load_conversation(path)?;
-    let mut page = page_steps(&session_id, &steps, request, limit)?;
+    let mut page = page_steps_with_db(&session_id, &steps, request, limit, Some(path))?;
     page.model = model;
     Ok(page)
+}
+
+/// The newest pending `ask_question` in an `agy` conversation `.db`.
+pub(crate) fn pending_ask(db_path: &Path) -> std::io::Result<Option<PendingAsk>> {
+    let (_, steps, _) = load_conversation(db_path).map_err(|err| match err {
+        TranscriptError::Unavailable(io) => io,
+        other => std::io::Error::other(other.message()),
+    })?;
+    Ok(current_pending_ask(&steps))
+}
+
+/// Recorded outcome of an `agy` `ask_question` call once it settles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AgyAskOutcome {
+    Answered {
+        answers: Vec<AskFormAnswer>,
+        raw_answers: Vec<(usize, String)>,
+    },
+    Cancelled,
+}
+
+/// The settled outcome of `ask_id` in an `agy` conversation `.db`; `None` while
+/// the step is still pending/running or not present.
+pub(crate) fn ask_outcome(db_path: &Path, ask_id: &str) -> std::io::Result<Option<AgyAskOutcome>> {
+    let (_, steps, _) = load_conversation(db_path).map_err(|err| match err {
+        TranscriptError::Unavailable(io) => io,
+        other => std::io::Error::other(other.message()),
+    })?;
+    Ok(step_ask_outcome(&steps, ask_id))
+}
+
+/// Whether `ask_id` in an `agy` conversation `.db` settled as cancelled/skipped
+/// (`Some(true)`), settled with answers (`Some(false)`), or is still pending (`None`).
+pub(crate) fn ask_cancelled(db_path: &Path, ask_id: &str) -> std::io::Result<Option<bool>> {
+    Ok(ask_outcome(db_path, ask_id)?.map(|outcome| matches!(outcome, AgyAskOutcome::Cancelled)))
 }
 
 fn empty_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptError> {
@@ -1071,11 +1149,22 @@ fn parse_agy_model_slug(raw: &str) -> Option<(String, Option<String>)> {
     Some((trimmed.to_owned(), None))
 }
 
+#[cfg(test)]
 fn page_steps(
     session_id: &str,
     steps: &[DecodedStep],
     request: &PageRequest,
     limit: usize,
+) -> Result<Page, TranscriptError> {
+    page_steps_with_db(session_id, steps, request, limit, None)
+}
+
+fn page_steps_with_db(
+    session_id: &str,
+    steps: &[DecodedStep],
+    request: &PageRequest,
+    limit: usize,
+    db_path: Option<&Path>,
 ) -> Result<Page, TranscriptError> {
     let other_prompts = request.other_prompts.as_slice();
     let origins = origin::fingerprint(other_prompts);
@@ -1448,7 +1537,7 @@ fn page_steps(
         model: None,
         plan: current_plan(steps),
         recap: None,
-        subagents: None,
+        subagents: current_subagents(session_id, steps, db_path),
         resent,
         relay_entries: false,
     })
@@ -1781,6 +1870,7 @@ fn render_step(
             ui_verb,
             error_message,
             ask_answer,
+            ..
         } => {
             if step.plan_items().is_some() {
                 let (turn_start, turn_end) = turn_bounds(steps, pos);
@@ -1794,18 +1884,35 @@ fn render_step(
             if tool == "ask_question" {
                 let questions = agy_ask_questions(args_json.as_ref(), kv_args);
                 if !questions.is_empty() {
-                    let answer = (!step.is_running()).then(|| ask_answer.clone()).flatten();
-                    let form_status = match step.status {
-                        STATUS_CANCELED | STATUS_ERROR => Some(AskFormStatus::Cancelled),
-                        _ => None,
+                    let form = agy_ask_form(&questions);
+                    let (answer, form_answer, form_status) = if step.is_running() {
+                        (None, None, None)
+                    } else {
+                        match classify_agy_ask_outcome(
+                            step.status,
+                            &questions,
+                            ask_answer.as_deref(),
+                        ) {
+                            AgyAskOutcome::Answered { answers, .. } => {
+                                let lines = normalize::form_answer_lines(&form, &answers);
+                                (
+                                    (!lines.is_empty()).then_some(lines),
+                                    Some(answers),
+                                    Some(AskFormStatus::Answered),
+                                )
+                            }
+                            AgyAskOutcome::Cancelled => {
+                                (None, Some(Vec::new()), Some(AskFormStatus::Cancelled))
+                            }
+                        }
                     };
                     out.push(TranscriptEntry::Ask {
                         id: format!("{}:{call_id}", step.step_id),
                         ts_ms: step.created_ms,
                         questions,
                         answer,
-                        form: None,
-                        form_answer: None,
+                        form: Some(form),
+                        form_answer,
                         form_status,
                     });
                     if include_turn_end {
@@ -1873,39 +1980,188 @@ fn render_step(
     }
 }
 
-fn agy_ask_questions(
-    args_json: Option<&Value>,
-    kv_args: &[(String, String)],
-) -> Vec<crate::api::schema::AskQuestion> {
-    let direct = normalize::ask_questions(args_json);
-    if !direct.is_empty() {
-        return direct;
-    }
-    if let Some((_, raw)) = kv_args.iter().find(|(k, _)| k == "questions") {
-        if let Ok(arr @ Value::Array(_)) = serde_json::from_str::<Value>(raw) {
-            return normalize::ask_questions(Some(&serde_json::json!({ "questions": arr })));
+fn agy_ask_questions(args_json: Option<&Value>, kv_args: &[(String, String)]) -> Vec<AskQuestion> {
+    let mut questions = normalize::ask_questions(args_json);
+    if questions.is_empty() {
+        if let Some((_, raw)) = kv_args.iter().find(|(k, _)| k == "questions") {
+            if let Ok(arr @ Value::Array(_)) = serde_json::from_str::<Value>(raw) {
+                questions =
+                    normalize::ask_questions(Some(&serde_json::json!({ "questions": arr })));
+            }
         }
     }
-    Vec::new()
+    for question in &mut questions {
+        if question.recommended.is_none() {
+            question.recommended = detect_recommended_option(&question.options)
+                .and_then(|idx| u32::try_from(idx).ok());
+        }
+    }
+    questions
 }
 
-fn parse_agy_ask_answers(raw: &str) -> Option<Vec<String>> {
-    let mut answers: Vec<String> = Vec::new();
-    let mut current: Option<String> = None;
-    let flush = |current: &mut Option<String>, answers: &mut Vec<String>| {
-        if let Some(buf) = current.take() {
+fn detect_recommended_option(options: &[String]) -> Option<usize> {
+    options.iter().position(|opt| {
+        let trimmed = opt.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        lower.starts_with("(recommended)") || lower.ends_with("(recommended)")
+    })
+}
+
+/// Synthesize an [`AskForm`] for an `agy` `ask_question` call so HerdrUp's
+/// `ChatAskFormCard` renders radio/checkbox/Other controls and numbered
+/// per-question Q→A history identically to `omp` HTML forms.
+pub(crate) fn agy_ask_form(questions: &[AskQuestion]) -> AskForm {
+    let fields = questions
+        .iter()
+        .enumerate()
+        .map(|(i, q)| {
+            let rec_idx = q
+                .recommended
+                .and_then(|idx| usize::try_from(idx).ok())
+                .filter(|&idx| idx < q.options.len())
+                .or_else(|| detect_recommended_option(&q.options));
+            AskFormField {
+                name: format!("q{}", i + 1),
+                kind: AskFormFieldKind::Choice,
+                title: Some(q.question.clone()),
+                description: None,
+                description_markdown: None,
+                multi: q.multi,
+                select: false,
+                other: true,
+                required: true,
+                options: q
+                    .options
+                    .iter()
+                    .enumerate()
+                    .map(|(j, opt)| AskFormOption {
+                        value: opt.clone(),
+                        label: opt.clone(),
+                        checked: rec_idx == Some(j),
+                        disabled: false,
+                    })
+                    .collect(),
+                input_type: None,
+                placeholder: None,
+                value: None,
+                min: None,
+                max: None,
+                minlength: None,
+                maxlength: None,
+                pattern: None,
+            }
+        })
+        .collect();
+    AskForm {
+        intro: None,
+        intro_markdown: None,
+        fields,
+    }
+}
+
+/// Whether `agent.answer_form` can reliably drive an `agy` `ask_question` with
+/// these questions: at least one question, each with at least one non-empty
+/// option and distinct option labels (so `AskFormOption.value` identifies the
+/// exact row without ambiguity).
+pub(crate) fn agy_form_drivable(questions: &[AskQuestion]) -> bool {
+    if questions.is_empty() {
+        return false;
+    }
+    questions.iter().all(|q| {
+        if q.options.is_empty() {
+            return false;
+        }
+        let mut seen = HashSet::with_capacity(q.options.len());
+        q.options.iter().all(|opt| {
+            let trimmed = opt.trim();
+            !trimmed.is_empty() && seen.insert(opt.as_str())
+        })
+    })
+}
+
+fn classify_agy_ask_outcome(
+    status: i64,
+    questions: &[AskQuestion],
+    raw_answers: Option<&[(usize, String)]>,
+) -> AgyAskOutcome {
+    if matches!(status, STATUS_CANCELED | STATUS_ERROR) {
+        return AgyAskOutcome::Cancelled;
+    }
+    let Some(pairs) = raw_answers else {
+        return AgyAskOutcome::Cancelled;
+    };
+    if pairs.is_empty()
+        || pairs
+            .iter()
+            .all(|(_, ans)| ans.trim().eq_ignore_ascii_case(AGY_USER_SKIPPED))
+    {
+        return AgyAskOutcome::Cancelled;
+    }
+    let answers = pairs
+        .iter()
+        .map(|(num, ans)| {
+            let question = num
+                .checked_sub(1)
+                .and_then(|idx| questions.get(idx))
+                .map(|q| q.question.clone())
+                .unwrap_or_else(|| format!("Question {num}"));
+            AskFormAnswer {
+                name: format!("q{num}"),
+                question,
+                answer: ans.clone(),
+            }
+        })
+        .collect();
+    AgyAskOutcome::Answered {
+        answers,
+        raw_answers: pairs.to_vec(),
+    }
+}
+
+fn step_ask_outcome(steps: &[DecodedStep], ask_id: &str) -> Option<AgyAskOutcome> {
+    for step in steps.iter().rev() {
+        if let StepPayload::Tool {
+            call_id,
+            tool,
+            args_json,
+            kv_args,
+            ask_answer,
+            ..
+        } = &step.payload
+        {
+            if tool == "ask_question" && format!("{}:{call_id}", step.step_id) == ask_id {
+                if step.is_running() {
+                    return None;
+                }
+                let questions = agy_ask_questions(args_json.as_ref(), kv_args);
+                return Some(classify_agy_ask_outcome(
+                    step.status,
+                    &questions,
+                    ask_answer.as_deref(),
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn parse_agy_ask_answers_numbered(raw: &str) -> Option<Vec<(usize, String)>> {
+    let mut answers: Vec<(usize, String)> = Vec::new();
+    let mut current: Option<(usize, String)> = None;
+    let flush = |current: &mut Option<(usize, String)>, answers: &mut Vec<(usize, String)>| {
+        if let Some((num, buf)) = current.take() {
             let trimmed = buf.trim_matches(|c| c == '\n' || c == '\r');
             if !trimmed.trim().is_empty() {
-                answers.push(trimmed.to_owned());
+                answers.push((num, trimmed.to_owned()));
             }
         }
     };
     for line in raw.lines() {
-        if let Some(rest) = strip_agy_answer_prefix(line) {
+        if let Some((num, rest)) = strip_agy_answer_prefix(line) {
             flush(&mut current, &mut answers);
             let first = rest.strip_prefix(' ').unwrap_or(rest).trim_end();
-            current = Some(first.to_owned());
-        } else if let Some(buf) = current.as_mut() {
+            current = Some((num, first.to_owned()));
+        } else if let Some((_, buf)) = current.as_mut() {
             if !buf.is_empty() {
                 buf.push('\n');
             }
@@ -1916,10 +2172,19 @@ fn parse_agy_ask_answers(raw: &str) -> Option<Vec<String>> {
     (!answers.is_empty()).then_some(answers)
 }
 
-fn strip_agy_answer_prefix(line: &str) -> Option<&str> {
+#[cfg(test)]
+fn parse_agy_ask_answers(raw: &str) -> Option<Vec<String>> {
+    parse_agy_ask_answers_numbered(raw).map(|pairs| pairs.into_iter().map(|(_, s)| s).collect())
+}
+
+fn strip_agy_answer_prefix(line: &str) -> Option<(usize, &str)> {
     let rest = line.strip_prefix('A')?;
     let (digits, after) = rest.split_once(':')?;
-    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(after)
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let num = digits.parse::<usize>().ok()?;
+    (num >= 1).then_some((num, after))
 }
 
 fn current_pending_ask(steps: &[DecodedStep]) -> Option<PendingAsk> {
@@ -1939,19 +2204,621 @@ fn current_pending_ask(steps: &[DecodedStep]) -> Option<PendingAsk> {
             if tool == "ask_question" {
                 let questions = agy_ask_questions(args_json.as_ref(), kv_args);
                 if !questions.is_empty() {
+                    let form = agy_ask_form(&questions);
+                    let form_answerable = agy_form_drivable(&questions);
                     return Some(PendingAsk {
                         id: format!("{}:{call_id}", step.step_id),
                         questions,
                         answerable: false,
-                        form: None,
-                        form_answerable: false,
-                        dismissable: false,
+                        form: Some(form),
+                        form_answerable,
+                        dismissable: true,
                     });
                 }
             }
         }
     }
     None
+}
+
+// ---------------------------------------------------------------------------
+// Subagents lifecycle + child .db inspection
+// ---------------------------------------------------------------------------
+
+/// Strict validation for `agy` subagent conversation IDs used as filenames
+/// (`<conversations_dir>/<id>.db`). Matches `subagents.rs::child_path`: ASCII
+/// alphanumerics, `-`, and `_` only, so path traversal is impossible.
+pub(crate) fn is_valid_subagent_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// Extract the child `conversationId` from `invoke_subagent`'s tool result text.
+fn extract_spawned_subagent_id(result_text: &str) -> Option<String> {
+    // Prefer parsing the JSON object printed after "Created the following subagent:".
+    for (start, _) in result_text.match_indices('{') {
+        let slice = &result_text[start..];
+        let mut de = serde_json::Deserializer::from_str(slice).into_iter::<Value>();
+        if let Some(Ok(Value::Object(map))) = de.next() {
+            if let Some(id) = map.get("conversationId").and_then(Value::as_str) {
+                let id = id.trim();
+                if is_valid_subagent_id(id) {
+                    return Some(id.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extract all token-bounded `sender=<id>` conversation IDs from a message step.
+/// Background shell tasks use `sender=<parent>/task-N` (contains `/`), which
+/// fails `is_valid_subagent_id` and is cleanly ignored.
+fn extract_sender_ids(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for (idx, _) in text.match_indices("sender=") {
+        if idx > 0 {
+            let prev = text.as_bytes()[idx - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'-' {
+                continue;
+            }
+        }
+        let after = &text[idx + "sender=".len()..];
+        let token = after
+            .split(|c: char| c.is_whitespace() || matches!(c, ']' | ')' | ',' | ';' | '"' | '\''))
+            .next()
+            .unwrap_or_default();
+        if is_valid_subagent_id(token) {
+            out.push(token);
+        }
+    }
+    out
+}
+
+fn has_spawned_subagent(steps: &[DecodedStep], target_id: &str) -> bool {
+    steps.iter().any(|step| {
+        matches!(
+            &step.payload,
+            StepPayload::Tool {
+                tool,
+                spawned_subagent_id: Some(id),
+                ..
+            } if tool == "invoke_subagent" && id == target_id
+        )
+    })
+}
+
+fn kill_conversation_ids(args_json: Option<&Value>, kv_args: &[(String, String)]) -> Vec<String> {
+    if let Some(arr) = args_json
+        .and_then(|v| v.get("ConversationIds"))
+        .and_then(Value::as_array)
+    {
+        return arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|id| is_valid_subagent_id(id))
+            .map(str::to_owned)
+            .collect();
+    }
+    if let Some((_, raw)) = kv_args.iter().find(|(k, _)| k == "ConversationIds") {
+        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(raw) {
+            return arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|id| is_valid_subagent_id(id))
+                .map(str::to_owned)
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+fn child_db_path(parent_db_path: &Path, subagent_id: &str) -> Option<PathBuf> {
+    if !is_valid_subagent_id(subagent_id)
+        || parent_db_path.extension().and_then(|e| e.to_str()) != Some("db")
+    {
+        return None;
+    }
+    let dir = parent_db_path.parent()?;
+    let candidate = dir.join(format!("{subagent_id}.db"));
+    if candidate == parent_db_path {
+        return None;
+    }
+    candidate.is_file().then_some(candidate)
+}
+
+#[derive(Debug, Clone, Default)]
+struct ChildDbSummary {
+    last_intent: Option<String>,
+    last_ms: Option<u64>,
+    ended: Option<(TranscriptSubagentStatus, u64)>,
+}
+
+type FileStamp = Option<(u64, SystemTime)>;
+type ChildCacheKey = (FileStamp, FileStamp);
+
+static CHILD_DB_CACHE: LazyLock<Mutex<HashMap<PathBuf, (ChildCacheKey, ChildDbSummary)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn file_stamp(path: &Path) -> FileStamp {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    Some((meta.len(), modified))
+}
+
+fn wal_path_for(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push("-wal");
+    PathBuf::from(os)
+}
+
+fn inspect_child_db(child_path: &Path) -> Option<ChildDbSummary> {
+    let db_stamp = file_stamp(child_path)?;
+    let wal_stamp = file_stamp(&wal_path_for(child_path));
+    let key = (Some(db_stamp), wal_stamp);
+    {
+        let cache = CHILD_DB_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((seen_key, summary)) = cache.get(child_path) {
+            if *seen_key == key {
+                return Some(summary.clone());
+            }
+        }
+    }
+    let summary = read_child_db_summary(child_path)?;
+    let mut cache = CHILD_DB_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.len() >= CACHED_CHILD_DBS {
+        cache.clear();
+    }
+    cache.insert(child_path.to_path_buf(), (key, summary.clone()));
+    Some(summary)
+}
+
+fn read_child_db_summary(child_path: &Path) -> Option<ChildDbSummary> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(child_path, flags).ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(100));
+
+    let active_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM steps \
+             WHERE step_format = 0 AND status IN (1, 2, 8) AND step_type IN (15, 132)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT idx, step_type, status, metadata, error_details, step_payload \
+             FROM steps WHERE step_format = 0 ORDER BY idx DESC LIMIT 16",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<Vec<u8>>>(3)?,
+                row.get::<_, Option<Vec<u8>>>(4)?,
+                row.get::<_, Option<Vec<u8>>>(5)?,
+            ))
+        })
+        .ok()?;
+    let mut tail = Vec::new();
+    for row in rows.flatten() {
+        let Ok(idx) = u32::try_from(row.0) else {
+            continue;
+        };
+        tail.push(decode_step_row(
+            idx,
+            row.1,
+            row.2,
+            row.3.as_deref(),
+            row.4.as_deref(),
+            row.5.as_deref(),
+        ));
+    }
+    tail.reverse();
+
+    // If an active step exists earlier than the last 16 rows (e.g. long-running
+    // background command while planner waited), fetch the newest active row too.
+    let extra_active = if active_count > 0 && !tail.iter().any(DecodedStep::is_running) {
+        conn.query_row(
+            "SELECT idx, step_type, status, metadata, error_details, step_payload \
+             FROM steps WHERE step_format = 0 AND status IN (1, 2, 8) AND step_type IN (15, 132) \
+             ORDER BY idx DESC LIMIT 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<Vec<u8>>>(3)?,
+                    row.get::<_, Option<Vec<u8>>>(4)?,
+                    row.get::<_, Option<Vec<u8>>>(5)?,
+                ))
+            },
+        )
+        .ok()
+        .and_then(|row| {
+            let idx = u32::try_from(row.0).ok()?;
+            Some(decode_step_row(
+                idx,
+                row.1,
+                row.2,
+                row.3.as_deref(),
+                row.4.as_deref(),
+                row.5.as_deref(),
+            ))
+        })
+    } else {
+        None
+    };
+
+    Some(summarize_child_steps(
+        &tail,
+        extra_active.as_ref(),
+        active_count > 0,
+    ))
+}
+
+fn summarize_child_steps(
+    tail: &[DecodedStep],
+    extra_active: Option<&DecodedStep>,
+    has_active: bool,
+) -> ChildDbSummary {
+    let mut summary = ChildDbSummary::default();
+
+    // 1) Active tool or planner gives live `last_intent` & `last_ms`.
+    let active_tool = tail
+        .iter()
+        .rev()
+        .find(|s| {
+            s.is_running()
+                && matches!(
+                    &s.payload,
+                    StepPayload::Tool { tool, .. }
+                        if tool != "schedule" && tool != "ask_question"
+                )
+        })
+        .or_else(|| {
+            extra_active.filter(|s| {
+                matches!(
+                    &s.payload,
+                    StepPayload::Tool { tool, .. }
+                        if tool != "schedule" && tool != "ask_question"
+                )
+            })
+        });
+
+    if let Some(step) = active_tool {
+        if let StepPayload::Tool {
+            tool,
+            args_json,
+            kv_args,
+            ui_verb,
+            ..
+        } = &step.payload
+        {
+            summary.last_intent = Some(agy_step_intent(
+                tool,
+                args_json.as_ref(),
+                kv_args,
+                ui_verb.as_deref(),
+            ));
+            summary.last_ms = (step.created_ms > 0).then_some(step.created_ms);
+        }
+    } else if let Some(step) = tail
+        .iter()
+        .rev()
+        .find(|s| s.is_running() && matches!(s.payload, StepPayload::Planner { .. }))
+        .or_else(|| extra_active.filter(|s| matches!(s.payload, StepPayload::Planner { .. })))
+    {
+        summary.last_intent = Some("Thinking".to_owned());
+        summary.last_ms = (step.created_ms > 0).then_some(step.created_ms);
+    } else if let Some(step) = tail
+        .iter()
+        .rev()
+        .find(|s| matches!(s.payload, StepPayload::Tool { .. }))
+    {
+        if let StepPayload::Tool {
+            tool,
+            args_json,
+            kv_args,
+            ui_verb,
+            ..
+        } = &step.payload
+        {
+            summary.last_intent = Some(agy_step_intent(
+                tool,
+                args_json.as_ref(),
+                kv_args,
+                ui_verb.as_deref(),
+            ));
+            let ms = step.completed_ms.unwrap_or(step.created_ms);
+            summary.last_ms = (ms > 0).then_some(ms);
+        }
+    } else if let Some(step) = tail
+        .iter()
+        .rev()
+        .find(|s| matches!(s.payload, StepPayload::Planner { .. }))
+    {
+        let ms = step.completed_ms.unwrap_or(step.created_ms);
+        summary.last_ms = (ms > 0).then_some(ms);
+    }
+
+    // 2) Settlement fallback: only when ZERO steps in the entire child DB are
+    //    PENDING/RUNNING/GENERATING AND the newest substantive step is a final
+    //    planner response (`has_tool_calls == false`) or errored/canceled planner.
+    if !has_active {
+        let newest_substantive = tail.iter().rev().find(|s| {
+            matches!(
+                s.payload,
+                StepPayload::Planner { .. } | StepPayload::Tool { .. } | StepPayload::User { .. }
+            )
+        });
+        if let Some(step) = newest_substantive {
+            if let StepPayload::Planner { has_tool_calls, .. } = &step.payload {
+                let end_ms = step.completed_ms.unwrap_or(step.created_ms);
+                let ended_status = match step.status {
+                    STATUS_DONE if !*has_tool_calls => Some(TranscriptSubagentStatus::Completed),
+                    STATUS_ERROR => Some(TranscriptSubagentStatus::Failed),
+                    STATUS_CANCELED => Some(TranscriptSubagentStatus::Aborted),
+                    _ => None,
+                };
+                if let Some(status) = ended_status {
+                    summary.ended = Some((status, end_ms));
+                }
+            }
+        }
+    }
+
+    summary
+}
+
+struct AgySpawn {
+    subagent: TranscriptSubagent,
+    position: usize,
+    last_activity_pos: usize,
+    resumed_ms: Option<u64>,
+}
+
+fn settle_agy_subagent(
+    subagent: &mut TranscriptSubagent,
+    status: TranscriptSubagentStatus,
+    at_ms: u64,
+) {
+    subagent.status = status;
+    subagent.finished_ms = Some(at_ms);
+    subagent.duration_ms = Some(at_ms.saturating_sub(subagent.started_ms));
+}
+
+/// Subagents spawned by this `agy` conversation via `invoke_subagent`: every
+/// still-running subagent plus those spawned or settled in the newest turn,
+/// running first, newest first, capped at [`MAX_SUBAGENTS`].
+fn current_subagents(
+    session_id: &str,
+    steps: &[DecodedStep],
+    parent_db_path: Option<&Path>,
+) -> Option<Vec<TranscriptSubagent>> {
+    let newest_prompt = steps.iter().rposition(DecodedStep::is_user);
+    let in_newest_turn = |pos: usize| newest_prompt.is_none_or(|prompt| pos > prompt);
+
+    let mut spawns: Vec<AgySpawn> = Vec::new();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+
+    for (pos, step) in steps.iter().enumerate() {
+        let at_ms = step.completed_ms.unwrap_or(step.created_ms);
+        match &step.payload {
+            StepPayload::Tool {
+                tool,
+                args_json,
+                kv_args,
+                spawned_subagent_id,
+                ..
+            } if tool == "invoke_subagent" => {
+                let Some(id) = spawned_subagent_id.as_deref() else {
+                    continue;
+                };
+                if id == session_id || !is_valid_subagent_id(id) {
+                    continue;
+                }
+                let agent = lookup_arg(args_json.as_ref(), kv_args, "TypeName")
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_owned();
+                let label = lookup_arg(args_json.as_ref(), kv_args, "Role")
+                    .map(|role| truncate_chars(role.trim(), 120))
+                    .filter(|role| !role.is_empty())
+                    .or_else(|| Some(id.to_owned()));
+                let task = lookup_arg(args_json.as_ref(), kv_args, "Prompt")
+                    .map(|prompt| truncate_chars(prompt.trim(), DETAIL_MAX_CHARS))
+                    .filter(|prompt| !prompt.is_empty());
+                let mut subagent = TranscriptSubagent {
+                    id: id.to_owned(),
+                    agent,
+                    label,
+                    task,
+                    status: TranscriptSubagentStatus::Running,
+                    started_ms: step.created_ms,
+                    finished_ms: None,
+                    duration_ms: None,
+                    last_intent: None,
+                    last_ms: None,
+                    has_transcript: false,
+                };
+                if matches!(step.status, STATUS_CANCELED | STATUS_ERROR) {
+                    settle_agy_subagent(&mut subagent, TranscriptSubagentStatus::Failed, at_ms);
+                }
+                let entry = AgySpawn {
+                    subagent,
+                    position: pos,
+                    last_activity_pos: pos,
+                    resumed_ms: None,
+                };
+                match by_id.get(id) {
+                    Some(&slot) => spawns[slot] = entry,
+                    None => {
+                        by_id.insert(id.to_owned(), spawns.len());
+                        spawns.push(entry);
+                    }
+                }
+            }
+            StepPayload::Tool {
+                tool,
+                args_json,
+                kv_args,
+                ..
+            } if tool == "send_message" => {
+                if step.status != STATUS_DONE && !step.is_running() {
+                    continue;
+                }
+                let Some(recipient) = lookup_arg(args_json.as_ref(), kv_args, "Recipient") else {
+                    continue;
+                };
+                let recipient = recipient.trim();
+                if let Some(&slot) = by_id.get(recipient) {
+                    let spawn = &mut spawns[slot];
+                    spawn.subagent.status = TranscriptSubagentStatus::Running;
+                    spawn.subagent.finished_ms = None;
+                    spawn.subagent.duration_ms = None;
+                    spawn.last_activity_pos = pos;
+                    spawn.resumed_ms = Some(at_ms);
+                }
+            }
+            StepPayload::Tool {
+                tool,
+                args_json,
+                kv_args,
+                ..
+            } if tool == "manage_subagents" => {
+                if step.status != STATUS_DONE {
+                    continue;
+                }
+                let action = lookup_arg(args_json.as_ref(), kv_args, "Action").map(str::trim);
+                match action {
+                    Some("kill") => {
+                        for id in kill_conversation_ids(args_json.as_ref(), kv_args) {
+                            if let Some(&slot) = by_id.get(&id) {
+                                let spawn = &mut spawns[slot];
+                                if spawn.subagent.status == TranscriptSubagentStatus::Running {
+                                    settle_agy_subagent(
+                                        &mut spawn.subagent,
+                                        TranscriptSubagentStatus::Aborted,
+                                        at_ms,
+                                    );
+                                    spawn.last_activity_pos = pos;
+                                }
+                            }
+                        }
+                    }
+                    Some("kill_all") => {
+                        for spawn in &mut spawns {
+                            if spawn.subagent.status == TranscriptSubagentStatus::Running {
+                                settle_agy_subagent(
+                                    &mut spawn.subagent,
+                                    TranscriptSubagentStatus::Aborted,
+                                    at_ms,
+                                );
+                                spawn.last_activity_pos = pos;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            StepPayload::Ephemeral { body, .. } | StepPayload::User { text: body } => {
+                if body.contains(SERVER_RESTART_NOTICE) {
+                    for spawn in &mut spawns {
+                        if spawn.subagent.status == TranscriptSubagentStatus::Running {
+                            settle_agy_subagent(
+                                &mut spawn.subagent,
+                                TranscriptSubagentStatus::Aborted,
+                                at_ms,
+                            );
+                            spawn.last_activity_pos = pos;
+                        }
+                    }
+                }
+                for sender in extract_sender_ids(body) {
+                    if let Some(&slot) = by_id.get(sender) {
+                        let spawn = &mut spawns[slot];
+                        if spawn.subagent.status == TranscriptSubagentStatus::Running {
+                            settle_agy_subagent(
+                                &mut spawn.subagent,
+                                TranscriptSubagentStatus::Completed,
+                                at_ms,
+                            );
+                            spawn.last_activity_pos = pos;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    spawns.retain(|spawn| {
+        spawn.subagent.status == TranscriptSubagentStatus::Running
+            || in_newest_turn(spawn.last_activity_pos)
+    });
+
+    if let Some(parent_path) = parent_db_path {
+        for spawn in &mut spawns {
+            let Some(child_path) = child_db_path(parent_path, &spawn.subagent.id) else {
+                continue;
+            };
+            spawn.subagent.has_transcript = true;
+            let Some(summary) = inspect_child_db(&child_path) else {
+                continue;
+            };
+            spawn.subagent.last_intent = summary.last_intent;
+            spawn.subagent.last_ms = summary.last_ms;
+            if spawn.subagent.status != TranscriptSubagentStatus::Running {
+                continue;
+            }
+            if let Some((status, end_ms)) = summary.ended {
+                if spawn
+                    .resumed_ms
+                    .is_none_or(|resumed| end_ms >= resumed && end_ms > 0)
+                {
+                    let finish_ms = if end_ms > 0 {
+                        end_ms
+                    } else {
+                        spawn.subagent.started_ms
+                    };
+                    settle_agy_subagent(&mut spawn.subagent, status, finish_ms);
+                }
+            }
+        }
+    }
+
+    // Re-filter after child `.db` fallback settlement: older subagents that
+    // finished in their own DB are no longer listed in a newer turn.
+    spawns.retain(|spawn| {
+        spawn.subagent.status == TranscriptSubagentStatus::Running
+            || in_newest_turn(spawn.last_activity_pos)
+    });
+
+    spawns.sort_by(|a, b| {
+        let running = |s: &AgySpawn| s.subagent.status == TranscriptSubagentStatus::Running;
+        running(b)
+            .cmp(&running(a))
+            .then(b.subagent.started_ms.cmp(&a.subagent.started_ms))
+            .then(b.position.cmp(&a.position))
+    });
+    spawns.truncate(MAX_SUBAGENTS);
+    (!spawns.is_empty()).then(|| spawns.into_iter().map(|s| s.subagent).collect())
 }
 
 fn current_working(steps: &[DecodedStep]) -> Option<TranscriptWorking> {
@@ -2141,6 +3008,61 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     } else {
         text.to_owned()
     }
+}
+
+#[cfg(test)]
+pub(crate) fn write_test_ask_db(
+    path: &Path,
+    cascade_id: &str,
+    step_id: &str,
+    call_id: &str,
+    questions: &Value,
+) {
+    let conn = tests::init_agy_db(path, cascade_id);
+    tests::insert_user_step(&conn, 0, "u0", 1_000, "Ask me");
+    tests::insert_tool_step(
+        &conn,
+        1,
+        step_id,
+        call_id,
+        "ask_question",
+        STATUS_RUNNING,
+        1_100,
+        None,
+        &serde_json::json!({ "questions": questions }),
+        None,
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn settle_test_ask_db(
+    path: &Path,
+    step_id: &str,
+    call_id: &str,
+    questions: &Value,
+    status: i64,
+    result_text: Option<&str>,
+) {
+    let conn = Connection::open(path).unwrap();
+    let args = serde_json::json!({ "questions": questions });
+    let meta = tests::encode_meta(
+        step_id,
+        1_100,
+        Some(1_500),
+        Some((call_id, "ask_question", &args)),
+    );
+    let mut f140 = Vec::new();
+    if let Some(text) = result_text {
+        let res = tests::pb_len_delim(1, text.as_bytes());
+        f140.extend(tests::pb_len_delim(2, &res));
+    }
+    let mut payload = tests::pb_len_delim(5, &meta);
+    payload.extend(tests::pb_len_delim(140, &f140));
+    conn.execute(
+        "UPDATE steps SET status = ?1, metadata = ?2, step_payload = ?3 WHERE idx = 1",
+        rusqlite::params![status, meta, payload],
+    )
+    .unwrap();
 }
 
 #[cfg(test)]
@@ -2526,6 +3448,7 @@ mod tests {
                 ui_verb: None,
                 error_message: None,
                 ask_answer: None,
+                spawned_subagent_id: None,
             },
         };
         let mut steps = vec![
@@ -2554,6 +3477,7 @@ mod tests {
                     ui_verb: Some("Ran build".into()),
                     error_message: None,
                     ask_answer: None,
+                    spawned_subagent_id: None,
                 },
             },
             make_plan_step(3, "p3", 1200, "done"),
@@ -2611,6 +3535,7 @@ mod tests {
                 ui_verb: None,
                 error_message: None,
                 ask_answer: None,
+                spawned_subagent_id: None,
             },
         });
         let after = page_steps(
@@ -2701,6 +3626,7 @@ mod tests {
                 ui_verb: Some("Ran check".into()),
                 error_message: None,
                 ask_answer: None,
+                spawned_subagent_id: None,
             },
         });
         let p2 = page_steps(
@@ -2807,6 +3733,7 @@ mod tests {
                     ui_verb: Some("Late tool".into()),
                     error_message: None,
                     ask_answer: None,
+                    spawned_subagent_id: None,
                 },
             });
             let err = page_steps(
@@ -2885,6 +3812,7 @@ mod tests {
                     ui_verb: Some("Check".into()),
                     error_message: None,
                     ask_answer: None,
+                    spawned_subagent_id: None,
                 },
             },
         ];
@@ -2940,7 +3868,7 @@ mod tests {
         );
     }
 
-    fn pb_len_delim(field_num: u32, payload: &[u8]) -> Vec<u8> {
+    pub(super) fn pb_len_delim(field_num: u32, payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut tag = ((field_num as u64) << 3) | 2;
         loop {
@@ -3087,6 +4015,7 @@ mod tests {
                     ui_verb: None,
                     error_message: None,
                     ask_answer: None,
+                    spawned_subagent_id: None,
                 },
             },
             DecodedStep {
@@ -3134,6 +4063,7 @@ mod tests {
                 ui_verb: None,
                 error_message: None,
                 ask_answer: None,
+                spawned_subagent_id: None,
             },
         });
         let still = current_working(&steps).expect("earlier background command still working");
@@ -3186,6 +4116,7 @@ mod tests {
                     ui_verb: None,
                     error_message: None,
                     ask_answer: None,
+                    spawned_subagent_id: None,
                 },
             },
         ];
@@ -3270,6 +4201,7 @@ mod tests {
                     ui_verb: None,
                     error_message: None,
                     ask_answer: None,
+                    spawned_subagent_id: None,
                 },
             },
         ];
@@ -3382,6 +4314,7 @@ mod tests {
                     ui_verb: None,
                     error_message: None,
                     ask_answer: None,
+                    spawned_subagent_id: None,
                 },
             },
             DecodedStep {
@@ -3594,6 +4527,7 @@ mod tests {
                     ui_verb: Some("Check".into()),
                     error_message: None,
                     ask_answer: None,
+                    spawned_subagent_id: None,
                 },
             },
         ];
@@ -3652,12 +4586,14 @@ mod tests {
                     ui_verb: None,
                     error_message: None,
                     ask_answer: None,
+                    spawned_subagent_id: None,
                 },
             },
         ];
 
         // Running ask_question renders as TranscriptEntry::Ask + Page.pending_ask
-        // (read-only) and suppresses the "Thinking" working spinner.
+        // with a synthesized AskForm (`form_answerable` + `dismissable`) and
+        // suppresses the "Thinking" working spinner.
         let p1 = page_steps("s-ask", &steps, &PageRequest::default(), 20).unwrap();
         assert!(p1.working.is_none());
         let pending = p1
@@ -3665,24 +4601,37 @@ mod tests {
             .expect("running ask_question sets pending_ask");
         assert_eq!(pending.id, "g1:c1");
         assert!(!pending.answerable);
-        assert!(!pending.form_answerable);
-        assert!(!pending.dismissable);
+        assert!(pending.form_answerable);
+        assert!(pending.dismissable);
+        let form = pending
+            .form
+            .as_ref()
+            .expect("ask_question synthesizes structured AskForm");
+        assert_eq!(form.fields.len(), 1);
+        assert_eq!(form.fields[0].name, "q1");
+        assert_eq!(
+            form.fields[0].title.as_deref(),
+            Some("Which targets should ship?")
+        );
+        assert!(form.fields[0].multi);
+        assert!(form.fields[0].other);
         assert_eq!(pending.questions.len(), 1);
         assert_eq!(pending.questions[0].question, "Which targets should ship?");
         assert!(pending.questions[0].multi);
         assert_eq!(pending.questions[0].options, ["Desktop", "iOS", "Web"]);
         assert!(matches!(
             p1.entries.last(),
-            Some(TranscriptEntry::Ask { id, questions, .. })
-                if id == "g1:c1" && questions.len() == 1 && questions[0].multi
+            Some(TranscriptEntry::Ask { id, questions, form: Some(f), .. })
+                if id == "g1:c1" && questions.len() == 1 && questions[0].multi && f.fields.len() == 1
         ));
 
         // Once answered/completed (STATUS_DONE), pending_ask clears and the Ask
-        // entry is resent on the incremental poll with the extracted answer.
+        // entry is resent on the incremental poll with structured form_answer
+        // and compatibility answer lines.
         steps[1].status = STATUS_DONE;
         steps[1].completed_ms = Some(1400);
         if let StepPayload::Tool { ask_answer, .. } = &mut steps[1].payload {
-            *ask_answer = parse_agy_ask_answers(
+            *ask_answer = parse_agy_ask_answers_numbered(
                 "Created At: 2026-11-27T08:38:59+01:00\nCompleted At: 2026-11-27T08:39:46+01:00\nA1: Desktop, iOS\nA2: Line one\nLine two",
             );
         }
@@ -3700,8 +4649,25 @@ mod tests {
         assert_eq!(p2.resent, Some(vec!["g1:c1".to_owned()]));
         assert!(matches!(
             p2.entries.first(),
-            Some(TranscriptEntry::Ask { id, answer: Some(ans), form_status: None, .. })
-                if id == "g1:c1" && ans == &["Desktop, iOS", "Line one\nLine two"]
+            Some(TranscriptEntry::Ask {
+                id,
+                answer: Some(ans),
+                form: Some(_),
+                form_answer: Some(fa),
+                form_status: Some(AskFormStatus::Answered),
+                ..
+            }) if id == "g1:c1"
+                && fa.len() == 2
+                && fa[0].name == "q1"
+                && fa[0].question == "Which targets should ship?"
+                && fa[0].answer == "Desktop, iOS"
+                && fa[1].name == "q2"
+                && fa[1].question == "Question 2"
+                && fa[1].answer == "Line one\nLine two"
+                && ans == &[
+                    "Which targets should ship?: Desktop, iOS",
+                    "Question 2: Line one\nLine two",
+                ]
         ));
 
         // Decode real protobuf shape for ask_question (f5 metadata + f140 kv_args + f140.f2.f1 answer).
@@ -3733,11 +4699,22 @@ mod tests {
         let pb_page = page_steps("s-ask-pb", &[decoded], &PageRequest::default(), 20).unwrap();
         assert!(matches!(
             pb_page.entries.first(),
-            Some(TranscriptEntry::Ask { id, questions, answer: Some(ans), .. })
-                if id == "step-ask-pb:call_ask_pb"
-                    && questions.len() == 1
-                    && questions[0].question == "Ship now?"
-                    && ans == &["Yes"]
+            Some(TranscriptEntry::Ask {
+                id,
+                questions,
+                answer: Some(ans),
+                form: Some(_),
+                form_answer: Some(fa),
+                form_status: Some(AskFormStatus::Answered),
+                ..
+            }) if id == "step-ask-pb:call_ask_pb"
+                && questions.len() == 1
+                && questions[0].question == "Ship now?"
+                && fa.len() == 1
+                && fa[0].name == "q1"
+                && fa[0].question == "Ship now?"
+                && fa[0].answer == "Yes"
+                && ans == &["Ship now?: Yes"]
         ));
     }
 
@@ -3881,5 +4858,970 @@ mod tests {
         assert_eq!(conversation_id_from_db_path(Path::new("/tmp/.db")), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn pb_varint(mut v: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+        out
+    }
+
+    fn pb_ts(ms: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(pb_varint(1 << 3));
+        out.extend(pb_varint(ms / 1_000));
+        out.extend(pb_varint(2 << 3));
+        out.extend(pb_varint((ms % 1_000) * 1_000_000));
+        out
+    }
+
+    pub(super) fn init_agy_db(path: &Path, cascade_id: &str) -> Connection {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE trajectory_meta (cascade_id TEXT);
+             CREATE TABLE steps (
+                 idx INTEGER PRIMARY KEY,
+                 step_format INTEGER NOT NULL,
+                 step_type INTEGER NOT NULL,
+                 status INTEGER NOT NULL,
+                 metadata BLOB,
+                 error_details BLOB,
+                 step_payload BLOB
+             );
+             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO trajectory_meta (cascade_id) VALUES (?1)",
+            [cascade_id],
+        )
+        .unwrap();
+        conn
+    }
+
+    pub(super) fn encode_meta(
+        step_id: &str,
+        created_ms: u64,
+        completed_ms: Option<u64>,
+        tool_call: Option<(&str, &str, &Value)>,
+    ) -> Vec<u8> {
+        let mut meta = pb_len_delim(1, &pb_ts(created_ms));
+        if let Some((call_id, tool_name, args)) = tool_call {
+            let mut tc = pb_len_delim(1, call_id.as_bytes());
+            tc.extend(pb_len_delim(2, tool_name.as_bytes()));
+            tc.extend(pb_len_delim(3, args.to_string().as_bytes()));
+            meta.extend(pb_len_delim(4, &tc));
+        }
+        if let Some(done_ms) = completed_ms {
+            meta.extend(pb_len_delim(8, &pb_ts(done_ms)));
+        }
+        meta.extend(pb_len_delim(35, step_id.as_bytes()));
+        meta
+    }
+
+    pub(super) fn insert_user_step(
+        conn: &Connection,
+        idx: i64,
+        step_id: &str,
+        created_ms: u64,
+        text: &str,
+    ) {
+        let meta = encode_meta(step_id, created_ms, Some(created_ms), None);
+        let u = pb_len_delim(2, text.as_bytes());
+        let mut payload = pb_len_delim(5, &meta);
+        payload.extend(pb_len_delim(19, &u));
+        conn.execute(
+            "INSERT INTO steps (idx, step_format, step_type, status, metadata, step_payload) \
+             VALUES (?1, 0, ?2, ?3, ?4, ?5)",
+            rusqlite::params![idx, STEP_TYPE_USER_INPUT, STATUS_DONE, meta, payload],
+        )
+        .unwrap();
+    }
+
+    fn insert_planner_step(
+        conn: &Connection,
+        idx: i64,
+        step_id: &str,
+        status: i64,
+        created_ms: u64,
+        completed_ms: Option<u64>,
+        reply: &str,
+        has_tool_calls: bool,
+    ) {
+        let meta = encode_meta(step_id, created_ms, completed_ms, None);
+        let mut p = Vec::new();
+        if !reply.is_empty() {
+            p.extend(pb_len_delim(8, reply.as_bytes()));
+        }
+        if has_tool_calls {
+            p.extend(pb_len_delim(7, b"tc"));
+        }
+        let mut payload = pb_len_delim(5, &meta);
+        payload.extend(pb_len_delim(20, &p));
+        conn.execute(
+            "INSERT INTO steps (idx, step_format, step_type, status, metadata, step_payload) \
+             VALUES (?1, 0, ?2, ?3, ?4, ?5)",
+            rusqlite::params![idx, STEP_TYPE_PLANNER_RESPONSE, status, meta, payload],
+        )
+        .unwrap();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn insert_tool_step(
+        conn: &Connection,
+        idx: i64,
+        step_id: &str,
+        call_id: &str,
+        tool: &str,
+        status: i64,
+        created_ms: u64,
+        completed_ms: Option<u64>,
+        args: &Value,
+        result_text: Option<&str>,
+    ) {
+        let meta = encode_meta(
+            step_id,
+            created_ms,
+            completed_ms,
+            Some((call_id, tool, args)),
+        );
+        let mut f140 = Vec::new();
+        if let Some(res_text) = result_text {
+            let res = pb_len_delim(1, res_text.as_bytes());
+            f140.extend(pb_len_delim(2, &res));
+        }
+        let mut payload = pb_len_delim(5, &meta);
+        payload.extend(pb_len_delim(140, &f140));
+        conn.execute(
+            "INSERT INTO steps (idx, step_format, step_type, status, metadata, step_payload) \
+             VALUES (?1, 0, ?2, ?3, ?4, ?5)",
+            rusqlite::params![idx, STEP_TYPE_GENERIC, status, meta, payload],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn subagents_lifecycle_spawn_complete_resume_kill_restart_and_turn_scoping() {
+        let steps = vec![
+            DecodedStep {
+                idx: 0,
+                status: STATUS_DONE,
+                step_id: "u0".into(),
+                created_ms: 1_000,
+                completed_ms: Some(1_000),
+                payload: StepPayload::User {
+                    text: "Turn 1".into(),
+                },
+            },
+            // Subagent A spawned in turn 1 and completes in turn 1 -> must NOT appear in turn 2.
+            DecodedStep {
+                idx: 1,
+                status: STATUS_DONE,
+                step_id: "g1".into(),
+                created_ms: 1_100,
+                completed_ms: Some(1_150),
+                payload: StepPayload::Tool {
+                    call_id: "c1".into(),
+                    tool: "invoke_subagent".into(),
+                    args_json: Some(serde_json::json!({
+                        "Role": "Old Researcher",
+                        "TypeName": "research",
+                        "Prompt": "Explore old branch",
+                    })),
+                    kv_args: Vec::new(),
+                    ui_verb: None,
+                    error_message: None,
+                    ask_answer: None,
+                    spawned_subagent_id: Some("sub-old-0001".into()),
+                },
+            },
+            DecodedStep {
+                idx: 2,
+                status: STATUS_DONE,
+                step_id: "e2".into(),
+                created_ms: 1_500,
+                completed_ms: Some(1_500),
+                payload: StepPayload::Ephemeral {
+                    tag: "agent_message".into(),
+                    body: "[Message] timestamp=2026-11-29T00:00:00Z sender=sub-old-0001 priority=HIGH content=Done".into(),
+                },
+            },
+            // Subagent B spawned in turn 1, stays running into turn 2.
+            DecodedStep {
+                idx: 3,
+                status: STATUS_DONE,
+                step_id: "g3".into(),
+                created_ms: 1_600,
+                completed_ms: Some(1_650),
+                payload: StepPayload::Tool {
+                    call_id: "c3".into(),
+                    tool: "invoke_subagent".into(),
+                    args_json: Some(serde_json::json!({
+                        "Role": "Long Worker",
+                        "TypeName": "self",
+                        "Prompt": "Fix the bug",
+                    })),
+                    kv_args: Vec::new(),
+                    ui_verb: None,
+                    error_message: None,
+                    ask_answer: None,
+                    spawned_subagent_id: Some("sub-long-0002".into()),
+                },
+            },
+            // Turn 2 starts.
+            DecodedStep {
+                idx: 4,
+                status: STATUS_DONE,
+                step_id: "u4".into(),
+                created_ms: 2_000,
+                completed_ms: Some(2_000),
+                payload: StepPayload::User {
+                    text: "Turn 2".into(),
+                },
+            },
+            // Subagent C spawned in turn 2, completes via agent_message, then parent cleans up with kill
+            // (cleanup kill must keep Completed status!), then resumed via send_message -> Running!
+            DecodedStep {
+                idx: 5,
+                status: STATUS_DONE,
+                step_id: "g5".into(),
+                created_ms: 2_100,
+                completed_ms: Some(2_150),
+                payload: StepPayload::Tool {
+                    call_id: "c5".into(),
+                    tool: "invoke_subagent".into(),
+                    args_json: Some(serde_json::json!({
+                        "Role": "Desktop Engineer",
+                        "TypeName": "self",
+                        "Prompt": "Patch web view",
+                    })),
+                    kv_args: Vec::new(),
+                    ui_verb: None,
+                    error_message: None,
+                    ask_answer: None,
+                    spawned_subagent_id: Some("sub-desk-0003".into()),
+                },
+            },
+            DecodedStep {
+                idx: 6,
+                status: STATUS_DONE,
+                step_id: "e6".into(),
+                created_ms: 2_400,
+                completed_ms: Some(2_400),
+                payload: StepPayload::Ephemeral {
+                    tag: "agent_message".into(),
+                    body: "[Message] sender=sub-desk-0003 content=Finished!".into(),
+                },
+            },
+            DecodedStep {
+                idx: 7,
+                status: STATUS_DONE,
+                step_id: "g7".into(),
+                created_ms: 2_450,
+                completed_ms: Some(2_450),
+                payload: StepPayload::Tool {
+                    call_id: "c7".into(),
+                    tool: "manage_subagents".into(),
+                    args_json: Some(serde_json::json!({
+                        "Action": "kill",
+                        "ConversationIds": ["sub-desk-0003"],
+                    })),
+                    kv_args: Vec::new(),
+                    ui_verb: None,
+                    error_message: None,
+                    ask_answer: None,
+                    spawned_subagent_id: None,
+                },
+            },
+            // Subagent D spawned in turn 2 and killed while still running -> Aborted.
+            DecodedStep {
+                idx: 8,
+                status: STATUS_DONE,
+                step_id: "g8".into(),
+                created_ms: 2_500,
+                completed_ms: Some(2_550),
+                payload: StepPayload::Tool {
+                    call_id: "c8".into(),
+                    tool: "invoke_subagent".into(),
+                    args_json: Some(serde_json::json!({
+                        "Role": "Aborted Worker",
+                        "TypeName": "self",
+                        "Prompt": "Cancelled task",
+                    })),
+                    kv_args: Vec::new(),
+                    ui_verb: None,
+                    error_message: None,
+                    ask_answer: None,
+                    spawned_subagent_id: Some("sub-kill-0004".into()),
+                },
+            },
+            DecodedStep {
+                idx: 9,
+                status: STATUS_DONE,
+                step_id: "g9".into(),
+                created_ms: 2_700,
+                completed_ms: Some(2_700),
+                payload: StepPayload::Tool {
+                    call_id: "c9".into(),
+                    tool: "manage_subagents".into(),
+                    args_json: Some(serde_json::json!({
+                        "Action": "kill",
+                        "ConversationIds": ["sub-kill-0004"],
+                    })),
+                    kv_args: Vec::new(),
+                    ui_verb: None,
+                    error_message: None,
+                    ask_answer: None,
+                    spawned_subagent_id: None,
+                },
+            },
+        ];
+
+        let p = page_steps("parent-0000", &steps, &PageRequest::default(), 20).unwrap();
+        let subs = p
+            .subagents
+            .expect("turn 2 lists active + newest-turn subagents");
+        // sub-old-0001 settled in turn 1 -> excluded.
+        assert_eq!(subs.len(), 3, "{subs:?}");
+        // Running first (`sub-long-0002`), then newest settled (`sub-kill-0004`, `sub-desk-0003`).
+        assert_eq!(subs[0].id, "sub-long-0002");
+        assert_eq!(subs[0].status, TranscriptSubagentStatus::Running);
+        assert_eq!(subs[0].label.as_deref(), Some("Long Worker"));
+        assert_eq!(subs[0].agent, "self");
+        assert_eq!(subs[0].task.as_deref(), Some("Fix the bug"));
+
+        assert_eq!(subs[1].id, "sub-kill-0004");
+        assert_eq!(subs[1].status, TranscriptSubagentStatus::Aborted);
+        assert_eq!(subs[1].finished_ms, Some(2_700));
+        assert_eq!(subs[1].duration_ms, Some(200));
+
+        assert_eq!(subs[2].id, "sub-desk-0003");
+        assert_eq!(subs[2].status, TranscriptSubagentStatus::Completed);
+        assert_eq!(subs[2].finished_ms, Some(2_400));
+        assert_eq!(subs[2].duration_ms, Some(300));
+
+        // Resume sub-desk-0003 via send_message, then stop everything via server restart notice.
+        let mut with_resume = steps.clone();
+        with_resume.push(DecodedStep {
+            idx: 10,
+            status: STATUS_DONE,
+            step_id: "g10".into(),
+            created_ms: 2_800,
+            completed_ms: Some(2_800),
+            payload: StepPayload::Tool {
+                call_id: "c10".into(),
+                tool: "send_message".into(),
+                args_json: Some(serde_json::json!({
+                    "Recipient": "sub-desk-0003",
+                    "Message": "Also check #937",
+                })),
+                kv_args: Vec::new(),
+                ui_verb: None,
+                error_message: None,
+                ask_answer: None,
+                spawned_subagent_id: None,
+            },
+        });
+        let p_resumed =
+            page_steps("parent-0000", &with_resume, &PageRequest::default(), 20).unwrap();
+        let resumed_subs = p_resumed.subagents.unwrap();
+        assert_eq!(
+            resumed_subs
+                .iter()
+                .find(|s| s.id == "sub-desk-0003")
+                .unwrap()
+                .status,
+            TranscriptSubagentStatus::Running
+        );
+
+        with_resume.push(DecodedStep {
+            idx: 11,
+            status: STATUS_DONE,
+            step_id: "e11".into(),
+            created_ms: 3_000,
+            completed_ms: Some(3_000),
+            payload: StepPayload::Ephemeral {
+                tag: String::new(),
+                body: format!("[Notice] {SERVER_RESTART_NOTICE}"),
+            },
+        });
+        let p_restart =
+            page_steps("parent-0000", &with_resume, &PageRequest::default(), 20).unwrap();
+        let restart_subs = p_restart.subagents.unwrap();
+        assert!(
+            restart_subs
+                .iter()
+                .all(|s| s.status == TranscriptSubagentStatus::Aborted),
+            "server restart must abort all running subagents: {restart_subs:?}"
+        );
+    }
+
+    #[test]
+    fn subagents_inspect_real_child_db_and_page_only_real_children() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-agy-subagents-db-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let parent_id = "parent-conv-0001";
+        let child_wait_id = "child-wait-0002";
+        let child_done_id = "child-done-0003";
+        let stranger_id = "stranger-conv-9999";
+
+        let parent_path = dir.join(format!("{parent_id}.db"));
+        let child_wait_path = dir.join(format!("{child_wait_id}.db"));
+        let child_done_path = dir.join(format!("{child_done_id}.db"));
+        let stranger_path = dir.join(format!("{stranger_id}.db"));
+
+        // Child 1 (`waiting_for_dependents`): step 1 is RUNNING run_command, step 2 is DONE planner
+        // with has_tool_calls=false. Must stay Running and show the running command's intent!
+        {
+            let conn = init_agy_db(&child_wait_path, child_wait_id);
+            insert_user_step(&conn, 0, "cu0", 1_100, "Run tests");
+            insert_tool_step(
+                &conn,
+                1,
+                "cg1",
+                "cc1",
+                "run_command",
+                STATUS_RUNNING,
+                1_200,
+                None,
+                &serde_json::json!({ "CommandLine": "cargo test", "toolSummary": "Run unit tests" }),
+                None,
+            );
+            insert_planner_step(
+                &conn,
+                2,
+                "cp2",
+                STATUS_DONE,
+                1_250,
+                Some(1_250),
+                "Waiting for cargo test to finish.",
+                false,
+            );
+        }
+
+        // Child 2 (finished without parent agent_message yet): all steps DONE, newest planner
+        // has_tool_calls=false -> child DB fallback settles it as Completed!
+        {
+            let conn = init_agy_db(&child_done_path, child_done_id);
+            insert_user_step(&conn, 0, "du0", 1_300, "Audit README");
+            insert_tool_step(
+                &conn,
+                1,
+                "dg1",
+                "dc1",
+                "read_file",
+                STATUS_DONE,
+                1_400,
+                Some(1_450),
+                &serde_json::json!({ "Path": "/workspace/README.md" }),
+                Some("contents"),
+            );
+            insert_planner_step(
+                &conn,
+                2,
+                "dp2",
+                STATUS_DONE,
+                1_500,
+                Some(1_600),
+                "Audit complete.",
+                false,
+            );
+        }
+
+        // Stranger sibling DB NOT spawned by parent -> must be rejected by subagent security check!
+        {
+            let conn = init_agy_db(&stranger_path, stranger_id);
+            insert_user_step(&conn, 0, "su0", 1_000, "Secret conversation");
+        }
+
+        // Parent DB spawns child_wait_id and child_done_id.
+        {
+            let conn = init_agy_db(&parent_path, parent_id);
+            insert_user_step(&conn, 0, "pu0", 1_000, "Delegate both tasks");
+            insert_tool_step(
+                &conn,
+                1,
+                "pg1",
+                "pc1",
+                "invoke_subagent",
+                STATUS_DONE,
+                1_050,
+                Some(1_060),
+                &serde_json::json!({
+                    "Role": "Test Runner",
+                    "TypeName": "self",
+                    "Prompt": "Run cargo test",
+                }),
+                Some(&format!(
+                    "Created At: 2026-11-29T06:00:00Z\nCreated the following subagent:\n{{\n  \"conversationId\": \"{child_wait_id}\"\n}}"
+                )),
+            );
+            insert_tool_step(
+                &conn,
+                2,
+                "pg2",
+                "pc2",
+                "invoke_subagent",
+                STATUS_DONE,
+                1_280,
+                Some(1_290),
+                &serde_json::json!({
+                    "Role": "Doc Auditor",
+                    "TypeName": "research",
+                    "Prompt": "Check README.md",
+                }),
+                Some(&format!(
+                    "Created the following subagent:\n{{\"conversationId\":\"{child_done_id}\"}}"
+                )),
+            );
+        }
+
+        let page = read_page(&parent_path, &PageRequest::default()).unwrap();
+        let subs = page.subagents.expect("parent page lists subagents");
+        assert_eq!(subs.len(), 2, "{subs:?}");
+
+        // Running subagent comes first and is NOT falsely settled despite DONE planner step 2!
+        assert_eq!(subs[0].id, child_wait_id);
+        assert_eq!(subs[0].status, TranscriptSubagentStatus::Running);
+        assert!(subs[0].has_transcript);
+        assert_eq!(subs[0].last_intent.as_deref(), Some("Run unit tests"));
+        assert_eq!(subs[0].last_ms, Some(1_200));
+
+        // Finished subagent is settled from its own DB.
+        assert_eq!(subs[1].id, child_done_id);
+        assert_eq!(subs[1].status, TranscriptSubagentStatus::Completed);
+        assert!(subs[1].has_transcript);
+        assert_eq!(subs[1].last_intent.as_deref(), Some("Read file"));
+        assert_eq!(subs[1].finished_ms, Some(1_600));
+        assert_eq!(subs[1].duration_ms, Some(320));
+
+        // Paging a real child returns that child's transcript.
+        let child_page = read_page(
+            &parent_path,
+            &PageRequest {
+                subagent: Some(child_done_id.to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(child_page.session_id, child_done_id);
+        assert!(child_page.entries.iter().any(|e| matches!(
+            e,
+            TranscriptEntry::Reply { text, .. } if text == "Audit complete."
+        )));
+
+        // Security boundary: stranger sibling, path traversal, and self ID are ALL refused.
+        for bad in [
+            stranger_id,
+            "../stranger-conv-9999",
+            parent_id,
+            "missing-id",
+        ] {
+            let err = read_page(
+                &parent_path,
+                &PageRequest {
+                    subagent: Some(bad.to_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code(), "subagent_not_found", "rejected {bad}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ask_question_synthesizes_form_with_recommended_numbered_answers_and_skip_cancel() {
+        // Multi-question ask with (Recommended) auto-detection and skipped Q1 / answered Q2.
+        let mut steps = vec![
+            DecodedStep {
+                idx: 0,
+                status: STATUS_DONE,
+                step_id: "u0".into(),
+                created_ms: 1_000,
+                completed_ms: Some(1_000),
+                payload: StepPayload::User {
+                    text: "Configure release".into(),
+                },
+            },
+            DecodedStep {
+                idx: 1,
+                status: STATUS_RUNNING,
+                step_id: "g1".into(),
+                created_ms: 1_100,
+                completed_ms: None,
+                payload: StepPayload::Tool {
+                    call_id: "c1".into(),
+                    tool: "ask_question".into(),
+                    args_json: Some(serde_json::json!({
+                        "questions": [
+                            {
+                                "question": "Which channel?",
+                                "is_multi_select": false,
+                                "options": ["(Recommended) Preview", "Stable"]
+                            },
+                            {
+                                "question": "Which platforms?",
+                                "is_multi_select": true,
+                                "options": ["macOS", "iOS", "Linux"]
+                            }
+                        ]
+                    })),
+                    kv_args: Vec::new(),
+                    ui_verb: None,
+                    error_message: None,
+                    ask_answer: None,
+                    spawned_subagent_id: None,
+                },
+            },
+        ];
+
+        let p1 = page_steps("s-form", &steps, &PageRequest::default(), 20).unwrap();
+        let pending = p1.pending_ask.expect("pending ask");
+        assert!(pending.form_answerable);
+        assert!(pending.dismissable);
+        assert!(!pending.answerable);
+        let form = pending.form.expect("synthesized form");
+        assert_eq!(form.fields.len(), 2);
+        assert_eq!(form.fields[0].name, "q1");
+        assert!(!form.fields[0].multi);
+        assert!(form.fields[0].other);
+        assert!(form.fields[0].options[0].checked);
+        assert!(!form.fields[0].options[1].checked);
+        assert_eq!(form.fields[1].name, "q2");
+        assert!(form.fields[1].multi);
+        assert!(form.fields[1].other);
+        assert!(!form.fields[1].options.iter().any(|o| o.checked));
+
+        // Blank A1 + answered A2 pairs A2 cleanly with q2 ("Which platforms?").
+        steps[1].status = STATUS_DONE;
+        steps[1].completed_ms = Some(1_200);
+        if let StepPayload::Tool { ask_answer, .. } = &mut steps[1].payload {
+            *ask_answer = parse_agy_ask_answers_numbered("A1:\n\nA2: macOS, Linux\n");
+        }
+        let p2 = page_steps("s-form", &steps, &PageRequest::default(), 20).unwrap();
+        assert!(matches!(
+            p2.entries.last(),
+            Some(TranscriptEntry::Ask {
+                form_answer: Some(fa),
+                form_status: Some(AskFormStatus::Answered),
+                ..
+            }) if fa.len() == 1
+                && fa[0].name == "q2"
+                && fa[0].question == "Which platforms?"
+                && fa[0].answer == "macOS, Linux"
+        ));
+
+        // All questions skipped with Esc -> AskFormStatus::Cancelled.
+        if let StepPayload::Tool { ask_answer, .. } = &mut steps[1].payload {
+            *ask_answer = parse_agy_ask_answers_numbered("A1: User Skipped\nA2: User Skipped\n");
+        }
+        let p_skip = page_steps("s-form", &steps, &PageRequest::default(), 20).unwrap();
+        assert!(matches!(
+            p_skip.entries.last(),
+            Some(TranscriptEntry::Ask {
+                answer: None,
+                form_answer: Some(fa),
+                form_status: Some(AskFormStatus::Cancelled),
+                ..
+            }) if fa.is_empty()
+        ));
+
+        // Duplicate option labels disable form_answerable while keeping dismissable true.
+        let dup_steps = vec![DecodedStep {
+            idx: 0,
+            status: STATUS_RUNNING,
+            step_id: "gdup".into(),
+            created_ms: 1_000,
+            completed_ms: None,
+            payload: StepPayload::Tool {
+                call_id: "cdup".into(),
+                tool: "ask_question".into(),
+                args_json: Some(serde_json::json!({
+                    "questions": [{
+                        "question": "Pick one",
+                        "is_multi_select": false,
+                        "options": ["Same", "Same"]
+                    }]
+                })),
+                kv_args: Vec::new(),
+                ui_verb: None,
+                error_message: None,
+                ask_answer: None,
+                spawned_subagent_id: None,
+            },
+        }];
+        let p_dup = page_steps("s-dup", &dup_steps, &PageRequest::default(), 20).unwrap();
+        let dup_pending = p_dup.pending_ask.unwrap();
+        assert!(!dup_pending.form_answerable);
+        assert!(dup_pending.dismissable);
+    }
+
+    #[test]
+    fn property_fuzz_agy_subagent_lifecycle_and_ask_parser_250_seeds() {
+        // Deterministic 250-case seeded property/fuzz pass covering agy subagent
+        // lifecycle state transitions, path-traversal safety, and ask_question
+        // form/answer parsing invariants.
+        let mut rng: u64 = 0x5EED_CAFE_1234_5678;
+        let mut next_u64 = || -> u64 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            rng
+        };
+
+        let parent_id = "parent-fuzz-root";
+        let candidate_ids = [
+            "sub-alpha-01",
+            "sub-beta-02",
+            "sub-gamma-03",
+            "sub_delta_04",
+            "../escape",
+            "bad/slash",
+            "",
+            parent_id,
+            "sub-eps-05",
+            "sub-zeta-06",
+        ];
+
+        for seed in 0..250u64 {
+            let mut steps = Vec::new();
+            let mut now = 10_000u64;
+            let event_count = 8 + (next_u64() % 28) as usize;
+
+            for step_num in 0..event_count {
+                let idx = step_num as u32;
+                now += 10 + (next_u64() % 250);
+                let kind = next_u64() % 7;
+                match kind {
+                    0 => {
+                        steps.push(DecodedStep {
+                            idx,
+                            status: STATUS_DONE,
+                            step_id: format!("u-{idx}"),
+                            created_ms: now,
+                            completed_ms: Some(now),
+                            payload: StepPayload::User {
+                                text: format!("Prompt {seed}-{idx}"),
+                            },
+                        });
+                    }
+                    1 => {
+                        let cid = candidate_ids[(next_u64() as usize) % candidate_ids.len()];
+                        let res_text = if next_u64() % 4 == 0 {
+                            format!("malformed {{ json {cid}")
+                        } else {
+                            format!("Created At: 2026-11-29\n{{\"conversationId\":\"{cid}\"}}")
+                        };
+                        let status = match next_u64() % 4 {
+                            0 => STATUS_RUNNING,
+                            1 => STATUS_ERROR,
+                            _ => STATUS_DONE,
+                        };
+                        steps.push(DecodedStep {
+                            idx,
+                            status,
+                            step_id: format!("inv-{idx}"),
+                            created_ms: now,
+                            completed_ms: (status != STATUS_RUNNING).then_some(now + 5),
+                            payload: StepPayload::Tool {
+                                call_id: format!("c-{idx}"),
+                                tool: "invoke_subagent".into(),
+                                args_json: Some(serde_json::json!({
+                                    "Role": format!("Worker {idx}"),
+                                    "TypeName": "self",
+                                    "Prompt": "a".repeat((next_u64() % 450) as usize),
+                                })),
+                                kv_args: Vec::new(),
+                                ui_verb: None,
+                                error_message: None,
+                                ask_answer: None,
+                                spawned_subagent_id: extract_spawned_subagent_id(&res_text),
+                            },
+                        });
+                    }
+                    2 => {
+                        let cid = candidate_ids[(next_u64() as usize) % candidate_ids.len()];
+                        steps.push(DecodedStep {
+                            idx,
+                            status: STATUS_DONE,
+                            step_id: format!("msg-{idx}"),
+                            created_ms: now,
+                            completed_ms: Some(now),
+                            payload: StepPayload::Tool {
+                                call_id: format!("c-{idx}"),
+                                tool: "send_message".into(),
+                                args_json: Some(serde_json::json!({
+                                    "Recipient": cid,
+                                    "Message": "continue",
+                                })),
+                                kv_args: Vec::new(),
+                                ui_verb: None,
+                                error_message: None,
+                                ask_answer: None,
+                                spawned_subagent_id: None,
+                            },
+                        });
+                    }
+                    3 => {
+                        let cid = candidate_ids[(next_u64() as usize) % candidate_ids.len()];
+                        let action = if next_u64() % 3 == 0 {
+                            "kill_all"
+                        } else {
+                            "kill"
+                        };
+                        steps.push(DecodedStep {
+                            idx,
+                            status: STATUS_DONE,
+                            step_id: format!("kill-{idx}"),
+                            created_ms: now,
+                            completed_ms: Some(now),
+                            payload: StepPayload::Tool {
+                                call_id: format!("c-{idx}"),
+                                tool: "manage_subagents".into(),
+                                args_json: Some(serde_json::json!({
+                                    "Action": action,
+                                    "ConversationIds": [cid],
+                                })),
+                                kv_args: Vec::new(),
+                                ui_verb: None,
+                                error_message: None,
+                                ask_answer: None,
+                                spawned_subagent_id: None,
+                            },
+                        });
+                    }
+                    4 => {
+                        let cid = candidate_ids[(next_u64() as usize) % candidate_ids.len()];
+                        let body = if next_u64() % 5 == 0 {
+                            format!("[Notice] {SERVER_RESTART_NOTICE}")
+                        } else {
+                            format!("[Message] timestamp=now sender={cid} content=Report")
+                        };
+                        steps.push(DecodedStep {
+                            idx,
+                            status: STATUS_DONE,
+                            step_id: format!("ep-{idx}"),
+                            created_ms: now,
+                            completed_ms: Some(now),
+                            payload: StepPayload::Ephemeral {
+                                tag: "agent_message".into(),
+                                body,
+                            },
+                        });
+                    }
+                    _ => {
+                        let q_count = 1 + (next_u64() % 4) as usize;
+                        let mut qs = Vec::with_capacity(q_count);
+                        let mut ans_raw = String::from("Created At: 2026-11-29T00:00:00Z\n");
+                        for q in 0..q_count {
+                            let multi = next_u64() % 2 == 0;
+                            let opt_count = 1 + (next_u64() % 4) as usize;
+                            let opts: Vec<String> = (0..opt_count)
+                                .map(|o| {
+                                    if o == 0 && next_u64() % 2 == 0 {
+                                        format!("(Recommended) Choice {q}-{o}")
+                                    } else {
+                                        format!("Choice {q}-{o}")
+                                    }
+                                })
+                                .collect();
+                            qs.push(serde_json::json!({
+                                "question": format!("Question {seed}-{idx}-{q}?"),
+                                "is_multi_select": multi,
+                                "options": opts,
+                            }));
+                            match next_u64() % 4 {
+                                0 => ans_raw.push_str(&format!("A{}: User Skipped\n", q + 1)),
+                                1 => ans_raw.push_str(&format!("A{}:\nline1\n  line2\n", q + 1)),
+                                2 => ans_raw.push_str(&format!("A{}: Choice {q}-0\n", q + 1)),
+                                _ => {}
+                            }
+                        }
+                        let status = match next_u64() % 4 {
+                            0 => STATUS_RUNNING,
+                            1 => STATUS_CANCELED,
+                            _ => STATUS_DONE,
+                        };
+                        steps.push(DecodedStep {
+                            idx,
+                            status,
+                            step_id: format!("ask-{idx}"),
+                            created_ms: now,
+                            completed_ms: (status != STATUS_RUNNING).then_some(now + 15),
+                            payload: StepPayload::Tool {
+                                call_id: format!("c-{idx}"),
+                                tool: "ask_question".into(),
+                                args_json: Some(serde_json::json!({ "questions": qs })),
+                                kv_args: Vec::new(),
+                                ui_verb: None,
+                                error_message: None,
+                                ask_answer: (status == STATUS_DONE)
+                                    .then(|| parse_agy_ask_answers_numbered(&ans_raw))
+                                    .flatten(),
+                                spawned_subagent_id: None,
+                            },
+                        });
+                    }
+                }
+            }
+
+            let page = page_steps(parent_id, &steps, &PageRequest::default(), 20).unwrap();
+            if let Some(subs) = &page.subagents {
+                assert!(subs.len() <= MAX_SUBAGENTS);
+                let mut seen_settled = false;
+                for sub in subs {
+                    assert!(is_valid_subagent_id(&sub.id), "invalid id: {:?}", sub.id);
+                    assert_ne!(sub.id, parent_id);
+                    if sub.status == TranscriptSubagentStatus::Running {
+                        assert!(!seen_settled, "running subagents must sort before settled");
+                        assert!(sub.finished_ms.is_none());
+                    } else {
+                        seen_settled = true;
+                        if let Some(fin) = sub.finished_ms {
+                            assert_eq!(sub.duration_ms, Some(fin.saturating_sub(sub.started_ms)));
+                        }
+                    }
+                    if let Some(task) = &sub.task {
+                        assert!(task.chars().count() <= DETAIL_MAX_CHARS + 1);
+                    }
+                }
+            }
+            for entry in &page.entries {
+                if let TranscriptEntry::Ask {
+                    questions,
+                    form,
+                    form_answer,
+                    form_status,
+                    ..
+                } = entry
+                {
+                    let form = form.as_ref().expect("agy Ask always synthesizes AskForm");
+                    assert_eq!(form.fields.len(), questions.len());
+                    if matches!(form_status, Some(AskFormStatus::Answered)) {
+                        assert!(form_answer.as_ref().is_some_and(|a| !a.is_empty()));
+                    }
+                }
+            }
+        }
     }
 }

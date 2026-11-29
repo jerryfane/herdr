@@ -834,3 +834,594 @@ fn an_unconfirmed_answer_does_not_block_a_later_attempt() {
     let response = answer_form_via_app(&harness, &form, json!({}));
     assert_eq!(response["result"]["status"], "answered", "{response}");
 }
+
+// ---------------------------------------------------------------------------
+// Antigravity CLI (`agy`) AskQuestionModel end-to-end tests
+// ---------------------------------------------------------------------------
+
+struct FakeAgyQuestion {
+    question: String,
+    options: Vec<String>,
+    multi: bool,
+    cursor: usize,
+    selected: Option<usize>,
+    checked: Vec<bool>,
+    write_in: String,
+    skipped: bool,
+}
+
+/// Faithful emulator of `/root/.local/bin/agy`'s `AskQuestionModel`
+/// (`third_party/jetski/cli/model/ask_question.go`): renders the real TUI layout,
+/// handles `up`/`down`/`space`/`enter`/`escape` + write-in text input, and
+/// settles the real SQLite `.db` with `A<n>: ...` on final submit.
+struct FakeAgy {
+    db_path: PathBuf,
+    step_id: String,
+    call_id: String,
+    raw_questions: Value,
+    questions: Vec<FakeAgyQuestion>,
+    current: usize,
+    write_in_focused: bool,
+    write_in_buf: String,
+    submitted: bool,
+    keys: Vec<String>,
+}
+
+impl FakeAgy {
+    fn new(db_path: PathBuf, step_id: &str, call_id: &str, raw_questions: Value) -> Self {
+        let questions = raw_questions
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|q| {
+                let options: Vec<String> = q["options"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|o| o.as_str().unwrap().to_owned())
+                    .collect();
+                let checked = vec![false; options.len()];
+                FakeAgyQuestion {
+                    question: q["question"].as_str().unwrap().to_owned(),
+                    options,
+                    multi: q["is_multi_select"].as_bool().unwrap_or(false),
+                    cursor: 0,
+                    selected: None,
+                    checked,
+                    write_in: String::new(),
+                    skipped: false,
+                }
+            })
+            .collect();
+        Self {
+            db_path,
+            step_id: step_id.to_owned(),
+            call_id: call_id.to_owned(),
+            raw_questions,
+            questions,
+            current: 0,
+            write_in_focused: false,
+            write_in_buf: String::new(),
+            submitted: false,
+            keys: Vec::new(),
+        }
+    }
+
+    fn screen(&self) -> String {
+        if self.submitted {
+            return "Thinking...\n".into();
+        }
+        let q = &self.questions[self.current];
+        let mut out = String::from("────────────────────────────────────────────\n");
+        if self.questions.len() > 1 {
+            out.push_str(&format!(
+                "Question {}/{}: {}\n",
+                self.current + 1,
+                self.questions.len(),
+                q.question
+            ));
+        } else {
+            out.push_str(&format!("{}\n", q.question));
+        }
+        for (i, opt) in q.options.iter().enumerate() {
+            let prefix = if i == q.cursor { "> " } else { "  " };
+            if q.multi {
+                let box_mark = if q.checked[i] { "[x] " } else { "[ ] " };
+                out.push_str(&format!("{prefix}{}. {box_mark}{opt}\n", i + 1));
+            } else {
+                out.push_str(&format!("{prefix}{}. {opt}\n", i + 1));
+            }
+        }
+        let wi_prefix = if q.cursor == q.options.len() {
+            "> "
+        } else {
+            "  "
+        };
+        let wi_label = if q.write_in.is_empty() {
+            "Write-in..."
+        } else {
+            q.write_in.as_str()
+        };
+        out.push_str(&format!("{wi_prefix}{}. {wi_label}\n", q.options.len() + 1));
+        if self.write_in_focused {
+            out.push_str("  Your answer:\n");
+            out.push_str(&format!("  {}\n", self.write_in_buf));
+        }
+        out.push_str("↑/↓ Navigate · enter Submit · esc Skip\n");
+        out
+    }
+
+    fn advance_or_submit(&mut self) {
+        if self.current + 1 < self.questions.len() {
+            self.current += 1;
+            self.write_in_focused = false;
+            self.write_in_buf = self.questions[self.current].write_in.clone();
+            return;
+        }
+        self.submitted = true;
+        let mut lines = vec![
+            "Created At: 2026-11-29T06:00:00+01:00".to_owned(),
+            "Completed At: 2026-11-29T06:00:05+01:00".to_owned(),
+        ];
+        for (i, q) in self.questions.iter().enumerate() {
+            let num = i + 1;
+            if q.skipped {
+                lines.push(format!("A{num}: User Skipped"));
+            } else if q.multi {
+                let mut parts: Vec<String> = q
+                    .options
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| q.checked[j])
+                    .map(|(_, opt)| opt.clone())
+                    .collect();
+                if !q.write_in.is_empty() {
+                    parts.push(q.write_in.clone());
+                }
+                if parts.is_empty() {
+                    lines.push(format!("A{num}: User Skipped"));
+                } else {
+                    lines.push(format!("A{num}: {}", parts.join(", ")));
+                }
+            } else if q.selected == Some(q.options.len()) && !q.write_in.is_empty() {
+                lines.push(format!("A{num}: {}", q.write_in));
+            } else if let Some(idx) = q.selected.filter(|&idx| idx < q.options.len()) {
+                lines.push(format!("A{num}: {}", q.options[idx]));
+            } else {
+                lines.push(format!("A{num}: User Skipped"));
+            }
+        }
+        let body = lines.join("\n");
+        crate::agent_transcript::agy::settle_test_ask_db(
+            &self.db_path,
+            &self.step_id,
+            &self.call_id,
+            &self.raw_questions,
+            3,
+            Some(&body),
+        );
+    }
+
+    fn press(&mut self, key: &str) {
+        self.keys.push(key.to_owned());
+        if self.submitted {
+            return;
+        }
+        if self.write_in_focused {
+            match key {
+                "enter" => {
+                    let q = &mut self.questions[self.current];
+                    q.write_in = self.write_in_buf.clone();
+                    q.selected = Some(q.options.len());
+                    q.skipped = false;
+                    self.write_in_focused = false;
+                    self.advance_or_submit();
+                }
+                "escape" => {
+                    self.write_in_focused = false;
+                    self.write_in_buf = self.questions[self.current].write_in.clone();
+                }
+                _ => {}
+            }
+            return;
+        }
+        match key {
+            "up" => {
+                let q = &mut self.questions[self.current];
+                q.cursor = q.cursor.saturating_sub(1);
+            }
+            "down" => {
+                let q = &mut self.questions[self.current];
+                q.cursor = (q.cursor + 1).min(q.options.len());
+            }
+            "space" => {
+                let q = &mut self.questions[self.current];
+                if q.multi && q.cursor < q.options.len() {
+                    q.checked[q.cursor] = !q.checked[q.cursor];
+                }
+            }
+            "enter" => {
+                let q = &mut self.questions[self.current];
+                if q.cursor == q.options.len() {
+                    self.write_in_focused = true;
+                    self.write_in_buf = q.write_in.clone();
+                } else if q.multi {
+                    q.skipped = false;
+                    self.advance_or_submit();
+                } else {
+                    q.selected = Some(q.cursor);
+                    q.skipped = false;
+                    self.advance_or_submit();
+                }
+            }
+            "escape" => {
+                let q = &mut self.questions[self.current];
+                q.skipped = true;
+                q.selected = None;
+                q.checked.fill(false);
+                q.write_in.clear();
+                self.advance_or_submit();
+            }
+            _ => {}
+        }
+    }
+
+    fn type_text(&mut self, text: &str) {
+        self.keys.push(format!("text:{text}"));
+        if self.write_in_focused {
+            self.write_in_buf.push_str(text);
+        }
+    }
+}
+
+struct AgyHarness {
+    dir: PathBuf,
+    agent: AgentInfo,
+    pane_id: String,
+    ask_id: String,
+    fake: Arc<Mutex<FakeAgy>>,
+}
+
+impl Drop for AgyHarness {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn agy_harness(raw_questions: Value) -> AgyHarness {
+    static NEXT_AGY: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT_AGY.fetch_add(1, Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("herdr-agy-answer-test-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cascade_id = format!("agy-conv-{n:04}");
+    let db_path = dir.join(format!("{cascade_id}.db"));
+    let step_id = format!("step-ask-{n}");
+    let call_id = format!("call-ask-{n}");
+    let ask_id = format!("{step_id}:{call_id}");
+    crate::agent_transcript::agy::write_test_ask_db(
+        &db_path,
+        &cascade_id,
+        &step_id,
+        &call_id,
+        &raw_questions,
+    );
+    let pane_id = format!("w9:p{n}");
+    let mut agent = harness(deploy_question()).agent.clone();
+    agent.agent = Some("agy".into());
+    agent.pane_id = pane_id.clone();
+    agent.agent_session = Some(AgentSessionInfo {
+        source: "herdr:antigravity_cli".into(),
+        agent: "agy".into(),
+        kind: AgentSessionRefKind::Path,
+        value: db_path.display().to_string(),
+    });
+    let fake = Arc::new(Mutex::new(FakeAgy::new(
+        db_path,
+        &step_id,
+        &call_id,
+        raw_questions,
+    )));
+    AgyHarness {
+        dir,
+        agent,
+        pane_id,
+        ask_id,
+        fake,
+    }
+}
+
+fn run_agy_app<F: FnOnce(&ApiRequestSender) -> String>(harness: &AgyHarness, call: F) -> Value {
+    let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+    let agent = harness.agent.clone();
+    let fake = harness.fake.clone();
+    let app = std::thread::spawn(move || {
+        while let Some(msg) = api_rx.blocking_recv() {
+            let id = msg.request.id;
+            let result = match msg.request.method {
+                Method::AgentGet(_) => json!({"type": "agent_info", "agent": agent}),
+                Method::PaneRead(read) => json!({"type": "pane_read", "read": {
+                    "pane_id": read.pane_id,
+                    "workspace_id": "w9",
+                    "tab_id": "w9:t1",
+                    "source": "visible",
+                    "format": "text",
+                    "text": fake.lock().unwrap().screen(),
+                    "revision": 1,
+                    "truncated": false,
+                }}),
+                Method::PaneSendKeys(params) => {
+                    let mut guard = fake.lock().unwrap();
+                    for key in &params.keys {
+                        guard.press(key);
+                    }
+                    json!({"type": "ok"})
+                }
+                Method::PaneSendInput(params) => {
+                    fake.lock().unwrap().type_text(&params.text);
+                    json!({"type": "ok"})
+                }
+                other => panic!("unexpected app method in agy answer test: {other:?}"),
+            };
+            let _ = msg
+                .respond_to
+                .send(json!({"id": id, "result": result}).to_string());
+        }
+    });
+    let response = call(&api_tx);
+    drop(api_tx);
+    app.join().unwrap();
+    serde_json::from_str(&response).unwrap()
+}
+
+#[test]
+fn agy_answer_single_select_moves_cursor_and_confirms_in_db() {
+    let h = agy_harness(json!([{
+        "question": "Which branch?",
+        "is_multi_select": false,
+        "options": ["(Recommended) Main", "Preview", "Canary"]
+    }]));
+    let params = AgentAnswerParams {
+        target: h.pane_id.clone(),
+        ask_id: h.ask_id.clone(),
+        option: "Canary".into(),
+    };
+    let res = run_agy_app(&h, |tx| answer_response("r1".into(), &params, tx, FAST));
+    assert_eq!(res["result"]["status"], "answered", "{res}");
+    assert_eq!(h.fake.lock().unwrap().keys, ["down", "down", "enter"]);
+
+    // Second attempt on same ask_id is refused by claim without pressing any keys.
+    let before_keys = h.fake.lock().unwrap().keys.len();
+    let again = run_agy_app(&h, |tx| answer_response("r2".into(), &params, tx, FAST));
+    assert_eq!(error_code(&again), "ask_not_pending");
+    assert_eq!(h.fake.lock().unwrap().keys.len(), before_keys);
+}
+
+#[test]
+fn agy_answer_form_multi_select_toggles_checkboxes_and_submits() {
+    let h = agy_harness(json!([{
+        "question": "Which targets should ship?",
+        "is_multi_select": true,
+        "options": ["Desktop", "iOS", "Web"]
+    }]));
+    let params = AgentAnswerFormParams {
+        target: h.pane_id.clone(),
+        ask_id: h.ask_id.clone(),
+        values: serde_json::from_value(json!({
+            "q1": { "options": ["Desktop", "Web"] }
+        }))
+        .unwrap(),
+    };
+    let res = run_agy_app(&h, |tx| {
+        answer_form_response("rf1".into(), &params, tx, FAST)
+    });
+    assert_eq!(res["result"]["status"], "answered", "{res}");
+    assert_eq!(
+        res["result"]["answers"],
+        json!([{
+            "name": "q1",
+            "question": "Which targets should ship?",
+            "answer": "Desktop, Web"
+        }])
+    );
+    assert_eq!(
+        h.fake.lock().unwrap().keys,
+        ["space", "down", "down", "space", "enter"]
+    );
+}
+
+#[test]
+fn agy_answer_form_write_in_other_for_single_and_multi_select() {
+    // Single-select with Other write-in.
+    let h1 = agy_harness(json!([{
+        "question": "Preferred port?",
+        "is_multi_select": false,
+        "options": ["8080", "9090"]
+    }]));
+    let p1 = AgentAnswerFormParams {
+        target: h1.pane_id.clone(),
+        ask_id: h1.ask_id.clone(),
+        values: serde_json::from_value(json!({
+            "q1": { "other": "3000" }
+        }))
+        .unwrap(),
+    };
+    let r1 = run_agy_app(&h1, |tx| answer_form_response("rw1".into(), &p1, tx, FAST));
+    assert_eq!(r1["result"]["status"], "answered", "{r1}");
+    assert_eq!(r1["result"]["answers"][0]["answer"], "3000");
+    assert_eq!(
+        h1.fake.lock().unwrap().keys,
+        ["down", "down", "enter", "text:3000", "enter"]
+    );
+
+    // Multi-select combining checked option AND Write-in Other.
+    let h2 = agy_harness(json!([{
+        "question": "Pick features",
+        "is_multi_select": true,
+        "options": ["Subagents", "AskForm"]
+    }]));
+    let p2 = AgentAnswerFormParams {
+        target: h2.pane_id.clone(),
+        ask_id: h2.ask_id.clone(),
+        values: serde_json::from_value(json!({
+            "q1": { "options": ["Subagents"], "other": "Custom theme" }
+        }))
+        .unwrap(),
+    };
+    let r2 = run_agy_app(&h2, |tx| answer_form_response("rw2".into(), &p2, tx, FAST));
+    assert_eq!(r2["result"]["status"], "answered", "{r2}");
+    assert_eq!(
+        r2["result"]["answers"][0]["answer"],
+        "Subagents, Custom theme"
+    );
+    assert_eq!(
+        h2.fake.lock().unwrap().keys,
+        [
+            "space",
+            "down",
+            "down",
+            "enter",
+            "text:Custom theme",
+            "enter"
+        ]
+    );
+}
+
+#[test]
+fn agy_answer_form_multi_question_stepper_and_recommended_default() {
+    let h = agy_harness(json!([
+        {
+            "question": "Deploy track?",
+            "is_multi_select": false,
+            "options": ["(Recommended) Preview", "Stable"]
+        },
+        {
+            "question": "Platforms?",
+            "is_multi_select": true,
+            "options": ["macOS", "iOS", "Linux"]
+        },
+        {
+            "question": "Release note?",
+            "is_multi_select": false,
+            "options": ["Auto-generate", "Skip notes"]
+        }
+    ]));
+    // Omit q1 to verify (Recommended) default is used automatically.
+    let params = AgentAnswerFormParams {
+        target: h.pane_id.clone(),
+        ask_id: h.ask_id.clone(),
+        values: serde_json::from_value(json!({
+            "q2": { "options": ["iOS", "Linux"] },
+            "q3": { "other": "Ship agy ChatView upgrades" }
+        }))
+        .unwrap(),
+    };
+    let res = run_agy_app(&h, |tx| {
+        answer_form_response("rm1".into(), &params, tx, FAST)
+    });
+    assert_eq!(res["result"]["status"], "answered", "{res}");
+    assert_eq!(
+        res["result"]["answers"],
+        json!([
+            {"name": "q1", "question": "Deploy track?", "answer": "(Recommended) Preview"},
+            {"name": "q2", "question": "Platforms?", "answer": "iOS, Linux"},
+            {"name": "q3", "question": "Release note?", "answer": "Ship agy ChatView upgrades"}
+        ])
+    );
+}
+
+#[test]
+fn agy_answer_form_refuses_active_write_in_wrong_question_and_invalid_values_before_keys() {
+    let h = agy_harness(json!([
+        {
+            "question": "Step 1?",
+            "is_multi_select": false,
+            "options": ["A", "B"]
+        },
+        {
+            "question": "Step 2?",
+            "is_multi_select": false,
+            "options": ["X", "Y"]
+        }
+    ]));
+
+    // 1) Invalid value (control char in Other) rejected before any key.
+    let bad = AgentAnswerFormParams {
+        target: h.pane_id.clone(),
+        ask_id: h.ask_id.clone(),
+        values: serde_json::from_value(json!({
+            "q1": { "other": "line1\nline2" },
+            "q2": { "options": ["X"] }
+        }))
+        .unwrap(),
+    };
+    let r_bad = run_agy_app(&h, |tx| answer_form_response("rb1".into(), &bad, tx, FAST));
+    assert_eq!(error_code(&r_bad), "ask_form_invalid");
+    assert!(h.fake.lock().unwrap().keys.is_empty());
+
+    // 2) User already navigated to Question 2 in terminal -> refused before any key.
+    h.fake.lock().unwrap().current = 1;
+    let good = AgentAnswerFormParams {
+        target: h.pane_id.clone(),
+        ask_id: h.ask_id.clone(),
+        values: serde_json::from_value(json!({
+            "q1": { "options": ["A"] },
+            "q2": { "options": ["Y"] }
+        }))
+        .unwrap(),
+    };
+    let r_q2 = run_agy_app(&h, |tx| answer_form_response("rb2".into(), &good, tx, FAST));
+    assert_eq!(error_code(&r_q2), "ask_ui_not_found");
+    assert!(h.fake.lock().unwrap().keys.is_empty());
+
+    // 3) User opened active Write-in editor on Q1 -> refused before any key.
+    {
+        let mut guard = h.fake.lock().unwrap();
+        guard.current = 0;
+        guard.write_in_focused = true;
+    }
+    let r_wi = run_agy_app(&h, |tx| answer_form_response("rb3".into(), &good, tx, FAST));
+    assert_eq!(error_code(&r_wi), "ask_ui_not_found");
+    assert!(h.fake.lock().unwrap().keys.is_empty());
+}
+
+#[test]
+fn agy_dismiss_ask_skips_single_and_multi_question_and_refuses_active_write_in() {
+    // Active write-in blocks dismiss before sending Escape.
+    let h_wi = agy_harness(json!([{
+        "question": "Confirm?",
+        "is_multi_select": false,
+        "options": ["Yes", "No"]
+    }]));
+    h_wi.fake.lock().unwrap().write_in_focused = true;
+    let d_wi = AgentDismissAskParams {
+        target: h_wi.pane_id.clone(),
+        ask_id: h_wi.ask_id.clone(),
+    };
+    let r_wi = run_agy_app(&h_wi, |tx| dismiss_response("dw1".into(), &d_wi, tx, FAST));
+    assert_eq!(error_code(&r_wi), "ask_ui_not_found");
+    assert!(h_wi.fake.lock().unwrap().keys.is_empty());
+
+    // Multi-question dismiss sends one Esc per question and confirms User Skipped in DB.
+    let h_multi = agy_harness(json!([
+        {
+            "question": "First?",
+            "is_multi_select": false,
+            "options": ["One", "Two"]
+        },
+        {
+            "question": "Second?",
+            "is_multi_select": true,
+            "options": ["Alpha", "Beta"]
+        }
+    ]));
+    let d_multi = AgentDismissAskParams {
+        target: h_multi.pane_id.clone(),
+        ask_id: h_multi.ask_id.clone(),
+    };
+    let r_multi = run_agy_app(&h_multi, |tx| {
+        dismiss_response("dw2".into(), &d_multi, tx, FAST)
+    });
+    assert_eq!(r_multi["result"]["dismissed"], true, "{r_multi}");
+    assert_eq!(h_multi.fake.lock().unwrap().keys, ["escape", "escape"]);
+}
