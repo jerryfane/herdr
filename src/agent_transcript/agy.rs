@@ -1884,34 +1884,65 @@ fn render_step(
             if tool == "ask_question" {
                 let questions = agy_ask_questions(args_json.as_ref(), kv_args);
                 if !questions.is_empty() {
-                    let form = agy_ask_form(&questions);
-                    let (answer, form_answer, form_status) = if step.is_running() {
-                        (None, None, None)
-                    } else {
-                        match classify_agy_ask_outcome(
-                            step.status,
-                            &questions,
-                            ask_answer.as_deref(),
-                        ) {
-                            AgyAskOutcome::Answered { answers, .. } => {
-                                let lines = normalize::form_answer_lines(&form, &answers);
-                                (
-                                    (!lines.is_empty()).then_some(lines),
-                                    Some(answers),
-                                    Some(AskFormStatus::Answered),
-                                )
-                            }
-                            AgyAskOutcome::Cancelled => {
-                                (None, Some(Vec::new()), Some(AskFormStatus::Cancelled))
-                            }
-                        }
-                    };
+                    let (form, answer, form_answer, form_status) =
+                        if is_plain_single_ask(&questions) {
+                            let (answer, form_status) = if step.is_running() {
+                                (None, None)
+                            } else {
+                                match classify_agy_ask_outcome(
+                                    step.status,
+                                    &questions,
+                                    ask_answer.as_deref(),
+                                ) {
+                                    AgyAskOutcome::Answered { raw_answers, .. } => {
+                                        let chosen: Vec<String> = raw_answers
+                                            .into_iter()
+                                            .map(|(_, text)| text)
+                                            .filter(|text| !text.trim().is_empty())
+                                            .collect();
+                                        if chosen.is_empty() {
+                                            (None, Some(AskFormStatus::Cancelled))
+                                        } else {
+                                            (Some(chosen), None)
+                                        }
+                                    }
+                                    AgyAskOutcome::Cancelled => {
+                                        (None, Some(AskFormStatus::Cancelled))
+                                    }
+                                }
+                            };
+                            (None, answer, None, form_status)
+                        } else {
+                            let form = agy_ask_form(&questions);
+                            let (answer, form_answer, form_status) = if step.is_running() {
+                                (None, None, None)
+                            } else {
+                                match classify_agy_ask_outcome(
+                                    step.status,
+                                    &questions,
+                                    ask_answer.as_deref(),
+                                ) {
+                                    AgyAskOutcome::Answered { answers, .. } => {
+                                        let lines = normalize::form_answer_lines(&form, &answers);
+                                        (
+                                            (!lines.is_empty()).then_some(lines),
+                                            Some(answers),
+                                            Some(AskFormStatus::Answered),
+                                        )
+                                    }
+                                    AgyAskOutcome::Cancelled => {
+                                        (None, Some(Vec::new()), Some(AskFormStatus::Cancelled))
+                                    }
+                                }
+                            };
+                            (Some(form), answer, form_answer, form_status)
+                        };
                     out.push(TranscriptEntry::Ask {
                         id: format!("{}:{call_id}", step.step_id),
                         ts_ms: step.created_ms,
                         questions,
                         answer,
-                        form: Some(form),
+                        form,
                         form_answer,
                         form_status,
                     });
@@ -2007,7 +2038,15 @@ fn detect_recommended_option(options: &[String]) -> Option<usize> {
     })
 }
 
-/// Synthesize an [`AskForm`] for an `agy` `ask_question` call so HerdrUp's
+/// Whether an `agy` `ask_question` call should render as a plain 1-tap ask
+/// (`form: None`) instead of a structured [`AskForm`]: a single, single-select
+/// question. Multi-question and multi-select asks keep `AskForm`.
+fn is_plain_single_ask(questions: &[AskQuestion]) -> bool {
+    matches!(questions, [only] if !only.multi)
+}
+
+/// Synthesize an [`AskForm`] for a multi-question or multi-select `agy`
+/// `ask_question` call (and for `agent.answer_form`) so HerdrUp's
 /// `ChatAskFormCard` renders radio/checkbox/Other controls and numbered
 /// per-question Q→A history identically to `omp` HTML forms.
 pub(crate) fn agy_ask_form(questions: &[AskQuestion]) -> AskForm {
@@ -2204,14 +2243,24 @@ fn current_pending_ask(steps: &[DecodedStep]) -> Option<PendingAsk> {
             if tool == "ask_question" {
                 let questions = agy_ask_questions(args_json.as_ref(), kv_args);
                 if !questions.is_empty() {
+                    let drivable = agy_form_drivable(&questions);
+                    if is_plain_single_ask(&questions) {
+                        return Some(PendingAsk {
+                            id: format!("{}:{call_id}", step.step_id),
+                            questions,
+                            answerable: drivable,
+                            form: None,
+                            form_answerable: false,
+                            dismissable: true,
+                        });
+                    }
                     let form = agy_ask_form(&questions);
-                    let form_answerable = agy_form_drivable(&questions);
                     return Some(PendingAsk {
                         id: format!("{}:{call_id}", step.step_id),
                         questions,
                         answerable: false,
                         form: Some(form),
-                        form_answerable,
+                        form_answerable: drivable,
                         dismissable: true,
                     });
                 }
@@ -4703,18 +4752,151 @@ mod tests {
                 id,
                 questions,
                 answer: Some(ans),
-                form: Some(_),
-                form_answer: Some(fa),
-                form_status: Some(AskFormStatus::Answered),
+                form: None,
+                form_answer: None,
+                form_status: None,
                 ..
             }) if id == "step-ask-pb:call_ask_pb"
                 && questions.len() == 1
                 && questions[0].question == "Ship now?"
-                && fa.len() == 1
-                && fa[0].name == "q1"
-                && fa[0].question == "Ship now?"
-                && fa[0].answer == "Yes"
-                && ans == &["Ship now?: Yes"]
+                && !questions[0].multi
+                && ans == &["Yes"]
+        ));
+    }
+
+    #[test]
+    fn ask_question_single_select_renders_plain_ask_pending_answered_and_cancelled() {
+        let mut steps = vec![
+            DecodedStep {
+                idx: 0,
+                status: STATUS_DONE,
+                step_id: "u0".into(),
+                created_ms: 1_000,
+                completed_ms: Some(1_000),
+                payload: StepPayload::User {
+                    text: "Grill me".into(),
+                },
+            },
+            DecodedStep {
+                idx: 1,
+                status: STATUS_RUNNING,
+                step_id: "g1".into(),
+                created_ms: 1_100,
+                completed_ms: None,
+                payload: StepPayload::Tool {
+                    call_id: "c1".into(),
+                    tool: "ask_question".into(),
+                    args_json: Some(serde_json::json!({
+                        "questions": [{
+                            "question": "Which deploy path should we use?",
+                            "is_multi_select": false,
+                            "options": ["(Recommended) Ship now", "Wait for review"]
+                        }]
+                    })),
+                    kv_args: Vec::new(),
+                    ui_verb: None,
+                    error_message: None,
+                    ask_answer: None,
+                    spawned_subagent_id: None,
+                },
+            },
+        ];
+
+        // Running 1-question single-select emits a plain PendingAsk + plain Ask entry.
+        let p1 = page_steps("s-plain", &steps, &PageRequest::default(), 20).unwrap();
+        assert!(p1.working.is_none());
+        let pending = p1.pending_ask.expect("running single-select pending_ask");
+        assert_eq!(pending.id, "g1:c1");
+        assert!(pending.form.is_none());
+        assert!(!pending.form_answerable);
+        assert!(pending.answerable);
+        assert!(pending.dismissable);
+        assert_eq!(pending.questions.len(), 1);
+        assert_eq!(
+            pending.questions[0].question,
+            "Which deploy path should we use?"
+        );
+        assert!(!pending.questions[0].multi);
+        assert_eq!(pending.questions[0].recommended, Some(0));
+        assert!(matches!(
+            p1.entries.last(),
+            Some(TranscriptEntry::Ask {
+                id,
+                questions,
+                answer: None,
+                form: None,
+                form_answer: None,
+                form_status: None,
+                ..
+            }) if id == "g1:c1" && questions.len() == 1 && !questions[0].multi
+        ));
+
+        // Answered: clean chosen answer without redundant "question: " prefix, no form fields.
+        steps[1].status = STATUS_DONE;
+        steps[1].completed_ms = Some(1_300);
+        if let StepPayload::Tool { ask_answer, .. } = &mut steps[1].payload {
+            *ask_answer = parse_agy_ask_answers_numbered(
+                "Created At: 2026-11-29T10:00:00Z\nA1: (Recommended) Ship now\n",
+            );
+        }
+        let p2 = page_steps(
+            "s-plain",
+            &steps,
+            &PageRequest {
+                after: Some(p1.after),
+                ..Default::default()
+            },
+            20,
+        )
+        .unwrap();
+        assert!(p2.pending_ask.is_none());
+        assert_eq!(p2.resent, Some(vec!["g1:c1".to_owned()]));
+        assert!(matches!(
+            p2.entries.first(),
+            Some(TranscriptEntry::Ask {
+                id,
+                answer: Some(ans),
+                form: None,
+                form_answer: None,
+                form_status: None,
+                ..
+            }) if id == "g1:c1" && ans == &["(Recommended) Ship now"]
+        ));
+
+        // Cancelled via Esc ("User Skipped"): plain Ask with form_status = Cancelled.
+        if let StepPayload::Tool { ask_answer, .. } = &mut steps[1].payload {
+            *ask_answer = parse_agy_ask_answers_numbered("A1: User Skipped\n");
+        }
+        let p_skip = page_steps("s-plain", &steps, &PageRequest::default(), 20).unwrap();
+        assert!(p_skip.pending_ask.is_none());
+        assert!(matches!(
+            p_skip.entries.last(),
+            Some(TranscriptEntry::Ask {
+                id,
+                answer: None,
+                form: None,
+                form_answer: None,
+                form_status: Some(AskFormStatus::Cancelled),
+                ..
+            }) if id == "g1:c1"
+        ));
+
+        // Cancelled via step status STATUS_CANCELED: plain Ask with form_status = Cancelled.
+        steps[1].status = STATUS_CANCELED;
+        if let StepPayload::Tool { ask_answer, .. } = &mut steps[1].payload {
+            *ask_answer = None;
+        }
+        let p_cancel = page_steps("s-plain", &steps, &PageRequest::default(), 20).unwrap();
+        assert!(matches!(
+            p_cancel.entries.last(),
+            Some(TranscriptEntry::Ask {
+                id,
+                answer: None,
+                form: None,
+                form_answer: None,
+                form_status: Some(AskFormStatus::Cancelled),
+                ..
+            }) if id == "g1:c1"
         ));
     }
 
@@ -5546,8 +5728,8 @@ mod tests {
             }) if fa.is_empty()
         ));
 
-        // Duplicate option labels disable form_answerable while keeping dismissable true.
-        let dup_steps = vec![DecodedStep {
+        // Duplicate option labels disable answerable/form_answerable while keeping dismissable true.
+        let dup_plain_steps = vec![DecodedStep {
             idx: 0,
             status: STATUS_RUNNING,
             step_id: "gdup".into(),
@@ -5570,10 +5752,44 @@ mod tests {
                 spawned_subagent_id: None,
             },
         }];
-        let p_dup = page_steps("s-dup", &dup_steps, &PageRequest::default(), 20).unwrap();
-        let dup_pending = p_dup.pending_ask.unwrap();
-        assert!(!dup_pending.form_answerable);
-        assert!(dup_pending.dismissable);
+        let p_dup_plain =
+            page_steps("s-dup-plain", &dup_plain_steps, &PageRequest::default(), 20).unwrap();
+        let dup_plain_pending = p_dup_plain.pending_ask.unwrap();
+        assert!(dup_plain_pending.form.is_none());
+        assert!(!dup_plain_pending.answerable);
+        assert!(!dup_plain_pending.form_answerable);
+        assert!(dup_plain_pending.dismissable);
+
+        let dup_form_steps = vec![DecodedStep {
+            idx: 0,
+            status: STATUS_RUNNING,
+            step_id: "gdup2".into(),
+            created_ms: 1_000,
+            completed_ms: None,
+            payload: StepPayload::Tool {
+                call_id: "cdup2".into(),
+                tool: "ask_question".into(),
+                args_json: Some(serde_json::json!({
+                    "questions": [{
+                        "question": "Pick many",
+                        "is_multi_select": true,
+                        "options": ["Same", "Same"]
+                    }]
+                })),
+                kv_args: Vec::new(),
+                ui_verb: None,
+                error_message: None,
+                ask_answer: None,
+                spawned_subagent_id: None,
+            },
+        }];
+        let p_dup_form =
+            page_steps("s-dup-form", &dup_form_steps, &PageRequest::default(), 20).unwrap();
+        let dup_form_pending = p_dup_form.pending_ask.unwrap();
+        assert!(dup_form_pending.form.is_some());
+        assert!(!dup_form_pending.answerable);
+        assert!(!dup_form_pending.form_answerable);
+        assert!(dup_form_pending.dismissable);
     }
 
     #[test]
@@ -5806,19 +6022,54 @@ mod tests {
                     }
                 }
             }
+            if let Some(pending) = &page.pending_ask {
+                if matches!(pending.questions.as_slice(), [only] if !only.multi) {
+                    assert!(pending.form.is_none());
+                    assert!(!pending.form_answerable);
+                    assert_eq!(pending.answerable, agy_form_drivable(&pending.questions));
+                } else {
+                    let form = pending
+                        .form
+                        .as_ref()
+                        .expect("multi-question/multi-select agy pending_ask synthesizes AskForm");
+                    assert_eq!(form.fields.len(), pending.questions.len());
+                    assert!(!pending.answerable);
+                    assert_eq!(
+                        pending.form_answerable,
+                        agy_form_drivable(&pending.questions)
+                    );
+                }
+                assert!(pending.dismissable);
+            }
             for entry in &page.entries {
                 if let TranscriptEntry::Ask {
                     questions,
+                    answer,
                     form,
                     form_answer,
                     form_status,
                     ..
                 } = entry
                 {
-                    let form = form.as_ref().expect("agy Ask always synthesizes AskForm");
-                    assert_eq!(form.fields.len(), questions.len());
-                    if matches!(form_status, Some(AskFormStatus::Answered)) {
-                        assert!(form_answer.as_ref().is_some_and(|a| !a.is_empty()));
+                    if matches!(questions.as_slice(), [only] if !only.multi) {
+                        assert!(
+                            form.is_none(),
+                            "1-question single-select agy Ask must stay plain"
+                        );
+                        assert!(form_answer.is_none());
+                        assert!(!matches!(form_status, Some(AskFormStatus::Answered)));
+                        if let Some(ans) = answer {
+                            assert!(!ans.is_empty());
+                            assert!(form_status.is_none());
+                        }
+                    } else {
+                        let form = form
+                            .as_ref()
+                            .expect("multi-question or multi-select agy Ask synthesizes AskForm");
+                        assert_eq!(form.fields.len(), questions.len());
+                        if matches!(form_status, Some(AskFormStatus::Answered)) {
+                            assert!(form_answer.as_ref().is_some_and(|a| !a.is_empty()));
+                        }
                     }
                 }
             }
