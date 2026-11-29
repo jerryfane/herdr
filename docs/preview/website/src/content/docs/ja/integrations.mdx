@@ -315,7 +315,7 @@ Herdr はデフォルトで `~/.gemini/config/` を使い、`ANTIGRAVITY_CLI_CON
 
 このインテグレーションはセッション専用です。ペインで実行中の会話を報告しますが、エージェント状態は報告しません。そのため、Herdr は Antigravity CLI の画面表示から `working`、`idle`、`blocked` を引き続き判定します。
 
-フックは `PreInvocation` で実行されるため、最初のプロンプト送信後に Herdr が会話を認識します。それ以降、Herdr サーバーの再起動後に `agy --conversation <id>` でペインを resume できます。
+フックは `PreInvocation` で実行されるため、最初のプロンプト送信後に Herdr が会話を認識します。それ以降、Herdr サーバーの再起動後に `agy --conversation <id>` でペインを resume できます。インテグレーションのバージョン `5` 以降、resume コマンドは agy の起動時のセッションフラグ（`--dangerously-skip-permissions`、`--sandbox`、`--mode`、`--model`、`--effort`、`--agent`）を引き継ぎます。
 
 ## Grok CLI
 
