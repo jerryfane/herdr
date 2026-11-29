@@ -190,101 +190,166 @@ fn completed_handoff_disables_only_old_server_session_persistence() {
 }
 
 #[cfg(unix)]
-#[test]
-fn live_handoff_saves_the_prompt_log_before_spawning_the_replacement() {
-    let _guard = crate::config::test_config_env_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    struct RestoreEnv([(&'static str, Option<std::ffi::OsString>); 2]);
-    impl Drop for RestoreEnv {
-        fn drop(&mut self) {
-            for (key, previous) in &self.0 {
-                match previous {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
+struct RestoreEnv([(&'static str, Option<std::ffi::OsString>); 2]);
+
+#[cfg(unix)]
+impl Drop for RestoreEnv {
+    fn drop(&mut self) {
+        for (key, previous) in &self.0 {
+            match previous {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
             }
         }
     }
-    let _env = RestoreEnv(
-        ["XDG_CONFIG_HOME", crate::session::SESSION_ENV_VAR]
-            .map(|key| (key, std::env::var_os(key))),
-    );
-    let config_home = std::env::temp_dir().join(format!(
-        "hpl-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-    ));
-    std::env::set_var("XDG_CONFIG_HOME", &config_home);
-    // A named session keeps off the guest link a failed handoff restarts.
-    std::env::set_var(crate::session::SESSION_ENV_VAR, "ho");
-    // The handoff socket lives in the session data dir a server already has.
-    fs::create_dir_all(crate::session::data_dir()).unwrap();
+}
 
-    let mut server = test_headless_server();
-    server.app.policy.persist_session = true;
-    let now_ms = u64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis(),
-    )
-    .unwrap();
-    let id = server.app.state.prompt_log.record_chat_prompt(
-        now_ms,
-        "w1:p1".into(),
-        "term-1".into(),
-        None,
-        None,
-        crate::api::schema::PromptLogAuthor::Owner,
-        None,
-        "not saved yet",
-        true,
-    );
-    assert!(server
-        .app
-        .state
-        .prompt_log
-        .settle_chat_prompt(&id, true, now_ms));
-    assert!(server.app.state.prompt_log.is_dirty());
+/// A headless server whose prompt log persists into a throwaway config home
+/// and holds one acknowledged chat prompt that is not saved yet.
+#[cfg(unix)]
+struct HandoffPromptLogFixture {
+    server: HeadlessServer,
+    config_home: std::path::PathBuf,
+    id: String,
+    now_ms: u64,
+    _env: RestoreEnv,
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
 
-    // The replacement cannot start, so the handoff stops at the spawn: by
-    // then the prompt log a replacement would load is already on disk.
-    let err = server
-        .perform_supervised_live_handoff(
-            crate::api::schema::ServerLiveHandoffParams {
-                import_exe: Some(
-                    config_home
-                        .join("missing-herdr")
-                        .to_string_lossy()
-                        .into_owned(),
-                ),
-                expected_protocol: None,
-                expected_version: None,
-            },
-            crate::server::supervision::Supervision::None,
+#[cfg(unix)]
+impl HandoffPromptLogFixture {
+    fn new() -> Self {
+        let guard = crate::config::test_config_env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let env = RestoreEnv(
+            ["XDG_CONFIG_HOME", crate::session::SESSION_ENV_VAR]
+                .map(|key| (key, std::env::var_os(key))),
+        );
+        // Under /tmp rather than TMPDIR: the handoff socket in the session data
+        // dir must fit SUN_LEN, and a macOS TMPDIR alone takes ~50 bytes.
+        let config_home = std::path::Path::new("/tmp").join(format!(
+            "hpl{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos(),
+        ));
+        std::env::set_var("XDG_CONFIG_HOME", &config_home);
+        // A named session keeps off the guest link a failed handoff restarts.
+        std::env::set_var(crate::session::SESSION_ENV_VAR, "ho");
+        // The handoff socket lives in the session data dir a server already has.
+        fs::create_dir_all(crate::session::data_dir()).unwrap();
+
+        let mut server = test_headless_server();
+        server.app.policy.persist_session = true;
+        let now_ms = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
         )
-        .unwrap_err();
+        .unwrap();
+        let id = server.app.state.prompt_log.record_chat_prompt(
+            now_ms,
+            "w1:p1".into(),
+            "term-1".into(),
+            None,
+            None,
+            crate::api::schema::PromptLogAuthor::Owner,
+            None,
+            "not saved yet",
+            true,
+        );
+        assert!(server
+            .app
+            .state
+            .prompt_log
+            .settle_chat_prompt(&id, true, now_ms));
+        assert!(server.app.state.prompt_log.is_dirty());
+        Self {
+            server,
+            config_home,
+            id,
+            now_ms,
+            _env: env,
+            _guard: guard,
+        }
+    }
+
+    /// A handoff whose replacement cannot start, so it fails at the spawn at
+    /// the latest.
+    fn hand_off(&mut self) -> io::Error {
+        let import_exe = self.config_home.join("missing-herdr");
+        self.server
+            .perform_supervised_live_handoff(
+                crate::api::schema::ServerLiveHandoffParams {
+                    import_exe: Some(import_exe.to_string_lossy().into_owned()),
+                    expected_protocol: None,
+                    expected_version: None,
+                },
+                crate::server::supervision::Supervision::None,
+            )
+            .unwrap_err()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for HandoffPromptLogFixture {
+    fn drop(&mut self) {
+        // Nothing may write into the config home once it is gone.
+        self.server.app.policy.persist_session = false;
+        let _ = std::fs::remove_dir_all(&self.config_home);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn live_handoff_saves_the_prompt_log_before_spawning_the_replacement() {
+    let mut fixture = HandoffPromptLogFixture::new();
+    let err = fixture.hand_off();
     assert!(
         err.to_string()
             .contains("failed to spawn handoff import server"),
         "{err}"
     );
-    assert!(!server.app.state.prompt_log.is_dirty());
-    let loaded = crate::persist::prompt_log::load_in(&crate::session::data_dir(), now_ms);
-    assert_eq!(loaded.revision(), server.app.state.prompt_log.revision());
+    // By the spawn, the log a replacement would load is already on disk.
+    let log = &fixture.server.app.state.prompt_log;
+    assert!(!log.is_dirty());
+    let loaded = crate::persist::prompt_log::load_in(&crate::session::data_dir(), fixture.now_ms);
+    assert_eq!(loaded.revision(), log.revision());
     assert_eq!(
         loaded
             .entries()
             .iter()
-            .find(|entry| entry.id == id)
+            .find(|entry| entry.id == fixture.id)
             .map(|entry| entry.state),
         Some(crate::api::schema::PromptLogState::Queued)
     );
-    let _ = std::fs::remove_dir_all(&config_home);
+}
+
+#[cfg(unix)]
+#[test]
+fn live_handoff_stops_before_handing_over_when_the_prompt_log_cannot_be_saved() {
+    let mut fixture = HandoffPromptLogFixture::new();
+    // A non-empty directory where the log file goes makes the replace fail,
+    // even for root.
+    fs::create_dir_all(
+        crate::session::data_dir()
+            .join("prompt-log.json")
+            .join("blocker"),
+    )
+    .unwrap();
+    let err = fixture.hand_off();
+    assert!(
+        err.to_string()
+            .contains("can't save the prompt log before the handoff"),
+        "{err}"
+    );
+    assert!(fixture.server.app.state.prompt_log.is_dirty());
+    assert!(!fixture.server.handoff_in_progress);
+    assert!(!crate::server::handoff::handoff_socket_path().exists());
 }
 
 #[test]

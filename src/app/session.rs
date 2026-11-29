@@ -200,24 +200,29 @@ impl App {
     /// Write the prompt log to disk now, ahead of a live handoff: the
     /// replacement server loads it from disk while it restores, and this one
     /// saves nothing once the handoff commits. An in-flight background save
-    /// finishes first, so its older snapshot cannot land after this one.
-    pub(crate) fn save_prompt_log_now(&mut self) {
+    /// finishes first, so its older snapshot cannot land after this one. A
+    /// failed write is returned so the handoff can stop before it starts a
+    /// replacement that would load a stale log.
+    #[cfg(unix)]
+    pub(crate) fn save_prompt_log_now(&mut self) -> std::io::Result<()> {
         if let Some(thread) = self.session_save_thread.take() {
             let _ = thread.join();
         }
         self.apply_prompt_log_save_status();
         if !self.policy.persist_session {
-            return;
+            return Ok(());
         }
-        let Some(prompt_log) = self.capture_prompt_log_save() else {
-            return;
+        let Some(save) = self.capture_prompt_log_save() else {
+            return Ok(());
         };
-        let batch = BackgroundSaveBatch {
-            session: None,
-            prompt_log: Some(prompt_log),
+        let revision = save.snapshot.revision();
+        let result = crate::persist::prompt_log::save_snapshot_in(&save.dir, &save.snapshot);
+        match &result {
+            Ok(()) => save.status.committed.fetch_max(revision, Ordering::AcqRel),
+            Err(_) => save.status.failed.fetch_max(revision, Ordering::AcqRel),
         };
-        run_save_batch(batch, &self.session_writer);
         self.apply_prompt_log_save_status();
+        result
     }
 
     pub(crate) fn checkpoint_session_before_pane_exit(&mut self) {
@@ -550,6 +555,7 @@ mod tests {
         let app = app_with_policy(AppPolicy {
             restore_session: handoff.restore_session,
             persist_session: handoff.persist_session,
+            inherits_live_agents: handoff.inherits_live_agents,
             ..AppPolicy::TEST
         });
         assert_eq!(prompt_state(&app, &queued), Some(PromptLogState::Queued));

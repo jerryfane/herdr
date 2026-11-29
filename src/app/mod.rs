@@ -82,6 +82,10 @@ pub(crate) struct AppPolicy {
     pub(crate) persist_session: bool,
     pub(crate) persist_plugin_registry: bool,
     pub(crate) background_updates: bool,
+    /// The agent processes of the previous server keep running under this one
+    /// (a live handoff), so state that tracks their turns, such as open prompt
+    /// log entries, stays valid. False for every fresh start.
+    pub(crate) inherits_live_agents: bool,
 }
 
 impl AppPolicy {
@@ -90,6 +94,7 @@ impl AppPolicy {
         persist_session: true,
         persist_plugin_registry: true,
         background_updates: true,
+        inherits_live_agents: false,
     };
 
     #[cfg(test)]
@@ -98,6 +103,7 @@ impl AppPolicy {
         persist_session: false,
         persist_plugin_registry: false,
         background_updates: false,
+        inherits_live_agents: false,
     };
 
     #[cfg(unix)]
@@ -106,6 +112,7 @@ impl AppPolicy {
         persist_session: true,
         persist_plugin_registry: true,
         background_updates: true,
+        inherits_live_agents: true,
     };
 }
 
@@ -591,11 +598,10 @@ impl App {
         let prompt_log = if policy.persist_session {
             let now_ms = actions::current_unix_ms();
             let mut prompt_log = crate::persist::prompt_log::load_in(&prompt_log_dir, now_ms);
-            // A cold start (one that restores the saved session) runs new agent
-            // processes: the turns and queued input of the previous server's
-            // open entries are gone. A live handoff restores from its handoff
-            // snapshot instead and keeps them, as its agents keep running.
-            if policy.restore_session {
+            // Any start that does not inherit the previous server's running
+            // agents runs new agent processes: the turns and queued input of
+            // its open entries are gone. A live handoff keeps them.
+            if !policy.inherits_live_agents {
                 prompt_log.mark_open_entries_gone(now_ms);
             }
             prompt_log

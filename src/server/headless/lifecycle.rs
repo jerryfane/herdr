@@ -92,6 +92,18 @@ impl HeadlessServer {
                 .unwrap_or_default()
                 .as_nanos()
         );
+        // The replacement loads the prompt log from disk while it restores (the
+        // session itself travels in the manifest), and this server saves
+        // nothing once the handoff commits: write every change now, before
+        // anything is handed over. The app does not run again until the handoff
+        // commits or rolls back, so nothing changes the log in between.
+        if let Err(err) = self.app.save_prompt_log_now() {
+            self.handoff_in_progress = false;
+            return Err(io::Error::new(
+                err.kind(),
+                format!("can't save the prompt log before the handoff: {err}"),
+            ));
+        }
         let listener = match crate::server::handoff::bind_listener(&socket_path) {
             Ok(listener) => listener,
             Err(err) => {
@@ -112,11 +124,6 @@ impl HeadlessServer {
         self.handoff_in_progress = true;
         self.disconnect_all_clients_for_handoff();
         let _ = reject_pending_client_connections(&self.client_listener);
-        // The replacement loads the prompt log from disk while it restores (the
-        // session itself travels in the manifest), and this server saves
-        // nothing once the handoff commits: write every change now, before the
-        // replacement is spawned.
-        self.app.save_prompt_log_now();
 
         let mut paused_terminal_ids = Vec::new();
         for terminal_id in pane_by_terminal.keys() {
