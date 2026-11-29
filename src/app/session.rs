@@ -215,12 +215,7 @@ impl App {
         let Some(save) = self.capture_prompt_log_save() else {
             return Ok(());
         };
-        let revision = save.snapshot.revision();
-        let result = crate::persist::prompt_log::save_snapshot_in(&save.dir, &save.snapshot);
-        match &result {
-            Ok(()) => save.status.committed.fetch_max(revision, Ordering::AcqRel),
-            Err(_) => save.status.failed.fetch_max(revision, Ordering::AcqRel),
-        };
+        let result = write_prompt_log_save(&save);
         self.apply_prompt_log_save_status();
         result
     }
@@ -267,22 +262,29 @@ fn run_save_batch(
         run_session_save_job(job, writer);
     }
     if let Some(save) = batch.prompt_log {
-        let revision = save.snapshot.revision();
-        match crate::persist::prompt_log::save_snapshot_in(&save.dir, &save.snapshot) {
-            Ok(()) => {
-                save.status.committed.fetch_max(revision, Ordering::AcqRel);
-            }
-            Err(err) => {
-                tracing::warn!(
-                    err = %err,
-                    revision,
-                    dir = %save.dir.display(),
-                    "failed to save prompt log; it stays dirty until the next change or shutdown"
-                );
-                save.status.failed.fetch_max(revision, Ordering::AcqRel);
-            }
+        if let Err(err) = write_prompt_log_save(&save) {
+            tracing::warn!(
+                err = %err,
+                revision = save.snapshot.revision(),
+                dir = %save.dir.display(),
+                "failed to save prompt log; it stays dirty until the next change or shutdown"
+            );
         }
     }
+}
+
+/// Write one prompt-log snapshot and record its revision as committed or
+/// failed, for the app to apply with `apply_prompt_log_save_status`.
+fn write_prompt_log_save(save: &PromptLogSave) -> std::io::Result<()> {
+    let revision = save.snapshot.revision();
+    let result = crate::persist::prompt_log::save_snapshot_in(&save.dir, &save.snapshot);
+    let mark = if result.is_ok() {
+        &save.status.committed
+    } else {
+        &save.status.failed
+    };
+    mark.fetch_max(revision, Ordering::AcqRel);
+    result
 }
 
 fn run_session_save_job(
