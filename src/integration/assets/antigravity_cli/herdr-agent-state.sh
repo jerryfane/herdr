@@ -118,21 +118,22 @@ def agy_args(argv):
         return argv[2:]
     return None
 
+# The session flags of the running agy, or None when its argv cannot be found.
 def launch_flags():
     pid = os.getppid()
     for _ in range(8):
         if pid <= 1:
-            return []
+            return None
         argv, parent = process_argv(pid)
         if argv is None:
-            return []
+            return None
         args = agy_args(argv)
         if args is not None:
             return session_flags(args)
         if parent is None:
-            return []
+            return None
         pid = parent
-    return []
+    return None
 
 def session_flags(args):
     # Go flag syntax: one or two dashes, `--name=value` or `--name value`,
@@ -177,10 +178,13 @@ transcript_path = text("transcriptPath")
 if transcript_path is not None:
     params["agent_session_path"] = transcript_path
 
-# Herdr rejects the whole report when the command breaks its rules, so a
-# conversation id it cannot carry leaves Herdr to its built-in command.
-resume_argv = ["agy", *launch_flags(), "--conversation", session_id]
-if (
+# Without the argv of agy the command is unknown, so it is left out rather than
+# replacing one reported earlier. Herdr rejects the whole report when the
+# command breaks its rules, so a conversation id it cannot carry is left out
+# too; Herdr then uses its built-in command.
+flags = launch_flags()
+resume_argv = None if flags is None else ["agy", *flags, "--conversation", session_id]
+if resume_argv is not None and (
     len(resume_argv) <= 64
     and sum(len(arg.encode()) for arg in resume_argv) <= 8192
     and not any(

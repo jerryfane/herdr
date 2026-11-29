@@ -5277,28 +5277,31 @@ fn antigravity_cli_hook_resume_command_keeps_agy_session_flags() {
     ));
     let listener = UnixListener::bind(&socket).unwrap();
 
-    let report = |conversation_id: &str| -> Value {
+    // `launch` is agy's argv after the command name; None runs the hook with no
+    // agy among its ancestors.
+    let report = |launch: Option<&[&str]>, conversation_id: &str| -> Value {
         fs::write(
             &payload,
             json!({ "conversationId": conversation_id }).to_string(),
         )
         .unwrap();
-        let status = Command::new(&fake_agy)
-            .args([
-                "--dangerously-skip-permissions",
-                "--model",
-                "gemini-x",
-                "--effort=high",
-                "--conversation=old-id",
-                "--project",
-                "p1",
-                "-i",
-                "--sandbox",
-                "--mode",
-                "it's",
-                "first-prompt",
-                "--sandbox",
-            ])
+        let mut command = match launch {
+            Some(args) => {
+                let mut command = Command::new(&fake_agy);
+                command.args(args);
+                command
+            }
+            None => {
+                let mut command = Command::new("sh");
+                command
+                    .arg(&hook)
+                    .arg("session")
+                    .stdin(fs::File::open(&payload).unwrap())
+                    .stdout(std::process::Stdio::null());
+                command
+            }
+        };
+        let status = command
             .env("HOOK", &hook)
             .env("PAYLOAD", &payload)
             .env("HERDR_ENV", "1")
@@ -5323,7 +5326,24 @@ fn antigravity_cli_hook_resume_command_keeps_agy_session_flags() {
     // The old conversation, the project and the prompts are not session
     // flags, even a prompt that looks like a flag; a value Herdr cannot carry
     // is dropped, and flags after the first non-flag argument are not agy's.
-    let request = report("conv-123");
+    let request = report(
+        Some(&[
+            "--dangerously-skip-permissions",
+            "--model",
+            "gemini-x",
+            "--effort=high",
+            "--conversation=old-id",
+            "--project",
+            "p1",
+            "-i",
+            "--sandbox",
+            "--mode",
+            "it's",
+            "first-prompt",
+            "--sandbox",
+        ]),
+        "conv-123",
+    );
     assert_eq!(
         request["params"]["resume_argv"],
         json!([
@@ -5337,16 +5357,44 @@ fn antigravity_cli_hook_resume_command_keeps_agy_session_flags() {
             "conv-123"
         ])
     );
-    let argv: Vec<String> =
-        serde_json::from_value(request["params"]["resume_argv"].clone()).unwrap();
-    assert!(crate::agent_resume::validate_resume_argv(&argv).is_ok());
 
-    // A command Herdr would refuse is left out, so the session report itself
-    // is still accepted.
-    let request = report("conv-it's");
+    // Without agy's own argv the command is unknown, so none is reported and
+    // an earlier one is kept.
+    let request = report(None, "conv-123");
     assert!(request["params"].get("resume_argv").is_none());
-    let refused: Vec<String> = vec!["agy".into(), "--conversation".into(), "conv-it's".into()];
-    assert!(crate::agent_resume::validate_resume_argv(&refused).is_err());
+
+    // The hook carries exactly the commands Herdr's validator accepts, and
+    // still reports the session when it leaves the command out.
+    let sandboxes = |count: usize| vec!["--sandbox"; count];
+    let long_id = |len: usize| "c".repeat(len);
+    let cases: Vec<(Vec<&str>, String)> = vec![
+        (sandboxes(61), "conv-1".into()),
+        (sandboxes(62), "conv-1".into()),
+        (Vec::new(), long_id(8192 - "agy--conversation".len())),
+        (Vec::new(), long_id(8193 - "agy--conversation".len())),
+        (Vec::new(), "conv-it's".into()),
+        (Vec::new(), "conv\u{7}1".into()),
+        (Vec::new(), "conv\u{85}1".into()),
+    ];
+    let mut accepted = 0;
+    for (flags, conversation_id) in &cases {
+        let expected: Vec<String> = std::iter::once("agy")
+            .chain(flags.iter().copied())
+            .chain(["--conversation", conversation_id.as_str()])
+            .map(String::from)
+            .collect();
+        let request = report(Some(flags), conversation_id);
+        if crate::agent_resume::validate_resume_argv(&expected).is_ok() {
+            accepted += 1;
+            assert_eq!(request["params"]["resume_argv"], json!(expected));
+        } else {
+            assert!(request["params"].get("resume_argv").is_none());
+        }
+    }
+    assert_eq!(
+        accepted, 2,
+        "each limit has one accepted and one refused case"
+    );
 
     let _ = fs::remove_file(&socket);
     let _ = fs::remove_dir_all(base);

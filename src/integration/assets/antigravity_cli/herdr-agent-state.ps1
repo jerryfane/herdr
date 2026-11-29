@@ -135,20 +135,22 @@ function Get-SessionFlags([string[]]$Arguments) {
     $kept
 }
 
+# The running agy's session flags, or $null when its command line cannot be
+# found. The unary comma keeps an empty list from turning into $null.
 function Get-LaunchFlags {
     $processId = $PID
     for ($depth = 0; $depth -lt 8; $depth++) {
         $process = Get-CimInstance Win32_Process -Filter "ProcessId=$processId" -ErrorAction Stop
-        if ($null -eq $process) { return }
+        if ($null -eq $process) { return $null }
         $argv = @(Split-CommandLine "$($process.CommandLine)")
         $skip = Get-AgyCommandLength $argv
         if ($skip -gt 0) {
-            Get-SessionFlags @($argv | Select-Object -Skip $skip)
-            return
+            return , [string[]]@(Get-SessionFlags @($argv | Select-Object -Skip $skip))
         }
         $processId = [int]$process.ParentProcessId
-        if ($processId -le 0) { return }
+        if ($processId -le 0) { return $null }
     }
+    return $null
 }
 
 $seq = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
@@ -170,15 +172,19 @@ try {
     if ($payload.transcriptPath -is [string] -and -not [string]::IsNullOrWhiteSpace($payload.transcriptPath)) {
         $sessionArgs += @("--agent-session-path", "$($payload.transcriptPath)")
     }
-    # Herdr rejects the whole report when the command breaks its rules, so a
-    # conversation id it cannot carry leaves Herdr to its built-in command.
-    $launchFlags = @()
-    try { $launchFlags = @(Get-LaunchFlags) } catch { }
-    $resumeArgv = @("agy") + $launchFlags + @("--conversation", "$conversationId")
-    $resumeBytes = ($resumeArgv | ForEach-Object { [System.Text.Encoding]::UTF8.GetByteCount($_) } | Measure-Object -Sum).Sum
-    $resumeInvalid = @($resumeArgv | Where-Object { $_ -match "[\p{Cc}']" }).Count -gt 0
-    if ($resumeArgv.Count -le 64 -and $resumeBytes -le 8192 -and -not $resumeInvalid) {
-        $sessionArgs += @("--") + $resumeArgv
+    # Without agy's own command line the command is unknown, so it is left out
+    # rather than replacing one reported earlier. Herdr rejects the whole report
+    # when the command breaks its rules, so a conversation id it cannot carry is
+    # left out too; Herdr then uses its built-in command.
+    $launchFlags = $null
+    try { $launchFlags = Get-LaunchFlags } catch { }
+    if ($null -ne $launchFlags) {
+        $resumeArgv = @("agy") + $launchFlags + @("--conversation", "$conversationId")
+        $resumeBytes = ($resumeArgv | ForEach-Object { [System.Text.Encoding]::UTF8.GetByteCount($_) } | Measure-Object -Sum).Sum
+        $resumeInvalid = @($resumeArgv | Where-Object { $_ -match "[\p{Cc}']" }).Count -gt 0
+        if ($resumeArgv.Count -le 64 -and $resumeBytes -le 8192 -and -not $resumeInvalid) {
+            $sessionArgs += @("--") + $resumeArgv
+        }
     }
     & $herdr @sessionArgs 2>$null | Out-Null
 } catch {

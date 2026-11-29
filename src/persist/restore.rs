@@ -893,25 +893,27 @@ fn pane_restore_startup<'a>(
         None
     } else if let Some(resume) = reported_resume {
         let mut plan = reported_resume_from_snapshot(resume).plan(cwd);
-        // A reported command that names the pane's known session resumes that
+        // A command that selects a session Herdr can read resumes that
         // session, so it deduplicates with every other restore of it, whatever
-        // flags the command carries.
-        if let Some(session_key) = session
-            .filter(|session| {
-                session.source == resume.source
-                    && session.agent == resume.agent
-                    && resume.argv.iter().any(|arg| *arg == session.value)
-            })
-            .and_then(|session| {
-                let persisted = persisted_agent_session_from_snapshot(session)?;
-                Some(crate::agent_resume::dedupe_key(
-                    &session.source,
-                    &session.agent,
-                    &persisted.session_ref,
-                ))
-            })
-        {
-            plan.dedupe_key = session_key;
+        // flags it carries. Other commands keep their directory-and-argv key.
+        if let Some(persisted) = crate::agent_resume::reported_resume_session(
+            &resume.source,
+            &resume.agent,
+            &resume.argv,
+        )
+        .and_then(|value| {
+            crate::agent_resume::session_ref_from_snapshot(
+                &resume.source,
+                &resume.agent,
+                crate::agent_resume::AgentSessionRefKind::Id,
+                value,
+            )
+        }) {
+            plan.dedupe_key = crate::agent_resume::dedupe_key(
+                &resume.source,
+                &resume.agent,
+                &persisted.session_ref,
+            );
         }
         Some(plan)
     } else {
@@ -1707,43 +1709,56 @@ mod tests {
             kind: crate::agent_resume::AgentSessionRefKind::Id,
             value: "conversation-1".into(),
         };
-        let reported = |flags: &[&str]| super::super::snapshot::PaneAgentResumeSnapshot {
+        let command = |args: &[&str]| super::super::snapshot::PaneAgentResumeSnapshot {
             source: "herdr:antigravity_cli".into(),
             agent: "agy".into(),
             argv: std::iter::once("agy")
-                .chain(flags.iter().copied())
-                .chain(["--conversation", "conversation-1"])
+                .chain(args.iter().copied())
                 .map(String::from)
                 .collect(),
         };
-        let skip = reported(&["--dangerously-skip-permissions"]);
-        let model = reported(&["--model", "m"]);
+        let skip = command(&[
+            "--dangerously-skip-permissions",
+            "--conversation",
+            "conversation-1",
+        ]);
+        let model = command(&["--model", "m", "--conversation", "conversation-1"]);
+        let inline = command(&["--sandbox", "--conversation=conversation-1"]);
         let cwd = std::path::Path::new("/project");
-
-        let mut resumed = HashSet::new();
-        let mut agent_restore = AgentRestoreState {
-            enabled: true,
-            resumed_sessions: &mut resumed,
+        let restore = |panes: &[Option<&super::super::snapshot::PaneAgentResumeSnapshot>]| {
+            let mut resumed = HashSet::new();
+            let mut agent_restore = AgentRestoreState {
+                enabled: true,
+                resumed_sessions: &mut resumed,
+            };
+            panes
+                .iter()
+                .map(|resume| {
+                    pane_restore_startup(Some(&session), *resume, cwd, None, &mut agent_restore)
+                        .duplicate_agent_session
+                })
+                .collect::<Vec<_>>()
         };
-        let first = pane_restore_startup(Some(&session), None, cwd, None, &mut agent_restore);
-        assert!(first.restore_plan.is_some());
-        let reported_copy =
-            pane_restore_startup(Some(&session), Some(&skip), cwd, None, &mut agent_restore);
-        assert!(reported_copy.duplicate_agent_session);
 
-        let mut resumed = HashSet::new();
-        let mut agent_restore = AgentRestoreState {
-            enabled: true,
-            resumed_sessions: &mut resumed,
-        };
-        let first =
-            pane_restore_startup(Some(&session), Some(&skip), cwd, None, &mut agent_restore);
-        assert_eq!(first.restore_plan.unwrap().argv, skip.argv);
-        let other_flags =
-            pane_restore_startup(Some(&session), Some(&model), cwd, None, &mut agent_restore);
-        assert!(other_flags.duplicate_agent_session);
-        let native = pane_restore_startup(Some(&session), None, cwd, None, &mut agent_restore);
-        assert!(native.duplicate_agent_session);
+        // Native restore and every spelling of a command for the conversation
+        // launch it once, whatever flags they carry.
+        assert_eq!(
+            restore(&[None, Some(&skip), Some(&model), Some(&inline)]),
+            [false, true, true, true]
+        );
+        assert_eq!(restore(&[Some(&inline), None]), [false, true]);
+
+        // The conversation is what agy would open: a prompt that happens to
+        // match is not a selector, and the last selector wins.
+        let prompt = command(&["-i", "conversation-1", "--conversation", "other"]);
+        let reselected = command(&["--conversation", "conversation-1", "--conversation=other"]);
+        assert_eq!(restore(&[None, Some(&prompt)]), [false, false]);
+        assert_eq!(restore(&[None, Some(&reselected)]), [false, false]);
+        assert_eq!(restore(&[Some(&prompt), Some(&reselected)]), [false, true]);
+
+        // A command Herdr cannot read keeps its own directory-and-argv key.
+        let unknown = command(&["--future-flag", "--conversation", "conversation-1"]);
+        assert_eq!(restore(&[None, Some(&unknown)]), [false, false]);
     }
 
     #[test]

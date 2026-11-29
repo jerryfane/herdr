@@ -338,6 +338,89 @@ pub fn dedupe_key(source: &str, agent: &str, session_ref: &AgentSessionRef) -> S
     )
 }
 
+/// The session a reported resume command selects, when Herdr can read it from
+/// the command. Restore uses it to recognize two commands for one session.
+pub fn reported_resume_session<'a>(
+    source: &str,
+    agent: &str,
+    argv: &'a [String],
+) -> Option<&'a str> {
+    match (source, agent) {
+        ("herdr:antigravity_cli", "agy") => agy_conversation_selector(argv),
+        _ => None,
+    }
+}
+
+/// agy flags that take a value, and its switches, from the agy CLI reference.
+const AGY_VALUE_FLAGS: &[&str] = &[
+    "add-dir",
+    "agent",
+    "conversation",
+    "effort",
+    "i",
+    "input-format",
+    "json-schema",
+    "log-file",
+    "mode",
+    "model",
+    "output-format",
+    "p",
+    "print",
+    "print-timeout",
+    "project",
+    "prompt",
+    "prompt-interactive",
+    "r",
+    "resume",
+    "settings",
+];
+const AGY_SWITCHES: &[&str] = &[
+    "c",
+    "continue",
+    "dangerously-skip-permissions",
+    "disable-slash-commands",
+    "new-project",
+    "remote-agent",
+    "remote-control",
+    "sandbox",
+];
+
+/// The conversation `agy` would open, read with Go flag rules: the last
+/// `--conversation` wins and parsing stops at the first non-flag argument. An
+/// unknown flag makes the command unreadable.
+fn agy_conversation_selector(argv: &[String]) -> Option<&str> {
+    let (command, args) = argv.split_first()?;
+    if command != "agy" {
+        return None;
+    }
+    let mut args = args.iter();
+    let mut selector = None;
+    while let Some(arg) = args.next() {
+        if arg == "-" || arg == "--" || !arg.starts_with('-') {
+            break;
+        }
+        let flag = arg.strip_prefix("--").unwrap_or(&arg[1..]);
+        let (name, inline) = match flag.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (flag, None),
+        };
+        if AGY_SWITCHES.contains(&name) {
+            continue;
+        }
+        if !AGY_VALUE_FLAGS.contains(&name) {
+            return None;
+        }
+        let value = match inline {
+            Some(value) => value,
+            None => args.next()?.as_str(),
+        };
+        if name == "conversation" {
+            selector = Some(value);
+        }
+    }
+    selector
+}
+
 pub(crate) fn is_official_agent_source(source: &str, agent: &str) -> bool {
     matches!(
         (source, agent),
