@@ -892,30 +892,7 @@ fn pane_restore_startup<'a>(
     let restore_plan = if !agent_restore.enabled {
         None
     } else if let Some(resume) = reported_resume {
-        let mut plan = reported_resume_from_snapshot(resume).plan(cwd);
-        // A command that selects a session Herdr can read resumes that
-        // session, so it deduplicates with every other restore of it, whatever
-        // flags it carries. Other commands keep their directory-and-argv key.
-        if let Some(persisted) = crate::agent_resume::reported_resume_session(
-            &resume.source,
-            &resume.agent,
-            &resume.argv,
-        )
-        .and_then(|value| {
-            crate::agent_resume::session_ref_from_snapshot(
-                &resume.source,
-                &resume.agent,
-                crate::agent_resume::AgentSessionRefKind::Id,
-                value,
-            )
-        }) {
-            plan.dedupe_key = crate::agent_resume::dedupe_key(
-                &resume.source,
-                &resume.agent,
-                &persisted.session_ref,
-            );
-        }
-        Some(plan)
+        Some(reported_resume_from_snapshot(resume).plan(cwd))
     } else {
         session.and_then(|session| restore_plan_for_snapshot(session, true))
     };
@@ -1756,9 +1733,20 @@ mod tests {
         assert_eq!(restore(&[None, Some(&reselected)]), [false, false]);
         assert_eq!(restore(&[Some(&prompt), Some(&reselected)]), [false, true]);
 
-        // A command Herdr cannot read keeps its own directory-and-argv key.
+        // A command agy would reject, or one Herdr cannot read, keeps its own
+        // directory-and-argv key, so it cannot hold back the native restore.
         let unknown = command(&["--future-flag", "--conversation", "conversation-1"]);
-        assert_eq!(restore(&[None, Some(&unknown)]), [false, false]);
+        let rejected = command(&["--sandbox=typo", "--conversation=conversation-1"]);
+        let print = command(&["-p", "hi", "--conversation", "conversation-1"]);
+        assert_eq!(
+            restore(&[Some(&unknown), Some(&rejected), Some(&print), None]),
+            [false, false, false, false]
+        );
+
+        // The Windows executable name selects the same conversation.
+        let mut windows = command(&["--sandbox=false", "--conversation=conversation-1"]);
+        windows.argv[0] = "agy.exe".into();
+        assert_eq!(restore(&[None, Some(&windows)]), [false, true]);
     }
 
     #[test]

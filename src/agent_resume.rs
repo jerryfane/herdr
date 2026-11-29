@@ -36,19 +36,29 @@ pub struct ReportedAgentResume {
 }
 
 impl ReportedAgentResume {
-    /// The same command can name different sessions in different directories,
-    /// for example `agent --continue`, so the directory is part of its identity.
+    /// A command that selects a session Herdr can read resumes that session,
+    /// so it shares that session's key with every other restore of it,
+    /// whatever flags it carries. Any other command can name different
+    /// sessions in different directories, for example `agent --continue`, so
+    /// its key is the directory and the command.
     pub fn plan(&self, cwd: &Path) -> AgentResumePlan {
+        let session_key = reported_resume_session(&self.source, &self.agent, &self.argv)
+            .and_then(|value| {
+                session_ref_from_snapshot(&self.source, &self.agent, AgentSessionRefKind::Id, value)
+            })
+            .map(|persisted| dedupe_key(&self.source, &self.agent, &persisted.session_ref));
         AgentResumePlan {
             agent: self.agent.clone(),
             argv: self.argv.clone(),
-            dedupe_key: format!(
-                "{}\u{0}{}\u{0}{}\u{0}argv\u{0}{}",
-                self.source,
-                self.agent,
-                cwd.display(),
-                self.argv.join("\u{0}")
-            ),
+            dedupe_key: session_key.unwrap_or_else(|| {
+                format!(
+                    "{}\u{0}{}\u{0}{}\u{0}argv\u{0}{}",
+                    self.source,
+                    self.agent,
+                    cwd.display(),
+                    self.argv.join("\u{0}")
+                )
+            }),
         }
     }
 }
@@ -339,36 +349,27 @@ pub fn dedupe_key(source: &str, agent: &str, session_ref: &AgentSessionRef) -> S
 }
 
 /// The session a reported resume command selects, when Herdr can read it from
-/// the command. Restore uses it to recognize two commands for one session.
-pub fn reported_resume_session<'a>(
-    source: &str,
-    agent: &str,
-    argv: &'a [String],
-) -> Option<&'a str> {
+/// the command.
+fn reported_resume_session<'a>(source: &str, agent: &str, argv: &'a [String]) -> Option<&'a str> {
     match (source, agent) {
         ("herdr:antigravity_cli", "agy") => agy_conversation_selector(argv),
         _ => None,
     }
 }
 
-/// agy flags that take a value, and its switches, from the agy CLI reference.
+/// agy flags that take a value, from the agy CLI reference. Print-mode flags
+/// are left out: such a command answers a prompt and exits instead of
+/// reopening the conversation.
 const AGY_VALUE_FLAGS: &[&str] = &[
     "add-dir",
     "agent",
     "conversation",
     "effort",
     "i",
-    "input-format",
-    "json-schema",
     "log-file",
     "mode",
     "model",
-    "output-format",
-    "p",
-    "print",
-    "print-timeout",
     "project",
-    "prompt",
     "prompt-interactive",
     "r",
     "resume",
@@ -384,13 +385,18 @@ const AGY_SWITCHES: &[&str] = &[
     "remote-control",
     "sandbox",
 ];
+/// The values Go's `strconv.ParseBool` accepts for `--switch=value`.
+const GO_BOOLS: &[&str] = &[
+    "1", "t", "T", "TRUE", "true", "True", "0", "f", "F", "FALSE", "false", "False",
+];
 
 /// The conversation `agy` would open, read with Go flag rules: the last
-/// `--conversation` wins and parsing stops at the first non-flag argument. An
-/// unknown flag makes the command unreadable.
+/// `--conversation` wins and parsing stops at the first non-flag argument. A
+/// flag agy would reject, or one Herdr does not know, makes the command
+/// unreadable.
 fn agy_conversation_selector(argv: &[String]) -> Option<&str> {
     let (command, args) = argv.split_first()?;
-    if command != "agy" {
+    if command != "agy" && command != "agy.exe" {
         return None;
     }
     let mut args = args.iter();
@@ -405,6 +411,9 @@ fn agy_conversation_selector(argv: &[String]) -> Option<&str> {
             None => (flag, None),
         };
         if AGY_SWITCHES.contains(&name) {
+            if inline.is_some_and(|value| !GO_BOOLS.contains(&value)) {
+                return None;
+            }
             continue;
         }
         if !AGY_VALUE_FLAGS.contains(&name) {
