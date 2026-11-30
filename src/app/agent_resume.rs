@@ -364,7 +364,7 @@ impl App {
         mut plan: crate::agent_resume::AgentResumePlan,
         topics_enabled: bool,
     ) -> crate::agent_resume::AgentResumePlan {
-        if plan.agent == "omp" {
+        if topics_selects_build(&plan.agent) {
             plan.argv = self
                 .topics_config
                 .omp_launch_argv(&plan.argv, topics_enabled);
@@ -679,6 +679,12 @@ impl App {
             });
         }
     }
+}
+
+/// Whether Herdr picks this agent's executable at launch: omp runs the build its
+/// Topics switch selects (`[topics] omp_binary` or stock omp).
+pub(crate) fn topics_selects_build(agent: &str) -> bool {
+    agent == "omp"
 }
 
 fn transfer_resume_replaces_shell(

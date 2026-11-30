@@ -36,17 +36,21 @@ pub struct ReportedAgentResume {
 }
 
 impl ReportedAgentResume {
+    /// The session id the command itself selects, when Herdr can read it.
+    pub fn selected_session(&self) -> Option<&str> {
+        reported_resume_session(&self.source, &self.agent, &self.argv)
+            .filter(|value| valid_session_id(value))
+    }
+
     /// A command that selects a session Herdr can read resumes that session,
     /// so it shares that session's key with every other restore of it,
     /// whatever flags it carries. Any other command can name different
     /// sessions in different directories, for example `agent --continue`, so
     /// its key is the directory and the command.
     pub fn plan(&self, cwd: &Path) -> AgentResumePlan {
-        let session_key = reported_resume_session(&self.source, &self.agent, &self.argv)
-            .filter(|value| valid_session_id(value))
-            .map(|value| {
-                session_dedupe_key(&self.source, &self.agent, AgentSessionRefKind::Id, value)
-            });
+        let session_key = self.selected_session().map(|value| {
+            session_dedupe_key(&self.source, &self.agent, AgentSessionRefKind::Id, value)
+        });
         AgentResumePlan {
             agent: self.agent.clone(),
             argv: self.argv.clone(),

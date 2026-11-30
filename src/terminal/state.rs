@@ -2633,6 +2633,33 @@ impl TerminalState {
         self.reported_resume.as_ref()
     }
 
+    /// The reported command that resumes `session_ref` of `source`/`agent`, if
+    /// it is runnable and provably for that session: a command naming a session
+    /// must name this one, and one naming none must have been reported while the
+    /// pane held it. Anything else could reopen an earlier session.
+    pub fn reported_resume_for(
+        &self,
+        source: &str,
+        agent: &str,
+        session_ref: &crate::agent_resume::AgentSessionRef,
+    ) -> Option<&crate::agent_resume::ReportedAgentResume> {
+        let resume = self.reported_resume.as_ref()?;
+        if resume.source != source
+            || resume.agent != agent
+            || crate::agent_resume::validate_resume_argv(&resume.argv).is_err()
+        {
+            return None;
+        }
+        let for_session = match resume.selected_session() {
+            Some(selected) => {
+                session_ref.kind == crate::agent_resume::AgentSessionRefKind::Id
+                    && selected == session_ref.value
+            }
+            None => self.reported_resume_session.as_ref() == Some(session_ref),
+        };
+        for_session.then_some(resume)
+    }
+
     /// Changes whenever the stored resume command changes, so callers can
     /// persist removals as well as new commands.
     pub fn reported_resume_revision(&self) -> u64 {
