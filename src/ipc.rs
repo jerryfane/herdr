@@ -308,23 +308,34 @@ pub(crate) fn socket_file_identity(path: &Path) -> io::Result<SocketFileIdentity
     }
 }
 
+/// What [`remove_socket_file_if_owned`] found at its path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SocketFileRemoval {
+    /// The socket file was ours and is gone now.
+    Removed,
+    /// No file was at the path.
+    Missing,
+    /// Another socket file holds the path; it was left in place.
+    NotOwned,
+}
+
 pub(crate) fn remove_socket_file_if_owned(
     path: &Path,
     identity: &SocketFileIdentity,
-) -> io::Result<()> {
+) -> io::Result<SocketFileRemoval> {
     let current = match socket_file_identity(path) {
         Ok(current) => current,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(SocketFileRemoval::Missing),
         Err(err) => return Err(err),
     };
 
     if current != *identity {
-        return Ok(());
+        return Ok(SocketFileRemoval::NotOwned);
     }
 
     match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(()) => Ok(SocketFileRemoval::Removed),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(SocketFileRemoval::Missing),
         Err(err) => Err(err),
     }
 }

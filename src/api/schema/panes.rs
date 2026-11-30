@@ -670,15 +670,17 @@ pub struct PaneReportAgentControlParams {
 /// state saw a user prompt enter the conversation the agent is running
 /// (steering or follow-up input taken in mid-run). Herdr answers the prompt
 /// log entries ahead of that prompt and marks it working. Ignored unless
-/// `source` and `agent` hold the pane's hook authority. No CLI projection:
-/// only integrations send it.
+/// `source` and `agent` hold the pane's hook authority. Each report needs its
+/// own request `id`: a request repeating the id of an earlier report is a
+/// retry and changes nothing. No CLI projection: only integrations send it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PaneReportAgentPromptParams {
     pub pane_id: String,
     pub source: String,
     pub agent: String,
-    /// The prompt as the agent received it, matched against logged prompts.
-    /// Absent: the oldest queued prompt.
+    /// The prompt as the agent received it (a guest prompt with the guest's
+    /// label), matched against logged prompts in order: the oldest one no
+    /// earlier report named. Absent: the oldest queued prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     /// The agent's last reply before this prompt; recorded on the newest

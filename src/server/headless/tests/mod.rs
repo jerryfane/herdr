@@ -347,8 +347,10 @@ fn live_handoff_stops_before_handing_over_when_the_prompt_log_cannot_be_saved() 
             .contains("can't save the prompt log before the handoff"),
         "{err}"
     );
-    // Unsupported is reserved for supervision refusals (handoff_refused_supervised).
-    assert_ne!(err.kind(), io::ErrorKind::Unsupported);
+    // The save error is wrapped as Other, not passed through with its own
+    // kind (here EISDIR): Unsupported is reserved for supervision refusals
+    // (handoff_refused_supervised).
+    assert_eq!(err.kind(), io::ErrorKind::Other);
     assert!(fixture.server.app.state.prompt_log.is_dirty());
     assert!(!fixture.server.handoff_in_progress);
     assert!(!crate::server::handoff::handoff_socket_path().exists());

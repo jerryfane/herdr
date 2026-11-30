@@ -295,6 +295,9 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         drop(received.stream);
         crate::server::supervision::release_main_pid_before_exit_after_lost_commit(predecessor);
     }
+    if let Err(err) = &result {
+        warn!(err = %err, "handoff import server failed");
+    }
     crate::logging::shutdown("server");
     result
 }

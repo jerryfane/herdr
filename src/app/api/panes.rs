@@ -2391,8 +2391,9 @@ impl App {
     /// `pane.report_agent_prompt`: advance the pane's prompt log
     /// ([`crate::persist::prompt_log::PromptLog::advance_consumed`]) when the
     /// integration holding the pane's hook authority saw a user prompt enter
-    /// the running conversation. A report from any other source changes
-    /// nothing, so a stale or foreign integration cannot close prompts.
+    /// the running conversation. The request id tells a new report from a
+    /// transport retry. A report from any other source changes nothing, so a
+    /// stale or foreign integration cannot close prompts.
     pub(super) fn handle_pane_report_agent_prompt(
         &mut self,
         id: String,
@@ -2421,6 +2422,7 @@ impl App {
         let terminal_id = terminal.id.as_str().to_owned();
         self.state.prompt_log.advance_consumed(
             &terminal_id,
+            &id,
             params.text.as_deref(),
             params.reply.as_deref(),
             crate::app::actions::current_unix_ms(),

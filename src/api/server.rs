@@ -166,7 +166,9 @@ impl Drop for ServerHandle {
 }
 
 impl ServerHandle {
-    pub(crate) fn remove_socket_file_if_owned(&self) -> std::io::Result<()> {
+    pub(crate) fn remove_socket_file_if_owned(
+        &self,
+    ) -> std::io::Result<crate::ipc::SocketFileRemoval> {
         remove_socket_file_if_owned(&self.path, &self.identity)
     }
 
