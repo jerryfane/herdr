@@ -457,6 +457,9 @@ pub struct TerminalState {
     pub restore_error: Option<String>,
 }
 
+/// A pane's agent session: its source, agent and session reference.
+pub type CurrentSession<'a> = (&'a str, &'a str, &'a crate::agent_resume::AgentSessionRef);
+
 impl TerminalState {
     pub fn new(id: TerminalId, cwd: PathBuf) -> Self {
         Self {
@@ -1862,7 +1865,7 @@ impl TerminalState {
 
     /// The pane's source, agent and session: the hook authority's session
     /// when it reported one, otherwise the persisted session.
-    fn current_session(&self) -> Option<(&str, &str, &crate::agent_resume::AgentSessionRef)> {
+    pub fn current_session(&self) -> Option<CurrentSession<'_>> {
         self.hook_authority
             .as_ref()
             .and_then(|authority| {
@@ -2633,31 +2636,26 @@ impl TerminalState {
         self.reported_resume.as_ref()
     }
 
-    /// The reported command that resumes `session_ref` of `source`/`agent`, if
-    /// it is runnable and provably for that session: a command naming a session
-    /// must name this one, and one naming none must have been reported while the
-    /// pane held it. Anything else could reopen an earlier session.
-    pub fn reported_resume_for(
+    /// The pane's current session with the reported command that resumes
+    /// exactly it, if any: a runnable command from the session's reporter that
+    /// selects this session by name. A command naming no session
+    /// (`claude --continue`) can open another one by the time it runs, so it
+    /// never qualifies.
+    pub fn current_session_resume(
         &self,
-        source: &str,
-        agent: &str,
-        session_ref: &crate::agent_resume::AgentSessionRef,
-    ) -> Option<&crate::agent_resume::ReportedAgentResume> {
-        let resume = self.reported_resume.as_ref()?;
-        if resume.source != source
-            || resume.agent != agent
-            || crate::agent_resume::validate_resume_argv(&resume.argv).is_err()
-        {
-            return None;
-        }
-        let for_session = match resume.selected_session() {
-            Some(selected) => {
-                session_ref.kind == crate::agent_resume::AgentSessionRefKind::Id
-                    && selected == session_ref.value
-            }
-            None => self.reported_resume_session.as_ref() == Some(session_ref),
-        };
-        for_session.then_some(resume)
+    ) -> Option<(
+        CurrentSession<'_>,
+        Option<&crate::agent_resume::ReportedAgentResume>,
+    )> {
+        let (source, agent, session_ref) = self.current_session()?;
+        let resume = self.reported_resume.as_ref().filter(|resume| {
+            resume.source == source
+                && resume.agent == agent
+                && crate::agent_resume::validate_resume_argv(&resume.argv).is_ok()
+                && session_ref.kind == crate::agent_resume::AgentSessionRefKind::Id
+                && resume.selected_session() == Some(session_ref.value.as_str())
+        });
+        Some(((source, agent, session_ref), resume))
     }
 
     /// Changes whenever the stored resume command changes, so callers can
