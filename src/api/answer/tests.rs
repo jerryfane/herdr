@@ -1089,6 +1089,10 @@ impl Drop for AgyHarness {
 }
 
 fn agy_harness(raw_questions: Value) -> AgyHarness {
+    agy_harness_with_status(raw_questions, 2)
+}
+
+fn agy_harness_with_status(raw_questions: Value, status: i64) -> AgyHarness {
     static NEXT_AGY: AtomicU64 = AtomicU64::new(0);
     let n = NEXT_AGY.fetch_add(1, Ordering::Relaxed);
     let dir =
@@ -1106,6 +1110,14 @@ fn agy_harness(raw_questions: Value) -> AgyHarness {
         &call_id,
         &raw_questions,
     );
+    if status != 2 {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE steps SET status = ?1 WHERE idx = 1",
+            rusqlite::params![status],
+        )
+        .unwrap();
+    }
     let pane_id = format!("w9:p{n}");
     let mut agent = harness(deploy_question()).agent.clone();
     agent.agent = Some("agy".into());
@@ -1183,14 +1195,17 @@ fn agy_answer_single_select_moves_cursor_and_confirms_in_db() {
     }]));
     let db_path = h.fake.lock().unwrap().db_path.clone();
 
-    // 1-question single-select agy ask surfaces as a plain answerable PendingAsk.
+    // 1-question single-select agy ask surfaces as a structured AskForm PendingAsk
+    // (with `other: true` for Write-in...), while legacy `agent.answer` remains supported.
     let pending = crate::agent_transcript::agy::pending_ask(&db_path)
         .unwrap()
         .expect("pending ask");
     assert_eq!(pending.id, h.ask_id);
-    assert!(pending.form.is_none());
-    assert!(pending.answerable);
-    assert!(!pending.form_answerable);
+    let form = pending.form.as_ref().expect("single-select AskForm");
+    assert_eq!(form.fields.len(), 1);
+    assert!(form.fields[0].other);
+    assert!(!pending.answerable);
+    assert!(pending.form_answerable);
     assert!(pending.dismissable);
     assert_eq!(pending.questions[0].recommended, Some(0));
 
@@ -1203,7 +1218,7 @@ fn agy_answer_single_select_moves_cursor_and_confirms_in_db() {
     assert_eq!(res["result"]["status"], "answered", "{res}");
     assert_eq!(h.fake.lock().unwrap().keys, ["down", "down", "enter"]);
 
-    // Settled transcript entry is a plain Ask with clean answer string (no question prefix).
+    // Settled transcript entry is a structured AskForm with per-question Q→A and compat answer.
     let page = crate::agent_transcript::agy::read_page(
         &db_path,
         &crate::agent_transcript::PageRequest::default(),
@@ -1215,11 +1230,16 @@ fn agy_answer_single_select_moves_cursor_and_confirms_in_db() {
         Some(crate::api::schema::TranscriptEntry::Ask {
             id,
             answer: Some(ans),
-            form: None,
-            form_answer: None,
-            form_status: None,
+            form: Some(_),
+            form_answer: Some(fa),
+            form_status: Some(crate::api::schema::AskFormStatus::Answered),
             ..
-        }) if id == &h.ask_id && ans == &["Canary"]
+        }) if id == &h.ask_id
+            && fa.len() == 1
+            && fa[0].name == "q1"
+            && fa[0].question == "Which branch?"
+            && fa[0].answer == "Canary"
+            && ans == &["Which branch?: Canary"]
     ));
 
     // Second attempt on same ask_id is refused by claim without pressing any keys.
@@ -1258,7 +1278,7 @@ fn agy_answer_plain_single_select_exact_match_gating_and_dismiss() {
     assert_eq!(ok["result"]["status"], "answered", "{ok}");
     assert_eq!(h.fake.lock().unwrap().keys, ["enter"]);
 
-    // 2) Single-select dismiss sends one Esc and renders plain cancelled Ask entry.
+    // 2) Single-select dismiss sends one Esc and renders cancelled AskForm entry.
     let h_dismiss = agy_harness(json!([{
         "question": "Proceed?",
         "is_multi_select": false,
@@ -1285,11 +1305,11 @@ fn agy_answer_plain_single_select_exact_match_gating_and_dismiss() {
         Some(crate::api::schema::TranscriptEntry::Ask {
             id,
             answer: None,
-            form: None,
-            form_answer: None,
+            form: Some(_),
+            form_answer: Some(fa),
             form_status: Some(crate::api::schema::AskFormStatus::Cancelled),
             ..
-        }) if id == &h_dismiss.ask_id
+        }) if id == &h_dismiss.ask_id && fa.is_empty()
     ));
 
     // 3) Multi-select, multi-question, and duplicate-option asks refuse agent.answer
@@ -1366,7 +1386,7 @@ fn agy_answer_plain_single_select_exact_match_gating_and_dismiss() {
         crate::agent_transcript::agy::pending_ask(&h_dup.fake.lock().unwrap().db_path)
             .unwrap()
             .unwrap();
-    assert!(dup_pending.form.is_none());
+    assert!(dup_pending.form.is_some());
     assert!(!dup_pending.answerable);
     assert!(!dup_pending.form_answerable);
     let p_dup = AgentAnswerParams {
@@ -1613,4 +1633,117 @@ fn agy_dismiss_ask_skips_single_and_multi_question_and_refuses_active_write_in()
     });
     assert_eq!(r_multi["result"]["dismissed"], true, "{r_multi}");
     assert_eq!(h_multi.fake.lock().unwrap().keys, ["escape", "escape"]);
+}
+
+#[test]
+fn agy_answer_form_single_select_waiting_status_listed_option_other_and_dismiss() {
+    // Real agy stores active ask_question steps with CORTEX_STEP_STATUS_WAITING = 9.
+    const STATUS_WAITING: i64 = 9;
+
+    // 1) Listed option via agent.answer_form on a 1-question single-select WAITING ask.
+    let h_opt = agy_harness_with_status(
+        json!([{
+            "question": "Which branch?",
+            "is_multi_select": false,
+            "options": ["(Recommended) Main", "Preview", "Canary"]
+        }]),
+        STATUS_WAITING,
+    );
+    let opt_db = h_opt.fake.lock().unwrap().db_path.clone();
+    let pending = crate::agent_transcript::agy::pending_ask(&opt_db)
+        .unwrap()
+        .expect("STATUS_WAITING ask_question must produce pending_ask");
+    assert_eq!(pending.id, h_opt.ask_id);
+    assert!(!pending.answerable);
+    assert!(pending.form_answerable);
+    assert!(pending.dismissable);
+    let form = pending.form.as_ref().expect("AskForm present");
+    assert_eq!(form.fields.len(), 1);
+    assert!(!form.fields[0].multi);
+    assert!(form.fields[0].other);
+
+    let p_opt = AgentAnswerFormParams {
+        target: h_opt.pane_id.clone(),
+        ask_id: h_opt.ask_id.clone(),
+        values: serde_json::from_value(json!({
+            "q1": { "options": ["Preview"] }
+        }))
+        .unwrap(),
+    };
+    let r_opt = run_agy_app(&h_opt, |tx| {
+        answer_form_response("wopt".into(), &p_opt, tx, FAST)
+    });
+    assert_eq!(r_opt["result"]["status"], "answered", "{r_opt}");
+    assert_eq!(
+        r_opt["result"]["answers"],
+        json!([{"name": "q1", "question": "Which branch?", "answer": "Preview"}])
+    );
+    assert_eq!(h_opt.fake.lock().unwrap().keys, ["down", "enter"]);
+
+    // 2) Write-in "Other" via agent.answer_form on a 1-question single-select WAITING ask.
+    let h_other = agy_harness_with_status(
+        json!([{
+            "question": "Preferred port?",
+            "is_multi_select": false,
+            "options": ["8080", "9090"]
+        }]),
+        STATUS_WAITING,
+    );
+    let p_other = AgentAnswerFormParams {
+        target: h_other.pane_id.clone(),
+        ask_id: h_other.ask_id.clone(),
+        values: serde_json::from_value(json!({
+            "q1": { "other": "4040" }
+        }))
+        .unwrap(),
+    };
+    let r_other = run_agy_app(&h_other, |tx| {
+        answer_form_response("wother".into(), &p_other, tx, FAST)
+    });
+    assert_eq!(r_other["result"]["status"], "answered", "{r_other}");
+    assert_eq!(
+        r_other["result"]["answers"],
+        json!([{"name": "q1", "question": "Preferred port?", "answer": "4040"}])
+    );
+    assert_eq!(
+        h_other.fake.lock().unwrap().keys,
+        ["down", "down", "enter", "text:4040", "enter"]
+    );
+
+    // 3) Dismiss via agent.dismiss_ask on a 1-question single-select WAITING ask.
+    let h_dismiss = agy_harness_with_status(
+        json!([{
+            "question": "Proceed?",
+            "is_multi_select": false,
+            "options": ["Yes", "No"]
+        }]),
+        STATUS_WAITING,
+    );
+    let dismiss_db = h_dismiss.fake.lock().unwrap().db_path.clone();
+    let d_params = AgentDismissAskParams {
+        target: h_dismiss.pane_id.clone(),
+        ask_id: h_dismiss.ask_id.clone(),
+    };
+    let r_dismiss = run_agy_app(&h_dismiss, |tx| {
+        dismiss_response("wdis".into(), &d_params, tx, FAST)
+    });
+    assert_eq!(r_dismiss["result"]["dismissed"], true, "{r_dismiss}");
+    assert_eq!(h_dismiss.fake.lock().unwrap().keys, ["escape"]);
+    let d_page = crate::agent_transcript::agy::read_page(
+        &dismiss_db,
+        &crate::agent_transcript::PageRequest::default(),
+    )
+    .unwrap();
+    assert!(d_page.pending_ask.is_none());
+    assert!(matches!(
+        d_page.entries.last(),
+        Some(crate::api::schema::TranscriptEntry::Ask {
+            id,
+            answer: None,
+            form: Some(_),
+            form_answer: Some(fa),
+            form_status: Some(crate::api::schema::AskFormStatus::Cancelled),
+            ..
+        }) if id == &h_dismiss.ask_id && fa.is_empty()
+    ));
 }
