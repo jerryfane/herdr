@@ -242,12 +242,24 @@ impl HeadlessServer {
             return Err(err);
         }
 
-        if let Some(api_server) = &self.api_server {
-            let _ = api_server.remove_socket_file_if_owned();
-        } else {
-            let _ = std::fs::remove_file(crate::api::socket_path());
-        }
-        let _ = remove_socket_file_if_owned(&self.client_socket_path, &self.client_socket_identity);
+        // The replacement binds these paths once they stop accepting
+        // connections, so what each removal found is logged.
+        let api_removal = match &self.api_server {
+            Some(api_server) => api_server.remove_socket_file_if_owned(),
+            None => match std::fs::remove_file(crate::api::socket_path()) {
+                Ok(()) => Ok(crate::ipc::SocketFileRemoval::Removed),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    Ok(crate::ipc::SocketFileRemoval::Missing)
+                }
+                Err(err) => Err(err),
+            },
+        };
+        log_handoff_socket_removal("api", &crate::api::socket_path(), api_removal);
+        log_handoff_socket_removal(
+            "client",
+            &self.client_socket_path,
+            remove_socket_file_if_owned(&self.client_socket_path, &self.client_socket_identity),
+        );
         let ready = match crate::server::handoff::wait_ready(&mut stream) {
             Ok(ready) => ready,
             Err(err) => {
@@ -563,23 +575,62 @@ impl HeadlessServer {
     }
 }
 
+/// Logs what removing an old public socket file at handoff found.
+#[cfg(unix)]
+fn log_handoff_socket_removal(
+    socket: &str,
+    path: &Path,
+    removal: io::Result<crate::ipc::SocketFileRemoval>,
+) {
+    match removal {
+        Ok(crate::ipc::SocketFileRemoval::Removed) => {
+            info!(socket, path = %path.display(), "removed old server socket for handoff");
+        }
+        Ok(crate::ipc::SocketFileRemoval::Missing) => {
+            warn!(socket, path = %path.display(), "old server socket was already gone at handoff");
+        }
+        Ok(crate::ipc::SocketFileRemoval::NotOwned) => {
+            warn!(
+                socket,
+                path = %path.display(),
+                "old server socket path holds another socket at handoff; left it in place"
+            );
+        }
+        Err(err) => {
+            warn!(
+                socket,
+                path = %path.display(),
+                err = %err,
+                "failed to remove old server socket at handoff"
+            );
+        }
+    }
+}
+
 #[cfg(unix)]
 pub(super) fn wait_for_old_public_sockets_to_close(timeout: Duration) -> io::Result<()> {
     let deadline = Instant::now() + timeout;
     let api_socket = api::socket_path();
     let client_socket = client_socket_path();
+    let mut still_open = Vec::new();
     while Instant::now() < deadline {
-        let api_open = api_socket.exists() && crate::ipc::connect_local_stream(&api_socket).is_ok();
-        let client_open =
-            client_socket.exists() && crate::ipc::connect_local_stream(&client_socket).is_ok();
-        if !api_open && !client_open {
+        still_open.clear();
+        for (socket, path) in [("api", &api_socket), ("client", &client_socket)] {
+            if path.exists() && crate::ipc::connect_local_stream(path).is_ok() {
+                still_open.push(format!("{socket} {}", path.display()));
+            }
+        }
+        if still_open.is_empty() {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
     Err(io::Error::new(
         io::ErrorKind::TimedOut,
-        "old server sockets did not close before handoff import bind",
+        format!(
+            "old server sockets did not close before handoff import bind; still accepting: {}",
+            still_open.join(", ")
+        ),
     ))
 }
 

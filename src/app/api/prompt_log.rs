@@ -753,8 +753,8 @@ mod tests {
             crate::workspace::public_pane_id_for_number(&workspace.id, number)
         };
         let terminal_id = first_terminal_id(&app);
-        let chat = |app: &mut App, text: &str, agent_was_working: bool| {
-            let id = app.state.prompt_log.record_chat_prompt(
+        let record = |app: &mut App, text: &str, agent_was_working: bool| {
+            app.state.prompt_log.record_chat_prompt(
                 current_unix_ms(),
                 public_pane_id.clone(),
                 terminal_id.clone(),
@@ -764,7 +764,10 @@ mod tests {
                 None,
                 text,
                 agent_was_working,
-            );
+            )
+        };
+        let chat = |app: &mut App, text: &str, agent_was_working: bool| {
+            let id = record(app, text, agent_was_working);
             assert!(app
                 .state
                 .prompt_log
@@ -773,18 +776,25 @@ mod tests {
         };
         let first = chat(&mut app, "first", false);
         let second = chat(&mut app, "second", true);
-        let report = |app: &mut App, pane_id: &str, source: &str, agent: &str| {
-            let params = crate::api::schema::PaneReportAgentPromptParams {
-                pane_id: pane_id.to_owned(),
-                source: source.to_owned(),
-                agent: agent.to_owned(),
-                text: Some("second".into()),
-                reply: Some("first done".into()),
+        let request_ids = std::cell::Cell::new(0);
+        let report_text =
+            |app: &mut App, pane_id: &str, source: &str, agent: &str, text: &str, reply: &str| {
+                let params = crate::api::schema::PaneReportAgentPromptParams {
+                    pane_id: pane_id.to_owned(),
+                    source: source.to_owned(),
+                    agent: agent.to_owned(),
+                    text: Some(text.into()),
+                    reply: Some(reply.into()),
+                };
+                request_ids.set(request_ids.get() + 1);
+                let request_id = format!("r{}", request_ids.get());
+                let response: serde_json::Value =
+                    serde_json::from_str(&app.handle_pane_report_agent_prompt(request_id, params))
+                        .unwrap();
+                response
             };
-            let response: serde_json::Value =
-                serde_json::from_str(&app.handle_pane_report_agent_prompt("r".into(), params))
-                    .unwrap();
-            response
+        let report = |app: &mut App, pane_id: &str, source: &str, agent: &str| {
+            report_text(app, pane_id, source, agent, "second", "first done")
         };
         let state_of = |app: &App, id: &str| {
             app.state
@@ -836,6 +846,32 @@ mod tests {
         );
         assert_eq!(
             state_of(&app, &second),
+            Some((PromptLogState::Working, None))
+        );
+
+        // A report that beats the settlement of its prompt's Enter applies
+        // once the Enter lands.
+        let third = record(&mut app, "third", true);
+        let response = report_text(
+            &mut app,
+            &public_pane_id,
+            "herdr:omp",
+            "omp",
+            "third",
+            "second done",
+        );
+        assert!(response.get("error").is_none(), "{response}");
+        assert_eq!(
+            state_of(&app, &second),
+            Some((PromptLogState::Working, None))
+        );
+        app.handle_prompt_log_submission_settled(&third, true);
+        assert_eq!(
+            state_of(&app, &second),
+            Some((PromptLogState::Replied, Some("second done".into())))
+        );
+        assert_eq!(
+            state_of(&app, &third),
             Some((PromptLogState::Working, None))
         );
 

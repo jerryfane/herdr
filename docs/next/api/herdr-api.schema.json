@@ -5200,7 +5200,7 @@
           "type": "object"
         },
         "PaneReportAgentPromptParams": {
-          "description": "`pane.report_agent_prompt`: the integration reporting the pane's agent\nstate saw a user prompt enter the conversation the agent is running\n(steering or follow-up input taken in mid-run). Herdr answers the prompt\nlog entries ahead of that prompt and marks it working. Ignored unless\n`source` and `agent` hold the pane's hook authority. No CLI projection:\nonly integrations send it.",
+          "description": "`pane.report_agent_prompt`: the integration reporting the pane's agent\nstate saw a user prompt enter the conversation the agent is running\n(steering or follow-up input taken in mid-run). Herdr answers the prompt\nlog entries ahead of that prompt and marks it working. Ignored unless\n`source` and `agent` hold the pane's hook authority. Each report needs its\nown request `id`: a request repeating the id of an earlier report is a\nretry and changes nothing. No CLI projection: only integrations send it.",
           "properties": {
             "agent": {
               "type": "string"
@@ -5219,7 +5219,7 @@
               "type": "string"
             },
             "text": {
-              "description": "The prompt as the agent received it, matched against logged prompts.\nAbsent: the oldest queued prompt.",
+              "description": "The prompt as the agent received it (a guest prompt with the guest's\nlabel), matched against logged prompts in order: the oldest one no\nearlier report named. Absent: the oldest queued prompt.",
               "type": [
                 "string",
                 "null"

@@ -5394,9 +5394,10 @@ fn assert_agy_resume_boundaries(mut report: impl FnMut(&[&str], &str) -> Option<
     // once, together with Herdr's own restore of it. The flags come from the
     // hook's own declaration, so a newly kept flag is tested here too.
     let kept = |declaration: &str| -> Vec<String> {
-        let line = ANTIGRAVITY_CLI_HOOK_ASSET
-            .lines()
-            .find(|line| {
+        let lines: Vec<&str> = ANTIGRAVITY_CLI_HOOK_ASSET.lines().collect();
+        let start = lines
+            .iter()
+            .position(|line| {
                 line.trim_start()
                     .trim_start_matches('$')
                     .replace('_', "")
@@ -5404,13 +5405,28 @@ fn assert_agy_resume_boundaries(mut report: impl FnMut(&[&str], &str) -> Option<
                     .starts_with(declaration)
             })
             .unwrap_or_else(|| panic!("the hook declares {declaration}"));
-        let names: Vec<String> = line
-            .split('"')
-            .skip(1)
-            .step_by(2)
-            .map(String::from)
+        // The list runs to its closing bracket, which may be on a later line.
+        let rest = lines[start..].join("\n");
+        let open = rest
+            .find(['{', '('])
+            .unwrap_or_else(|| panic!("{declaration} is a bracketed list"));
+        let close = rest[open..]
+            .find(['}', ')'])
+            .map(|offset| open + offset)
+            .unwrap_or_else(|| panic!("{declaration} closes its list"));
+        let names: Vec<String> = rest[open + 1..close]
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(|item| {
+                item.strip_prefix('"')
+                    .and_then(|item| item.strip_suffix('"'))
+                    .filter(|name| !name.contains('"'))
+                    .unwrap_or_else(|| panic!("{declaration} lists quoted names, not {item:?}"))
+                    .to_owned()
+            })
             .collect();
-        assert!(!names.is_empty(), "{line}");
+        assert!(!names.is_empty(), "{declaration}");
         names
     };
     let mut every_kept_flag: Vec<String> = kept("keepswitches")
@@ -5422,7 +5438,12 @@ fn assert_agy_resume_boundaries(mut report: impl FnMut(&[&str], &str) -> Option<
     }
     let every_kept_flag: Vec<&str> = every_kept_flag.iter().map(String::as_str).collect();
     let argv = report(&every_kept_flag, "conv-1").expect("the hook reports the command");
-    assert_eq!(argv.len(), every_kept_flag.len() + 3, "{argv:?}");
+    let expected: Vec<String> = std::iter::once("agy")
+        .chain(every_kept_flag.iter().copied())
+        .chain(["--conversation", "conv-1"])
+        .map(String::from)
+        .collect();
+    assert_eq!(argv, expected);
     let resume = crate::agent_resume::ReportedAgentResume {
         source: "herdr:antigravity_cli".into(),
         agent: "agy".into(),
