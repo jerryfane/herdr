@@ -92,13 +92,52 @@ pub(crate) fn api_request_completed(
     outcome: &'static str,
     changes_ui: bool,
 ) {
+    api_request_completed_with_code(request_id, method, outcome, None, changes_ui);
+}
+
+pub(crate) fn api_request_completed_with_code(
+    request_id: &str,
+    method: &'static str,
+    outcome: &'static str,
+    error_code: Option<&str>,
+    changes_ui: bool,
+) {
     let event = "api.request.complete";
     let subsystem = "api";
     let message = "api request completed";
-    if outcome != "ok" || (changes_ui && !is_routine_api_method(method)) {
-        tracing::info!(event, subsystem, outcome, request_id, method, "{message}");
-    } else {
-        tracing::debug!(event, subsystem, outcome, request_id, method, "{message}");
+    let expected_quiet_error = !changes_ui
+        && error_code.is_some_and(|code| matches!(code, "topics_disabled" | "topics_unsupported"));
+    let log_info = (outcome != "ok" && !expected_quiet_error)
+        || (changes_ui && !is_routine_api_method(method));
+    match (log_info, error_code) {
+        (true, Some(code)) => {
+            tracing::info!(
+                event,
+                subsystem,
+                outcome,
+                code,
+                request_id,
+                method,
+                "{message}"
+            );
+        }
+        (true, None) => {
+            tracing::info!(event, subsystem, outcome, request_id, method, "{message}");
+        }
+        (false, Some(code)) => {
+            tracing::debug!(
+                event,
+                subsystem,
+                outcome,
+                code,
+                request_id,
+                method,
+                "{message}"
+            );
+        }
+        (false, None) => {
+            tracing::debug!(event, subsystem, outcome, request_id, method, "{message}");
+        }
     }
 }
 
@@ -676,5 +715,89 @@ mod tests {
         assert!(!rotated_log_path(&path, 1).exists());
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn api_request_completed_with_code_logs_error_codes_and_downgrades_expected_topics_codes() {
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        struct Guard(Arc<Mutex<Vec<u8>>>);
+        impl Write for Guard {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> MakeWriter<'a> for Capture {
+            type Writer = Guard;
+            fn make_writer(&'a self) -> Self::Writer {
+                Guard(Arc::clone(&self.0))
+            }
+        }
+
+        let capture_info = Capture::default();
+        let info_sub = tracing_subscriber::fmt()
+            .with_env_filter(EnvFilter::new("herdr=info"))
+            .with_writer(capture_info.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(info_sub, || {
+            api_request_completed_with_code(
+                "r-unreach",
+                "agent.topics.list",
+                "error",
+                Some("topics_unreachable"),
+                false,
+            );
+            api_request_completed_with_code(
+                "r-disabled",
+                "agent.topics.list",
+                "error",
+                Some("topics_disabled"),
+                false,
+            );
+            api_request_completed_with_code(
+                "r-unsup",
+                "agent.topics.list",
+                "error",
+                Some("topics_unsupported"),
+                false,
+            );
+        });
+        let info_out = String::from_utf8(capture_info.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            info_out.contains("code=\"topics_unreachable\"")
+                && info_out.contains("request_id=\"r-unreach\""),
+            "unexpected errors should log code at info: {info_out}"
+        );
+        assert!(
+            !info_out.contains("r-disabled") && !info_out.contains("r-unsup"),
+            "expected topics_disabled / topics_unsupported must not spam info logs: {info_out}"
+        );
+
+        let capture_debug = Capture::default();
+        let debug_sub = tracing_subscriber::fmt()
+            .with_env_filter(EnvFilter::new("herdr=debug"))
+            .with_writer(capture_debug.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(debug_sub, || {
+            api_request_completed_with_code(
+                "r-disabled",
+                "agent.topics.list",
+                "error",
+                Some("topics_disabled"),
+                false,
+            );
+        });
+        let debug_out = String::from_utf8(capture_debug.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            debug_out.contains("code=\"topics_disabled\"")
+                && debug_out.contains("request_id=\"r-disabled\""),
+            "expected topics_disabled should still log code at debug: {debug_out}"
+        );
     }
 }

@@ -130,6 +130,14 @@ impl AgentControls {
             .get(terminal_id)
             .is_some_and(|registered| registered.generation == generation)
     }
+
+    /// Whether the terminal's cached topic list currently has any topic in an
+    /// active worker state (`Starting` or `Running`).
+    pub(crate) fn has_active_topics(&self, terminal_id: &str) -> bool {
+        self.entries
+            .get(terminal_id)
+            .is_some_and(|registered| registered.list.has_active_topics())
+    }
 }
 
 /// The `topic_update` stream of one registered endpoint, opened on the first
@@ -290,6 +298,18 @@ impl ListCache {
 
     pub(crate) fn get(&self) -> Option<TopicList> {
         self.lock().list.clone()
+    }
+
+    /// Whether any cached topic worker is currently `Starting` or `Running`.
+    pub(crate) fn has_active_topics(&self) -> bool {
+        self.lock().list.as_ref().is_some_and(|list| {
+            list.topics.iter().any(|topic| {
+                matches!(
+                    topic.state,
+                    AgentTopicState::Starting | AgentTopicState::Running
+                )
+            })
+        })
     }
 
     /// Fill an empty cache with `list`; what the cache holds afterwards.
@@ -788,5 +808,56 @@ mod tests {
                 .code,
             "topics_unreachable"
         );
+    }
+
+    #[test]
+    fn has_active_topics_tracks_starting_and_running_workers() {
+        let cache = ListCache::default();
+        assert!(!cache.has_active_topics());
+
+        keep(
+            &cache,
+            answer(
+                vec![
+                    topic("idle", AgentTopicState::Idle),
+                    topic("closed", AgentTopicState::Closed),
+                    topic("dead", AgentTopicState::Dead),
+                    topic("unknown", AgentTopicState::Unknown),
+                ],
+                1,
+            ),
+        );
+        assert!(!cache.has_active_topics());
+
+        keep(
+            &cache,
+            answer(
+                vec![
+                    topic("idle", AgentTopicState::Idle),
+                    topic("boot", AgentTopicState::Starting),
+                ],
+                2,
+            ),
+        );
+        assert!(cache.has_active_topics());
+
+        keep(
+            &cache,
+            answer(
+                vec![
+                    topic("a", AgentTopicState::Running),
+                    topic("b", AgentTopicState::Running),
+                ],
+                3,
+            ),
+        );
+        assert!(cache.has_active_topics());
+
+        cache.apply_change("a", AgentTopicChangeReason::TurnSettled);
+        assert!(cache.has_active_topics(), "topic b is still running");
+        cache.apply_change("b", AgentTopicChangeReason::Closed);
+        assert!(!cache.has_active_topics(), "all topics settled or closed");
+        cache.apply_change("a", AgentTopicChangeReason::TurnStarted);
+        assert!(cache.has_active_topics(), "topic a started running again");
     }
 }

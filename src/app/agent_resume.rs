@@ -607,7 +607,10 @@ impl App {
             return AgentResumeStart::Declined;
         }
 
+        let launch_mark = runtime.user_input_mark();
         self.terminal_runtimes.insert(terminal_id.clone(), runtime);
+        self.topics_busy_input_mark
+            .insert(terminal_id.clone(), launch_mark);
         if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
             terminal.pending_agent_resume_plan = None;
             terminal.pending_launch_env.clear();

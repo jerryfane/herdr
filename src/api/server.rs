@@ -2035,12 +2035,7 @@ fn handle_principal_connection(
             let result = write_text_line_allow_disconnect(&mut stream, &response);
             let _ = response_write_tx.send(());
             match &result {
-                Ok(()) => crate::logging::api_request_completed(
-                    &request_id,
-                    method,
-                    api_response_outcome(&response),
-                    changes_ui,
-                ),
+                Ok(()) => log_api_response_completed(&request_id, method, &response, changes_ui),
                 Err(err) => {
                     crate::logging::api_request_failed(&request_id, method, &err.to_string())
                 }
@@ -2068,12 +2063,7 @@ fn finish_wait_response(
     };
     let result = write_text_line_allow_disconnect(stream, &response);
     match &result {
-        Ok(()) => crate::logging::api_request_completed(
-            request_id,
-            method,
-            api_response_outcome(&response),
-            changes_ui,
-        ),
+        Ok(()) => log_api_response_completed(request_id, method, &response, changes_ui),
         Err(err) => crate::logging::api_request_failed(request_id, method, &err.to_string()),
     }
     result
@@ -2471,12 +2461,7 @@ fn maybe_route_to_peer(
         }
     };
     match &result {
-        Ok(()) => crate::logging::api_request_completed(
-            request_id,
-            method,
-            api_response_outcome(&response),
-            changes_ui,
-        ),
+        Ok(()) => log_api_response_completed(request_id, method, &response, changes_ui),
         Err(err) => crate::logging::api_request_failed(request_id, method, &err.to_string()),
     }
     Some(result)
@@ -2937,9 +2922,25 @@ pub(crate) fn api_method_name(method: &Method) -> &'static str {
     method.operation().name
 }
 
-fn api_response_outcome(response: &str) -> &'static str {
+pub(super) fn log_api_response_completed(
+    request_id: &str,
+    method: &'static str,
+    response: &str,
+    changes_ui: bool,
+) {
+    let (outcome, error_code) = api_response_outcome_and_code(response);
+    crate::logging::api_request_completed_with_code(
+        request_id,
+        method,
+        outcome,
+        error_code.as_deref(),
+        changes_ui,
+    );
+}
+
+fn api_response_outcome_and_code(response: &str) -> (&'static str, Option<String>) {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(response) else {
-        return "error";
+        return ("error", None);
     };
 
     match value
@@ -2947,10 +2948,14 @@ fn api_response_outcome(response: &str) -> &'static str {
         .and_then(|error| error.get("code"))
         .and_then(|code| code.as_str())
     {
-        Some("timeout") => "timeout",
-        Some(_) => "error",
-        None => "ok",
+        Some("timeout") => ("timeout", Some("timeout".to_string())),
+        Some(code) => ("error", Some(code.to_string())),
+        None => ("ok", None),
     }
+}
+
+fn api_response_outcome(response: &str) -> &'static str {
+    api_response_outcome_and_code(response).0
 }
 
 fn read_initial_request_line(stream: &mut ApiStream) -> std::io::Result<Option<String>> {
@@ -3963,6 +3968,18 @@ mod tests {
         let generic_error =
             r#"{"id":"req","error":{"code":"server_unavailable","message":"boom"}}"#;
         assert_eq!(api_response_outcome(generic_error), "error");
+        assert_eq!(
+            api_response_outcome_and_code(ok_with_error_text),
+            ("ok", None)
+        );
+        assert_eq!(
+            api_response_outcome_and_code(timeout),
+            ("timeout", Some("timeout".to_string()))
+        );
+        assert_eq!(
+            api_response_outcome_and_code(generic_error),
+            ("error", Some("server_unavailable".to_string()))
+        );
     }
 
     #[test]

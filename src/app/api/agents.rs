@@ -779,8 +779,11 @@ impl App {
             return self.topics_switched(id, &params.target, true, true, false);
         }
         if params.when_idle && busy {
-            // Never cut a running turn: relaunch once the agent is idle and quiet.
+            // Never cut a running turn (Inbox or active topic worker): relaunch
+            // once the agent and its topics are idle and quiet.
             self.set_topics_switch_pending(&terminal_id, Some(params.enabled));
+            #[cfg(unix)]
+            self.ensure_following_topic_changes(terminal_id.as_str());
             return self.topics_switched(id, &params.target, true, running, true);
         }
         let restart = AgentRestartParams {
@@ -863,12 +866,27 @@ impl App {
             .map(crate::terminal::TerminalRuntime::user_input_mark)
     }
 
+    /// Whether any cached topic worker for `terminal_id` is currently starting
+    /// or running a turn.
+    fn has_active_topic_workers(&self, terminal_id: &crate::terminal::TerminalId) -> bool {
+        #[cfg(unix)]
+        {
+            self.agent_controls.has_active_topics(terminal_id.as_str())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = terminal_id;
+            false
+        }
+    }
+
     /// Whether a Topics relaunch would cut nothing now: the agent reports idle, no
     /// prompt submission is unresolved (an `agent.prompt` whose delayed Enter is
-    /// pending, or a brokered prompt), and nothing was written to its pane since it
-    /// was last reported working or blocked. Such input may be a prompt the agent
-    /// has not picked up yet, or text sitting unsent in its composer; either way
-    /// the switch waits for the turn after it.
+    /// pending, or a brokered prompt), no cached topic worker is starting or
+    /// running, and nothing was written to its pane since it was last reported
+    /// working or blocked. Such input may be a prompt the agent has not picked up
+    /// yet, or text sitting unsent in its composer; either way the switch waits
+    /// for the turn after it.
     pub(in crate::app) fn topics_switch_quiet(
         &self,
         terminal: &crate::terminal::TerminalState,
@@ -890,16 +908,71 @@ impl App {
         self.reported_agent_state(terminal) == crate::detect::AgentState::Idle
             && !submit_in_flight
             && !terminal.other_prompts.has_pending()
+            && !self.has_active_topic_workers(&terminal.id)
             && input_mark == busy_mark
     }
 
+    /// Reconcile a pending `when_idle` Topics switch after a topic change on
+    /// `terminal_id`: a spawned/started topic (or any cached active topic)
+    /// disarms an armed switch; once no topic is starting or running and the
+    /// agent is otherwise quiet, a pending switch is armed (without resetting
+    /// an already-armed quiet window).
+    #[cfg(unix)]
+    pub(in crate::app) fn sync_topics_switch_for_topic_change(
+        &mut self,
+        terminal_id: &str,
+        reason: crate::api::schema::AgentTopicChangeReason,
+    ) {
+        let Some(terminal_id) = self
+            .state
+            .terminals
+            .get(terminal_id)
+            .map(|terminal| terminal.id.clone())
+        else {
+            return;
+        };
+        if matches!(
+            reason,
+            crate::api::schema::AgentTopicChangeReason::Spawned
+                | crate::api::schema::AgentTopicChangeReason::TurnStarted
+        ) || self.has_active_topic_workers(&terminal_id)
+        {
+            self.topics_switch_armed.remove(&terminal_id);
+            return;
+        }
+        self.arm_pending_topics_switch_if_quiet(&terminal_id);
+    }
+
+    /// Arm a pending `when_idle` Topics switch on `terminal_id` when the agent
+    /// is quiet and the switch is not already armed.
+    #[cfg(unix)]
+    pub(in crate::app) fn arm_pending_topics_switch_if_quiet(
+        &mut self,
+        terminal_id: &crate::terminal::TerminalId,
+    ) {
+        if self.topics_switch_armed.contains_key(terminal_id) {
+            return;
+        }
+        let Some(terminal) = self.state.terminals.get(terminal_id) else {
+            return;
+        };
+        if terminal.topics_switch_pending.is_none() || !self.topics_switch_quiet(terminal) {
+            return;
+        }
+        if let Some(mark) = self.topics_input_mark(terminal_id) {
+            self.topics_switch_armed
+                .insert(terminal_id.clone(), (std::time::Instant::now(), mark));
+        }
+    }
+
     /// Track the agents in `updates`: one reported working or blocked records its
-    /// pane input mark and loses any armed Topics switch; one that just went from
-    /// working or blocked to idle with a `when_idle` switch waiting arms it, with
-    /// the input mark of that moment, if [`Self::topics_switch_quiet`]. A prompt
-    /// accepted before a stale idle report was processed moved the mark, so it
-    /// arms nothing. An armed switch applies only after [`TOPICS_SWITCH_QUIET`]
-    /// ([`Self::apply_due_topics_switches`]), never in this handler.
+    /// pane input mark and loses any armed Topics switch; one that just went to
+    /// idle (from working, blocked, or initial startup) with a `when_idle` switch
+    /// waiting arms it, with the input mark of that moment, if
+    /// [`Self::topics_switch_quiet`]. A prompt accepted before a stale idle report
+    /// was processed moved the mark, so it arms nothing. An armed switch applies
+    /// only after [`TOPICS_SWITCH_QUIET`] ([`Self::apply_due_topics_switches`]),
+    /// never in this handler.
     pub(in crate::app) fn arm_idle_topics_switches(
         &mut self,
         updates: &[crate::app::actions::PaneStateUpdate],
@@ -932,8 +1005,39 @@ impl App {
                 self.topics_switch_armed.remove(&terminal_id);
                 continue;
             }
-            if !busy(update.previous_state) {
+            if update.previous_state == crate::detect::AgentState::Idle {
                 continue;
+            }
+            // Initial idle after boot (`Unknown -> Idle`) on a runtime with no
+            // recorded busy mark yet: pre-boot shell input (such as typing `omp`)
+            // is not unsent composer input.
+            if update.previous_state == crate::detect::AgentState::Unknown {
+                if let Some(mark) = self.topics_input_mark(&terminal_id) {
+                    let same_epoch = self
+                        .topics_busy_input_mark
+                        .get(&terminal_id)
+                        .is_some_and(|(epoch, _)| *epoch == mark.0);
+                    let has_pending_submission = self
+                        .state
+                        .terminals
+                        .get(&terminal_id)
+                        .is_some_and(|terminal| {
+                            terminal.other_prompts.has_pending()
+                                || terminal
+                                    .prompt_submit_abandoned
+                                    .as_ref()
+                                    .is_some_and(|watch| {
+                                        !watch.abandoned.load(std::sync::atomic::Ordering::SeqCst)
+                                            && !watch
+                                                .submitted
+                                                .load(std::sync::atomic::Ordering::SeqCst)
+                                    })
+                        });
+                    if !same_epoch && !has_pending_submission {
+                        self.topics_busy_input_mark
+                            .insert(terminal_id.clone(), mark);
+                    }
+                }
             }
             let Some(terminal) = self.state.terminals.get(&terminal_id) else {
                 continue;
@@ -6273,6 +6377,210 @@ mod tests {
             serde_json::to_value(&agent).unwrap()["topics_enabled"],
             serde_json::json!(true)
         );
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn when_idle_defers_while_cached_topic_is_running_or_starting_and_applies_once_settled() {
+        use crate::agent_topics::control::TopicChange;
+        use crate::agent_topics::{ControlEndpoint, TopicList};
+        use crate::api::schema::{
+            AgentControlToken, AgentTopicChangeReason, AgentTopicInfo, AgentTopicState,
+        };
+
+        let mut app = app_with_agent();
+        app.topics_config = topics_build("when-idle-active-topic").0;
+        let terminal_id = arm_omp_agent(&mut app, "ordinals");
+        {
+            let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+            terminal.agent_topics_enabled = true;
+            terminal.set_detected_state(Some(Agent::Omp), AgentState::Idle);
+        }
+        // Register a control handle with a cached active topic while Inbox is Idle.
+        app.agent_controls.register(
+            terminal_id.clone(),
+            ControlEndpoint {
+                socket_path: std::env::temp_dir().join("herdr-test-active-topic.sock"),
+                token: AgentControlToken::new("t".repeat(32)),
+                pid: std::process::id(),
+            },
+        );
+        let control = app.agent_controls.handle(terminal_id.as_str()).unwrap();
+        let make_topic = |id: &str, state: AgentTopicState| AgentTopicInfo {
+            topic_id: id.into(),
+            title: id.into(),
+            state,
+            turns: 1,
+            queued: 0,
+            created_unix_ms: 1,
+            last_activity_unix_ms: 2,
+            last_activity: None,
+        };
+        let ticket = control.list.ticket();
+        control.list.store(
+            ticket,
+            TopicList {
+                topics: vec![
+                    make_topic("WorkerA", AgentTopicState::Running),
+                    make_topic("WorkerB", AgentTopicState::Starting),
+                ],
+                suggestions: None,
+                as_of_unix_ms: 1,
+                stale: false,
+            },
+        );
+
+        // Inbox is Idle, but topics are Running/Starting: must defer, not restart!
+        let (changed, enabled, agent) =
+            scheduled_switch(&set_topics_when_idle(&mut app, "ordinals", false));
+        assert!(changed && enabled);
+        assert!(agent.topics_switch_pending);
+        assert!(app.state.terminals[&terminal_id]
+            .pending_agent_resume_plan
+            .is_none());
+        assert!(!app.topics_switch_armed.contains_key(&terminal_id));
+        assert!(!app.apply_due_topics_switches(std::time::Instant::now() + QUIET_ELAPSED));
+
+        // WorkerA settles, but WorkerB is still Starting: stays disarmed.
+        control
+            .list
+            .apply_change("WorkerA", AgentTopicChangeReason::TurnSettled);
+        app.handle_agent_topics_changed(
+            terminal_id.as_str(),
+            control.generation,
+            TopicChange {
+                topic_id: "WorkerA".into(),
+                reason: AgentTopicChangeReason::TurnSettled,
+                suggestion_id: None,
+                code: None,
+            },
+        );
+        assert!(!app.topics_switch_armed.contains_key(&terminal_id));
+        assert!(!app.apply_due_topics_switches(std::time::Instant::now() + QUIET_ELAPSED));
+
+        // WorkerB settles to Idle (via refreshed list): now all topics are quiet -> arms!
+        let ticket = control.list.ticket();
+        control.list.store(
+            ticket,
+            TopicList {
+                topics: vec![
+                    make_topic("WorkerA", AgentTopicState::Idle),
+                    make_topic("WorkerB", AgentTopicState::Closed),
+                ],
+                suggestions: None,
+                as_of_unix_ms: 2,
+                stale: false,
+            },
+        );
+        app.handle_agent_topics_changed(
+            terminal_id.as_str(),
+            control.generation,
+            TopicChange {
+                topic_id: String::new(),
+                reason: AgentTopicChangeReason::Listed,
+                suggestion_id: None,
+                code: None,
+            },
+        );
+        assert!(app.topics_switch_armed.contains_key(&terminal_id));
+
+        // If a topic starts running during the quiet window, the arm is cancelled.
+        control
+            .list
+            .apply_change("WorkerA", AgentTopicChangeReason::TurnStarted);
+        app.handle_agent_topics_changed(
+            terminal_id.as_str(),
+            control.generation,
+            TopicChange {
+                topic_id: "WorkerA".into(),
+                reason: AgentTopicChangeReason::TurnStarted,
+                suggestion_id: None,
+                code: None,
+            },
+        );
+        assert!(!app.topics_switch_armed.contains_key(&terminal_id));
+        assert!(!app.apply_due_topics_switches(std::time::Instant::now() + QUIET_ELAPSED));
+
+        // WorkerA settles again: re-arms and applies once the quiet window elapses.
+        control
+            .list
+            .apply_change("WorkerA", AgentTopicChangeReason::TurnSettled);
+        app.handle_agent_topics_changed(
+            terminal_id.as_str(),
+            control.generation,
+            TopicChange {
+                topic_id: "WorkerA".into(),
+                reason: AgentTopicChangeReason::TurnSettled,
+                suggestion_id: None,
+                code: None,
+            },
+        );
+        assert!(app.topics_switch_armed.contains_key(&terminal_id));
+        assert!(!app.apply_due_topics_switches(std::time::Instant::now()));
+        assert!(app.apply_due_topics_switches(std::time::Instant::now() + QUIET_ELAPSED));
+        let terminal = &app.state.terminals[&terminal_id];
+        assert!(!terminal.agent_topics_enabled);
+        assert_eq!(terminal.topics_switch_pending, None);
+        assert!(terminal.pending_agent_resume_plan.is_some());
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[tokio::test]
+    async fn when_idle_after_pre_boot_shell_input_does_not_stall_on_already_idle_omp() {
+        let mut app = app_with_agent();
+        app.topics_config = topics_build("when-idle-boot-mark").0;
+        let terminal_id = arm_omp_agent(&mut app, "ordinals");
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        // Start in Unknown (before omp has reported Idle), with shell input
+        // written to the PTY to launch `omp` (moving `user_input_seq` to 1).
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_detected_state(Some(Agent::Omp), AgentState::Unknown);
+        let (runtime, _rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        runtime
+            .try_send_bytes(Bytes::from_static(b"omp\r"))
+            .unwrap();
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        // Requesting `when_idle` while still Unknown schedules it.
+        scheduled_switch(&set_topics_when_idle(&mut app, "ordinals", true));
+
+        // Boot completes (`Unknown -> Idle`): pre-boot shell input must not
+        // stall the pending switch forever.
+        report_omp_state(&mut app, AgentState::Idle);
+        assert!(app.topics_switch_armed.contains_key(&terminal_id));
+        assert!(app.apply_due_topics_switches(std::time::Instant::now() + QUIET_ELAPSED));
+        let terminal = &app.state.terminals[&terminal_id];
+        assert!(terminal.agent_topics_enabled);
+        assert_eq!(terminal.topics_switch_pending, None);
+        assert!(terminal.pending_agent_resume_plan.is_some());
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+
+        // Also when `when_idle` is called *after* `Unknown -> Idle` on an
+        // already-idle agent with pre-boot shell input, it switches immediately
+        // instead of stalling, while post-idle unsent composer input still defers.
+        let mut app = app_with_agent();
+        app.topics_config = topics_build("when-idle-boot-now").0;
+        let terminal_id = arm_omp_agent(&mut app, "ordinals");
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_detected_state(Some(Agent::Omp), AgentState::Unknown);
+        let (runtime, _rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        runtime
+            .try_send_bytes(Bytes::from_static(b"omp\r"))
+            .unwrap();
+        app.state.insert_test_runtime(pane_id, runtime);
+        report_omp_state(&mut app, AgentState::Idle);
+
+        let (changed, enabled, agent) = switched(&set_topics_when_idle(&mut app, "ordinals", true));
+        assert!(changed && enabled && !agent.topics_switch_pending);
+        assert!(app.state.terminals[&terminal_id].agent_topics_enabled);
         super::super::test_support::shutdown_test_runtimes(&mut app);
     }
 

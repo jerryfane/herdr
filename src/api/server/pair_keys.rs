@@ -6,7 +6,7 @@
 //! browsers by the owner gate and guests by theirs (both are allowlists).
 
 use super::write_text_line_allow_disconnect;
-use super::{api_method_name, api_response_outcome, error_response_json};
+use super::{api_method_name, error_response_json, log_api_response_completed};
 use crate::api::schema::{Method, Request};
 use crate::api::transport::ApiStream;
 
@@ -25,12 +25,7 @@ pub(super) fn maybe_handle(
     let response = handle(request);
     let result = write_text_line_allow_disconnect(stream, &response);
     match &result {
-        Ok(()) => crate::logging::api_request_completed(
-            &request.id,
-            method,
-            api_response_outcome(&response),
-            changes_ui,
-        ),
+        Ok(()) => log_api_response_completed(&request.id, method, &response, changes_ui),
         Err(err) => crate::logging::api_request_failed(&request.id, method, &err.to_string()),
     }
     Some(result)

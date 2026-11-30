@@ -160,7 +160,9 @@ mod control {
                 );
             }
             let Some(socket_path) = params.socket_path else {
-                self.agent_controls.remove(terminal_id.as_str());
+                if self.agent_controls.remove(terminal_id.as_str()) {
+                    self.arm_pending_topics_switch_if_quiet(&terminal_id);
+                }
                 return encode_success(id, ResponseResult::Ok {});
             };
             let socket_path = PathBuf::from(socket_path);
@@ -208,15 +210,30 @@ mod control {
                 .workspaces
                 .get(ws_idx)
                 .and_then(|workspace| workspace.terminal_id(pane_id))
+                .cloned()
             else {
                 return;
             };
             let Some(pid) = self.agent_controls.pid(terminal_id.as_str()) else {
                 return;
             };
-            if self.live_omp_pid(ws_idx, pane_id) != Some(pid) {
-                self.agent_controls.remove(terminal_id.as_str());
+            if self.live_omp_pid(ws_idx, pane_id) != Some(pid)
+                && self.agent_controls.remove(terminal_id.as_str())
+            {
+                self.arm_pending_topics_switch_if_quiet(&terminal_id);
             }
+        }
+
+        /// Whether the host has a usable `[topics]` switch configured AND this
+        /// omp terminal explicitly has Topics disabled (`agent_topics_enabled == Some(false)`).
+        fn topics_disabled_for(&self, terminal_id: &str) -> bool {
+            self.topics_config.usable_omp_binary().is_some()
+                && self
+                    .state
+                    .terminals
+                    .get(terminal_id)
+                    .and_then(|terminal| self.agent_topics_enabled(terminal))
+                    == Some(false)
         }
 
         fn topics_target(&self, target: &str) -> Result<TopicsTarget, ErrorBody> {
@@ -236,11 +253,18 @@ mod control {
                         .topic_sessions_for(&resolved.terminal_id)
                         .is_some_and(|sessions| !sessions.is_empty());
                 return Err(if has_topics {
-                    ErrorBody {
-                        code: "topics_unreachable".into(),
-                        message:
-                            "herdr does not see the agent's omp in its pane right now; try again"
-                                .into(),
+                    if self.topics_disabled_for(&resolved.terminal_id) {
+                        ErrorBody {
+                            code: "topics_disabled".into(),
+                            message: "topics are off for this agent".into(),
+                        }
+                    } else {
+                        ErrorBody {
+                            code: "topics_unreachable".into(),
+                            message:
+                                "herdr does not see the agent's omp in its pane right now; try again"
+                                    .into(),
+                        }
                     }
                 } else {
                     ErrorBody {
@@ -253,9 +277,18 @@ mod control {
                 .agent_controls
                 .handle(&resolved.terminal_id)
                 .filter(|control| control.endpoint.pid == omp)
-                .ok_or_else(|| ErrorBody {
-                    code: "topics_unreachable".into(),
-                    message: "the agent has not offered its topics (omp needs `topics.enabled` and the current Herdr integration)".into(),
+                .ok_or_else(|| {
+                    if self.topics_disabled_for(&resolved.terminal_id) {
+                        ErrorBody {
+                            code: "topics_disabled".into(),
+                            message: "topics are off for this agent".into(),
+                        }
+                    } else {
+                        ErrorBody {
+                            code: "topics_unreachable".into(),
+                            message: "the agent has not offered its topics (omp needs `topics.enabled` and the current Herdr integration)".into(),
+                        }
+                    }
                 })?;
             let info = self
                 .agent_info(resolved.ws_idx, resolved.pane_id)
@@ -381,19 +414,33 @@ mod control {
         /// Start following the agent's topic changes unless a reader already
         /// does.
         fn follow_topic_changes(&self, target: &TopicsTarget) {
-            if !target.control.updates.claim() {
+            self.follow_topic_changes_for(&target.terminal_id, &target.control);
+        }
+
+        /// Ensure a `topic_update` reader is running for `terminal_id` if it has
+        /// a registered control socket (so a pending `when_idle` switch hears
+        /// when active topics settle).
+        pub(in crate::app) fn ensure_following_topic_changes(&self, terminal_id: &str) {
+            let Some(control) = self.agent_controls.handle(terminal_id) else {
+                return;
+            };
+            self.follow_topic_changes_for(terminal_id, &control);
+        }
+
+        fn follow_topic_changes_for(&self, terminal_id: &str, control: &ControlHandle) {
+            if !control.updates.claim() {
                 return;
             }
-            let control = target.control.clone();
-            let terminal_id = target.terminal_id.clone();
+            let cloned_control = control.clone();
+            let terminal_id = terminal_id.to_owned();
             let event_tx = self.event_tx.clone();
             let spawned =
                 crate::thread_spawn::spawn_named("herdr-agent-topic-updates", move || {
-                    read_topic_changes(&terminal_id, &control, &event_tx);
-                    control.updates.release();
+                    read_topic_changes(&terminal_id, &cloned_control, &event_tx);
+                    cloned_control.updates.release();
                 });
             if spawned.is_err() {
-                target.control.updates.release();
+                control.updates.release();
             }
         }
 
@@ -422,6 +469,7 @@ mod control {
             if !self.agent_controls.is_current(terminal_id, generation) {
                 return;
             }
+            let reason = change.reason;
             let Some(target) = self.terminal_target_for_terminal_id(terminal_id) else {
                 return;
             };
@@ -442,11 +490,12 @@ mod control {
                     workspace_id,
                     agent,
                     topic_id: change.topic_id,
-                    reason: change.reason,
+                    reason,
                     suggestion_id: change.suggestion_id,
                     code: change.code,
                 },
             });
+            self.sync_topics_switch_for_topic_change(terminal_id, reason);
         }
     }
 
