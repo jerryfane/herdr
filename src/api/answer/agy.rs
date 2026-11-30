@@ -397,10 +397,12 @@ fn parse_numbered_body(text: &str) -> Option<ParsedRow> {
     })
 }
 
+/// Appends a wrapped screen line to `row.label`. Fragments are joined with `\n`
+/// so `row_shows_label` knows where the wraps are.
 fn append_continuation(row: &mut ParsedRow, text: &str) {
     let text = normalize(text);
     if !text.is_empty() {
-        row.label.push(' ');
+        row.label.push('\n');
         row.label.push_str(&text);
     }
 }
@@ -465,20 +467,37 @@ fn normalize(text: &str) -> String {
         .replace(['`', '*'], "")
 }
 
-/// True when the on-screen `row` text (all its wrapped lines) shows `label`,
-/// whole or cut short. Whitespace is ignored: a word wrap may land anywhere.
+/// True when the on-screen `row` text shows `label`, whole or cut short with
+/// `…`. `row` holds one `\n`-separated fragment per screen line. Spaces inside a
+/// fragment must match exactly; only where two fragments join may the label's
+/// space be missing (`agy` drops the space it wraps at, or breaks mid-word).
 fn row_shows_label(row: &str, label: &str) -> bool {
-    let squash = |text: &str| text.split_whitespace().collect::<String>();
-    let row = squash(row);
-    let label = squash(label);
-    if row == label {
-        return true;
+    let fragments: Vec<&str> = row.split('\n').collect();
+    let last = fragments.len() - 1;
+    let mut rest = label;
+    let mut shown = false;
+    for (index, fragment) in fragments.into_iter().enumerate() {
+        let cut = (index == last)
+            .then(|| {
+                fragment
+                    .strip_suffix('…')
+                    .or_else(|| fragment.strip_suffix("..."))
+            })
+            .flatten();
+        let text = cut.map_or(fragment, str::trim_end);
+        if index > 0 {
+            rest = rest.strip_prefix(' ').unwrap_or(rest);
+        }
+        let Some(after) = rest.strip_prefix(text) else {
+            return false;
+        };
+        shown |= !text.is_empty();
+        rest = after;
+        if cut.is_some() {
+            return shown;
+        }
     }
-    let cut = row
-        .strip_suffix('…')
-        .or_else(|| row.strip_suffix("..."))
-        .unwrap_or(&row);
-    !cut.is_empty() && label.starts_with(cut)
+    shown && rest.is_empty()
 }
 
 fn settle_question(
@@ -766,5 +785,49 @@ onto some other text
             locate_question(screen, 0, 1, &q),
             Err(AgyScreenError::NotFound)
         );
+    }
+
+    #[test]
+    fn refuses_options_that_differ_only_by_an_inner_space() {
+        let q = question(&["Use read only mode", "Use readonly mode"], false);
+        // The two options shown in the other order must not match.
+        let screen = "\
+> 1. Use readonly mode
+  2. Use read only mode
+  3. Write-in...
+";
+        assert_eq!(
+            locate_question(screen, 0, 1, &q),
+            Err(AgyScreenError::NotFound)
+        );
+    }
+
+    #[test]
+    fn refuses_a_wrapped_tail_with_a_space_the_option_lacks() {
+        let q = question(&["Enable the readonly mode for all agents", LONG_B], false);
+        let screen = "\
+> 1. Enable the
+read only mode for all agents
+  2. Beta option that also wraps
+onto a second screen line
+  3. Write-in...
+";
+        assert_eq!(
+            locate_question(screen, 0, 1, &q),
+            Err(AgyScreenError::NotFound)
+        );
+    }
+
+    #[test]
+    fn row_label_match_allows_a_missing_space_only_at_a_wrap() {
+        assert!(row_shows_label("Use read\nonly mode", "Use read only mode"));
+        assert!(row_shows_label("Use read\nonly mode", "Use readonly mode"));
+        assert!(!row_shows_label("Use readonly mode", "Use read only mode"));
+        assert!(row_shows_label("Use read only…", "Use read only mode"));
+        assert!(row_shows_label("Use read\nonly mo…", "Use read only mode"));
+        assert!(!row_shows_label(
+            "Use read only mode too",
+            "Use read only mode"
+        ));
     }
 }
