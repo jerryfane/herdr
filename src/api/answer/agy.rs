@@ -318,7 +318,11 @@ pub(crate) fn locate_question(
         if !valid {
             continue;
         }
-        if rows_fit_another_order(&block.rows[..question.options.len()], &expected_labels) {
+        if rows_fit_another_order(
+            &block.rows[..question.options.len()],
+            &expected_labels,
+            &question.options,
+        ) {
             return Err(AgyScreenError::UnclearOrder);
         }
         if found.is_some() {
@@ -515,8 +519,10 @@ fn row_shows_label(row: &str, label: &str) -> bool {
 }
 
 /// True when `rows`, already matched to `labels` in order, would also match
-/// some other order that gives a row a label with different text.
-fn rows_fit_another_order(rows: &[ParsedRow], labels: &[String]) -> bool {
+/// some other order that gives a row a different option `value`. Labels are
+/// the normalized text the screen shows; values are the options as asked, so
+/// two options that only differ in markup are still different answers.
+fn rows_fit_another_order(rows: &[ParsedRow], labels: &[String], values: &[String]) -> bool {
     let count = labels.len();
     let shows: Vec<bool> = (0..count * count)
         .map(|cell| row_shows_label(&rows[cell / count].label, &labels[cell % count]))
@@ -524,27 +530,30 @@ fn rows_fit_another_order(rows: &[ParsedRow], labels: &[String]) -> bool {
     let shows = |row: usize, label: usize| shows[row * count + label];
     // Row `start` taking label `other` displaces row `other`, which must take
     // another label, and so on: another order exists when that chain can end
-    // with some row taking label `start`.
+    // with some row taking label `start`. `reaches[row]` marks the rows whose
+    // chain can end there without passing through `start`.
+    let mut reaches = vec![false; count];
+    let mut queue = Vec::with_capacity(count);
     (0..count).any(|start| {
-        (0..count).any(|other| {
-            if other == start || labels[other] == labels[start] || !shows(start, other) {
-                return false;
-            }
-            let mut seen = vec![false; count];
-            let mut queue = vec![other];
-            seen[other] = true;
-            while let Some(row) = queue.pop() {
-                for label in (0..count).filter(|&label| label != row && shows(row, label)) {
-                    if label == start {
-                        return true;
-                    }
-                    if !seen[label] {
-                        seen[label] = true;
-                        queue.push(label);
-                    }
+        reaches.fill(false);
+        queue.clear();
+        for row in (0..count).filter(|&row| row != start && shows(row, start)) {
+            reaches[row] = true;
+            queue.push(row);
+        }
+        while let Some(label) = queue.pop() {
+            for row in (0..count).filter(|&row| row != start && row != label) {
+                if !reaches[row] && shows(row, label) {
+                    reaches[row] = true;
+                    queue.push(row);
                 }
             }
-            false
+        }
+        (0..count).any(|other| {
+            other != start
+                && values[other] != values[start]
+                && shows(start, other)
+                && reaches[other]
         })
     })
 }
@@ -928,5 +937,22 @@ only mode
 ";
         let view = locate_question(screen, 0, 1, &q).expect("order is certain");
         assert_eq!(view.highlighted, 0);
+    }
+
+    #[test]
+    fn refuses_options_that_differ_only_in_markup_when_rows_fit_either_order() {
+        // Both options normalize to the same text but are different answers.
+        let q = question(&["Use read *only* mode", "Use read only mode"], false);
+        let screen = "\
+> 1. Use read
+only mode
+  2. Use read
+only mode
+  3. Write-in...
+";
+        assert_eq!(
+            locate_question(screen, 0, 1, &q),
+            Err(AgyScreenError::UnclearOrder)
+        );
     }
 }
