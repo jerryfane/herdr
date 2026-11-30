@@ -65,7 +65,13 @@ pub(crate) struct AgyQuestionView {
 pub(crate) enum AgyScreenError {
     NotFound,
     Ambiguous,
-    WrongQuestion { found: usize, expected: usize },
+    /// The rows match the options, but they would also match them in another
+    /// order (wrapped or cut-short labels look alike), so a row cannot be trusted.
+    UnclearOrder,
+    WrongQuestion {
+        found: usize,
+        expected: usize,
+    },
 }
 
 fn invalid(name: &str, reason: impl std::fmt::Display) -> ErrorBody {
@@ -89,6 +95,9 @@ fn screen_error_body(err: &AgyScreenError, total_q: usize) -> ErrorBody {
         ),
         AgyScreenError::Ambiguous => ui_error(
             "more than one matching ask dialog appeared on screen; answer in the terminal",
+        ),
+        AgyScreenError::UnclearOrder => ui_error(
+            "the ask options on screen look alike, so herdr cannot tell which row is which; answer in the terminal",
         ),
         AgyScreenError::WrongQuestion { found, expected } => ui_error(format!(
             "the ask dialog is on question {found}/{total_q} instead of {expected}/{total_q}; answer in the terminal"
@@ -309,6 +318,9 @@ pub(crate) fn locate_question(
         if !valid {
             continue;
         }
+        if rows_fit_another_order(&block.rows[..question.options.len()], &expected_labels) {
+            return Err(AgyScreenError::UnclearOrder);
+        }
         if found.is_some() {
             return Err(AgyScreenError::Ambiguous);
         }
@@ -472,32 +484,69 @@ fn normalize(text: &str) -> String {
 /// fragment must match exactly; only where two fragments join may the label's
 /// space be missing (`agy` drops the space it wraps at, or breaks mid-word).
 fn row_shows_label(row: &str, label: &str) -> bool {
-    let fragments: Vec<&str> = row.split('\n').collect();
-    let last = fragments.len() - 1;
     let mut rest = label;
     let mut shown = false;
-    for (index, fragment) in fragments.into_iter().enumerate() {
-        let cut = (index == last)
-            .then(|| {
-                fragment
-                    .strip_suffix('…')
-                    .or_else(|| fragment.strip_suffix("..."))
-            })
-            .flatten();
-        let text = cut.map_or(fragment, str::trim_end);
+    let mut fragments = row.split('\n').enumerate().peekable();
+    while let Some((index, fragment)) = fragments.next() {
         if index > 0 {
             rest = rest.strip_prefix(' ').unwrap_or(rest);
         }
-        let Some(after) = rest.strip_prefix(text) else {
+        if fragments.peek().is_none() {
+            // The whole label first: it may itself end in, or be, `…`/`...`.
+            if rest == fragment {
+                return shown || !fragment.is_empty();
+            }
+            let Some(cut) = fragment
+                .strip_suffix('…')
+                .or_else(|| fragment.strip_suffix("..."))
+            else {
+                return false;
+            };
+            let cut = cut.trim_end();
+            return rest.starts_with(cut) && (shown || !cut.is_empty());
+        }
+        let Some(after) = rest.strip_prefix(fragment) else {
             return false;
         };
-        shown |= !text.is_empty();
+        shown |= !fragment.is_empty();
         rest = after;
-        if cut.is_some() {
-            return shown;
-        }
     }
-    shown && rest.is_empty()
+    false
+}
+
+/// True when `rows`, already matched to `labels` in order, would also match
+/// some other order that gives a row a label with different text.
+fn rows_fit_another_order(rows: &[ParsedRow], labels: &[String]) -> bool {
+    let count = labels.len();
+    let shows: Vec<bool> = (0..count * count)
+        .map(|cell| row_shows_label(&rows[cell / count].label, &labels[cell % count]))
+        .collect();
+    let shows = |row: usize, label: usize| shows[row * count + label];
+    // Row `start` taking label `other` displaces row `other`, which must take
+    // another label, and so on: another order exists when that chain can end
+    // with some row taking label `start`.
+    (0..count).any(|start| {
+        (0..count).any(|other| {
+            if other == start || labels[other] == labels[start] || !shows(start, other) {
+                return false;
+            }
+            let mut seen = vec![false; count];
+            let mut queue = vec![other];
+            seen[other] = true;
+            while let Some(row) = queue.pop() {
+                for label in (0..count).filter(|&label| label != row && shows(row, label)) {
+                    if label == start {
+                        return true;
+                    }
+                    if !seen[label] {
+                        seen[label] = true;
+                        queue.push(label);
+                    }
+                }
+            }
+            false
+        })
+    })
 }
 
 fn settle_question(
@@ -829,5 +878,55 @@ onto a second screen line
             "Use read only mode too",
             "Use read only mode"
         ));
+    }
+
+    #[test]
+    fn locates_options_that_are_a_literal_ellipsis() {
+        let q = question(&["...", "…", "Wait..."], false);
+        // (`\n` first: a `\` line continuation would eat the row indent.)
+        let screen = "\n  1. ...
+> 2. …
+  3. Wait...
+  4. Write-in...
+";
+        let view = locate_question(screen, 0, 1, &q).expect("literal ellipsis options match");
+        assert_eq!(view.highlighted, 1);
+        assert!(!row_shows_label("...", "Other"));
+    }
+
+    #[test]
+    fn refuses_wrapped_options_that_fit_either_order() {
+        let q = question(&["Use read only mode", "Use readonly mode"], false);
+        let screen = "\
+> 1. Use read
+only mode
+  2. Use read
+only mode
+  3. Write-in...
+";
+        assert_eq!(
+            locate_question(screen, 0, 1, &q),
+            Err(AgyScreenError::UnclearOrder)
+        );
+    }
+
+    #[test]
+    fn locates_options_that_look_alike_only_in_one_order() {
+        // Row 1 fits both labels, but row 2 fits only the second, so the
+        // order is still certain; identical labels never make it unclear.
+        let q = question(
+            &["Use read only mode", "Use readonly mode", "Same", "Same"],
+            false,
+        );
+        let screen = "\
+> 1. Use read
+only mode
+  2. Use readonly mode
+  3. Same
+  4. Same
+  5. Write-in...
+";
+        let view = locate_question(screen, 0, 1, &q).expect("order is certain");
+        assert_eq!(view.highlighted, 0);
     }
 }
