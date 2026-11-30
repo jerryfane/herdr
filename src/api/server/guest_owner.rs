@@ -12,7 +12,7 @@ use super::{
     api_method_name, error_response_json, federation_identity_unverified_error,
     proxy_federated_response, stale_peer_generation_response, write_text_line_allow_disconnect,
 };
-use super::{api_response_outcome, ApiRequestSender};
+use super::{log_api_response_completed, ApiRequestSender};
 use crate::api::client::ConnectionTarget;
 use crate::api::federation_manager::PeerRoute;
 use crate::api::schema::{Method, Request};
@@ -44,12 +44,7 @@ pub(super) fn maybe_handle(
     };
     let result = write_text_line_allow_disconnect(stream, &response);
     match &result {
-        Ok(()) => crate::logging::api_request_completed(
-            &request.id,
-            method,
-            api_response_outcome(&response),
-            changes_ui,
-        ),
+        Ok(()) => log_api_response_completed(&request.id, method, &response, changes_ui),
         Err(err) => crate::logging::api_request_failed(&request.id, method, &err.to_string()),
     }
     Some(result)

@@ -1280,3 +1280,57 @@ fn a_probe_miss_is_unreachable_for_an_agent_with_topics_and_unsupported_otherwis
         "{response}"
     );
 }
+
+#[test]
+fn topics_list_returns_topics_disabled_when_switch_is_configured_and_topics_are_off() {
+    let mut session = Fixture::new("topics-disabled-switch");
+    session.push(spawn_entry("OldTopic"));
+    let child = session.path.with_extension("").join("OldTopic.jsonl");
+    std::fs::create_dir_all(child.parent().unwrap()).unwrap();
+    std::fs::write(&child, "{\"type\":\"session\"}\n").unwrap();
+
+    let omp = std::process::id();
+    let (mut app, pane, terminal) = omp_app(&session.path, omp);
+    app.topics_config = usable_topics_build("disabled-code");
+
+    // Live omp with `[topics]` configured and `agent_topics_enabled == false`
+    // and no control socket: explicitly disabled, not retryable unreachable.
+    let response = topics(&app, list(&pane));
+    assert_eq!(response["error"]["code"], "topics_disabled", "{response}");
+
+    // Even when a probe miss happens and historical disk topic_sessions exist,
+    // a topics-disabled seat stays `topics_disabled` instead of prompting retries.
+    app.agent_controls.inspected_pid_for_test = Some(None);
+    let response = topics(&app, list(&pane));
+    assert_eq!(response["error"]["code"], "topics_disabled", "{response}");
+
+    // Once Topics is enabled on this seat (e.g. still booting its control socket
+    // or waiting for re-report after handoff), missing control socket is retryable
+    // `topics_unreachable`.
+    app.agent_controls.inspected_pid_for_test = Some(Some(omp));
+    let terminal_id = crate::terminal::TerminalId::from_persisted(terminal);
+    app.state
+        .terminals
+        .get_mut(&terminal_id)
+        .unwrap()
+        .agent_topics_enabled = true;
+    let response = topics(&app, list(&pane));
+    assert_eq!(
+        response["error"]["code"], "topics_unreachable",
+        "{response}"
+    );
+
+    // Without `[topics]` configured on the host, an omp seat without a control
+    // socket still reports `topics_unreachable` (it may run a topics build directly).
+    app.state
+        .terminals
+        .get_mut(&terminal_id)
+        .unwrap()
+        .agent_topics_enabled = false;
+    app.topics_config = crate::config::TopicsConfig::default();
+    let response = topics(&app, list(&pane));
+    assert_eq!(
+        response["error"]["code"], "topics_unreachable",
+        "{response}"
+    );
+}

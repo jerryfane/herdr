@@ -1285,9 +1285,12 @@ impl App {
             terminal.clear_agent_name();
             return Err(AgentStartError::InputFailed(err.to_string()));
         }
+        let launch_mark = runtime.user_input_mark();
         if let Some(session) = persisted_agent_session {
             terminal.set_managed_agent_launch_session(session);
         }
+        self.topics_busy_input_mark
+            .insert(terminal_id.clone(), launch_mark);
         self.state.mark_session_dirty();
         self.schedule_session_save();
         self.agent_groups_name_taken(&terminal_id.to_string(), &name);
