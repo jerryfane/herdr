@@ -42,6 +42,7 @@ const STATUS_DONE: i64 = 3;
 const STATUS_CANCELED: i64 = 6;
 const STATUS_ERROR: i64 = 7;
 const STATUS_GENERATING: i64 = 8;
+const STATUS_WAITING: i64 = 9;
 
 const CURSOR_VERSION: &str = "agy1";
 
@@ -545,7 +546,7 @@ impl DecodedStep {
     fn is_running(&self) -> bool {
         matches!(
             self.status,
-            STATUS_PENDING | STATUS_RUNNING | STATUS_GENERATING
+            STATUS_PENDING | STATUS_RUNNING | STATUS_GENERATING | STATUS_WAITING
         ) && matches!(
             self.payload,
             StepPayload::Tool { .. } | StepPayload::Planner { .. }
@@ -1884,65 +1885,34 @@ fn render_step(
             if tool == "ask_question" {
                 let questions = agy_ask_questions(args_json.as_ref(), kv_args);
                 if !questions.is_empty() {
-                    let (form, answer, form_answer, form_status) =
-                        if is_plain_single_ask(&questions) {
-                            let (answer, form_status) = if step.is_running() {
-                                (None, None)
-                            } else {
-                                match classify_agy_ask_outcome(
-                                    step.status,
-                                    &questions,
-                                    ask_answer.as_deref(),
-                                ) {
-                                    AgyAskOutcome::Answered { raw_answers, .. } => {
-                                        let chosen: Vec<String> = raw_answers
-                                            .into_iter()
-                                            .map(|(_, text)| text)
-                                            .filter(|text| !text.trim().is_empty())
-                                            .collect();
-                                        if chosen.is_empty() {
-                                            (None, Some(AskFormStatus::Cancelled))
-                                        } else {
-                                            (Some(chosen), None)
-                                        }
-                                    }
-                                    AgyAskOutcome::Cancelled => {
-                                        (None, Some(AskFormStatus::Cancelled))
-                                    }
-                                }
-                            };
-                            (None, answer, None, form_status)
-                        } else {
-                            let form = agy_ask_form(&questions);
-                            let (answer, form_answer, form_status) = if step.is_running() {
-                                (None, None, None)
-                            } else {
-                                match classify_agy_ask_outcome(
-                                    step.status,
-                                    &questions,
-                                    ask_answer.as_deref(),
-                                ) {
-                                    AgyAskOutcome::Answered { answers, .. } => {
-                                        let lines = normalize::form_answer_lines(&form, &answers);
-                                        (
-                                            (!lines.is_empty()).then_some(lines),
-                                            Some(answers),
-                                            Some(AskFormStatus::Answered),
-                                        )
-                                    }
-                                    AgyAskOutcome::Cancelled => {
-                                        (None, Some(Vec::new()), Some(AskFormStatus::Cancelled))
-                                    }
-                                }
-                            };
-                            (Some(form), answer, form_answer, form_status)
-                        };
+                    let form = agy_ask_form(&questions);
+                    let (answer, form_answer, form_status) = if step.is_running() {
+                        (None, None, None)
+                    } else {
+                        match classify_agy_ask_outcome(
+                            step.status,
+                            &questions,
+                            ask_answer.as_deref(),
+                        ) {
+                            AgyAskOutcome::Answered { answers, .. } => {
+                                let lines = normalize::form_answer_lines(&form, &answers);
+                                (
+                                    (!lines.is_empty()).then_some(lines),
+                                    Some(answers),
+                                    Some(AskFormStatus::Answered),
+                                )
+                            }
+                            AgyAskOutcome::Cancelled => {
+                                (None, Some(Vec::new()), Some(AskFormStatus::Cancelled))
+                            }
+                        }
+                    };
                     out.push(TranscriptEntry::Ask {
                         id: format!("{}:{call_id}", step.step_id),
                         ts_ms: step.created_ms,
                         questions,
                         answer,
-                        form,
+                        form: Some(form),
                         form_answer,
                         form_status,
                     });
@@ -1960,7 +1930,7 @@ fn render_step(
                 }
             }
             let status = match step.status {
-                STATUS_PENDING | STATUS_RUNNING | STATUS_GENERATING => {
+                STATUS_PENDING | STATUS_RUNNING | STATUS_GENERATING | STATUS_WAITING => {
                     TranscriptStepStatus::Running
                 }
                 STATUS_CANCELED | STATUS_ERROR => TranscriptStepStatus::Error,
@@ -2038,17 +2008,10 @@ fn detect_recommended_option(options: &[String]) -> Option<usize> {
     })
 }
 
-/// Whether an `agy` `ask_question` call should render as a plain 1-tap ask
-/// (`form: None`) instead of a structured [`AskForm`]: a single, single-select
-/// question. Multi-question and multi-select asks keep `AskForm`.
-fn is_plain_single_ask(questions: &[AskQuestion]) -> bool {
-    matches!(questions, [only] if !only.multi)
-}
-
-/// Synthesize an [`AskForm`] for a multi-question or multi-select `agy`
-/// `ask_question` call (and for `agent.answer_form`) so HerdrUp's
-/// `ChatAskFormCard` renders radio/checkbox/Other controls and numbered
-/// per-question Q→A history identically to `omp` HTML forms.
+/// Synthesize an [`AskForm`] for every `agy` `ask_question` call (single-select,
+/// multi-select, single-question, and multi-question) so HerdrUp's
+/// `ChatAskFormCard` renders radio/checkbox/Other controls and structured
+/// per-question Q→A history identically to `omp` 19.2+ HTML forms.
 pub(crate) fn agy_ask_form(questions: &[AskQuestion]) -> AskForm {
     let fields = questions
         .iter()
@@ -2244,16 +2207,6 @@ fn current_pending_ask(steps: &[DecodedStep]) -> Option<PendingAsk> {
                 let questions = agy_ask_questions(args_json.as_ref(), kv_args);
                 if !questions.is_empty() {
                     let drivable = agy_form_drivable(&questions);
-                    if is_plain_single_ask(&questions) {
-                        return Some(PendingAsk {
-                            id: format!("{}:{call_id}", step.step_id),
-                            questions,
-                            answerable: drivable,
-                            form: None,
-                            form_answerable: false,
-                            dismissable: true,
-                        });
-                    }
                     let form = agy_ask_form(&questions);
                     return Some(PendingAsk {
                         id: format!("{}:{call_id}", step.step_id),
@@ -2439,7 +2392,7 @@ fn read_child_db_summary(child_path: &Path) -> Option<ChildDbSummary> {
     let active_count: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM steps \
-             WHERE step_format = 0 AND status IN (1, 2, 8) AND step_type IN (15, 132)",
+             WHERE step_format = 0 AND status IN (1, 2, 8, 9) AND step_type IN (15, 132)",
             [],
             |row| row.get(0),
         )
@@ -2484,7 +2437,7 @@ fn read_child_db_summary(child_path: &Path) -> Option<ChildDbSummary> {
     let extra_active = if active_count > 0 && !tail.iter().any(DecodedStep::is_running) {
         conn.query_row(
             "SELECT idx, step_type, status, metadata, error_details, step_payload \
-             FROM steps WHERE step_format = 0 AND status IN (1, 2, 8) AND step_type IN (15, 132) \
+             FROM steps WHERE step_format = 0 AND status IN (1, 2, 8, 9) AND step_type IN (15, 132) \
              ORDER BY idx DESC LIMIT 1",
             [],
             |row| {
@@ -2607,7 +2560,7 @@ fn summarize_child_steps(
     }
 
     // 2) Settlement fallback: only when ZERO steps in the entire child DB are
-    //    PENDING/RUNNING/GENERATING AND the newest substantive step is a final
+    //    PENDING/RUNNING/GENERATING/WAITING AND the newest substantive step is a final
     //    planner response (`has_tool_calls == false`) or errored/canceled planner.
     if !has_active {
         let newest_substantive = tail.iter().rev().find(|s| {
@@ -2889,7 +2842,7 @@ fn current_working(steps: &[DecodedStep]) -> Option<TranscriptWorking> {
         })
         .or_else(|| {
             steps[..last_user].iter().rev().find(|s| {
-                s.status == STATUS_RUNNING
+                matches!(s.status, STATUS_RUNNING | STATUS_WAITING)
                     && matches!(
                         &s.payload,
                         StepPayload::Tool { tool, .. }
@@ -4752,20 +4705,195 @@ mod tests {
                 id,
                 questions,
                 answer: Some(ans),
-                form: None,
-                form_answer: None,
-                form_status: None,
+                form: Some(form),
+                form_answer: Some(fa),
+                form_status: Some(AskFormStatus::Answered),
                 ..
             }) if id == "step-ask-pb:call_ask_pb"
                 && questions.len() == 1
                 && questions[0].question == "Ship now?"
                 && !questions[0].multi
-                && ans == &["Yes"]
+                && form.fields.len() == 1
+                && form.fields[0].other
+                && fa.len() == 1
+                && fa[0].name == "q1"
+                && fa[0].question == "Ship now?"
+                && fa[0].answer == "Yes"
+                && ans == &["Ship now?: Yes"]
         ));
     }
 
     #[test]
-    fn ask_question_single_select_renders_plain_ask_pending_answered_and_cancelled() {
+    fn ask_question_single_select_renders_ask_form_pending_answered_and_cancelled() {
+        const WAITING_STATUS: i64 = 9;
+        for pending_status in [WAITING_STATUS, STATUS_RUNNING] {
+            let mut steps = vec![
+                DecodedStep {
+                    idx: 0,
+                    status: STATUS_DONE,
+                    step_id: "u0".into(),
+                    created_ms: 1_000,
+                    completed_ms: Some(1_000),
+                    payload: StepPayload::User {
+                        text: "Grill me".into(),
+                    },
+                },
+                DecodedStep {
+                    idx: 1,
+                    status: pending_status,
+                    step_id: "g1".into(),
+                    created_ms: 1_100,
+                    completed_ms: None,
+                    payload: StepPayload::Tool {
+                        call_id: "c1".into(),
+                        tool: "ask_question".into(),
+                        args_json: Some(serde_json::json!({
+                            "questions": [{
+                                "question": "Which deploy path should we use?",
+                                "is_multi_select": false,
+                                "options": ["(Recommended) Ship now", "Wait for review"]
+                            }]
+                        })),
+                        kv_args: Vec::new(),
+                        ui_verb: None,
+                        error_message: None,
+                        ask_answer: None,
+                        spawned_subagent_id: None,
+                    },
+                },
+            ];
+
+            // Pending (STATUS_WAITING or STATUS_RUNNING) 1-question single-select emits
+            // a structured AskForm with `other: true` and does NOT emit Cancelled.
+            let p1 = page_steps("s-single-form", &steps, &PageRequest::default(), 20).unwrap();
+            assert!(p1.working.is_none());
+            let pending = p1
+                .pending_ask
+                .expect("pending single-select ask_question sets pending_ask");
+            assert_eq!(pending.id, "g1:c1");
+            assert!(!pending.answerable);
+            assert!(pending.form_answerable);
+            assert!(pending.dismissable);
+            let form = pending
+                .form
+                .as_ref()
+                .expect("single-select ask_question synthesizes AskForm");
+            assert_eq!(form.fields.len(), 1);
+            assert_eq!(form.fields[0].name, "q1");
+            assert_eq!(
+                form.fields[0].title.as_deref(),
+                Some("Which deploy path should we use?")
+            );
+            assert!(!form.fields[0].multi);
+            assert!(form.fields[0].other);
+            assert!(form.fields[0].required);
+            assert!(form.fields[0].options[0].checked);
+            assert!(!form.fields[0].options[1].checked);
+            assert_eq!(pending.questions.len(), 1);
+            assert_eq!(
+                pending.questions[0].question,
+                "Which deploy path should we use?"
+            );
+            assert!(!pending.questions[0].multi);
+            assert_eq!(pending.questions[0].recommended, Some(0));
+            assert!(matches!(
+                p1.entries.last(),
+                Some(TranscriptEntry::Ask {
+                    id,
+                    questions,
+                    answer: None,
+                    form: Some(entry_form),
+                    form_answer: None,
+                    form_status: None,
+                    ..
+                }) if id == "g1:c1"
+                    && questions.len() == 1
+                    && !questions[0].multi
+                    && entry_form.fields.len() == 1
+                    && entry_form.fields[0].other
+            ));
+
+            // Answered: structured form_answer + form_status = Answered + compatibility answer.
+            steps[1].status = STATUS_DONE;
+            steps[1].completed_ms = Some(1_300);
+            if let StepPayload::Tool { ask_answer, .. } = &mut steps[1].payload {
+                *ask_answer = parse_agy_ask_answers_numbered(
+                    "Created At: 2026-11-29T10:00:00Z\nA1: (Recommended) Ship now\n",
+                );
+            }
+            let p2 = page_steps(
+                "s-single-form",
+                &steps,
+                &PageRequest {
+                    after: Some(p1.after),
+                    ..Default::default()
+                },
+                20,
+            )
+            .unwrap();
+            assert!(p2.pending_ask.is_none());
+            assert_eq!(p2.resent, Some(vec!["g1:c1".to_owned()]));
+            assert!(matches!(
+                p2.entries.first(),
+                Some(TranscriptEntry::Ask {
+                    id,
+                    answer: Some(ans),
+                    form: Some(entry_form),
+                    form_answer: Some(fa),
+                    form_status: Some(AskFormStatus::Answered),
+                    ..
+                }) if id == "g1:c1"
+                    && entry_form.fields.len() == 1
+                    && entry_form.fields[0].other
+                    && fa.len() == 1
+                    && fa[0].name == "q1"
+                    && fa[0].question == "Which deploy path should we use?"
+                    && fa[0].answer == "(Recommended) Ship now"
+                    && ans == &["Which deploy path should we use?: (Recommended) Ship now"]
+            ));
+
+            // Cancelled via Esc ("User Skipped"): AskForm with empty form_answer and Cancelled.
+            if let StepPayload::Tool { ask_answer, .. } = &mut steps[1].payload {
+                *ask_answer = parse_agy_ask_answers_numbered("A1: User Skipped\n");
+            }
+            let p_skip = page_steps("s-single-form", &steps, &PageRequest::default(), 20).unwrap();
+            assert!(p_skip.pending_ask.is_none());
+            assert!(matches!(
+                p_skip.entries.last(),
+                Some(TranscriptEntry::Ask {
+                    id,
+                    answer: None,
+                    form: Some(_),
+                    form_answer: Some(fa),
+                    form_status: Some(AskFormStatus::Cancelled),
+                    ..
+                }) if id == "g1:c1" && fa.is_empty()
+            ));
+
+            // Cancelled via step status STATUS_CANCELED: AskForm with empty form_answer and Cancelled.
+            steps[1].status = STATUS_CANCELED;
+            if let StepPayload::Tool { ask_answer, .. } = &mut steps[1].payload {
+                *ask_answer = None;
+            }
+            let p_cancel =
+                page_steps("s-single-form", &steps, &PageRequest::default(), 20).unwrap();
+            assert!(matches!(
+                p_cancel.entries.last(),
+                Some(TranscriptEntry::Ask {
+                    id,
+                    answer: None,
+                    form: Some(_),
+                    form_answer: Some(fa),
+                    form_status: Some(AskFormStatus::Cancelled),
+                    ..
+                }) if id == "g1:c1" && fa.is_empty()
+            ));
+        }
+    }
+
+    #[test]
+    fn ask_question_status_waiting_is_pending_not_cancelled_and_holds_turn_open() {
+        const WAITING_STATUS: i64 = 9;
         let mut steps = vec![
             DecodedStep {
                 idx: 0,
@@ -4774,23 +4902,35 @@ mod tests {
                 created_ms: 1_000,
                 completed_ms: Some(1_000),
                 payload: StepPayload::User {
-                    text: "Grill me".into(),
+                    text: "Pick an option".into(),
                 },
             },
             DecodedStep {
                 idx: 1,
-                status: STATUS_RUNNING,
-                step_id: "g1".into(),
+                status: STATUS_DONE,
+                step_id: "p1".into(),
+                created_ms: 1_050,
+                completed_ms: Some(1_080),
+                payload: StepPayload::Planner {
+                    thinking: String::new(),
+                    reply: "Need your decision first.".into(),
+                    has_tool_calls: true,
+                },
+            },
+            DecodedStep {
+                idx: 2,
+                status: WAITING_STATUS,
+                step_id: "g2".into(),
                 created_ms: 1_100,
                 completed_ms: None,
                 payload: StepPayload::Tool {
-                    call_id: "c1".into(),
+                    call_id: "c-wait".into(),
                     tool: "ask_question".into(),
                     args_json: Some(serde_json::json!({
                         "questions": [{
-                            "question": "Which deploy path should we use?",
+                            "question": "Ready to deploy?",
                             "is_multi_select": false,
-                            "options": ["(Recommended) Ship now", "Wait for review"]
+                            "options": ["Yes", "No"]
                         }]
                     })),
                     kv_args: Vec::new(),
@@ -4802,45 +4942,60 @@ mod tests {
             },
         ];
 
-        // Running 1-question single-select emits a plain PendingAsk + plain Ask entry.
-        let p1 = page_steps("s-plain", &steps, &PageRequest::default(), 20).unwrap();
+        // While status = STATUS_WAITING (9):
+        // - pending_ask is Some with AskForm + form_answerable: true
+        // - Ask entry has form: Some, form_status: None (NOT Cancelled!)
+        // - working is None (ask card shown instead of spinner)
+        // - preceding planner reply is NOT final and no TurnEnd is emitted
+        // - step_ask_outcome returns None (still waiting)
+        assert_eq!(step_ask_outcome(&steps, "g2:c-wait"), None);
+        let p1 = page_steps("s-wait", &steps, &PageRequest::default(), 20).unwrap();
         assert!(p1.working.is_none());
-        let pending = p1.pending_ask.expect("running single-select pending_ask");
-        assert_eq!(pending.id, "g1:c1");
-        assert!(pending.form.is_none());
-        assert!(!pending.form_answerable);
-        assert!(pending.answerable);
+        let pending = p1
+            .pending_ask
+            .expect("STATUS_WAITING ask_question must emit pending_ask");
+        assert_eq!(pending.id, "g2:c-wait");
+        assert!(!pending.answerable);
+        assert!(pending.form_answerable);
         assert!(pending.dismissable);
-        assert_eq!(pending.questions.len(), 1);
-        assert_eq!(
-            pending.questions[0].question,
-            "Which deploy path should we use?"
-        );
-        assert!(!pending.questions[0].multi);
-        assert_eq!(pending.questions[0].recommended, Some(0));
+        let form = pending
+            .form
+            .as_ref()
+            .expect("STATUS_WAITING ask_question must emit AskForm");
+        assert_eq!(form.fields.len(), 1);
+        assert!(form.fields[0].other);
+        assert!(p1.entries.iter().any(|e| matches!(
+            e,
+            TranscriptEntry::Reply {
+                is_final: false,
+                ..
+            }
+        )));
+        assert!(!p1
+            .entries
+            .iter()
+            .any(|e| matches!(e, TranscriptEntry::TurnEnd { .. })));
         assert!(matches!(
             p1.entries.last(),
             Some(TranscriptEntry::Ask {
                 id,
-                questions,
                 answer: None,
-                form: None,
+                form: Some(_),
                 form_answer: None,
                 form_status: None,
                 ..
-            }) if id == "g1:c1" && questions.len() == 1 && !questions[0].multi
+            }) if id == "g2:c-wait"
         ));
 
-        // Answered: clean chosen answer without redundant "question: " prefix, no form fields.
-        steps[1].status = STATUS_DONE;
-        steps[1].completed_ms = Some(1_300);
-        if let StepPayload::Tool { ask_answer, .. } = &mut steps[1].payload {
-            *ask_answer = parse_agy_ask_answers_numbered(
-                "Created At: 2026-11-29T10:00:00Z\nA1: (Recommended) Ship now\n",
-            );
+        // Transition STATUS_WAITING -> STATUS_DONE with answer: incremental `after` poll
+        // must resend g2:c-wait with Answered status and clear pending_ask.
+        steps[2].status = STATUS_DONE;
+        steps[2].completed_ms = Some(1_500);
+        if let StepPayload::Tool { ask_answer, .. } = &mut steps[2].payload {
+            *ask_answer = parse_agy_ask_answers_numbered("A1: Yes\n");
         }
         let p2 = page_steps(
-            "s-plain",
+            "s-wait",
             &steps,
             &PageRequest {
                 after: Some(p1.after),
@@ -4850,54 +5005,110 @@ mod tests {
         )
         .unwrap();
         assert!(p2.pending_ask.is_none());
-        assert_eq!(p2.resent, Some(vec!["g1:c1".to_owned()]));
-        assert!(matches!(
-            p2.entries.first(),
-            Some(TranscriptEntry::Ask {
+        assert!(p2
+            .resent
+            .as_ref()
+            .is_some_and(|ids| ids.iter().any(|id| id == "g2:c-wait")));
+        assert!(p2.entries.iter().any(|e| matches!(
+            e,
+            TranscriptEntry::Ask {
                 id,
-                answer: Some(ans),
-                form: None,
-                form_answer: None,
-                form_status: None,
+                form: Some(_),
+                form_answer: Some(fa),
+                form_status: Some(AskFormStatus::Answered),
                 ..
-            }) if id == "g1:c1" && ans == &["(Recommended) Ship now"]
+            } if id == "g2:c-wait" && fa.len() == 1 && fa[0].answer == "Yes"
+        )));
+
+        // Non-ask tool step with STATUS_WAITING renders as Running (not Ok) and shows in working.
+        let waiting_cmd = vec![
+            DecodedStep {
+                idx: 0,
+                status: STATUS_DONE,
+                step_id: "u0".into(),
+                created_ms: 1_000,
+                completed_ms: Some(1_000),
+                payload: StepPayload::User {
+                    text: "Run build".into(),
+                },
+            },
+            DecodedStep {
+                idx: 1,
+                status: WAITING_STATUS,
+                step_id: "cmd1".into(),
+                created_ms: 1_100,
+                completed_ms: None,
+                payload: StepPayload::Tool {
+                    call_id: "cc1".into(),
+                    tool: "run_command".into(),
+                    args_json: Some(serde_json::json!({ "CommandLine": "cargo test" })),
+                    kv_args: Vec::new(),
+                    ui_verb: None,
+                    error_message: None,
+                    ask_answer: None,
+                    spawned_subagent_id: None,
+                },
+            },
+        ];
+        let p_cmd = page_steps("s-wait-cmd", &waiting_cmd, &PageRequest::default(), 20).unwrap();
+        assert!(p_cmd.working.is_some());
+        assert!(matches!(
+            p_cmd.entries.last(),
+            Some(TranscriptEntry::Step {
+                status: TranscriptStepStatus::Running,
+                ..
+            })
         ));
 
-        // Cancelled via Esc ("User Skipped"): plain Ask with form_status = Cancelled.
-        if let StepPayload::Tool { ask_answer, .. } = &mut steps[1].payload {
-            *ask_answer = parse_agy_ask_answers_numbered("A1: User Skipped\n");
-        }
-        let p_skip = page_steps("s-plain", &steps, &PageRequest::default(), 20).unwrap();
-        assert!(p_skip.pending_ask.is_none());
-        assert!(matches!(
-            p_skip.entries.last(),
-            Some(TranscriptEntry::Ask {
-                id,
-                answer: None,
-                form: None,
-                form_answer: None,
-                form_status: Some(AskFormStatus::Cancelled),
-                ..
-            }) if id == "g1:c1"
+        // Child subagent DB with a STATUS_WAITING (9) tool step (even earlier than
+        // a final-looking planner step) must stay active (`ended: None`).
+        let child_dir = std::env::temp_dir().join(format!(
+            "herdr-agy-child-waiting-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
-
-        // Cancelled via step status STATUS_CANCELED: plain Ask with form_status = Cancelled.
-        steps[1].status = STATUS_CANCELED;
-        if let StepPayload::Tool { ask_answer, .. } = &mut steps[1].payload {
-            *ask_answer = None;
-        }
-        let p_cancel = page_steps("s-plain", &steps, &PageRequest::default(), 20).unwrap();
-        assert!(matches!(
-            p_cancel.entries.last(),
-            Some(TranscriptEntry::Ask {
-                id,
-                answer: None,
-                form: None,
-                form_answer: None,
-                form_status: Some(AskFormStatus::Cancelled),
-                ..
-            }) if id == "g1:c1"
-        ));
+        std::fs::create_dir_all(&child_dir).unwrap();
+        let child_path = child_dir.join("child-waiting.db");
+        let conn = init_agy_db(&child_path, "child-waiting");
+        insert_user_step(&conn, 0, "cu0", 1_000, "Work");
+        insert_tool_step(
+            &conn,
+            1,
+            "cg1",
+            "cc1",
+            "ask_question",
+            WAITING_STATUS,
+            1_100,
+            None,
+            &serde_json::json!({
+                "questions": [{
+                    "question": "Continue?",
+                    "is_multi_select": false,
+                    "options": ["Yes", "No"]
+                }]
+            }),
+            None,
+        );
+        insert_planner_step(
+            &conn,
+            2,
+            "cp2",
+            STATUS_DONE,
+            1_200,
+            Some(1_250),
+            "Waiting",
+            false,
+        );
+        drop(conn);
+        let summary = read_child_db_summary(&child_path).expect("child db summary");
+        assert!(
+            summary.ended.is_none(),
+            "STATUS_WAITING step in child DB must prevent premature settlement: {summary:?}"
+        );
+        let _ = std::fs::remove_dir_all(&child_dir);
     }
 
     #[test]
@@ -5728,10 +5939,10 @@ mod tests {
             }) if fa.is_empty()
         ));
 
-        // Duplicate option labels disable answerable/form_answerable while keeping dismissable true.
-        let dup_plain_steps = vec![DecodedStep {
+        // Duplicate option labels disable form_answerable while keeping form + dismissable true.
+        let dup_single_steps = vec![DecodedStep {
             idx: 0,
-            status: STATUS_RUNNING,
+            status: 9,
             step_id: "gdup".into(),
             created_ms: 1_000,
             completed_ms: None,
@@ -5752,13 +5963,18 @@ mod tests {
                 spawned_subagent_id: None,
             },
         }];
-        let p_dup_plain =
-            page_steps("s-dup-plain", &dup_plain_steps, &PageRequest::default(), 20).unwrap();
-        let dup_plain_pending = p_dup_plain.pending_ask.unwrap();
-        assert!(dup_plain_pending.form.is_none());
-        assert!(!dup_plain_pending.answerable);
-        assert!(!dup_plain_pending.form_answerable);
-        assert!(dup_plain_pending.dismissable);
+        let p_dup_single = page_steps(
+            "s-dup-single",
+            &dup_single_steps,
+            &PageRequest::default(),
+            20,
+        )
+        .unwrap();
+        let dup_single_pending = p_dup_single.pending_ask.unwrap();
+        assert!(dup_single_pending.form.is_some());
+        assert!(!dup_single_pending.answerable);
+        assert!(!dup_single_pending.form_answerable);
+        assert!(dup_single_pending.dismissable);
 
         let dup_form_steps = vec![DecodedStep {
             idx: 0,
@@ -5973,9 +6189,11 @@ mod tests {
                                 _ => {}
                             }
                         }
-                        let status = match next_u64() % 4 {
+                        const WAITING_STATUS: i64 = 9;
+                        let status = match next_u64() % 5 {
                             0 => STATUS_RUNNING,
-                            1 => STATUS_CANCELED,
+                            1 => WAITING_STATUS,
+                            2 => STATUS_CANCELED,
                             _ => STATUS_DONE,
                         };
                         steps.push(DecodedStep {
@@ -5983,7 +6201,8 @@ mod tests {
                             status,
                             step_id: format!("ask-{idx}"),
                             created_ms: now,
-                            completed_ms: (status != STATUS_RUNNING).then_some(now + 15),
+                            completed_ms: (!matches!(status, STATUS_RUNNING | WAITING_STATUS))
+                                .then_some(now + 15),
                             payload: StepPayload::Tool {
                                 call_id: format!("c-{idx}"),
                                 tool: "ask_question".into(),
@@ -6023,53 +6242,33 @@ mod tests {
                 }
             }
             if let Some(pending) = &page.pending_ask {
-                if matches!(pending.questions.as_slice(), [only] if !only.multi) {
-                    assert!(pending.form.is_none());
-                    assert!(!pending.form_answerable);
-                    assert_eq!(pending.answerable, agy_form_drivable(&pending.questions));
-                } else {
-                    let form = pending
-                        .form
-                        .as_ref()
-                        .expect("multi-question/multi-select agy pending_ask synthesizes AskForm");
-                    assert_eq!(form.fields.len(), pending.questions.len());
-                    assert!(!pending.answerable);
-                    assert_eq!(
-                        pending.form_answerable,
-                        agy_form_drivable(&pending.questions)
-                    );
-                }
+                let form = pending
+                    .form
+                    .as_ref()
+                    .expect("every agy pending_ask synthesizes AskForm");
+                assert_eq!(form.fields.len(), pending.questions.len());
+                assert!(form.fields.iter().all(|f| f.other));
+                assert!(!pending.answerable);
+                assert_eq!(
+                    pending.form_answerable,
+                    agy_form_drivable(&pending.questions)
+                );
                 assert!(pending.dismissable);
             }
             for entry in &page.entries {
                 if let TranscriptEntry::Ask {
                     questions,
-                    answer,
                     form,
                     form_answer,
                     form_status,
                     ..
                 } = entry
                 {
-                    if matches!(questions.as_slice(), [only] if !only.multi) {
-                        assert!(
-                            form.is_none(),
-                            "1-question single-select agy Ask must stay plain"
-                        );
-                        assert!(form_answer.is_none());
-                        assert!(!matches!(form_status, Some(AskFormStatus::Answered)));
-                        if let Some(ans) = answer {
-                            assert!(!ans.is_empty());
-                            assert!(form_status.is_none());
-                        }
-                    } else {
-                        let form = form
-                            .as_ref()
-                            .expect("multi-question or multi-select agy Ask synthesizes AskForm");
-                        assert_eq!(form.fields.len(), questions.len());
-                        if matches!(form_status, Some(AskFormStatus::Answered)) {
-                            assert!(form_answer.as_ref().is_some_and(|a| !a.is_empty()));
-                        }
+                    let form = form.as_ref().expect("every agy Ask synthesizes AskForm");
+                    assert_eq!(form.fields.len(), questions.len());
+                    assert!(form.fields.iter().all(|f| f.other));
+                    if matches!(form_status, Some(AskFormStatus::Answered)) {
+                        assert!(form_answer.as_ref().is_some_and(|a| !a.is_empty()));
                     }
                 }
             }
