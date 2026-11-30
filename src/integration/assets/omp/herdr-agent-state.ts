@@ -2,7 +2,7 @@
 // managed by herdr; reinstalling or updating the integration overwrites this file.
 // add custom hooks/plugins beside this file instead of editing it.
 // HERDR_INTEGRATION_ID=omp
-// HERDR_INTEGRATION_VERSION=14
+// HERDR_INTEGRATION_VERSION=15
 // @ts-nocheck
 
 import net from "node:net";
@@ -650,9 +650,11 @@ export default function (pi) {
       // cancel the retry hold and publish a false Idle.
       return;
     }
-    if (event?.willContinue === true) {
+    if (event?.willContinue === true && event?.awaitingAsyncWork !== true) {
       // A continuation is already scheduled, so this end is not a settle.
-      // Older builds omit the field and fall through as before.
+      // Older builds omit the field and fall through as before. A pause that
+      // awaits background work did yield to the user: the agent is idle until
+      // a job result starts the next run, which reports `agent_start`.
       return;
     }
 
