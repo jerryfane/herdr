@@ -547,11 +547,19 @@ impl App {
             return Err(agent_not_found(id, &params.target));
         };
 
-        let Some((source, agent, session_ref)) = self
-            .state
-            .terminals
-            .get(&terminal_id)
-            .and_then(Self::terminal_resume_source)
+        // The agent's own resume command keeps its launch flags (agy's
+        // `--dangerously-skip-permissions`, #569), as restore does, but only when it
+        // names the very session being restarted.
+        let Some((source, agent, session_ref, reported_plan)) =
+            self.state.terminals.get(&terminal_id).and_then(|terminal| {
+                let ((source, agent, session_ref), reported) = terminal.current_session_resume()?;
+                Some((
+                    source.to_string(),
+                    agent.to_string(),
+                    session_ref.clone(),
+                    reported.map(|resume| resume.plan(&terminal.cwd)),
+                ))
+            })
         else {
             return Err(encode_error(
                 id,
@@ -559,14 +567,6 @@ impl App {
                 "agent has no resumable session — not a herdr-launched agent, or no session was reported",
             ));
         };
-        let Some(plan) = crate::agent_resume::plan(&source, &agent, &session_ref) else {
-            return Err(encode_error(
-                id,
-                "no_resumable_session",
-                "agent has no resumable session for its harness",
-            ));
-        };
-
         // FAIL LOUD before tearing anything down (#477): the agent resumes in its
         // directory, so a missing one (a mount that dropped) would turn a live agent into
         // a pane waiting on a directory. Refuse and leave the agent running instead.
@@ -602,6 +602,22 @@ impl App {
                 Err(err) => return Err(encode_error_body(id, err.into_error_body())),
             },
             None => None,
+        };
+
+        // Herdr's own launch choices beat the reported command: the account it routes
+        // the restart through (the command may pin a config home the account no longer
+        // uses), and the omp build the Topics switch selects.
+        let reported_plan = reported_plan.filter(|_| {
+            account_env.is_none() && !crate::app::agent_resume::topics_selects_build(&agent)
+        });
+        let Some(plan) =
+            reported_plan.or_else(|| crate::agent_resume::plan(&source, &agent, &session_ref))
+        else {
+            return Err(encode_error(
+                id,
+                "no_resumable_session",
+                "agent has no resumable session for its harness",
+            ));
         };
 
         // FAIL CLOSED on a logged-out target: when this restart swaps to a DIFFERENT account, verify that
@@ -1066,22 +1082,11 @@ impl App {
     pub(in crate::app) fn terminal_resume_source(
         terminal: &crate::terminal::TerminalState,
     ) -> Option<(String, String, crate::agent_resume::AgentSessionRef)> {
-        if let Some(authority) = terminal.hook_authority.as_ref() {
-            if let Some(session_ref) = authority.session_ref.as_ref() {
-                return Some((
-                    authority.source.clone(),
-                    authority.agent_label.clone(),
-                    session_ref.clone(),
-                ));
-            }
-        }
-        terminal.persisted_agent_session.as_ref().map(|session| {
-            (
-                session.source.clone(),
-                session.agent.clone(),
-                session.session_ref.clone(),
-            )
-        })
+        terminal
+            .current_session()
+            .map(|(source, agent, session_ref)| {
+                (source.to_string(), agent.to_string(), session_ref.clone())
+            })
     }
 
     /// Runs every check that can reject a prompt without touching the pane.
@@ -3716,6 +3721,168 @@ mod tests {
         // The imminent PaneDied must respawn the pane (with resume), not close it.
         assert!(terminal.respawn_shell_on_exit);
         super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    /// Arms an agent holding `session` of `source`/`agent` with the reported
+    /// resume command `argv`, restarts it (swapping to `account` if given), and
+    /// returns the argv the restart armed.
+    fn restart_with_reported_resume(
+        app: &mut App,
+        (source, agent, detected): (&str, &str, Agent),
+        session: crate::agent_resume::AgentSessionRef,
+        argv: &[&str],
+        account: Option<&str>,
+    ) -> Vec<String> {
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        {
+            let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+            terminal.set_agent_name("seat".into());
+            terminal.set_detected_state(Some(detected), AgentState::Idle);
+            terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                source: source.into(),
+                agent: agent.into(),
+                session_ref: session,
+            });
+            terminal.restore_reported_resume(crate::agent_resume::ReportedAgentResume {
+                source: source.into(),
+                agent: agent.into(),
+                argv: argv.iter().map(|arg| arg.to_string()).collect(),
+            });
+        }
+        let (runtime, _rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        let response = app.handle_agent_restart(
+            "req".into(),
+            AgentRestartParams {
+                target: "seat".into(),
+                account: account.map(str::to_string),
+            },
+        );
+        assert!(response.contains("\"agent_info\""), "{response}");
+        let argv = armed_argv(app, &terminal_id);
+        super::super::test_support::shutdown_test_runtimes(app);
+        argv
+    }
+
+    const AGY: (&str, &str, Agent) = ("herdr:antigravity_cli", "agy", Agent::Antigravity);
+
+    /// A restart relaunches the agent with the resume command it reported, so the
+    /// launch flags in it survive (idle-recycle dropped agy's permission mode, #569).
+    #[tokio::test]
+    async fn agent_restart_resumes_with_the_reported_resume_command() {
+        let reported = [
+            "agy",
+            "--dangerously-skip-permissions",
+            "--conversation",
+            "conv-1",
+        ];
+        let argv = restart_with_reported_resume(
+            &mut app_with_agent(),
+            AGY,
+            crate::agent_resume::AgentSessionRef::id("conv-1").unwrap(),
+            &reported,
+            None,
+        );
+        assert_eq!(argv, reported);
+    }
+
+    /// A command that opens another session than the one the pane holds is
+    /// stale: the restart resumes the pane's session natively instead.
+    #[tokio::test]
+    async fn agent_restart_ignores_a_reported_command_for_another_session() {
+        let argv = restart_with_reported_resume(
+            &mut app_with_agent(),
+            AGY,
+            crate::agent_resume::AgentSessionRef::id("conv-new").unwrap(),
+            &[
+                "agy",
+                "--dangerously-skip-permissions",
+                "--conversation",
+                "conv-old",
+            ],
+            None,
+        );
+        assert_eq!(argv, ["agy", "--conversation", "conv-new"]);
+    }
+
+    /// A command naming no session (`claude --continue`) reopened the pane's
+    /// session when reported, but may open another one by the time the agent
+    /// restarts: the restart resumes the pane's session natively instead.
+    #[tokio::test]
+    async fn agent_restart_ignores_a_reported_command_naming_no_session() {
+        let argv = restart_with_reported_resume(
+            &mut app_with_agent(),
+            ("herdr:claude", "claude", Agent::Claude),
+            crate::agent_resume::AgentSessionRef::id("claude-sess").unwrap(),
+            &["claude", "--continue"],
+            None,
+        );
+        assert_eq!(argv, ["claude", "--resume", "claude-sess"]);
+    }
+
+    /// Herdr routes a restart under an account through that account's config
+    /// home, which a reported command can override (and which a config reload
+    /// can move under an unchanged ID): a restart that resolves an account,
+    /// swapped or remembered, resumes natively.
+    #[tokio::test]
+    async fn agent_restart_under_an_account_ignores_the_reported_command() {
+        let pinned = ["env", "CODEX_HOME=/source", "codex", "resume", "codex-sess"];
+        for (remembered, requested) in [
+            (None, Some("work")),
+            (Some("work"), None),
+            (Some("work"), Some("work")),
+        ] {
+            let mut app = app_with_agent();
+            app.loaded_accounts = vec![crate::config::AccountConfig {
+                id: "work".into(),
+                kind: "codex".into(),
+                label: "Work".into(),
+                config_dir: "/home/x/.codex-rotated".into(),
+            }];
+            let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+            let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+                .attached_terminal_id
+                .clone();
+            app.state
+                .terminals
+                .get_mut(&terminal_id)
+                .unwrap()
+                .agent_account = remembered.map(str::to_string);
+            let argv = restart_with_reported_resume(
+                &mut app,
+                ("herdr:codex", "codex", Agent::Codex),
+                crate::agent_resume::AgentSessionRef::id("codex-sess").unwrap(),
+                &pinned,
+                requested,
+            );
+            assert_eq!(
+                argv,
+                ["codex", "resume", "codex-sess"],
+                "remembered {remembered:?}, requested {requested:?}"
+            );
+        }
+    }
+
+    /// Herdr picks omp's executable (the Topics build), so a reported omp command
+    /// never decides which build a restart runs.
+    #[tokio::test]
+    async fn agent_restart_of_omp_ignores_a_reported_build() {
+        let session_path = absolute_session_path("omp-sess.jsonl");
+        let argv = restart_with_reported_resume(
+            &mut app_with_agent(),
+            ("herdr:omp", "omp", Agent::Omp),
+            crate::agent_resume::AgentSessionRef::path(session_path.clone()).unwrap(),
+            &["omp-topics", &format!("--resume={session_path}")],
+            None,
+        );
+        assert_eq!(
+            argv,
+            ["omp".to_string(), format!("--resume={session_path}")]
+        );
     }
 
     /// Characterize the identity/persistence boundary a same-pane replacement relies on.

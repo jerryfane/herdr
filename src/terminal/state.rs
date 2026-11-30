@@ -457,6 +457,9 @@ pub struct TerminalState {
     pub restore_error: Option<String>,
 }
 
+/// A pane's agent session: its source, agent and session reference.
+pub type CurrentSession<'a> = (&'a str, &'a str, &'a crate::agent_resume::AgentSessionRef);
+
 impl TerminalState {
     pub fn new(id: TerminalId, cwd: PathBuf) -> Self {
         Self {
@@ -1862,7 +1865,7 @@ impl TerminalState {
 
     /// The pane's source, agent and session: the hook authority's session
     /// when it reported one, otherwise the persisted session.
-    fn current_session(&self) -> Option<(&str, &str, &crate::agent_resume::AgentSessionRef)> {
+    pub fn current_session(&self) -> Option<CurrentSession<'_>> {
         self.hook_authority
             .as_ref()
             .and_then(|authority| {
@@ -2631,6 +2634,28 @@ impl TerminalState {
 
     pub fn reported_resume(&self) -> Option<&crate::agent_resume::ReportedAgentResume> {
         self.reported_resume.as_ref()
+    }
+
+    /// The pane's current session with the reported command that resumes
+    /// exactly it, if any: a runnable command from the session's reporter that
+    /// selects this session by name. A command naming no session
+    /// (`claude --continue`) can open another one by the time it runs, so it
+    /// never qualifies.
+    pub fn current_session_resume(
+        &self,
+    ) -> Option<(
+        CurrentSession<'_>,
+        Option<&crate::agent_resume::ReportedAgentResume>,
+    )> {
+        let (source, agent, session_ref) = self.current_session()?;
+        let resume = self.reported_resume.as_ref().filter(|resume| {
+            resume.source == source
+                && resume.agent == agent
+                && crate::agent_resume::validate_resume_argv(&resume.argv).is_ok()
+                && session_ref.kind == crate::agent_resume::AgentSessionRefKind::Id
+                && resume.selected_session() == Some(session_ref.value.as_str())
+        });
+        Some(((source, agent, session_ref), resume))
     }
 
     /// Changes whenever the stored resume command changes, so callers can
