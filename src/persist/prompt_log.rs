@@ -874,7 +874,7 @@ fn collapse_whitespace(text: &str) -> String {
 /// Whether `reported` (a user message an integration saw enter the
 /// conversation, whitespace-collapsed) is the prompt `entry` logged, compared
 /// with the text Herdr submitted: a guest prompt reaches the agent behind the
-/// guest's label ([`crate::guest::store::guest_label`]), which the log does
+/// guest's label (`crate::guest::store::guest_label`), which the log does
 /// not show. A stored text truncated at [`MAX_TEXT_BYTES`] matches as a prefix.
 fn prompt_text_matches(entry: &PromptLogEntry, reported: &str) -> bool {
     let Some(text) = entry.text.as_deref() else {
@@ -885,11 +885,15 @@ fn prompt_text_matches(entry: &PromptLogEntry, reported: &str) -> bool {
     }
     let submitted = match (entry.author, entry.guest.as_ref()) {
         (PromptLogAuthor::Owner, _) => collapse_whitespace(text),
+        #[cfg(unix)]
         (PromptLogAuthor::Guest, Some(guest)) => {
             let mut labelled = crate::guest::store::guest_label(&guest.name);
             labelled.push_str(text);
             collapse_whitespace(&labelled)
         }
+        // Herdr serves guests only on unix; elsewhere no report names a guest prompt.
+        #[cfg(not(unix))]
+        (PromptLogAuthor::Guest, Some(_)) => return false,
         (PromptLogAuthor::Guest, None) => return false,
     };
     if entry.text_truncated {
@@ -1662,6 +1666,8 @@ mod tests {
         assert_eq!(state_of(&log, &behind), Some(PromptLogState::Working));
     }
 
+    // Guest labels come from the unix-only guest module.
+    #[cfg(unix)]
     #[test]
     fn consumed_prompt_text_matches_truncated_and_guest_prompts() {
         let mut log = PromptLog::default();
