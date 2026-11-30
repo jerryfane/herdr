@@ -9,13 +9,13 @@ use crate::api::schema::{
     PaneLayoutSnapshot, PaneLayoutSplit, PaneListParams, PaneMoveDestination, PaneMoveParams,
     PaneMoveReason, PaneMoveResult, PaneNeighborParams, PaneNeighborResult, PaneProcessInfo,
     PaneProcessInfoParams, PaneProcessInfoProcess, PaneReadParams, PaneReadResult,
-    PaneReleaseAgentParams, PaneRenameParams, PaneReportAgentParams, PaneReportAgentSessionParams,
-    PaneReportMetadataParams, PaneResizeParams, PaneResizeReason, PaneResizeResult,
-    PaneScrollParams, PaneSelectionReadParams, PaneSendInputParams, PaneSendKeysParams,
-    PaneSendTextParams, PaneSetPtySizeParams, PaneSplitParams, PaneStreamParams, PaneSwapParams,
-    PaneSwapReason, PaneSwapResult, PaneTarget, PaneTextPoint, PaneTextRange, PaneTurnRecord,
-    PaneTurnsParams, PaneTurnsResult, PaneZoomMode, PaneZoomParams, PaneZoomReason, PaneZoomResult,
-    ResponseResult,
+    PaneReleaseAgentParams, PaneRenameParams, PaneReportAgentParams, PaneReportAgentPromptParams,
+    PaneReportAgentSessionParams, PaneReportMetadataParams, PaneResizeParams, PaneResizeReason,
+    PaneResizeResult, PaneScrollParams, PaneSelectionReadParams, PaneSendInputParams,
+    PaneSendKeysParams, PaneSendTextParams, PaneSetPtySizeParams, PaneSplitParams,
+    PaneStreamParams, PaneSwapParams, PaneSwapReason, PaneSwapResult, PaneTarget, PaneTextPoint,
+    PaneTextRange, PaneTurnRecord, PaneTurnsParams, PaneTurnsResult, PaneZoomMode, PaneZoomParams,
+    PaneZoomReason, PaneZoomResult, ResponseResult,
 };
 use crate::app::actions::{PaneZoomCommand, PaneZoomNoopReason};
 use crate::app::App;
@@ -2385,6 +2385,46 @@ impl App {
             seq: params.seq,
         });
 
+        encode_success(id, ResponseResult::Ok {})
+    }
+
+    /// `pane.report_agent_prompt`: advance the pane's prompt log
+    /// ([`crate::persist::prompt_log::PromptLog::advance_consumed`]) when the
+    /// integration holding the pane's hook authority saw a user prompt enter
+    /// the running conversation. A report from any other source changes
+    /// nothing, so a stale or foreign integration cannot close prompts.
+    pub(super) fn handle_pane_report_agent_prompt(
+        &mut self,
+        id: String,
+        params: PaneReportAgentPromptParams,
+    ) -> String {
+        let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
+            return pane_not_found(id, &params.pane_id);
+        };
+        let Some(agent_label) = normalize_reported_agent_label(&params.agent) else {
+            return invalid_agent(id);
+        };
+        let Some(terminal) = self.pane_terminal(ws_idx, pane_id) else {
+            return pane_not_found(id, &params.pane_id);
+        };
+        let holds_authority = terminal.hook_authority.as_ref().is_some_and(|authority| {
+            authority.source == params.source && authority.agent_label == agent_label
+        });
+        if !holds_authority {
+            tracing::debug!(
+                pane_id = %params.pane_id,
+                source = %params.source,
+                "ignoring agent prompt report from a source without the pane's hook authority"
+            );
+            return encode_success(id, ResponseResult::Ok {});
+        }
+        let terminal_id = terminal.id.as_str().to_owned();
+        self.state.prompt_log.advance_consumed(
+            &terminal_id,
+            params.text.as_deref(),
+            params.reply.as_deref(),
+            crate::app::actions::current_unix_ms(),
+        );
         encode_success(id, ResponseResult::Ok {})
     }
 

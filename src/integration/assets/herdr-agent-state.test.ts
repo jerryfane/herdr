@@ -731,6 +731,83 @@ test("Oh My Pi keeps working when a turn ends with a scheduled continuation", as
   expect(requestStates(requests)).toEqual(["idle", "working", "idle"]);
 });
 
+test("Oh My Pi reports each user prompt entering the run with the reply before it", async () => {
+  const requests = await startRecordingServer("omp-prompt");
+  const { handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./omp/herdr-agent-state.ts");
+  install(pi);
+  const context = {
+    hasUI: true,
+    isIdle: () => false,
+    sessionManager: { getSessionFile: () => undefined, getSessionId: () => undefined },
+  };
+  const prompts = () =>
+    requests.filter((request) => isRecord(request) && request.method === "pane.report_agent_prompt");
+  const user = (content: unknown, extra: Record<string, unknown> = {}) =>
+    handlers.get("message_start")?.({ message: { role: "user", content, ...extra } }, context);
+  const assistant = (content: unknown) => {
+    const message = { role: "assistant", content };
+    handlers.get("message_start")?.({ message }, context);
+    handlers.get("message_end")?.({ message }, context);
+  };
+
+  handlers.get("session_start")?.({ reason: "startup" }, context);
+  handlers.get("agent_start")?.({}, context);
+  user("first prompt");
+  assistant([
+    { type: "thinking", thinking: "hmm" },
+    { type: "text", text: "  answer one  " },
+  ]);
+  // omp's own messages, and a prompt with no text, name no logged prompt.
+  user([{ type: "text", text: "nudge" }], { attribution: "agent" });
+  user([{ type: "text", text: "reminder" }], { synthetic: true });
+  handlers.get("message_start")?.({ message: { role: "developer", content: "control" } }, context);
+  user([{ type: "image", data: "", mimeType: "image/png" }]);
+  // Steering taken in mid-run: it answers what came before it.
+  user([{ type: "text", text: "second" }, { type: "text", text: "prompt" }], { steering: true, attribution: "user" });
+  user("third prompt");
+  user("😀".repeat(9000));
+  // Reports keep their order, so an ignored message would show up here.
+  await waitFor(() => prompts().length === 4);
+
+  const params = prompts().map((request) => (isRecord(request) ? request.params : undefined));
+  expect(params.slice(0, 3)).toEqual([
+    { pane_id: "test:p1", source: "herdr:omp", agent: "omp", text: "first prompt" },
+    { pane_id: "test:p1", source: "herdr:omp", agent: "omp", text: "second\nprompt", reply: "answer one" },
+    { pane_id: "test:p1", source: "herdr:omp", agent: "omp", text: "third prompt" },
+  ]);
+  // Capped by code point: no emoji is split in half.
+  expect(isRecord(params[3]) ? params[3].text : undefined).toBe("😀".repeat(8192));
+});
+
+test("Oh My Pi forgets the last reply when a new run starts", async () => {
+  const requests = await startRecordingServer("omp-prompt-run");
+  const { handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./omp/herdr-agent-state.ts");
+  install(pi);
+  const context = {
+    hasUI: true,
+    isIdle: () => false,
+    sessionManager: { getSessionFile: () => undefined, getSessionId: () => undefined },
+  };
+  const prompts = () =>
+    requests.filter((request) => isRecord(request) && request.method === "pane.report_agent_prompt");
+
+  handlers.get("session_start")?.({ reason: "startup" }, context);
+  handlers.get("agent_start")?.({}, context);
+  handlers.get("message_end")?.({ message: { role: "assistant", content: "previous run" } }, context);
+  handlers.get("agent_start")?.({}, context);
+  handlers.get("message_start")?.({ message: { role: "user", content: "next run" } }, context);
+  await waitFor(() => prompts().length === 1);
+  const [report] = prompts();
+  expect(isRecord(report) ? report.params : undefined).toEqual({
+    pane_id: "test:p1",
+    source: "herdr:omp",
+    agent: "omp",
+    text: "next run",
+  });
+});
+
 test("Pi retries working state after an unanswered socket attempt", async () => {
   const { attemptedRequests, deliveredRequests, connectionCount } =
     await startDroppedFirstResponseServer("pi-retry");

@@ -5736,6 +5736,7 @@ mod federation_tests {
             ("pane.report_agent", Denied),
             ("pane.report_agent_session", Denied),
             ("pane.report_agent_control", Denied),
+            ("pane.report_agent_prompt", Denied),
             ("pane.report_metadata", Denied),
             ("pane.clear_agent_authority", Denied),
             ("pane.release_agent", Denied),

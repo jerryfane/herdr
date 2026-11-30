@@ -2002,6 +2002,9 @@ impl App {
             Method::PaneReleaseAgent(params) => {
                 return self.handle_pane_release_agent(request.id, params);
             }
+            Method::PaneReportAgentPrompt(params) => {
+                return self.handle_pane_report_agent_prompt(request.id, params);
+            }
             Method::PaneSendText(params) => return self.handle_pane_send_text(request.id, params),
             Method::PaneSendBracketedText(params) => {
                 return self.handle_pane_send_text(

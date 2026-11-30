@@ -742,4 +742,104 @@ mod tests {
             "{stale}"
         );
     }
+
+    #[test]
+    fn a_prompt_report_advances_the_log_only_from_the_pane_hook_authority() {
+        let (mut app, _event_hub) = test_app();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let public_pane_id = {
+            let workspace = &app.state.workspaces[0];
+            let number = workspace.public_pane_number(pane_id).expect("pane number");
+            crate::workspace::public_pane_id_for_number(&workspace.id, number)
+        };
+        let terminal_id = first_terminal_id(&app);
+        let chat = |app: &mut App, text: &str, agent_was_working: bool| {
+            let id = app.state.prompt_log.record_chat_prompt(
+                current_unix_ms(),
+                public_pane_id.clone(),
+                terminal_id.clone(),
+                Some("omp".into()),
+                None,
+                crate::api::schema::PromptLogAuthor::Owner,
+                None,
+                text,
+                agent_was_working,
+            );
+            assert!(app
+                .state
+                .prompt_log
+                .settle_chat_prompt(&id, true, current_unix_ms()));
+            id
+        };
+        let first = chat(&mut app, "first", false);
+        let second = chat(&mut app, "second", true);
+        let report = |app: &mut App, pane_id: &str, source: &str, agent: &str| {
+            let params = crate::api::schema::PaneReportAgentPromptParams {
+                pane_id: pane_id.to_owned(),
+                source: source.to_owned(),
+                agent: agent.to_owned(),
+                text: Some("second".into()),
+                reply: Some("first done".into()),
+            };
+            let response: serde_json::Value =
+                serde_json::from_str(&app.handle_pane_report_agent_prompt("r".into(), params))
+                    .unwrap();
+            response
+        };
+        let state_of = |app: &App, id: &str| {
+            app.state
+                .prompt_log
+                .entries()
+                .iter()
+                .find(|entry| entry.id == id)
+                .map(|entry| (entry.state, entry.reply.clone()))
+        };
+        let unchanged = |app: &App| {
+            assert_eq!(state_of(app, &first), Some((PromptLogState::Working, None)));
+            assert_eq!(state_of(app, &second), Some((PromptLogState::Queued, None)));
+        };
+
+        // Nobody reports this pane's state yet.
+        let response = report(&mut app, &public_pane_id, "herdr:omp", "omp");
+        assert!(response.get("error").is_none(), "{response}");
+        unchanged(&app);
+
+        let pane_terminal = app.state.workspaces[0]
+            .terminal_id(pane_id)
+            .cloned()
+            .expect("pane terminal");
+        let terminal = app
+            .state
+            .terminals
+            .get_mut(&pane_terminal)
+            .expect("terminal");
+        terminal.hook_authority = Some(crate::terminal::state::HookAuthority {
+            source: "herdr:omp".into(),
+            agent_label: "omp".into(),
+            state: AgentState::Working,
+            message: None,
+            reported_at: Instant::now(),
+            session_ref: None,
+        });
+
+        // Another source, or the right source naming another agent.
+        report(&mut app, &public_pane_id, "herdr:pi", "omp");
+        report(&mut app, &public_pane_id, "herdr:omp", "pi");
+        unchanged(&app);
+
+        // The integration holding the authority reports `second` taken in.
+        let response = report(&mut app, &public_pane_id, "herdr:omp", "omp");
+        assert!(response.get("error").is_none(), "{response}");
+        assert_eq!(
+            state_of(&app, &first),
+            Some((PromptLogState::Replied, Some("first done".into())))
+        );
+        assert_eq!(
+            state_of(&app, &second),
+            Some((PromptLogState::Working, None))
+        );
+
+        let missing = report(&mut app, "w9:p9", "herdr:omp", "omp");
+        assert_eq!(missing["error"]["code"], "pane_not_found", "{missing}");
+    }
 }

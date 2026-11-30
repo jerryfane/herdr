@@ -279,6 +279,9 @@ operations::define_operations! {
     /// The omp integration hands over the control socket its agent offers
     /// (or clears it). Herdr keeps it in memory only.
     PaneReportAgentControl(PaneReportAgentControlParams) => "pane.report_agent_control", false, false;
+    /// The agent integration saw a user prompt enter the running conversation;
+    /// Herdr advances the pane's prompt log.
+    PaneReportAgentPrompt(PaneReportAgentPromptParams) => "pane.report_agent_prompt", false, false;
     /// An omp agent's topics, live from the agent (`capabilities.agent_topics`).
     AgentTopicsList(AgentTarget) => "agent.topics.list", false, false;
     AgentTopicsNew(AgentTopicsNewParams) => "agent.topics.new", false, false;
