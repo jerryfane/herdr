@@ -559,7 +559,22 @@ impl App {
                 "agent has no resumable session — not a herdr-launched agent, or no session was reported",
             ));
         };
-        let Some(plan) = crate::agent_resume::plan(&source, &agent, &session_ref) else {
+        // The agent's own resume command keeps its launch flags (agy's
+        // `--dangerously-skip-permissions`, #569); restore already prefers it, and a
+        // restart must too or every relaunch drops them.
+        let reported_plan = self.state.terminals.get(&terminal_id).and_then(|terminal| {
+            terminal
+                .reported_resume()
+                .filter(|resume| {
+                    resume.source == source
+                        && resume.agent == agent
+                        && crate::agent_resume::validate_resume_argv(&resume.argv).is_ok()
+                })
+                .map(|resume| resume.plan(&terminal.cwd))
+        });
+        let Some(plan) =
+            reported_plan.or_else(|| crate::agent_resume::plan(&source, &agent, &session_ref))
+        else {
             return Err(encode_error(
                 id,
                 "no_resumable_session",
@@ -3715,6 +3730,52 @@ mod tests {
         );
         // The imminent PaneDied must respawn the pane (with resume), not close it.
         assert!(terminal.respawn_shell_on_exit);
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    /// A restart relaunches the agent with the resume command it reported, so the
+    /// launch flags in it survive (idle-recycle dropped agy's permission mode, #569).
+    #[tokio::test]
+    async fn agent_restart_resumes_with_the_reported_resume_command() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let reported = vec![
+            "agy".to_string(),
+            "--dangerously-skip-permissions".to_string(),
+            "--conversation".to_string(),
+            "conv-1".to_string(),
+        ];
+        {
+            let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+            terminal.set_agent_name("agy".into());
+            terminal.set_detected_state(Some(Agent::Antigravity), AgentState::Idle);
+            terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                source: "herdr:antigravity_cli".into(),
+                agent: "agy".into(),
+                session_ref: crate::agent_resume::AgentSessionRef::id("conv-1").unwrap(),
+            });
+            terminal.restore_reported_resume(crate::agent_resume::ReportedAgentResume {
+                source: "herdr:antigravity_cli".into(),
+                agent: "agy".into(),
+                argv: reported.clone(),
+            });
+        }
+        let (runtime, _rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        let response = app.handle_agent_restart(
+            "req".into(),
+            AgentRestartParams {
+                target: "agy".into(),
+                account: None,
+            },
+        );
+
+        assert!(response.contains("\"agent_info\""), "{response}");
+        assert_eq!(armed_argv(&app, &terminal_id), reported);
         super::super::test_support::shutdown_test_runtimes(&mut app);
     }
 
