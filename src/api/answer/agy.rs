@@ -8,6 +8,10 @@
 //!   - Single-select: `1. <option>` (or `1. ✓ <option>` if previously answered)
 //!   - Multi-select:  `1. [ ] <option>` / `1. [x] <option>`
 //!   - Trailing row:  `<len+1>. Write-in...`
+//!   - An option wider than the pane is word-wrapped onto following lines that
+//!     start at column 0 (no row indent), e.g. at 100 columns:
+//!     `> 1. (Recommended) Both: Hands-free Fuel Wallet (… true 1-click` then
+//!     `Start/Stop Mining with zero popups + Withdraw button) AND 1-block Xverse mode`
 //! - Active write-in editor displays `Your answer:` below the list.
 //! - Keys:
 //!   - `up` / `down`: move cursor (clamped at `0..=options.len()`, no wrap)
@@ -343,30 +347,28 @@ fn parse_highlighted_row(line: &str) -> Option<(&str, ParsedRow)> {
     Some((edge, row))
 }
 
-enum SiblingLine {
+enum SiblingLine<'a> {
     Row(ParsedRow),
-    Continuation,
+    /// Text between rows: the wrapped tail of the row above it.
+    Continuation(&'a str),
     End,
 }
 
-fn parse_sibling_row(line: &str, edge: &str) -> SiblingLine {
-    let Some(after_edge) = line.strip_prefix(edge) else {
-        return SiblingLine::End;
-    };
-    let Some(after_slot) = after_edge.strip_prefix("  ") else {
-        return SiblingLine::End;
-    };
-    if after_slot.trim().is_empty() {
+fn parse_sibling_row<'a>(line: &'a str, edge: &str) -> SiblingLine<'a> {
+    if line.trim().is_empty() {
         return SiblingLine::End;
     }
-    if let Some(row) = parse_numbered_body(after_slot) {
+    if let Some(row) = line
+        .strip_prefix(edge)
+        .and_then(|after_edge| after_edge.strip_prefix("  "))
+        .and_then(parse_numbered_body)
+    {
         return SiblingLine::Row(row);
     }
-    if after_slot.starts_with(char::is_whitespace) {
-        SiblingLine::Continuation
-    } else {
-        SiblingLine::End
-    }
+    // An indented continuation keeps the edge; `agy`'s own word wrap starts
+    // at column 0. Either way the text must extend the row's label, which
+    // `locate_question` checks against the expected option.
+    SiblingLine::Continuation(line.strip_prefix(edge).unwrap_or(line).trim())
 }
 
 fn parse_numbered_body(text: &str) -> Option<ParsedRow> {
@@ -395,6 +397,14 @@ fn parse_numbered_body(text: &str) -> Option<ParsedRow> {
     })
 }
 
+fn append_continuation(row: &mut ParsedRow, text: &str) {
+    let text = normalize(text);
+    if !text.is_empty() {
+        row.label.push(' ');
+        row.label.push_str(&text);
+    }
+}
+
 fn collect_block(
     lines: &[&str],
     hi_index: usize,
@@ -403,17 +413,23 @@ fn collect_block(
     max_rows: usize,
 ) -> ParsedBlock {
     let mut above = Vec::new();
+    // Continuations seen walking up, nearest first; they belong to the next
+    // row found above them.
+    let mut pending: Vec<&str> = Vec::new();
     let mut expected_prev = hi_row.number.saturating_sub(1);
     for line in lines[..hi_index].iter().rev() {
         if expected_prev == 0 {
             break;
         }
         match parse_sibling_row(line, edge) {
-            SiblingLine::Row(row) if row.number == expected_prev => {
+            SiblingLine::Row(mut row) if row.number == expected_prev => {
+                for text in pending.drain(..).rev() {
+                    append_continuation(&mut row, text);
+                }
                 above.push(row);
                 expected_prev = expected_prev.saturating_sub(1);
             }
-            SiblingLine::Continuation => {}
+            SiblingLine::Continuation(text) => pending.push(text),
             SiblingLine::Row(_) | SiblingLine::End => break,
         }
     }
@@ -431,7 +447,11 @@ fn collect_block(
                 rows.push(row);
                 expected_next += 1;
             }
-            SiblingLine::Continuation => {}
+            SiblingLine::Continuation(text) => {
+                if let Some(row) = rows.last_mut() {
+                    append_continuation(row, text);
+                }
+            }
             SiblingLine::Row(_) | SiblingLine::End => break,
         }
     }
@@ -445,15 +465,19 @@ fn normalize(text: &str) -> String {
         .replace(['`', '*'], "")
 }
 
+/// True when the on-screen `row` text (all its wrapped lines) shows `label`,
+/// whole or cut short. Whitespace is ignored: a word wrap may land anywhere.
 fn row_shows_label(row: &str, label: &str) -> bool {
+    let squash = |text: &str| text.split_whitespace().collect::<String>();
+    let row = squash(row);
+    let label = squash(label);
     if row == label {
         return true;
     }
     let cut = row
         .strip_suffix('…')
         .or_else(|| row.strip_suffix("..."))
-        .unwrap_or(row)
-        .trim_end();
+        .unwrap_or(&row);
     !cut.is_empty() && label.starts_with(cut)
 }
 
@@ -679,4 +703,68 @@ pub(crate) fn drive_dismiss(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn question(options: &[&str], multi: bool) -> AskQuestion {
+        AskQuestion {
+            question: "Pick one".into(),
+            options: options.iter().map(|option| (*option).to_owned()).collect(),
+            multi,
+            recommended: None,
+        }
+    }
+
+    const LONG_A: &str = "Alpha option that is far too long for one line of the pane";
+    const LONG_B: &str = "Beta option that also wraps onto a second screen line";
+
+    #[test]
+    fn locates_options_wrapped_onto_unindented_lines() {
+        let q = question(&[LONG_A, LONG_B], false);
+        let screen = "\
+> 1. Alpha option that is far too long
+for one line of the pane
+  2. Beta option that also wraps
+onto a second screen line
+  3. Write-in...
+";
+        let view = locate_question(screen, 0, 1, &q).expect("wrapped dialog is found");
+        assert_eq!(view.highlighted, 0);
+        assert!(!view.write_in_focused);
+    }
+
+    #[test]
+    fn attaches_wrapped_lines_above_the_highlight_to_their_row() {
+        let q = question(&[LONG_A, LONG_B], true);
+        // The last word of option 1 is hard-broken mid-word.
+        // (`\n` first: a `\` line continuation would eat the row indent.)
+        let screen = "\n  1. [x] Alpha option that is far too long for one line of the pa
+ne
+  2. [ ] Beta option that also wraps
+onto a second screen line
+> 3. Write-in...
+";
+        let view = locate_question(screen, 0, 1, &q).expect("wrapped dialog is found");
+        assert_eq!(view.highlighted, 2);
+        assert_eq!(view.checked, vec![true, false]);
+    }
+
+    #[test]
+    fn refuses_a_wrapped_tail_that_is_not_the_option() {
+        let q = question(&[LONG_A, LONG_B], false);
+        let screen = "\
+> 1. Alpha option that is far too long
+for one line of the pane
+  2. Beta option that also wraps
+onto some other text
+  3. Write-in...
+";
+        assert_eq!(
+            locate_question(screen, 0, 1, &q),
+            Err(AgyScreenError::NotFound)
+        );
+    }
 }
