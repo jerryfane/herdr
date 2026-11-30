@@ -5199,6 +5199,40 @@
           ],
           "type": "object"
         },
+        "PaneReportAgentPromptParams": {
+          "description": "`pane.report_agent_prompt`: the integration reporting the pane's agent\nstate saw a user prompt enter the conversation the agent is running\n(steering or follow-up input taken in mid-run). Herdr answers the prompt\nlog entries ahead of that prompt and marks it working. Ignored unless\n`source` and `agent` hold the pane's hook authority. No CLI projection:\nonly integrations send it.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "reply": {
+              "description": "The agent's last reply before this prompt; recorded on the newest\nprompt it answered.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "source": {
+              "type": "string"
+            },
+            "text": {
+              "description": "The prompt as the agent received it, matched against logged prompts.\nAbsent: the oldest queued prompt.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "pane_id",
+            "source",
+            "agent"
+          ],
+          "type": "object"
+        },
         "PaneReportAgentSessionParams": {
           "properties": {
             "agent": {
@@ -9882,6 +9916,23 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/PaneReportAgentControlParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The agent integration saw a user prompt enter the running conversation;\nHerdr advances the pane's prompt log.",
+          "properties": {
+            "method": {
+              "const": "pane.report_agent_prompt",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneReportAgentPromptParams"
             }
           },
           "required": [

@@ -162,6 +162,9 @@ impl PromptLog {
     /// Record a prompt sent via `agent.prompt` (owner `input_source: app` or
     /// guest). The entry stays pending (unlisted, unsaved) until
     /// [`Self::settle_chat_prompt`] reports whether Enter reached the agent.
+    /// An owner prompt marks every earlier entry on the terminal read at once
+    /// ([`Self::mark_terminal_read`]), and they stay read if this Enter fails;
+    /// a guest prompt leaves the owner's read state alone.
     #[allow(clippy::too_many_arguments)]
     pub fn record_chat_prompt(
         &mut self,
@@ -187,6 +190,9 @@ impl PromptLog {
         } else {
             PromptLogState::Working
         };
+        if author == PromptLogAuthor::Owner && self.mark_terminal_read(&terminal_id) {
+            self.bump(now_ms);
+        }
         let (truncated_text, text_truncated) = truncate_text(text);
         let id = new_id(now_ms);
         self.pending.insert(id.clone());
@@ -274,6 +280,7 @@ impl PromptLog {
     /// entry already owns this turn. `after_unix_ms` is when the agent became
     /// idle; the entry's text lookup ignores transcript prompts before it.
     /// When it is unknown no lookup is queued and the entry stays textless.
+    /// Like an owner chat prompt, it marks the earlier entries read.
     pub fn record_terminal_prompt(
         &mut self,
         now_ms: u64,
@@ -291,6 +298,7 @@ impl PromptLog {
         if self.has_working(&terminal_id) {
             return None;
         }
+        self.mark_terminal_read(&terminal_id);
         let id = new_id(now_ms);
         if let Some(after_unix_ms) = after_unix_ms {
             self.new_terminal_entries.push(NewTerminalEntry {
@@ -325,16 +333,35 @@ impl PromptLog {
         std::mem::take(&mut self.new_terminal_entries)
     }
 
-    /// Complete the turn the agent just finished on `terminal_id`.
+    /// Mark every entry on `terminal_id` read, open ones included so they do
+    /// not count as new replies once they finish: the owner just sent this
+    /// agent a new prompt, so they read what came before it. Returns true if
+    /// a listed (acknowledged) entry changed; the caller bumps the revision.
+    fn mark_terminal_read(&mut self, terminal_id: &str) -> bool {
+        let mut changed = false;
+        for entry in &mut self.entries {
+            if entry.terminal_id == terminal_id && !entry.read {
+                entry.read = true;
+                changed |= !self.pending.contains(&entry.id);
+            }
+        }
+        changed
+    }
+
+    /// Complete the run the agent just finished on `terminal_id`.
     ///
-    /// The oldest acknowledged `working` entry gets the outcome and reply. If no
-    /// `working` entry remains, nothing runs ahead of the queue any more: every
-    /// `queued` entry is recorded as behind the log only, and the oldest one
-    /// takes the next turn through [`Self::advance_ready`] once its Enter is
-    /// acknowledged (a still-pending one is promoted by its settle or, if its
-    /// Enter fails, by the next entry's). When no logged entry was working (an
-    /// unlogged turn finished, e.g. one typed while a queued chat prompt
-    /// waited), only the queue advances: that turn's reply belongs to no entry.
+    /// The run consumed every acknowledged open entry on the terminal: the
+    /// `working` one and each `queued` prompt whose Enter reached the agent
+    /// while it worked. Agents take such prompts into the running turn and go
+    /// idle once, after answering all of them, so they all get the outcome. The
+    /// reply goes to the newest, the prompt the run's final message answers;
+    /// the older ones finish without one. This holds for an unlogged run too
+    /// (e.g. one typed in the terminal): prompts queued behind it were its
+    /// input as well. A pending entry (Enter not acknowledged yet) was not
+    /// consumed and keeps its place: with nothing `working` left, every
+    /// remaining `queued` entry is recorded as behind the log only, and the
+    /// oldest takes the next turn through [`Self::advance_ready`] once its
+    /// Enter is acknowledged (or, if its Enter fails, the next entry's).
     /// Returns true if any entry changed.
     pub fn complete_turn(
         &mut self,
@@ -343,18 +370,26 @@ impl PromptLog {
         completed_unix_ms: u64,
         message: Option<&str>,
     ) -> bool {
-        let mut changed = false;
-        if let Some(working) = self.entries.iter_mut().find(|entry| {
-            entry.terminal_id == terminal_id
-                && entry.state == PromptLogState::Working
+        let state = match outcome {
+            TurnOutcome::Aborted => PromptLogState::Stopped,
+            TurnOutcome::Completed => PromptLogState::Replied,
+        };
+        let mut newest_closed = None;
+        for (idx, entry) in self.entries.iter_mut().enumerate() {
+            if entry.terminal_id == terminal_id
+                && entry.state.is_open()
                 && !self.pending.contains(&entry.id)
-        }) {
-            working.state = match outcome {
-                TurnOutcome::Aborted => PromptLogState::Stopped,
-                TurnOutcome::Completed => PromptLogState::Replied,
-            };
-            working.replied_unix_ms = Some(completed_unix_ms);
-            working.reply = message
+            {
+                entry.state = state;
+                entry.replied_unix_ms = Some(completed_unix_ms);
+                entry.reply = None;
+                self.queued_behind_log.remove(&entry.id);
+                newest_closed = Some(idx);
+            }
+        }
+        let mut changed = false;
+        if let Some(idx) = newest_closed {
+            self.entries[idx].reply = message
                 .map(str::trim)
                 .filter(|text| !text.is_empty())
                 .map(truncate_reply);
@@ -375,6 +410,81 @@ impl PromptLog {
             self.bump(completed_unix_ms);
         }
         changed
+    }
+
+    /// The agent on `terminal_id` took a user prompt into the run it is
+    /// working on (its integration reports each user message entering the
+    /// conversation, e.g. omp steering and follow-up input). The prompt is the
+    /// oldest acknowledged open entry whose text matches `text`
+    /// ([`prompt_text_matches`]), or without `text` the oldest acknowledged
+    /// `queued` entry. When it is `queued`, every acknowledged open entry
+    /// ahead of it was answered by the run so far: they become `replied`, the
+    /// newest of them with `reply`, and the prompt becomes `working`. A prompt
+    /// already `working` (the one the run started with), text no entry has
+    /// (typed in the terminal), and a pending `working` entry ahead change
+    /// nothing; [`Self::complete_turn`] still closes what the run consumed.
+    /// Returns true if any entry changed.
+    pub fn advance_consumed(
+        &mut self,
+        terminal_id: &str,
+        text: Option<&str>,
+        reply: Option<&str>,
+        now_ms: u64,
+    ) -> bool {
+        let reported = text
+            .map(collapse_whitespace)
+            .filter(|text| !text.is_empty());
+        let acknowledged_open = |entry: &PromptLogEntry| {
+            entry.terminal_id == terminal_id
+                && entry.state.is_open()
+                && !self.pending.contains(&entry.id)
+        };
+        let target = match reported.as_deref() {
+            Some(reported) => self
+                .entries
+                .iter()
+                .position(|entry| acknowledged_open(entry) && prompt_text_matches(entry, reported)),
+            None => self.entries.iter().position(|entry| {
+                acknowledged_open(entry) && entry.state == PromptLogState::Queued
+            }),
+        };
+        let Some(target) = target else {
+            return false;
+        };
+        if self.entries[target].state != PromptLogState::Queued {
+            return false;
+        }
+        if self.entries[..target].iter().any(|entry| {
+            entry.terminal_id == terminal_id
+                && entry.state == PromptLogState::Working
+                && self.pending.contains(&entry.id)
+        }) {
+            return false;
+        }
+        let mut newest_closed = None;
+        for (idx, entry) in self.entries[..target].iter_mut().enumerate() {
+            if entry.terminal_id == terminal_id
+                && entry.state.is_open()
+                && !self.pending.contains(&entry.id)
+            {
+                entry.state = PromptLogState::Replied;
+                entry.replied_unix_ms = Some(now_ms);
+                entry.reply = None;
+                self.queued_behind_log.remove(&entry.id);
+                newest_closed = Some(idx);
+            }
+        }
+        if let Some(idx) = newest_closed {
+            self.entries[idx].reply = reply
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(truncate_reply);
+        }
+        let promoted = &mut self.entries[target];
+        promoted.state = PromptLogState::Working;
+        self.queued_behind_log.remove(&promoted.id);
+        self.bump(now_ms);
+        true
     }
 
     /// Mark all open (`working` / `queued`) entries for `terminal_id` as `gone`
@@ -661,6 +771,38 @@ pub fn truncate_reply(reply: &str) -> String {
     reply[..end].to_owned()
 }
 
+/// `text` with every whitespace run collapsed to one space and the ends
+/// trimmed, so a prompt compares equal however the agent re-wrapped it.
+fn collapse_whitespace(text: &str) -> String {
+    let mut collapsed = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(word);
+    }
+    collapsed
+}
+
+/// Whether `reported` (a user message an integration saw enter the
+/// conversation, whitespace-collapsed) is the prompt `entry` logged. A stored
+/// text truncated at [`MAX_TEXT_BYTES`] matches as a prefix; a guest prompt
+/// reaches the agent behind the guest's label, so it matches as a suffix.
+fn prompt_text_matches(entry: &PromptLogEntry, reported: &str) -> bool {
+    let Some(stored) = entry.text.as_deref().map(collapse_whitespace) else {
+        return false;
+    };
+    if stored.is_empty() {
+        return false;
+    }
+    match (entry.author, entry.text_truncated) {
+        (PromptLogAuthor::Owner, false) => reported == stored,
+        (PromptLogAuthor::Owner, true) => reported.starts_with(&stored),
+        (PromptLogAuthor::Guest, false) => reported.ends_with(&stored),
+        (PromptLogAuthor::Guest, true) => reported.contains(&stored),
+    }
+}
+
 fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     if max_bytes >= s.len() {
         return s.len();
@@ -857,18 +999,73 @@ mod tests {
         assert_eq!(log.entries()[1].id, id2);
         assert_eq!(log.entries()[1].state, PromptLogState::Queued);
 
-        // Complete first turn -> id1 replied with preview, id2 promoted to working.
+        // One idle after the agent answered both in one run (omp steering, agy
+        // follow-ups): both are closed, the final reply on the newest.
         assert!(log.complete_turn("term-1", TurnOutcome::Completed, 3_000, Some("  done!  ")));
         assert_eq!(log.entries()[0].state, PromptLogState::Replied);
         assert_eq!(log.entries()[0].replied_unix_ms, Some(3_000));
-        assert_eq!(log.entries()[0].reply.as_deref(), Some("done!"));
-        assert_eq!(log.entries()[1].state, PromptLogState::Working);
+        assert_eq!(log.entries()[0].reply, None);
+        assert_eq!(log.entries()[1].state, PromptLogState::Replied);
+        assert_eq!(log.entries()[1].replied_unix_ms, Some(3_000));
+        assert_eq!(log.entries()[1].reply.as_deref(), Some("done!"));
+        assert!(!log.has_working("term-1"));
 
-        // Abort second turn -> id2 stopped.
-        assert!(log.complete_turn("term-1", TurnOutcome::Aborted, 4_000, None));
-        assert_eq!(log.entries()[1].state, PromptLogState::Stopped);
-        assert_eq!(log.entries()[1].replied_unix_ms, Some(4_000));
-        assert_eq!(log.entries()[1].reply, None);
+        // An aborted run stops its prompt.
+        let id3 = chat(
+            &mut log,
+            4_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "third prompt",
+            false,
+        );
+        assert_eq!(state_of(&log, &id3), Some(PromptLogState::Working));
+        assert!(log.complete_turn("term-1", TurnOutcome::Aborted, 5_000, None));
+        assert_eq!(log.entries()[2].state, PromptLogState::Stopped);
+        assert_eq!(log.entries()[2].replied_unix_ms, Some(5_000));
+        assert_eq!(log.entries()[2].reply, None);
+    }
+
+    #[test]
+    fn one_idle_closes_every_acknowledged_prompt_and_keeps_pending_ones() {
+        let mut log = PromptLog::default();
+        let a = chat(
+            &mut log,
+            1_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "a",
+            false,
+        );
+        let b = chat(&mut log, 1_100, "term-1", PromptLogAuthor::Owner, "b", true);
+        let c = chat(&mut log, 1_200, "term-1", PromptLogAuthor::Guest, "c", true);
+        // Its Enter has not landed when the run ends: the run never saw it.
+        let d = pending_chat(&mut log, 1_300, "term-1", PromptLogAuthor::Owner, "d", true);
+        let other = chat(
+            &mut log,
+            1_400,
+            "term-2",
+            PromptLogAuthor::Owner,
+            "x",
+            false,
+        );
+
+        assert!(log.complete_turn("term-1", TurnOutcome::Completed, 2_000, Some("final")));
+        for (id, reply) in [(&a, None), (&b, None), (&c, Some("final"))] {
+            let entry = log.entries().iter().find(|entry| &entry.id == id).unwrap();
+            assert_eq!(entry.state, PromptLogState::Replied, "{id}");
+            assert_eq!(entry.replied_unix_ms, Some(2_000), "{id}");
+            assert_eq!(entry.reply.as_deref(), reply, "{id}");
+        }
+        assert_eq!(state_of(&log, &d), Some(PromptLogState::Queued));
+        assert_eq!(state_of(&log, &other), Some(PromptLogState::Working));
+        // The pending prompt runs once its Enter lands, and its own idle
+        // closes it.
+        assert!(log.settle_chat_prompt(&d, true, 2_100));
+        assert_eq!(state_of(&log, &d), Some(PromptLogState::Working));
+        assert!(log.complete_turn("term-1", TurnOutcome::Aborted, 2_200, None));
+        assert_eq!(state_of(&log, &d), Some(PromptLogState::Stopped));
+        assert_eq!(state_of(&log, &other), Some(PromptLogState::Working));
     }
 
     #[test]
@@ -925,25 +1122,19 @@ mod tests {
     }
 
     #[test]
-    fn unlogged_turn_completion_advances_the_queue_without_a_reply() {
+    fn unlogged_run_answers_the_prompts_queued_behind_it() {
         let mut log = PromptLog::default();
-        // The agent is busy with a turn the log never saw (e.g. typed while
-        // the chat prompt below waited): the chat prompt queues.
+        // The agent is busy with a turn the log never saw (e.g. typed in the
+        // terminal): the chat prompt queues and is typed into that run.
         let queued = chat(&mut log, 1_000, "term-1", PromptLogAuthor::Owner, "q", true);
         assert_eq!(state_of(&log, &queued), Some(PromptLogState::Queued));
 
-        // The unlogged turn completes: its reply belongs to no entry, but the
-        // queued prompt now runs.
+        // The run took it in, so its idle answers it.
         assert!(log.complete_turn("term-1", TurnOutcome::Completed, 2_000, Some("other")));
         let entry = &log.entries()[0];
-        assert_eq!(entry.state, PromptLogState::Working);
-        assert_eq!(entry.reply, None);
-        assert_eq!(entry.replied_unix_ms, None);
-
-        // Its own turn then completes it.
-        assert!(log.complete_turn("term-1", TurnOutcome::Completed, 3_000, Some("mine")));
-        assert_eq!(log.entries()[0].state, PromptLogState::Replied);
-        assert_eq!(log.entries()[0].reply.as_deref(), Some("mine"));
+        assert_eq!(entry.state, PromptLogState::Replied);
+        assert_eq!(entry.reply.as_deref(), Some("other"));
+        assert_eq!(entry.replied_unix_ms, Some(2_000));
 
         // Nothing open: completion changes nothing.
         let rev = log.revision();
@@ -1005,14 +1196,266 @@ mod tests {
         assert!(log.settle_chat_prompt(&second, true, 2_250));
         assert_eq!(state_of(&log, &first), Some(PromptLogState::Working));
         assert_eq!(state_of(&log, &second), Some(PromptLogState::Queued));
-        assert!(log.complete_turn("term-1", TurnOutcome::Completed, 2_300, Some("c done")));
-        let first_entry = log
-            .entries()
-            .iter()
-            .find(|entry| entry.id == first)
-            .unwrap();
-        assert_eq!(first_entry.reply.as_deref(), Some("c done"));
-        assert_eq!(state_of(&log, &second), Some(PromptLogState::Working));
+        // The run took `second` in while it worked: one idle answers both.
+        assert!(log.complete_turn("term-1", TurnOutcome::Completed, 2_300, Some("d done")));
+        let reply_of = |id: &str| {
+            log.entries()
+                .iter()
+                .find(|entry| entry.id == id)
+                .map(|entry| (entry.state, entry.reply.clone()))
+        };
+        assert_eq!(reply_of(&first), Some((PromptLogState::Replied, None)));
+        assert_eq!(
+            reply_of(&second),
+            Some((PromptLogState::Replied, Some("d done".into())))
+        );
+    }
+
+    #[test]
+    fn a_consumed_queued_prompt_answers_the_ones_ahead_and_takes_the_turn() {
+        let mut log = PromptLog::default();
+        let a = chat(
+            &mut log,
+            1_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "fix the bug",
+            false,
+        );
+        let b = chat(
+            &mut log,
+            1_100,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "and\nthe test",
+            true,
+        );
+        let c = chat(
+            &mut log,
+            1_200,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "then ship",
+            true,
+        );
+        let d = chat(
+            &mut log,
+            1_300,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "and log it",
+            true,
+        );
+        let reply_of = |log: &PromptLog, id: &str| {
+            log.entries()
+                .iter()
+                .find(|entry| entry.id == id)
+                .map(|entry| (entry.state, entry.reply.clone(), entry.replied_unix_ms))
+        };
+
+        // `b` enters the run, re-wrapped: `a` was answered by then.
+        let rev = log.revision();
+        assert!(log.advance_consumed("term-1", Some("  and the\n test "), Some(" fixed "), 2_000));
+        assert!(log.revision() > rev);
+        assert_eq!(
+            reply_of(&log, &a),
+            Some((PromptLogState::Replied, Some("fixed".into()), Some(2_000)))
+        );
+        assert_eq!(state_of(&log, &b), Some(PromptLogState::Working));
+        assert_eq!(state_of(&log, &c), Some(PromptLogState::Queued));
+
+        // `d` enters next (`c` was taken in with `b`): both are answered.
+        assert!(log.advance_consumed("term-1", Some("and log it"), Some("shipped"), 3_000));
+        assert_eq!(
+            reply_of(&log, &b),
+            Some((PromptLogState::Replied, None, Some(3_000)))
+        );
+        assert_eq!(
+            reply_of(&log, &c),
+            Some((PromptLogState::Replied, Some("shipped".into()), Some(3_000)))
+        );
+        assert_eq!(state_of(&log, &d), Some(PromptLogState::Working));
+
+        // The run's idle answers the prompt it ended on.
+        assert!(log.complete_turn("term-1", TurnOutcome::Completed, 4_000, Some("logged")));
+        assert_eq!(
+            reply_of(&log, &d),
+            Some((PromptLogState::Replied, Some("logged".into()), Some(4_000)))
+        );
+    }
+
+    #[test]
+    fn a_consumed_prompt_report_leaves_the_log_alone_unless_it_names_a_queued_prompt() {
+        let mut log = PromptLog::default();
+        let working = chat(
+            &mut log,
+            1_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "first",
+            false,
+        );
+        let pending = pending_chat(
+            &mut log,
+            1_100,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "second",
+            true,
+        );
+        let rev = log.revision();
+        // The prompt the run started with, text typed in the terminal, a
+        // prompt whose Enter is not acknowledged, and no queued prompt at all.
+        assert!(!log.advance_consumed("term-1", Some("first"), Some("r"), 2_000));
+        assert!(!log.advance_consumed("term-1", Some("typed by hand"), Some("r"), 2_000));
+        assert!(!log.advance_consumed("term-1", Some("second"), Some("r"), 2_000));
+        assert!(!log.advance_consumed("term-1", None, Some("r"), 2_000));
+        assert!(!log.advance_consumed("term-2", Some("first"), None, 2_000));
+        assert_eq!(log.revision(), rev);
+        assert_eq!(state_of(&log, &working), Some(PromptLogState::Working));
+        assert_eq!(state_of(&log, &pending), Some(PromptLogState::Queued));
+
+        // Without text, the oldest acknowledged queued prompt is the one.
+        assert!(log.settle_chat_prompt(&pending, true, 2_100));
+        assert!(log.advance_consumed("term-1", None, None, 2_200));
+        assert_eq!(state_of(&log, &working), Some(PromptLogState::Replied));
+        assert_eq!(state_of(&log, &pending), Some(PromptLogState::Working));
+
+        // A pending working prompt ahead still owns the turn order.
+        let ahead = pending_chat(
+            &mut log,
+            3_000,
+            "term-2",
+            PromptLogAuthor::Owner,
+            "x",
+            false,
+        );
+        let behind = chat(
+            &mut log,
+            3_100,
+            "term-2",
+            PromptLogAuthor::Owner,
+            "y",
+            false,
+        );
+        assert!(!log.advance_consumed("term-2", Some("y"), None, 3_200));
+        assert_eq!(state_of(&log, &ahead), Some(PromptLogState::Working));
+        assert_eq!(state_of(&log, &behind), Some(PromptLogState::Queued));
+    }
+
+    #[test]
+    fn consumed_prompt_text_matches_truncated_and_guest_prompts() {
+        let mut log = PromptLog::default();
+        chat(
+            &mut log,
+            1_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "go",
+            false,
+        );
+        let long = format!("{} tail", "word ".repeat(MAX_TEXT_BYTES));
+        let truncated = chat(
+            &mut log,
+            1_100,
+            "term-1",
+            PromptLogAuthor::Owner,
+            &long,
+            true,
+        );
+        let guest = chat(
+            &mut log,
+            1_200,
+            "term-1",
+            PromptLogAuthor::Guest,
+            "hi\nthere",
+            true,
+        );
+        assert!(log.entries()[1].text_truncated);
+
+        assert!(log.advance_consumed("term-1", Some(&long), None, 2_000));
+        assert_eq!(state_of(&log, &truncated), Some(PromptLogState::Working));
+        // Guest prompts reach the agent behind the guest's label.
+        assert!(!log.advance_consumed("term-1", Some("hi there, friend"), None, 2_100));
+        assert!(log.advance_consumed("term-1", Some("[alice] hi there"), None, 2_200));
+        assert_eq!(state_of(&log, &guest), Some(PromptLogState::Working));
+    }
+
+    #[test]
+    fn an_owner_prompt_marks_the_earlier_entries_of_its_agent_read() {
+        let mut log = PromptLog::default();
+        let unread = |log: &PromptLog| {
+            log.list(true, None, None, LIST_PAGE_MAX_BYTES, &HashSet::new())
+                .unwrap()
+                .unread
+        };
+        let read_of = |log: &PromptLog, id: &str| {
+            log.entries()
+                .iter()
+                .find(|entry| entry.id == id)
+                .map(|entry| entry.read)
+        };
+        let finished = chat(
+            &mut log,
+            1_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "a",
+            false,
+        );
+        log.complete_turn("term-1", TurnOutcome::Completed, 1_100, Some("done"));
+        let elsewhere = chat(
+            &mut log,
+            1_200,
+            "term-2",
+            PromptLogAuthor::Owner,
+            "b",
+            false,
+        );
+        log.complete_turn("term-2", TurnOutcome::Completed, 1_300, None);
+        // A guest prompt does not change the owner's read state.
+        let open = chat(
+            &mut log,
+            1_400,
+            "term-1",
+            PromptLogAuthor::Guest,
+            "c",
+            false,
+        );
+        assert_eq!(read_of(&log, &finished), Some(false));
+        assert_eq!(unread(&log), 2);
+
+        // The owner writes to term-1 again: they read what came before there,
+        // the open entry included, even though this Enter then fails.
+        let rev = log.revision();
+        let next = pending_chat(
+            &mut log,
+            1_500,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "d",
+            false,
+        );
+        assert!(log.revision() > rev);
+        assert_eq!(read_of(&log, &finished), Some(true));
+        assert_eq!(read_of(&log, &open), Some(true));
+        assert_eq!(read_of(&log, &elsewhere), Some(false));
+        assert_eq!(unread(&log), 1);
+        log.settle_chat_prompt(&next, false, 1_600);
+        assert_eq!(read_of(&log, &finished), Some(true));
+        // The open entry finishes already read.
+        log.complete_turn("term-1", TurnOutcome::Completed, 1_700, Some("hi"));
+        assert_eq!(state_of(&log, &open), Some(PromptLogState::Replied));
+        assert_eq!(unread(&log), 1);
+
+        // A prompt typed in the terminal is the owner's too.
+        let rev = log.revision();
+        assert!(log
+            .record_terminal_prompt(1_800, "w1:p2".into(), "term-2".into(), None, None, None)
+            .is_some());
+        assert_eq!(read_of(&log, &elsewhere), Some(true));
+        assert_eq!(unread(&log), 0);
+        assert!(log.revision() > rev);
     }
 
     #[test]

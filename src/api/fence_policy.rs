@@ -57,6 +57,7 @@ pub(crate) fn fenced_access(method: &Method) -> FencedAccess {
         Method::PaneReportAgent(p) => Own(Pane(Some(p.pane_id.clone()))),
         Method::PaneReportAgentSession(p) => Own(Pane(Some(p.pane_id.clone()))),
         Method::PaneReportAgentControl(p) => Own(Pane(Some(p.pane_id.clone()))),
+        Method::PaneReportAgentPrompt(p) => Own(Pane(Some(p.pane_id.clone()))),
         Method::AgentTopicsClose(p) | Method::AgentTopicsReopen(p) => Own(Agent(p.target.clone())),
         Method::AgentTopicsRename(p) => Own(Agent(p.target.clone())),
         Method::PaneReportMetadata(p) => Own(Pane(Some(p.pane_id.clone()))),

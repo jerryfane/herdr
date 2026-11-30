@@ -2,7 +2,7 @@
 // managed by herdr; reinstalling or updating the integration overwrites this file.
 // add custom hooks/plugins beside this file instead of editing it.
 // HERDR_INTEGRATION_ID=omp
-// HERDR_INTEGRATION_VERSION=13
+// HERDR_INTEGRATION_VERSION=14
 // @ts-nocheck
 
 import net from "node:net";
@@ -275,6 +275,53 @@ function sendState(state: AgentState, message?: string, seq = nextReportSeq()): 
   });
 }
 
+// Herdr keeps 4 KiB of a prompt and 512 bytes of a reply; a guest prompt
+// reaches omp behind the guest's label, hence the headroom.
+const PROMPT_REPORT_MAX_CHARS = 8192;
+const REPLY_REPORT_MAX_CHARS = 512;
+
+function messageText(message: unknown): string {
+  const content =
+    message && typeof message === "object" && "content" in message ? message.content : undefined;
+  if (typeof content === "string") {
+    return content.trim();
+  }
+  if (!Array.isArray(content)) {
+    return "";
+  }
+  const texts: string[] = [];
+  for (const block of content) {
+    if (block && typeof block === "object" && block.type === "text" && typeof block.text === "string") {
+      texts.push(block.text);
+    }
+  }
+  return texts.join("\n").trim();
+}
+
+// Cut by code point so a surrogate pair is never split.
+function capChars(text: string, max: number): string {
+  const chars = Array.from(text);
+  return chars.length > max ? chars.slice(0, max).join("") : text;
+}
+
+// A user prompt entered the conversation: a run's first, or steering and
+// follow-up input omp takes in mid-run without settling. Herdr answers the
+// prompts it logged ahead of it (`reply` goes to the newest) and marks this
+// one working; an older Herdr answers "unknown method", which changes nothing.
+function reportPrompt(text: string, reply: string | undefined): Promise<void> {
+  return sendRequest({
+    id: `${source}:prompt:${Date.now()}:${Math.random().toString(36).slice(2)}`,
+    method: "pane.report_agent_prompt",
+    params: {
+      pane_id: paneId,
+      source,
+      agent: "omp",
+      text: capChars(text, PROMPT_REPORT_MAX_CHARS),
+      ...(reply ? { reply: capChars(reply, REPLY_REPORT_MAX_CHARS) } : {}),
+    },
+  });
+}
+
 let sendInFlight = false;
 let queuedState: QueuedState | undefined;
 
@@ -354,6 +401,8 @@ export default function (pi) {
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let rootSession = false;
+  // The assistant's last words since the last reported prompt.
+  let lastAssistantText: string | undefined;
 
   function clearTimer(timer: ReturnType<typeof setTimeout> | undefined) {
     if (timer) {
@@ -521,7 +570,39 @@ export default function (pi) {
     clearPendingTimers();
     clearFailureState();
     agentActive = true;
+    lastAssistantText = undefined;
     publishState();
+  });
+
+  pi.on("message_start", (event) => {
+    const message = event?.message;
+    if (
+      !rootSession ||
+      message?.role !== "user" ||
+      message.attribution === "agent" ||
+      message.synthetic === true
+    ) {
+      return;
+    }
+    // Herdr only logs prompts with text; a textless one names none of them.
+    const text = messageText(message);
+    if (!text) {
+      return;
+    }
+    const reply = lastAssistantText;
+    lastAssistantText = undefined;
+    void reportPrompt(text, reply);
+  });
+
+  pi.on("message_end", (event) => {
+    const message = event?.message;
+    if (!rootSession || message?.role !== "assistant") {
+      return;
+    }
+    const text = messageText(message);
+    if (text) {
+      lastAssistantText = text;
+    }
   });
 
   pi.on("tool_approval_requested", (event, ctx) => {

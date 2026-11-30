@@ -666,6 +666,27 @@ pub struct PaneReportAgentControlParams {
     pub(crate) reporter_pid: Option<u32>,
 }
 
+/// `pane.report_agent_prompt`: the integration reporting the pane's agent
+/// state saw a user prompt enter the conversation the agent is running
+/// (steering or follow-up input taken in mid-run). Herdr answers the prompt
+/// log entries ahead of that prompt and marks it working. Ignored unless
+/// `source` and `agent` hold the pane's hook authority. No CLI projection:
+/// only integrations send it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneReportAgentPromptParams {
+    pub pane_id: String,
+    pub source: String,
+    pub agent: String,
+    /// The prompt as the agent received it, matched against logged prompts.
+    /// Absent: the oldest queued prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// The agent's last reply before this prompt; recorded on the newest
+    /// prompt it answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
+}
+
 crate::cli::projection::cli_params! {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
     pub struct PaneReportMetadataParams => PaneMetadataProjection {
