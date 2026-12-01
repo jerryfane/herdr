@@ -1,7 +1,9 @@
 //! The owner's agent folders and stars (`agent.groups.*`), keyed by agent
 //! name.
 //!
-//! One document lives at `config_dir()/agent-groups/index.json`. Clients
+//! Each session has its own document, `agent-groups/index.json` in the
+//! session's data directory (the config directory for the default session,
+//! `sessions/<name>/` for a named one). Clients
 //! replace it whole and pass the revision they last read; a mismatch is a
 //! conflict, so two devices never silently overwrite each other. Every write is
 //! a read-modify-write under `.index.lock`, so a live-handoff daemon sharing
@@ -151,9 +153,11 @@ pub struct AgentGroupsStore {
 }
 
 impl AgentGroupsStore {
-    /// The production location, `config_dir()/agent-groups`.
+    /// The production location, `agent-groups` in the session's data
+    /// directory: a named session's folders are its own, never the default
+    /// session's.
     pub fn default_root() -> PathBuf {
-        crate::config::config_dir().join("agent-groups")
+        crate::session::data_dir().join("agent-groups")
     }
 
     /// A unique, not-yet-created root under the temp dir, for a daemon that
