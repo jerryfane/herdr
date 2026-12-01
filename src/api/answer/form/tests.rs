@@ -2959,15 +2959,13 @@ fn omp19_field0_opens_on_non_zero_prechecked_option() {
     let screen = dialog.render();
     assert_eq!(start_state(&screen, &dialog.form), Ok(2));
 
-    // A focus moved to another option of the first field (owner report
-    // 2026-12-01: a click or a key in the terminal) starts the drive there,
-    // and the form is still answered as asked.
+    // Moving focus off the pre-checked initial stop is refused without sending keys.
     dialog.press("up");
     let moved_screen = dialog.render();
-    assert_eq!(start_state(&moved_screen, &dialog.form), Ok(1));
-    let submitted = answer_omp19(&mut dialog, values(&[("release", options(&["now"]))])).unwrap();
-    assert_eq!(value(&submitted, "release"), txt("now"));
-    assert_eq!(value(&submitted, "channel"), txt("beta"));
+    assert_eq!(
+        start_state(&moved_screen, &dialog.form),
+        Err(NotAtStart::FocusNotFirst)
+    );
 
     // Fresh dialog: answer picking option 0 on field 0 and keeping default on field 1.
     let mut dialog = Omp19Dialog::new(html);
@@ -2976,122 +2974,6 @@ fn omp19_field0_opens_on_non_zero_prechecked_option() {
     assert_eq!(value(&submitted, "channel"), txt("beta"));
     // Must not send an opening `up` that would displace focus off stop 2.
     assert_ne!(dialog.keys.first().map(String::as_str), Some("up"));
-}
-
-/// A moved focus is a start only when every option of the field is on screen
-/// at its default: in a short pane a checkbox ticked below the fold would be
-/// unticked by the drive. Refused, nothing sent, the tick kept.
-#[test]
-fn omp19_a_moved_focus_with_options_off_screen_is_refused() {
-    let boxes: String = (0..12)
-        .map(|i| {
-            let checked = if i == 0 { " checked" } else { "" };
-            format!(r#"<label><input type="checkbox" name="pick" value="c{i}"{checked}> Check {i}</label>"#)
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let html = format!("<form><fieldset><legend>Checks</legend>\n{boxes}\n</fieldset></form>");
-    let mut dialog = Omp19Dialog::new(&html);
-    dialog.terminal_rows = 16;
-    // Someone ticked Check 11 in the terminal, then went back up to Check 1.
-    dialog.checked[0] = vec![0, 11];
-    dialog.row = 1;
-    let screen = dialog.render();
-    assert!(
-        !screen.contains("Check 11"),
-        "Check 11 is below the fold:\n{screen}"
-    );
-    assert_eq!(
-        start_state(&screen, &dialog.form),
-        Err(NotAtStart::FocusNotFirst),
-        "{screen}"
-    );
-    let form = dialog.form.clone();
-    let planned = plan(&form, &BTreeMap::new()).unwrap();
-    let error = drive(&mut dialog, &form, &planned).unwrap_err().body;
-    assert_eq!(error.code, "ask_form_moved");
-    assert!(dialog.keys.is_empty(), "nothing sent: {:?}", dialog.keys);
-    assert_eq!(dialog.checked[0], vec![0, 11], "the tick is kept");
-}
-
-/// omp 19.2+ shows only the open field's options. When another field has
-/// the same options and defaults, a focus on a non-opening option could be
-/// in either field, so only the first field's opening stop is a start, and a
-/// moved focus is refused with nothing sent.
-#[test]
-fn omp19_a_moved_focus_in_a_lookalike_field_is_refused() {
-    let html = r#"<form>
-<fieldset><legend>Deploy API?</legend>
-<label><input type="radio" name="api" value="yes"> Yes</label>
-<label><input type="radio" name="api" value="no" checked> No</label>
-</fieldset>
-<fieldset><legend>Deploy Worker?</legend>
-<label><input type="radio" name="worker" value="yes"> Yes</label>
-<label><input type="radio" name="worker" value="no" checked> No</label>
-</fieldset>
-</form>"#;
-    let mut dialog = Omp19Dialog::new(html);
-    assert_eq!(start_state(&dialog.render(), &dialog.form), Ok(1));
-    // Focus on Yes in the second field: its rows read like the first field's.
-    dialog.press("tab");
-    dialog.press("up");
-    let screen = dialog.render();
-    assert_eq!(
-        start_state(&screen, &dialog.form),
-        Err(NotAtStart::FocusNotFirst),
-        "{screen}"
-    );
-    let form = dialog.form.clone();
-    let planned = plan(&form, &values(&[("api", options(&["yes"]))])).unwrap();
-    let sent_before = dialog.keys.len();
-    let error = drive(&mut dialog, &form, &planned).unwrap_err().body;
-    assert_eq!(error.code, "ask_form_moved");
-    assert_eq!(
-        dialog.keys.len(),
-        sent_before,
-        "nothing sent: {:?}",
-        dialog.keys
-    );
-    assert_eq!(dialog.submitted, None);
-
-    // Different defaults, but someone already changed the second field so it
-    // reads like the first one untouched: Worker opens on Yes, No is selected
-    // in the terminal, and the focus stays on Yes. Same labels: refused.
-    let html = r#"<form>
-<fieldset><legend>Deploy API?</legend>
-<label><input type="radio" name="api" value="yes"> Yes</label>
-<label><input type="radio" name="api" value="no" checked> No</label>
-</fieldset>
-<fieldset><legend>Deploy Worker?</legend>
-<label><input type="radio" name="worker" value="yes" checked> Yes</label>
-<label><input type="radio" name="worker" value="no"> No</label>
-</fieldset>
-</form>"#;
-    let mut dialog = Omp19Dialog::new(html);
-    dialog.press("tab");
-    dialog.checked[1] = vec![1];
-    let screen = dialog.render();
-    assert_eq!(
-        start_state(&screen, &dialog.form),
-        Err(NotAtStart::FocusNotFirst),
-        "{screen}"
-    );
-    let form = dialog.form.clone();
-    let planned = plan(&form, &values(&[("api", options(&["yes"]))])).unwrap();
-    let sent_before = dialog.keys.len();
-    let error = drive(&mut dialog, &form, &planned).unwrap_err().body;
-    assert_eq!(error.code, "ask_form_moved");
-    assert_eq!(
-        dialog.keys.len(),
-        sent_before,
-        "nothing sent: {:?}",
-        dialog.keys
-    );
-    assert_eq!(
-        dialog.checked[1],
-        vec![1],
-        "the second field keeps its change"
-    );
 }
 
 #[test]
