@@ -2473,6 +2473,16 @@ fn bring_to_start(
                 reads = 0;
             }
             Err(reason) if reads >= settle => {
+                // Where the focus was, for finding out why fresh forms are
+                // refused. Never the row's text: an Other answer or a text
+                // field holds what someone typed.
+                tracing::info!(
+                    event = "agent.answer_form.start_refused",
+                    subsystem = "api",
+                    reason = %reason,
+                    focus = %focused_panel_row(&screen),
+                    "ask form not at its start"
+                );
                 return Err(moved(
                     Moved::NotAtStart(reason),
                     format!(
@@ -2482,6 +2492,36 @@ fn bring_to_start(
             }
             Err(_) => {}
         }
+    }
+}
+
+/// What the focused row inside the ask panel is, without its text: which
+/// option row it is among the visible ones and whether it is selected, or a
+/// row that is not an option.
+fn focused_panel_row(screen: &str) -> String {
+    let lines: Vec<&str> = screen.lines().collect();
+    let Some(panel) = panel(&lines) else {
+        return "no panel".into();
+    };
+    let rows: Vec<Row> = panel_slice(&lines, Some(&panel))
+        .iter()
+        .map(|line| parse_row(line))
+        .collect();
+    let options = rows.iter().filter(|row| row.marker.is_some()).count();
+    let Some(focused) = rows.iter().position(|row| row.focused) else {
+        return "none".into();
+    };
+    match rows[focused].marker {
+        Some(selected) => {
+            let nth = rows[..focused]
+                .iter()
+                .filter(|row| row.marker.is_some())
+                .count()
+                + 1;
+            let state = if selected { "selected" } else { "not selected" };
+            format!("option {nth} of {options} visible, {state}")
+        }
+        None => format!("a row that is not an option ({options} options visible)"),
     }
 }
 
