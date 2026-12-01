@@ -1,5 +1,5 @@
 id = "agy"
-version = "2026.12.01.1"
+version = "2026.12.01.2"
 min_engine_version = 1
 updated_at = "2026-12-01T00:00:00Z"
 aliases = ["antigravity", "antigravity-cli"]
@@ -72,7 +72,7 @@ state = "working"
 priority = 110
 region = "bottom_non_empty_lines(2)"
 visible_working = true
-regex = ['(?m)^\s*─{3,}\s*esc to (?:cancel\b|c(?:a(?:n(?:c(?:e)?)?)?)?[ \t]*$)']
+regex = ['(?m)^\s*─{3,}\s*esc to (?:cancel\b|c(?:a(?:n(?:c(?:e)?)?)?)?[ \t\r]*$)']
 
 [[rules]]
 id = "spinner_working"
