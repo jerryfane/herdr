@@ -761,6 +761,32 @@ test("Oh My Pi settles when a turn yields while background jobs run", async () =
   expect(requestStates(requests)).toEqual(["idle", "working", "idle", "working"]);
 });
 
+test("Oh My Pi settles a yielded turn even when a job result wakes it at once", async () => {
+  const requests = await startRecordingServer("omp-awaiting-fast");
+  const { handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./omp/herdr-agent-state.ts");
+  install(pi);
+  let idle = true;
+  const context = {
+    hasUI: true,
+    isIdle: () => idle,
+    sessionManager: { getSessionFile: () => undefined, getSessionId: () => undefined },
+  };
+
+  handlers.get("session_start")?.({ reason: "startup" }, context);
+  await waitFor(() => requestStates(requests).length === 1);
+  idle = false;
+  handlers.get("agent_start")?.({}, context);
+  await waitFor(() => requestStates(requests).length === 2);
+
+  // The result was already queued: the next run starts before any report of
+  // the yield could be sent, yet Herdr still sees the turn end first.
+  handlers.get("agent_end")?.({ messages: [], willContinue: true, awaitingAsyncWork: true }, context);
+  handlers.get("agent_start")?.({}, context);
+  await waitFor(() => requestStates(requests).length === 4);
+  expect(requestStates(requests)).toEqual(["idle", "working", "idle", "working"]);
+});
+
 test("Oh My Pi reports each user prompt entering the run with the reply before it", async () => {
   const requests = await startRecordingServer("omp-prompt");
   const { handlers, pi } = createExtensionHarness();

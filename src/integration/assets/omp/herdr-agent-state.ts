@@ -2,7 +2,7 @@
 // managed by herdr; reinstalling or updating the integration overwrites this file.
 // add custom hooks/plugins beside this file instead of editing it.
 // HERDR_INTEGRATION_ID=omp
-// HERDR_INTEGRATION_VERSION=15
+// HERDR_INTEGRATION_VERSION=16
 // @ts-nocheck
 
 import net from "node:net";
@@ -74,6 +74,8 @@ type QueuedState = {
   state: AgentState;
   message?: string;
   seq: number;
+  // Never replaced by a later state before it is sent (see `queueState`).
+  boundary: boolean;
 };
 
 const idleDebounceMs = parseDurationEnv("HERDR_OMP_IDLE_DEBOUNCE_MS", 250);
@@ -323,10 +325,18 @@ function reportPrompt(text: string, reply: string | undefined): Promise<void> {
 }
 
 let sendInFlight = false;
-let queuedState: QueuedState | undefined;
+let queuedStates: QueuedState[] = [];
 
-function queueState(state: AgentState, message?: string): void {
-  queuedState = { state, message, seq: nextReportSeq() };
+// A state still waiting to be sent is replaced by a newer one, except a
+// boundary: Herdr must see it, so the newer state queues behind it.
+function queueState(state: AgentState, message?: string, boundary = false): void {
+  const next = { state, message, seq: nextReportSeq(), boundary };
+  const last = queuedStates.length - 1;
+  if (last >= 0 && !queuedStates[last].boundary) {
+    queuedStates[last] = next;
+  } else {
+    queuedStates.push(next);
+  }
   if (!sendInFlight) {
     void drainStateQueue();
   }
@@ -339,14 +349,13 @@ async function drainStateQueue(): Promise<void> {
 
   sendInFlight = true;
   try {
-    while (queuedState) {
-      const next = queuedState;
-      queuedState = undefined;
+    let next: QueuedState | undefined;
+    while ((next = queuedStates.shift())) {
       await sendState(next.state, next.message, next.seq);
     }
   } finally {
     sendInFlight = false;
-    if (queuedState) {
+    if (queuedStates.length > 0) {
       void drainStateQueue();
     }
   }
@@ -454,6 +463,18 @@ export default function (pi) {
       publishState();
     }, idleDebounceMs);
     idleTimer.unref?.();
+  }
+
+  // A turn that yields while background jobs run is settled at once, as a
+  // boundary: a result already queued can start the next run within the idle
+  // debounce, and that run must not cancel or replace this turn's end.
+  function publishYield() {
+    clearPendingTimers();
+    clearFailureState();
+    const next = desiredState();
+    lastState = next.state;
+    lastMessage = next.message;
+    queueState(next.state, next.message, true);
   }
 
   function holdForRetry(message: string) {
@@ -666,6 +687,11 @@ export default function (pi) {
     const retryableMessage = retryableErrorMessage(event);
     if (retryableMessage) {
       holdForRetry(retryableMessage);
+      return;
+    }
+
+    if (event?.awaitingAsyncWork === true) {
+      publishYield();
       return;
     }
 
