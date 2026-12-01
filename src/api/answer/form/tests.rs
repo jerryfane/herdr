@@ -1788,7 +1788,11 @@ fn the_refusal_says_which_check_failed() {
         .replacen("│   ○", "│ ❯ ○", 1);
     let mut pane = Screens::new(&[&moved]);
     let planned = plan(&form, &BTreeMap::new()).unwrap();
-    let error = drive(&mut pane, &form, &planned).unwrap_err().body;
+    let error = drive(&mut pane, &form, &planned).unwrap_err();
+    // The refusal carries where the focus was, for the correlated log line.
+    let focus = error.focus.clone().unwrap_or_default();
+    assert!(focus.starts_with("option "), "{focus}");
+    let error = error.body;
     assert_eq!(error.code, "ask_form_moved");
     assert!(
         error
@@ -1798,6 +1802,46 @@ fn the_refusal_says_which_check_failed() {
         error.message
     );
     assert!(pane.sent.is_empty(), "{:?}", pane.sent);
+}
+
+/// The refusal log names the focused row without its text. A folded omp
+/// panel puts the cursor on a labeled field's heading as well as on its
+/// active option: the option is the focus, and two focused options are
+/// reported as such.
+#[test]
+fn the_focus_description_prefers_the_focused_option_over_the_heading() {
+    let html = r#"<form>
+<label>Tools <select name="tools" multiple>
+<option value="ci">CI</option>
+<option value="tf">Terraform</option>
+<option value="nix">Nix</option>
+</select></label>
+<fieldset><legend>Region</legend>
+<label><input type="radio" name="region" value="eu"> EU</label>
+<label><input type="radio" name="region" value="us"> US</label>
+</fieldset>
+</form>"#;
+    let mut dialog = Omp19Dialog::new(html);
+    dialog.row = 1;
+    let screen = dialog.render();
+    assert!(screen.contains("│ ❯ Tools"), "{screen}");
+    assert!(screen.contains("│ ❯ ☐ Terraform"), "{screen}");
+
+    let focus = focused_panel_row(&screen);
+    assert!(focus.starts_with("option 2 of "), "{focus}");
+    assert!(focus.ends_with(", not selected"), "{focus}");
+    assert!(!focus.contains("Terraform"), "{focus}");
+
+    let both = screen.replacen("│   ☐ Nix", "│ ❯ ☐ Nix", 1);
+    let focus = focused_panel_row(&both);
+    assert!(focus.starts_with("2 option rows focused ("), "{focus}");
+
+    let heading_only = screen.replacen("│ ❯ ☐ Terraform", "│   ☐ Terraform", 1);
+    let focus = focused_panel_row(&heading_only);
+    assert!(
+        focus.starts_with("a row that is not an option ("),
+        "{focus}"
+    );
 }
 
 /// A pane that shows `screens[0]` until the first action, then the next

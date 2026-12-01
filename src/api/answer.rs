@@ -333,7 +333,12 @@ fn answer_form_omp(
     };
     form::drive(&mut pane, &parsed, &plan).map_err(|error| {
         if let Some(reason) = &error.moved {
-            crate::logging::ask_form_moved(request_id, &params.target, &reason.to_string());
+            crate::logging::ask_form_moved(
+                request_id,
+                &params.target,
+                &reason.to_string(),
+                error.focus.as_deref(),
+            );
         }
         error.body
     })?;

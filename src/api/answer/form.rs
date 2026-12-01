@@ -1828,11 +1828,18 @@ impl std::fmt::Display for Moved {
 pub(crate) struct DriveError {
     pub(crate) body: ErrorBody,
     pub(crate) moved: Option<Moved>,
+    /// For a form refused at its start, where the focus was
+    /// ([`focused_panel_row`]): which row, never its text.
+    pub(crate) focus: Option<String>,
 }
 
 impl From<ErrorBody> for DriveError {
     fn from(body: ErrorBody) -> Self {
-        Self { body, moved: None }
+        Self {
+            body,
+            moved: None,
+            focus: None,
+        }
     }
 }
 
@@ -1854,6 +1861,7 @@ fn moved(reason: Moved, message: impl Into<String>) -> DriveError {
             message: message.into(),
         },
         moved: Some(reason),
+        focus: None,
     }
 }
 
@@ -2474,21 +2482,14 @@ fn bring_to_start(
             }
             Err(reason) if reads >= settle => {
                 // Where the focus was, for finding out why fresh forms are
-                // refused. Never the row's text: an Other answer or a text
-                // field holds what someone typed.
-                tracing::info!(
-                    event = "agent.answer_form.start_refused",
-                    subsystem = "api",
-                    reason = %reason,
-                    focus = %focused_panel_row(&screen),
-                    "ask form not at its start"
+                // refused, logged with the refusal. Never the row's text: an
+                // Other answer or a text field holds what someone typed.
+                let message = format!(
+                    "the form on the agent's screen is not in its starting state: {reason} (being answered in the terminal, hidden, or scrolled away)"
                 );
-                return Err(moved(
-                    Moved::NotAtStart(reason),
-                    format!(
-                        "the form on the agent's screen is not in its starting state: {reason} (being answered in the terminal, hidden, or scrolled away)"
-                    ),
-                ));
+                let mut error = moved(Moved::NotAtStart(reason), message);
+                error.focus = Some(focused_panel_row(&screen));
+                return Err(error);
             }
             Err(_) => {}
         }
@@ -2497,7 +2498,10 @@ fn bring_to_start(
 
 /// What the focused row inside the ask panel is, without its text: which
 /// option row it is among the visible ones and whether it is selected, or a
-/// row that is not an option.
+/// row that is not an option. A folded panel can put the cursor on a field's
+/// heading as well as on its active option, so one focused option wins over
+/// focused headings, and several focused options are reported as such
+/// rather than picking one.
 fn focused_panel_row(screen: &str) -> String {
     let lines: Vec<&str> = screen.lines().collect();
     let Some(panel) = panel(&lines) else {
@@ -2508,20 +2512,24 @@ fn focused_panel_row(screen: &str) -> String {
         .map(|line| parse_row(line))
         .collect();
     let options = rows.iter().filter(|row| row.marker.is_some()).count();
-    let Some(focused) = rows.iter().position(|row| row.focused) else {
-        return "none".into();
-    };
-    match rows[focused].marker {
-        Some(selected) => {
-            let nth = rows[..focused]
-                .iter()
-                .filter(|row| row.marker.is_some())
-                .count()
-                + 1;
+    let mut focused_options = rows
+        .iter()
+        .filter_map(|row| row.marker.map(|selected| (row.focused, selected)))
+        .enumerate()
+        .filter(|(_, (focused, _))| *focused);
+    match (focused_options.next(), focused_options.next()) {
+        (Some((nth, (_, selected))), None) => {
             let state = if selected { "selected" } else { "not selected" };
-            format!("option {nth} of {options} visible, {state}")
+            format!("option {} of {options} visible, {state}", nth + 1)
         }
-        None => format!("a row that is not an option ({options} options visible)"),
+        (Some(_), Some(_)) => format!(
+            "{} option rows focused ({options} options visible)",
+            2 + focused_options.count()
+        ),
+        (None, _) if rows.iter().any(|row| row.focused) => {
+            format!("a row that is not an option ({options} options visible)")
+        }
+        (None, _) => "none".into(),
     }
 }
 
