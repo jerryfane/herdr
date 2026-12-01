@@ -2,7 +2,7 @@
 // managed by herdr; reinstalling or updating the integration overwrites this file.
 // add custom hooks/plugins beside this file instead of editing it.
 // HERDR_INTEGRATION_ID=omp
-// HERDR_INTEGRATION_VERSION=15
+// HERDR_INTEGRATION_VERSION=16
 // @ts-nocheck
 
 import net from "node:net";
@@ -22,8 +22,6 @@ const nestedOmpSession = process.env.OMPCODE === "1";
 function enabled() {
   return HERDR_ENV === "1" && !!socketPath && !!paneId && !nestedOmpSession;
 }
-
-let requestQueue = Promise.resolve();
 
 function sendRequestAttempt(request: unknown, timeoutMs: number): Promise<boolean> {
   if (!enabled()) {
@@ -60,21 +58,40 @@ async function sendRequestNow(request: unknown): Promise<void> {
   await sendRequestAttempt(request, 1500);
 }
 
+// Every report goes through this one FIFO, so Herdr receives them in the
+// order the agent produced them: it refuses a state or session report with a
+// lower `seq` than one it accepted. Requests are built, `seq` included, when
+// they are queued. A state report still waiting here gives way to a newer one,
+// unless either is a turn boundary: Herdr must see the run start and its end.
+type OutboxItem = {
+  request: unknown;
+  replaceable: boolean;
+  settle?: () => void;
+};
+
+const outbox: OutboxItem[] = [];
+let outboxDraining = false;
+
+async function drainOutbox(): Promise<void> {
+  if (outboxDraining) {
+    return;
+  }
+  outboxDraining = true;
+  for (let item = outbox.shift(); item; item = outbox.shift()) {
+    await sendRequestNow(item.request).catch(() => {});
+    item.settle?.();
+  }
+  outboxDraining = false;
+}
+
 function sendRequest(request: unknown): Promise<void> {
-  requestQueue = requestQueue.then(
-    () => sendRequestNow(request),
-    () => sendRequestNow(request),
-  );
-  return requestQueue;
+  const { promise, resolve } = Promise.withResolvers<void>();
+  outbox.push({ request, replaceable: false, settle: resolve });
+  void drainOutbox();
+  return promise;
 }
 
 type AgentState = "working" | "blocked" | "idle";
-
-type QueuedState = {
-  state: AgentState;
-  message?: string;
-  seq: number;
-};
 
 const idleDebounceMs = parseDurationEnv("HERDR_OMP_IDLE_DEBOUNCE_MS", 250);
 const retryGraceMs = parseDurationEnv("HERDR_OMP_RETRY_GRACE_MS", 2500);
@@ -260,8 +277,8 @@ function reportControl(pi: unknown, shutdown = false): Promise<void> {
   });
 }
 
-function sendState(state: AgentState, message?: string, seq = nextReportSeq()): Promise<void> {
-  return sendRequest({
+function stateRequest(state: AgentState, message?: string): unknown {
+  return {
     id: `${source}:${Date.now()}:${Math.random().toString(36).slice(2)}`,
     method: "pane.report_agent",
     params: withSessionRef({
@@ -270,9 +287,9 @@ function sendState(state: AgentState, message?: string, seq = nextReportSeq()): 
       agent: "omp",
       state,
       message,
-      seq,
+      seq: nextReportSeq(),
     }),
-  });
+  };
 }
 
 // Herdr keeps 4 KiB of a prompt and 512 bytes of a reply; a guest prompt
@@ -322,34 +339,17 @@ function reportPrompt(text: string, reply: string | undefined): Promise<void> {
   });
 }
 
-let sendInFlight = false;
-let queuedState: QueuedState | undefined;
-
-function queueState(state: AgentState, message?: string): void {
-  queuedState = { state, message, seq: nextReportSeq() };
-  if (!sendInFlight) {
-    void drainStateQueue();
+// `boundary`: the state ends a run (Idle after a settle or a yield). It never
+// replaces the Working before it, nor does the next run's Working replace it.
+function queueState(state: AgentState, message: string | undefined, boundary: boolean): void {
+  const item = { request: stateRequest(state, message), replaceable: !boundary };
+  const last = outbox.length - 1;
+  if (!boundary && last >= 0 && outbox[last].replaceable) {
+    outbox[last] = item;
+  } else {
+    outbox.push(item);
   }
-}
-
-async function drainStateQueue(): Promise<void> {
-  if (sendInFlight) {
-    return;
-  }
-
-  sendInFlight = true;
-  try {
-    while (queuedState) {
-      const next = queuedState;
-      queuedState = undefined;
-      await sendState(next.state, next.message, next.seq);
-    }
-  } finally {
-    sendInFlight = false;
-    if (queuedState) {
-      void drainStateQueue();
-    }
-  }
+  void drainOutbox();
 }
 
 function lastAssistantMessage(messages: unknown[]): any | undefined {
@@ -436,14 +436,15 @@ export default function (pi) {
     return { state: "idle" as const, message: undefined };
   }
 
-  function publishState(force = false) {
+  // `boundary`: the state ends a run (see `queueState`).
+  function publishState(force = false, boundary = false) {
     const next = desiredState();
     if (!force && next.state === lastState && next.message === lastMessage) {
       return;
     }
     lastState = next.state;
     lastMessage = next.message;
-    queueState(next.state, next.message);
+    queueState(next.state, next.message, boundary);
   }
 
   function scheduleIdle() {
@@ -451,7 +452,7 @@ export default function (pi) {
     clearFailureState();
     idleTimer = setTimeout(() => {
       idleTimer = undefined;
-      publishState();
+      publishState(false, true);
     }, idleDebounceMs);
     idleTimer.unref?.();
   }
@@ -652,9 +653,7 @@ export default function (pi) {
     }
     if (event?.willContinue === true && event?.awaitingAsyncWork !== true) {
       // A continuation is already scheduled, so this end is not a settle.
-      // Older builds omit the field and fall through as before. A pause that
-      // awaits background work did yield to the user: the agent is idle until
-      // a job result starts the next run, which reports `agent_start`.
+      // Older builds omit the field and fall through as before.
       return;
     }
 
@@ -666,6 +665,16 @@ export default function (pi) {
     const retryableMessage = retryableErrorMessage(event);
     if (retryableMessage) {
       holdForRetry(retryableMessage);
+      return;
+    }
+
+    if (event?.awaitingAsyncWork === true) {
+      // A pause that awaits background work yields to the user: the agent is
+      // idle until a job result starts the next run, which can come at once.
+      // Report the turn end now: the debounce would let that run cancel it.
+      clearPendingTimers();
+      clearFailureState();
+      publishState(false, true);
       return;
     }
 

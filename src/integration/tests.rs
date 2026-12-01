@@ -4125,20 +4125,31 @@ fn omp_session_reports_bind_leaf_and_process_identity() {
 
 #[test]
 fn omp_socket_requests_are_serialized() {
-    let queue = OMP_EXTENSION_ASSET
-        .find("let requestQueue = Promise.resolve();")
+    let drain = OMP_EXTENSION_ASSET
+        .find("async function drainOutbox(): Promise<void>")
         .expect("omp extension should keep socket reports ordered");
-    let send_request = OMP_EXTENSION_ASSET[queue..]
-        .find("function sendRequest(request: unknown): Promise<void>")
-        .expect("omp extension should wrap socket sends in an ordered queue");
-    let queued_send = OMP_EXTENSION_ASSET[queue + send_request..]
-        .find("requestQueue = requestQueue.then(")
-        .expect("omp extension should serialize socket requests through the queue");
-    let raw_send = OMP_EXTENSION_ASSET[queue + send_request..]
-        .find("sendRequestNow(request)")
-        .expect("omp extension should enqueue the raw socket send");
-
-    assert!(queued_send < raw_send);
+    OMP_EXTENSION_ASSET[drain..]
+        .find("await sendRequestNow(item.request)")
+        .expect("omp extension should wait for each socket request before the next");
+    assert_eq!(
+        OMP_EXTENSION_ASSET.matches("sendRequestNow(").count(),
+        2,
+        "only the queue should send raw socket requests"
+    );
+    for queued in [
+        "function sendRequest(request: unknown): Promise<void>",
+        "function queueState(state: AgentState, message: string | undefined, boundary: boolean): void",
+    ] {
+        let start = OMP_EXTENSION_ASSET
+            .find(queued)
+            .unwrap_or_else(|| panic!("omp extension defines {queued}"));
+        let body = &OMP_EXTENSION_ASSET[start..];
+        let end = body.find("\n}\n").unwrap_or(body.len());
+        assert!(
+            body[..end].contains("outbox.push("),
+            "{queued} should append to the ordered queue"
+        );
+    }
 }
 
 #[test]

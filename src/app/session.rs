@@ -28,10 +28,10 @@ struct PromptLogSave {
 /// `committed`, after the write and replace succeeded.
 #[derive(Debug, Default)]
 pub(crate) struct PromptLogSaveStatus {
-    /// Newest revision on disk.
+    /// Newest generation on disk.
     committed: AtomicU64,
-    /// Newest revision whose write failed. A failed revision is not retried
-    /// on the debounce timer; the next change or shutdown retries it.
+    /// Newest generation whose write failed. A failed generation is not
+    /// retried on the debounce timer; the next change or shutdown retries it.
     failed: AtomicU64,
 }
 
@@ -54,20 +54,20 @@ impl App {
     }
 
     /// Arm a debounced save for a dirty prompt log unless a save is already
-    /// due or this revision already failed to write.
+    /// due or this generation already failed to write.
     pub(super) fn schedule_prompt_log_save(&mut self) {
-        let revision = self.state.prompt_log.revision();
+        let generation = self.state.prompt_log.generation();
         if self.policy.persist_session
             && self.state.prompt_log.is_dirty()
             && self.session_save_deadline.is_none()
-            && revision > self.prompt_log_save_status.failed.load(Ordering::Acquire)
+            && generation > self.prompt_log_save_status.failed.load(Ordering::Acquire)
         {
             self.prompt_log_only_save = true;
             self.session_save_deadline = Some(Instant::now() + SESSION_SAVE_DEBOUNCE);
         }
     }
 
-    /// Mark the prompt log saved up to the newest committed revision.
+    /// Mark the prompt log saved up to the newest committed generation.
     pub(super) fn apply_prompt_log_save_status(&mut self) {
         let committed = self
             .prompt_log_save_status
@@ -273,17 +273,17 @@ fn run_save_batch(
     }
 }
 
-/// Write one prompt-log snapshot and record its revision as committed or
+/// Write one prompt-log snapshot and record its generation as committed or
 /// failed, for the app to apply with `apply_prompt_log_save_status`.
 fn write_prompt_log_save(save: &PromptLogSave) -> std::io::Result<()> {
-    let revision = save.snapshot.revision();
+    let generation = save.snapshot.generation();
     let result = crate::persist::prompt_log::save_snapshot_in(&save.dir, &save.snapshot);
     let mark = if result.is_ok() {
         &save.status.committed
     } else {
         &save.status.failed
     };
-    mark.fetch_max(revision, Ordering::AcqRel);
+    mark.fetch_max(generation, Ordering::AcqRel);
     result
 }
 
