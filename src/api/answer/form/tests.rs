@@ -2978,6 +2978,42 @@ fn omp19_field0_opens_on_non_zero_prechecked_option() {
     assert_ne!(dialog.keys.first().map(String::as_str), Some("up"));
 }
 
+/// A moved focus is a start only when every option of the field is on screen
+/// at its default: in a short pane a checkbox ticked below the fold would be
+/// unticked by the drive. Refused, nothing sent, the tick kept.
+#[test]
+fn omp19_a_moved_focus_with_options_off_screen_is_refused() {
+    let boxes: String = (0..12)
+        .map(|i| {
+            let checked = if i == 0 { " checked" } else { "" };
+            format!(r#"<label><input type="checkbox" name="pick" value="c{i}"{checked}> Check {i}</label>"#)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let html = format!("<form><fieldset><legend>Checks</legend>\n{boxes}\n</fieldset></form>");
+    let mut dialog = Omp19Dialog::new(&html);
+    dialog.terminal_rows = 16;
+    // Someone ticked Check 11 in the terminal, then went back up to Check 1.
+    dialog.checked[0] = vec![0, 11];
+    dialog.row = 1;
+    let screen = dialog.render();
+    assert!(
+        !screen.contains("Check 11"),
+        "Check 11 is below the fold:\n{screen}"
+    );
+    assert_eq!(
+        start_state(&screen, &dialog.form),
+        Err(NotAtStart::FocusNotFirst),
+        "{screen}"
+    );
+    let form = dialog.form.clone();
+    let planned = plan(&form, &BTreeMap::new()).unwrap();
+    let error = drive(&mut dialog, &form, &planned).unwrap_err().body;
+    assert_eq!(error.code, "ask_form_moved");
+    assert!(dialog.keys.is_empty(), "nothing sent: {:?}", dialog.keys);
+    assert_eq!(dialog.checked[0], vec![0, 11], "the tick is kept");
+}
+
 /// omp 19.2+ shows only the open field's options. When another field has
 /// the same options and defaults, a focus on a non-opening option could be
 /// in either field, so only the first field's opening stop is a start, and a

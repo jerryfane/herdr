@@ -1032,22 +1032,25 @@ fn folded_field_is_unique(
         })
 }
 
-/// Which of the `accept` stops (with their index in [`stops`]) the screen's
-/// one focused option row is, with every visible option row in its default
-/// state. The focused row is resolved to its stop through the one alignment
-/// of the screen's option rows with `expected`.
-fn check_choice_start(
+/// The stop of the screen's one focused option row, resolved through the one
+/// alignment of the screen's option rows with `expected` (every visible row in
+/// its default state), and whether every expected row is on screen.
+struct FocusedChoice {
+    stop: Stop,
+    /// Every option row of `expected` is visible, so every one of them was
+    /// checked against its default.
+    whole: bool,
+}
+
+fn focused_choice(
     rows: &[Row],
     markers: &[usize],
     focused_markers: &[usize],
     expected: &[ExpectedRow],
     stop_rows: &[(Stop, usize)],
-    accept: &[(Stop, usize)],
-) -> Result<usize, NotAtStart> {
-    if !accept
-        .iter()
-        .any(|(stop, _)| stop_rows.iter().any(|(candidate, _)| candidate == stop))
-    {
+    want: Stop,
+) -> Result<FocusedChoice, NotAtStart> {
+    if !stop_rows.iter().any(|(candidate, _)| *candidate == want) {
         return Err(NotAtStart::OptionsChanged);
     }
     let focused = match focused_markers {
@@ -1066,16 +1069,15 @@ fn check_choice_start(
             .iter()
             .position(|marker| *marker == focused)
             .ok_or(NotAtStart::FocusNotFirst)?;
-    let focused_stop = stop_rows
+    let stop = stop_rows
         .iter()
         .find(|(_, row)| *row == focused_row)
         .map(|(stop, _)| *stop)
         .ok_or(NotAtStart::FocusNotFirst)?;
-    accept
-        .iter()
-        .find(|(stop, _)| *stop == focused_stop)
-        .map(|(_, index)| *index)
-        .ok_or(NotAtStart::FocusNotFirst)
+    Ok(FocusedChoice {
+        stop,
+        whole: start == 0 && markers.len() == expected.len(),
+    })
 }
 
 /// Whether a screen with `rows` shows dropdown `field` focused (handling both
@@ -1157,53 +1159,55 @@ fn start_state_with_style(
             let omp19_start = omp19_field_initial_stop(form, &stops, 0..first_end);
             let check_legacy = || {
                 let (expected, stop_rows) = expected_rows(form);
-                check_choice_start(
+                let focused = focused_choice(
                     &rows,
                     &markers,
                     &focused_markers,
                     &expected,
                     &stop_rows,
-                    &[(stops[0], 0)],
-                )
-            };
-            let check_folded = |accept: &[(Stop, usize)]| {
-                let (expected, stop_rows) = expected_rows_omp19_field(form, field);
-                check_choice_start(
-                    &rows,
-                    &markers,
-                    &focused_markers,
-                    &expected,
-                    &stop_rows,
-                    accept,
-                )
+                    stops[0],
+                )?;
+                if focused.stop == stops[0] {
+                    Ok(0)
+                } else {
+                    Err(NotAtStart::FocusNotFirst)
+                }
             };
             // omp 19.2+ opens on the first field's pre-checked option. A focus
             // moved to another of its options (a click or a key in the
-            // terminal) is as good a start: the drive sets the field outright.
-            // Only where the open field's option rows cannot be another choice
-            // field's: omp 19.2+ shows only the open field's options, so two
-            // fields with the same option labels look alike.
-            let opening = [(stops[omp19_start], omp19_start)];
-            let check_moved = || {
-                if !folded_field_is_unique(form, field, &rows, &markers) {
-                    return Err(NotAtStart::FocusNotFirst);
+            // terminal) is as good a start, as the drive sets the field
+            // outright, but only on proof the field is untouched and is the
+            // first one: every one of its options on screen at its default
+            // (an off-screen checkbox could hold a change), and no other choice
+            // field with the same option labels (omp 19.2+ shows only the open
+            // field's options). Without that proof, only the opening stop.
+            let check_folded = |moved_ok: bool| {
+                let (expected, stop_rows) = expected_rows_omp19_field(form, field);
+                let focused = focused_choice(
+                    &rows,
+                    &markers,
+                    &focused_markers,
+                    &expected,
+                    &stop_rows,
+                    stops[omp19_start],
+                )?;
+                if focused.stop == stops[omp19_start] {
+                    return Ok(omp19_start);
                 }
-                let options: Vec<(Stop, usize)> = (0..first_end)
-                    .filter(|index| matches!(stops[*index], Stop::Option { .. }))
-                    .map(|index| (stops[index], index))
-                    .collect();
-                check_folded(&options)
+                let moved = moved_ok
+                    && focused.whole
+                    && matches!(focused.stop, Stop::Option { .. })
+                    && folded_field_is_unique(form, field, &rows, &markers);
+                (0..first_end)
+                    .find(|index| moved && stops[*index] == focused.stop)
+                    .ok_or(NotAtStart::FocusNotFirst)
             };
             match style {
                 FormStyle::Legacy => check_legacy().map(|at| (at, FormStyle::Legacy)),
-                FormStyle::Folded => match check_folded(&opening) {
-                    Err(NotAtStart::FocusNotFirst) => check_moved(),
-                    checked => checked,
-                }
-                .map(|at| (at, FormStyle::Folded)),
+                FormStyle::Folded => check_folded(true).map(|at| (at, FormStyle::Folded)),
                 FormStyle::Unknown => match check_legacy() {
                     Ok(at) => Ok((at, FormStyle::Unknown)),
-                    Err(legacy_err) => check_folded(&opening)
+                    Err(legacy_err) => check_folded(false)
                         .map(|at| (at, FormStyle::Folded))
                         .map_err(|_| legacy_err),
                 },
