@@ -3017,6 +3017,45 @@ fn omp19_a_moved_focus_in_a_lookalike_field_is_refused() {
         dialog.keys
     );
     assert_eq!(dialog.submitted, None);
+
+    // Different defaults, but someone already changed the second field so it
+    // reads like the first one untouched: Worker opens on Yes, No is selected
+    // in the terminal, and the focus stays on Yes. Same labels: refused.
+    let html = r#"<form>
+<fieldset><legend>Deploy API?</legend>
+<label><input type="radio" name="api" value="yes"> Yes</label>
+<label><input type="radio" name="api" value="no" checked> No</label>
+</fieldset>
+<fieldset><legend>Deploy Worker?</legend>
+<label><input type="radio" name="worker" value="yes" checked> Yes</label>
+<label><input type="radio" name="worker" value="no"> No</label>
+</fieldset>
+</form>"#;
+    let mut dialog = Omp19Dialog::new(html);
+    dialog.press("tab");
+    dialog.checked[1] = vec![1];
+    let screen = dialog.render();
+    assert_eq!(
+        start_state(&screen, &dialog.form),
+        Err(NotAtStart::FocusNotFirst),
+        "{screen}"
+    );
+    let form = dialog.form.clone();
+    let planned = plan(&form, &values(&[("api", options(&["yes"]))])).unwrap();
+    let sent_before = dialog.keys.len();
+    let error = drive(&mut dialog, &form, &planned).unwrap_err().body;
+    assert_eq!(error.code, "ask_form_moved");
+    assert_eq!(
+        dialog.keys.len(),
+        sent_before,
+        "nothing sent: {:?}",
+        dialog.keys
+    );
+    assert_eq!(
+        dialog.checked[1],
+        vec![1],
+        "the second field keeps its change"
+    );
 }
 
 #[test]

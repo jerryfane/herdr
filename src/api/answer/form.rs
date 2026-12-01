@@ -1002,19 +1002,33 @@ fn align_expected(rows: &[Row], markers: &[usize], expected: &[ExpectedRow]) -> 
 }
 
 /// Whether the option rows on screen can only be choice field `field`'s, as
-/// omp 19.2+ draws it open: no other choice field's untouched options align
-/// with them.
+/// omp 19.2+ draws it open: no other choice field's options read the same,
+/// whatever is selected in it now (someone may have changed it already).
 fn folded_field_is_unique(
     form: &ParsedForm,
     field: usize,
     rows: &[Row],
     markers: &[usize],
 ) -> bool {
+    let reads_as = |row: &Row, want: &ExpectedRow| {
+        row.marker.is_some()
+            && if want.other {
+                other_text(&row.text).is_some()
+            } else {
+                reads_as_label(&row.text, &want.label)
+            }
+    };
     (0..form.fields.len())
         .filter(|other| *other != field)
         .all(|other| {
             let (expected, _) = expected_rows_omp19_field(form, other);
-            expected.is_empty() || align_expected(rows, markers, &expected).is_empty()
+            !(0..expected.len()).any(|start| {
+                markers.len() <= expected.len() - start
+                    && markers
+                        .iter()
+                        .zip(&expected[start..])
+                        .all(|(&row, want)| reads_as(&rows[row], want))
+            })
         })
 }
 
@@ -1168,22 +1182,25 @@ fn start_state_with_style(
             // terminal) is as good a start: the drive sets the field outright.
             // Only where the open field's option rows cannot be another choice
             // field's: omp 19.2+ shows only the open field's options, so two
-            // fields with the same options and defaults look alike.
+            // fields with the same option labels look alike.
             let opening = [(stops[omp19_start], omp19_start)];
-            let accept: Vec<(Stop, usize)> = if folded_field_is_unique(form, field, &rows, &markers)
-            {
-                std::iter::once(omp19_start)
-                    .chain((0..first_end).filter(|index| {
-                        *index != omp19_start && matches!(stops[*index], Stop::Option { .. })
-                    }))
+            let check_moved = || {
+                if !folded_field_is_unique(form, field, &rows, &markers) {
+                    return Err(NotAtStart::FocusNotFirst);
+                }
+                let options: Vec<(Stop, usize)> = (0..first_end)
+                    .filter(|index| matches!(stops[*index], Stop::Option { .. }))
                     .map(|index| (stops[index], index))
-                    .collect()
-            } else {
-                opening.to_vec()
+                    .collect();
+                check_folded(&options)
             };
             match style {
                 FormStyle::Legacy => check_legacy().map(|at| (at, FormStyle::Legacy)),
-                FormStyle::Folded => check_folded(&accept).map(|at| (at, FormStyle::Folded)),
+                FormStyle::Folded => match check_folded(&opening) {
+                    Err(NotAtStart::FocusNotFirst) => check_moved(),
+                    checked => checked,
+                }
+                .map(|at| (at, FormStyle::Folded)),
                 FormStyle::Unknown => match check_legacy() {
                     Ok(at) => Ok((at, FormStyle::Unknown)),
                     Err(legacy_err) => check_folded(&opening)
@@ -2524,12 +2541,13 @@ fn bring_to_start(
             }
             Err(reason) if reads >= settle => {
                 // Where the focus was, for telling a moved focus from a
-                // misread one later: the focused panel row, cut short.
+                // misread one later. Never the row's text: an Other answer
+                // or a text field holds what someone typed.
                 tracing::info!(
                     event = "agent.answer_form.start_refused",
                     subsystem = "api",
                     reason = %reason,
-                    focused_row = focused_panel_row(&screen).as_deref().unwrap_or(""),
+                    focus = %focused_panel_row(&screen),
                     "ask form not at its start"
                 );
                 return Err(moved(
@@ -2544,22 +2562,34 @@ fn bring_to_start(
     }
 }
 
-/// The focused row inside the ask panel, cut to 60 characters.
-fn focused_panel_row(screen: &str) -> Option<String> {
+/// What the focused row inside the ask panel is, without its text: which
+/// option row it is among the visible ones and whether it is selected, or a
+/// row that is not an option.
+fn focused_panel_row(screen: &str) -> String {
     let lines: Vec<&str> = screen.lines().collect();
-    let panel = panel(&lines)?;
-    panel_slice(&lines, Some(&panel))
+    let Some(panel) = panel(&lines) else {
+        return "no panel".into();
+    };
+    let rows: Vec<Row> = panel_slice(&lines, Some(&panel))
         .iter()
         .map(|line| parse_row(line))
-        .find(|row| row.focused)
-        .map(|row| {
-            let marker = match row.marker {
-                Some(true) => "(selected) ",
-                Some(false) => "(option) ",
-                None => "",
-            };
-            format!("{marker}{}", row.text.chars().take(60).collect::<String>())
-        })
+        .collect();
+    let options = rows.iter().filter(|row| row.marker.is_some()).count();
+    let Some(focused) = rows.iter().position(|row| row.focused) else {
+        return "none".into();
+    };
+    match rows[focused].marker {
+        Some(selected) => {
+            let nth = rows[..focused]
+                .iter()
+                .filter(|row| row.marker.is_some())
+                .count()
+                + 1;
+            let state = if selected { "selected" } else { "not selected" };
+            format!("option {nth} of {options} visible, {state}")
+        }
+        None => format!("a row that is not an option ({options} options visible)"),
+    }
 }
 
 /// omp's input-guard hint, shown while a draft that predates the form owns
