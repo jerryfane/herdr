@@ -1702,39 +1702,29 @@ fn a_form_opened_on_a_context_page_is_answered() {
     assert_eq!(dialog.keys[0], "up", "↑ only revealed the focus");
 }
 
-/// A form whose focus was moved and then paged back to its context (owner
-/// report 2026-12-01: fresh forms refused as "focus is not on the first
-/// field"): ↑ reveals the focus, ↑ once per stop brings it to the first
-/// stop, and the untouched form is answered with its defaults.
+/// The reveal never acts on a form someone moved in the terminal and then
+/// paged back to its context: once the focus shows, it is not the first
+/// stop, and nothing else is sent.
 #[test]
-fn a_moved_form_paged_back_is_brought_to_its_first_stop() {
+fn a_moved_form_paged_back_is_still_refused() {
     let mut dialog = Dialog::new(FORM);
     dialog.focus = 2;
     dialog.context_page = true;
     // omp redraws a little after the key: one ↑ was sent, not another.
     dialog.redraw_lag = 2;
-    let submitted = answer(&mut dialog, BTreeMap::new()).unwrap();
-    assert_eq!(value(&submitted, "db"), txt("pg"));
-    assert_eq!(dialog.keys[..3], ["up", "up", "up"], "{:?}", dialog.keys);
-}
-
-/// A moved focus over a changed option is still refused after the focus is
-/// brought back: someone is answering in the terminal.
-#[test]
-fn a_moved_form_with_a_changed_option_is_refused() {
-    let mut dialog = Dialog::new(FORM);
-    dialog.focus = 2;
-    dialog.checked[0] = vec![1];
     let form = dialog.form.clone();
     let planned = plan(&form, &BTreeMap::new()).unwrap();
     let error = drive(&mut dialog, &form, &planned).unwrap_err().body;
     assert_eq!(error.code, "ask_form_moved");
-    assert_eq!(dialog.submitted, None);
     assert!(
-        dialog.keys.iter().all(|key| key == "up"),
-        "only ↑, which changes no value: {:?}",
-        dialog.keys
+        error
+            .message
+            .contains("the focus is not on the first field"),
+        "{}",
+        error.message
     );
+    assert_eq!(dialog.keys, ["up"]);
+    assert_eq!(dialog.submitted, None);
 }
 
 /// Real omp 18.18.8 screens of forms shaped like the ones the owner could
@@ -1792,8 +1782,7 @@ fn the_refusal_says_which_check_failed() {
     let fixture: serde_json::Value = serde_json::from_str(OMP_CONTEXT_PAGE[0]).unwrap();
     let form = parse(fixture["html"].as_str().unwrap());
     let revealed = fixture["after_up_screen"].as_str().unwrap();
-    // Someone moved to the second option in the terminal, and the screen
-    // keeps showing it after herdr's ↑ (they keep holding it there).
+    // Someone moved to the second option in the terminal.
     let moved = revealed
         .replacen("│ ❯ ◉", "│   ◉", 1)
         .replacen("│   ○", "│ ❯ ○", 1);
@@ -1808,7 +1797,7 @@ fn the_refusal_says_which_check_failed() {
         "{}",
         error.message
     );
-    assert_eq!(pane.sent, [Action::Keys(vec!["up"])], "one ↑ per stop, once");
+    assert!(pane.sent.is_empty(), "{:?}", pane.sent);
 }
 
 /// A pane that shows `screens[0]` until the first action, then the next
@@ -1897,13 +1886,13 @@ fn a_draft_that_keeps_the_keys_stops_the_drive() {
 #[test]
 fn a_moved_drive_carries_its_check() {
     let mut dialog = Dialog::new(FORM);
-    dialog.checked[0] = vec![1];
+    dialog.focus = 2;
     let form = dialog.form.clone();
     let planned = plan(&form, &BTreeMap::new()).unwrap();
     let error = drive(&mut dialog, &form, &planned).unwrap_err();
     assert_eq!(
         error.moved,
-        Some(Moved::NotAtStart(NotAtStart::OptionsChanged))
+        Some(Moved::NotAtStart(NotAtStart::FocusNotFirst))
     );
 }
 
@@ -2970,11 +2959,15 @@ fn omp19_field0_opens_on_non_zero_prechecked_option() {
     let screen = dialog.render();
     assert_eq!(start_state(&screen, &dialog.form), Ok(2));
 
-    // A focus moved to another option of the first field starts the drive
-    // there (omp 19.2+ screen): ↑/↓ reach every stop from it.
+    // A focus moved to another option of the first field (owner report
+    // 2026-12-01: a click or a key in the terminal) starts the drive there,
+    // and the form is still answered as asked.
     dialog.press("up");
     let moved_screen = dialog.render();
     assert_eq!(start_state(&moved_screen, &dialog.form), Ok(1));
+    let submitted = answer_omp19(&mut dialog, values(&[("release", options(&["now"]))])).unwrap();
+    assert_eq!(value(&submitted, "release"), txt("now"));
+    assert_eq!(value(&submitted, "channel"), txt("beta"));
 
     // Fresh dialog: answer picking option 0 on field 0 and keeping default on field 1.
     let mut dialog = Omp19Dialog::new(html);
@@ -2983,6 +2976,47 @@ fn omp19_field0_opens_on_non_zero_prechecked_option() {
     assert_eq!(value(&submitted, "channel"), txt("beta"));
     // Must not send an opening `up` that would displace focus off stop 2.
     assert_ne!(dialog.keys.first().map(String::as_str), Some("up"));
+}
+
+/// omp 19.2+ shows only the open field's options. When another field has
+/// the same options and defaults, a focus on a non-opening option could be
+/// in either field, so only the first field's opening stop is a start, and a
+/// moved focus is refused with nothing sent.
+#[test]
+fn omp19_a_moved_focus_in_a_lookalike_field_is_refused() {
+    let html = r#"<form>
+<fieldset><legend>Deploy API?</legend>
+<label><input type="radio" name="api" value="yes"> Yes</label>
+<label><input type="radio" name="api" value="no" checked> No</label>
+</fieldset>
+<fieldset><legend>Deploy Worker?</legend>
+<label><input type="radio" name="worker" value="yes"> Yes</label>
+<label><input type="radio" name="worker" value="no" checked> No</label>
+</fieldset>
+</form>"#;
+    let mut dialog = Omp19Dialog::new(html);
+    assert_eq!(start_state(&dialog.render(), &dialog.form), Ok(1));
+    // Focus on Yes in the second field: its rows read like the first field's.
+    dialog.press("tab");
+    dialog.press("up");
+    let screen = dialog.render();
+    assert_eq!(
+        start_state(&screen, &dialog.form),
+        Err(NotAtStart::FocusNotFirst),
+        "{screen}"
+    );
+    let form = dialog.form.clone();
+    let planned = plan(&form, &values(&[("api", options(&["yes"]))])).unwrap();
+    let sent_before = dialog.keys.len();
+    let error = drive(&mut dialog, &form, &planned).unwrap_err().body;
+    assert_eq!(error.code, "ask_form_moved");
+    assert_eq!(
+        dialog.keys.len(),
+        sent_before,
+        "nothing sent: {:?}",
+        dialog.keys
+    );
+    assert_eq!(dialog.submitted, None);
 }
 
 #[test]

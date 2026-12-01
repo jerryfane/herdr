@@ -1001,8 +1001,27 @@ fn align_expected(rows: &[Row], markers: &[usize], expected: &[ExpectedRow]) -> 
         .collect()
 }
 
+/// Whether the option rows on screen can only be choice field `field`'s, as
+/// omp 19.2+ draws it open: no other choice field's untouched options align
+/// with them.
+fn folded_field_is_unique(
+    form: &ParsedForm,
+    field: usize,
+    rows: &[Row],
+    markers: &[usize],
+) -> bool {
+    (0..form.fields.len())
+        .filter(|other| *other != field)
+        .all(|other| {
+            let (expected, _) = expected_rows_omp19_field(form, other);
+            expected.is_empty() || align_expected(rows, markers, &expected).is_empty()
+        })
+}
+
 /// Which of the `accept` stops (with their index in [`stops`]) the screen's
-/// one focused option row is, with every option row in its default state.
+/// one focused option row is, with every visible option row in its default
+/// state. The focused row is resolved to its stop through the one alignment
+/// of the screen's option rows with `expected`.
 fn check_choice_start(
     rows: &[Row],
     markers: &[usize],
@@ -1011,16 +1030,10 @@ fn check_choice_start(
     stop_rows: &[(Stop, usize)],
     accept: &[(Stop, usize)],
 ) -> Result<usize, NotAtStart> {
-    let wanted: Vec<(usize, usize)> = accept
+    if !accept
         .iter()
-        .filter_map(|(stop, index)| {
-            stop_rows
-                .iter()
-                .find(|(candidate, _)| candidate == stop)
-                .map(|(_, row)| (*row, *index))
-        })
-        .collect();
-    if wanted.is_empty() {
+        .any(|(stop, _)| stop_rows.iter().any(|(candidate, _)| candidate == stop))
+    {
         return Err(NotAtStart::OptionsChanged);
     }
     let focused = match focused_markers {
@@ -1029,16 +1042,26 @@ fn check_choice_start(
         [] => return Err(NotAtStart::NoFocus),
         _ => return Err(NotAtStart::SeveralFocused),
     };
-    let alignments = align_expected(rows, markers, expected);
-    match alignments.as_slice() {
-        [start] => wanted
+    let start = match align_expected(rows, markers, expected).as_slice() {
+        [start] => *start,
+        [] => return Err(NotAtStart::OptionsChanged),
+        _ => return Err(NotAtStart::OptionsAmbiguous),
+    };
+    let focused_row = start
+        + markers
             .iter()
-            .find(|(row, _)| *row >= *start && markers.get(row - start) == Some(&focused))
-            .map(|(_, index)| *index)
-            .ok_or(NotAtStart::FocusNotFirst),
-        [] => Err(NotAtStart::OptionsChanged),
-        _ => Err(NotAtStart::OptionsAmbiguous),
-    }
+            .position(|marker| *marker == focused)
+            .ok_or(NotAtStart::FocusNotFirst)?;
+    let focused_stop = stop_rows
+        .iter()
+        .find(|(_, row)| *row == focused_row)
+        .map(|(stop, _)| *stop)
+        .ok_or(NotAtStart::FocusNotFirst)?;
+    accept
+        .iter()
+        .find(|(stop, _)| *stop == focused_stop)
+        .map(|(_, index)| *index)
+        .ok_or(NotAtStart::FocusNotFirst)
 }
 
 /// Whether a screen with `rows` shows dropdown `field` focused (handling both
@@ -1129,16 +1152,6 @@ fn start_state_with_style(
                     &[(stops[0], 0)],
                 )
             };
-            // omp 19.2+ opens on the first field's pre-checked option; a focus
-            // brought back by ↑ (`bring_to_start`) lands on its first option.
-            // On a screen read as omp 19.2+ the drive starts from either: every
-            // stop of the first field. An undetected layout keeps the opening
-            // stop only.
-            let opening = [(stops[omp19_start], omp19_start)];
-            let first_field: Vec<(Stop, usize)> = std::iter::once(omp19_start)
-                .chain((0..first_end).filter(|index| *index != omp19_start))
-                .map(|index| (stops[index], index))
-                .collect();
             let check_folded = |accept: &[(Stop, usize)]| {
                 let (expected, stop_rows) = expected_rows_omp19_field(form, field);
                 check_choice_start(
@@ -1150,9 +1163,27 @@ fn start_state_with_style(
                     accept,
                 )
             };
+            // omp 19.2+ opens on the first field's pre-checked option. A focus
+            // moved to another of its options (a click or a key in the
+            // terminal) is as good a start: the drive sets the field outright.
+            // Only where the open field's option rows cannot be another choice
+            // field's: omp 19.2+ shows only the open field's options, so two
+            // fields with the same options and defaults look alike.
+            let opening = [(stops[omp19_start], omp19_start)];
+            let accept: Vec<(Stop, usize)> = if folded_field_is_unique(form, field, &rows, &markers)
+            {
+                std::iter::once(omp19_start)
+                    .chain((0..first_end).filter(|index| {
+                        *index != omp19_start && matches!(stops[*index], Stop::Option { .. })
+                    }))
+                    .map(|index| (stops[index], index))
+                    .collect()
+            } else {
+                opening.to_vec()
+            };
             match style {
                 FormStyle::Legacy => check_legacy().map(|at| (at, FormStyle::Legacy)),
-                FormStyle::Folded => check_folded(&first_field).map(|at| (at, FormStyle::Folded)),
+                FormStyle::Folded => check_folded(&accept).map(|at| (at, FormStyle::Folded)),
                 FormStyle::Unknown => match check_legacy() {
                     Ok(at) => Ok((at, FormStyle::Unknown)),
                     Err(legacy_err) => check_folded(&opening)
@@ -2444,11 +2475,6 @@ struct StartPosition {
 ///    pane too short for both (`#followFocus` false, dialog.ts:290-296,
 ///    :598-603): ↑ only brings the focus's page into view
 ///    (dialog.ts:486-500).
-/// 3. The focus settled on a later stop (moved in the terminal, by a click
-///    in the pane, or by a key that reached it), with every option still at
-///    its default: ↑ once per stop between it and the first ([`Driver::go`]
-///    moves one stop per key and never changes a value), then the start is
-///    checked again. Changed options are still refused.
 ///
 /// Returns whether a draft was seen and released, the focused starting stop
 /// index, and the detected form layout style.
@@ -2459,21 +2485,12 @@ fn bring_to_start(
     let mut reads = 0;
     let mut released = false;
     let mut revealed = false;
-    let mut rewound = false;
-    let refuse = |reason: NotAtStart| {
-        moved(
-            Moved::NotAtStart(reason),
-            format!(
-                "the form on the agent's screen is not in its starting state: {reason} (being answered in the terminal, hidden, or scrolled away)"
-            ),
-        )
-    };
     loop {
         if reads > 0 {
             pane.pause();
         }
         reads += 1;
-        let settle = if released || revealed || rewound {
+        let settle = if released || revealed {
             SETTLE_READS
         } else {
             START_READS
@@ -2505,23 +2522,44 @@ fn bring_to_start(
                 revealed = true;
                 reads = 0;
             }
-            Err(NotAtStart::FocusNotFirst) if !rewound && reads >= settle => {
-                let focused = stops(form)
-                    .into_iter()
-                    .position(|stop| seen(&screen, form, stop).is_some());
-                match focused {
-                    Some(stop) if stop > 0 => {
-                        pane.send(&Action::Keys(vec!["up"; stop]))?;
-                        rewound = true;
-                        reads = 0;
-                    }
-                    _ => return Err(refuse(NotAtStart::FocusNotFirst)),
-                }
+            Err(reason) if reads >= settle => {
+                // Where the focus was, for telling a moved focus from a
+                // misread one later: the focused panel row, cut short.
+                tracing::info!(
+                    event = "agent.answer_form.start_refused",
+                    subsystem = "api",
+                    reason = %reason,
+                    focused_row = focused_panel_row(&screen).as_deref().unwrap_or(""),
+                    "ask form not at its start"
+                );
+                return Err(moved(
+                    Moved::NotAtStart(reason),
+                    format!(
+                        "the form on the agent's screen is not in its starting state: {reason} (being answered in the terminal, hidden, or scrolled away)"
+                    ),
+                ));
             }
-            Err(reason) if reads >= settle => return Err(refuse(reason)),
             Err(_) => {}
         }
     }
+}
+
+/// The focused row inside the ask panel, cut to 60 characters.
+fn focused_panel_row(screen: &str) -> Option<String> {
+    let lines: Vec<&str> = screen.lines().collect();
+    let panel = panel(&lines)?;
+    panel_slice(&lines, Some(&panel))
+        .iter()
+        .map(|line| parse_row(line))
+        .find(|row| row.focused)
+        .map(|row| {
+            let marker = match row.marker {
+                Some(true) => "(selected) ",
+                Some(false) => "(option) ",
+                None => "",
+            };
+            format!("{marker}{}", row.text.chars().take(60).collect::<String>())
+        })
 }
 
 /// omp's input-guard hint, shown while a draft that predates the form owns
