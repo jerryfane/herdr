@@ -1,7 +1,7 @@
 id = "agy"
-version = "2026.11.29.1"
+version = "2026.12.01.1"
 min_engine_version = 1
-updated_at = "2026-11-29T00:00:00Z"
+updated_at = "2026-12-01T00:00:00Z"
 aliases = ["antigravity", "antigravity-cli"]
 
 # Evidence: Antigravity CLI 1.2.17 live pane reads, plus reporter captures
@@ -20,7 +20,8 @@ aliases = ["antigravity", "antigravity-cli"]
 # Working turns draw a braille spinner followed by either an -ing word or a
 # thought summary above the prompt box, and the footer reads "esc to cancel"
 # directly under the prompt box's bottom border. The idle footer reads
-# "? for shortcuts".
+# "? for shortcuts". Narrow panes cut the footer at the right edge: a
+# 12-column dev2306 pane (2026-12-01) showed "esc to cance" while working.
 #
 # Background tasks and subagents show an active-items tray between horizontal
 # rules directly below the prompt box (e.g. "● [07:44:58] ... running") and,
@@ -71,7 +72,7 @@ state = "working"
 priority = 110
 region = "bottom_non_empty_lines(2)"
 visible_working = true
-regex = ['(?m)^\s*─{3,}\s*esc to cancel\b']
+regex = ['(?m)^\s*─{3,}\s*esc to (?:cancel\b|c(?:a(?:n(?:c(?:e)?)?)?)?[ \t]*$)']
 
 [[rules]]
 id = "spinner_working"
