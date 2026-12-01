@@ -1001,20 +1001,28 @@ fn align_expected(rows: &[Row], markers: &[usize], expected: &[ExpectedRow]) -> 
         .collect()
 }
 
+/// Which of the `accept` stops (with their index in [`stops`]) the screen's
+/// one focused option row is, with every option row in its default state.
 fn check_choice_start(
     rows: &[Row],
     markers: &[usize],
     focused_markers: &[usize],
     expected: &[ExpectedRow],
     stop_rows: &[(Stop, usize)],
-    want_stop: Stop,
-    want_index: usize,
+    accept: &[(Stop, usize)],
 ) -> Result<usize, NotAtStart> {
-    let want = stop_rows
+    let wanted: Vec<(usize, usize)> = accept
         .iter()
-        .find(|(candidate, _)| *candidate == want_stop)
-        .map(|(_, row)| *row)
-        .ok_or(NotAtStart::OptionsChanged)?;
+        .filter_map(|(stop, index)| {
+            stop_rows
+                .iter()
+                .find(|(candidate, _)| candidate == stop)
+                .map(|(_, row)| (*row, *index))
+        })
+        .collect();
+    if wanted.is_empty() {
+        return Err(NotAtStart::OptionsChanged);
+    }
     let focused = match focused_markers {
         [focused] => *focused,
         [] if rows.iter().any(|row| row.focused) => return Err(NotAtStart::FocusNotFirst),
@@ -1023,8 +1031,11 @@ fn check_choice_start(
     };
     let alignments = align_expected(rows, markers, expected);
     match alignments.as_slice() {
-        [start] if want >= *start && markers.get(want - start) == Some(&focused) => Ok(want_index),
-        [_] => Err(NotAtStart::FocusNotFirst),
+        [start] => wanted
+            .iter()
+            .find(|(row, _)| *row >= *start && markers.get(row - start) == Some(&focused))
+            .map(|(_, index)| *index)
+            .ok_or(NotAtStart::FocusNotFirst),
         [] => Err(NotAtStart::OptionsChanged),
         _ => Err(NotAtStart::OptionsAmbiguous),
     }
@@ -1115,11 +1126,20 @@ fn start_state_with_style(
                     &focused_markers,
                     &expected,
                     &stop_rows,
-                    stops[0],
-                    0,
+                    &[(stops[0], 0)],
                 )
             };
-            let check_folded = || {
+            // omp 19.2+ opens on the first field's pre-checked option; a focus
+            // brought back by ↑ (`bring_to_start`) lands on its first option.
+            // On a screen read as omp 19.2+ the drive starts from either: every
+            // stop of the first field. An undetected layout keeps the opening
+            // stop only.
+            let opening = [(stops[omp19_start], omp19_start)];
+            let first_field: Vec<(Stop, usize)> = std::iter::once(omp19_start)
+                .chain((0..first_end).filter(|index| *index != omp19_start))
+                .map(|index| (stops[index], index))
+                .collect();
+            let check_folded = |accept: &[(Stop, usize)]| {
                 let (expected, stop_rows) = expected_rows_omp19_field(form, field);
                 check_choice_start(
                     &rows,
@@ -1127,16 +1147,15 @@ fn start_state_with_style(
                     &focused_markers,
                     &expected,
                     &stop_rows,
-                    stops[omp19_start],
-                    omp19_start,
+                    accept,
                 )
             };
             match style {
                 FormStyle::Legacy => check_legacy().map(|at| (at, FormStyle::Legacy)),
-                FormStyle::Folded => check_folded().map(|at| (at, FormStyle::Folded)),
+                FormStyle::Folded => check_folded(&first_field).map(|at| (at, FormStyle::Folded)),
                 FormStyle::Unknown => match check_legacy() {
                     Ok(at) => Ok((at, FormStyle::Unknown)),
-                    Err(legacy_err) => check_folded()
+                    Err(legacy_err) => check_folded(&opening)
                         .map(|at| (at, FormStyle::Folded))
                         .map_err(|_| legacy_err),
                 },
@@ -2425,6 +2444,11 @@ struct StartPosition {
 ///    pane too short for both (`#followFocus` false, dialog.ts:290-296,
 ///    :598-603): ↑ only brings the focus's page into view
 ///    (dialog.ts:486-500).
+/// 3. The focus settled on a later stop (moved in the terminal, by a click
+///    in the pane, or by a key that reached it), with every option still at
+///    its default: ↑ once per stop between it and the first ([`Driver::go`]
+///    moves one stop per key and never changes a value), then the start is
+///    checked again. Changed options are still refused.
 ///
 /// Returns whether a draft was seen and released, the focused starting stop
 /// index, and the detected form layout style.
@@ -2435,12 +2459,21 @@ fn bring_to_start(
     let mut reads = 0;
     let mut released = false;
     let mut revealed = false;
+    let mut rewound = false;
+    let refuse = |reason: NotAtStart| {
+        moved(
+            Moved::NotAtStart(reason),
+            format!(
+                "the form on the agent's screen is not in its starting state: {reason} (being answered in the terminal, hidden, or scrolled away)"
+            ),
+        )
+    };
     loop {
         if reads > 0 {
             pane.pause();
         }
         reads += 1;
-        let settle = if released || revealed {
+        let settle = if released || revealed || rewound {
             SETTLE_READS
         } else {
             START_READS
@@ -2472,14 +2505,20 @@ fn bring_to_start(
                 revealed = true;
                 reads = 0;
             }
-            Err(reason) if reads >= settle => {
-                return Err(moved(
-                    Moved::NotAtStart(reason),
-                    format!(
-                        "the form on the agent's screen is not in its starting state: {reason} (being answered in the terminal, hidden, or scrolled away)"
-                    ),
-                ));
+            Err(NotAtStart::FocusNotFirst) if !rewound && reads >= settle => {
+                let focused = stops(form)
+                    .into_iter()
+                    .position(|stop| seen(&screen, form, stop).is_some());
+                match focused {
+                    Some(stop) if stop > 0 => {
+                        pane.send(&Action::Keys(vec!["up"; stop]))?;
+                        rewound = true;
+                        reads = 0;
+                    }
+                    _ => return Err(refuse(NotAtStart::FocusNotFirst)),
+                }
             }
+            Err(reason) if reads >= settle => return Err(refuse(reason)),
             Err(_) => {}
         }
     }

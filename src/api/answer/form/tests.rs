@@ -1702,29 +1702,39 @@ fn a_form_opened_on_a_context_page_is_answered() {
     assert_eq!(dialog.keys[0], "up", "↑ only revealed the focus");
 }
 
-/// The reveal never acts on a form someone moved in the terminal and then
-/// paged back to its context: once the focus shows, it is not the first
-/// stop, and nothing else is sent.
+/// A form whose focus was moved and then paged back to its context (owner
+/// report 2026-12-01: fresh forms refused as "focus is not on the first
+/// field"): ↑ reveals the focus, ↑ once per stop brings it to the first
+/// stop, and the untouched form is answered with its defaults.
 #[test]
-fn a_moved_form_paged_back_is_still_refused() {
+fn a_moved_form_paged_back_is_brought_to_its_first_stop() {
     let mut dialog = Dialog::new(FORM);
     dialog.focus = 2;
     dialog.context_page = true;
     // omp redraws a little after the key: one ↑ was sent, not another.
     dialog.redraw_lag = 2;
+    let submitted = answer(&mut dialog, BTreeMap::new()).unwrap();
+    assert_eq!(value(&submitted, "db"), txt("pg"));
+    assert_eq!(dialog.keys[..3], ["up", "up", "up"], "{:?}", dialog.keys);
+}
+
+/// A moved focus over a changed option is still refused after the focus is
+/// brought back: someone is answering in the terminal.
+#[test]
+fn a_moved_form_with_a_changed_option_is_refused() {
+    let mut dialog = Dialog::new(FORM);
+    dialog.focus = 2;
+    dialog.checked[0] = vec![1];
     let form = dialog.form.clone();
     let planned = plan(&form, &BTreeMap::new()).unwrap();
     let error = drive(&mut dialog, &form, &planned).unwrap_err().body;
     assert_eq!(error.code, "ask_form_moved");
-    assert!(
-        error
-            .message
-            .contains("the focus is not on the first field"),
-        "{}",
-        error.message
-    );
-    assert_eq!(dialog.keys, ["up"]);
     assert_eq!(dialog.submitted, None);
+    assert!(
+        dialog.keys.iter().all(|key| key == "up"),
+        "only ↑, which changes no value: {:?}",
+        dialog.keys
+    );
 }
 
 /// Real omp 18.18.8 screens of forms shaped like the ones the owner could
@@ -1782,7 +1792,8 @@ fn the_refusal_says_which_check_failed() {
     let fixture: serde_json::Value = serde_json::from_str(OMP_CONTEXT_PAGE[0]).unwrap();
     let form = parse(fixture["html"].as_str().unwrap());
     let revealed = fixture["after_up_screen"].as_str().unwrap();
-    // Someone moved to the second option in the terminal.
+    // Someone moved to the second option in the terminal, and the screen
+    // keeps showing it after herdr's ↑ (they keep holding it there).
     let moved = revealed
         .replacen("│ ❯ ◉", "│   ◉", 1)
         .replacen("│   ○", "│ ❯ ○", 1);
@@ -1797,7 +1808,7 @@ fn the_refusal_says_which_check_failed() {
         "{}",
         error.message
     );
-    assert!(pane.sent.is_empty(), "{:?}", pane.sent);
+    assert_eq!(pane.sent, [Action::Keys(vec!["up"])], "one ↑ per stop, once");
 }
 
 /// A pane that shows `screens[0]` until the first action, then the next
@@ -1886,13 +1897,13 @@ fn a_draft_that_keeps_the_keys_stops_the_drive() {
 #[test]
 fn a_moved_drive_carries_its_check() {
     let mut dialog = Dialog::new(FORM);
-    dialog.focus = 2;
+    dialog.checked[0] = vec![1];
     let form = dialog.form.clone();
     let planned = plan(&form, &BTreeMap::new()).unwrap();
     let error = drive(&mut dialog, &form, &planned).unwrap_err();
     assert_eq!(
         error.moved,
-        Some(Moved::NotAtStart(NotAtStart::FocusNotFirst))
+        Some(Moved::NotAtStart(NotAtStart::OptionsChanged))
     );
 }
 
@@ -2959,13 +2970,11 @@ fn omp19_field0_opens_on_non_zero_prechecked_option() {
     let screen = dialog.render();
     assert_eq!(start_state(&screen, &dialog.form), Ok(2));
 
-    // Moving focus off the pre-checked initial stop is refused without sending keys.
+    // A focus moved to another option of the first field starts the drive
+    // there (omp 19.2+ screen): ↑/↓ reach every stop from it.
     dialog.press("up");
     let moved_screen = dialog.render();
-    assert_eq!(
-        start_state(&moved_screen, &dialog.form),
-        Err(NotAtStart::FocusNotFirst)
-    );
+    assert_eq!(start_state(&moved_screen, &dialog.form), Ok(1));
 
     // Fresh dialog: answer picking option 0 on field 0 and keeping default on field 1.
     let mut dialog = Omp19Dialog::new(html);

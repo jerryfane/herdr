@@ -757,7 +757,8 @@ fn answer_form_refuses_a_form_someone_is_answering_in_the_terminal() {
     form.lock().unwrap().touched = true;
     let response = answer_form_via_app(&harness, &form, json!({}));
     assert_eq!(error_code(&response), "ask_form_moved", "{response}");
-    assert!(form.lock().unwrap().keys.is_empty(), "nothing is sent");
+    // One ↑ to bring the focus back; it moved again, so nothing else.
+    assert_eq!(form.lock().unwrap().keys, ["up"]);
     // The failed attempt released the claim: a retry may try again.
     form.lock().unwrap().touched = false;
     form.lock().unwrap().focus = 0;
