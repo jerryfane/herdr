@@ -506,9 +506,18 @@ impl App {
                     agent.agent_status = crate::api::schema::AgentStatus::Working;
                 }
             }
+            let tracked_delivery = delivered && outcome.is_some();
             match (outcome, delivered) {
                 (Some(outcome), true) => outcome.delivered(),
                 (outcome, _) => drop(outcome),
+            }
+            if tracked_delivery {
+                let settled = crate::events::AppEvent::BrokeredPromptDelivered {
+                    terminal_id: agent.terminal_id.clone(),
+                };
+                if event_tx.blocking_send(settled).is_err() {
+                    tracing::debug!("app event channel closed before a brokered prompt settled");
+                }
             }
             if let Some(entry_id) = prompt_log_entry {
                 let settled = crate::events::AppEvent::PromptLogSubmissionSettled {
@@ -549,6 +558,18 @@ impl App {
             }
         }
         true
+    }
+
+    /// A tracked prompt reached the agent: settle the terminal's brokered
+    /// prompts now so the snapshot saves the delivery and any forgotten span
+    /// it widened.
+    pub(crate) fn handle_brokered_prompt_delivered(&mut self, terminal_id: &str) {
+        let Some(terminal) = self.state.terminals.get_mut(terminal_id) else {
+            return;
+        };
+        if terminal.brokered_prompts.prune() {
+            self.state.session_dirty = true;
+        }
     }
 
     /// Restart an agent in place: kill its harness process and reopen the same
@@ -9281,6 +9302,40 @@ mod tests {
             let terminal = &h.app.state.terminals[&h.terminal_id];
             assert_eq!(terminal.brokered_prompts.len(), 1);
             assert_eq!(terminal.brokered_prompts.delivered().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_confirmed_delivery_saves_the_span_it_widened_without_a_state_change() {
+            use crate::agent_transcript::{BrokeredPrompt, BrokeredPromptLog, ForgottenText};
+            let mut h = harness();
+            let forgotten = ForgottenText::of(&BrokeredPrompt::new(
+                "continue",
+                crate::app::actions::current_unix_ms(),
+                TurnOrigin::Other,
+            ));
+            h.app
+                .state
+                .terminals
+                .get_mut(&h.terminal_id)
+                .unwrap()
+                .brokered_prompts = BrokeredPromptLog::restored([], vec![forgotten.clone()]);
+            // The same text again meets the forgotten span, so its delivery
+            // widens it. The agent never reports a state change afterwards.
+            h.prompt("continue", None);
+            h.app.state.session_dirty = false;
+            while let Ok(event) = h.app.event_rx.try_recv() {
+                h.app.handle_internal_event(event);
+            }
+            assert!(
+                h.app.state.session_dirty,
+                "the delivery schedules a snapshot"
+            );
+            let (prompts, spans) = h.app.state.terminals[&h.terminal_id]
+                .brokered_prompts
+                .saved();
+            assert!(prompts.is_empty(), "the forgotten prompt is not kept");
+            assert_eq!(spans.len(), 1);
+            assert_ne!(spans[0], forgotten, "the saved span is the widened one");
         }
 
         #[tokio::test]

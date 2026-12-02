@@ -28,7 +28,7 @@ use super::normalize::{self, DETAIL_MAX_CHARS, NOTE_BODY_MAX_CHARS};
 use super::origin::{self, BrokeredPrompt};
 use super::{
     json_len, mark_origins, user_entry, MarkedTurn, Page, PageRequest, TranscriptError,
-    DEFAULT_TURNS, MAX_TURNS, PAGE_RECORD_BUDGET,
+    DEFAULT_TURNS, MAX_TURNS, ORIGIN_REPLAY_BYTE_BUDGET, PAGE_RECORD_BUDGET,
 };
 
 const STEP_TYPE_USER_INPUT: i64 = 14;
@@ -796,6 +796,10 @@ enum AgyCursor {
         origins: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         floor: Option<u32>,
+        /// Where a re-send of changed origin marks cut short by
+        /// [`super::ORIGIN_REPLAY_BYTE_BUDGET`] resumes, for the same prompts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replay: Option<u32>,
         /// `(reply_idx, was_final, end_at_idx)` for the newest planner reply
         /// in the latest turn before `seen_next_idx`. `end_at_idx` is `Some(idx)`
         /// when `{step_id}:end` (`TurnEnd`) was emitted at step `idx`, so an
@@ -962,6 +966,7 @@ fn empty_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptErro
         running_emitted: Vec::new(),
         origins: Some(origin::fingerprint(&request.brokered_prompts)),
         floor: Some(0),
+        replay: None,
         tip_reply: None,
     }
     .encode(&session_id);
@@ -1185,6 +1190,7 @@ fn page_steps_with_db(
         served_floor,
         issued_floor,
         prev_tip_reply,
+        resume,
     ) = match (&request.before, &request.after) {
         (Some(token), _) => {
             let AgyCursor::Before { idx, id } = AgyCursor::decode(token, session_id)? else {
@@ -1203,6 +1209,7 @@ fn page_steps_with_db(
                 None,
                 None,
                 None,
+                None,
             )
         }
         (None, Some(token)) => {
@@ -1213,6 +1220,7 @@ fn page_steps_with_db(
                 running_emitted,
                 origins: prev_origins,
                 floor,
+                replay,
                 tip_reply,
             } = AgyCursor::decode(token, session_id)?
             else {
@@ -1238,6 +1246,7 @@ fn page_steps_with_db(
                 held,
                 floor,
                 tip_reply,
+                replay,
             )
         }
         (None, None) => {
@@ -1252,6 +1261,7 @@ fn page_steps_with_db(
                 None,
                 None,
                 None,
+                None,
             )
         }
     };
@@ -1259,6 +1269,7 @@ fn page_steps_with_db(
     let mut entries = Vec::new();
     let mut resent_ids = Vec::new();
     let mut marks: Option<Vec<MarkedTurn>> = None;
+    let mut replay_from = None;
     let mut pending_turn_end: Option<usize> = None;
 
     if is_after {
@@ -1284,25 +1295,40 @@ fn page_steps_with_db(
             steps.partition_point(|s| s.idx < floor_idx.unwrap_or(0))
         };
         let resend_origins = served_origins != Some(origins);
+        // A replay cut short by its byte budget resumes where it stopped while
+        // the prompts stay as served; a newer change restarts it.
+        let resume = resume.filter(|_| !resend_origins);
         let replay = if resend_origins {
             Some(floor_pos(served_floor)..start)
         } else if served_floor < issued_floor {
-            Some(floor_pos(served_floor)..floor_pos(issued_floor).min(start))
+            let end = match resume {
+                Some(_) => start,
+                None => floor_pos(issued_floor).min(start),
+            };
+            Some(floor_pos(served_floor)..end)
         } else {
-            None
+            resume.map(|resume| floor_pos(Some(resume)).max(floor_pos(served_floor))..start)
         };
         // Every user step the client holds in the range goes again with its
         // mark now or none: retention may have cleared a mark it holds, and
-        // the cursor cannot tell which (see the generic reader's `page`).
+        // the cursor cannot tell which (see the generic reader's `page`),
+        // within `ORIGIN_REPLAY_BYTE_BUDGET` per page.
         if let Some(range) = replay {
+            let mut total = 0;
             for pos in range.filter(|&pos| matches!(steps[pos].payload, StepPayload::User { .. })) {
-                let before_len = entries.len();
-                render_step(steps, pos, false, &mut entries);
-                for entry in &entries[before_len..] {
-                    resent_ids.push(entry.id().to_owned());
+                let mut rendered = Vec::new();
+                render_step(steps, pos, false, &mut rendered);
+                let marks = marks.get_or_insert_with(|| marked_user_turns(steps, brokered_prompts));
+                mark_origins(&mut rendered, marks);
+                let size: usize = rendered.iter().map(|entry| json_len(entry) + 1).sum();
+                if total > 0 && total + size > ORIGIN_REPLAY_BYTE_BUDGET {
+                    replay_from = Some(steps[pos].idx);
+                    break;
                 }
+                total += size;
+                resent_ids.extend(rendered.iter().map(|entry| entry.id().to_owned()));
+                entries.append(&mut rendered);
             }
-            marks = Some(marked_user_turns(steps, brokered_prompts));
         }
 
         // Re-send any previously-running/generating tool or planner step before
@@ -1526,6 +1552,7 @@ fn page_steps_with_db(
         running_emitted,
         origins: Some(origins),
         floor,
+        replay: replay_from,
         tip_reply,
     }
     .encode(session_id);
@@ -3576,6 +3603,7 @@ mod tests {
             running_emitted: vec!["p1:thinking".into()],
             origins: Some(7),
             floor: Some(0),
+            replay: Some(1),
             tip_reply: Some((1, true, Some(1))),
         };
         let encoded = cur.encode(weird_sess);
@@ -6331,5 +6359,113 @@ mod tests {
         .unwrap();
         assert_eq!(origin_of_u0(&cleared), Some(None));
         assert_eq!(cleared.resent, Some(vec!["u0".to_owned()]));
+    }
+
+    /// Antigravity's side of the bounded origin replay: 40 long guest steps
+    /// held unmarked, one prompt-set change, then pages under the budget
+    /// until every step is marked once.
+    #[test]
+    fn an_origin_replay_of_long_history_is_paged_under_the_budget() {
+        use crate::terminal::TurnOrigin;
+        let mut steps = Vec::new();
+        let mut delivered = Vec::new();
+        for n in 0..40u32 {
+            let created_ms = 10_000 + u64::from(n) * 1000;
+            let text = format!("guest: question {n:02} {}", "x".repeat(28 * 1024));
+            delivered.push(BrokeredPrompt::new(
+                &text,
+                created_ms - 100,
+                TurnOrigin::Other,
+            ));
+            steps.push(DecodedStep {
+                idx: n * 2,
+                status: STATUS_DONE,
+                step_id: format!("u{n}"),
+                created_ms,
+                completed_ms: Some(created_ms),
+                payload: StepPayload::User { text },
+            });
+            steps.push(DecodedStep {
+                idx: n * 2 + 1,
+                status: STATUS_DONE,
+                step_id: format!("p{n}"),
+                created_ms: created_ms + 10,
+                completed_ms: Some(created_ms + 10),
+                payload: StepPayload::Planner {
+                    thinking: String::new(),
+                    reply: "answer".into(),
+                    has_tool_calls: false,
+                },
+            });
+        }
+        let user_ids = |page: &Page| -> Vec<(String, Option<TurnOrigin>)> {
+            page.entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    TranscriptEntry::User { id, origin, .. } => Some((id.clone(), *origin)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let newest = page_steps("s1", &steps, &PageRequest::default(), 40).unwrap();
+        let mut unmarked = user_ids(&newest);
+        let mut held_from = newest.before.clone();
+        while let Some(before) = held_from.clone() {
+            let older = page_steps(
+                "s1",
+                &steps,
+                &PageRequest {
+                    before: Some(before),
+                    ..Default::default()
+                },
+                40,
+            )
+            .unwrap();
+            unmarked.extend(user_ids(&older));
+            held_from = older.before;
+        }
+        assert_eq!(unmarked.len(), 40);
+        assert!(unmarked.iter().all(|(_, origin)| origin.is_none()));
+
+        let mut after = newest.after.clone();
+        let mut marked = Vec::new();
+        let mut replies = 0;
+        loop {
+            let page = page_steps(
+                "s1",
+                &steps,
+                &PageRequest {
+                    after: Some(after.clone()),
+                    held_from: Some(String::new()),
+                    brokered_prompts: delivered.clone(),
+                    ..Default::default()
+                },
+                40,
+            )
+            .unwrap();
+            let bytes = serde_json::to_vec(&page.entries).unwrap().len();
+            assert!(
+                bytes <= ORIGIN_REPLAY_BYTE_BUDGET,
+                "reply {replies} carried {bytes} bytes of entries"
+            );
+            let origins = user_ids(&page);
+            if origins.is_empty() {
+                break;
+            }
+            assert_ne!(page.after, after, "the cursor advances");
+            after = page.after;
+            marked.extend(origins);
+            replies += 1;
+            assert!(replies <= 40, "the replay never finishes");
+        }
+        assert!(replies > 1, "the replay was split");
+        assert!(marked
+            .iter()
+            .all(|(_, origin)| *origin == Some(TurnOrigin::Other)));
+        let mut marked: Vec<_> = marked.into_iter().map(|(id, _)| id).collect();
+        let mut expected: Vec<_> = unmarked.into_iter().map(|(id, _)| id).collect();
+        marked.sort();
+        expected.sort();
+        assert_eq!(marked, expected, "every step is marked exactly once");
     }
 }

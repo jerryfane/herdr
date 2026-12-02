@@ -286,6 +286,11 @@ pub enum AppEvent {
     /// The `agent.prompt` submission behind a pending chat prompt log entry
     /// finished: `delivered` is true once Enter reached the agent.
     PromptLogSubmissionSettled { entry_id: String, delivered: bool },
+    /// A tracked `agent.prompt` submission confirmed Enter reached the agent.
+    /// The terminal's brokered prompt log settles from here, so the delivery
+    /// (and any forgotten span it widens) reaches the pane snapshot without
+    /// waiting for the next agent state change or prompt.
+    BrokeredPromptDelivered { terminal_id: String },
     /// A plugin action or event command finished.
     PluginCommandFinished {
         log_id: String,

@@ -93,8 +93,8 @@ pub(crate) struct TooManyPendingPrompts;
 struct PromptRecord {
     prompt: BrokeredPrompt,
     outcome: Outcome,
-    /// The outcome as the last settlement read it (see
-    /// [`BrokeredPromptLog::settle`]). Everything but that one read goes by
+    /// The outcome as the settlement that resolved it read it (see
+    /// [`BrokeredPromptLog::prune`]). Everything but that one read goes by
     /// this, so a submission completing meanwhile never splits a decision.
     settled: Option<bool>,
     /// Its turn could be one a forgotten prompt produced (see
@@ -204,10 +204,16 @@ fn forget_ambiguous(
 pub(crate) struct BrokeredPromptLog {
     records: Vec<PromptRecord>,
     forgotten: Vec<ForgottenText>,
-    /// The latest queue time admitted or restored: a forgotten span that
-    /// ended more than [`CLOCK_SLACK_MS`] before it meets no new prompt, and
-    /// a prompt queued before it means the clock went back.
+    /// The latest queue time admitted or restored: a prompt queued before it
+    /// means the clock went back.
     latest_unix_ms: u64,
+    /// The latest queue time of a delivered prompt: a forgotten span that
+    /// ended more than [`CLOCK_SLACK_MS`] before it meets no new prompt, and
+    /// one queued before it is admitted forgotten ([`Self::latest_unix_ms`]
+    /// never falls below it). Only a confirmed delivery moves it, so a failed
+    /// write never expires a span, and a restore gets it back (see
+    /// [`Self::restored`]).
+    delivered_unix_ms: u64,
 }
 
 impl BrokeredPromptLog {
@@ -226,15 +232,25 @@ impl BrokeredPromptLog {
                 forgotten: false,
             })
             .collect();
-        let latest_unix_ms = records
+        // The newest delivery is a saved prompt, or retention forgot it into
+        // a span ending `MAX_DELIVERY_MS` after it, which outlives every
+        // expiry it caused: no rolled-back prompt can meet a span that
+        // expired before the save.
+        let delivered_unix_ms = records
             .iter()
             .map(|record| record.prompt.submitted_unix_ms)
+            .chain(
+                forgotten
+                    .iter()
+                    .map(|text| text.until_unix_ms.saturating_sub(MAX_DELIVERY_MS)),
+            )
             .max()
             .unwrap_or(0);
         let mut log = Self {
             records,
             forgotten,
-            latest_unix_ms,
+            latest_unix_ms: delivered_unix_ms,
+            delivered_unix_ms,
         };
         let texts: Vec<String> = log
             .forgotten
@@ -282,47 +298,35 @@ impl BrokeredPromptLog {
         Ok(PromptOutcome(outcome))
     }
 
-    /// Settle every outcome reported since the last settlement (see
-    /// [`Self::settle`]). Returns whether what a save keeps changed, spans
-    /// included, so the caller saves the session.
+    /// Settle every outcome reported since the last settlement, reading each
+    /// record's once (everything after goes by what that read recorded):
+    /// count the newly delivered; forget the span of each newly delivered
+    /// forgotten prompt and of the oldest delivered ones past the limit, with
+    /// every record that leaves ambiguous; drop the resolved records that
+    /// never count; and expire the spans no new prompt can meet. Returns
+    /// whether what a save keeps changed, spans included, so the caller saves
+    /// the session.
     pub(crate) fn prune(&mut self) -> bool {
-        let outcomes = self.outcomes();
-        self.settle(&outcomes)
-    }
-
-    /// Each record's outcome, read once.
-    fn outcomes(&self) -> Vec<Option<bool>> {
-        self.records
-            .iter()
-            .map(|record| record.outcome.get().copied())
-            .collect()
-    }
-
-    /// Settle the log on `outcomes` (one per record, in order): count the
-    /// newly delivered; forget the span of each newly delivered forgotten
-    /// prompt and of the oldest delivered ones past the limit, with every
-    /// record that leaves ambiguous; drop the resolved records that never
-    /// count; and expire the spans no new prompt can meet. Settling again on
-    /// the same outcomes changes nothing. Returns whether what a save keeps
-    /// changed.
-    fn settle(&mut self, outcomes: &[Option<bool>]) -> bool {
         let Self {
             records,
             forgotten,
-            latest_unix_ms,
+            latest_unix_ms: _,
+            delivered_unix_ms,
         } = self;
         let mut changed = false;
         let mut widened = Vec::new();
-        for (record, &outcome) in records.iter_mut().zip(outcomes) {
-            if record.settled.is_none() && outcome == Some(true) {
-                if record.forgotten {
-                    changed |= forget(forgotten, &record.prompt);
-                    widened.push(record.prompt.sha256.clone());
-                } else {
-                    changed = true;
-                }
+        for record in records.iter_mut().filter(|record| record.settled.is_none()) {
+            record.settled = record.outcome.get().copied();
+            if record.settled != Some(true) {
+                continue;
             }
-            record.settled = record.settled.or(outcome);
+            *delivered_unix_ms = (*delivered_unix_ms).max(record.prompt.submitted_unix_ms);
+            if record.forgotten {
+                changed |= forget(forgotten, &record.prompt);
+                widened.push(record.prompt.sha256.clone());
+            } else {
+                changed = true;
+            }
         }
         for sha256 in &widened {
             changed |= forget_ambiguous(records, forgotten, sha256);
@@ -339,7 +343,7 @@ impl BrokeredPromptLog {
         });
         let spans = forgotten.len();
         forgotten
-            .retain(|text| text.until_unix_ms.saturating_add(CLOCK_SLACK_MS) >= *latest_unix_ms);
+            .retain(|text| text.until_unix_ms.saturating_add(CLOCK_SLACK_MS) >= *delivered_unix_ms);
         changed || forgotten.len() != spans
     }
 
@@ -362,22 +366,20 @@ impl BrokeredPromptLog {
         (log.delivered_now(), log.forgotten.clone())
     }
 
-    /// This log as [`Self::prune`] would leave it, settled on one read of
-    /// every outcome, so the prompts it keeps and the spans it forgets agree
-    /// whatever completes meanwhile. Copied only when an outcome arrived
-    /// since the last settlement.
+    /// This log as [`Self::prune`] would leave it, so the prompts it keeps
+    /// and the spans it forgets agree whatever completes meanwhile: that
+    /// settlement reads each outcome once. Copied only when an outcome
+    /// arrived since the last settlement.
     fn settled(&self) -> Cow<'_, Self> {
-        let outcomes = self.outcomes();
+        let arrived = self
+            .records
+            .iter()
+            .any(|record| record.settled.is_none() && record.outcome.get().is_some());
         #[cfg(test)]
         tests::after_outcomes_read();
         let mut log = Cow::Borrowed(self);
-        if self
-            .records
-            .iter()
-            .zip(&outcomes)
-            .any(|(record, outcome)| record.settled != *outcome)
-        {
-            log.to_mut().settle(&outcomes);
+        if arrived {
+            log.to_mut().prune();
         }
         log
     }
@@ -919,6 +921,25 @@ mod tests {
             .unwrap()
             .delivered();
         // The script's turn, written late in its window.
+        let turns = [turn("script", 1_000 + MAX_DELIVERY_MS - 1_000, "continue")];
+        assert!(matched_turns(&log.delivered(), &turns).is_empty());
+    }
+
+    #[test]
+    fn a_failed_write_never_expires_a_span_a_restore_after_a_clock_rollback_needs() {
+        let mut log = log_with_a_forgotten_continue();
+        // A prompt past the span's end whose write fails.
+        let expiry = 1_000 + MAX_DELIVERY_MS + CLOCK_SLACK_MS + 1;
+        drop(log.admit("unrelated", expiry, TurnOrigin::Mine).unwrap());
+        log.prune();
+        let (prompts, forgotten) = log.saved();
+        assert_eq!(forgotten.len(), 1, "only a delivery expires a span");
+        // Restored after the clock stepped back six seconds; the owner sends
+        // the script's text.
+        let mut log = BrokeredPromptLog::restored(prompts, forgotten);
+        log.admit("continue", expiry - 6_000, TurnOrigin::Mine)
+            .unwrap()
+            .delivered();
         let turns = [turn("script", 1_000 + MAX_DELIVERY_MS - 1_000, "continue")];
         assert!(matched_turns(&log.delivered(), &turns).is_empty());
     }
