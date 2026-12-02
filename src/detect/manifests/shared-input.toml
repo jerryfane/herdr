@@ -20,7 +20,16 @@ id = "shared_enter_escape_footer"
 priority = 100
 region = "bottom_non_empty_lines(5)"
 kind = "unknown"
-all = [
-  { line_regex = ['(?i)\benter\b.+$'] },
-  { line_regex = ['(?i)\besc(?:ape)?\s+to\s+cancel\b'] },
+any = [
+  # Same-line Enter + Esc key-hint footer separated by footer delimiters
+  # (e.g. "Enter = accept · Esc: cancel", "Return to confirm · Esc to cancel",
+  # "↵ to confirm · Esc to cancel", "Enter to save changes · Esc to cancel"),
+  # rejecting prose clauses like "When prompted, press Return to continue or Esc to cancel".
+  { line_regex = ['(?i)^[ \t]*(?:[^❯>›\x{2800}-\x{28FF}\s][^;.,\n]*?[·•|][ \t]*)?(?:press[ \t]+)?(?:enter|return|↵|⏎)(?:[ \t]+to[ \t]+[a-z]+(?:[ \t]+[a-z]+){0,2}|[ \t]*[=:][ \t]*[a-z]+(?:[ \t]+[a-z]+){0,2}|[ \t]+(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle)(?:[ \t]+[a-z]+){0,2})(?:[ \t]*[·•|][ \t]*[^·•|;.,\n]{1,32})*[ \t]*(?:[·•|]|[ \t]{2,})[ \t]*esc(?:ape)?(?:[ \t]+to[ \t]+cancel|[ \t]*[=:][ \t]*cancel|[ \t]+cancel)(?:[ \t]*$|[ \t]*[·•|][ \t]*\S)'] },
+  { line_regex = ['(?i)^[ \t]*(?:press[ \t]+)?(?:enter|return|↵|⏎)(?:[ \t]+to[ \t]+[a-z]+(?:[ \t]+[a-z]+){0,2}|[ \t]*[=:][ \t]*[a-z]+(?:[ \t]+[a-z]+){0,2}|[ \t]+(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle)(?:[ \t]+[a-z]+){0,2})[ \t]+or[ \t]+esc(?:ape)?(?:[ \t]+to[ \t]+cancel|[ \t]*[=:][ \t]*cancel|[ \t]+cancel)[ \t]*$'] },
+  { line_regex = ['(?i)^[ \t]*(?:[^❯>›\x{2800}-\x{28FF}\s][^;.,\n]*?[·•|][ \t]*)?esc(?:ape)?(?:[ \t]+to[ \t]+cancel|[ \t]*[=:][ \t]*cancel|[ \t]+cancel)(?:[ \t]*[·•|][ \t]*[^·•|;.,\n]{1,32})*[ \t]*(?:[·•|]|[ \t]{2,})[ \t]*(?:press[ \t]+)?(?:enter|return|↵|⏎)(?:[ \t]+to[ \t]+[a-z]+(?:[ \t]+[a-z]+){0,2}|[ \t]*[=:][ \t]*[a-z]+(?:[ \t]+[a-z]+){0,2}|[ \t]+(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle)(?:[ \t]+[a-z]+){0,2})(?:[ \t]*$|[ \t]*[·•|][ \t]*\S)'] },
+  # Adjacent split-row key-hint footer (e.g. "Press Enter to confirm selection\nEsc to cancel",
+  # "↑/↓ Navigate · enter Confirm\nEsc to cancel", "Enter Confirm\nEsc to cancel")
+  # with no intervening prompt box or unrelated rows.
+  { regex = ['(?im)^[ \t]*(?:[^❯>›\x{2800}-\x{28FF}\s][^;.,\n]*?[·•|][ \t]*)?(?:press[ \t]+)?(?:enter|return|↵|⏎)(?:[ \t]+to[ \t]+[a-z]+(?:[ \t]+[a-z]+){0,2}|[ \t]*[=:][ \t]*[a-z]+(?:[ \t]+[a-z]+){0,2}|[ \t]+(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle)(?:[ \t]+[a-z]+){0,2})(?:[ \t]*[·•|][ \t]*[^·•|;.,\n]{1,32})*[ \t]*\r?\n[ \t]*esc(?:ape)?(?:[ \t]+to[ \t]+cancel|[ \t]*[=:][ \t]*cancel|[ \t]+cancel)(?:[ \t]*$|[ \t]*[·•|][ \t]*\S)'] },
 ]

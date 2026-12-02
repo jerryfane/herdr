@@ -274,8 +274,28 @@ fn prompt_agent_with_effect_timeout(
         )
         .map(Some);
     }
+    let supports_submission_verification = prompted
+        .agent
+        .as_deref()
+        .or(before_prompt.agent.as_deref())
+        .and_then(crate::detect::parse_agent_label)
+        .is_none_or(crate::detect::manifest::submission_verification_supported);
+    if !supports_submission_verification {
+        // When the active manifest cannot observe the composer, return the
+        // honest PTY receipt immediately without polling across async races.
+        return agent_prompt_success(
+            request_id,
+            prompted,
+            crate::api::schema::AgentPromptDelivery::WrittenToPty,
+        )
+        .map(Some);
+    }
     let composer_attempt_id = prompted.composer.attempt_id.clone();
-    let prompt_state_change_seq = prompted.state_change_seq;
+    let prompt_started_working =
+        prompt_started_working || prompted.agent_status == crate::api::schema::AgentStatus::Working;
+    let prompt_state_change_seq = before_prompt
+        .state_change_seq
+        .max(prompted.state_change_seq);
     let until = agent_wait_statuses(wait.until);
     let cap_deadline =
         std::time::Instant::now() + std::time::Duration::from_millis(effect_timeout_cap_ms);
@@ -544,22 +564,6 @@ fn observe_prompt_effect(
                 )
                 .map(PromptEffectOutcome::Response)
                 .map(Some);
-            }
-            None if current.composer.evidence.region
-                == crate::api::schema::ComposerRegionEvidence::Unavailable
-                && current
-                    .agent
-                    .as_deref()
-                    .or(before_prompt.agent.as_deref())
-                    .and_then(crate::detect::parse_agent_label)
-                    .is_some_and(|agent| {
-                        !crate::detect::manifest::submission_verification_supported(agent)
-                    }) =>
-            {
-                // When the active manifest cannot observe the composer, waiting
-                // cannot verify submission reliably without guessing across
-                // asynchronous PTY/hook races; return the honest PTY receipt.
-                return Ok(Some(PromptEffectOutcome::WrittenToPty(current)));
             }
             None => {}
         }
@@ -1854,8 +1858,35 @@ mod tests {
     }
 
     #[test]
+    fn prompt_agent_does_not_attribute_done_when_receipt_already_working() {
+        // Preflight saw Claude Idle(10), but the prompt receipt already saw
+        // Working(11) from an in-flight turn. When that turn completes to
+        // Done(12) with no composer evidence, it must NOT verify our prompt or
+        // satisfy --until done.
+        let response = run_prompt_harness(
+            "receipt-already-working",
+            "follow-up prompt",
+            crate::api::schema::AgentStatus::Done,
+            0,
+            PromptHarness {
+                agents: VecDeque::from([
+                    test_agent(crate::api::schema::AgentStatus::Idle, 10),
+                    test_agent(crate::api::schema::AgentStatus::Done, 12),
+                ]),
+                prompted: test_agent(crate::api::schema::AgentStatus::Working, 11),
+                prompt_error: None,
+            },
+        );
+
+        assert_eq!(
+            response["result"]["delivery"], "written_to_pty",
+            "existing turn finishing after a Working receipt must not confirm submission: {response}"
+        );
+    }
+
+    #[test]
     fn stalled_agent_get_probe_is_bounded_by_caller_deadline() {
-        // Warm the bundled manifest cache before starting the 150ms timer so
+        // Warm the bundled manifest cache before starting the timer so
         // debug-build regex compilation does not distort the deadline check.
         assert!(
             crate::detect::manifest::submission_verification_supported(
@@ -1883,9 +1914,9 @@ mod tests {
                             ));
                         } else {
                             stalled_probe_seen_ref.store(true, Ordering::SeqCst);
-                            // Stall past the caller's 150ms deadline, then reply with a
-                            // post-deadline Working transition.
-                            std::thread::sleep(std::time::Duration::from_millis(600));
+                            // Stall well past the caller's 300ms deadline, then reply
+                            // with a post-deadline Working transition.
+                            std::thread::sleep(std::time::Duration::from_millis(900));
                             let _ = message.respond_to.send(success_agent_response(
                                 id,
                                 working.clone(),
@@ -1915,7 +1946,7 @@ mod tests {
                 text: "slow probe".into(),
                 wait: Some(crate::api::schema::AgentPromptWaitOptions {
                     until: vec![crate::api::schema::AgentStatus::Working],
-                    timeout_ms: Some(150),
+                    timeout_ms: Some(300),
                     submission_deadline: None,
                 }),
             },
@@ -1944,8 +1975,8 @@ mod tests {
             "post-deadline transition must not confirm submission: {response}"
         );
         assert!(
-            elapsed < std::time::Duration::from_millis(450),
-            "stalled agent_get probe overran caller timeout_ms=150 (took {elapsed:?})"
+            elapsed < std::time::Duration::from_millis(750),
+            "stalled agent_get probe overran caller timeout_ms=300 (took {elapsed:?})"
         );
     }
 

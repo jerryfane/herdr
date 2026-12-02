@@ -1163,6 +1163,70 @@ fn antigravity_manifest_detects_background_tasks_without_prompt_false_positives(
 }
 
 #[test]
+fn shared_enter_escape_footer_rejects_prose_and_working_footers() {
+    for screen in [
+        "⠋ Fixing paste→Enter delay in src/app/api/agents.rs\n────────────────────────────────────────────────────\n> \n────────────────────────────────────────────────────\nesc to cancel                 Gemini 4 Neon · high",
+        "Checking whether Enter was sent to the PTY\n────────────────────────────────────────────────────\n> \n────────────────────────────────────────────────────\nesc to cancel                 Gemini 4 Neon · high",
+        "⠋ Reviewing \"Press Enter to continue after setup\" in README.md\n────────────────────────────────────────────────────\n> \n────────────────────────────────────────────────────\nesc to cancel                 Gemini 4 Neon · high",
+        "⠋ Working on prompt\n────────────────────────────────────────────────────\n> press enter to continue\n────────────────────────────────────────────────────\nesc to cancel                 Gemini 4 Neon · high",
+        "README: enter the project path; press Esc to cancel the installer.\n────────────────────────────────────────────────────\n> \n────────────────────────────────────────────────────\nesc to cancel                 Gemini 4 Neon · high",
+    ] {
+        let explain = explain(Agent::Antigravity, screen);
+        assert_eq!(explain.state, AgentState::Working, "screen: {screen}");
+        assert!(
+            !explain.input_pending,
+            "working screen falsely tripped {:?}: {screen}",
+            explain.matched_input_rule
+        );
+    }
+
+    for prose in [
+        "README: enter the project path; press Esc to cancel the installer.\n",
+        "When prompted, press Return to continue or Esc to cancel\n",
+        "When prompted, press Return to continue or Esc to cancel.\n",
+        "Press Enter to continue\nEsc to cancel the installer.\n",
+    ] {
+        let result = explain(Agent::Antigravity, prose);
+        assert!(
+            !result.input_pending,
+            "prose must not trip {:?}: {prose}",
+            result.matched_input_rule
+        );
+    }
+}
+
+#[test]
+fn shared_enter_escape_footer_matches_key_aliases_multiword_and_split_footers() {
+    for screen in [
+        "Apply this change?\nEnter = accept · Esc to cancel\n",
+        "Apply this change?\nEnter = accept · Esc: cancel\n",
+        "Apply this change?\nReturn to confirm · Esc to cancel\n",
+        "Apply this change?\n↵ to confirm · Esc to cancel\n",
+        "Apply this change?\nEnter to save changes · Esc to cancel\n",
+        "Apply this change?\nPress Enter to confirm or Esc to cancel\n",
+        "Apply this change?\nEsc to cancel · Enter to confirm\n",
+        "Confirm action?\nPress Enter to confirm selection\nEsc to cancel\n",
+        "Confirm action?\n↑/↓ Navigate · enter Confirm\nEsc to cancel\n",
+        "Confirm action?\nEnter Confirm\nEsc to cancel\n",
+    ] {
+        let dialog = explain(Agent::Antigravity, screen);
+        assert!(
+            dialog.input_pending,
+            "modal footer must be input_pending: {screen}"
+        );
+        assert_eq!(
+            dialog.matched_input_rule.as_ref().map(|rule| (
+                rule.id.as_str(),
+                rule.shared,
+                rule.kind
+            )),
+            Some(("shared_enter_escape_footer", true, InputPromptKind::Unknown)),
+            "screen: {screen}"
+        );
+    }
+}
+
+#[test]
 fn manifest_validation_rejects_unknown_fields_empty_rules_invalid_regions_and_regexes() {
     assert!(parse_manifest(
         r#"
