@@ -535,8 +535,9 @@ fn observe_prompt_effect(
                 .map(PromptEffectOutcome::Response)
                 .map(Some);
             }
-            None if current.composer.evidence.region
-                == crate::api::schema::ComposerRegionEvidence::Unavailable
+            None if initially_working
+                && current.composer.evidence.region
+                    == crate::api::schema::ComposerRegionEvidence::Unavailable
                 && current
                     .agent
                     .as_deref()
@@ -546,9 +547,11 @@ fn observe_prompt_effect(
                         !crate::detect::manifest::submission_verification_supported(agent)
                     }) =>
             {
-                // The active manifest expressly cannot observe the composer.
-                // Submission proof above still wins, but waiting for an
-                // instrument we do not have cannot improve this receipt.
+                // When the agent was already working, lifecycle transitions cannot
+                // attribute this prompt, and the active manifest expressly cannot
+                // observe the composer. Waiting for an instrument we do not have
+                // cannot improve this receipt. When `!initially_working`, keep
+                // polling so a `state_change_seq` advance confirms submission.
                 return Ok(Some(PromptEffectOutcome::WrittenToPty(current)));
             }
             None => {}
@@ -1666,6 +1669,117 @@ mod tests {
 
         assert_eq!(response["result"]["type"], "agent_prompted");
         assert_eq!(response["result"]["delivery"], "written_to_pty");
+    }
+
+    #[test]
+    fn prompt_agent_polls_lifecycle_for_non_claude_agent_when_initially_idle() {
+        let codex = |status, seq| {
+            let mut agent = test_agent(status, seq);
+            agent.agent = Some("codex".into());
+            agent
+        };
+        let initial = codex(crate::api::schema::AgentStatus::Idle, 10);
+        assert_eq!(
+            initial.composer.evidence.region,
+            crate::api::schema::ComposerRegionEvidence::Unavailable,
+            "fixture must have no composer observation"
+        );
+        assert!(
+            !crate::detect::manifest::submission_verification_supported(
+                crate::detect::Agent::Codex
+            ),
+            "codex must not claim composer verification"
+        );
+        let response = run_prompt_harness(
+            "non-claude-idle-submitted",
+            "review the diff",
+            crate::api::schema::AgentStatus::Working,
+            2_000,
+            PromptHarness {
+                agents: VecDeque::from([
+                    initial.clone(),
+                    codex(crate::api::schema::AgentStatus::Working, 11),
+                ]),
+                prompted: initial,
+                prompt_error: None,
+            },
+        );
+
+        assert_eq!(
+            response["result"]["type"], "agent_prompted",
+            "response: {response}"
+        );
+        assert_eq!(
+            response["result"]["delivery"], "submitted",
+            "non-Claude idle agent should poll for lifecycle transition: {response}"
+        );
+    }
+
+    #[test]
+    fn prompt_agent_short_circuits_non_claude_agent_when_initially_working() {
+        let codex = |status, seq| {
+            let mut agent = test_agent(status, seq);
+            agent.agent = Some("codex".into());
+            agent
+        };
+        let working = codex(crate::api::schema::AgentStatus::Working, 10);
+        let agent_get_calls = Arc::new(AtomicU64::new(0));
+        let calls_ref = Arc::clone(&agent_get_calls);
+        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+        let responder = std::thread::spawn(move || {
+            while let Some(message) = api_rx.blocking_recv() {
+                let id = message.request.id;
+                let response = match message.request.method {
+                    Method::AgentGet(_) => {
+                        calls_ref.fetch_add(1, Ordering::SeqCst);
+                        success_agent_response(id, working.clone(), false)
+                    }
+                    Method::AgentPrompt(_) => success_agent_response(id, working.clone(), true),
+                    other => panic!("unexpected prompt observation request: {other:?}"),
+                };
+                message
+                    .respond_to
+                    .send(response)
+                    .expect("prompt observer still receiving");
+            }
+        });
+        let (client, _server, path) = local_stream_pair();
+        let mut client = ApiStream::Local(client);
+        let response = prompt_agent_with_effect_timeout(
+            "non-claude-working-short-circuit".into(),
+            crate::api::schema::AgentPromptParams {
+                input_source: None,
+                guest_prompt: None,
+                target: "reviewer".into(),
+                text: "follow-up prompt".into(),
+                wait: Some(crate::api::schema::AgentPromptWaitOptions {
+                    until: vec![crate::api::schema::AgentStatus::Working],
+                    timeout_ms: Some(10_000),
+                    submission_deadline: None,
+                }),
+            },
+            &mut client,
+            &api_tx,
+            &EventHub::default(),
+            &Arc::new(AtomicBool::new(true)),
+            2_000,
+        )
+        .expect("prompt wait succeeds")
+        .expect("connection remains active");
+        drop(api_tx);
+        responder.join().expect("prompt responder joins");
+        drop(client);
+        let _ = std::fs::remove_file(path);
+        let response: serde_json::Value =
+            serde_json::from_str(&response).expect("decode prompt response");
+
+        assert_eq!(response["result"]["type"], "agent_prompted");
+        assert_eq!(response["result"]["delivery"], "written_to_pty");
+        assert_eq!(
+            agent_get_calls.load(Ordering::SeqCst),
+            1,
+            "only before_prompt should call agent_get; observe_prompt_effect must short-circuit without polling"
+        );
     }
 
     #[test]

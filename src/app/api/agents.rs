@@ -12,6 +12,25 @@ use crate::app::App;
 use super::responses::{encode_error, encode_error_body, encode_success};
 
 const AGENT_PROMPT_SUBMIT_DELAY: Duration = Duration::from_millis(300);
+const AGENT_PROMPT_SUBMIT_DELAY_MAX: Duration = Duration::from_millis(800);
+const AGENT_PROMPT_SUBMIT_DELAY_STEP: Duration = Duration::from_millis(50);
+const AGENT_PROMPT_SUBMIT_DELAY_BYTE_STEP: usize = 512;
+const AGENT_PROMPT_SUBMIT_DELAY_MULTILINE_THRESHOLD: usize = 3;
+
+/// Scales the paste-to-Enter submit delay gently for larger or multiline
+/// prompts while preserving the 300ms baseline for short single-line prompts.
+fn agent_prompt_submit_delay(text: &str) -> Duration {
+    let byte_steps = (text.len() / AGENT_PROMPT_SUBMIT_DELAY_BYTE_STEP) as u32;
+    let line_count = text.lines().count();
+    let line_steps = line_count
+        .saturating_sub(AGENT_PROMPT_SUBMIT_DELAY_MULTILINE_THRESHOLD)
+        .div_ceil(4) as u32;
+    let extra_steps = byte_steps.max(line_steps);
+    let delay = AGENT_PROMPT_SUBMIT_DELAY
+        .saturating_add(AGENT_PROMPT_SUBMIT_DELAY_STEP.saturating_mul(extra_steps));
+    delay.min(AGENT_PROMPT_SUBMIT_DELAY_MAX)
+}
+
 /// How long an armed `when_idle` Topics switch waits after the agent's idle
 /// transition before it may relaunch: well past [`AGENT_PROMPT_SUBMIT_DELAY`], so
 /// input arriving around a stale idle report moves the pane's input mark (or the
@@ -26,13 +45,13 @@ fn input_kind_suffix(kind: Option<crate::detect::InputPromptKind>) -> &'static s
     }
 }
 
-// Codex's Windows input reader does not surface bracketed paste. It detects the prompt as a
-// "paste burst" and, while that burst is buffered, rewrites a following Enter into a newline
-// instead of submitting. The burst only flushes after an idle timeout, so any size-based delay is
-// a timing guess that fails when ConPTY delivery lags it. Codex flushes a buffered burst
-// synchronously when it receives a non-character key, so appending one after the paste gives the
-// submission a deterministic paste boundary regardless of prompt size or delivery speed.
-#[cfg(windows)]
+// When Codex does not surface bracketed paste (always on Windows ConPTY, and on
+// Unix whenever DECSET 2004 is not enabled), it detects rapid input as a "paste
+// burst" and rewrites a following Enter into a newline while that burst is
+// buffered. The burst only flushes after an idle timeout, so any size-based
+// delay is a timing guess when PTY delivery lags it. Codex flushes a buffered
+// burst synchronously when it receives a non-character key, so appending one
+// after the paste gives the submission a deterministic paste boundary.
 fn append_codex_paste_boundary(runtime: &crate::terminal::TerminalRuntime, text: &mut Vec<u8>) {
     let keys = match crate::app::api_helpers::encode_api_keys(runtime, &["right".to_string()]) {
         Ok(keys) => keys,
@@ -43,6 +62,32 @@ fn append_codex_paste_boundary(runtime: &crate::terminal::TerminalRuntime, text:
     };
     if let Some(key) = keys.into_iter().find(|bytes| !bytes.is_empty()) {
         text.extend_from_slice(&key);
+    }
+}
+
+fn encode_prompt_completion_response(
+    id: String,
+    agent: crate::api::schema::AgentInfo,
+    result: Result<std::io::Result<()>, std::sync::mpsc::RecvError>,
+) -> String {
+    match result {
+        Ok(Ok(())) => encode_success(
+            id,
+            ResponseResult::AgentPrompted {
+                agent,
+                delivery: Some(AgentPromptDelivery::WrittenToPty),
+            },
+        ),
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::TimedOut => {
+            encode_error(id, "timeout", err.to_string())
+        }
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::Interrupted => encode_error(
+            id,
+            "agent_prompt_unsubmitted",
+            format!("prompt text was written to the terminal, but Enter was not sent: {err}"),
+        ),
+        Ok(Err(err)) => encode_error(id, "agent_prompt_failed", err.to_string()),
+        Err(_) => encode_error(id, "agent_prompt_failed", "pty actor closed"),
     }
 }
 
@@ -460,20 +505,7 @@ impl App {
                     tracing::debug!("app event channel closed before a prompt log entry settled");
                 }
             }
-            let response = match result {
-                Ok(Ok(())) => encode_success(
-                    id,
-                    ResponseResult::AgentPrompted {
-                        agent,
-                        delivery: Some(AgentPromptDelivery::WrittenToPty),
-                    },
-                ),
-                Ok(Err(err)) if err.kind() == std::io::ErrorKind::TimedOut => {
-                    encode_error(id, "timeout", err.to_string())
-                }
-                Ok(Err(err)) => encode_error(id, "agent_prompt_failed", err.to_string()),
-                Err(_) => encode_error(id, "agent_prompt_failed", "pty actor closed"),
-            };
+            let response = encode_prompt_completion_response(id, agent, result);
             let _ = waiter_respond_to.send(response);
         });
         if let Err(err) = spawned {
@@ -1334,8 +1366,11 @@ impl App {
             .and_then(|wait| wait.submission_deadline);
         #[cfg(not(windows))]
         let submit_deadline = None;
-        if expected_agent == crate::detect::Agent::GithubCopilot {
-            // Copilot ignores synthetic Enter after focus loss until it receives focus gained.
+        if expected_agent == crate::detect::Agent::GithubCopilot
+            || runtime.focus_reporting_enabled()
+        {
+            // Copilot ignores synthetic Enter after focus loss until it receives focus gained,
+            // and any TUI that opted into DECSET 1004 focus reporting expects FocusIn before input.
             let focus = match crate::ghostty::encode_focus(crate::ghostty::FocusEvent::Gained) {
                 Ok(focus) => focus,
                 Err(err) => {
@@ -1352,14 +1387,16 @@ impl App {
         let expected_group = super::super::agents::capture_occupant_group(runtime);
         let (text, enter) =
             crate::app::api_helpers::encode_api_submission_parts(runtime, &params.text);
-        #[cfg(windows)]
-        let text = if expected_agent == crate::detect::Agent::Codex {
+        let text = if expected_agent == crate::detect::Agent::Codex
+            && (cfg!(windows) || !runtime.bracketed_paste_enabled())
+        {
             let mut text = text;
             append_codex_paste_boundary(runtime, &mut text);
             text
         } else {
             text
         };
+        let submit_delay = agent_prompt_submit_delay(&params.text);
         let composer_baseline = runtime.detection_content_seq();
         let submit_watch = std::sync::Arc::new(crate::terminal::PromptSubmitWatch::default());
         let guard = crate::pty::actor::SubmissionGuard {
@@ -1374,7 +1411,7 @@ impl App {
             .queue_user_input_submission_guarded(
                 Bytes::from(text),
                 Bytes::from(enter),
-                AGENT_PROMPT_SUBMIT_DELAY,
+                submit_delay,
                 submit_deadline,
                 Some(guard),
             )
@@ -3263,6 +3300,175 @@ mod tests {
             Bytes::from_static(b"\x1b[200~A != B\x1b[201~")
         );
         assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\r"));
+    }
+
+    #[tokio::test]
+    async fn agent_prompt_sends_focus_gained_when_focus_reporting_enabled() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_detected_state(Some(Agent::Antigravity), AgentState::Idle);
+        let (runtime, mut rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+                80, 24, 0, b"", 3,
+            );
+        runtime.test_process_pty_bytes(b"\x1b[?1004h\x1b[?2004h");
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        let response = run_deferred_agent_prompt(
+            &mut app,
+            "req",
+            AgentPromptParams {
+                input_source: None,
+                guest_prompt: None,
+                target: "reviewer".into(),
+                text: "hello".into(),
+                wait: None,
+            },
+        );
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert!(matches!(
+            success.result,
+            ResponseResult::AgentPrompted { .. }
+        ));
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\x1b[I"));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Bytes::from_static(b"\x1b[200~hello\x1b[201~")
+        );
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\r"));
+    }
+
+    #[test]
+    fn agent_prompt_submit_delay_scales_with_size_and_lines() {
+        assert_eq!(
+            agent_prompt_submit_delay("short prompt"),
+            AGENT_PROMPT_SUBMIT_DELAY
+        );
+        assert_eq!(
+            agent_prompt_submit_delay("one\ntwo\nthree"),
+            AGENT_PROMPT_SUBMIT_DELAY
+        );
+        assert_eq!(
+            agent_prompt_submit_delay("one\ntwo\nthree\nfour"),
+            Duration::from_millis(350)
+        );
+        assert_eq!(
+            agent_prompt_submit_delay(&"a".repeat(512)),
+            Duration::from_millis(350)
+        );
+        assert_eq!(
+            agent_prompt_submit_delay(&"a".repeat(1024)),
+            Duration::from_millis(400)
+        );
+        assert_eq!(
+            agent_prompt_submit_delay(&"a".repeat(10_000)),
+            AGENT_PROMPT_SUBMIT_DELAY_MAX
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_prompt_flushes_paste_burst_without_bracketed_paste() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_detected_state(Some(Agent::Codex), AgentState::Idle);
+        let (runtime, mut rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+                80, 24, 0, b"", 4,
+            );
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        let response = run_deferred_agent_prompt(
+            &mut app,
+            "req-raw-codex",
+            AgentPromptParams {
+                target: "reviewer".into(),
+                text: "A != B".into(),
+                wait: None,
+                input_source: None,
+                guest_prompt: None,
+            },
+        );
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert!(matches!(
+            success.result,
+            ResponseResult::AgentPrompted { .. }
+        ));
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"A != B\x1b[C"));
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\r"));
+
+        #[cfg(not(windows))]
+        {
+            app.lookup_runtime_sender(0, pane_id)
+                .unwrap()
+                .test_process_pty_bytes(b"\x1b[?2004h");
+            let response = run_deferred_agent_prompt(
+                &mut app,
+                "req-bracketed-codex",
+                AgentPromptParams {
+                    target: "reviewer".into(),
+                    text: "A != B".into(),
+                    wait: None,
+                    input_source: None,
+                    guest_prompt: None,
+                },
+            );
+            let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+            assert!(matches!(
+                success.result,
+                ResponseResult::AgentPrompted { .. }
+            ));
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                Bytes::from_static(b"\x1b[200~A != B\x1b[201~")
+            );
+            assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\r"));
+        }
+    }
+
+    #[test]
+    fn withheld_enter_after_text_write_returns_agent_prompt_unsubmitted() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_detected_state(Some(Agent::Claude), AgentState::Idle);
+        let agent = app.agent_info(0, pane_id).expect("agent info");
+
+        let withheld = encode_prompt_completion_response(
+            "req-withheld".into(),
+            agent.clone(),
+            Ok(Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "pane occupant changed before prompt submission",
+            ))),
+        );
+        let withheld: crate::api::schema::ErrorResponse = serde_json::from_str(&withheld).unwrap();
+        assert_eq!(withheld.error.code, "agent_prompt_unsubmitted");
+        assert!(withheld.error.message.contains("Enter was not sent"));
+
+        let unwritten = encode_prompt_completion_response(
+            "req-unwritten".into(),
+            agent,
+            Ok(Err(crate::pty::actor::submission_text_unwritten(
+                &std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pty closed"),
+            ))),
+        );
+        let unwritten: crate::api::schema::ErrorResponse =
+            serde_json::from_str(&unwritten).unwrap();
+        assert_eq!(unwritten.error.code, "agent_prompt_failed");
     }
 
     #[tokio::test]

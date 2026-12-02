@@ -635,6 +635,7 @@ impl App {
                     && composer.evidence.provenance
                         == crate::api::schema::ComposerProvenance::AgentPrompt
                 {
+                    composer.state = crate::api::schema::ComposerState::Unknown;
                     composer.evidence.provenance = crate::api::schema::ComposerProvenance::None;
                     composer.attempt_id = None;
                     composer.author = None;
