@@ -330,9 +330,12 @@ pub enum TranscriptEntry {
         author: TranscriptAuthor,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         author_name: Option<String>,
-        /// `other` when herdr brokered this prompt for someone other than the
-        /// owner (a script, the CLI, gitmoot, another agent or a guest);
-        /// omitted for the owner's turns and when unknown.
+        /// `mine` when herdr brokered this prompt for the owner's app
+        /// (`agent.prompt` with `"input_source": "app"`; servers advertising
+        /// `capabilities.transcript_owner_origin` only). `other` when it
+        /// brokered it for someone else (a script, the CLI, gitmoot, another
+        /// agent or a guest). Omitted when unknown, and on older servers also
+        /// for the owner's turns.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin: Option<crate::terminal::TurnOrigin>,
     },

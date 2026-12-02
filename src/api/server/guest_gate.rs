@@ -3176,7 +3176,10 @@ pub(super) mod tests {
         assert_eq!(code(&lines), "<success>", "{lines:?}");
         assert_eq!(
             harness.granted_turn_origin(),
-            (Some(crate::terminal::TurnOrigin::Other), 1)
+            (
+                Some(crate::terminal::TurnOrigin::Other),
+                vec![crate::terminal::TurnOrigin::Other]
+            )
         );
     }
 
@@ -4904,16 +4907,20 @@ pub(super) mod tests {
                     .attached_terminal_id
                     .clone();
                 let terminal = &app.state.terminals[&terminal_id];
-                let _ = tx.send((
-                    terminal.turn_origin,
-                    terminal.other_prompts.delivered().len(),
-                ));
+                let marks: Vec<_> = terminal
+                    .brokered_prompts
+                    .delivered()
+                    .iter()
+                    .map(|prompt| prompt.origin)
+                    .collect();
+                let _ = tx.send((terminal.turn_origin, marks));
             }))
             .unwrap();
-        let (origin, other_prompts) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (origin, marks) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(origin, Some(crate::terminal::TurnOrigin::Other));
         assert_eq!(
-            other_prompts, 1,
+            marks,
+            [crate::terminal::TurnOrigin::Other],
             "a guest prompt is remembered as not the owner's"
         );
     }

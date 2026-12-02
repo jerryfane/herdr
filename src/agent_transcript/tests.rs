@@ -199,7 +199,7 @@ impl Fixture {
 
 fn request(before: Option<&str>, after: Option<&str>, limit: Option<u32>) -> PageRequest {
     PageRequest {
-        other_prompts: Vec::new(),
+        brokered_prompts: Vec::new(),
         before: before.map(str::to_owned),
         after: after.map(str::to_owned),
         limit,
@@ -1265,7 +1265,7 @@ fn max_bytes_is_ignored_on_after_pages_and_large_budgets_change_nothing() {
 }
 
 /// Walks a session back by `max_bytes` pages, oldest entry first.
-fn walk_budget_pages(session: &Fixture, max_bytes: u32, others: &[OtherPrompt]) -> Vec<Page> {
+fn walk_budget_pages(session: &Fixture, max_bytes: u32, others: &[BrokeredPrompt]) -> Vec<Page> {
     let mut pages = Vec::new();
     let mut before = None;
     loop {
@@ -1274,7 +1274,7 @@ fn walk_budget_pages(session: &Fixture, max_bytes: u32, others: &[OtherPrompt]) 
             &PageRequest {
                 before,
                 max_bytes: Some(max_bytes),
-                other_prompts: others.to_vec(),
+                brokered_prompts: others.to_vec(),
                 ..PageRequest::default()
             },
         )
@@ -1301,8 +1301,8 @@ fn max_bytes_budgets_the_final_array_with_origins_and_delimiters() {
     session.user("second automation prompt");
     session.user("an owner prompt");
     let others = vec![
-        OtherPrompt::new("first automation prompt", first_at),
-        OtherPrompt::new("second automation prompt", second_at),
+        other_prompt("first automation prompt", first_at),
+        other_prompt("second automation prompt", second_at),
     ];
     for prompts in [Vec::new(), others] {
         for max_bytes in 2..400 {
@@ -3229,6 +3229,74 @@ fn user_origins(page: &Page) -> Vec<(String, Option<crate::terminal::TurnOrigin>
         .collect()
 }
 
+fn other_prompt(text: &str, submitted_unix_ms: u64) -> BrokeredPrompt {
+    BrokeredPrompt::new(text, submitted_unix_ms, crate::terminal::TurnOrigin::Other)
+}
+
+#[test]
+fn owner_app_prompts_mark_their_user_turns_mine() {
+    use crate::terminal::TurnOrigin;
+
+    let mut session = Fixture::new("origin-mine");
+    let app_at = session.ms(session.next + 1);
+    session.user("fix the build");
+    session.assistant(vec![text("fixed")], "stop");
+    let cli_at = session.ms(session.next + 1);
+    session.user("fix the build");
+    session.assistant(vec![text("already fixed")], "stop");
+    // A guest's prompt reaches herdr without `input_source`.
+    let guest_at = session.ms(session.next + 1);
+    session.user("summarise the logs");
+    session.assistant(vec![text("clean")], "stop");
+    session.user("typed in the pane");
+    session.assistant(vec![text("ok")], "stop");
+    let late_ms = session.ms(session.next + 1);
+    session.user("queued too long");
+    let prompts = vec![
+        // Queued past the delivery window: its turn stays unknown.
+        BrokeredPrompt::new(
+            "queued too long",
+            late_ms - 10 * 60 * 1_000 - 1,
+            TurnOrigin::Mine,
+        ),
+        BrokeredPrompt::new("fix the build", app_at, TurnOrigin::Mine),
+        other_prompt("fix the build", cli_at),
+        other_prompt("summarise the logs", guest_at),
+    ];
+
+    let page = read_page(
+        &session.path,
+        &PageRequest {
+            brokered_prompts: prompts,
+            ..PageRequest::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        user_origins(&page),
+        vec![
+            ("fix the build".into(), Some(TurnOrigin::Mine)),
+            ("fix the build".into(), Some(TurnOrigin::Other)),
+            ("summarise the logs".into(), Some(TurnOrigin::Other)),
+            ("typed in the pane".into(), None),
+            ("queued too long".into(), None),
+        ]
+    );
+    let wire = serde_json::to_value(&page.entries).unwrap();
+    let users: Vec<_> = wire
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["kind"] == "user")
+        .collect();
+    assert_eq!(users[0]["origin"], "mine");
+    assert_eq!(users[1]["origin"], "other");
+    assert!(
+        users[3].get("origin").is_none(),
+        "unknown turns omit origin"
+    );
+}
+
 #[test]
 fn brokered_non_owner_prompts_mark_their_user_turns_in_order() {
     use crate::terminal::TurnOrigin;
@@ -3246,12 +3314,12 @@ fn brokered_non_owner_prompts_mark_their_user_turns_in_order() {
     session.user("check the logs");
     session.assistant(vec![text("clean")], "stop");
     session.user("review PR 12");
-    let prompts = vec![OtherPrompt::new("review PR 12\r\n", brokered_at)];
+    let prompts = vec![other_prompt("review PR 12\r\n", brokered_at)];
 
     let page = read_page(
         &session.path,
         &PageRequest {
-            other_prompts: prompts.clone(),
+            brokered_prompts: prompts.clone(),
             ..PageRequest::default()
         },
     )
@@ -3280,7 +3348,7 @@ fn brokered_non_owner_prompts_mark_their_user_turns_in_order() {
         &session.path,
         &PageRequest {
             limit: Some(1),
-            other_prompts: prompts,
+            brokered_prompts: prompts,
             ..PageRequest::default()
         },
     )
@@ -3311,9 +3379,9 @@ fn every_user_entry_marked_after_it_was_sent_is_resent_on_the_next_after_page() 
     session.assistant(vec![text("ok")], "stop");
     let second_at = session.ms(session.next + 1);
     session.user("second automation");
-    let request = |after: Option<&str>, prompts: Vec<OtherPrompt>| PageRequest {
+    let request = |after: Option<&str>, prompts: Vec<BrokeredPrompt>| PageRequest {
         after: after.map(str::to_owned),
-        other_prompts: prompts,
+        brokered_prompts: prompts,
         ..PageRequest::default()
     };
     let first = read_page(&session.path, &request(None, Vec::new())).unwrap();
@@ -3327,8 +3395,8 @@ fn every_user_entry_marked_after_it_was_sent_is_resent_on_the_next_after_page() 
 
     // Both are confirmed; the next `after` page re-sends both, same ids.
     let delivered = vec![
-        OtherPrompt::new("first automation", first_at),
-        OtherPrompt::new("second automation", second_at),
+        other_prompt("first automation", first_at),
+        other_prompt("second automation", second_at),
     ];
     session.assistant(vec![text("on it")], "stop");
     let next = read_page(
@@ -3372,10 +3440,10 @@ fn an_after_page_lists_its_resent_entries() {
         "toolUse",
     );
     let request =
-        |before: Option<&str>, after: Option<&str>, prompts: Vec<OtherPrompt>| PageRequest {
+        |before: Option<&str>, after: Option<&str>, prompts: Vec<BrokeredPrompt>| PageRequest {
             before: before.map(str::to_owned),
             after: after.map(str::to_owned),
-            other_prompts: prompts,
+            brokered_prompts: prompts,
             ..PageRequest::default()
         };
     let first = read_page(&session.path, &request(None, None, Vec::new())).unwrap();
@@ -3384,7 +3452,7 @@ fn an_after_page_lists_its_resent_entries() {
     session.result("c1", "bash", false, json!({}));
     let reply = session.assistant(vec![text("built")], "stop");
     let guest = session.user("guest prompt");
-    let delivered = vec![OtherPrompt::new("automation\r\n", automation_at)];
+    let delivered = vec![other_prompt("automation\r\n", automation_at)];
     let next = read_page(
         &session.path,
         &request(None, Some(&first.after), delivered.clone()),
@@ -3465,13 +3533,13 @@ fn an_after_page_resends_marked_entries_only_from_the_clients_window() {
     session.user("guest: held question");
     session.assistant(vec![text("held answer")], "stop");
     let request =
-        |after: Option<&str>, limit: Option<u32>, prompts: Vec<OtherPrompt>| PageRequest {
+        |after: Option<&str>, limit: Option<u32>, prompts: Vec<BrokeredPrompt>| PageRequest {
             after: after.map(str::to_owned),
             limit,
-            other_prompts: prompts,
+            brokered_prompts: prompts,
             ..PageRequest::default()
         };
-    let served = vec![OtherPrompt::new("guest: old question", old_at)];
+    let served = vec![other_prompt("guest: old question", old_at)];
     let first = read_page(&session.path, &request(None, Some(1), served)).unwrap();
     assert_eq!(
         user_origins(&first),
@@ -3482,9 +3550,9 @@ fn an_after_page_resends_marked_entries_only_from_the_clients_window() {
     session.user("guest: new question");
     session.assistant(vec![text("new answer")], "stop");
     let delivered = vec![
-        OtherPrompt::new("guest: old question", old_at),
-        OtherPrompt::new("guest: held question", held_at),
-        OtherPrompt::new("guest: new question", new_at),
+        other_prompt("guest: old question", old_at),
+        other_prompt("guest: held question", held_at),
+        other_prompt("guest: new question", new_at),
     ];
     let next = read_page(
         &session.path,
@@ -3503,7 +3571,7 @@ fn an_after_page_resends_marked_entries_only_from_the_clients_window() {
     let last_at = session.ms(session.next + 1);
     session.user("guest: last question");
     let mut all = delivered;
-    all.push(OtherPrompt::new("guest: last question", last_at));
+    all.push(other_prompt("guest: last question", last_at));
     let later = read_page(&session.path, &request(Some(&next.after), None, all)).unwrap();
     assert_eq!(
         user_origins(&later),
@@ -3554,15 +3622,15 @@ fn scrolled_history_receives_late_origin_updates() {
     assert_eq!(older.before, None, "the client now holds the whole session");
 
     let delivered = vec![
-        OtherPrompt::new("guest: first question", first_at),
-        OtherPrompt::new("guest: second question", second_at),
+        other_prompt("guest: first question", first_at),
+        other_prompt("guest: second question", second_at),
     ];
     let next = read_page(
         &session.path,
         &PageRequest {
             after: Some(newest.after.clone()),
             held_from: Some(older.before.clone().unwrap_or_default()),
-            other_prompts: delivered,
+            brokered_prompts: delivered,
             ..PageRequest::default()
         },
     )
@@ -3616,8 +3684,8 @@ fn a_widened_floor_replays_late_origins_of_newly_held_history() {
     assert_eq!(older.before, None);
 
     let delivered = vec![
-        OtherPrompt::new("guest 2: older question", older_at),
-        OtherPrompt::new("guest: newer question", newer_at),
+        other_prompt("guest 2: older question", older_at),
+        other_prompt("guest: newer question", newer_at),
     ];
     let poll = |after: &str, held_from: Option<String>| {
         read_page(
@@ -3625,7 +3693,7 @@ fn a_widened_floor_replays_late_origins_of_newly_held_history() {
             &PageRequest {
                 after: Some(after.to_owned()),
                 held_from,
-                other_prompts: delivered.clone(),
+                brokered_prompts: delivered.clone(),
                 ..PageRequest::default()
             },
         )
@@ -3655,12 +3723,12 @@ fn an_after_page_does_not_resend_an_unmarked_user_entry() {
     let first = session.newest();
     session.assistant(vec![text("on it")], "stop");
     // Delivered, but for different text: the user entry is not re-sent.
-    let prompts = vec![OtherPrompt::new("something else", session.ms(1))];
+    let prompts = vec![other_prompt("something else", session.ms(1))];
     let next = read_page(
         &session.path,
         &PageRequest {
             after: Some(first.after.clone()),
-            other_prompts: prompts,
+            brokered_prompts: prompts,
             ..PageRequest::default()
         },
     )

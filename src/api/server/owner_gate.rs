@@ -163,6 +163,7 @@ const CHAT_CAPABILITIES: &[&str] = &[
     "gram_thumbnails",
     "owner_browser_origin",
     "prompt_log",
+    "transcript_owner_origin",
 ];
 const TERMINAL_CAPABILITIES: &[&str] = &[
     "pane_input_stream",

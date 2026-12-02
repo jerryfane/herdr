@@ -233,4 +233,12 @@ pub struct ServerCapabilities {
     /// `prompt_log.changed` subscription event.
     #[serde(default)]
     pub prompt_log: bool,
+    /// `agent.transcript` marks a user turn `origin: "mine"` when herdr
+    /// brokered it for the owner's app (`agent.prompt` with
+    /// `"input_source": "app"`, as an owner browser's prompts are). Older
+    /// servers mark only `other` turns and omit `origin` on the owner's. On
+    /// either, an omitted `origin` means unknown, such as text typed into
+    /// the pane.
+    #[serde(default)]
+    pub transcript_owner_origin: bool,
 }

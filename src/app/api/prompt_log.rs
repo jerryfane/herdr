@@ -351,7 +351,7 @@ impl App {
 fn read_owner_prompts(source: &TranscriptSource, after_unix_ms: u64) -> Option<PromptLogTextPage> {
     let request = PageRequest {
         limit: Some(TEXT_LOOKUP_PAGE_ENTRIES),
-        other_prompts: source.other_prompts.clone(),
+        brokered_prompts: source.brokered_prompts.clone(),
         ..PageRequest::default()
     };
     let page = match source.read_page(&request) {
@@ -494,7 +494,7 @@ mod tests {
                     },
                     agent: "omp".into(),
                     pane_id: "p1".into(),
-                    other_prompts: Vec::new(),
+                    brokered_prompts: Vec::new(),
                 },
                 session_id: session_id.map(str::to_owned),
                 after_unix_ms,

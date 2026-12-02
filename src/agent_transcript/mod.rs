@@ -37,7 +37,11 @@ use normalize::{
 };
 #[cfg(test)]
 pub(crate) use origin::PENDING_PROMPT_LIMIT;
-pub(crate) use origin::{OtherPrompt, OtherPromptLog, PromptOutcome, TooManyPendingPrompts};
+pub(crate) use origin::{BrokeredPrompt, BrokeredPromptLog, PromptOutcome, TooManyPendingPrompts};
+
+/// A user turn a remembered prompt produced: its branch position, its id and
+/// who sent the prompt.
+type MarkedTurn = (usize, String, crate::terminal::TurnOrigin);
 
 #[cfg(test)]
 thread_local! {
@@ -67,9 +71,10 @@ pub(crate) struct PageRequest {
     /// Page this topic's own session file instead of the agent's; with
     /// `subagent`, that topic's subagent.
     pub(crate) topic: Option<String>,
-    /// The pane's remembered non-owner prompts, oldest first; their user
-    /// turns are marked `origin: "other"`. Ignored for subagent and topic pages.
-    pub(crate) other_prompts: Vec<OtherPrompt>,
+    /// The pane's remembered brokered prompts, oldest first; their user turns
+    /// are marked with their origin (`mine` or `other`). Ignored for subagent
+    /// and topic pages.
+    pub(crate) brokered_prompts: Vec<BrokeredPrompt>,
     /// With `after`: the `before` cursor of the oldest page the client holds,
     /// or `""` when it holds the session from its start. Origin marks that
     /// changed are re-sent from there instead of from the cursor's floor.
@@ -245,12 +250,12 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
     let limit = request.limit.unwrap_or(DEFAULT_TURNS).clamp(1, MAX_TURNS) as usize;
     let inbox = path;
     let topic_path;
-    let (path, other_prompts) = match request.topic.as_deref() {
+    let (path, brokered_prompts) = match request.topic.as_deref() {
         Some(id) => {
             topic_path = topics::topic_session(path, id).ok_or(TranscriptError::TopicNotFound)?;
             (topic_path.as_path(), &[][..])
         }
-        None => (path, request.other_prompts.as_slice()),
+        None => (path, request.brokered_prompts.as_slice()),
     };
     match request.subagent.as_deref() {
         Some(id) => {
@@ -268,7 +273,7 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
                 (Some(titles), None) => Relays::IntoInbox(titles),
             };
             match with_index_relaying(path, relays, |view| {
-                view.page(request, limit, other_prompts)
+                view.page(request, limit, brokered_prompts)
             }) {
                 Err(TranscriptError::Unavailable(error)) if not_written_yet(path, &error) => {
                     unwritten_page(path, request)
@@ -286,12 +291,13 @@ fn not_written_yet(path: &Path, error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::NotFound && path.parent().is_some_and(Path::is_dir)
 }
 
-/// Marks the user entries of other people's prompts (`others`) as theirs.
-fn mark_other_origins(entries: &mut [TranscriptEntry], others: &[(usize, String)]) {
+/// Marks the user entries brokered prompts produced (`marks`) with who sent
+/// them.
+fn mark_origins(entries: &mut [TranscriptEntry], marks: &[MarkedTurn]) {
     for entry in entries {
         if let TranscriptEntry::User { id, origin, .. } = entry {
-            if others.iter().any(|(_, other)| other == id) {
-                *origin = Some(crate::terminal::TurnOrigin::Other);
+            if let Some((_, _, marked)) = marks.iter().find(|(_, marked, _)| marked == id) {
+                *origin = Some(*marked);
             }
         }
     }
@@ -366,7 +372,7 @@ fn unwritten_page(path: &Path, request: &PageRequest) -> Result<Page, Transcript
     let after = Cursor::After {
         seen: 0,
         tip: None,
-        origins: Some(origin::fingerprint(&request.other_prompts)),
+        origins: Some(origin::fingerprint(&request.brokered_prompts)),
         floor: Some(0),
     }
     .encode(&session_id);
@@ -528,7 +534,7 @@ enum Cursor {
     After {
         seen: u32,
         tip: Option<(u32, String)>,
-        /// [`origin::fingerprint`] of the non-owner prompts the page was
+        /// [`origin::fingerprint`] of the brokered prompts the page was
         /// marked with; `None` in a cursor from before origins existed.
         origins: Option<u64>,
         /// The oldest record the client holds from the newest page it built
@@ -674,13 +680,14 @@ impl View<'_> {
         Ok(read_line(&mut file, self.index.record(record))?)
     }
 
-    /// Branch positions and ids of the user turns the remembered non-owner
-    /// prompts produced. Matching runs over the branch's user turns since the
-    /// oldest prompt, so every page sees the same marks whatever its window.
-    fn other_user_turns(
+    /// Branch positions, ids and origins of the user turns the remembered
+    /// brokered prompts produced. Matching runs over the branch's user turns
+    /// since the oldest prompt, so every page sees the same marks whatever its
+    /// window.
+    fn marked_user_turns(
         &self,
-        prompts: &[OtherPrompt],
-    ) -> Result<Vec<(usize, String)>, TranscriptError> {
+        prompts: &[BrokeredPrompt],
+    ) -> Result<Vec<MarkedTurn>, TranscriptError> {
         let Some(earliest_ms) = origin::earliest_turn_ms(prompts) else {
             return Ok(Vec::new());
         };
@@ -711,12 +718,14 @@ impl View<'_> {
         }
         positions.reverse();
         turns.reverse();
-        let matched = origin::matched_turns(prompts, &turns);
+        let mut matched = origin::matched_turns(prompts, &turns);
         Ok(positions
             .into_iter()
             .zip(turns)
-            .filter(|(_, turn)| matched.contains(&turn.id))
-            .map(|(position, turn)| (position, turn.id))
+            .filter_map(|(position, turn)| {
+                let origin = matched.remove(&turn.id)?;
+                Some((position, turn.id, origin))
+            })
             .collect())
     }
 
@@ -724,10 +733,10 @@ impl View<'_> {
         &self,
         request: &PageRequest,
         limit: usize,
-        other_prompts: &[OtherPrompt],
+        brokered_prompts: &[BrokeredPrompt],
     ) -> Result<Page, TranscriptError> {
         let session_id = self.session_id().to_owned();
-        let origins = origin::fingerprint(other_prompts);
+        let origins = origin::fingerprint(brokered_prompts);
         let (start, end, changed_since, served_origins, served_floor, issued_floor) =
             match (&request.before, &request.after) {
                 (Some(token), _) => {
@@ -797,16 +806,16 @@ impl View<'_> {
         } else {
             None
         };
-        let mut others = None;
+        let mut marks = None;
         if let Some(range) = replay {
-            let matched = self.other_user_turns(other_prompts)?;
-            for (position, _) in matched
+            let matched = self.marked_user_turns(brokered_prompts)?;
+            for (position, _, _) in matched
                 .iter()
-                .filter(|(position, _)| range.contains(position))
+                .filter(|(position, _, _)| range.contains(position))
             {
                 self.render(*position, position + 1, &mut entries)?;
             }
-            others = Some(matched);
+            marks = Some(matched);
         }
         if let Some(seen) = changed_since {
             self.resend_changed(seen, floor_at(served_floor), start, end, &mut entries)?;
@@ -820,10 +829,10 @@ impl View<'_> {
         });
         let start = match request.max_bytes {
             Some(max_bytes) if changed_since.is_none() => {
-                let matched = self.other_user_turns(other_prompts)?;
+                let matched = self.marked_user_turns(brokered_prompts)?;
                 let start =
                     self.render_within(start, end, max_bytes as usize, &matched, &mut entries)?;
-                others = Some(matched);
+                marks = Some(matched);
                 start
             }
             _ => {
@@ -834,12 +843,12 @@ impl View<'_> {
         let has_user = entries
             .iter()
             .any(|entry| matches!(entry, TranscriptEntry::User { .. }));
-        let others = match others {
-            Some(others) => others,
-            None if has_user => self.other_user_turns(other_prompts)?,
+        let marks = match marks {
+            Some(marks) => marks,
+            None if has_user => self.marked_user_turns(brokered_prompts)?,
             None => Vec::new(),
         };
-        mark_other_origins(&mut entries, &others);
+        mark_origins(&mut entries, &marks);
         let before = (changed_since.is_none() && start > 0).then(|| {
             let record = self.branch[start];
             Cursor::Before {
@@ -1236,7 +1245,7 @@ impl View<'_> {
         start: usize,
         end: usize,
         max_bytes: usize,
-        others: &[(usize, String)],
+        marks: &[MarkedTurn],
         entries: &mut Vec<TranscriptEntry>,
     ) -> Result<usize, TranscriptError> {
         if start == end {
@@ -1264,7 +1273,7 @@ impl View<'_> {
         for position in (start..end).rev() {
             let mut record = Vec::new();
             self.render_records(position, position + 1, &mut record, Some(&owners))?;
-            mark_other_origins(&mut record, others);
+            mark_origins(&mut record, marks);
             let size: usize = record.iter().map(|entry| json_len(entry) + 1).sum();
             if size > 0 && kept_any && total + size > max_bytes {
                 break;

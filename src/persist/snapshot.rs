@@ -164,7 +164,12 @@ pub struct PaneSnapshot {
     /// Digests of the last brokered prompts that were not the owner's, oldest
     /// first, so `agent.transcript` keeps marking their turns after a restart.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub other_prompts: Vec<crate::agent_transcript::OtherPrompt>,
+    pub other_prompts: Vec<crate::agent_transcript::BrokeredPrompt>,
+    /// Digests of the last prompts brokered for the owner's app, oldest first.
+    /// Kept apart from `other_prompts` so an older herdr, which reads only that
+    /// list, never marks the owner's turns `other`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owner_prompts: Vec<crate::agent_transcript::BrokeredPrompt>,
 }
 
 impl PaneSnapshot {
@@ -174,6 +179,18 @@ impl PaneSnapshot {
         self.fence.clone().unwrap_or_else(|| {
             crate::fence::FenceIdentity::from_agent_name(self.agent_name.clone())
         })
+    }
+
+    /// Every saved brokered prompt, oldest first.
+    pub(crate) fn brokered_prompts(&self) -> Vec<crate::agent_transcript::BrokeredPrompt> {
+        let mut prompts: Vec<_> = self
+            .other_prompts
+            .iter()
+            .chain(&self.owner_prompts)
+            .cloned()
+            .collect();
+        prompts.sort_by_key(|prompt| prompt.submitted_unix_ms);
+        prompts
     }
 }
 
@@ -561,6 +578,11 @@ fn capture_tab(
                 agent: resume.agent.clone(),
                 argv: resume.argv.clone(),
             });
+        let (owner_prompts, other_prompts) = terminal
+            .map(|terminal| terminal.brokered_prompts.delivered())
+            .unwrap_or_default()
+            .into_iter()
+            .partition(|prompt| prompt.origin == crate::terminal::TurnOrigin::Mine);
         panes.insert(
             id.raw(),
             PaneSnapshot {
@@ -580,9 +602,8 @@ fn capture_tab(
                     .is_some_and(|terminal| terminal.agent_topics_enabled),
                 topics_switch_pending: terminal.and_then(|terminal| terminal.topics_switch_pending),
                 fence: terminal.map(|terminal| terminal.fence_identity.clone()),
-                other_prompts: terminal
-                    .map(|terminal| terminal.other_prompts.delivered())
-                    .unwrap_or_default(),
+                other_prompts,
+                owner_prompts,
             },
         );
     }
@@ -1133,6 +1154,7 @@ mod tests {
             0,
             PaneSnapshot {
                 other_prompts: Vec::new(),
+                owner_prompts: Vec::new(),
                 cwd: PathBuf::from("/home/can/Projects/herdr"),
                 label: None,
                 agent_name: None,
@@ -1152,6 +1174,7 @@ mod tests {
             1,
             PaneSnapshot {
                 other_prompts: Vec::new(),
+                owner_prompts: Vec::new(),
                 cwd: PathBuf::from("/home/can/Projects/website"),
                 label: Some("website".into()),
                 agent_name: None,
@@ -2118,6 +2141,7 @@ mod tests {
             0,
             PaneSnapshot {
                 other_prompts: Vec::new(),
+                owner_prompts: Vec::new(),
                 cwd: PathBuf::from("/tmp/this-directory-does-not-exist-for-herdr-test"),
                 label: None,
                 agent_name: None,
@@ -2137,6 +2161,7 @@ mod tests {
             1,
             PaneSnapshot {
                 other_prompts: Vec::new(),
+                owner_prompts: Vec::new(),
                 cwd: std::env::var("HOME")
                     .map(PathBuf::from)
                     .unwrap_or_else(|_| PathBuf::from("/tmp")),

@@ -337,8 +337,11 @@ fn chat_scope_never_types_into_a_terminal_and_reaches_agents_only() {
     assert!(!typed.contains("via HerdrUp"), "{typed:?}");
     assert_eq!(
         harness.granted_turn_origin(),
-        (Some(crate::terminal::TurnOrigin::Mine), 0),
-        "an owner-browser prompt is the owner's, never an `other` transcript entry"
+        (
+            Some(crate::terminal::TurnOrigin::Mine),
+            vec![crate::terminal::TurnOrigin::Mine]
+        ),
+        "an owner-browser prompt is the owner's, and its transcript turn is marked `mine`"
     );
 }
 
@@ -406,6 +409,7 @@ fn ping_reports_the_owner_protocol_and_scope_but_not_the_owners_capabilities() {
         assert_eq!(capabilities["agent_transcript"], true, "{pong}");
         assert_eq!(capabilities["agent_topic_suggestions"], true, "{pong}");
         assert_eq!(capabilities["owner_browser_origin"], true, "{pong}");
+        assert_eq!(capabilities["transcript_owner_origin"], true, "{pong}");
         assert_eq!(capabilities["agent_read_recent_unwrapped"], true, "{pong}");
         assert_eq!(
             capabilities.get("server_update").is_some(),

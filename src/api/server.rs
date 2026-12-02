@@ -284,6 +284,7 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         transcript_relay_entries: true,
         transcript_agy: true,
         prompt_log: true,
+        transcript_owner_origin: true,
     })
 }
 
@@ -4128,6 +4129,7 @@ mod tests {
                 transcript_relay_entries: false,
                 transcript_agy: false,
                 prompt_log: false,
+                transcript_owner_origin: false,
             }),
             None,
             None,
@@ -5027,6 +5029,10 @@ mod tests {
         );
         assert_eq!(value["result"]["capabilities"]["pair_add_key"], cfg!(unix));
         assert_eq!(value["result"]["capabilities"]["transcript_agy"], true);
+        assert_eq!(
+            value["result"]["capabilities"]["transcript_owner_origin"],
+            true
+        );
     }
 
     /// A daemon refuses a method it does not list before anything reaches the

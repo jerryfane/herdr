@@ -21665,6 +21665,11 @@
               "description": "`agent.transcript` honours `max_bytes`: a newest or `before` page keeps\nonly its newest entries whose JSON fits. Older servers ignore the param\nand page by turns alone.",
               "type": "boolean"
             },
+            "transcript_owner_origin": {
+              "default": false,
+              "description": "`agent.transcript` marks a user turn `origin: \"mine\"` when herdr\nbrokered it for the owner's app (`agent.prompt` with\n`\"input_source\": \"app\"`, as an owner browser's prompts are). Older\nservers mark only `other` turns and omit `origin` on the owner's. On\neither, an omitted `origin` means unknown, such as text typed into\nthe pane.",
+              "type": "boolean"
+            },
             "transcript_relay_entries": {
               "default": false,
               "description": "`agent.transcript` honours `relay_entries`: with it, the messages omp\nhands between an agent's Inbox and its topics are `relay` entries.\nOlder servers ignore the field and send them as `user`/`note`.",
@@ -21912,7 +21917,7 @@
                       "type": "null"
                     }
                   ],
-                  "description": "`other` when herdr brokered this prompt for someone other than the\nowner (a script, the CLI, gitmoot, another agent or a guest);\nomitted for the owner's turns and when unknown."
+                  "description": "`mine` when herdr brokered this prompt for the owner's app\n(`agent.prompt` with `\"input_source\": \"app\"`; servers advertising\n`capabilities.transcript_owner_origin` only). `other` when it\nbrokered it for someone else (a script, the CLI, gitmoot, another\nagent or a guest). Omitted when unknown, and on older servers also\nfor the owner's turns."
                 },
                 "text": {
                   "type": "string"

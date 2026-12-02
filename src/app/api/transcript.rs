@@ -32,8 +32,8 @@ pub(crate) struct TranscriptSource {
     pub(crate) kind: TranscriptKind,
     pub(crate) agent: String,
     pub(crate) pane_id: String,
-    /// The pane's remembered non-owner prompts, to mark their user turns.
-    pub(crate) other_prompts: Vec<agent_transcript::OtherPrompt>,
+    /// The pane's remembered brokered prompts, to mark their user turns.
+    pub(crate) brokered_prompts: Vec<agent_transcript::BrokeredPrompt>,
 }
 
 /// Why [`TranscriptSource::read_page`] returned no page.
@@ -129,7 +129,7 @@ impl App {
                     kind: TranscriptKind::Omp { path },
                     agent: info.name.clone().unwrap_or_else(|| agent.clone()),
                     pane_id: info.pane_id,
-                    other_prompts: terminal.other_prompts.delivered(),
+                    brokered_prompts: terminal.brokered_prompts.delivered(),
                 });
             }
         }
@@ -179,7 +179,7 @@ impl App {
                     .or_else(|| info.agent.clone())
                     .unwrap_or_else(|| "agy".into()),
                 pane_id: info.pane_id,
-                other_prompts: terminal.other_prompts.delivered(),
+                brokered_prompts: terminal.brokered_prompts.delivered(),
             });
         }
 
@@ -232,7 +232,7 @@ fn transcript_response(
     params: AgentTranscriptParams,
 ) -> String {
     let request = PageRequest {
-        other_prompts: source.other_prompts.clone(),
+        brokered_prompts: source.brokered_prompts.clone(),
         before: params.before,
         after: params.after,
         limit: params.limit,
@@ -305,7 +305,7 @@ mod tests {
             },
             agent: "omp".into(),
             pane_id: "w1:p1".into(),
-            other_prompts: Vec::new(),
+            brokered_prompts: Vec::new(),
         };
 
         let fresh = respond(&source, None);
@@ -333,7 +333,7 @@ mod tests {
             },
             agent: "agy".into(),
             pane_id: "w1:p2".into(),
-            other_prompts: Vec::new(),
+            brokered_prompts: Vec::new(),
         };
         let reply = respond(&source, None);
         assert_eq!(reply["error"]["code"], "transcript_unsupported", "{reply}");
@@ -361,7 +361,7 @@ mod tests {
             },
             agent: "agy".into(),
             pane_id: "w1:p2".into(),
-            other_prompts: Vec::new(),
+            brokered_prompts: Vec::new(),
         };
         let reply = respond(&source, None);
         assert_eq!(reply["result"]["type"], "agent_transcript", "{reply}");

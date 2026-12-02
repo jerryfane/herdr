@@ -204,14 +204,23 @@ impl Harness {
         done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 
-    /// Who started the granted agent's current turn, and how many prompts
-    /// that were not the owner's its transcript will mark `other`.
+    /// Who started the granted agent's current turn, and who sent each
+    /// delivered prompt its transcript will mark.
     pub(in crate::api::server) fn granted_turn_origin(
         &self,
-    ) -> (Option<crate::terminal::TurnOrigin>, usize) {
+    ) -> (
+        Option<crate::terminal::TurnOrigin>,
+        Vec<crate::terminal::TurnOrigin>,
+    ) {
         let (tx, rx) = std_mpsc::channel();
         self.with_granted_terminal(move |terminal| {
-            let _ = tx.send((terminal.turn_origin, terminal.other_prompts.len()));
+            let marks = terminal
+                .brokered_prompts
+                .delivered()
+                .iter()
+                .map(|prompt| prompt.origin)
+                .collect();
+            let _ = tx.send((terminal.turn_origin, marks));
         });
         rx.recv().unwrap()
     }

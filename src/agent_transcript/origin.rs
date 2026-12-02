@@ -1,18 +1,24 @@
-//! Which user turns came from someone other than the owner.
+//! Who sent the user turns herdr brokered.
 //!
-//! herdr remembers a digest of every brokered `agent.prompt` that was not the
-//! owner's (scripts, the CLI, gitmoot, other agents, guests). A transcript user
-//! turn whose text equals one of those, matched oldest first and in order, is
-//! marked `origin: "other"`. Nothing is guessed from the text itself.
+//! herdr remembers a digest of every prompt it brokers through `agent.prompt`:
+//! the owner's (`input_source: "app"`: a HerdrUp client or an owner browser)
+//! and everyone else's (scripts, the CLI, gitmoot, other agents, guests). A
+//! transcript user turn whose text equals one of those, matched oldest first
+//! and in order, is marked with that prompt's origin, `mine` or `other`.
+//! Nothing is guessed from the text itself: a turn no remembered prompt claims
+//! stays unmarked, which means unknown.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-/// Non-owner prompts a pane remembers; the oldest is forgotten first.
-pub(crate) const OTHER_PROMPT_LIMIT: usize = 200;
+use crate::terminal::TurnOrigin;
+
+/// Delivered prompts a pane remembers per origin; the oldest of an origin is
+/// forgotten first, so the owner's prompts never push out the others' marks.
+pub(crate) const BROKERED_PROMPT_LIMIT: usize = 200;
 
 /// How much earlier than herdr's submit stamp omp may stamp the user line.
 /// Both clocks are the host's; this only absorbs rounding and write order.
@@ -22,34 +28,47 @@ const CLOCK_SLACK_MS: u64 = 5_000;
 /// `agent.prompt` refuses blocked panes, so omp takes the prompt at once when
 /// idle, or queues it behind the running turn. Ten minutes covers a follow-up
 /// queued behind an ordinary turn; past it a remembered prompt that never
-/// produced an entry cannot claim the owner's later message with the same
-/// text. A turn queued longer stays unmarked (shown as the owner's), which is
-/// the safe side for owner-only navigation.
+/// produced an entry cannot claim a later message with the same text. A turn
+/// queued longer stays unmarked (unknown).
 const MAX_DELIVERY_MS: u64 = 10 * 60 * 1_000;
 
-/// One remembered non-owner prompt: a digest of its text, never the text.
+/// One remembered brokered prompt: a digest of its text, never the text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct OtherPrompt {
+pub(crate) struct BrokeredPrompt {
     /// Hex SHA-256 of the prompt text with line endings unified and the
     /// surrounding whitespace trimmed.
     pub(crate) sha256: String,
     /// When herdr queued the prompt, in milliseconds since the Unix epoch.
     pub(crate) submitted_unix_ms: u64,
+    /// Who sent it. Saved only for the owner's, so a saved non-owner prompt
+    /// keeps the shape older herdr reads.
+    #[serde(default = "other_origin", skip_serializing_if = "is_other")]
+    pub(crate) origin: TurnOrigin,
 }
 
-impl OtherPrompt {
-    pub(crate) fn new(text: &str, submitted_unix_ms: u64) -> Self {
+fn other_origin() -> TurnOrigin {
+    TurnOrigin::Other
+}
+
+fn is_other(origin: &TurnOrigin) -> bool {
+    *origin == TurnOrigin::Other
+}
+
+impl BrokeredPrompt {
+    pub(crate) fn new(text: &str, submitted_unix_ms: u64, origin: TurnOrigin) -> Self {
         Self {
             sha256: text_digest(text),
             submitted_unix_ms,
+            origin,
         }
     }
 }
 
-/// Non-owner prompts whose submission has not reported yet. Each reports
+/// Prompts of one origin whose submission has not reported yet. Each reports
 /// within its submit delay or deadline, so this bound is reached only when a
 /// pane is not taking input; `agent.prompt` then refuses new non-owner prompts
-/// (`too_many_pending_prompts`) rather than send one it cannot track.
+/// (`too_many_pending_prompts`) rather than send one it cannot track, and
+/// sends the owner's untracked (their turns stay unmarked).
 pub(crate) const PENDING_PROMPT_LIMIT: usize = 64;
 
 /// What one admitted prompt's submission reported: `true` once its Enter was
@@ -75,30 +94,31 @@ impl Drop for PromptOutcome {
     }
 }
 
-/// `agent.prompt` refused a non-owner prompt: too many are still submitting.
+/// [`PENDING_PROMPT_LIMIT`] prompts of this origin are still submitting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TooManyPendingPrompts;
 
 #[derive(Debug, Clone)]
 struct PromptRecord {
-    prompt: OtherPrompt,
+    prompt: BrokeredPrompt,
     outcome: Outcome,
-    /// Seen delivered by [`OtherPromptLog::prune`], so a save keeps it.
+    /// Seen delivered by [`BrokeredPromptLog::prune`], so a save keeps it.
     counted: bool,
 }
 
-/// A pane's brokered non-owner prompts, in admission order: one record each,
-/// created when `agent.prompt` admits the prompt (before anything is written)
-/// and resolved only by that submission's own outcome. Failed records are
-/// dropped; at most [`OTHER_PROMPT_LIMIT`] delivered ones are kept.
+/// A pane's brokered prompts, in admission order: one record each, created
+/// when `agent.prompt` admits the prompt (before anything is written) and
+/// resolved only by that submission's own outcome. Failed records are
+/// dropped; at most [`BROKERED_PROMPT_LIMIT`] delivered ones of each origin
+/// are kept.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct OtherPromptLog {
+pub(crate) struct BrokeredPromptLog {
     records: Vec<PromptRecord>,
 }
 
-impl OtherPromptLog {
-    /// Delivered prompts saved with the pane.
-    pub(crate) fn restored(prompts: impl IntoIterator<Item = OtherPrompt>) -> Self {
+impl BrokeredPromptLog {
+    /// Delivered prompts saved with the pane, oldest first.
+    pub(crate) fn restored(prompts: impl IntoIterator<Item = BrokeredPrompt>) -> Self {
         let records = prompts
             .into_iter()
             .map(|prompt| PromptRecord {
@@ -111,24 +131,25 @@ impl OtherPromptLog {
     }
 
     /// Admit a prompt about to be submitted, or refuse it while
-    /// [`PENDING_PROMPT_LIMIT`] are unresolved.
+    /// [`PENDING_PROMPT_LIMIT`] of its origin are unresolved.
     pub(crate) fn admit(
         &mut self,
         text: &str,
         submitted_unix_ms: u64,
+        origin: TurnOrigin,
     ) -> Result<PromptOutcome, TooManyPendingPrompts> {
         self.prune();
         let pending = self
             .records
             .iter()
-            .filter(|record| record.outcome.get().is_none())
+            .filter(|record| record.prompt.origin == origin && record.outcome.get().is_none())
             .count();
         if pending >= PENDING_PROMPT_LIMIT {
             return Err(TooManyPendingPrompts);
         }
         let outcome = Outcome::default();
         self.records.push(PromptRecord {
-            prompt: OtherPrompt::new(text, submitted_unix_ms),
+            prompt: BrokeredPrompt::new(text, submitted_unix_ms, origin),
             outcome: Arc::clone(&outcome),
             counted: false,
         });
@@ -149,21 +170,10 @@ impl OtherPromptLog {
                 }
                 None => true,
             });
-        let mut excess = self
-            .records
-            .iter()
-            .filter(|record| record.counted)
-            .count()
-            .saturating_sub(OTHER_PROMPT_LIMIT);
-        if excess > 0 {
-            changed = true;
-            self.records.retain(|record| {
-                let drop = record.counted && excess > 0;
-                excess -= usize::from(drop);
-                !drop
-            });
-        }
         changed
+            | drop_oldest_excess(&mut self.records, |record| {
+                record.counted.then_some(record.prompt.origin)
+            })
     }
 
     /// A brokered prompt was admitted and its submission has not resolved yet.
@@ -173,17 +183,16 @@ impl OtherPromptLog {
             .any(|record| record.outcome.get().is_none())
     }
 
-    /// The delivered prompts, oldest first, at most [`OTHER_PROMPT_LIMIT`]:
-    /// one pass, each record read once.
-    pub(crate) fn delivered(&self) -> Vec<OtherPrompt> {
+    /// The delivered prompts, oldest first, at most [`BROKERED_PROMPT_LIMIT`]
+    /// of each origin: one pass, each record read once.
+    pub(crate) fn delivered(&self) -> Vec<BrokeredPrompt> {
         let mut delivered: Vec<_> = self
             .records
             .iter()
             .filter(|record| record.outcome.get() == Some(&true))
             .map(|record| record.prompt.clone())
             .collect();
-        let excess = delivered.len().saturating_sub(OTHER_PROMPT_LIMIT);
-        delivered.drain(..excess);
+        drop_oldest_excess(&mut delivered, |prompt| Some(prompt.origin));
         delivered
     }
 
@@ -193,13 +202,48 @@ impl OtherPromptLog {
     }
 }
 
+/// Drops the oldest of `items` (oldest first) that count for an origin
+/// (`origin_of` is `Some`) past [`BROKERED_PROMPT_LIMIT`] of that origin.
+/// Returns whether any was dropped.
+fn drop_oldest_excess<T>(items: &mut Vec<T>, origin_of: impl Fn(&T) -> Option<TurnOrigin>) -> bool {
+    let slot = |origin: TurnOrigin| match origin {
+        TurnOrigin::Mine => 0,
+        TurnOrigin::Other => 1,
+    };
+    let mut excess = [0usize; 2];
+    for origin in items.iter().filter_map(&origin_of) {
+        excess[slot(origin)] += 1;
+    }
+    for count in &mut excess {
+        *count = count.saturating_sub(BROKERED_PROMPT_LIMIT);
+    }
+    if excess == [0, 0] {
+        return false;
+    }
+    items.retain(|item| {
+        let Some(origin) = origin_of(item) else {
+            return true;
+        };
+        let left = &mut excess[slot(origin)];
+        let drop = *left > 0;
+        *left -= usize::from(drop);
+        !drop
+    });
+    true
+}
+
 /// Identifies a list of delivered prompts, so a transcript cursor can tell
-/// whether the prompts it was served with have changed since.
-pub(super) fn fingerprint(prompts: &[OtherPrompt]) -> u64 {
+/// whether the prompts it was served with have changed since. A list of
+/// non-owner prompts alone keeps the fingerprint it had before owner prompts
+/// were remembered.
+pub(super) fn fingerprint(prompts: &[BrokeredPrompt]) -> u64 {
     let mut hasher = Sha256::new();
     for prompt in prompts {
         hasher.update(prompt.sha256.as_bytes());
         hasher.update(prompt.submitted_unix_ms.to_le_bytes());
+        if prompt.origin == TurnOrigin::Mine {
+            hasher.update(b"mine");
+        }
     }
     let digest = hasher.finalize();
     u64::from_le_bytes(digest[..8].try_into().expect("sha256 is 32 bytes"))
@@ -219,14 +263,18 @@ pub(super) struct UserTurn {
     pub(super) sha256: String,
 }
 
-/// The ids of the user turns the prompts produced. Each prompt, oldest first,
-/// takes one unclaimed user turn after the previous match with the same text:
-/// the first one written at or after the prompt was queued and within
-/// [`MAX_DELIVERY_MS`], else (clocks and write order are not exact) the latest
-/// one inside the [`CLOCK_SLACK_MS`] before it. A post-submission entry always
-/// wins, so an identical owner message just before the prompt is never taken.
-pub(super) fn matched_turns(prompts: &[OtherPrompt], turns: &[UserTurn]) -> HashSet<String> {
-    let mut matched = HashSet::new();
+/// The ids of the user turns the prompts produced, each with its prompt's
+/// origin. Each prompt, oldest first, takes one unclaimed user turn after the
+/// previous match with the same text: the first one written at or after the
+/// prompt was queued and within [`MAX_DELIVERY_MS`], else (clocks and write
+/// order are not exact) the latest one inside the [`CLOCK_SLACK_MS`] before
+/// it. A post-submission entry always wins, so an identical message just
+/// before the prompt is never taken.
+pub(super) fn matched_turns(
+    prompts: &[BrokeredPrompt],
+    turns: &[UserTurn],
+) -> HashMap<String, TurnOrigin> {
+    let mut matched = HashMap::new();
     let mut cursor = 0;
     for prompt in prompts {
         let submitted = prompt.submitted_unix_ms;
@@ -245,7 +293,7 @@ pub(super) fn matched_turns(prompts: &[OtherPrompt], turns: &[UserTurn]) -> Hash
             })
         });
         if let Some((offset, turn)) = found {
-            matched.insert(turn.id.clone());
+            matched.insert(turn.id.clone(), prompt.origin);
             cursor += offset + 1;
         }
     }
@@ -253,7 +301,7 @@ pub(super) fn matched_turns(prompts: &[OtherPrompt], turns: &[UserTurn]) -> Hash
 }
 
 /// The earliest moment a matching user turn can carry.
-pub(super) fn earliest_turn_ms(prompts: &[OtherPrompt]) -> Option<u64> {
+pub(super) fn earliest_turn_ms(prompts: &[BrokeredPrompt]) -> Option<u64> {
     prompts
         .iter()
         .map(|prompt| prompt.submitted_unix_ms.saturating_sub(CLOCK_SLACK_MS))
@@ -272,27 +320,39 @@ mod tests {
         }
     }
 
-    fn ids(matched: HashSet<String>) -> Vec<String> {
-        let mut ids: Vec<_> = matched.into_iter().collect();
-        ids.sort();
-        ids
+    fn other(text: &str, submitted_unix_ms: u64) -> BrokeredPrompt {
+        BrokeredPrompt::new(text, submitted_unix_ms, TurnOrigin::Other)
+    }
+
+    fn mine(text: &str, submitted_unix_ms: u64) -> BrokeredPrompt {
+        BrokeredPrompt::new(text, submitted_unix_ms, TurnOrigin::Mine)
+    }
+
+    fn marks(matched: HashMap<String, TurnOrigin>) -> Vec<(String, TurnOrigin)> {
+        let mut marks: Vec<_> = matched.into_iter().collect();
+        marks.sort_by(|a, b| a.0.cmp(&b.0));
+        marks
+    }
+
+    fn ids(matched: HashMap<String, TurnOrigin>) -> Vec<String> {
+        marks(matched).into_iter().map(|(id, _)| id).collect()
     }
 
     #[test]
     fn a_record_counts_once_its_own_submission_reports_delivered() {
-        let mut log = OtherPromptLog::default();
-        let outcome = log.admit("continue", 1).unwrap();
+        let mut log = BrokeredPromptLog::default();
+        let outcome = log.admit("continue", 1, TurnOrigin::Other).unwrap();
         assert!(log.delivered().is_empty(), "pending until reported");
         outcome.delivered();
-        assert_eq!(log.delivered(), [OtherPrompt::new("continue", 1)]);
+        assert_eq!(log.delivered(), [other("continue", 1)]);
         assert!(log.prune(), "now saved");
         assert_eq!(log.len(), 1, "one record per prompt");
     }
 
     #[test]
     fn a_failed_submission_removes_its_record() {
-        let mut log = OtherPromptLog::default();
-        drop(log.admit("continue", 1).unwrap());
+        let mut log = BrokeredPromptLog::default();
+        drop(log.admit("continue", 1, TurnOrigin::Other).unwrap());
         assert!(log.delivered().is_empty());
         assert!(!log.prune());
         assert_eq!(log.len(), 0);
@@ -300,35 +360,100 @@ mod tests {
 
     #[test]
     fn overlapping_prompts_are_all_kept_and_excess_ones_refused() {
-        let mut log = OtherPromptLog::default();
+        let mut log = BrokeredPromptLog::default();
         let outcomes: Vec<_> = (0..PENDING_PROMPT_LIMIT as u64)
-            .map(|n| log.admit(&format!("prompt-{n}"), n).unwrap())
+            .map(|n| {
+                log.admit(&format!("prompt-{n}"), n, TurnOrigin::Other)
+                    .unwrap()
+            })
             .collect();
         assert_eq!(
-            log.admit("one more", 99).unwrap_err(),
+            log.admit("one more", 99, TurnOrigin::Other).unwrap_err(),
             TooManyPendingPrompts
         );
+        let owner = log
+            .admit("owner", 99, TurnOrigin::Mine)
+            .expect("the owner's prompts are limited on their own");
         for outcome in outcomes {
             outcome.delivered();
         }
-        assert_eq!(log.delivered().len(), PENDING_PROMPT_LIMIT);
-        assert!(log.admit("now room", 100).is_ok());
+        owner.delivered();
+        assert_eq!(log.delivered().len(), PENDING_PROMPT_LIMIT + 1);
+        assert!(log.admit("now room", 100, TurnOrigin::Other).is_ok());
     }
 
     #[test]
     fn only_the_newest_delivered_prompts_are_kept() {
-        let mut log = OtherPromptLog::restored(
-            (0..OTHER_PROMPT_LIMIT as u64).map(|n| OtherPrompt::new(&format!("old-{n}"), n)),
+        let mut log = BrokeredPromptLog::restored(
+            (0..BROKERED_PROMPT_LIMIT as u64).map(|n| other(&format!("old-{n}"), n)),
         );
-        let pending = log.admit("pending", 500).unwrap();
-        log.admit("newest", 600).unwrap().delivered();
+        let pending = log.admit("pending", 500, TurnOrigin::Other).unwrap();
+        log.admit("newest", 600, TurnOrigin::Other)
+            .unwrap()
+            .delivered();
         assert!(log.prune());
         let delivered = log.delivered();
-        assert_eq!(delivered.len(), OTHER_PROMPT_LIMIT);
-        assert_eq!(delivered[0], OtherPrompt::new("old-1", 1));
-        assert_eq!(delivered.last(), Some(&OtherPrompt::new("newest", 600)));
+        assert_eq!(delivered.len(), BROKERED_PROMPT_LIMIT);
+        assert_eq!(delivered[0], other("old-1", 1));
+        assert_eq!(delivered.last(), Some(&other("newest", 600)));
         pending.delivered();
-        assert_eq!(log.delivered().len(), OTHER_PROMPT_LIMIT);
+        assert_eq!(log.delivered().len(), BROKERED_PROMPT_LIMIT);
+    }
+
+    #[test]
+    fn owner_prompts_never_push_out_the_other_marks() {
+        let mut log = BrokeredPromptLog::restored([other("cli", 1)]);
+        for n in 0..=BROKERED_PROMPT_LIMIT as u64 {
+            log.admit(&format!("owner-{n}"), 10 + n, TurnOrigin::Mine)
+                .unwrap()
+                .delivered();
+        }
+        assert!(log.prune());
+        let delivered = log.delivered();
+        assert_eq!(delivered.len(), BROKERED_PROMPT_LIMIT + 1);
+        assert_eq!(
+            delivered[0],
+            other("cli", 1),
+            "kept: its origin is under the limit"
+        );
+        assert_eq!(
+            delivered[1],
+            mine("owner-1", 11),
+            "the oldest owner prompt went"
+        );
+    }
+
+    #[test]
+    fn a_saved_prompt_carries_its_origin_only_when_it_is_the_owners() {
+        let saved = serde_json::to_value([other("cli", 1), mine("app", 2)]).unwrap();
+        assert!(
+            saved[0].get("origin").is_none(),
+            "the shape older herdr reads"
+        );
+        assert_eq!(saved[1]["origin"], "mine");
+        let restored: Vec<BrokeredPrompt> = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored, [other("cli", 1), mine("app", 2)]);
+    }
+
+    #[test]
+    fn each_matched_turn_takes_its_prompts_origin() {
+        let turns = [
+            turn("app", 10_100, "fix the build"),
+            turn("cli", 20_100, "fix the build"),
+            turn("typed", 30_100, "fix the build"),
+        ];
+        let prompts = [
+            mine("fix the build", 10_000),
+            other("fix the build", 20_000),
+        ];
+        assert_eq!(
+            marks(matched_turns(&prompts, &turns)),
+            [
+                ("app".to_owned(), TurnOrigin::Mine),
+                ("cli".to_owned(), TurnOrigin::Other),
+            ],
+            "a turn no prompt claims stays unmarked"
+        );
     }
 
     #[test]
@@ -339,7 +464,7 @@ mod tests {
             turn("owner-before", 9_000, "continue"),
             turn("script-actual", 10_100, "continue"),
         ];
-        let prompts = [OtherPrompt::new("continue", 10_000)];
+        let prompts = [other("continue", 10_000)];
         assert_eq!(ids(matched_turns(&prompts, &turns)), ["script-actual"]);
     }
 
@@ -349,18 +474,18 @@ mod tests {
             turn("early", 4_000, "continue"),
             turn("stamped-early", 9_500, "continue"),
         ];
-        let prompts = [OtherPrompt::new("continue", 10_000)];
+        let prompts = [other("continue", 10_000)];
         assert_eq!(ids(matched_turns(&prompts, &turns)), ["stamped-early"]);
     }
 
     #[test]
-    fn a_stale_prompt_cannot_claim_a_much_later_owner_entry() {
-        let turns = [turn(
-            "owner-later",
-            10_000 + MAX_DELIVERY_MS + 1,
-            "continue",
-        )];
-        let prompts = [OtherPrompt::new("continue", 10_000)];
-        assert!(matched_turns(&prompts, &turns).is_empty());
+    fn a_stale_prompt_cannot_claim_a_much_later_entry() {
+        let turns = [turn("later", 10_000 + MAX_DELIVERY_MS + 1, "continue")];
+        for prompt in [other("continue", 10_000), mine("continue", 10_000)] {
+            assert!(
+                matched_turns(&[prompt], &turns).is_empty(),
+                "an expired correlation leaves the turn unmarked"
+            );
+        }
     }
 }
