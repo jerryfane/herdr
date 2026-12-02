@@ -20,7 +20,11 @@ id = "shared_enter_escape_footer"
 priority = 100
 region = "bottom_non_empty_lines(5)"
 kind = "unknown"
-all = [
-  { line_regex = ['(?i)^\s*(?:[^❯>›\s].*)?\benter\s+(?:to\s+[a-z]+|confirm|select|submit|continue|accept|proceed)\b'] },
-  { line_regex = ['(?i)\besc(?:ape)?\s+to\s+cancel\b'] },
+any = [
+  # Same-line Enter + Esc footer (e.g. "Enter = accept · Esc to cancel",
+  # "Enter to confirm · Esc to cancel", "Press Enter to confirm or Esc to cancel").
+  { line_regex = ['(?i)^[ \t]*(?:[^❯>›\x{2800}-\x{28FF}\s].*)?(?:\benter\b.+\besc(?:ape)?[ \t]+to[ \t]+cancel\b|\besc(?:ape)?[ \t]+to[ \t]+cancel\b.+\benter\b)'] },
+  # Adjacent split-row footer (e.g. "Press Enter to continue\nEsc to cancel")
+  # with no intervening prompt box or unrelated rows.
+  { regex = ['(?im)^[ \t]*(?:press[ \t]+)?enter(?:[ \t]+to[ \t]+[a-z]+(?:[ \t]+[a-z]+)?|[ \t]*[=:][ \t]*[a-z]+)[ \t]*\r?\n[ \t]*esc(?:ape)?[ \t]+to[ \t]+cancel\b'] },
 ]

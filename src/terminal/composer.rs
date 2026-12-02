@@ -70,6 +70,14 @@ pub(crate) struct ComposerAssessment {
     pub(crate) visual: ComposerVisualObservation,
 }
 
+/// Lock-free mirror of a terminal's current agent lifecycle sequence and
+/// working status, readable from the PTY actor right before Enter is written.
+#[derive(Debug, Default)]
+pub(crate) struct TerminalLifecycleClock {
+    pub(crate) state_change_seq: std::sync::atomic::AtomicU64,
+    pub(crate) working: std::sync::atomic::AtomicBool,
+}
+
 /// What a delayed agent-prompt submission learned when its moment arrived.
 ///
 /// Both facts matter and they are not opposites. `abandoned` means the guard
@@ -82,6 +90,10 @@ pub(crate) struct ComposerAssessment {
 pub struct PromptSubmitWatch {
     pub abandoned: std::sync::atomic::AtomicBool,
     pub submitted: std::sync::atomic::AtomicBool,
+    /// `state_change_seq` observed immediately before Enter was written.
+    pub pre_enter_state_change_seq: std::sync::atomic::AtomicU64,
+    /// Whether the agent was already `Working` immediately before Enter was written.
+    pub pre_enter_working: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) fn fresh_composer_attempt_id() -> String {
@@ -124,16 +136,15 @@ pub(crate) fn assess_composer(
     }
 
     let state = match (write, visual.region, visual.cursor) {
-        (
-            Some(_),
-            ComposerRegionObservation::Text,
-            ComposerCursorObservation::Draft | ComposerCursorObservation::Unavailable,
-        ) => ComposerAssessmentState::DraftPresent,
+        (Some(_), ComposerRegionObservation::Text, ComposerCursorObservation::Draft) => {
+            ComposerAssessmentState::DraftPresent
+        }
         // An empty frame cannot distinguish a tagged write that has not echoed
         // from an observed draft that later cleared. The prompt wait keeps that
         // history request-locally; a standalone snapshot must stay unknown.
         (Some(_), ComposerRegionObservation::Empty, _) => ComposerAssessmentState::Unknown,
-        // A visible cursor contradiction (Suggestion or Conflict) stays unknown.
+        // Provenance is the mechanism, but a visual cursor contradiction or a
+        // missing corroborating cursor is uncertainty, not permission to guess.
         _ => ComposerAssessmentState::Unknown,
     };
     ComposerAssessment {
@@ -183,7 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn writer_provenance_with_hidden_cursor_reports_unsent_draft() {
+    fn hidden_cursor_composer_text_stays_unknown_for_delivery() {
         let assessment = assess_composer(
             Some(&write()),
             visual(
@@ -191,7 +202,11 @@ mod tests {
                 ComposerCursorObservation::Unavailable,
             ),
         );
-        assert_eq!(assessment.state, ComposerAssessmentState::DraftPresent);
+        assert_eq!(
+            assessment.state,
+            ComposerAssessmentState::Unknown,
+            "hidden cursor cannot distinguish an unsent draft from redrawn suggestion text"
+        );
         assert_eq!(assessment.attempt_id.as_deref(), Some("attempt-7"));
 
         let unattributed = assess_composer(

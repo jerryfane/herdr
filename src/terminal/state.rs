@@ -371,6 +371,7 @@ pub struct TerminalState {
     /// the author of composer text. Durable because the fact is only observable
     /// at the moment the watch is discarded.
     pub(crate) prompt_claim_retired: bool,
+    pub(crate) lifecycle_clock: std::sync::Arc<super::TerminalLifecycleClock>,
     pub last_agent_state_change_seq: Option<u64>,
     /// Wall-clock ms when the agent's CURRENT status began — set at each transition to
     /// a DIFFERENT state. None until the first detected transition. NOT persisted, so it
@@ -500,6 +501,7 @@ impl TerminalState {
             prompt_submit_abandoned: None,
             displaced_submit_unknown: false,
             prompt_claim_retired: false,
+            lifecycle_clock: std::sync::Arc::new(super::TerminalLifecycleClock::default()),
             last_agent_state_change_seq: None,
             agent_status_since_unix_ms: None,
             turn: 0,
@@ -576,6 +578,18 @@ impl TerminalState {
         self.state = snapshot.authority.state;
         self.hook_authority = Some(snapshot.authority);
         self.agent_process_acquisition_pending = snapshot.acquisition_pending;
+        self.sync_lifecycle_clock();
+    }
+
+    pub(crate) fn sync_lifecycle_clock(&self) {
+        self.lifecycle_clock.state_change_seq.store(
+            self.last_agent_state_change_seq.unwrap_or(0),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        self.lifecycle_clock.working.store(
+            self.state == AgentState::Working,
+            std::sync::atomic::Ordering::SeqCst,
+        );
     }
 
     pub(crate) fn finish_agent_process_acquisition(&mut self) -> bool {
@@ -3194,6 +3208,7 @@ impl TerminalState {
         self.input_prompt_kind = None;
         self.composer_write = None;
         self.last_agent_state_change_seq = None;
+        self.sync_lifecycle_clock();
         self.agent_status_since_unix_ms = None;
         self.last_agent_completion_seq = None;
         self.launch_argv = None;
@@ -3381,6 +3396,7 @@ impl TerminalState {
         }
 
         self.state = state;
+        self.sync_lifecycle_clock();
         Some(EffectiveStateChange {
             previous_agent_label,
             previous_known_agent,

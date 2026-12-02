@@ -1167,6 +1167,7 @@ fn agy_working_footer_with_enter_prose_is_not_input_pending() {
     for screen in [
         "⠋ Fixing paste→Enter delay in src/app/api/agents.rs\n────────────────────────────────────────────────────\n> \n────────────────────────────────────────────────────\nesc to cancel                 Gemini 4 Neon · high",
         "Checking whether Enter was sent to the PTY\n────────────────────────────────────────────────────\n> \n────────────────────────────────────────────────────\nesc to cancel                 Gemini 4 Neon · high",
+        "⠋ Reviewing \"Press Enter to continue after setup\" in README.md\n────────────────────────────────────────────────────\n> \n────────────────────────────────────────────────────\nesc to cancel                 Gemini 4 Neon · high",
         "⠋ Working on prompt\n────────────────────────────────────────────────────\n> press enter to continue\n────────────────────────────────────────────────────\nesc to cancel                 Gemini 4 Neon · high",
     ] {
         let explain = explain(Agent::Antigravity, screen);
@@ -1177,6 +1178,22 @@ fn agy_working_footer_with_enter_prose_is_not_input_pending() {
             explain.matched_input_rule
         );
     }
+}
+
+#[test]
+fn shared_enter_escape_footer_matches_punctuation_dialog_footer() {
+    let dialog = explain(
+        Agent::Antigravity,
+        "Apply this change?\nEnter = accept · Esc to cancel\n",
+    );
+    assert!(dialog.input_pending, "dialog footer must be input_pending");
+    assert_eq!(
+        dialog
+            .matched_input_rule
+            .as_ref()
+            .map(|rule| (rule.id.as_str(), rule.shared, rule.kind)),
+        Some(("shared_enter_escape_footer", true, InputPromptKind::Unknown))
+    );
 }
 
 #[test]

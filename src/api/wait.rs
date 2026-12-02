@@ -202,14 +202,24 @@ fn prompt_agent_with_effect_timeout(
     effect_timeout_cap_ms: u64,
 ) -> std::io::Result<Option<String>> {
     let Some(wait) = params.wait.clone() else {
-        return Ok(Some(dispatch_to_app_with_timeout(
+        let response = dispatch_to_app_with_timeout(
             Request {
-                id: request_id,
+                id: request_id.clone(),
                 method: Method::AgentPrompt(params),
             },
             api_tx,
             None,
-        )));
+        );
+        if let Ok(SuccessResponse {
+            id,
+            result: ResponseResult::AgentPrompted { agent, .. },
+        }) = serde_json::from_str::<SuccessResponse>(&response)
+        {
+            if id == request_id {
+                event_hub.note_prompt_activity(&agent.terminal_id);
+            }
+        }
+        return Ok(Some(response));
     };
 
     let wait_started = std::time::Instant::now();
@@ -227,8 +237,7 @@ fn prompt_agent_with_effect_timeout(
                 .map_err(std::io::Error::other);
         }
     };
-    let prompt_started_working =
-        before_prompt.agent_status == crate::api::schema::AgentStatus::Working;
+    let prompt_flight = event_hub.begin_prompt_flight(&before_prompt.terminal_id);
     let target = params.target.clone();
     if let Some(prompt_wait) = params.wait.as_mut() {
         prompt_wait.submission_deadline = wait
@@ -274,12 +283,20 @@ fn prompt_agent_with_effect_timeout(
         )
         .map(Some);
     }
+    let prompt_started_working = before_prompt.agent_status
+        == crate::api::schema::AgentStatus::Working
+        || prompted.agent_status == crate::api::schema::AgentStatus::Working;
     let composer_attempt_id = prompted.composer.attempt_id.clone();
-    let prompt_state_change_seq = prompted.state_change_seq;
+    let prompt_state_change_seq = before_prompt
+        .state_change_seq
+        .max(prompted.state_change_seq);
     let until = agent_wait_statuses(wait.until);
-    let effect_timeout_ms = wait.timeout_ms.map_or(effect_timeout_cap_ms, |timeout_ms| {
-        timeout_ms.min(effect_timeout_cap_ms)
-    });
+    let cap_deadline =
+        std::time::Instant::now() + std::time::Duration::from_millis(effect_timeout_cap_ms);
+    let effect_deadline = wait
+        .timeout_ms
+        .map(|timeout_ms| wait_started + std::time::Duration::from_millis(timeout_ms))
+        .map_or(cap_deadline, |overall| overall.min(cap_deadline));
     let Some(effect) = observe_prompt_effect(
         &request_id,
         &target,
@@ -288,7 +305,8 @@ fn prompt_agent_with_effect_timeout(
         prompt_state_change_seq,
         prompt_started_working,
         composer_attempt_id.as_deref(),
-        effect_timeout_ms,
+        &prompt_flight,
+        effect_deadline,
         stream,
         api_tx,
         running,
@@ -296,6 +314,7 @@ fn prompt_agent_with_effect_timeout(
     else {
         return Ok(None);
     };
+    drop(prompt_flight);
     let (mut initial, delivery, composer_submission_observed) = match effect {
         PromptEffectOutcome::Submitted(agent, composer_cleared) => (
             agent,
@@ -466,14 +485,15 @@ fn observe_prompt_effect(
     baseline: u64,
     initially_working: bool,
     composer_attempt_id: Option<&str>,
-    timeout_ms: u64,
+    prompt_flight: &crate::api::event_hub::PromptFlightGuard,
+    deadline: std::time::Instant,
     stream: &mut ApiStream,
     api_tx: &ApiRequestSender,
     running: &Arc<AtomicBool>,
 ) -> std::io::Result<Option<PromptEffectOutcome>> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
     let expected_name = before_prompt.name.as_deref().filter(|name| *name == target);
     let mut composer_observed = false;
+    let prompted_submit_abandoned = current.composer.submit_abandoned;
 
     loop {
         if should_stop_connection(stream, running)? {
@@ -493,6 +513,14 @@ fn observe_prompt_effect(
         let mut composer_clear_observed = false;
         let same_attempt = composer_attempt_id.is_some()
             && current.composer.attempt_id.as_deref() == composer_attempt_id;
+        let attempt_superseded = composer_attempt_id.is_some()
+            && current.composer.attempt_id.is_some()
+            && current.composer.attempt_id.as_deref() != composer_attempt_id;
+        let lifecycle_unattributable = initially_working
+            || prompt_flight.overlapped()
+            || attempt_superseded
+            || prompted_submit_abandoned
+            || current.composer.submit_abandoned;
         let composer_matches = same_attempt
             && current.composer.state == crate::api::schema::ComposerState::DraftPresent;
         if composer_matches {
@@ -510,7 +538,7 @@ fn observe_prompt_effect(
         }
 
         match classify_prompt_observation(
-            initially_working,
+            lifecycle_unattributable,
             baseline,
             current.state_change_seq,
             composer_clear_observed,
@@ -535,7 +563,7 @@ fn observe_prompt_effect(
                 .map(PromptEffectOutcome::Response)
                 .map(Some);
             }
-            None if initially_working
+            None if lifecycle_unattributable
                 && current.composer.evidence.region
                     == crate::api::schema::ComposerRegionEvidence::Unavailable
                 && current
@@ -547,17 +575,22 @@ fn observe_prompt_effect(
                         !crate::detect::manifest::submission_verification_supported(agent)
                     }) =>
             {
-                // When the agent was already working, lifecycle transitions cannot
-                // attribute this prompt, and the active manifest expressly cannot
-                // observe the composer. Waiting for an instrument we do not have
-                // cannot improve this receipt. When `!initially_working`, keep
-                // polling so a `state_change_seq` advance confirms submission.
+                // When lifecycle transitions cannot be uniquely attributed to
+                // this prompt (already working or overlapping sends) and the
+                // active manifest cannot observe the composer, waiting cannot
+                // improve this receipt. When lifecycle proof is attributable,
+                // keep polling until the caller deadline so a `state_change_seq`
+                // advance confirms submission.
                 return Ok(Some(PromptEffectOutcome::WrittenToPty(current)));
             }
             None => {}
         }
 
-        std::thread::sleep(CONNECTION_POLL_INTERVAL);
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            continue;
+        }
+        std::thread::sleep(remaining.min(CONNECTION_POLL_INTERVAL));
         current = match agent_get(request_id, target, api_tx) {
             Ok(agent) => agent,
             Err(_) => {
@@ -1779,6 +1812,168 @@ mod tests {
             agent_get_calls.load(Ordering::SeqCst),
             1,
             "only before_prompt should call agent_get; observe_prompt_effect must short-circuit without polling"
+        );
+    }
+
+    #[test]
+    fn overlapping_idle_prompts_without_composer_return_written_to_pty() {
+        let codex = |status, seq| {
+            let mut agent = test_agent(status, seq);
+            agent.agent = Some("codex".into());
+            agent
+        };
+        let idle = codex(crate::api::schema::AgentStatus::Idle, 10);
+        let working = codex(crate::api::schema::AgentStatus::Working, 11);
+        let event_hub = EventHub::default();
+        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+        let responder = std::thread::spawn(move || {
+            let mut pending_prompts = Vec::new();
+            let mut prompts_released = false;
+            while let Some(message) = api_rx.blocking_recv() {
+                let id = message.request.id;
+                match message.request.method {
+                    Method::AgentGet(_) => {
+                        let agent = if prompts_released {
+                            working.clone()
+                        } else {
+                            idle.clone()
+                        };
+                        let _ = message
+                            .respond_to
+                            .send(success_agent_response(id, agent, false));
+                    }
+                    Method::AgentPrompt(_) => {
+                        pending_prompts.push((id, message.respond_to));
+                        if pending_prompts.len() == 2 {
+                            prompts_released = true;
+                            for (prompt_id, respond_to) in pending_prompts.drain(..) {
+                                let _ = respond_to.send(success_agent_response(
+                                    prompt_id,
+                                    idle.clone(),
+                                    true,
+                                ));
+                            }
+                        }
+                    }
+                    other => panic!("unexpected prompt observation request: {other:?}"),
+                }
+            }
+        });
+
+        let spawn_caller = |name: &'static str| {
+            let api_tx = api_tx.clone();
+            let event_hub = event_hub.clone();
+            std::thread::spawn(move || {
+                let (client, _server, path) = local_stream_pair();
+                let mut client = ApiStream::Local(client);
+                let response = prompt_agent_with_effect_timeout(
+                    name.into(),
+                    crate::api::schema::AgentPromptParams {
+                        input_source: None,
+                        guest_prompt: None,
+                        target: "reviewer".into(),
+                        text: format!("prompt from {name}"),
+                        wait: Some(crate::api::schema::AgentPromptWaitOptions {
+                            until: vec![crate::api::schema::AgentStatus::Working],
+                            timeout_ms: Some(2_000),
+                            submission_deadline: None,
+                        }),
+                    },
+                    &mut client,
+                    &api_tx,
+                    &event_hub,
+                    &Arc::new(AtomicBool::new(true)),
+                    2_000,
+                )
+                .expect("prompt wait succeeds")
+                .expect("connection remains active");
+                drop(client);
+                let _ = std::fs::remove_file(path);
+                serde_json::from_str::<serde_json::Value>(&response).expect("decode response")
+            })
+        };
+
+        let first = spawn_caller("overlap-a");
+        let second = spawn_caller("overlap-b");
+        let first_response = first.join().expect("first caller joins");
+        let second_response = second.join().expect("second caller joins");
+        drop(api_tx);
+        responder.join().expect("responder joins");
+
+        assert_eq!(
+            first_response["result"]["delivery"], "written_to_pty",
+            "first overlapping send must not claim submitted from a shared transition: {first_response}"
+        );
+        assert_eq!(
+            second_response["result"]["delivery"], "written_to_pty",
+            "second overlapping send must not claim submitted from a shared transition: {second_response}"
+        );
+    }
+
+    #[test]
+    fn prompt_agent_bounds_effect_observation_by_original_caller_deadline() {
+        let codex = |status, seq| {
+            let mut agent = test_agent(status, seq);
+            agent.agent = Some("codex".into());
+            agent
+        };
+        let idle = codex(crate::api::schema::AgentStatus::Idle, 10);
+        let agent_get_calls = Arc::new(AtomicU64::new(0));
+        let calls_ref = Arc::clone(&agent_get_calls);
+        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+        let responder = std::thread::spawn(move || {
+            while let Some(message) = api_rx.blocking_recv() {
+                let id = message.request.id;
+                let response = match message.request.method {
+                    Method::AgentGet(_) => {
+                        calls_ref.fetch_add(1, Ordering::SeqCst);
+                        success_agent_response(id, idle.clone(), false)
+                    }
+                    Method::AgentPrompt(_) => {
+                        std::thread::sleep(std::time::Duration::from_millis(240));
+                        success_agent_response(id, idle.clone(), true)
+                    }
+                    other => panic!("unexpected prompt observation request: {other:?}"),
+                };
+                let _ = message.respond_to.send(response);
+            }
+        });
+        let (client, _server, path) = local_stream_pair();
+        let mut client = ApiStream::Local(client);
+        let response = prompt_agent_with_effect_timeout(
+            "caller-deadline-bounded".into(),
+            crate::api::schema::AgentPromptParams {
+                input_source: None,
+                guest_prompt: None,
+                target: "reviewer".into(),
+                text: "slow ack".into(),
+                wait: Some(crate::api::schema::AgentPromptWaitOptions {
+                    until: vec![crate::api::schema::AgentStatus::Working],
+                    timeout_ms: Some(200),
+                    submission_deadline: None,
+                }),
+            },
+            &mut client,
+            &api_tx,
+            &EventHub::default(),
+            &Arc::new(AtomicBool::new(true)),
+            5_000,
+        )
+        .expect("prompt wait succeeds")
+        .expect("connection remains active");
+        drop(api_tx);
+        responder.join().expect("responder joins");
+        drop(client);
+        let _ = std::fs::remove_file(path);
+        let response: serde_json::Value =
+            serde_json::from_str(&response).expect("decode prompt response");
+
+        assert_eq!(response["result"]["type"], "agent_prompted");
+        assert_eq!(response["result"]["delivery"], "written_to_pty");
+        assert_eq!(
+            agent_get_calls.load(Ordering::SeqCst),
+            1,
+            "exhausted caller timeout_ms must not restart polling after PTY ack"
         );
     }
 

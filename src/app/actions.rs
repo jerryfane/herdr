@@ -1871,6 +1871,7 @@ impl AppState {
                 None;
             if let Some(terminal) = self.terminals.get_mut(&terminal_id) {
                 terminal.last_agent_state_change_seq = Some(self.next_agent_state_change_seq);
+                terminal.sync_lifecycle_clock();
                 // Stamp when this status began, so the app can render a compact
                 // "time in current state" badge (#173). Only here, inside the
                 // previous_state != state guard, so a same-status refresh never resets it.
