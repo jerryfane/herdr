@@ -40,24 +40,33 @@ fn normalize_api_key_alias(key: &str) -> &str {
     }
 }
 
-pub(super) fn encode_api_text(runtime: &crate::terminal::TerminalRuntime, text: &str) -> Vec<u8> {
-    if runtime.bracketed_paste_enabled() {
+pub(super) fn sanitize_bracketed_paste_text(text: &str) -> std::borrow::Cow<'_, str> {
+    const END: &str = "\x1b[201~";
+    let mut text = std::borrow::Cow::Borrowed(text);
+    while text.contains(END) {
+        text = text.replace(END, "").into();
+    }
+    text
+}
+
+pub(super) fn encode_api_text_with_bracketed(text: &str, bracketed: bool) -> Vec<u8> {
+    if bracketed {
         bracketed_paste(text)
     } else {
         text.as_bytes().to_vec()
     }
 }
 
+pub(super) fn encode_api_text(runtime: &crate::terminal::TerminalRuntime, text: &str) -> Vec<u8> {
+    encode_api_text_with_bracketed(text, runtime.bracketed_paste_enabled())
+}
+
 /// `text` as one bracketed paste. Every paste end inside it is removed first,
 /// until none is left (removing one can join its neighbours into another), so
 /// the paste ends only where this says it does.
 pub(super) fn bracketed_paste(text: &str) -> Vec<u8> {
-    const END: &str = "\x1b[201~";
-    let mut text = std::borrow::Cow::Borrowed(text);
-    while text.contains(END) {
-        text = text.replace(END, "").into();
-    }
-    format!("\x1b[200~{text}{END}").into_bytes()
+    let text = sanitize_bracketed_paste_text(text);
+    format!("\x1b[200~{text}\x1b[201~").into_bytes()
 }
 
 pub(super) fn encode_api_keys(
@@ -74,16 +83,24 @@ pub(super) fn encode_api_keys(
     Ok(encoded_keys)
 }
 
-pub(super) fn encode_api_submission_parts(
+pub(super) fn encode_api_submission_parts_with_bracketed(
     runtime: &crate::terminal::TerminalRuntime,
     text: &str,
+    bracketed: bool,
 ) -> (Vec<u8>, Vec<u8>) {
-    let text = encode_api_text(runtime, text);
+    let text = encode_api_text_with_bracketed(text, bracketed);
     let enter = crossterm::event::KeyEvent::new(
         crossterm::event::KeyCode::Enter,
         crossterm::event::KeyModifiers::NONE,
     );
     (text, runtime.encode_terminal_key(enter.into()))
+}
+
+pub(super) fn encode_api_submission_parts(
+    runtime: &crate::terminal::TerminalRuntime,
+    text: &str,
+) -> (Vec<u8>, Vec<u8>) {
+    encode_api_submission_parts_with_bracketed(runtime, text, runtime.bracketed_paste_enabled())
 }
 
 pub(super) fn encode_api_submission(

@@ -9,7 +9,7 @@ mod title;
 pub(crate) use composer::{
     assess_composer, ComposerAssessment, ComposerAssessmentState, ComposerCursorObservation,
     ComposerInputSource, ComposerRegionObservation, ComposerStyleObservation,
-    ComposerVisualObservation, ComposerWrite, PromptSubmitWatch,
+    ComposerVisualObservation, ComposerWrite, PromptSubmitWatch, TerminalLifecycleClock,
 };
 pub(crate) use history_read::{merge_scrolled_up, snapshot_text, ScreenSnapshot, UpwardMerge};
 pub use id::TerminalId;

@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use crate::api::schema::EventEnvelope;
 
@@ -17,6 +17,51 @@ struct EventHubState {
     /// all a `local_only` reader can have missed.
     local_evicted_through: u64,
     events: VecDeque<HubEvent>,
+    prompt_flights: HashMap<String, PromptFlightState>,
+}
+
+#[derive(Default)]
+struct PromptFlightState {
+    active: usize,
+    generation: u64,
+}
+
+/// Tracks overlapping `agent.prompt` submissions on the same terminal so a
+/// single lifecycle transition is never attributed to two overlapping prompts.
+pub(super) struct PromptFlightGuard {
+    inner: std::sync::Arc<std::sync::Mutex<EventHubState>>,
+    terminal_id: String,
+    generation: u64,
+    started_overlapped: bool,
+}
+
+impl PromptFlightGuard {
+    pub(super) fn overlapped(&self) -> bool {
+        if self.started_overlapped {
+            return true;
+        }
+        let Ok(state) = self.inner.lock() else {
+            return true;
+        };
+        state
+            .prompt_flights
+            .get(&self.terminal_id)
+            .is_none_or(|flight| flight.generation != self.generation)
+    }
+}
+
+impl Drop for PromptFlightGuard {
+    fn drop(&mut self) {
+        let Ok(mut state) = self.inner.lock() else {
+            return;
+        };
+        if let Some(flight) = state.prompt_flights.get_mut(&self.terminal_id) {
+            flight.active = flight.active.saturating_sub(1);
+            if flight.active == 0 {
+                state.prompt_flights.remove(&self.terminal_id);
+            }
+        }
+    }
 }
 
 struct HubEvent {
@@ -98,6 +143,36 @@ impl EventHub {
             return Vec::new();
         };
         state.events_after(sequence)
+    }
+
+    pub(super) fn begin_prompt_flight(&self, terminal_id: &str) -> PromptFlightGuard {
+        let (generation, started_overlapped) = match self.inner.lock() {
+            Ok(mut state) => {
+                let flight = state
+                    .prompt_flights
+                    .entry(terminal_id.to_string())
+                    .or_default();
+                flight.generation = flight.generation.wrapping_add(1);
+                flight.active += 1;
+                (flight.generation, flight.active > 1)
+            }
+            Err(_) => (0, true),
+        };
+        PromptFlightGuard {
+            inner: std::sync::Arc::clone(&self.inner),
+            terminal_id: terminal_id.to_string(),
+            generation,
+            started_overlapped,
+        }
+    }
+
+    pub(super) fn note_prompt_activity(&self, terminal_id: &str) {
+        let Ok(mut state) = self.inner.lock() else {
+            return;
+        };
+        if let Some(flight) = state.prompt_flights.get_mut(terminal_id) {
+            flight.generation = flight.generation.wrapping_add(1);
+        }
     }
 
     /// Events after `cursor` together with the head to resume from and whether

@@ -53,14 +53,12 @@ fn input_kind_suffix(kind: Option<crate::detect::InputPromptKind>) -> &'static s
 // burst synchronously when it receives a non-character key, so appending one
 // after the paste gives the submission a deterministic paste boundary.
 fn append_codex_paste_boundary(runtime: &crate::terminal::TerminalRuntime, text: &mut Vec<u8>) {
-    let keys = match crate::app::api_helpers::encode_api_keys(runtime, &["right".to_string()]) {
-        Ok(keys) => keys,
-        Err(key) => {
-            tracing::warn!(key = %key, "failed to encode Codex paste boundary key");
-            return;
-        }
-    };
-    if let Some(key) = keys.into_iter().find(|bytes| !bytes.is_empty()) {
+    let right = crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Right,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    let key = runtime.encode_terminal_key(right.into());
+    if !key.is_empty() {
         text.extend_from_slice(&key);
     }
 }
@@ -484,7 +482,9 @@ impl App {
         let waiter_respond_to = respond_to.clone();
         let event_tx = self.event_tx.clone();
         let spawned = crate::thread_spawn::spawn_named("herdr-agent-prompt", move || {
-            let Ok((id, agent, completion, outcome, prompt_log_entry)) = handoff_rx.recv() else {
+            let Ok((id, mut agent, completion, outcome, prompt_log_entry, submit_watch)) =
+                handoff_rx.recv()
+            else {
                 return;
             };
             let result = completion.recv();
@@ -492,6 +492,20 @@ impl App {
             // written. Anything else drops the handle, which reports failure.
             // Either way the record is resolved before the caller hears back.
             let delivered = matches!(result, Ok(Ok(())));
+            if delivered {
+                let pre_enter_seq = submit_watch
+                    .pre_enter_state_change_seq
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                if pre_enter_seq > agent.state_change_seq {
+                    agent.state_change_seq = pre_enter_seq;
+                }
+                if submit_watch
+                    .pre_enter_working
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    agent.agent_status = crate::api::schema::AgentStatus::Working;
+                }
+            }
             match (outcome, delivered) {
                 (Some(outcome), true) => outcome.delivered(),
                 (outcome, _) => drop(outcome),
@@ -1298,6 +1312,16 @@ impl App {
         let Some(runtime) = self.lookup_runtime_sender(resolved.ws_idx, resolved.pane_id) else {
             return Err(agent_not_found(id, &params.target));
         };
+        let bracketed = runtime.bracketed_paste_enabled();
+        if bracketed
+            && crate::app::api_helpers::sanitize_bracketed_paste_text(&params.text).is_empty()
+        {
+            return Err(encode_error(
+                id,
+                "empty_agent_prompt",
+                "agent prompt must not be empty",
+            ));
+        }
         if !super::super::agents::runtime_hosts_agent(runtime, expected_agent) {
             return Err(encode_error(
                 id,
@@ -1316,6 +1340,7 @@ impl App {
             ws_idx: resolved.ws_idx,
             pane_id: resolved.pane_id,
             expected_agent,
+            bracketed,
             agent,
         })
     }
@@ -1330,6 +1355,7 @@ impl App {
             ws_idx,
             pane_id,
             expected_agent,
+            bracketed,
             agent,
         } = validated;
         // Every brokered prompt is recorded before anything is written, with
@@ -1378,14 +1404,26 @@ impl App {
                 return Err(encode_error(id, "agent_prompt_failed", err.to_string()));
             }
         }
+        let lifecycle_clock = self
+            .state
+            .workspaces
+            .get(ws_idx)
+            .and_then(|workspace| workspace.terminal_id(pane_id))
+            .and_then(|terminal_id| self.state.terminals.get(terminal_id))
+            .map(|terminal| {
+                terminal.sync_lifecycle_clock();
+                std::sync::Arc::clone(&terminal.lifecycle_clock)
+            });
         // Bind the occupant baseline HERE, before a single byte is written.
         // Capturing it after the blocking acknowledgement would adopt whatever
         // occupies the pane by then as the expected occupant.
         let expected_group = super::super::agents::capture_occupant_group(runtime);
-        let (text, enter) =
-            crate::app::api_helpers::encode_api_submission_parts(runtime, &params.text);
-        let text = if expected_agent == crate::detect::Agent::Codex
-            && (cfg!(windows) || !runtime.bracketed_paste_enabled())
+        let (text, enter) = crate::app::api_helpers::encode_api_submission_parts_with_bracketed(
+            runtime,
+            &params.text,
+            bracketed,
+        );
+        let text = if expected_agent == crate::detect::Agent::Codex && (cfg!(windows) || !bracketed)
         {
             let mut text = text;
             append_codex_paste_boundary(runtime, &mut text);
@@ -1396,12 +1434,28 @@ impl App {
         let submit_delay = agent_prompt_submit_delay(&params.text);
         let composer_baseline = runtime.detection_content_seq();
         let submit_watch = std::sync::Arc::new(crate::terminal::PromptSubmitWatch::default());
+        let occupant_check =
+            super::super::agents::runtime_agent_guard(runtime, expected_agent, expected_group);
+        let pre_enter_watch = std::sync::Arc::clone(&submit_watch);
         let guard = crate::pty::actor::SubmissionGuard {
-            occupant_unchanged: std::sync::Arc::new(super::super::agents::runtime_agent_guard(
-                runtime,
-                expected_agent,
-                expected_group,
-            )),
+            occupant_unchanged: std::sync::Arc::new(move || {
+                if !occupant_check() {
+                    return false;
+                }
+                if let Some(clock) = lifecycle_clock.as_ref() {
+                    pre_enter_watch.pre_enter_state_change_seq.store(
+                        clock
+                            .state_change_seq
+                            .load(std::sync::atomic::Ordering::SeqCst),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    pre_enter_watch.pre_enter_working.store(
+                        clock.working.load(std::sync::atomic::Ordering::SeqCst),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                }
+                true
+            }),
             watch: Some(std::sync::Arc::clone(&submit_watch)),
         };
         let completion = runtime
@@ -1413,7 +1467,7 @@ impl App {
                 Some(guard),
             )
             .map_err(|err| encode_error(id.clone(), "agent_prompt_failed", err.to_string()))?;
-        self.record_pane_prompt_submit_watch(ws_idx, pane_id, submit_watch);
+        self.record_pane_prompt_submit_watch(ws_idx, pane_id, std::sync::Arc::clone(&submit_watch));
         self.record_pane_composer_write(
             ws_idx,
             pane_id,
@@ -1466,7 +1520,14 @@ impl App {
         } else {
             None
         };
-        Ok((id, agent, completion, outcome, prompt_log_entry))
+        Ok((
+            id,
+            agent,
+            completion,
+            outcome,
+            prompt_log_entry,
+            submit_watch,
+        ))
     }
 
     pub(super) fn handle_agent_read(
@@ -1703,6 +1764,7 @@ type PromptSubmission = (
     Option<crate::agent_transcript::PromptOutcome>,
     // The pending prompt log entry this submission settles.
     Option<String>,
+    std::sync::Arc<crate::terminal::PromptSubmitWatch>,
 );
 
 struct ValidatedAgentPrompt {
@@ -1710,6 +1772,7 @@ struct ValidatedAgentPrompt {
     ws_idx: usize,
     pane_id: crate::layout::PaneId,
     expected_agent: crate::detect::Agent,
+    bracketed: bool,
     agent: crate::api::schema::AgentInfo,
 }
 
@@ -3466,6 +3529,44 @@ mod tests {
         let unwritten: crate::api::schema::ErrorResponse =
             serde_json::from_str(&unwritten).unwrap();
         assert_eq!(unwritten.error.code, "agent_prompt_failed");
+    }
+
+    #[tokio::test]
+    async fn agent_prompt_rejects_prompt_empty_after_stripping_paste_end_marker() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_detected_state(Some(Agent::Claude), AgentState::Idle);
+        let (runtime, mut rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+                80, 24, 0, b"", 4,
+            );
+        runtime.test_process_pty_bytes(b"\x1b[?1004h\x1b[?2004h");
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        for raw in ["\x1b[201~", "\x1b[2\x1b[201~01~"] {
+            let response = run_deferred_agent_prompt(
+                &mut app,
+                "req-empty-sanitized",
+                AgentPromptParams {
+                    input_source: None,
+                    guest_prompt: None,
+                    target: "reviewer".into(),
+                    text: raw.into(),
+                    wait: None,
+                },
+            );
+            let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+            assert_eq!(error.error.code, "empty_agent_prompt");
+            assert!(
+                rx.try_recv().is_err(),
+                "empty effective prompt must not write focus, paste, or Enter to PTY"
+            );
+        }
     }
 
     #[tokio::test]
