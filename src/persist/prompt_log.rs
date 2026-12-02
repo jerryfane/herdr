@@ -67,6 +67,9 @@ struct PromptLogFile {
     /// result, by terminal id, oldest first.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     releases: BTreeMap<String, Vec<ReleasedAgent>>,
+    /// Request ids a release retired, by terminal id ([`PromptLog::retired_reports`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    retired_reports: BTreeMap<String, Vec<UnmatchedReport>>,
 }
 
 /// Snapshot passed to the background writer thread so no file I/O runs on the
@@ -154,6 +157,13 @@ pub struct PromptLog {
     /// nothing received after it matches, promotes or replays that, and it
     /// applies to that alone once nothing waits ([`Self::replay`]).
     released: BTreeMap<String, Vec<ReleasedAgent>>,
+    /// Per terminal, oldest first: the request ids of the reports released
+    /// agents sent there that their release retired (applied reports on the
+    /// entries it covered or closed, unmatched ids received by then). A
+    /// delayed retry of one from the released integration changes nothing,
+    /// even when the replacement agent logs the same text under the same
+    /// hook source. Bounded like [`Self::unmatched_reports`].
+    retired_reports: BTreeMap<String, Vec<UnmatchedReport>>,
     /// Arrival sequence of the newest consumption report received.
     last_arrival: u64,
     new_terminal_entries: Vec<NewTerminalEntry>,
@@ -320,6 +330,7 @@ impl PromptLog {
                 unmatched_reports,
                 held_completions: self.held_completions.clone(),
                 releases: self.released.clone(),
+                retired_reports: self.retired_reports.clone(),
             },
         })
     }
@@ -731,6 +742,13 @@ impl PromptLog {
             .get(terminal_id)
             .and_then(|releases| releases.last())
             .map(|release| release.arrival);
+        if self
+            .retired_reports
+            .get(terminal_id)
+            .is_some_and(|ids| ids.iter().any(|id| id.request_id == request_id))
+        {
+            return true;
+        }
         self.unmatched_reports.get(terminal_id).is_some_and(|ids| {
             ids.iter().any(|id| {
                 id.request_id == request_id
@@ -948,10 +966,10 @@ impl PromptLog {
 
     /// The agent on `terminal_id` exited or its pane closed. Once what it
     /// reported has applied, its open (`working` / `queued`) entries become
-    /// `gone` and its unmatched report ids go, as a released integration's
-    /// reports are refused ([`Self::finish_release`]). For the same reason
-    /// the request ids of its applied reports on entries it closed go at
-    /// once: no retry of one can come, so they are no retry history.
+    /// `gone` and its unmatched report ids are retired
+    /// ([`Self::finish_release`]). The request ids of its applied reports on
+    /// entries it closed are retired at once: a delayed retry of one from the
+    /// released integration stays a no-op ([`Self::retired_reports`]).
     ///
     /// The release queues behind the reports and turn completions that wait
     /// on a pending Enter ([`Self::replay`]): exits and submission results
@@ -982,7 +1000,15 @@ impl PromptLog {
             if entry.state.is_open() || parked {
                 entries.push(entry.id.clone());
             } else {
-                forgotten |= self.consumed_reports.remove(&entry.id).is_some();
+                if let Some(report) = self.consumed_reports.remove(&entry.id) {
+                    forgotten = true;
+                    remember_unmatched(
+                        &mut self.retired_reports,
+                        terminal_id,
+                        report.request_id,
+                        self.last_arrival,
+                    );
+                }
             }
         }
         let held_completions = self
@@ -1024,8 +1050,9 @@ impl PromptLog {
 
     /// Apply the release at `at` in `terminal_id`'s queue now that nothing
     /// the released agent reported waits ([`Self::mark_terminal_gone`]): the
-    /// entries it covers become `gone` if still open, the request ids of the
-    /// reports naming them go, and so do the unmatched ids received by then.
+    /// entries it covers become `gone` if still open, and the request ids of
+    /// the reports naming them and the unmatched ids received by then move to
+    /// [`Self::retired_reports`], so a delayed retry of one changes nothing.
     /// Returns true if any entry changed.
     fn finish_release(&mut self, terminal_id: &str, at: usize) -> bool {
         let Some(releases) = self.released.get_mut(terminal_id) else {
@@ -1036,13 +1063,30 @@ impl PromptLog {
             self.released.remove(terminal_id);
         }
         if let Some(ids) = self.unmatched_reports.get_mut(terminal_id) {
-            ids.retain(|id| id.arrival > release.arrival);
+            let retired: Vec<UnmatchedReport> = ids
+                .extract_if(.., |id| id.arrival <= release.arrival)
+                .collect();
             if ids.is_empty() {
                 self.unmatched_reports.remove(terminal_id);
             }
+            for id in retired {
+                remember_unmatched(
+                    &mut self.retired_reports,
+                    terminal_id,
+                    id.request_id,
+                    id.arrival,
+                );
+            }
         }
         for entry_id in &release.entries {
-            self.consumed_reports.remove(entry_id);
+            if let Some(report) = self.consumed_reports.remove(entry_id) {
+                remember_unmatched(
+                    &mut self.retired_reports,
+                    terminal_id,
+                    report.request_id,
+                    self.last_arrival,
+                );
+            }
         }
         self.touch();
         let entries: HashSet<&str> = release.entries.iter().map(String::as_str).collect();
@@ -1056,9 +1100,13 @@ impl PromptLog {
     /// ids kept for one go. A live handoff keeps them, as its agents keep
     /// running. Returns true if any entry changed.
     pub fn mark_open_entries_gone(&mut self, now_ms: u64) -> bool {
-        if !self.unmatched_reports.is_empty() || !self.consumed_reports.is_empty() {
+        if !self.unmatched_reports.is_empty()
+            || !self.consumed_reports.is_empty()
+            || !self.retired_reports.is_empty()
+        {
             self.unmatched_reports.clear();
             self.consumed_reports.clear();
+            self.retired_reports.clear();
             self.touch();
         }
         let changed = self.mark_open_gone(|_| true);
@@ -1617,7 +1665,7 @@ pub fn load_in(dir: &Path, now_ms: u64) -> PromptLog {
             return PromptLog::default();
         }
     };
-    let mut parsed: PromptLogFile = match serde_json::from_str(&content) {
+    let parsed: PromptLogFile = match serde_json::from_str(&content) {
         Ok(parsed) => parsed,
         Err(err) => {
             warn!(path = %path.display(), err = %err, "failed to parse prompt log; starting empty");
@@ -1625,7 +1673,7 @@ pub fn load_in(dir: &Path, now_ms: u64) -> PromptLog {
         }
     };
     let stored = parsed.entries.len();
-    let released = std::mem::take(&mut parsed.releases);
+    let released = parsed.releases;
     let last_arrival = parsed
         .reports
         .values()
@@ -1633,6 +1681,13 @@ pub fn load_in(dir: &Path, now_ms: u64) -> PromptLog {
         .chain(
             parsed
                 .unmatched_reports
+                .values()
+                .flatten()
+                .map(|id| id.arrival),
+        )
+        .chain(
+            parsed
+                .retired_reports
                 .values()
                 .flatten()
                 .map(|id| id.arrival),
@@ -1645,6 +1700,7 @@ pub fn load_in(dir: &Path, now_ms: u64) -> PromptLog {
         revision: parsed.revision,
         consumed_reports: parsed.reports.into_iter().collect(),
         unmatched_reports: parsed.unmatched_reports,
+        retired_reports: parsed.retired_reports,
         held_completions: parsed.held_completions,
         released,
         last_arrival,
@@ -1653,7 +1709,8 @@ pub fn load_in(dir: &Path, now_ms: u64) -> PromptLog {
     log.normalize(now_ms);
     let mut changed = log.entries.len() != stored;
     // A store from before the terminal cap can hold more retry history.
-    let trimmed = trim_unmatched_terminals(&mut log.unmatched_reports);
+    let trimmed = trim_unmatched_terminals(&mut log.unmatched_reports)
+        | trim_unmatched_terminals(&mut log.retired_reports);
     let mut waiting: Vec<String> = log.held_completions.keys().cloned().collect();
     waiting.extend(log.released.keys().cloned());
     waiting.extend(
@@ -3759,6 +3816,59 @@ mod tests {
             Some("new agent reply")
         ));
         assert_eq!(reply_of(&log, &new), replied("new agent reply"));
+    }
+
+    #[test]
+    fn review_delayed_retry_of_a_retired_report_id_is_ignored() {
+        let mut log = PromptLog::default();
+        chat(
+            &mut log,
+            1_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "busy",
+            false,
+        );
+        let old = chat(
+            &mut log,
+            1_100,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "same",
+            true,
+        );
+        assert!(log.advance_consumed("term-1", "r1", Some("same"), None, 1_200));
+        assert_eq!(state_of(&log, &old), Some(PromptLogState::Working));
+        assert!(log.complete_turn("term-1", TurnOutcome::Completed, 1_300, Some("old done")));
+        assert_eq!(reply_of(&log, &old), replied("old done"));
+        log.mark_terminal_gone("term-1", 1_400);
+        // The replacement agent: same terminal, hook source and label, and a
+        // queued prompt with the same text.
+        chat(
+            &mut log,
+            2_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "busy",
+            false,
+        );
+        let new = chat(
+            &mut log,
+            2_100,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "same",
+            true,
+        );
+        // A delayed retry of the old report is a no-op, across a handoff too.
+        assert!(!log.advance_consumed("term-1", "r1", Some("same"), None, 2_200));
+        let mut log = hand_off(&log, 2_250);
+        assert!(!log.advance_consumed("term-1", "r1", Some("same"), None, 2_300));
+        assert_eq!(state_of(&log, &new), Some(PromptLogState::Queued));
+        assert_eq!(reply_of(&log, &old), replied("old done"));
+        // A fresh id still applies to the replacement's prompt.
+        assert!(log.advance_consumed("term-1", "r2", Some("same"), None, 2_400));
+        assert_eq!(state_of(&log, &new), Some(PromptLogState::Working));
     }
 
     #[test]
