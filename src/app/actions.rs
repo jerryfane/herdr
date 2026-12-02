@@ -1877,9 +1877,9 @@ impl AppState {
                 let previous_status_since_ms = terminal
                     .agent_status_since_unix_ms
                     .replace(transition_now_ms);
-                // A delivered non-owner prompt becomes durable here, so the
+                // A delivered brokered prompt becomes durable here, so the
                 // next session save keeps it.
-                if terminal.other_prompts.prune() {
+                if terminal.brokered_prompts.prune() {
                     self.session_dirty = true;
                 }
                 if change.previous_state == AgentState::Idle

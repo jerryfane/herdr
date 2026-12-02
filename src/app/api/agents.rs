@@ -907,7 +907,7 @@ impl App {
             .or(input_mark.map(|(epoch, _)| (epoch, 0)));
         self.reported_agent_state(terminal) == crate::detect::AgentState::Idle
             && !submit_in_flight
-            && !terminal.other_prompts.has_pending()
+            && !terminal.brokered_prompts.has_pending()
             && !self.has_active_topic_workers(&terminal.id)
             && input_mark == busy_mark
     }
@@ -1022,7 +1022,7 @@ impl App {
                         .terminals
                         .get(&terminal_id)
                         .is_some_and(|terminal| {
-                            terminal.other_prompts.has_pending()
+                            terminal.brokered_prompts.has_pending()
                                 || terminal
                                     .prompt_submit_abandoned
                                     .as_ref()
@@ -1300,22 +1300,29 @@ impl App {
             expected_agent,
             agent,
         } = validated;
-        // A non-owner prompt is recorded before anything is written, and its
-        // record resolves from this submission's own outcome: delivered by the
-        // completion waiter, failed if the handle is dropped on any other path.
-        let outcome = if params.input_source.is_none() {
-            match self.admit_pane_other_prompt(ws_idx, pane_id, &params.text) {
-                Ok(outcome) => outcome,
-                Err(crate::agent_transcript::TooManyPendingPrompts) => {
-                    return Err(encode_error(
-                        id,
-                        "too_many_pending_prompts",
-                        "too many prompts to this agent are still being submitted; retry once they finish",
-                    ));
-                }
+        // Every brokered prompt is recorded before anything is written, with
+        // who sent it, and its record resolves from this submission's own
+        // outcome: delivered by the completion waiter, failed if the handle is
+        // dropped on any other path. A non-owner prompt herdr cannot track is
+        // refused; the owner's is sent untracked, its turn left unmarked.
+        let origin = match params.input_source {
+            Some(crate::api::schema::InputSource::App) => crate::terminal::TurnOrigin::Mine,
+            None => crate::terminal::TurnOrigin::Other,
+        };
+        let outcome = match self.admit_pane_brokered_prompt(ws_idx, pane_id, &params.text, origin) {
+            Ok(outcome) => outcome,
+            Err(crate::agent_transcript::TooManyPendingPrompts)
+                if origin == crate::terminal::TurnOrigin::Mine =>
+            {
+                None
             }
-        } else {
-            None
+            Err(crate::agent_transcript::TooManyPendingPrompts) => {
+                return Err(encode_error(
+                    id,
+                    "too_many_pending_prompts",
+                    "too many prompts to this agent are still being submitted; retry once they finish",
+                ));
+            }
         };
         let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
             return Err(agent_not_found(id, &params.target));
@@ -8796,6 +8803,40 @@ mod tests {
                 turns["result"]["turns"]["records"][0]["turn_origin"], "mine",
                 "{turns}"
             );
+            assert_eq!(remembered_origins(&h), [TurnOrigin::Mine]);
+        }
+
+        /// Who sent each prompt the pane remembers for its transcript marks.
+        fn remembered_origins(h: &Harness) -> Vec<TurnOrigin> {
+            h.app.state.terminals[&h.terminal_id]
+                .brokered_prompts
+                .delivered()
+                .iter()
+                .map(|prompt| prompt.origin)
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn a_guest_prompt_is_remembered_as_not_the_owners() {
+            let mut h = harness();
+            let response = run_deferred_agent_prompt(
+                &mut h.app,
+                "prompt",
+                AgentPromptParams {
+                    target: h.pane.clone(),
+                    text: "Ana (via HerdrUp): fix the build".into(),
+                    wait: None,
+                    input_source: None,
+                    guest_prompt: Some(crate::api::schema::GuestPromptContext {
+                        id: "guest-1".into(),
+                        name: "Ana".into(),
+                        raw_text: "fix the build".into(),
+                    }),
+                },
+            );
+            assert!(response.contains("\"result\""), "{response}");
+            h.report("working");
+            assert_eq!(remembered_origins(&h), [TurnOrigin::Other]);
         }
 
         #[tokio::test]
@@ -8807,7 +8848,8 @@ mod tests {
             assert_eq!(alert.turn_origin, Some(TurnOrigin::Other));
             assert_eq!(delivered(&alert), (false, true));
             let terminal = &h.app.state.terminals[&h.terminal_id];
-            assert_eq!(terminal.other_prompts.len(), 1);
+            assert_eq!(remembered_origins(&h), [TurnOrigin::Other]);
+            assert_eq!(terminal.brokered_prompts.len(), 1);
         }
 
         #[tokio::test]
@@ -8900,7 +8942,11 @@ mod tests {
             assert!(response.contains("\"error\""), "{response}");
             h.report("working");
             let terminal = &h.app.state.terminals[&h.terminal_id];
-            assert_eq!(terminal.other_prompts.len(), 0, "the failed record is gone");
+            assert_eq!(
+                terminal.brokered_prompts.len(),
+                0,
+                "the failed record is gone"
+            );
 
             // The owner then sends the same text; its transcript turn stays
             // unmarked.
@@ -8909,7 +8955,7 @@ mod tests {
             let page = crate::agent_transcript::read_page(
                 &session.path,
                 &crate::agent_transcript::PageRequest {
-                    other_prompts: terminal.other_prompts.delivered(),
+                    brokered_prompts: terminal.brokered_prompts.delivered(),
                     ..Default::default()
                 },
             )
@@ -8929,8 +8975,8 @@ mod tests {
             h.prompt("continue", None);
             h.report("working");
             let terminal = &h.app.state.terminals[&h.terminal_id];
-            assert_eq!(terminal.other_prompts.len(), 1);
-            assert_eq!(terminal.other_prompts.delivered().len(), 1);
+            assert_eq!(terminal.brokered_prompts.len(), 1);
+            assert_eq!(terminal.brokered_prompts.delivered().len(), 1);
         }
 
         #[tokio::test]
@@ -8943,8 +8989,8 @@ mod tests {
             let _in_flight: Vec<_> = (0..crate::agent_transcript::PENDING_PROMPT_LIMIT)
                 .map(|n| {
                     terminal
-                        .other_prompts
-                        .admit(&format!("job {n}"), 1)
+                        .brokered_prompts
+                        .admit(&format!("job {n}"), 1, TurnOrigin::Other)
                         .unwrap()
                 })
                 .collect();
@@ -8963,8 +9009,31 @@ mod tests {
             .unwrap();
             assert!(response.contains("too_many_pending_prompts"), "{response}");
             assert!(rx.try_recv().is_err(), "nothing was written");
-            // The owner's own prompts are not tracked, so they still go out.
+            // The owner's prompts are limited on their own, so they still go
+            // out and are remembered.
             h.prompt("owner prompt", Some(InputSource::App));
+            h.report("working");
+            assert_eq!(remembered_origins(&h), [TurnOrigin::Mine]);
+        }
+
+        #[tokio::test]
+        async fn an_owner_prompt_goes_out_untracked_while_too_many_are_pending() {
+            let mut h = harness();
+            let terminal = h.app.state.terminals.get_mut(&h.terminal_id).unwrap();
+            let _in_flight: Vec<_> = (0..crate::agent_transcript::PENDING_PROMPT_LIMIT)
+                .map(|n| {
+                    terminal
+                        .brokered_prompts
+                        .admit(&format!("app {n}"), 1, TurnOrigin::Mine)
+                        .unwrap()
+                })
+                .collect();
+            h.prompt("owner prompt", Some(InputSource::App));
+            h.report("working");
+            assert!(
+                remembered_origins(&h).is_empty(),
+                "sent, but its turn is left unmarked"
+            );
         }
 
         #[tokio::test]

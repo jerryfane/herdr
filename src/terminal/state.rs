@@ -392,10 +392,10 @@ pub struct TerminalState {
     /// Origin of the current (or next) turn; `None` while unknown. Cleared when
     /// a turn completes and copied onto its `TurnRecord`.
     pub(crate) turn_origin: Option<TurnOrigin>,
-    /// Brokered `agent.prompt` texts that were not the owner's, so
-    /// `agent.transcript` can mark their user turns. Delivered ones are
-    /// persisted with the pane.
-    pub(crate) other_prompts: crate::agent_transcript::OtherPromptLog,
+    /// Brokered `agent.prompt` texts with who sent them (the owner's
+    /// `input_source: "app"` or anyone else), so `agent.transcript` can mark
+    /// their user turns. Delivered ones are persisted with the pane.
+    pub(crate) brokered_prompts: crate::agent_transcript::BrokeredPromptLog,
     pub last_agent_completion_seq: Option<u64>,
     pub revision: u64,
     pub launch_argv: Option<Vec<String>>,
@@ -508,7 +508,7 @@ impl TerminalState {
             turn_records: VecDeque::with_capacity(TURN_RECORD_LIMIT),
             turn_abort_pending_at: None,
             turn_origin: None,
-            other_prompts: Default::default(),
+            brokered_prompts: Default::default(),
             last_agent_completion_seq: None,
             revision: 0,
             launch_argv: None,

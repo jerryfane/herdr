@@ -135,15 +135,17 @@ impl App {
         }
     }
 
-    /// Admit a brokered prompt that is not the owner's, before it is written,
-    /// so the transcript can mark its user turn once the submission reports
-    /// it delivered through the returned handle. `None` when the pane has no
-    /// terminal; an error while too many are still submitting.
-    pub(crate) fn admit_pane_other_prompt(
+    /// Admit a brokered prompt sent for `origin` (the owner's or anyone
+    /// else's), before it is written, so the transcript can mark its user turn
+    /// once the submission reports it delivered through the returned handle.
+    /// `None` when the pane has no terminal; an error while too many of that
+    /// origin are still submitting.
+    pub(crate) fn admit_pane_brokered_prompt(
         &mut self,
         ws_idx: usize,
         pane_id: crate::layout::PaneId,
         text: &str,
+        origin: crate::terminal::TurnOrigin,
     ) -> Result<
         Option<crate::agent_transcript::PromptOutcome>,
         crate::agent_transcript::TooManyPendingPrompts,
@@ -160,10 +162,12 @@ impl App {
         let Some(terminal) = self.state.terminals.get_mut(&terminal_id) else {
             return Ok(None);
         };
-        let saved_changed = terminal.other_prompts.prune();
-        let outcome = terminal
-            .other_prompts
-            .admit(text, crate::app::actions::current_unix_ms())?;
+        let saved_changed = terminal.brokered_prompts.prune();
+        let outcome = terminal.brokered_prompts.admit(
+            text,
+            crate::app::actions::current_unix_ms(),
+            origin,
+        )?;
         if saved_changed {
             self.state.mark_session_dirty();
         }

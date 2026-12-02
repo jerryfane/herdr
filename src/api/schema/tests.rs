@@ -1321,6 +1321,7 @@ fn success_response_round_trips() {
                 transcript_relay_entries: false,
                 transcript_agy: false,
                 prompt_log: false,
+                transcript_owner_origin: false,
             }),
         },
     };

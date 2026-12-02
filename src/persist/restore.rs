@@ -460,9 +460,9 @@ fn unavailable_restored_terminal(
         terminal.manual_label = pane.label.clone();
         terminal.launch_argv = pane.launch_argv.clone();
         terminal.fence_identity = pane.fence_identity();
-        // The transcript stays readable, so keep marking its non-owner turns.
-        terminal.other_prompts =
-            crate::agent_transcript::OtherPromptLog::restored(pane.other_prompts.iter().cloned());
+        // The transcript stays readable, so keep marking its brokered turns.
+        terminal.brokered_prompts =
+            crate::agent_transcript::BrokeredPromptLog::restored(pane.brokered_prompts());
         if let Some(session) = restored_terminal_agent_session(pane.agent_session.as_ref(), false) {
             terminal.set_persisted_agent_session(session);
         }
@@ -549,9 +549,9 @@ fn restore_tab(
         let saved_fence = saved_pane
             .map(super::snapshot::PaneSnapshot::fence_identity)
             .unwrap_or_default();
-        let saved_other_prompts = crate::agent_transcript::OtherPromptLog::restored(
+        let saved_brokered_prompts = crate::agent_transcript::BrokeredPromptLog::restored(
             saved_pane
-                .map(|p| p.other_prompts.clone())
+                .map(super::snapshot::PaneSnapshot::brokered_prompts)
                 .unwrap_or_default(),
         );
         let saved_agent_session = saved_pane.and_then(|p| p.agent_session.as_ref());
@@ -643,7 +643,7 @@ fn restore_tab(
             terminal.agent_topics_enabled = saved_agent_topics_enabled;
             terminal.topics_switch_pending = saved_topics_switch_pending;
             terminal.fence_identity = saved_fence.clone();
-            terminal.other_prompts = saved_other_prompts.clone();
+            terminal.brokered_prompts = saved_brokered_prompts.clone();
             if let Some(session) = restored_agent_session {
                 terminal.set_persisted_agent_session(session);
             }
@@ -761,7 +761,7 @@ fn restore_tab(
                 terminal.agent_topics_enabled = saved_agent_topics_enabled;
                 terminal.topics_switch_pending = saved_topics_switch_pending;
                 terminal.fence_identity = saved_fence.clone();
-                terminal.other_prompts = saved_other_prompts.clone();
+                terminal.brokered_prompts = saved_brokered_prompts.clone();
                 if let Some(session) = restored_agent_session {
                     terminal.set_persisted_agent_session(session);
                 }
@@ -1120,6 +1120,7 @@ mod tests {
                         0,
                         super::super::snapshot::PaneSnapshot {
                             other_prompts: Vec::new(),
+                            owner_prompts: Vec::new(),
                             cwd,
                             label: None,
                             agent_name: None,
@@ -1416,6 +1417,7 @@ mod tests {
                         0,
                         super::super::snapshot::PaneSnapshot {
                             other_prompts: Vec::new(),
+                            owner_prompts: Vec::new(),
                             cwd: cwd.clone(),
                             label: Some("herdr-app".into()),
                             agent_name: Some("herdr-app".into()),
@@ -1858,10 +1860,20 @@ mod tests {
             };
             snapshot.workspaces[0].worktree_space = Some(membership.clone());
             let failed = snapshot.workspaces[0].tabs[0].panes.get_mut(&1).unwrap();
-            let saved_prompts = vec![crate::agent_transcript::OtherPrompt::new("review PR 12", 1)];
+            let saved_prompts = vec![crate::agent_transcript::BrokeredPrompt::new(
+                "review PR 12",
+                1,
+                crate::terminal::TurnOrigin::Other,
+            )];
+            let saved_owner_prompts = vec![crate::agent_transcript::BrokeredPrompt::new(
+                "fix the build",
+                2,
+                crate::terminal::TurnOrigin::Mine,
+            )];
             failed.cwd = missing.clone();
             failed.label = Some("keep my pane".into());
             failed.other_prompts = saved_prompts.clone();
+            failed.owner_prompts = saved_owner_prompts.clone();
             failed.agent_session = Some(super::super::snapshot::PaneAgentSessionSnapshot {
                 source: "herdr:opencode".into(),
                 agent: "opencode".into(),
@@ -1871,6 +1883,7 @@ mod tests {
             // The other workspace's pane fails to spawn when the shell is missing.
             for pane in snapshot.workspaces[1].tabs[0].panes.values_mut() {
                 pane.other_prompts = saved_prompts.clone();
+                pane.owner_prompts = saved_owner_prompts.clone();
             }
             let (events, _rx) = mpsc::channel(32);
             let (workspaces, terminals, runtimes) = restore(
@@ -1918,9 +1931,17 @@ mod tests {
                 pane.other_prompts, saved_prompts,
                 "an unavailable pane keeps its non-owner prompt digests"
             );
+            assert_eq!(
+                pane.owner_prompts, saved_owner_prompts,
+                "and its owner prompt digests, apart"
+            );
             for pane in captured.workspaces[1].tabs[0].panes.values() {
                 assert_eq!(
                     pane.other_prompts, saved_prompts,
+                    "missing_shell={missing_shell}"
+                );
+                assert_eq!(
+                    pane.owner_prompts, saved_owner_prompts,
                     "missing_shell={missing_shell}"
                 );
             }
@@ -1968,6 +1989,7 @@ mod tests {
                         0,
                         super::super::snapshot::PaneSnapshot {
                             other_prompts: Vec::new(),
+                            owner_prompts: Vec::new(),
                             cwd,
                             label: Some("reviewer".into()),
                             agent_name: Some("reviewer".into()),
@@ -2057,6 +2079,7 @@ mod tests {
                         0,
                         super::super::snapshot::PaneSnapshot {
                             other_prompts: Vec::new(),
+                            owner_prompts: Vec::new(),
                             cwd,
                             label: None,
                             agent_name: None,
@@ -2149,6 +2172,7 @@ mod tests {
                             10,
                             super::super::snapshot::PaneSnapshot {
                                 other_prompts: Vec::new(),
+                                owner_prompts: Vec::new(),
                                 cwd: cwd.clone(),
                                 label: None,
                                 agent_name: None,
@@ -2168,6 +2192,7 @@ mod tests {
                             20,
                             super::super::snapshot::PaneSnapshot {
                                 other_prompts: Vec::new(),
+                                owner_prompts: Vec::new(),
                                 cwd: cwd.clone(),
                                 label: None,
                                 agent_name: None,
@@ -2230,6 +2255,7 @@ mod tests {
                 id.parse::<u32>().unwrap(),
                 super::super::snapshot::PaneSnapshot {
                     other_prompts: Vec::new(),
+                    owner_prompts: Vec::new(),
                     cwd: cwd.clone(),
                     label: None,
                     agent_name: None,
@@ -2248,6 +2274,7 @@ mod tests {
         };
         let final_pane = super::super::snapshot::PaneSnapshot {
             other_prompts: Vec::new(),
+            owner_prompts: Vec::new(),
             cwd: cwd.clone(),
             label: Some("planner".into()),
             agent_name: Some("planner".into()),
@@ -2416,6 +2443,7 @@ mod tests {
                         0,
                         super::super::snapshot::PaneSnapshot {
                             other_prompts: Vec::new(),
+                            owner_prompts: Vec::new(),
                             cwd,
                             label: None,
                             agent_name: None,
@@ -2736,6 +2764,7 @@ mod tests {
             0,
             super::super::snapshot::PaneSnapshot {
                 other_prompts: Vec::new(),
+                owner_prompts: Vec::new(),
                 cwd: cwd.clone(),
                 label: None,
                 agent_name: None,

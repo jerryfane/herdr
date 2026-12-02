@@ -25,10 +25,10 @@ use crate::api::schema::{
 };
 
 use super::normalize::{self, DETAIL_MAX_CHARS, NOTE_BODY_MAX_CHARS};
-use super::origin::{self, OtherPrompt};
+use super::origin::{self, BrokeredPrompt};
 use super::{
-    json_len, mark_other_origins, user_entry, Page, PageRequest, TranscriptError, DEFAULT_TURNS,
-    MAX_TURNS, PAGE_RECORD_BUDGET,
+    json_len, mark_origins, user_entry, MarkedTurn, Page, PageRequest, TranscriptError,
+    DEFAULT_TURNS, MAX_TURNS, PAGE_RECORD_BUDGET,
 };
 
 const STEP_TYPE_USER_INPUT: i64 = 14;
@@ -868,7 +868,7 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
         let child_path = child_db_path(path, sub_id).ok_or(TranscriptError::SubagentNotFound)?;
         let child_request = PageRequest {
             subagent: None,
-            other_prompts: Vec::new(),
+            brokered_prompts: Vec::new(),
             ..request.clone()
         };
         let (child_session_id, child_steps, child_model) = load_conversation(&child_path)?;
@@ -960,7 +960,7 @@ fn empty_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptErro
         tip: None,
         running: Vec::new(),
         running_emitted: Vec::new(),
-        origins: Some(origin::fingerprint(&request.other_prompts)),
+        origins: Some(origin::fingerprint(&request.brokered_prompts)),
         floor: Some(0),
         tip_reply: None,
     }
@@ -1167,8 +1167,8 @@ fn page_steps_with_db(
     limit: usize,
     db_path: Option<&Path>,
 ) -> Result<Page, TranscriptError> {
-    let other_prompts = request.other_prompts.as_slice();
-    let origins = origin::fingerprint(other_prompts);
+    let brokered_prompts = request.brokered_prompts.as_slice();
+    let origins = origin::fingerprint(brokered_prompts);
     let max_next_idx = steps.last().map_or(0, |s| s.idx.saturating_add(1));
 
     let pos_of_idx = |target_idx: u32| -> Option<usize> {
@@ -1258,7 +1258,7 @@ fn page_steps_with_db(
 
     let mut entries = Vec::new();
     let mut resent_ids = Vec::new();
-    let mut others: Option<Vec<(usize, String)>> = None;
+    let mut marks: Option<Vec<MarkedTurn>> = None;
     let mut pending_turn_end: Option<usize> = None;
 
     if is_after {
@@ -1292,15 +1292,15 @@ fn page_steps_with_db(
             None
         };
         if let Some(range) = replay {
-            let matched = other_user_turns(steps, other_prompts);
-            for &(pos, _) in matched.iter().filter(|(pos, _)| range.contains(pos)) {
+            let matched = marked_user_turns(steps, brokered_prompts);
+            for &(pos, _, _) in matched.iter().filter(|(pos, _, _)| range.contains(pos)) {
                 let before_len = entries.len();
                 render_step(steps, pos, false, &mut entries);
                 for entry in &entries[before_len..] {
                     resent_ids.push(entry.id().to_owned());
                 }
             }
-            others = Some(matched);
+            marks = Some(matched);
         }
 
         // Re-send any previously-running/generating tool or planner step before
@@ -1442,7 +1442,7 @@ fn page_steps_with_db(
 
     let start = match request.max_bytes {
         Some(max_bytes) if !is_after => {
-            let matched = other_user_turns(steps, other_prompts);
+            let matched = marked_user_turns(steps, brokered_prompts);
             let kept = render_within(
                 steps,
                 start,
@@ -1451,7 +1451,7 @@ fn page_steps_with_db(
                 &matched,
                 &mut entries,
             );
-            others = Some(matched);
+            marks = Some(matched);
             kept
         }
         _ => {
@@ -1465,12 +1465,12 @@ fn page_steps_with_db(
     let has_user = entries
         .iter()
         .any(|entry| matches!(entry, TranscriptEntry::User { .. }));
-    let others = match others {
-        Some(o) => o,
-        None if has_user => other_user_turns(steps, other_prompts),
+    let marks = match marks {
+        Some(marks) => marks,
+        None if has_user => marked_user_turns(steps, brokered_prompts),
         None => Vec::new(),
     };
-    mark_other_origins(&mut entries, &others);
+    mark_origins(&mut entries, &marks);
 
     let before = (!is_after && start > 0).then(|| {
         let step = &steps[start];
@@ -1605,7 +1605,7 @@ fn budget_end(steps: &[DecodedStep], start: usize) -> usize {
     steps.len()
 }
 
-fn other_user_turns(steps: &[DecodedStep], prompts: &[OtherPrompt]) -> Vec<(usize, String)> {
+fn marked_user_turns(steps: &[DecodedStep], prompts: &[BrokeredPrompt]) -> Vec<MarkedTurn> {
     let Some(earliest_ms) = origin::earliest_turn_ms(prompts) else {
         return Vec::new();
     };
@@ -1631,12 +1631,14 @@ fn other_user_turns(steps: &[DecodedStep], prompts: &[OtherPrompt]) -> Vec<(usiz
     }
     positions.reverse();
     turns.reverse();
-    let matched = origin::matched_turns(prompts, &turns);
+    let mut matched = origin::matched_turns(prompts, &turns);
     positions
         .into_iter()
         .zip(turns)
-        .filter(|(_, turn)| matched.contains(&turn.id))
-        .map(|(pos, turn)| (pos, turn.id))
+        .filter_map(|(pos, turn)| {
+            let origin = matched.remove(&turn.id)?;
+            Some((pos, turn.id, origin))
+        })
         .collect()
 }
 
@@ -1645,7 +1647,7 @@ fn render_within(
     start: usize,
     end: usize,
     max_bytes: usize,
-    others: &[(usize, String)],
+    marks: &[MarkedTurn],
     entries: &mut Vec<TranscriptEntry>,
 ) -> usize {
     if start == end {
@@ -1658,7 +1660,7 @@ fn render_within(
     for pos in (start..end).rev() {
         let mut one = Vec::new();
         render_step(steps, pos, true, &mut one);
-        mark_other_origins(&mut one, others);
+        mark_origins(&mut one, marks);
         let size: usize = one.iter().map(|entry| json_len(entry) + 1).sum();
         if size > 0 && kept_any && total + size > max_bytes {
             break;
