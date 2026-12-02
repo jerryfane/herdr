@@ -788,14 +788,15 @@ impl View<'_> {
         let mut entries = Vec::new();
         // The prompts this client was served with changed (a prompt was
         // delivered, or one was forgotten): re-send, under the same ids, every
-        // user entry the client holds before its cursor that is now marked,
-        // since it may have gone out unmarked. Entries before its floor are
-        // history it has not loaded: an older page brings them marked, and a
-        // client that got them here would show them after its newest turn.
-        // With the same prompts, history the client newly says it holds
-        // (`held_from` below the floor its cursor was issued with) may have
-        // been loaded before a mark the cursor already carries: re-send the
-        // marked entries of that newly held range only.
+        // user entry the client holds before its cursor, with its mark now or
+        // none, since it may have gone out unmarked or with a mark retention
+        // has since cleared (the cursor cannot tell which). Entries before
+        // its floor are history it has not loaded: an older page brings them
+        // marked, and a client that got them here would show them after its
+        // newest turn. With the same prompts, history the client newly says
+        // it holds (`held_from` below the floor its cursor was issued with)
+        // may have been loaded under other prompts: re-send the user entries
+        // of that newly held range only.
         let resend_origins = changed_since.is_some() && served_origins != Some(origins);
         let floor_at = |floor: Option<u32>| {
             self.branch
@@ -810,14 +811,10 @@ impl View<'_> {
         };
         let mut marks = None;
         if let Some(range) = replay {
-            let matched = self.marked_user_turns(brokered_prompts)?;
-            for (position, _, _) in matched
-                .iter()
-                .filter(|(position, _, _)| range.contains(position))
-            {
-                self.render(*position, position + 1, &mut entries)?;
+            for position in range.filter(|&position| self.kind(position) == Kind::User) {
+                self.render(position, position + 1, &mut entries)?;
             }
-            marks = Some(matched);
+            marks = Some(self.marked_user_turns(brokered_prompts)?);
         }
         if let Some(seen) = changed_since {
             self.resend_changed(seen, floor_at(served_floor), start, end, &mut entries)?;

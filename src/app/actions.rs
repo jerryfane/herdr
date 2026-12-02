@@ -1878,8 +1878,8 @@ impl AppState {
                 let previous_status_since_ms = terminal
                     .agent_status_since_unix_ms
                     .replace(transition_now_ms);
-                // A delivered brokered prompt becomes durable here, so the
-                // next session save keeps it.
+                // Delivered brokered prompts settle here, with any forgotten
+                // span they widen, so the next session save keeps both.
                 if terminal.brokered_prompts.prune() {
                     self.session_dirty = true;
                 }

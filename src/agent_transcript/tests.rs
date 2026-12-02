@@ -3717,23 +3717,36 @@ fn a_widened_floor_replays_late_origins_of_newly_held_history() {
 }
 
 #[test]
-fn an_after_page_does_not_resend_an_unmarked_user_entry() {
-    let mut session = Fixture::new("origin-unmarked");
-    session.user("continue");
-    let first = session.newest();
+fn an_after_page_resends_a_user_entry_whose_mark_was_cleared() {
+    use crate::terminal::TurnOrigin;
+    let mut session = Fixture::new("origin-cleared");
+    let at = session.ms(session.next + 1);
+    let user = session.user("continue");
     session.assistant(vec![text("on it")], "stop");
-    // Delivered, but for different text: the user entry is not re-sent.
-    let prompts = vec![other_prompt("something else", session.ms(1))];
-    let next = read_page(
-        &session.path,
-        &PageRequest {
-            after: Some(first.after.clone()),
-            brokered_prompts: prompts,
-            ..PageRequest::default()
-        },
-    )
-    .unwrap();
-    assert!(user_origins(&next).is_empty(), "{:?}", next.entries);
+    let page = |after: Option<String>, brokered_prompts: Vec<BrokeredPrompt>| {
+        read_page(
+            &session.path,
+            &PageRequest {
+                after,
+                brokered_prompts,
+                ..PageRequest::default()
+            },
+        )
+        .unwrap()
+    };
+    let first = page(None, vec![other_prompt("continue", at)]);
+    assert_eq!(
+        user_origins(&first),
+        vec![("continue".into(), Some(TurnOrigin::Other))]
+    );
+    // Retention forgot the prompt: the mark the client holds is stale, so the
+    // entry comes again without one.
+    let cleared = page(Some(first.after.clone()), Vec::new());
+    assert_eq!(user_origins(&cleared), vec![("continue".into(), None)]);
+    assert_eq!(cleared.resent, Some(vec![user]));
+    // Nothing more once the prompts are as served.
+    let settled = page(Some(cleared.after.clone()), Vec::new());
+    assert!(user_origins(&settled).is_empty(), "{:?}", settled.entries);
 }
 
 const FORM_HTML: &str = r#"<form><p>Two picks.</p><fieldset><legend>Database</legend>

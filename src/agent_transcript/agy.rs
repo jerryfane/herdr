@@ -1291,16 +1291,18 @@ fn page_steps_with_db(
         } else {
             None
         };
+        // Every user step the client holds in the range goes again with its
+        // mark now or none: retention may have cleared a mark it holds, and
+        // the cursor cannot tell which (see the generic reader's `page`).
         if let Some(range) = replay {
-            let matched = marked_user_turns(steps, brokered_prompts);
-            for &(pos, _, _) in matched.iter().filter(|(pos, _, _)| range.contains(pos)) {
+            for pos in range.filter(|&pos| matches!(steps[pos].payload, StepPayload::User { .. })) {
                 let before_len = entries.len();
                 render_step(steps, pos, false, &mut entries);
                 for entry in &entries[before_len..] {
                     resent_ids.push(entry.id().to_owned());
                 }
             }
-            marks = Some(matched);
+            marks = Some(marked_user_turns(steps, brokered_prompts));
         }
 
         // Re-send any previously-running/generating tool or planner step before
@@ -6275,5 +6277,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_after_page_resends_a_user_step_whose_mark_was_cleared() {
+        use crate::terminal::TurnOrigin;
+        let steps = vec![
+            DecodedStep {
+                idx: 0,
+                status: STATUS_DONE,
+                step_id: "u0".into(),
+                created_ms: 1000,
+                completed_ms: Some(1000),
+                payload: StepPayload::User {
+                    text: "continue".into(),
+                },
+            },
+            DecodedStep {
+                idx: 1,
+                status: STATUS_DONE,
+                step_id: "p1".into(),
+                created_ms: 1100,
+                completed_ms: Some(1100),
+                payload: StepPayload::Planner {
+                    thinking: String::new(),
+                    reply: "on it".into(),
+                    has_tool_calls: false,
+                },
+            },
+        ];
+        let origin_of_u0 = |page: &Page| {
+            page.entries.iter().find_map(|entry| match entry {
+                TranscriptEntry::User { id, origin, .. } if id == "u0" => Some(*origin),
+                _ => None,
+            })
+        };
+        let marked = PageRequest {
+            brokered_prompts: vec![BrokeredPrompt::new("continue", 900, TurnOrigin::Other)],
+            ..Default::default()
+        };
+        let first = page_steps("s1", &steps, &marked, 20).unwrap();
+        assert_eq!(origin_of_u0(&first), Some(Some(TurnOrigin::Other)));
+        // Retention forgot the prompt: the entry comes again without its mark.
+        let cleared = page_steps(
+            "s1",
+            &steps,
+            &PageRequest {
+                after: Some(first.after),
+                ..Default::default()
+            },
+            20,
+        )
+        .unwrap();
+        assert_eq!(origin_of_u0(&cleared), Some(None));
+        assert_eq!(cleared.resent, Some(vec!["u0".to_owned()]));
     }
 }
