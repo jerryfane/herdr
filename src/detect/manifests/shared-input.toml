@@ -21,10 +21,13 @@ priority = 100
 region = "bottom_non_empty_lines(5)"
 kind = "unknown"
 any = [
-  # Same-line Enter + Esc footer (e.g. "Enter = accept · Esc to cancel",
-  # "Enter to confirm · Esc to cancel", "Press Enter to confirm or Esc to cancel").
-  { line_regex = ['(?i)^[ \t]*(?:[^❯>›\x{2800}-\x{28FF}\s].*)?(?:\benter\b.+\besc(?:ape)?[ \t]+to[ \t]+cancel\b|\besc(?:ape)?[ \t]+to[ \t]+cancel\b.+\benter\b)'] },
-  # Adjacent split-row footer (e.g. "Press Enter to continue\nEsc to cancel")
+  # Same-line Enter + Esc key-hint footer (e.g. "Enter = accept · Esc to cancel",
+  # "Enter to confirm · Esc to cancel", "Press Enter to confirm or Esc to cancel",
+  # "↑/↓ Navigate · enter Confirm · esc to cancel"), rejecting prose sentences.
+  { line_regex = ['(?i)^[ \t]*(?:[^❯>›\x{2800}-\x{28FF}\s][^;\n]*?[·•|/,][ \t]*)?(?:press[ \t]+)?(?:enter|return|↵|⏎)(?:[ \t]+to[ \t]+[a-z]+|[ \t]*[=:][ \t]*[a-z]+|[ \t]+(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle))(?:[ \t]+all|[ \t]+answer|[ \t]+as[ \t]+default)?(?:[ \t]*[·•|][ \t]*[^·•|;.\n]{1,32})*[ \t]*(?:[·•|/,]|[ \t]+or[ \t]+|[ \t]{2,})[ \t]*esc(?:ape)?(?:[ \t]+to[ \t]+cancel|[ \t]*[=:][ \t]*cancel|[ \t]+cancel)(?:[ \t]*$|[ \t]*[·•|/,][ \t]*\S)'] },
+  { line_regex = ['(?i)^[ \t]*(?:[^❯>›\x{2800}-\x{28FF}\s][^;\n]*?[·•|/,][ \t]*)?esc(?:ape)?(?:[ \t]+to[ \t]+cancel|[ \t]*[=:][ \t]*cancel|[ \t]+cancel)(?:[ \t]*[·•|][ \t]*[^·•|;.\n]{1,32})*[ \t]*(?:[·•|/,]|[ \t]+or[ \t]+|[ \t]{2,})[ \t]*(?:press[ \t]+)?(?:enter|return|↵|⏎)(?:[ \t]+to[ \t]+[a-z]+|[ \t]*[=:][ \t]*[a-z]+|[ \t]+(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle))(?:[ \t]+all|[ \t]+answer|[ \t]+as[ \t]+default)?(?:[ \t]*$|[ \t]*[·•|/,][ \t]*\S)'] },
+  # Adjacent split-row key-hint footer (e.g. "Press Enter to continue\nEsc to cancel",
+  # "↑/↓ Navigate · enter Confirm\nEsc to cancel", "Enter Confirm\nEsc to cancel")
   # with no intervening prompt box or unrelated rows.
-  { regex = ['(?im)^[ \t]*(?:press[ \t]+)?enter(?:[ \t]+to[ \t]+[a-z]+(?:[ \t]+[a-z]+)?|[ \t]*[=:][ \t]*[a-z]+)[ \t]*\r?\n[ \t]*esc(?:ape)?[ \t]+to[ \t]+cancel\b'] },
+  { regex = ['(?im)^[ \t]*(?:[^❯>›\x{2800}-\x{28FF}\s][^;\n]*?[·•|][ \t]*)?(?:press[ \t]+)?(?:enter|return|↵|⏎)(?:[ \t]+to[ \t]+[a-z]+|[ \t]*[=:][ \t]*[a-z]+|[ \t]+(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle))(?:[ \t]+all|[ \t]+answer|[ \t]+as[ \t]+default)?(?:[ \t]*[·•|][ \t]*[^·•|;.\n]{1,32})*[ \t]*\r?\n[ \t]*esc(?:ape)?(?:[ \t]+to[ \t]+cancel|[ \t]*[=:][ \t]*cancel|[ \t]+cancel)(?:[ \t]*$|[ \t]*[·•|/,][ \t]*\S)'] },
 ]

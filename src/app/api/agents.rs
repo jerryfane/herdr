@@ -481,8 +481,9 @@ impl App {
         let (handoff_tx, handoff_rx) = std::sync::mpsc::channel::<PromptSubmission>();
         let waiter_respond_to = respond_to.clone();
         let event_tx = self.event_tx.clone();
+        let event_hub = self.event_hub.clone();
         let spawned = crate::thread_spawn::spawn_named("herdr-agent-prompt", move || {
-            let Ok((id, mut agent, completion, outcome, prompt_log_entry, submit_watch)) =
+            let Ok((id, agent, completion, outcome, prompt_log_entry, submit_watch)) =
                 handoff_rx.recv()
             else {
                 return;
@@ -493,17 +494,18 @@ impl App {
             // Either way the record is resolved before the caller hears back.
             let delivered = matches!(result, Ok(Ok(())));
             if delivered {
-                let pre_enter_seq = submit_watch
-                    .pre_enter_state_change_seq
-                    .load(std::sync::atomic::Ordering::SeqCst);
-                if pre_enter_seq > agent.state_change_seq {
-                    agent.state_change_seq = pre_enter_seq;
-                }
-                if submit_watch
-                    .pre_enter_working
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                {
-                    agent.agent_status = crate::api::schema::AgentStatus::Working;
+                if let (Some(attempt_id), Some(baseline)) = (
+                    agent.composer.attempt_id.as_deref(),
+                    submit_watch
+                        .enter_baseline
+                        .lock()
+                        .ok()
+                        .and_then(|guard| *guard),
+                ) {
+                    // Store the pre-Enter causal baseline out-of-band instead of
+                    // mutating `agent`, so the public `AgentInfo` receipt stays a
+                    // single coherent snapshot.
+                    event_hub.record_prompt_enter_baseline(attempt_id.to_string(), baseline);
                 }
             }
             match (outcome, delivered) {
@@ -1409,10 +1411,15 @@ impl App {
             .workspaces
             .get(ws_idx)
             .and_then(|workspace| workspace.terminal_id(pane_id))
-            .and_then(|terminal_id| self.state.terminals.get(terminal_id))
-            .map(|terminal| {
-                terminal.sync_lifecycle_clock();
-                std::sync::Arc::clone(&terminal.lifecycle_clock)
+            .and_then(|terminal_id| {
+                self.state.terminals.get(terminal_id).map(|terminal| {
+                    let clock = std::sync::Arc::clone(&terminal.lifecycle_clock);
+                    self.event_hub.register_terminal_lifecycle_clock(
+                        terminal_id.as_str(),
+                        std::sync::Arc::clone(&clock),
+                    );
+                    clock
+                })
             });
         // Bind the occupant baseline HERE, before a single byte is written.
         // Capturing it after the blocking acknowledgement would adopt whatever
@@ -1433,6 +1440,7 @@ impl App {
         };
         let submit_delay = agent_prompt_submit_delay(&params.text);
         let composer_baseline = runtime.detection_content_seq();
+        let detection_content_seq_handle = runtime.detection_content_seq_handle();
         let submit_watch = std::sync::Arc::new(crate::terminal::PromptSubmitWatch::default());
         let occupant_check =
             super::super::agents::runtime_agent_guard(runtime, expected_agent, expected_group);
@@ -1442,17 +1450,19 @@ impl App {
                 if !occupant_check() {
                     return false;
                 }
-                if let Some(clock) = lifecycle_clock.as_ref() {
-                    pre_enter_watch.pre_enter_state_change_seq.store(
-                        clock
-                            .state_change_seq
-                            .load(std::sync::atomic::Ordering::SeqCst),
-                        std::sync::atomic::Ordering::SeqCst,
-                    );
-                    pre_enter_watch.pre_enter_working.store(
-                        clock.working.load(std::sync::atomic::Ordering::SeqCst),
-                        std::sync::atomic::Ordering::SeqCst,
-                    );
+                let content_seq =
+                    detection_content_seq_handle.load(std::sync::atomic::Ordering::SeqCst);
+                let stamp = lifecycle_clock
+                    .as_ref()
+                    .map(|clock| clock.snapshot())
+                    .unwrap_or_default();
+                if let Ok(mut slot) = pre_enter_watch.enter_baseline.lock() {
+                    *slot = Some(crate::api::PromptEnterBaseline {
+                        state_change_seq: stamp.state_change_seq,
+                        working: stamp.working,
+                        content_seq,
+                        hook_seq: stamp.hook_seq,
+                    });
                 }
                 true
             }),
@@ -2699,6 +2709,7 @@ mod tests {
             process_exited: true,
             observed_at,
             runtime_epoch: None,
+            content_seq: None,
         });
         app.handle_internal_event(crate::events::AppEvent::AgentProcessDetected {
             pane_id,
@@ -3567,6 +3578,71 @@ mod tests {
                 "empty effective prompt must not write focus, paste, or Enter to PTY"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn non_wait_prompt_keeps_coherent_snapshot_when_status_changes_during_delay() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_detected_state(Some(Agent::Codex), AgentState::Working);
+        terminal.last_agent_state_change_seq = Some(8);
+        terminal.sync_lifecycle_clock();
+        app.state.next_agent_state_change_seq = 8;
+        let (runtime, mut rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+                80, 24, 0, b"", 4,
+            );
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        let response_rx = start_deferred_agent_prompt(
+            &mut app,
+            "req-coherent",
+            AgentPromptParams {
+                input_source: None,
+                guest_prompt: None,
+                target: "reviewer".into(),
+                text: "follow-up".into(),
+                wait: None,
+            },
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("text reaches PTY")
+            .expect("channel open");
+
+        // Agent transitions from Working/8 to Idle/9 during the submit delay.
+        app.handle_internal_event(crate::events::AppEvent::StateChanged {
+            pane_id,
+            agent: Some(Agent::Codex),
+            state: AgentState::Idle,
+            visible_blocker: false,
+            visible_working: false,
+            process_exited: false,
+            observed_at: std::time::Instant::now(),
+            runtime_epoch: None,
+            content_seq: Some(1),
+        });
+
+        let response = response_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("prompt responds after Enter");
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        let ResponseResult::AgentPrompted { agent, .. } = success.result else {
+            panic!("expected prompted response: {response}");
+        };
+        let live = app.agent_info(0, pane_id).expect("live agent info");
+        assert_eq!(live.state_change_seq, 9);
+        assert_ne!(live.agent_status, crate::api::schema::AgentStatus::Working);
+        assert!(
+            !(agent.agent_status == crate::api::schema::AgentStatus::Working
+                && agent.state_change_seq == 9),
+            "prompt receipt must never combine stale Working status with newer Idle seq 9: {agent:?}"
+        );
     }
 
     #[tokio::test]
@@ -5230,6 +5306,7 @@ mod tests {
                 visible_working: false,
                 process_exited: false,
                 observed_at,
+                content_seq: None,
             }
         ));
         assert!(!app.handle_internal_event_with_render_impact(
@@ -5364,6 +5441,7 @@ mod tests {
             visible_working: false,
             process_exited: true,
             observed_at: std::time::Instant::now(),
+            content_seq: None,
         });
 
         assert_eq!(
@@ -5887,6 +5965,7 @@ mod tests {
             visible_working: state == AgentState::Working,
             process_exited: false,
             observed_at: std::time::Instant::now(),
+            content_seq: None,
         });
     }
 
@@ -8692,6 +8771,7 @@ mod tests {
                 visible_working: false,
                 process_exited,
                 observed_at: std::time::Instant::now(),
+                content_seq: None,
             });
         };
         let omp_starts = |app: &mut App, pid: u32, seq: u64| {

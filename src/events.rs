@@ -118,6 +118,9 @@ pub enum AppEvent {
         visible_working: bool,
         process_exited: bool,
         observed_at: Instant,
+        /// `detection_content_seq` of the terminal frame analyzed to produce
+        /// this transition. `None` for synthetic/test events.
+        content_seq: Option<u64>,
     },
     /// Orthogonal live input-prompt presence changed in a pane.
     InputStateChanged {

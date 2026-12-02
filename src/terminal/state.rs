@@ -582,13 +582,9 @@ impl TerminalState {
     }
 
     pub(crate) fn sync_lifecycle_clock(&self) {
-        self.lifecycle_clock.state_change_seq.store(
+        self.lifecycle_clock.sync_state(
             self.last_agent_state_change_seq.unwrap_or(0),
-            std::sync::atomic::Ordering::SeqCst,
-        );
-        self.lifecycle_clock.working.store(
             self.state == AgentState::Working,
-            std::sync::atomic::Ordering::SeqCst,
         );
     }
 

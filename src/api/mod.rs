@@ -25,6 +25,7 @@ mod transport;
 mod wait;
 
 pub use event_hub::EventHub;
+pub(crate) use event_hub::PromptEnterBaseline;
 #[cfg(all(test, unix))]
 pub(crate) use server::prefix_remote_agent;
 #[cfg(unix)]

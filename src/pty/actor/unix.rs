@@ -927,6 +927,13 @@ impl PtyIoActorRunner {
         };
         if Instant::now() >= *deadline {
             let enter = enter.clone();
+            // Ingest any immediately-available pre-Enter PTY output before the
+            // guard captures `detection_content_seq` and writes Enter, so a
+            // frame that arrived before Enter is not misattributed as post-Enter.
+            if self.state == ActorState::Running && !self.read_once() {
+                self.fail_active_submission(input_submission_closed_error());
+                return;
+            }
             let occupant_changed = self
                 .active_submission
                 .as_ref()

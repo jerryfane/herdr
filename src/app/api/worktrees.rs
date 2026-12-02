@@ -2585,6 +2585,7 @@ mod tests {
             process_exited: false,
             observed_at: std::time::Instant::now(),
             runtime_epoch: None,
+            content_seq: None,
         });
         assert!(app.state.pending_agent_notifications.contains_key(&pane_id));
         let (runtime, _input_rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
