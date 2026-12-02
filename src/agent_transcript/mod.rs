@@ -12,6 +12,7 @@ mod history;
 mod index;
 mod normalize;
 mod origin;
+mod replay;
 mod subagents;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -40,6 +41,7 @@ pub(crate) use origin::{
 };
 #[cfg(test)]
 pub(crate) use origin::{BROKERED_PROMPT_LIMIT, PENDING_PROMPT_LIMIT};
+use replay::Replay;
 
 /// A user turn a remembered prompt produced: its branch position, its id and
 /// who sent the prompt.
@@ -58,9 +60,19 @@ pub(crate) const MAX_TURNS: u32 = 50;
 /// autonomous work) is split, so a page never parses a whole giant session.
 const PAGE_RECORD_BUDGET: usize = 1500;
 /// JSON bytes an `after` page re-sends at most for origin marks that changed
-/// (see [`View::page`]): a client holding thousands of long prompts gets them
-/// over several polls, each reply well under the federation proxy's 1 MiB.
+/// (see [`View::page`] and [`replay`]): a client holding thousands of long
+/// prompts gets them over several polls. A single held entry larger than this
+/// goes alone, when the reply has room for it.
 pub(crate) const ORIGIN_REPLAY_BYTE_BUDGET: usize = 256 * 1024;
+/// JSON bytes an `after` reply carrying an origin replay comes to at most. The
+/// federation proxy (`proxy_federated_response` in src/api/server.rs) refuses
+/// a reply over [`crate::api::FEDERATION_MAX_RESPONSE_BYTES`] (1 MiB), and its
+/// client, seeing `delivery_unknown`, polls the same cursor again; so the
+/// replay takes only the room the rest of the reply leaves under this. It
+/// keeps 64 KiB aside for what the readers do not count: the JSON-RPC envelope,
+/// the agent and pane ids, field names and the cursor's replay fields.
+pub(crate) const ORIGIN_REPLAY_REPLY_BUDGET: usize =
+    crate::api::FEDERATION_MAX_RESPONSE_BYTES - 64 * 1024;
 /// Session indexes kept warm; each is a few MB for a very long session.
 const CACHED_SESSIONS: usize = 8;
 
@@ -549,9 +561,10 @@ enum Cursor {
         /// changed fingerprint never re-sends them. `None` in a cursor from
         /// before floors existed, which re-sends from the start.
         floor: Option<u32>,
-        /// Where a re-send of changed origin marks cut short by
-        /// [`ORIGIN_REPLAY_BYTE_BUDGET`] resumes, for the same prompts.
-        replay: Option<u32>,
+        /// An origin replay under way (see [`Replay`]), as the line
+        /// `resume end[ revisit]`. A cursor from before the replay kept its
+        /// end has only `resume`, and ends at `seen`.
+        replay: Option<Replay>,
     },
 }
 
@@ -583,7 +596,13 @@ impl Cursor {
                     .unwrap_or_default();
                 let replay = replay
                     .filter(|_| !origins.is_empty())
-                    .map(|replay| format!("\n{replay}"))
+                    .map(|replay| {
+                        let revisit = replay
+                            .revisit
+                            .map(|revisit| format!(" {revisit}"))
+                            .unwrap_or_default();
+                        format!("\n{} {}{revisit}", replay.resume, replay.end)
+                    })
                     .unwrap_or_default();
                 format!("1\na\n{session_id}\n{seen}\n{tip}{origins}{floor}{replay}")
             }
@@ -631,7 +650,10 @@ impl Cursor {
                                 .map_err(|_| TranscriptError::CursorExpired)
                         };
                         let floor: Option<u32> = record()?;
-                        let replay = record()?;
+                        let replay = rest
+                            .next()
+                            .map(|line| decode_replay(line, number))
+                            .transpose()?;
                         (tip, Some(origins), floor, replay)
                     }
                     None => (id, None, None, None),
@@ -656,12 +678,69 @@ impl Cursor {
     }
 }
 
+/// An `after` cursor's replay line; `seen` ends one with only `resume`.
+fn decode_replay(line: &str, seen: u32) -> Result<Replay, TranscriptError> {
+    let mut numbers = line.split(' ').map(str::parse::<u32>);
+    let mut next = || {
+        numbers
+            .next()
+            .transpose()
+            .map_err(|_| TranscriptError::CursorExpired)
+    };
+    let resume = next()?.ok_or(TranscriptError::CursorExpired)?;
+    let end = next()?.unwrap_or(seen);
+    let revisit = next()?;
+    if next()?.is_some() {
+        return Err(TranscriptError::CursorExpired);
+    }
+    Ok(Replay {
+        resume,
+        end,
+        revisit,
+    })
+}
+
 struct View<'a> {
     index: &'a SessionIndex,
     /// Visible active branch: record indices, root first.
     branch: &'a [u32],
     file: Mutex<File>,
     relays: Relays,
+}
+
+/// The branch as an origin replay walks it: records by position, user
+/// records rendered with their marks now.
+struct HeldTurns<'v, 'a> {
+    view: &'v View<'a>,
+    prompts: &'v [BrokeredPrompt],
+    /// The prompts' marks, matched once a user record needs them.
+    marks: Option<Vec<MarkedTurn>>,
+}
+
+impl replay::Held for HeldTurns<'_, '_> {
+    fn position(&self, number: u32) -> usize {
+        self.view.branch.partition_point(|&record| record < number)
+    }
+
+    fn number(&self, position: usize) -> u32 {
+        self.view.branch[position]
+    }
+
+    fn user_entries(
+        &mut self,
+        position: usize,
+    ) -> Result<Option<Vec<TranscriptEntry>>, TranscriptError> {
+        if self.view.kind(position) != Kind::User {
+            return Ok(None);
+        }
+        let mut rendered = Vec::new();
+        self.view.render(position, position + 1, &mut rendered)?;
+        if self.marks.is_none() {
+            self.marks = Some(self.view.marked_user_turns(self.prompts)?);
+        }
+        mark_origins(&mut rendered, self.marks.as_deref().unwrap_or_default());
+        Ok(Some(rendered))
+    }
 }
 
 impl View<'_> {
@@ -759,7 +838,7 @@ impl View<'_> {
     ) -> Result<Page, TranscriptError> {
         let session_id = self.session_id().to_owned();
         let origins = origin::fingerprint(brokered_prompts);
-        let (start, end, changed_since, served_origins, served_floor, issued_floor, resume) =
+        let (start, end, changed_since, served_origins, served_floor, issued_floor, carried) =
             match (&request.before, &request.after) {
                 (Some(token), _) => {
                     let Cursor::Before { record, id } = Cursor::decode(token, &session_id)? else {
@@ -823,68 +902,46 @@ impl View<'_> {
                     )
                 }
             };
-        let mut entries = Vec::new();
-        // The prompts this client was served with changed (a prompt was
-        // delivered, or one was forgotten): re-send, under the same ids, every
-        // user entry the client holds before its cursor, with its mark now or
-        // none, since it may have gone out unmarked or with a mark retention
-        // has since cleared (the cursor cannot tell which). Entries before
-        // its floor are history it has not loaded: an older page brings them
-        // marked, and a client that got them here would show them after its
-        // newest turn. With the same prompts, history the client newly says
-        // it holds (`held_from` below the floor its cursor was issued with)
-        // may have been loaded under other prompts: re-send the user entries
-        // of that newly held range only. Either re-send stops once its JSON
-        // would pass `ORIGIN_REPLAY_BYTE_BUDGET` (the first entry always
-        // goes), and the cursor resumes it on the next poll; prompts that
-        // change again before then restart it from the floor.
-        let resend_origins = changed_since.is_some() && served_origins != Some(origins);
         let floor_at = |floor: Option<u32>| {
             self.branch
                 .partition_point(|&record| record < floor.unwrap_or(0))
         };
-        let resume = resume.filter(|_| changed_since.is_some() && !resend_origins);
-        let replay = if resend_origins {
-            Some(floor_at(served_floor)..start)
-        } else if changed_since.is_some() && served_floor < issued_floor {
-            let end = match resume {
-                Some(_) => start,
-                None => floor_at(issued_floor).min(start),
-            };
-            Some(floor_at(served_floor)..end)
-        } else {
-            resume.map(|resume| floor_at(Some(resume)).max(floor_at(served_floor))..start)
-        };
-        let mut marks = None;
-        let mut replay_from = None;
-        if let Some(range) = replay {
-            let mut total = 0;
-            for position in range.filter(|&position| self.kind(position) == Kind::User) {
-                let mut rendered = Vec::new();
-                self.render(position, position + 1, &mut rendered)?;
-                if marks.is_none() {
-                    marks = Some(self.marked_user_turns(brokered_prompts)?);
-                }
-                mark_origins(&mut rendered, marks.as_deref().unwrap_or_default());
-                let size: usize = rendered.iter().map(|entry| json_len(entry) + 1).sum();
-                if total > 0 && total + size > ORIGIN_REPLAY_BYTE_BUDGET {
-                    replay_from = Some(self.branch[position]);
-                    break;
-                }
-                total += size;
-                entries.append(&mut rendered);
-            }
-        }
+        // The origin replay this poll owes (see `replay`). The prompts this
+        // client was served with changed (a prompt was delivered, or one was
+        // forgotten): every user entry the client holds before its cursor goes
+        // again, under the same id, with its mark now or none, since it may
+        // have gone out unmarked or with a mark retention has since cleared
+        // (the cursor cannot tell which). Entries before its floor are history
+        // it has not loaded: an older page brings them marked, and a client
+        // that got them here would show them after its newest turn. With the
+        // same prompts, history the client newly says it holds (`held_from`
+        // below the floor its cursor was issued with) may have been loaded
+        // under other prompts: the user entries of that newly held range go
+        // again. The replay takes the room the rest of the reply leaves, and
+        // the cursor carries what is left to the next poll.
+        let owed = changed_since.and_then(|seen| {
+            Replay::owed(
+                carried,
+                served_origins != Some(origins),
+                served_floor.unwrap_or(0),
+                issued_floor.unwrap_or(0),
+                seen,
+            )
+        });
+        let mut entries = Vec::new();
         if let Some(seen) = changed_since {
             self.resend_changed(seen, floor_at(served_floor), start, end, &mut entries)?;
         }
-        // Everything rendered so far precedes the new range: it is re-sent.
+        // Everything rendered so far precedes the new range: it is re-sent,
+        // as the replay put before it is.
         let resent = changed_since.map(|_| {
             entries
                 .iter()
                 .map(|entry| entry.id().to_owned())
                 .collect::<Vec<_>>()
         });
+        let advances = start < end;
+        let mut marks = None;
         let start = match request.max_bytes {
             Some(max_bytes) if changed_since.is_none() => {
                 let matched = self.marked_user_turns(brokered_prompts)?;
@@ -901,12 +958,10 @@ impl View<'_> {
         let has_user = entries
             .iter()
             .any(|entry| matches!(entry, TranscriptEntry::User { .. }));
-        let marks = match marks {
-            Some(marks) => marks,
-            None if has_user => self.marked_user_turns(brokered_prompts)?,
-            None => Vec::new(),
-        };
-        mark_origins(&mut entries, &marks);
+        if marks.is_none() && has_user {
+            marks = Some(self.marked_user_turns(brokered_prompts)?);
+        }
+        mark_origins(&mut entries, marks.as_deref().unwrap_or_default());
         let before = (changed_since.is_none() && start > 0).then(|| {
             let record = self.branch[start];
             Cursor::Before {
@@ -934,20 +989,20 @@ impl View<'_> {
                     .unwrap_or(self.index.records.len() as u32),
             ),
         };
-        let after = Cursor::After {
+        let cursor = |replay| Cursor::After {
             seen,
-            tip,
+            tip: tip.clone(),
             origins: Some(origins),
             floor,
-            replay: replay_from,
-        }
-        .encode(&session_id);
+            replay,
+        };
+        let after = cursor(None).encode(&session_id);
         let LiveState {
             ask: pending_ask,
             working,
             form_html: _,
         } = self.live_state()?;
-        Ok(Page {
+        let mut page = Page {
             session_id,
             entries,
             before,
@@ -960,7 +1015,25 @@ impl View<'_> {
             subagents: self.current_subagents()?,
             resent,
             relay_entries: !matches!(self.relays, Relays::None),
-        })
+        };
+        if let Some(owed) = owed {
+            let mut held = HeldTurns {
+                view: self,
+                prompts: brokered_prompts,
+                marks,
+            };
+            let next = replay::resend(
+                &mut page,
+                owed,
+                served_floor.unwrap_or(0),
+                advances,
+                &mut held,
+            )?;
+            if next.is_some() {
+                page.after = cursor(next).encode(&page.session_id);
+            }
+        }
+        Ok(page)
     }
 
     /// The selected model with the effort the harness runs it at.
