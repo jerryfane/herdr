@@ -3716,6 +3716,89 @@ fn a_widened_floor_replays_late_origins_of_newly_held_history() {
     assert!(user_origins(&settled).is_empty(), "{:?}", settled.entries);
 }
 
+/// The client holds 40 long guest turns, read as a newest page and the
+/// history before it, all unmarked. One prompt-set change then marks every
+/// one of them. The replay comes back in pages under the replay budget (a
+/// federated reply is capped at 1 MiB), each cursor continuing where the last
+/// stopped, until all 40 are marked and nothing more is replayed.
+#[test]
+fn an_origin_replay_of_long_history_is_paged_under_the_budget() {
+    use crate::terminal::TurnOrigin;
+
+    let mut session = Fixture::new("origin-replay-budget");
+    let mut delivered = Vec::new();
+    for n in 0..40 {
+        let at = session.ms(session.next + 1);
+        let question = format!("guest: question {n:02} {}", "x".repeat(28 * 1024));
+        session.user(&question);
+        session.assistant(vec![text("answer")], "stop");
+        delivered.push(other_prompt(&question, at));
+    }
+    let newest = read_page(
+        &session.path,
+        &PageRequest {
+            limit: Some(40),
+            ..PageRequest::default()
+        },
+    )
+    .unwrap();
+    let mut held_from = newest.before.clone();
+    let mut unmarked = user_origins(&newest);
+    while let Some(before) = held_from.clone() {
+        let older = read_page(
+            &session.path,
+            &PageRequest {
+                before: Some(before),
+                ..PageRequest::default()
+            },
+        )
+        .unwrap();
+        unmarked.extend(user_origins(&older));
+        held_from = older.before;
+    }
+    assert_eq!(unmarked.len(), 40);
+    assert!(unmarked.iter().all(|(_, origin)| origin.is_none()));
+
+    let mut after = newest.after.clone();
+    let mut marked = Vec::new();
+    let mut replies = 0;
+    loop {
+        let page = read_page(
+            &session.path,
+            &PageRequest {
+                after: Some(after.clone()),
+                held_from: Some(String::new()),
+                brokered_prompts: delivered.clone(),
+                ..PageRequest::default()
+            },
+        )
+        .unwrap();
+        let bytes = serde_json::to_vec(&page.entries).unwrap().len();
+        assert!(
+            bytes <= crate::agent_transcript::ORIGIN_REPLAY_BYTE_BUDGET,
+            "reply {replies} carried {bytes} bytes of entries"
+        );
+        let origins = user_origins(&page);
+        if origins.is_empty() {
+            break;
+        }
+        assert_ne!(page.after, after, "the cursor advances");
+        after = page.after;
+        marked.extend(origins);
+        replies += 1;
+        assert!(replies <= 40, "the replay never finishes");
+    }
+    assert!(replies > 1, "the replay was split");
+    assert!(marked
+        .iter()
+        .all(|(_, origin)| *origin == Some(TurnOrigin::Other)));
+    let mut marked: Vec<_> = marked.into_iter().map(|(text, _)| text).collect();
+    let mut expected: Vec<_> = unmarked.into_iter().map(|(text, _)| text).collect();
+    marked.sort();
+    expected.sort();
+    assert_eq!(marked, expected, "every entry is marked exactly once");
+}
+
 #[test]
 fn an_after_page_resends_a_user_entry_whose_mark_was_cleared() {
     use crate::terminal::TurnOrigin;

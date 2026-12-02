@@ -57,6 +57,10 @@ pub(crate) const MAX_TURNS: u32 = 50;
 /// Rendered entries one page reads at most. A turn longer than this (hours of
 /// autonomous work) is split, so a page never parses a whole giant session.
 const PAGE_RECORD_BUDGET: usize = 1500;
+/// JSON bytes an `after` page re-sends at most for origin marks that changed
+/// (see [`View::page`]): a client holding thousands of long prompts gets them
+/// over several polls, each reply well under the federation proxy's 1 MiB.
+pub(crate) const ORIGIN_REPLAY_BYTE_BUDGET: usize = 256 * 1024;
 /// Session indexes kept warm; each is a few MB for a very long session.
 const CACHED_SESSIONS: usize = 8;
 
@@ -376,6 +380,7 @@ fn unwritten_page(path: &Path, request: &PageRequest) -> Result<Page, Transcript
         tip: None,
         origins: Some(origin::fingerprint(&request.brokered_prompts)),
         floor: Some(0),
+        replay: None,
     }
     .encode(&session_id);
     Ok(Page {
@@ -544,6 +549,9 @@ enum Cursor {
         /// changed fingerprint never re-sends them. `None` in a cursor from
         /// before floors existed, which re-sends from the start.
         floor: Option<u32>,
+        /// Where a re-send of changed origin marks cut short by
+        /// [`ORIGIN_REPLAY_BYTE_BUDGET`] resumes, for the same prompts.
+        replay: Option<u32>,
     },
 }
 
@@ -556,6 +564,7 @@ impl Cursor {
                 tip,
                 origins,
                 floor,
+                replay,
             } => {
                 let tip = tip
                     .as_ref()
@@ -564,11 +573,19 @@ impl Cursor {
                 let origins = origins
                     .map(|origins| format!("\n{origins:x}"))
                     .unwrap_or_default();
-                let floor = floor
+                // A replay line needs the floor line before it; a missing
+                // floor re-sends from the start, as floor 0 does.
+                let floor = replay
+                    .map(|_| floor.unwrap_or(0))
+                    .or(*floor)
                     .filter(|_| !origins.is_empty())
                     .map(|floor| format!("\n{floor}"))
                     .unwrap_or_default();
-                format!("1\na\n{session_id}\n{seen}\n{tip}{origins}{floor}")
+                let replay = replay
+                    .filter(|_| !origins.is_empty())
+                    .map(|replay| format!("\n{replay}"))
+                    .unwrap_or_default();
+                format!("1\na\n{session_id}\n{seen}\n{tip}{origins}{floor}{replay}")
             }
         };
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
@@ -602,20 +619,22 @@ impl Cursor {
                 id: id.to_owned(),
             }),
             "a" => {
-                let (tip, origins, floor) = match id.split_once('\n') {
+                let (tip, origins, floor, replay) = match id.split_once('\n') {
                     Some((tip, rest)) => {
-                        let (origins, floor) = match rest.split_once('\n') {
-                            Some((origins, floor)) => (
-                                origins,
-                                Some(floor.parse().map_err(|_| TranscriptError::CursorExpired)?),
-                            ),
-                            None => (rest, None),
-                        };
-                        let origins = u64::from_str_radix(origins, 16)
+                        let mut rest = rest.splitn(3, '\n');
+                        let origins = u64::from_str_radix(rest.next().unwrap_or_default(), 16)
                             .map_err(|_| TranscriptError::CursorExpired)?;
-                        (tip, Some(origins), floor)
+                        let mut record = || {
+                            rest.next()
+                                .map(str::parse)
+                                .transpose()
+                                .map_err(|_| TranscriptError::CursorExpired)
+                        };
+                        let floor: Option<u32> = record()?;
+                        let replay = record()?;
+                        (tip, Some(origins), floor, replay)
                     }
-                    None => (id, None, None),
+                    None => (id, None, None, None),
                 };
                 let tip = if tip.is_empty() {
                     None
@@ -629,6 +648,7 @@ impl Cursor {
                     tip,
                     origins,
                     floor,
+                    replay,
                 })
             }
             _ => Err(TranscriptError::CursorExpired),
@@ -739,7 +759,7 @@ impl View<'_> {
     ) -> Result<Page, TranscriptError> {
         let session_id = self.session_id().to_owned();
         let origins = origin::fingerprint(brokered_prompts);
-        let (start, end, changed_since, served_origins, served_floor, issued_floor) =
+        let (start, end, changed_since, served_origins, served_floor, issued_floor, resume) =
             match (&request.before, &request.after) {
                 (Some(token), _) => {
                     let Cursor::Before { record, id } = Cursor::decode(token, &session_id)? else {
@@ -749,7 +769,15 @@ impl View<'_> {
                         .valid_record(record, &id)
                         .and_then(|record| self.position_of(record))
                         .ok_or(TranscriptError::CursorExpired)?;
-                    (self.page_start(end, limit), end, None, None, None, None)
+                    (
+                        self.page_start(end, limit),
+                        end,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
                 }
                 (None, Some(token)) => {
                     let Cursor::After {
@@ -757,6 +785,7 @@ impl View<'_> {
                         tip,
                         origins,
                         floor,
+                        replay,
                     } = Cursor::decode(token, &session_id)?
                     else {
                         return Err(TranscriptError::CursorExpired);
@@ -778,11 +807,20 @@ impl View<'_> {
                         origins,
                         held,
                         floor,
+                        replay,
                     )
                 }
                 (None, None) => {
                     let end = self.branch.len();
-                    (self.page_start(end, limit), end, None, None, None, None)
+                    (
+                        self.page_start(end, limit),
+                        end,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
                 }
             };
         let mut entries = Vec::new();
@@ -796,25 +834,46 @@ impl View<'_> {
         // newest turn. With the same prompts, history the client newly says
         // it holds (`held_from` below the floor its cursor was issued with)
         // may have been loaded under other prompts: re-send the user entries
-        // of that newly held range only.
+        // of that newly held range only. Either re-send stops once its JSON
+        // would pass `ORIGIN_REPLAY_BYTE_BUDGET` (the first entry always
+        // goes), and the cursor resumes it on the next poll; prompts that
+        // change again before then restart it from the floor.
         let resend_origins = changed_since.is_some() && served_origins != Some(origins);
         let floor_at = |floor: Option<u32>| {
             self.branch
                 .partition_point(|&record| record < floor.unwrap_or(0))
         };
+        let resume = resume.filter(|_| changed_since.is_some() && !resend_origins);
         let replay = if resend_origins {
             Some(floor_at(served_floor)..start)
         } else if changed_since.is_some() && served_floor < issued_floor {
-            Some(floor_at(served_floor)..floor_at(issued_floor).min(start))
+            let end = match resume {
+                Some(_) => start,
+                None => floor_at(issued_floor).min(start),
+            };
+            Some(floor_at(served_floor)..end)
         } else {
-            None
+            resume.map(|resume| floor_at(Some(resume)).max(floor_at(served_floor))..start)
         };
         let mut marks = None;
+        let mut replay_from = None;
         if let Some(range) = replay {
+            let mut total = 0;
             for position in range.filter(|&position| self.kind(position) == Kind::User) {
-                self.render(position, position + 1, &mut entries)?;
+                let mut rendered = Vec::new();
+                self.render(position, position + 1, &mut rendered)?;
+                if marks.is_none() {
+                    marks = Some(self.marked_user_turns(brokered_prompts)?);
+                }
+                mark_origins(&mut rendered, marks.as_deref().unwrap_or_default());
+                let size: usize = rendered.iter().map(|entry| json_len(entry) + 1).sum();
+                if total > 0 && total + size > ORIGIN_REPLAY_BYTE_BUDGET {
+                    replay_from = Some(self.branch[position]);
+                    break;
+                }
+                total += size;
+                entries.append(&mut rendered);
             }
-            marks = Some(self.marked_user_turns(brokered_prompts)?);
         }
         if let Some(seen) = changed_since {
             self.resend_changed(seen, floor_at(served_floor), start, end, &mut entries)?;
@@ -880,6 +939,7 @@ impl View<'_> {
             tip,
             origins: Some(origins),
             floor,
+            replay: replay_from,
         }
         .encode(&session_id);
         let LiveState {

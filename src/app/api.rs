@@ -89,6 +89,11 @@ impl App {
                 // Prompt log updates are API-only and never dirty a TUI render.
                 false
             }
+            AppEvent::BrokeredPromptDelivered { terminal_id } => {
+                self.handle_brokered_prompt_delivered(&terminal_id);
+                // Only the saved snapshot changes; nothing on screen does.
+                false
+            }
             AppEvent::AgentSessionTransferPrepared {
                 terminal_id,
                 transfer_id,
@@ -453,6 +458,11 @@ impl App {
         } = ev
         {
             self.handle_prompt_log_submission_settled(&entry_id, delivered);
+            return Vec::new();
+        }
+
+        if let AppEvent::BrokeredPromptDelivered { terminal_id } = ev {
+            self.handle_brokered_prompt_delivered(&terminal_id);
             return Vec::new();
         }
 
