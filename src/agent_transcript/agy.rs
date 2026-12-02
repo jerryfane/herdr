@@ -26,9 +26,10 @@ use crate::api::schema::{
 
 use super::normalize::{self, DETAIL_MAX_CHARS, NOTE_BODY_MAX_CHARS};
 use super::origin::{self, BrokeredPrompt};
+use super::replay::{self, Replay};
 use super::{
     json_len, mark_origins, user_entry, MarkedTurn, Page, PageRequest, TranscriptError,
-    DEFAULT_TURNS, MAX_TURNS, ORIGIN_REPLAY_BYTE_BUDGET, PAGE_RECORD_BUDGET,
+    DEFAULT_TURNS, MAX_TURNS, PAGE_RECORD_BUDGET,
 };
 
 const STEP_TYPE_USER_INPUT: i64 = 14;
@@ -796,10 +797,16 @@ enum AgyCursor {
         origins: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         floor: Option<u32>,
-        /// Where a re-send of changed origin marks cut short by
-        /// [`super::ORIGIN_REPLAY_BYTE_BUDGET`] resumes, for the same prompts.
+        /// Where an origin replay under way resumes (see [`Replay`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         replay: Option<u32>,
+        /// Where it stops; absent in a cursor from before the replay kept its
+        /// end, which ends at `seen_next_idx`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replay_end: Option<u32>,
+        /// The held steps from `floor` up to this go once more after it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revisit: Option<u32>,
         /// `(reply_idx, was_final, end_at_idx)` for the newest planner reply
         /// in the latest turn before `seen_next_idx`. `end_at_idx` is `Some(idx)`
         /// when `{step_id}:end` (`TurnEnd`) was emitted at step `idx`, so an
@@ -967,6 +974,8 @@ fn empty_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptErro
         origins: Some(origin::fingerprint(&request.brokered_prompts)),
         floor: Some(0),
         replay: None,
+        replay_end: None,
+        revisit: None,
         tip_reply: None,
     }
     .encode(&session_id);
@@ -1190,7 +1199,7 @@ fn page_steps_with_db(
         served_floor,
         issued_floor,
         prev_tip_reply,
-        resume,
+        carried,
     ) = match (&request.before, &request.after) {
         (Some(token), _) => {
             let AgyCursor::Before { idx, id } = AgyCursor::decode(token, session_id)? else {
@@ -1221,6 +1230,8 @@ fn page_steps_with_db(
                 origins: prev_origins,
                 floor,
                 replay,
+                replay_end,
+                revisit,
                 tip_reply,
             } = AgyCursor::decode(token, session_id)?
             else {
@@ -1246,7 +1257,11 @@ fn page_steps_with_db(
                 held,
                 floor,
                 tip_reply,
-                replay,
+                replay.map(|resume| Replay {
+                    resume,
+                    end: replay_end.unwrap_or(seen_next_idx),
+                    revisit,
+                }),
             )
         }
         (None, None) => {
@@ -1269,7 +1284,6 @@ fn page_steps_with_db(
     let mut entries = Vec::new();
     let mut resent_ids = Vec::new();
     let mut marks: Option<Vec<MarkedTurn>> = None;
-    let mut replay_from = None;
     let mut pending_turn_end: Option<usize> = None;
 
     if is_after {
@@ -1288,46 +1302,6 @@ fn page_steps_with_db(
                         return Err(TranscriptError::CursorExpired);
                     }
                 }
-            }
-        }
-
-        let floor_pos = |floor_idx: Option<u32>| -> usize {
-            steps.partition_point(|s| s.idx < floor_idx.unwrap_or(0))
-        };
-        let resend_origins = served_origins != Some(origins);
-        // A replay cut short by its byte budget resumes where it stopped while
-        // the prompts stay as served; a newer change restarts it.
-        let resume = resume.filter(|_| !resend_origins);
-        let replay = if resend_origins {
-            Some(floor_pos(served_floor)..start)
-        } else if served_floor < issued_floor {
-            let end = match resume {
-                Some(_) => start,
-                None => floor_pos(issued_floor).min(start),
-            };
-            Some(floor_pos(served_floor)..end)
-        } else {
-            resume.map(|resume| floor_pos(Some(resume)).max(floor_pos(served_floor))..start)
-        };
-        // Every user step the client holds in the range goes again with its
-        // mark now or none: retention may have cleared a mark it holds, and
-        // the cursor cannot tell which (see the generic reader's `page`),
-        // within `ORIGIN_REPLAY_BYTE_BUDGET` per page.
-        if let Some(range) = replay {
-            let mut total = 0;
-            for pos in range.filter(|&pos| matches!(steps[pos].payload, StepPayload::User { .. })) {
-                let mut rendered = Vec::new();
-                render_step(steps, pos, false, &mut rendered);
-                let marks = marks.get_or_insert_with(|| marked_user_turns(steps, brokered_prompts));
-                mark_origins(&mut rendered, marks);
-                let size: usize = rendered.iter().map(|entry| json_len(entry) + 1).sum();
-                if total > 0 && total + size > ORIGIN_REPLAY_BYTE_BUDGET {
-                    replay_from = Some(steps[pos].idx);
-                    break;
-                }
-                total += size;
-                resent_ids.extend(rendered.iter().map(|entry| entry.id().to_owned()));
-                entries.append(&mut rendered);
             }
         }
 
@@ -1468,6 +1442,20 @@ fn page_steps_with_db(
         }
     }
 
+    // The origin replay this poll owes (see the generic reader's `page`),
+    // sized last against the rest of the reply.
+    let owed = if is_after {
+        Replay::owed(
+            carried,
+            served_origins != Some(origins),
+            served_floor.unwrap_or(0),
+            issued_floor.unwrap_or(0),
+            steps.get(start).map_or(max_next_idx, |s| s.idx),
+        )
+    } else {
+        None
+    };
+    let advances = start < end;
     let start = match request.max_bytes {
         Some(max_bytes) if !is_after => {
             let matched = marked_user_turns(steps, brokered_prompts);
@@ -1493,12 +1481,10 @@ fn page_steps_with_db(
     let has_user = entries
         .iter()
         .any(|entry| matches!(entry, TranscriptEntry::User { .. }));
-    let marks = match marks {
-        Some(marks) => marks,
-        None if has_user => marked_user_turns(steps, brokered_prompts),
-        None => Vec::new(),
-    };
-    mark_origins(&mut entries, &marks);
+    if marks.is_none() && has_user {
+        marks = Some(marked_user_turns(steps, brokered_prompts));
+    }
+    mark_origins(&mut entries, marks.as_deref().unwrap_or_default());
 
     let before = (!is_after && start > 0).then(|| {
         let step = &steps[start];
@@ -1545,19 +1531,21 @@ fn page_steps_with_db(
         Some(steps.get(start).map_or(max_next_idx, |s| s.idx))
     };
 
-    let after = AgyCursor::After {
+    let mut cursor = AgyCursor::After {
         seen_next_idx,
         tip,
         running,
         running_emitted,
         origins: Some(origins),
         floor,
-        replay: replay_from,
+        replay: None,
+        replay_end: None,
+        revisit: None,
         tip_reply,
-    }
-    .encode(session_id);
+    };
+    let after = cursor.encode(session_id);
 
-    Ok(Page {
+    let mut page = Page {
         session_id: session_id.to_owned(),
         entries,
         before,
@@ -1570,7 +1558,73 @@ fn page_steps_with_db(
         subagents: current_subagents(session_id, steps, db_path),
         resent,
         relay_entries: false,
-    })
+    };
+    if let Some(owed) = owed {
+        let mut held = HeldSteps {
+            steps,
+            prompts: brokered_prompts,
+            marks,
+        };
+        let next = replay::resend(
+            &mut page,
+            owed,
+            served_floor.unwrap_or(0),
+            advances,
+            &mut held,
+        )?;
+        if let (
+            Some(next),
+            AgyCursor::After {
+                replay,
+                replay_end,
+                revisit,
+                ..
+            },
+        ) = (next, &mut cursor)
+        {
+            *replay = Some(next.resume);
+            *replay_end = Some(next.end);
+            *revisit = next.revisit;
+            page.after = cursor.encode(session_id);
+        }
+    }
+    Ok(page)
+}
+
+/// The steps as an origin replay walks them: user steps rendered with their
+/// marks now.
+struct HeldSteps<'a> {
+    steps: &'a [DecodedStep],
+    prompts: &'a [BrokeredPrompt],
+    /// The prompts' marks, matched once a user step needs them.
+    marks: Option<Vec<MarkedTurn>>,
+}
+
+impl replay::Held for HeldSteps<'_> {
+    fn position(&self, number: u32) -> usize {
+        self.steps.partition_point(|step| step.idx < number)
+    }
+
+    fn number(&self, position: usize) -> u32 {
+        self.steps[position].idx
+    }
+
+    fn user_entries(
+        &mut self,
+        position: usize,
+    ) -> Result<Option<Vec<TranscriptEntry>>, TranscriptError> {
+        if !matches!(self.steps[position].payload, StepPayload::User { .. }) {
+            return Ok(None);
+        }
+        let mut rendered = Vec::new();
+        render_step(self.steps, position, false, &mut rendered);
+        let (steps, prompts) = (self.steps, self.prompts);
+        let marks = self
+            .marks
+            .get_or_insert_with(|| marked_user_turns(steps, prompts));
+        mark_origins(&mut rendered, marks);
+        Ok(Some(rendered))
+    }
 }
 
 fn held_floor(
@@ -3604,6 +3658,8 @@ mod tests {
             origins: Some(7),
             floor: Some(0),
             replay: Some(1),
+            replay_end: Some(2),
+            revisit: Some(1),
             tip_reply: Some((1, true, Some(1))),
         };
         let encoded = cur.encode(weird_sess);
@@ -6366,6 +6422,7 @@ mod tests {
     /// until every step is marked once.
     #[test]
     fn an_origin_replay_of_long_history_is_paged_under_the_budget() {
+        use super::super::ORIGIN_REPLAY_BYTE_BUDGET;
         use crate::terminal::TurnOrigin;
         let mut steps = Vec::new();
         let mut delivered = Vec::new();
@@ -6467,5 +6524,103 @@ mod tests {
         marked.sort();
         expected.sort();
         assert_eq!(marked, expected, "every step is marked exactly once");
+    }
+
+    /// Antigravity's side of the #645 review findings: beside 25 long new
+    /// replies the replay takes only the room they leave, and with a delivery
+    /// queued before every poll it carries on instead of restarting from the
+    /// floor, so all ten held steps are marked within two polls, each reply
+    /// under the federation proxy cap.
+    #[test]
+    fn an_origin_replay_keeps_its_progress_and_the_reply_under_the_cap() {
+        use super::super::tests::{resent_origins, wire_len};
+        use crate::terminal::TurnOrigin;
+        /// Appends a done user step and its reply; returns when it was made.
+        fn turn(steps: &mut Vec<DecodedStep>, text: &str, reply: String) -> u64 {
+            let idx = steps.len() as u32;
+            let created_ms = 10_000 + u64::from(idx) * 1000;
+            steps.push(DecodedStep {
+                idx,
+                status: STATUS_DONE,
+                step_id: format!("u{idx}"),
+                created_ms,
+                completed_ms: Some(created_ms),
+                payload: StepPayload::User { text: text.into() },
+            });
+            steps.push(DecodedStep {
+                idx: idx + 1,
+                status: STATUS_DONE,
+                step_id: format!("p{idx}"),
+                created_ms: created_ms + 10,
+                completed_ms: Some(created_ms + 10),
+                payload: StepPayload::Planner {
+                    thinking: String::new(),
+                    reply,
+                    has_tool_calls: false,
+                },
+            });
+            created_ms
+        }
+        let mut steps = Vec::new();
+        let mut delivered = Vec::new();
+        let mut questions = Vec::new();
+        for n in 0..10 {
+            let question = format!("guest: question {n:02} {}", "x".repeat(28 * 1024));
+            let created_ms = turn(&mut steps, &question, "answer".into());
+            delivered.push(BrokeredPrompt::new(
+                &question,
+                created_ms - 100,
+                TurnOrigin::Other,
+            ));
+            questions.push(question);
+        }
+        let held = page_steps("s1", &steps, &PageRequest::default(), 40).unwrap();
+        assert_eq!(held.before, None);
+        for n in 0..25 {
+            turn(
+                &mut steps,
+                &format!("owner: follow-up {n:02}"),
+                "y".repeat(32 * 1024),
+            );
+        }
+
+        let mut after = held.after.clone();
+        let mut marked = std::collections::HashSet::new();
+        for poll in 0..2 {
+            let queued = format!("guest: queued {poll}");
+            let created_ms = turn(&mut steps, &queued, "ok".into());
+            delivered.push(BrokeredPrompt::new(
+                &queued,
+                created_ms - 100,
+                TurnOrigin::Other,
+            ));
+            let page = page_steps(
+                "s1",
+                &steps,
+                &PageRequest {
+                    after: Some(after.clone()),
+                    brokered_prompts: delivered.clone(),
+                    ..Default::default()
+                },
+                40,
+            )
+            .unwrap();
+            let bytes = wire_len(&page);
+            assert!(
+                bytes <= crate::api::FEDERATION_MAX_RESPONSE_BYTES,
+                "poll {poll} made a {bytes}-byte reply"
+            );
+            assert_ne!(page.after, after, "the cursor advances");
+            after = page.after.clone();
+            marked.extend(
+                resent_origins(&page)
+                    .into_iter()
+                    .filter(|(_, origin)| *origin == Some(TurnOrigin::Other))
+                    .map(|(text, _)| text),
+            );
+        }
+        for (n, question) in questions.iter().enumerate() {
+            assert!(marked.contains(question), "held step {n} is still unmarked");
+        }
     }
 }

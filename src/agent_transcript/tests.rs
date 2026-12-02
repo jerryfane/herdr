@@ -3799,6 +3799,301 @@ fn an_origin_replay_of_long_history_is_paged_under_the_budget() {
     assert_eq!(marked, expected, "every entry is marked exactly once");
 }
 
+/// `count` guest turns with 28 KiB questions; the questions, and the prompts
+/// that delivered them.
+fn long_guest_turns(session: &mut Fixture, count: usize) -> (Vec<String>, Vec<BrokeredPrompt>) {
+    let mut questions = Vec::new();
+    let mut delivered = Vec::new();
+    for n in 0..count {
+        let at = session.ms(session.next + 1);
+        let question = format!("guest: question {n:02} {}", "x".repeat(28 * 1024));
+        session.user(&question);
+        session.assistant(vec![text("answer")], "stop");
+        delivered.push(other_prompt(&question, at));
+        questions.push(question);
+    }
+    (questions, delivered)
+}
+
+/// Owner turns a poll brings as new: about 820 KB of answers.
+fn long_new_turns(session: &mut Fixture) {
+    for n in 0..25 {
+        session.user(&format!("owner: follow-up {n:02}"));
+        session.assistant(vec![text(&"y".repeat(32 * 1024))], "stop");
+    }
+}
+
+/// Bytes of the reply a peer sends with `page`: what the federation proxy
+/// refuses past `FEDERATION_MAX_RESPONSE_BYTES`.
+pub(crate) fn wire_len(page: &Page) -> usize {
+    let reply = crate::api::schema::SuccessResponse {
+        id: "req-1".into(),
+        result: crate::api::schema::ResponseResult::AgentTranscript {
+            agent: "omp".into(),
+            pane_id: "w1-1".into(),
+            session_id: page.session_id.clone(),
+            entries: page.entries.clone(),
+            before: page.before.clone(),
+            after: page.after.clone(),
+            pending_ask: page.pending_ask.clone(),
+            working: page.working.clone(),
+            model: page.model.clone(),
+            plan: page.plan.clone(),
+            recap: page.recap.clone(),
+            subagents: page.subagents.clone(),
+            resent: page.resent.clone(),
+            relay_entries: page.relay_entries,
+        },
+    };
+    serde_json::to_vec(&reply).unwrap().len() + 1
+}
+
+/// The user entries `page` re-sends, by text, with their marks.
+pub(crate) fn resent_origins(page: &Page) -> Vec<(String, Option<crate::terminal::TurnOrigin>)> {
+    let resent = page.resent.as_deref().unwrap_or_default();
+    page.entries
+        .iter()
+        .filter_map(|entry| match entry {
+            TranscriptEntry::User {
+                id, text, origin, ..
+            } if resent.contains(id) => Some((text.clone(), *origin)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// #645 review: a poll that brought 821,412 bytes of new turns beside 259,317
+/// bytes of origin replay made a 1,080,413-byte reply, which the federation
+/// proxy refuses. The replay takes only the room the new turns leave, and the
+/// rest of it follows on the next poll.
+#[test]
+fn an_origin_replay_beside_new_turns_keeps_the_reply_under_the_proxy_cap() {
+    use crate::terminal::TurnOrigin;
+
+    let mut session = Fixture::new("origin-replay-reply-cap");
+    let (questions, delivered) = long_guest_turns(&mut session, 10);
+    let held = read_page(
+        &session.path,
+        &PageRequest {
+            limit: Some(10),
+            ..PageRequest::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(held.before, None);
+    assert!(user_origins(&held)
+        .iter()
+        .all(|(_, origin)| origin.is_none()));
+    long_new_turns(&mut session);
+
+    let mut after = held.after.clone();
+    let mut marked = Vec::new();
+    for poll in 0.. {
+        assert!(poll < 10, "the replay never finishes");
+        let page = read_page(
+            &session.path,
+            &PageRequest {
+                after: Some(after.clone()),
+                brokered_prompts: delivered.clone(),
+                ..PageRequest::default()
+            },
+        )
+        .unwrap();
+        let bytes = wire_len(&page);
+        assert!(
+            bytes <= crate::api::FEDERATION_MAX_RESPONSE_BYTES,
+            "poll {poll} made a {bytes}-byte reply"
+        );
+        if poll == 0 {
+            let new = user_origins(&page)
+                .into_iter()
+                .filter(|(text, _)| text.starts_with("owner: "))
+                .count();
+            assert_eq!(new, 25, "the new turns come first");
+        }
+        let resent = resent_origins(&page);
+        if poll > 0 && resent.is_empty() {
+            break;
+        }
+        assert_ne!(page.after, after, "the cursor advances");
+        after = page.after;
+        marked.extend(resent);
+    }
+    assert!(marked
+        .iter()
+        .all(|(_, origin)| *origin == Some(TurnOrigin::Other)));
+    let marked: Vec<_> = marked.into_iter().map(|(text, _)| text).collect();
+    assert_eq!(
+        marked, questions,
+        "every held turn is marked once, in order"
+    );
+}
+
+/// #645 review: one pasted prompt larger than the whole replay budget went
+/// out whole as the first replayed record, past the budget and, beside new
+/// turns, past the proxy cap. It now waits while the new turns leave it too
+/// little room, then goes alone, and every poll moves the cursor on.
+#[test]
+fn an_oversized_held_prompt_waits_for_room_then_goes_alone() {
+    use crate::terminal::TurnOrigin;
+
+    let mut session = Fixture::new("origin-replay-oversized");
+    let at = session.ms(session.next + 1);
+    let pasted = format!("guest: pasted log {}", "z".repeat(320 * 1024));
+    session.user(&pasted);
+    session.assistant(vec![text("read it")], "stop");
+    let held = read_page(&session.path, &PageRequest::default()).unwrap();
+    assert_eq!(user_origins(&held), vec![(pasted.clone(), None)]);
+    long_new_turns(&mut session);
+    let poll = |after: &str| {
+        read_page(
+            &session.path,
+            &PageRequest {
+                after: Some(after.to_owned()),
+                brokered_prompts: vec![other_prompt(&pasted, at)],
+                ..PageRequest::default()
+            },
+        )
+        .unwrap()
+    };
+
+    let first = poll(&held.after);
+    let bytes = wire_len(&first);
+    assert!(
+        bytes <= crate::api::FEDERATION_MAX_RESPONSE_BYTES,
+        "a {bytes}-byte reply"
+    );
+    assert!(resent_origins(&first).is_empty(), "the pasted prompt waits");
+    assert_ne!(first.after, held.after, "the cursor advances");
+    let second = poll(&first.after);
+    let bytes = wire_len(&second);
+    assert!(
+        bytes <= crate::api::FEDERATION_MAX_RESPONSE_BYTES,
+        "a {bytes}-byte reply"
+    );
+    assert_eq!(
+        resent_origins(&second),
+        vec![(pasted.clone(), Some(TurnOrigin::Other))]
+    );
+    assert_ne!(second.after, first.after, "the cursor advances");
+    let settled = poll(&second.after);
+    assert!(resent_origins(&settled).is_empty(), "{:?}", settled.resent);
+}
+
+/// #645 review: with a guest delivery queued before every poll, each change
+/// of prompts restarted the replay from the floor, so polls resent the same
+/// oldest held turns and the newest one's late mark waited for a poll with no
+/// delivery. The replay now carries on through the held range and comes
+/// round to what it passed, so every held turn is marked within two polls
+/// while deliveries keep coming.
+#[test]
+fn an_origin_replay_keeps_its_progress_while_deliveries_keep_coming() {
+    use crate::terminal::TurnOrigin;
+
+    let mut session = Fixture::new("origin-replay-churn");
+    let (questions, mut delivered) = long_guest_turns(&mut session, 10);
+    let held = read_page(
+        &session.path,
+        &PageRequest {
+            limit: Some(10),
+            ..PageRequest::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(held.before, None);
+    assert!(user_origins(&held)
+        .iter()
+        .all(|(_, origin)| origin.is_none()));
+
+    let mut after = held.after.clone();
+    let mut marked = std::collections::HashSet::new();
+    for poll in 0..2 {
+        let at = session.ms(session.next + 1);
+        let queued = format!("guest: queued {poll}");
+        session.user(&queued);
+        session.assistant(vec![text("ok")], "stop");
+        delivered.push(other_prompt(&queued, at));
+        let page = read_page(
+            &session.path,
+            &PageRequest {
+                after: Some(after.clone()),
+                brokered_prompts: delivered.clone(),
+                ..PageRequest::default()
+            },
+        )
+        .unwrap();
+        assert_ne!(page.after, after, "the cursor advances");
+        after = page.after.clone();
+        marked.extend(
+            resent_origins(&page)
+                .into_iter()
+                .filter(|(_, origin)| *origin == Some(TurnOrigin::Other))
+                .map(|(text, _)| text),
+        );
+    }
+    for (n, question) in questions.iter().enumerate() {
+        assert!(marked.contains(question), "held turn {n} is still unmarked");
+    }
+}
+
+/// #647: with the same prompts, a client that newly holds older history gets
+/// the marks of that history alone, in pages under the budget: the replay
+/// stops at the floor its cursor was issued with instead of running on into
+/// the turns the client held all along.
+#[test]
+fn a_widened_floor_replay_stops_at_the_old_floor() {
+    use crate::terminal::TurnOrigin;
+
+    let mut session = Fixture::new("origin-widened-paged");
+    let (questions, delivered) = long_guest_turns(&mut session, 27);
+    let newest = read_page(
+        &session.path,
+        &PageRequest {
+            limit: Some(9),
+            brokered_prompts: delivered.clone(),
+            ..PageRequest::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(user_origins(&newest).len(), 9);
+    let poll = |after: &str, held_from: Option<String>| {
+        read_page(
+            &session.path,
+            &PageRequest {
+                after: Some(after.to_owned()),
+                held_from,
+                brokered_prompts: delivered.clone(),
+                ..PageRequest::default()
+            },
+        )
+        .unwrap()
+    };
+    let first = poll(&newest.after, newest.before.clone());
+    assert!(user_origins(&first).is_empty(), "{:?}", first.resent);
+
+    let mut after = first.after.clone();
+    let mut batches = Vec::new();
+    loop {
+        let page = poll(&after, Some(String::new()));
+        let resent = resent_origins(&page);
+        if resent.is_empty() {
+            break;
+        }
+        assert!(resent
+            .iter()
+            .all(|(_, origin)| *origin == Some(TurnOrigin::Other)));
+        batches.push(resent.into_iter().map(|(text, _)| text).collect::<Vec<_>>());
+        after = page.after;
+        assert!(batches.len() <= 4, "the replay never finishes");
+    }
+    assert!(batches.len() > 1, "the replay was split");
+    assert_eq!(
+        batches.concat(),
+        questions[..18],
+        "the newly held turns, each once, and none held before"
+    );
+}
+
 #[test]
 fn an_after_page_resends_a_user_entry_whose_mark_was_cleared() {
     use crate::terminal::TurnOrigin;

@@ -9388,9 +9388,12 @@ mod tests {
         async fn a_confirmed_delivery_saves_the_span_it_widened_without_a_state_change() {
             use crate::agent_transcript::{BrokeredPrompt, BrokeredPromptLog, ForgottenText};
             let mut h = harness();
+            // A span from a second before: a delivery widens a span only to a
+            // strictly later end, so one admitted in the same millisecond
+            // would leave it as it was.
             let forgotten = ForgottenText::of(&BrokeredPrompt::new(
                 "continue",
-                crate::app::actions::current_unix_ms(),
+                crate::app::actions::current_unix_ms().saturating_sub(1_000),
                 TurnOrigin::Other,
             ));
             h.app
