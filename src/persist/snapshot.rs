@@ -204,10 +204,18 @@ impl PaneSnapshot {
     }
 
     /// Every saved brokered prompt with the origin of the list holding it, in
-    /// admission order: by `seq`, or by queue time (non-owner prompts first on
-    /// a tie) in a snapshot saved without it.
-    pub(crate) fn brokered_prompts(&self) -> Vec<crate::agent_transcript::BrokeredPrompt> {
-        use crate::agent_transcript::BrokeredPrompt;
+    /// admission order, and the forgotten texts a restore keeps. Ordered by
+    /// `seq`, or by queue time in a snapshot saved without it. There a prompt
+    /// with the same text and queue time as one in the other list has no
+    /// evidence of which was admitted first, so both are forgotten instead:
+    /// their turns stay unmarked rather than risk swapped marks.
+    pub(crate) fn brokered_prompts(
+        &self,
+    ) -> (
+        Vec<crate::agent_transcript::BrokeredPrompt>,
+        Vec<crate::agent_transcript::ForgottenText>,
+    ) {
+        use crate::agent_transcript::{BrokeredPrompt, ForgottenText};
         use crate::terminal::TurnOrigin;
         fn restore(
             saved: &[SavedPrompt],
@@ -225,20 +233,37 @@ impl PaneSnapshot {
         let mut prompts: Vec<_> = restore(&self.other_prompts, TurnOrigin::Other)
             .chain(restore(&self.owner_prompts, TurnOrigin::Mine))
             .collect();
+        let mut forgotten = self.forgotten_prompts.clone();
         if prompts.iter().all(|(seq, _)| seq.is_some()) {
             prompts.sort_by_key(|(seq, _)| *seq);
         } else {
+            prompts.retain(|(_, prompt)| {
+                let other_list = match prompt.origin {
+                    TurnOrigin::Mine => &self.other_prompts,
+                    TurnOrigin::Other => &self.owner_prompts,
+                };
+                let unordered = other_list.iter().any(|saved| {
+                    saved.sha256 == prompt.sha256
+                        && saved.submitted_unix_ms == prompt.submitted_unix_ms
+                });
+                if unordered {
+                    let text = ForgottenText::of(prompt);
+                    if !forgotten.contains(&text) {
+                        forgotten.push(text);
+                    }
+                }
+                !unordered
+            });
             prompts.sort_by_key(|(_, prompt)| prompt.submitted_unix_ms);
         }
-        prompts.into_iter().map(|(_, prompt)| prompt).collect()
+        let prompts = prompts.into_iter().map(|(_, prompt)| prompt).collect();
+        (prompts, forgotten)
     }
 
     /// The pane's brokered prompt log as it was saved.
     pub(crate) fn brokered_prompt_log(&self) -> crate::agent_transcript::BrokeredPromptLog {
-        crate::agent_transcript::BrokeredPromptLog::restored(
-            self.brokered_prompts(),
-            self.forgotten_prompts.clone(),
-        )
+        let (prompts, forgotten) = self.brokered_prompts();
+        crate::agent_transcript::BrokeredPromptLog::restored(prompts, forgotten)
     }
 }
 
@@ -2313,6 +2338,7 @@ mod tests {
 
     fn origins(pane: &PaneSnapshot) -> Vec<(String, crate::terminal::TurnOrigin)> {
         pane.brokered_prompts()
+            .0
             .into_iter()
             .map(|prompt| (prompt.sha256, prompt.origin))
             .collect()
@@ -2344,6 +2370,40 @@ mod tests {
             [("script".to_owned(), Other), ("owner".to_owned(), Mine)],
             "saved without seq: by queue time"
         );
+    }
+
+    #[test]
+    fn a_tie_across_both_lists_without_seq_restores_unmarked() {
+        use crate::terminal::TurnOrigin::{Mine, Other};
+        // Saved by a build without seq: which "continue" came first is unknown.
+        let legacy = saved_pane(serde_json::json!({
+            "other_prompts": [
+                {"sha256": "continue", "submitted_unix_ms": 5},
+                {"sha256": "job", "submitted_unix_ms": 6},
+            ],
+            "owner_prompts": [{"sha256": "continue", "submitted_unix_ms": 5}],
+        }));
+        assert_eq!(origins(&legacy), [("job".to_owned(), Other)]);
+        let (prompts, forgotten) = legacy.brokered_prompt_log().saved();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&forgotten).unwrap()[0]["sha256"],
+            "continue",
+            "its turns stay unmarked"
+        );
+        // With seq the order is known.
+        let ordered = saved_pane(serde_json::json!({
+            "other_prompts": [{"sha256": "continue", "submitted_unix_ms": 5, "seq": 1}],
+            "owner_prompts": [{"sha256": "continue", "submitted_unix_ms": 5, "seq": 0}],
+        }));
+        assert_eq!(
+            origins(&ordered),
+            [
+                ("continue".to_owned(), Mine),
+                ("continue".to_owned(), Other)
+            ]
+        );
+        assert!(ordered.brokered_prompts().1.is_empty());
     }
 
     #[test]
