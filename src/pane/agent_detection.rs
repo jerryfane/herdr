@@ -379,12 +379,12 @@ pub(super) fn codex_prompt_ready(content: &str) -> bool {
 
 pub(super) fn observe_detection_content_change(bytes: &[u8], detection_content_seq: &AtomicU64) {
     if !bytes.is_empty() {
-        detection_content_seq.fetch_add(1, Ordering::SeqCst);
+        detection_content_seq.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 pub(super) fn mark_detection_content_changed(detection_content_seq: &AtomicU64) {
-    detection_content_seq.fetch_add(1, Ordering::SeqCst);
+    detection_content_seq.fetch_add(1, Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -627,7 +627,6 @@ mod tests {
             visible_working: true,
             process_exited: false,
             observed_at: started_at,
-            content_seq: None,
         });
 
         let plain_idle = AgentDetection {
@@ -697,7 +696,6 @@ mod tests {
             visible_working,
             process_exited,
             observed_at: started_at + AGENT_PENDING_IDLE_CAP,
-            content_seq: None,
         });
 
         assert_eq!(state.terminals[&terminal_id].turn, 1);

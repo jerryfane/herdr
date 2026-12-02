@@ -960,7 +960,6 @@ async fn completion_guard_endpoint_pairs_runtime_completions_with_snapshots() {
                 visible_working: state == crate::detect::AgentState::Working,
                 process_exited: false,
                 observed_at: Instant::now(),
-                content_seq: None,
             });
         }
         server.render_and_stream();
@@ -5263,7 +5262,6 @@ fn windows_shutdown_probe_preserves_panes_and_agent_sessions() {
             visible_working: false,
             process_exited: true,
             observed_at: Instant::now(),
-            content_seq: None,
         };
         match entry {
             "queued-death" => {
@@ -8458,7 +8456,6 @@ fn startup_idle_does_not_forward_completion() {
             visible_working: false,
             process_exited: false,
             observed_at: Instant::now(),
-            content_seq: None,
         })
     );
     assert!(

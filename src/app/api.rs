@@ -3754,7 +3754,6 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
         app.handle_internal_event(AppEvent::StateChanged {
             runtime_epoch: None,
@@ -3765,7 +3764,6 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
 
         assert_eq!(
@@ -3851,7 +3849,6 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
         app.handle_internal_event(AppEvent::StateChanged {
             runtime_epoch: None,
@@ -3862,7 +3859,6 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
 
         let notification_deadline = app
@@ -3982,7 +3978,6 @@ mod tests {
                 visible_working: false,
                 process_exited: true,
                 observed_at: std::time::Instant::now(),
-                content_seq: None,
             });
 
             // The release event is this test's subject; the name outliving the
@@ -4044,7 +4039,6 @@ mod tests {
             visible_working: false,
             process_exited: true,
             observed_at,
-            content_seq: None,
         });
 
         let terminal = &app.state.terminals[&terminal_id];
@@ -4405,7 +4399,6 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         };
         // The new shell, before the resumed agent starts.
         app.handle_internal_event(state_changed(None));
@@ -4465,7 +4458,6 @@ mod tests {
             visible_working: false,
             process_exited: true,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
 
         assert_eq!(
@@ -4591,7 +4583,6 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
         app.state.toast = Some(crate::app::state::ToastNotification {
             kind: ToastKind::Finished,
@@ -4613,7 +4604,6 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
 
         assert_eq!(
@@ -4647,7 +4637,6 @@ mod tests {
             visible_working: true,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
         let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
         let session_ref = crate::agent_resume::AgentSessionRef::id("kimi-session")

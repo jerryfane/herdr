@@ -413,12 +413,6 @@ impl TerminalRuntime {
         self.0.detection_content_seq()
     }
 
-    pub(crate) fn detection_content_seq_handle(
-        &self,
-    ) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
-        self.0.detection_content_seq_handle()
-    }
-
     pub fn terminal_title(&self) -> Option<String> {
         self.0.terminal_title()
     }
