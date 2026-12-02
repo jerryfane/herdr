@@ -497,6 +497,23 @@ fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
                 direction: crate::api::schema::TranscriptRelayDirection::ToInbox,
                 ..
             } => None,
+            // Guests are never told `transcript_owner_origin`, so the owner's
+            // `mine` marks are not theirs to see; `other` reaches them as before.
+            TranscriptEntry::User {
+                id,
+                ts_ms,
+                text,
+                author,
+                author_name,
+                origin,
+            } => Some(TranscriptEntry::User {
+                id,
+                ts_ms,
+                text,
+                author,
+                author_name,
+                origin: origin.filter(|origin| *origin == crate::terminal::TurnOrigin::Other),
+            }),
             TranscriptEntry::Step {
                 id,
                 ts_ms,
@@ -4039,6 +4056,46 @@ pub(super) mod tests {
         assert_eq!(projected["resent"], json!([]));
         let projected = project_transcript(page(None)).unwrap();
         assert!(projected.get("resent").is_none());
+    }
+
+    #[test]
+    fn a_guest_transcript_keeps_other_marks_but_never_mine() {
+        use crate::api::schema::TranscriptAuthor;
+        use crate::terminal::TurnOrigin;
+        let user = |id: &str, origin| TranscriptEntry::User {
+            id: id.into(),
+            ts_ms: 1,
+            text: "prompt".into(),
+            author: TranscriptAuthor::Owner,
+            author_name: None,
+            origin,
+        };
+        let projected = project_transcript(ResponseResult::AgentTranscript {
+            agent: "a".into(),
+            pane_id: "p".into(),
+            session_id: "s".into(),
+            entries: vec![
+                user("app", Some(TurnOrigin::Mine)),
+                user("script", Some(TurnOrigin::Other)),
+                user("typed", None),
+            ],
+            before: None,
+            after: "cursor".into(),
+            pending_ask: None,
+            working: None,
+            model: None,
+            plan: None,
+            recap: None,
+            subagents: None,
+            resent: None,
+            relay_entries: false,
+        })
+        .unwrap();
+        let entries = projected["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 3, "{projected}");
+        assert!(entries[0].get("origin").is_none(), "{projected}");
+        assert_eq!(entries[1]["origin"], "other");
+        assert!(entries[2].get("origin").is_none(), "{projected}");
     }
 
     #[test]

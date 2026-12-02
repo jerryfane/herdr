@@ -1337,10 +1337,7 @@ impl App {
         // outcome: delivered by the completion waiter, failed if the handle is
         // dropped on any other path. A non-owner prompt herdr cannot track is
         // refused; the owner's is sent untracked, its turn left unmarked.
-        let origin = match params.input_source {
-            Some(crate::api::schema::InputSource::App) => crate::terminal::TurnOrigin::Mine,
-            None => crate::terminal::TurnOrigin::Other,
-        };
+        let origin = crate::app::creation::input_origin(params.input_source);
         let outcome = match self.admit_pane_brokered_prompt(ws_idx, pane_id, &params.text, origin) {
             Ok(outcome) => outcome,
             Err(crate::agent_transcript::TooManyPendingPrompts)
@@ -1432,7 +1429,7 @@ impl App {
             .and_then(|workspace| workspace.terminal_id(pane_id))
             .and_then(|terminal_id| self.state.terminals.get(terminal_id))
             .is_some_and(|terminal| terminal.state == crate::detect::AgentState::Working);
-        self.record_pane_input_source(ws_idx, pane_id, params.input_source);
+        self.record_pane_input_origin(ws_idx, pane_id, origin);
         // Report the agent as it stands after the composer write was recorded;
         // the validated snapshot only covers a pane that vanished meanwhile, so
         // no error is returned once bytes have been queued.
@@ -1454,7 +1451,7 @@ impl App {
                 &guest.raw_text,
                 agent_was_working,
             ))
-        } else if params.input_source == Some(crate::api::schema::InputSource::App) {
+        } else if origin == crate::terminal::TurnOrigin::Mine {
             Some(self.state.prompt_log.record_chat_prompt(
                 crate::app::actions::current_unix_ms(),
                 agent.pane_id.clone(),

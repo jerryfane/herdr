@@ -8,6 +8,7 @@
 //! Nothing is guessed from the text itself: a turn no remembered prompt claims
 //! stays unmarked, which means unknown.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
@@ -33,25 +34,15 @@ const CLOCK_SLACK_MS: u64 = 5_000;
 const MAX_DELIVERY_MS: u64 = 10 * 60 * 1_000;
 
 /// One remembered brokered prompt: a digest of its text, never the text.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BrokeredPrompt {
     /// Hex SHA-256 of the prompt text with line endings unified and the
     /// surrounding whitespace trimmed.
     pub(crate) sha256: String,
     /// When herdr queued the prompt, in milliseconds since the Unix epoch.
     pub(crate) submitted_unix_ms: u64,
-    /// Who sent it. Saved only for the owner's, so a saved non-owner prompt
-    /// keeps the shape older herdr reads.
-    #[serde(default = "other_origin", skip_serializing_if = "is_other")]
+    /// Who sent it.
     pub(crate) origin: TurnOrigin,
-}
-
-fn other_origin() -> TurnOrigin {
-    TurnOrigin::Other
-}
-
-fn is_other(origin: &TurnOrigin) -> bool {
-    *origin == TurnOrigin::Other
 }
 
 impl BrokeredPrompt {
@@ -104,40 +95,146 @@ struct PromptRecord {
     outcome: Outcome,
     /// Seen delivered by [`BrokeredPromptLog::prune`], so a save keeps it.
     counted: bool,
+    /// Its turn could be one a forgotten prompt produced (see
+    /// [`ForgottenText`]): never matched, dropped once resolved.
+    forgotten: bool,
+}
+
+/// Prompts with one text that retention forgot, as the span of transcript
+/// time their turns could carry. A remembered prompt with the same text whose
+/// own span meets it can no longer tell its turn from theirs (matching is in
+/// order, so each forgotten prompt shifts the later ones), so it is forgotten
+/// too and widens the span: those turns stay unmarked rather than be claimed
+/// by the wrong prompt. Saved with the pane until no new prompt can meet it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ForgottenText {
+    sha256: String,
+    from_unix_ms: u64,
+    until_unix_ms: u64,
+}
+
+impl ForgottenText {
+    fn meets(&self, prompt: &BrokeredPrompt) -> bool {
+        let (from, until) = turn_span(prompt);
+        prompt.sha256 == self.sha256 && from <= self.until_unix_ms && until >= self.from_unix_ms
+    }
+}
+
+/// The transcript time a prompt's turn can carry (see [`matched_turns`]).
+fn turn_span(prompt: &BrokeredPrompt) -> (u64, u64) {
+    let submitted = prompt.submitted_unix_ms;
+    (
+        submitted.saturating_sub(CLOCK_SLACK_MS),
+        submitted.saturating_add(MAX_DELIVERY_MS),
+    )
+}
+
+/// Forget a prompt: the span of its text that it meets widens to cover its
+/// turn's, or it starts one.
+fn forget(forgotten: &mut Vec<ForgottenText>, prompt: &BrokeredPrompt) {
+    let (from, until) = turn_span(prompt);
+    match forgotten.iter_mut().find(|text| text.meets(prompt)) {
+        Some(text) => {
+            text.from_unix_ms = text.from_unix_ms.min(from);
+            text.until_unix_ms = text.until_unix_ms.max(until);
+        }
+        None => forgotten.push(ForgottenText {
+            sha256: prompt.sha256.clone(),
+            from_unix_ms: from,
+            until_unix_ms: until,
+        }),
+    }
+}
+
+/// Mark forgotten every record of one text a forgotten span meets, until none
+/// is left: each one marked widens its text's span. Only a text's own spans
+/// can meet its records, so a new span needs only its text checked.
+fn forget_ambiguous(
+    records: &mut [PromptRecord],
+    forgotten: &mut Vec<ForgottenText>,
+    sha256: &str,
+) {
+    loop {
+        let mut widened = false;
+        for record in records
+            .iter_mut()
+            .filter(|record| !record.forgotten && record.prompt.sha256 == sha256)
+        {
+            if forgotten.iter().any(|text| text.meets(&record.prompt)) {
+                record.forgotten = true;
+                forget(forgotten, &record.prompt);
+                widened = true;
+            }
+        }
+        if !widened {
+            return;
+        }
+    }
 }
 
 /// A pane's brokered prompts, in admission order: one record each, created
 /// when `agent.prompt` admits the prompt (before anything is written) and
 /// resolved only by that submission's own outcome. Failed records are
 /// dropped; at most [`BROKERED_PROMPT_LIMIT`] delivered ones of each origin
-/// are kept.
+/// are kept, and retention never leaves a turn to the wrong prompt (see
+/// [`ForgottenText`]).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BrokeredPromptLog {
     records: Vec<PromptRecord>,
+    forgotten: Vec<ForgottenText>,
+    /// The latest queue time admitted or restored: a forgotten span that
+    /// ended more than [`CLOCK_SLACK_MS`] before it meets no new prompt.
+    latest_unix_ms: u64,
 }
 
 impl BrokeredPromptLog {
-    /// Delivered prompts saved with the pane, oldest first.
-    pub(crate) fn restored(prompts: impl IntoIterator<Item = BrokeredPrompt>) -> Self {
-        let records = prompts
+    /// Delivered prompts saved with the pane, in admission order, and the
+    /// texts retention had forgotten.
+    pub(crate) fn restored(
+        prompts: impl IntoIterator<Item = BrokeredPrompt>,
+        forgotten: Vec<ForgottenText>,
+    ) -> Self {
+        let records: Vec<_> = prompts
             .into_iter()
             .map(|prompt| PromptRecord {
                 prompt,
                 outcome: Arc::new(OnceLock::from(true)),
                 counted: true,
+                forgotten: false,
             })
             .collect();
-        Self { records }
+        let latest_unix_ms = records
+            .iter()
+            .map(|record| record.prompt.submitted_unix_ms)
+            .max()
+            .unwrap_or(0);
+        let mut log = Self {
+            records,
+            forgotten,
+            latest_unix_ms,
+        };
+        let texts: Vec<String> = log
+            .forgotten
+            .iter()
+            .map(|text| text.sha256.clone())
+            .collect();
+        for sha256 in &texts {
+            forget_ambiguous(&mut log.records, &mut log.forgotten, sha256);
+        }
+        log.prune();
+        log
     }
 
     /// Admit a prompt about to be submitted, or refuse it while
-    /// [`PENDING_PROMPT_LIMIT`] of its origin are unresolved.
+    /// [`PENDING_PROMPT_LIMIT`] of its origin are unresolved. A prompt a
+    /// forgotten span meets is admitted forgotten: sent, its turn unmarked.
     pub(crate) fn admit(
         &mut self,
         text: &str,
         submitted_unix_ms: u64,
         origin: TurnOrigin,
     ) -> Result<PromptOutcome, TooManyPendingPrompts> {
+        self.latest_unix_ms = self.latest_unix_ms.max(submitted_unix_ms);
         self.prune();
         let pending = self
             .records
@@ -147,33 +244,65 @@ impl BrokeredPromptLog {
         if pending >= PENDING_PROMPT_LIMIT {
             return Err(TooManyPendingPrompts);
         }
+        let prompt = BrokeredPrompt::new(text, submitted_unix_ms, origin);
+        let forgotten = self.forgotten.iter().any(|text| text.meets(&prompt));
+        if forgotten {
+            forget(&mut self.forgotten, &prompt);
+        }
         let outcome = Outcome::default();
         self.records.push(PromptRecord {
-            prompt: BrokeredPrompt::new(text, submitted_unix_ms, origin),
+            prompt,
             outcome: Arc::clone(&outcome),
             counted: false,
+            forgotten,
         });
+        if forgotten {
+            let sha256 = self.records[self.records.len() - 1].prompt.sha256.clone();
+            forget_ambiguous(&mut self.records, &mut self.forgotten, &sha256);
+        }
         Ok(PromptOutcome(outcome))
     }
 
-    /// Drop failed records and the oldest delivered ones past the limit.
-    /// Returns whether the delivered set (what a save keeps) changed.
+    /// Count newly delivered records, forget the oldest delivered ones past
+    /// the limit and every record that makes ambiguous, and drop resolved
+    /// records that never count. Returns whether the delivered set (what a
+    /// save keeps) changed.
     pub(crate) fn prune(&mut self) -> bool {
+        let Self {
+            records,
+            forgotten,
+            latest_unix_ms,
+        } = self;
         let mut changed = false;
-        self.records
-            .retain_mut(|record| match record.outcome.get() {
-                Some(false) => false,
-                Some(true) => {
-                    changed |= !record.counted;
-                    record.counted = true;
-                    true
-                }
-                None => true,
-            });
+        for record in records.iter_mut() {
+            if !record.counted && !record.forgotten && record.outcome.get() == Some(&true) {
+                record.counted = true;
+                changed = true;
+            }
+        }
+        let mut dropped = Vec::new();
+        changed |= drop_oldest_excess(
+            records,
+            |record| (record.counted && !record.forgotten).then_some(record.prompt.origin),
+            |record| {
+                forget(forgotten, &record.prompt);
+                dropped.push(record.prompt.sha256.clone());
+            },
+        );
+        for sha256 in &dropped {
+            forget_ambiguous(records, forgotten, sha256);
+        }
+        records.retain(|record| match record.outcome.get() {
+            Some(false) => false,
+            Some(true) if record.forgotten => {
+                changed |= record.counted;
+                false
+            }
+            _ => true,
+        });
+        forgotten
+            .retain(|text| text.until_unix_ms.saturating_add(CLOCK_SLACK_MS) >= *latest_unix_ms);
         changed
-            | drop_oldest_excess(&mut self.records, |record| {
-                record.counted.then_some(record.prompt.origin)
-            })
     }
 
     /// A brokered prompt was admitted and its submission has not resolved yet.
@@ -183,17 +312,45 @@ impl BrokeredPromptLog {
             .any(|record| record.outcome.get().is_none())
     }
 
-    /// The delivered prompts, oldest first, at most [`BROKERED_PROMPT_LIMIT`]
-    /// of each origin: one pass, each record read once.
+    /// The delivered prompts, in admission order, at most
+    /// [`BROKERED_PROMPT_LIMIT`] of each origin, none a forgotten span meets.
     pub(crate) fn delivered(&self) -> Vec<BrokeredPrompt> {
-        let mut delivered: Vec<_> = self
-            .records
+        self.settled().delivered_now()
+    }
+
+    /// What a save keeps: [`Self::delivered`] and the forgotten texts.
+    pub(crate) fn saved(&self) -> (Vec<BrokeredPrompt>, Vec<ForgottenText>) {
+        let log = self.settled();
+        (log.delivered_now(), log.forgotten.clone())
+    }
+
+    /// This log as [`Self::prune`] would leave it. Only records delivered
+    /// since the last prune that put an origin past the limit change it, so
+    /// it is copied only then.
+    fn settled(&self) -> Cow<'_, Self> {
+        let mut delivered = [0usize; 2];
+        for record in &self.records {
+            if !record.forgotten && record.outcome.get() == Some(&true) {
+                delivered[origin_slot(record.prompt.origin)] += 1;
+            }
+        }
+        if delivered
             .iter()
-            .filter(|record| record.outcome.get() == Some(&true))
+            .all(|&count| count <= BROKERED_PROMPT_LIMIT)
+        {
+            return Cow::Borrowed(self);
+        }
+        let mut log = self.clone();
+        log.prune();
+        Cow::Owned(log)
+    }
+
+    fn delivered_now(&self) -> Vec<BrokeredPrompt> {
+        self.records
+            .iter()
+            .filter(|record| !record.forgotten && record.outcome.get() == Some(&true))
             .map(|record| record.prompt.clone())
-            .collect();
-        drop_oldest_excess(&mut delivered, |prompt| Some(prompt.origin));
-        delivered
+            .collect()
     }
 
     #[cfg(test)]
@@ -202,17 +359,24 @@ impl BrokeredPromptLog {
     }
 }
 
-/// Drops the oldest of `items` (oldest first) that count for an origin
-/// (`origin_of` is `Some`) past [`BROKERED_PROMPT_LIMIT`] of that origin.
-/// Returns whether any was dropped.
-fn drop_oldest_excess<T>(items: &mut Vec<T>, origin_of: impl Fn(&T) -> Option<TurnOrigin>) -> bool {
-    let slot = |origin: TurnOrigin| match origin {
+fn origin_slot(origin: TurnOrigin) -> usize {
+    match origin {
         TurnOrigin::Mine => 0,
         TurnOrigin::Other => 1,
-    };
+    }
+}
+
+/// Drops the oldest of `items` (oldest first) that count for an origin
+/// (`origin_of` is `Some`) past [`BROKERED_PROMPT_LIMIT`] of that origin,
+/// handing each to `on_drop`. Returns whether any was dropped.
+fn drop_oldest_excess<T>(
+    items: &mut Vec<T>,
+    origin_of: impl Fn(&T) -> Option<TurnOrigin>,
+    mut on_drop: impl FnMut(&T),
+) -> bool {
     let mut excess = [0usize; 2];
     for origin in items.iter().filter_map(&origin_of) {
-        excess[slot(origin)] += 1;
+        excess[origin_slot(origin)] += 1;
     }
     for count in &mut excess {
         *count = count.saturating_sub(BROKERED_PROMPT_LIMIT);
@@ -224,9 +388,12 @@ fn drop_oldest_excess<T>(items: &mut Vec<T>, origin_of: impl Fn(&T) -> Option<Tu
         let Some(origin) = origin_of(item) else {
             return true;
         };
-        let left = &mut excess[slot(origin)];
+        let left = &mut excess[origin_slot(origin)];
         let drop = *left > 0;
         *left -= usize::from(drop);
+        if drop {
+            on_drop(item);
+        }
         !drop
     });
     true
@@ -264,8 +431,9 @@ pub(super) struct UserTurn {
 }
 
 /// The ids of the user turns the prompts produced, each with its prompt's
-/// origin. Each prompt, oldest first, takes one unclaimed user turn after the
-/// previous match with the same text: the first one written at or after the
+/// origin. Each prompt, oldest first, takes one user turn with its text after
+/// the previous match with that text (texts never compete, so a match for one
+/// cannot skip the turns of another): the first one written at or after the
 /// prompt was queued and within [`MAX_DELIVERY_MS`], else (clocks and write
 /// order are not exact) the latest one inside the [`CLOCK_SLACK_MS`] before
 /// it. A post-submission entry always wins, so an identical message just
@@ -275,26 +443,35 @@ pub(super) fn matched_turns(
     turns: &[UserTurn],
 ) -> HashMap<String, TurnOrigin> {
     let mut matched = HashMap::new();
-    let mut cursor = 0;
+    if prompts.is_empty() || turns.is_empty() {
+        return matched;
+    }
+    // Turn positions grouped by text, in file order within a text, so each
+    // prompt scans only the turns with its own text.
+    let mut by_text: Vec<usize> = (0..turns.len()).collect();
+    by_text.sort_unstable_by(|&a, &b| turns[a].sha256.cmp(&turns[b].sha256).then(a.cmp(&b)));
+    // Per text, where its next prompt resumes in `by_text`.
+    let mut cursors: HashMap<&str, usize> = HashMap::new();
     for prompt in prompts {
+        let sha = prompt.sha256.as_str();
+        let cursor = cursors
+            .entry(sha)
+            .or_insert_with(|| by_text.partition_point(|&turn| turns[turn].sha256.as_str() < sha));
+        let rest = &by_text[*cursor..];
+        let same_text = &rest[..rest.partition_point(|&turn| turns[turn].sha256 == sha)];
         let submitted = prompt.submitted_unix_ms;
-        let same_text = |turn: &&UserTurn| turn.sha256 == prompt.sha256;
-        let candidates = || turns[cursor..].iter().enumerate();
+        let candidates = || same_text.iter().map(|&turn| &turns[turn]).enumerate();
         let after = candidates().find(|(_, turn)| {
-            same_text(turn)
-                && turn.ts_ms >= submitted
-                && turn.ts_ms <= submitted.saturating_add(MAX_DELIVERY_MS)
+            turn.ts_ms >= submitted && turn.ts_ms <= submitted.saturating_add(MAX_DELIVERY_MS)
         });
         let found = after.or_else(|| {
             candidates().rfind(|(_, turn)| {
-                same_text(turn)
-                    && turn.ts_ms < submitted
-                    && turn.ts_ms.saturating_add(CLOCK_SLACK_MS) >= submitted
+                turn.ts_ms < submitted && turn.ts_ms.saturating_add(CLOCK_SLACK_MS) >= submitted
             })
         });
         if let Some((offset, turn)) = found {
             matched.insert(turn.id.clone(), prompt.origin);
-            cursor += offset + 1;
+            *cursor += offset + 1;
         }
     }
     matched
@@ -302,10 +479,7 @@ pub(super) fn matched_turns(
 
 /// The earliest moment a matching user turn can carry.
 pub(super) fn earliest_turn_ms(prompts: &[BrokeredPrompt]) -> Option<u64> {
-    prompts
-        .iter()
-        .map(|prompt| prompt.submitted_unix_ms.saturating_sub(CLOCK_SLACK_MS))
-        .min()
+    prompts.iter().map(|prompt| turn_span(prompt).0).min()
 }
 
 #[cfg(test)]
@@ -386,6 +560,7 @@ mod tests {
     fn only_the_newest_delivered_prompts_are_kept() {
         let mut log = BrokeredPromptLog::restored(
             (0..BROKERED_PROMPT_LIMIT as u64).map(|n| other(&format!("old-{n}"), n)),
+            Vec::new(),
         );
         let pending = log.admit("pending", 500, TurnOrigin::Other).unwrap();
         log.admit("newest", 600, TurnOrigin::Other)
@@ -402,7 +577,7 @@ mod tests {
 
     #[test]
     fn owner_prompts_never_push_out_the_other_marks() {
-        let mut log = BrokeredPromptLog::restored([other("cli", 1)]);
+        let mut log = BrokeredPromptLog::restored([other("cli", 1)], Vec::new());
         for n in 0..=BROKERED_PROMPT_LIMIT as u64 {
             log.admit(&format!("owner-{n}"), 10 + n, TurnOrigin::Mine)
                 .unwrap()
@@ -421,18 +596,6 @@ mod tests {
             mine("owner-1", 11),
             "the oldest owner prompt went"
         );
-    }
-
-    #[test]
-    fn a_saved_prompt_carries_its_origin_only_when_it_is_the_owners() {
-        let saved = serde_json::to_value([other("cli", 1), mine("app", 2)]).unwrap();
-        assert!(
-            saved[0].get("origin").is_none(),
-            "the shape older herdr reads"
-        );
-        assert_eq!(saved[1]["origin"], "mine");
-        let restored: Vec<BrokeredPrompt> = serde_json::from_value(saved).unwrap();
-        assert_eq!(restored, [other("cli", 1), mine("app", 2)]);
     }
 
     #[test]
@@ -487,5 +650,142 @@ mod tests {
                 "an expired correlation leaves the turn unmarked"
             );
         }
+    }
+
+    #[test]
+    fn a_match_for_one_text_never_skips_the_turns_of_another() {
+        // The owner's first send reached the pane but left no entry; a script
+        // prompt with another text ran; the owner retried.
+        let turns = [
+            turn("script", 2_100, "run the tests"),
+            turn("retry", 3_100, "fix the build"),
+        ];
+        let prompts = [
+            mine("fix the build", 1_000),
+            other("run the tests", 2_000),
+            mine("fix the build", 3_000),
+        ];
+        assert_eq!(
+            marks(matched_turns(&prompts, &turns)),
+            [
+                ("retry".to_owned(), TurnOrigin::Mine),
+                ("script".to_owned(), TurnOrigin::Other),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_forgotten_prompt_leaves_same_text_turns_unmarked_never_swapped() {
+        // A script and the owner both queued "continue" before either turn
+        // was written.
+        let mut log = BrokeredPromptLog::default();
+        log.admit("continue", 1_000, TurnOrigin::Other)
+            .unwrap()
+            .delivered();
+        log.admit("continue", 1_001, TurnOrigin::Mine)
+            .unwrap()
+            .delivered();
+        let turns = [
+            turn("script", 1_100, "continue"),
+            turn("owner", 1_200, "continue"),
+        ];
+        assert_eq!(
+            marks(matched_turns(&log.delivered(), &turns)),
+            [
+                ("owner".to_owned(), TurnOrigin::Mine),
+                ("script".to_owned(), TurnOrigin::Other),
+            ]
+        );
+        // The script's digest ages out of its own limit.
+        for n in 0..BROKERED_PROMPT_LIMIT as u64 {
+            log.admit(&format!("job-{n}"), 2_000 + n, TurnOrigin::Other)
+                .unwrap()
+                .delivered();
+        }
+        for pruned in [false, true] {
+            if pruned {
+                assert!(log.prune());
+            }
+            let matched = matched_turns(&log.delivered(), &turns);
+            assert_eq!(matched.get("script"), None, "pruned={pruned}: unknown");
+            assert_ne!(
+                matched.get("owner"),
+                Some(&TurnOrigin::Other),
+                "pruned={pruned}: mine or unknown, never swapped"
+            );
+        }
+        // Past the forgotten span the owner's "continue" is marked again.
+        let later = 1_001 + MAX_DELIVERY_MS + CLOCK_SLACK_MS + 1;
+        log.admit("continue", later, TurnOrigin::Mine)
+            .unwrap()
+            .delivered();
+        let turns = [turn("later", later + 100, "continue")];
+        assert_eq!(
+            marks(matched_turns(&log.delivered(), &turns)),
+            [("later".to_owned(), TurnOrigin::Mine)]
+        );
+    }
+
+    #[test]
+    fn a_prompt_inside_a_forgotten_span_is_sent_unmarked_across_a_restore() {
+        let mut log = BrokeredPromptLog::default();
+        log.admit("continue", 1_000, TurnOrigin::Other)
+            .unwrap()
+            .delivered();
+        for n in 0..=BROKERED_PROMPT_LIMIT as u64 {
+            log.admit(&format!("job-{n}"), 2_000 + n, TurnOrigin::Other)
+                .unwrap()
+                .delivered();
+        }
+        let pending = log.admit("continue", 3_000, TurnOrigin::Mine).unwrap();
+        assert!(log.has_pending(), "still awaited like any prompt");
+        pending.delivered();
+        log.prune();
+        assert_eq!(log.len(), BROKERED_PROMPT_LIMIT, "dropped once resolved");
+        let (prompts, forgotten) = log.saved();
+        assert!(prompts
+            .iter()
+            .all(|prompt| prompt.sha256 != text_digest("continue")));
+        assert_eq!(forgotten.len(), 2, "the script's and job-0's texts");
+        assert!(forgotten
+            .iter()
+            .any(|text| text.sha256 == text_digest("continue")));
+        let mut restored = BrokeredPromptLog::restored(prompts, forgotten);
+        restored
+            .admit("continue", 4_000, TurnOrigin::Mine)
+            .unwrap()
+            .delivered();
+        let turns = [
+            turn("script", 1_100, "continue"),
+            turn("owner", 3_100, "continue"),
+            turn("owner-again", 4_100, "continue"),
+        ];
+        assert!(matched_turns(&restored.delivered(), &turns).is_empty());
+    }
+
+    #[test]
+    fn a_forgotten_span_leaves_older_and_distant_turns_marked() {
+        let mut log = BrokeredPromptLog::restored(
+            [
+                mine("continue", 1_000),
+                other("continue", 10 * MAX_DELIVERY_MS),
+            ],
+            Vec::new(),
+        );
+        for n in 0..BROKERED_PROMPT_LIMIT as u64 {
+            log.admit(
+                &format!("job-{n}"),
+                20 * MAX_DELIVERY_MS + n,
+                TurnOrigin::Other,
+            )
+            .unwrap()
+            .delivered();
+        }
+        assert!(log.prune());
+        assert_eq!(
+            log.delivered()[0],
+            mine("continue", 1_000),
+            "its span never met the forgotten one"
+        );
     }
 }

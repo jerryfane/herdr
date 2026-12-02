@@ -461,8 +461,7 @@ fn unavailable_restored_terminal(
         terminal.launch_argv = pane.launch_argv.clone();
         terminal.fence_identity = pane.fence_identity();
         // The transcript stays readable, so keep marking its brokered turns.
-        terminal.brokered_prompts =
-            crate::agent_transcript::BrokeredPromptLog::restored(pane.brokered_prompts());
+        terminal.brokered_prompts = pane.brokered_prompt_log();
         if let Some(session) = restored_terminal_agent_session(pane.agent_session.as_ref(), false) {
             terminal.set_persisted_agent_session(session);
         }
@@ -549,11 +548,9 @@ fn restore_tab(
         let saved_fence = saved_pane
             .map(super::snapshot::PaneSnapshot::fence_identity)
             .unwrap_or_default();
-        let saved_brokered_prompts = crate::agent_transcript::BrokeredPromptLog::restored(
-            saved_pane
-                .map(super::snapshot::PaneSnapshot::brokered_prompts)
-                .unwrap_or_default(),
-        );
+        let saved_brokered_prompts = saved_pane
+            .map(super::snapshot::PaneSnapshot::brokered_prompt_log)
+            .unwrap_or_default();
         let saved_agent_session = saved_pane.and_then(|p| p.agent_session.as_ref());
         let saved_agent_resume = saved_pane.and_then(saved_reported_resume);
         let saved_history =
@@ -1121,6 +1118,7 @@ mod tests {
                         super::super::snapshot::PaneSnapshot {
                             other_prompts: Vec::new(),
                             owner_prompts: Vec::new(),
+                            forgotten_prompts: Vec::new(),
                             cwd,
                             label: None,
                             agent_name: None,
@@ -1418,6 +1416,7 @@ mod tests {
                         super::super::snapshot::PaneSnapshot {
                             other_prompts: Vec::new(),
                             owner_prompts: Vec::new(),
+                            forgotten_prompts: Vec::new(),
                             cwd: cwd.clone(),
                             label: Some("herdr-app".into()),
                             agent_name: Some("herdr-app".into()),
@@ -1860,15 +1859,24 @@ mod tests {
             };
             snapshot.workspaces[0].worktree_space = Some(membership.clone());
             let failed = snapshot.workspaces[0].tabs[0].panes.get_mut(&1).unwrap();
-            let saved_prompts = vec![crate::agent_transcript::BrokeredPrompt::new(
-                "review PR 12",
-                1,
-                crate::terminal::TurnOrigin::Other,
-            )];
-            let saved_owner_prompts = vec![crate::agent_transcript::BrokeredPrompt::new(
+            let saved =
+                |text: &str, submitted_unix_ms, origin, seq| super::super::snapshot::SavedPrompt {
+                    sha256: crate::agent_transcript::BrokeredPrompt::new(
+                        text,
+                        submitted_unix_ms,
+                        crate::terminal::TurnOrigin::Other,
+                    )
+                    .sha256,
+                    submitted_unix_ms,
+                    origin,
+                    seq: Some(seq),
+                };
+            let saved_prompts = vec![saved("review PR 12", 1, None, 0)];
+            let saved_owner_prompts = vec![saved(
                 "fix the build",
                 2,
-                crate::terminal::TurnOrigin::Mine,
+                Some(crate::terminal::TurnOrigin::Mine),
+                1,
             )];
             failed.cwd = missing.clone();
             failed.label = Some("keep my pane".into());
@@ -1990,6 +1998,7 @@ mod tests {
                         super::super::snapshot::PaneSnapshot {
                             other_prompts: Vec::new(),
                             owner_prompts: Vec::new(),
+                            forgotten_prompts: Vec::new(),
                             cwd,
                             label: Some("reviewer".into()),
                             agent_name: Some("reviewer".into()),
@@ -2080,6 +2089,7 @@ mod tests {
                         super::super::snapshot::PaneSnapshot {
                             other_prompts: Vec::new(),
                             owner_prompts: Vec::new(),
+                            forgotten_prompts: Vec::new(),
                             cwd,
                             label: None,
                             agent_name: None,
@@ -2173,6 +2183,7 @@ mod tests {
                             super::super::snapshot::PaneSnapshot {
                                 other_prompts: Vec::new(),
                                 owner_prompts: Vec::new(),
+                                forgotten_prompts: Vec::new(),
                                 cwd: cwd.clone(),
                                 label: None,
                                 agent_name: None,
@@ -2193,6 +2204,7 @@ mod tests {
                             super::super::snapshot::PaneSnapshot {
                                 other_prompts: Vec::new(),
                                 owner_prompts: Vec::new(),
+                                forgotten_prompts: Vec::new(),
                                 cwd: cwd.clone(),
                                 label: None,
                                 agent_name: None,
@@ -2256,6 +2268,7 @@ mod tests {
                 super::super::snapshot::PaneSnapshot {
                     other_prompts: Vec::new(),
                     owner_prompts: Vec::new(),
+                    forgotten_prompts: Vec::new(),
                     cwd: cwd.clone(),
                     label: None,
                     agent_name: None,
@@ -2275,6 +2288,7 @@ mod tests {
         let final_pane = super::super::snapshot::PaneSnapshot {
             other_prompts: Vec::new(),
             owner_prompts: Vec::new(),
+            forgotten_prompts: Vec::new(),
             cwd: cwd.clone(),
             label: Some("planner".into()),
             agent_name: Some("planner".into()),
@@ -2444,6 +2458,7 @@ mod tests {
                         super::super::snapshot::PaneSnapshot {
                             other_prompts: Vec::new(),
                             owner_prompts: Vec::new(),
+                            forgotten_prompts: Vec::new(),
                             cwd,
                             label: None,
                             agent_name: None,
@@ -2765,6 +2780,7 @@ mod tests {
             super::super::snapshot::PaneSnapshot {
                 other_prompts: Vec::new(),
                 owner_prompts: Vec::new(),
+                forgotten_prompts: Vec::new(),
                 cwd: cwd.clone(),
                 label: None,
                 agent_name: None,

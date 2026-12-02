@@ -35,9 +35,11 @@ use normalize::{
     AssistantLine, NoteLine, ResultLine, StampLine, SuggestionLine, SuggestionStateLine, UserLine,
     SUMMARY_TEXT,
 };
+pub(crate) use origin::{
+    BrokeredPrompt, BrokeredPromptLog, ForgottenText, PromptOutcome, TooManyPendingPrompts,
+};
 #[cfg(test)]
-pub(crate) use origin::PENDING_PROMPT_LIMIT;
-pub(crate) use origin::{BrokeredPrompt, BrokeredPromptLog, PromptOutcome, TooManyPendingPrompts};
+pub(crate) use origin::{BROKERED_PROMPT_LIMIT, PENDING_PROMPT_LIMIT};
 
 /// A user turn a remembered prompt produced: its branch position, its id and
 /// who sent the prompt.
