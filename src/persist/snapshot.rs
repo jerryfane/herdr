@@ -161,15 +161,37 @@ pub struct PaneSnapshot {
     /// Additive: an old snapshot falls back to `agent_name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fence: Option<crate::fence::FenceIdentity>,
-    /// Digests of the last brokered prompts that were not the owner's, oldest
-    /// first, so `agent.transcript` keeps marking their turns after a restart.
+    /// Digests of the last brokered prompts that were not the owner's, so
+    /// `agent.transcript` keeps marking their turns after a restart.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub other_prompts: Vec<crate::agent_transcript::BrokeredPrompt>,
-    /// Digests of the last prompts brokered for the owner's app, oldest first.
-    /// Kept apart from `other_prompts` so an older herdr, which reads only that
-    /// list, never marks the owner's turns `other`.
+    pub other_prompts: Vec<SavedPrompt>,
+    /// Digests of the last prompts brokered for the owner's app. Kept apart
+    /// from `other_prompts` so an older herdr, which reads only that list,
+    /// never marks the owner's turns `other`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub owner_prompts: Vec<crate::agent_transcript::BrokeredPrompt>,
+    pub owner_prompts: Vec<SavedPrompt>,
+    /// Prompt texts retention forgot while turns with the same text could
+    /// still be taken for theirs, so those stay unmarked after a restart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forgotten_prompts: Vec<crate::agent_transcript::ForgottenText>,
+}
+
+/// A delivered brokered prompt as a snapshot saves it. The list holding it
+/// says whose it was.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedPrompt {
+    pub sha256: String,
+    pub submitted_unix_ms: u64,
+    /// Written `mine` on the owner's, for a herdr that reads whose a prompt
+    /// was from the record; never on the others', which keep the shape older
+    /// herdr reads. A restore goes by the list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<crate::terminal::TurnOrigin>,
+    /// Its place in the pane's admission order across both lists, so a
+    /// restore keeps that order, prompts queued in the same millisecond
+    /// included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
 }
 
 impl PaneSnapshot {
@@ -181,17 +203,72 @@ impl PaneSnapshot {
         })
     }
 
-    /// Every saved brokered prompt, oldest first.
+    /// Every saved brokered prompt with the origin of the list holding it, in
+    /// admission order: by `seq`, or by queue time (non-owner prompts first on
+    /// a tie) in a snapshot saved without it.
     pub(crate) fn brokered_prompts(&self) -> Vec<crate::agent_transcript::BrokeredPrompt> {
-        let mut prompts: Vec<_> = self
-            .other_prompts
-            .iter()
-            .chain(&self.owner_prompts)
-            .cloned()
+        use crate::agent_transcript::BrokeredPrompt;
+        use crate::terminal::TurnOrigin;
+        fn restore(
+            saved: &[SavedPrompt],
+            origin: TurnOrigin,
+        ) -> impl Iterator<Item = (Option<u64>, BrokeredPrompt)> + '_ {
+            saved.iter().map(move |saved| {
+                let prompt = BrokeredPrompt {
+                    sha256: saved.sha256.clone(),
+                    submitted_unix_ms: saved.submitted_unix_ms,
+                    origin,
+                };
+                (saved.seq, prompt)
+            })
+        }
+        let mut prompts: Vec<_> = restore(&self.other_prompts, TurnOrigin::Other)
+            .chain(restore(&self.owner_prompts, TurnOrigin::Mine))
             .collect();
-        prompts.sort_by_key(|prompt| prompt.submitted_unix_ms);
-        prompts
+        if prompts.iter().all(|(seq, _)| seq.is_some()) {
+            prompts.sort_by_key(|(seq, _)| *seq);
+        } else {
+            prompts.sort_by_key(|(_, prompt)| prompt.submitted_unix_ms);
+        }
+        prompts.into_iter().map(|(_, prompt)| prompt).collect()
     }
+
+    /// The pane's brokered prompt log as it was saved.
+    pub(crate) fn brokered_prompt_log(&self) -> crate::agent_transcript::BrokeredPromptLog {
+        crate::agent_transcript::BrokeredPromptLog::restored(
+            self.brokered_prompts(),
+            self.forgotten_prompts.clone(),
+        )
+    }
+}
+
+/// What a pane's brokered prompt log saves: its non-owner prompts, its
+/// owner prompts (each numbered in admission order across both) and its
+/// forgotten texts.
+fn saved_prompts(
+    log: &crate::agent_transcript::BrokeredPromptLog,
+) -> (
+    Vec<SavedPrompt>,
+    Vec<SavedPrompt>,
+    Vec<crate::agent_transcript::ForgottenText>,
+) {
+    let (prompts, forgotten) = log.saved();
+    let (mut other, mut owner) = (Vec::new(), Vec::new());
+    for (seq, prompt) in (0u64..).zip(prompts) {
+        let mine = prompt.origin == crate::terminal::TurnOrigin::Mine;
+        let saved = SavedPrompt {
+            sha256: prompt.sha256,
+            submitted_unix_ms: prompt.submitted_unix_ms,
+            origin: mine.then_some(crate::terminal::TurnOrigin::Mine),
+            seq: Some(seq),
+        };
+        if mine {
+            owner.push(saved);
+        } else {
+            other.push(saved);
+        }
+    }
+    (other, owner, forgotten)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -578,11 +655,9 @@ fn capture_tab(
                 agent: resume.agent.clone(),
                 argv: resume.argv.clone(),
             });
-        let (owner_prompts, other_prompts) = terminal
-            .map(|terminal| terminal.brokered_prompts.delivered())
-            .unwrap_or_default()
-            .into_iter()
-            .partition(|prompt| prompt.origin == crate::terminal::TurnOrigin::Mine);
+        let (other_prompts, owner_prompts, forgotten_prompts) = terminal
+            .map(|terminal| saved_prompts(&terminal.brokered_prompts))
+            .unwrap_or_default();
         panes.insert(
             id.raw(),
             PaneSnapshot {
@@ -604,6 +679,7 @@ fn capture_tab(
                 fence: terminal.map(|terminal| terminal.fence_identity.clone()),
                 other_prompts,
                 owner_prompts,
+                forgotten_prompts,
             },
         );
     }
@@ -1155,6 +1231,7 @@ mod tests {
             PaneSnapshot {
                 other_prompts: Vec::new(),
                 owner_prompts: Vec::new(),
+                forgotten_prompts: Vec::new(),
                 cwd: PathBuf::from("/home/can/Projects/herdr"),
                 label: None,
                 agent_name: None,
@@ -1175,6 +1252,7 @@ mod tests {
             PaneSnapshot {
                 other_prompts: Vec::new(),
                 owner_prompts: Vec::new(),
+                forgotten_prompts: Vec::new(),
                 cwd: PathBuf::from("/home/can/Projects/website"),
                 label: Some("website".into()),
                 agent_name: None,
@@ -2142,6 +2220,7 @@ mod tests {
             PaneSnapshot {
                 other_prompts: Vec::new(),
                 owner_prompts: Vec::new(),
+                forgotten_prompts: Vec::new(),
                 cwd: PathBuf::from("/tmp/this-directory-does-not-exist-for-herdr-test"),
                 label: None,
                 agent_name: None,
@@ -2162,6 +2241,7 @@ mod tests {
             PaneSnapshot {
                 other_prompts: Vec::new(),
                 owner_prompts: Vec::new(),
+                forgotten_prompts: Vec::new(),
                 cwd: std::env::var("HOME")
                     .map(PathBuf::from)
                     .unwrap_or_else(|_| PathBuf::from("/tmp")),
@@ -2221,5 +2301,87 @@ mod tests {
             restored.workspaces[0].tabs[0].panes[&0].cwd,
             PathBuf::from("/tmp/this-directory-does-not-exist-for-herdr-test")
         );
+    }
+
+    fn saved_pane(prompts: serde_json::Value) -> PaneSnapshot {
+        let mut pane = serde_json::json!({"cwd": "/tmp"});
+        pane.as_object_mut()
+            .unwrap()
+            .extend(prompts.as_object().unwrap().clone());
+        serde_json::from_value(pane).unwrap()
+    }
+
+    fn origins(pane: &PaneSnapshot) -> Vec<(String, crate::terminal::TurnOrigin)> {
+        pane.brokered_prompts()
+            .into_iter()
+            .map(|prompt| (prompt.sha256, prompt.origin))
+            .collect()
+    }
+
+    #[test]
+    fn saved_prompts_restore_in_admission_order_across_both_lists() {
+        use crate::terminal::TurnOrigin::{Mine, Other};
+        // The owner's prompt was admitted first, in the same millisecond.
+        let pane = saved_pane(serde_json::json!({
+            "other_prompts": [{"sha256": "script", "submitted_unix_ms": 5, "seq": 1}],
+            "owner_prompts": [{"sha256": "owner", "submitted_unix_ms": 5, "origin": "mine", "seq": 0}],
+        }));
+        assert_eq!(
+            origins(&pane),
+            [("owner".to_owned(), Mine), ("script".to_owned(), Other)]
+        );
+    }
+
+    #[test]
+    fn the_list_holding_a_saved_prompt_says_whose_it_was() {
+        use crate::terminal::TurnOrigin::{Mine, Other};
+        let pane = saved_pane(serde_json::json!({
+            "other_prompts": [{"sha256": "script", "submitted_unix_ms": 1}],
+            "owner_prompts": [{"sha256": "owner", "submitted_unix_ms": 2}],
+        }));
+        assert_eq!(
+            origins(&pane),
+            [("script".to_owned(), Other), ("owner".to_owned(), Mine)],
+            "saved without seq: by queue time"
+        );
+    }
+
+    #[test]
+    fn a_saved_prompt_log_restores_its_order_marks_and_forgotten_texts() {
+        use crate::terminal::TurnOrigin;
+        let mut log = crate::agent_transcript::BrokeredPromptLog::default();
+        log.admit("forgotten", 1, TurnOrigin::Other)
+            .unwrap()
+            .delivered();
+        log.admit("continue", 5, TurnOrigin::Mine)
+            .unwrap()
+            .delivered();
+        log.admit("continue", 5, TurnOrigin::Other)
+            .unwrap()
+            .delivered();
+        // "forgotten" ages out of the non-owner limit.
+        for n in 0..crate::agent_transcript::BROKERED_PROMPT_LIMIT as u64 - 1 {
+            log.admit(&format!("job-{n}"), 7 + n, TurnOrigin::Other)
+                .unwrap()
+                .delivered();
+        }
+        log.prune();
+        let (other_prompts, owner_prompts, forgotten_prompts) = saved_prompts(&log);
+        let saved = serde_json::to_value(PaneSnapshot {
+            other_prompts,
+            owner_prompts,
+            forgotten_prompts,
+            ..saved_pane(serde_json::json!({}))
+        })
+        .unwrap();
+        assert!(
+            saved["other_prompts"][0].get("origin").is_none(),
+            "the shape older herdr reads"
+        );
+        assert_eq!(saved["other_prompts"][0]["seq"], 1);
+        assert_eq!(saved["owner_prompts"][0]["origin"], "mine");
+        assert_eq!(saved["owner_prompts"][0]["seq"], 0);
+        let restored: PaneSnapshot = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.brokered_prompt_log().saved(), log.saved());
     }
 }

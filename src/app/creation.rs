@@ -101,19 +101,34 @@ pub(super) fn launch_cwd_for_terminal(
         })
 }
 
+/// Whose a write is: `mine` for a HerdrUp client acting for the owner,
+/// `other` for anyone else.
+pub(crate) fn input_origin(
+    input_source: Option<crate::api::schema::InputSource>,
+) -> crate::terminal::TurnOrigin {
+    match input_source {
+        Some(crate::api::schema::InputSource::App) => crate::terminal::TurnOrigin::Mine,
+        None => crate::terminal::TurnOrigin::Other,
+    }
+}
+
 impl App {
-    /// Attribute a write to a pane's current or next turn: `mine` for a
-    /// HerdrUp client acting for the owner, `other` for anyone else.
+    /// Attribute a write to a pane's current or next turn by its source.
     pub(crate) fn record_pane_input_source(
         &mut self,
         ws_idx: usize,
         pane_id: crate::layout::PaneId,
         input_source: Option<crate::api::schema::InputSource>,
     ) {
-        let origin = match input_source {
-            Some(crate::api::schema::InputSource::App) => crate::terminal::TurnOrigin::Mine,
-            None => crate::terminal::TurnOrigin::Other,
-        };
+        self.record_pane_input_origin(ws_idx, pane_id, input_origin(input_source));
+    }
+
+    pub(crate) fn record_pane_input_origin(
+        &mut self,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+        origin: crate::terminal::TurnOrigin,
+    ) {
         if let Some(terminal_id) = self
             .state
             .workspaces
