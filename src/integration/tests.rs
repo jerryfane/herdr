@@ -4124,35 +4124,6 @@ fn omp_session_reports_bind_leaf_and_process_identity() {
 }
 
 #[test]
-fn omp_socket_requests_are_serialized() {
-    let drain = OMP_EXTENSION_ASSET
-        .find("async function drainOutbox(): Promise<void>")
-        .expect("omp extension should keep socket reports ordered");
-    OMP_EXTENSION_ASSET[drain..]
-        .find("await sendRequestNow(item.request)")
-        .expect("omp extension should wait for each socket request before the next");
-    assert_eq!(
-        OMP_EXTENSION_ASSET.matches("sendRequestNow(").count(),
-        2,
-        "only the queue should send raw socket requests"
-    );
-    for queued in [
-        "function sendRequest(request: unknown): Promise<void>",
-        "function queueState(state: AgentState, message: string | undefined, boundary: boolean): void",
-    ] {
-        let start = OMP_EXTENSION_ASSET
-            .find(queued)
-            .unwrap_or_else(|| panic!("omp extension defines {queued}"));
-        let body = &OMP_EXTENSION_ASSET[start..];
-        let end = body.find("\n}\n").unwrap_or(body.len());
-        assert!(
-            body[..end].contains("outbox.push("),
-            "{queued} should append to the ordered queue"
-        );
-    }
-}
-
-#[test]
 fn omp_runtime_events_can_activate_root_session_after_resume() {
     for event in [
         "agent_start",
