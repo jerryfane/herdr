@@ -409,6 +409,12 @@ impl TerminalRuntime {
         self.0.composer_frame()
     }
 
+    pub(crate) fn composer_frame_sampler(
+        &self,
+    ) -> Box<dyn Fn() -> (crate::pane::TerminalComposerFrame, u64) + Send + Sync> {
+        self.0.composer_frame_sampler()
+    }
+
     pub(crate) fn detection_content_seq(&self) -> u64 {
         self.0.detection_content_seq()
     }

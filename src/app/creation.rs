@@ -654,6 +654,27 @@ impl App {
                     composer.evidence.provenance = crate::api::schema::ComposerProvenance::None;
                     composer.attempt_id = None;
                     composer.author = None;
+                } else if !spent
+                    && !composer.submit_abandoned
+                    && composer.evidence.provenance
+                        == crate::api::schema::ComposerProvenance::AgentPrompt
+                {
+                    if let Some(watch) = watch {
+                        if composer.state == crate::api::schema::ComposerState::DraftPresent {
+                            watch.draft_observed.store(true, Ordering::SeqCst);
+                        } else if watch.submitted.load(Ordering::SeqCst)
+                            && watch.draft_observed.load(Ordering::SeqCst)
+                            && composer.evidence.frame_stable
+                            && composer.evidence.region
+                                == crate::api::schema::ComposerRegionEvidence::Empty
+                            && composer.evidence.cursor
+                                != crate::api::schema::ComposerCursorEvidence::Conflict
+                            && composer.evidence.style
+                                != crate::api::schema::ComposerStyleEvidence::Conflict
+                        {
+                            composer.state = crate::api::schema::ComposerState::Empty;
+                        }
+                    }
                 }
                 composer
             })

@@ -82,6 +82,9 @@ pub(crate) struct ComposerAssessment {
 pub struct PromptSubmitWatch {
     pub abandoned: std::sync::atomic::AtomicBool,
     pub submitted: std::sync::atomic::AtomicBool,
+    /// True once this attempt's attributed draft was observed in the live
+    /// composer (either during the pre-Enter defer window or on a poll).
+    pub draft_observed: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) fn fresh_composer_attempt_id() -> String {

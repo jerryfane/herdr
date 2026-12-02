@@ -24,8 +24,8 @@ any = [
   # Enter-first key-hint footer (same line with ·/•/|///,/or/2+ spaces, or adjacent
   # split row). Optional prefix is restricted to real key-hint delimiters (·/•/|),
   # rejecting prose clauses like "When prompted, press Return to continue or Esc to cancel".
-  { regex = ['(?im)^ *(?:[^❯>›\x{2800}-\x{28FF}\s][^;.,\n]{0,24}[·•|] *)?(?:press +)?(?:enter|return|↵|⏎)(?: +to +[a-z]+(?: +[a-z]+){0,2}| *[=:] *[a-z]+(?: +[a-z]+){0,2}| +(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle)(?: +[a-z]+){0,2})(?: *[·•|] *[^·•|;.,\n]{1,32})*(?: *(?:[·•|/,]| +or +|  +) *| *\r?\n *)esc(?:ape)?(?: +to +cancel| *[=:] *cancel| +cancel)(?: *$| *[·•|] *\S)'] },
+  { regex = ['(?im)^ *(?:[^❯>›\x{2800}-\x{28FF}\s][^;.,\n]*?[·•|] *)?(?:press +)?(?:enter|return|↵|⏎)(?: +to +[a-z]+(?: +[a-z]+){0,2}| *[=:] *[a-z]+(?: +[a-z]+){0,2}| +(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle)(?: +[a-z]+){0,2})(?: *[·•|/,] *[^·•|/;,.\n]{1,32})*(?: *(?:[·•|/,]| +or +|  +) *| *\r?\n *)esc(?:ape)?(?: +to +cancel| *[=:] *cancel| +cancel)(?: *$| *[·•|/,] *\S)'] },
   # Esc-first same-line key-hint footer (e.g. "Esc to cancel · Enter to confirm",
-  # "Esc to cancel or Enter to confirm", "Esc to cancel, Enter to confirm").
-  { line_regex = ['(?i)^ *(?:[^❯>›\x{2800}-\x{28FF}\s][^;.,\n]{0,24}[·•|] *)?esc(?:ape)?(?: +to +cancel| *[=:] *cancel| +cancel)(?: *[·•|] *[^·•|;.,\n]{1,32})* *(?:[·•|/,]| +or +|  +) *(?:press +)?(?:enter|return|↵|⏎)(?: +to +[a-z]+(?: +[a-z]+){0,2}| *[=:] *[a-z]+(?: +[a-z]+){0,2}| +(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle)(?: +[a-z]+){0,2})(?: *$| *[·•|] *\S)'] },
+  # "Esc to cancel or Enter to confirm", "Esc to cancel, Enter to confirm, Tab to inspect").
+  { line_regex = ['(?i)^ *(?:[^❯>›\x{2800}-\x{28FF}\s][^;.,\n]*?[·•|] *)?esc(?:ape)?(?: +to +cancel| *[=:] *cancel| +cancel)(?: *[·•|/,] *[^·•|/;,.\n]{1,32})* *(?:[·•|/,]| +or +|  +) *(?:press +)?(?:enter|return|↵|⏎)(?: +to +[a-z]+(?: +[a-z]+){0,2}| *[=:] *[a-z]+(?: +[a-z]+){0,2}| +(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle)(?: +[a-z]+){0,2})(?: *$| *[·•|/,] *\S)'] },
 ]

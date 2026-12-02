@@ -317,31 +317,26 @@ fn prompt_agent_with_effect_timeout(
     else {
         return Ok(None);
     };
-    let (mut initial, delivery, composer_submission_observed) = match effect {
-        PromptEffectOutcome::Submitted(agent) => (
-            agent,
-            crate::api::schema::AgentPromptDelivery::Submitted,
-            true,
-        ),
-        PromptEffectOutcome::WrittenToPty(agent) => (
-            agent,
-            crate::api::schema::AgentPromptDelivery::WrittenToPty,
-            false,
-        ),
+    let mut initial = match effect {
+        PromptEffectOutcome::Submitted(agent) => agent,
+        // A PTY write is a receipt, not proof of submission. If submission
+        // could not be verified, do not turn the subsequent status wait into a
+        // failure (or imply that resending the prompt is safe).
+        PromptEffectOutcome::WrittenToPty(agent) => {
+            return agent_prompt_success(
+                request_id,
+                agent,
+                crate::api::schema::AgentPromptDelivery::WrittenToPty,
+            )
+            .map(Some);
+        }
         PromptEffectOutcome::Response(response) => return Ok(Some(response)),
     };
-    // A PTY write is a receipt, not proof of submission. If submission could
-    // not be verified, do not turn the subsequent status wait into a failure
-    // (or imply that resending the prompt is safe).
-    if delivery == crate::api::schema::AgentPromptDelivery::WrittenToPty {
-        return agent_prompt_success(request_id, initial, delivery).map(Some);
-    }
-    // The submission observation itself may capture a fast settled transition.
-    // A new lifecycle sequence or an observed same-attempt composer clear proves
-    // this status belongs to a post-write sample, not a pre-prompt idle frame.
-    if agent_wait_matches(&initial, &until, Some(prompt_state_change_seq))
-        || (composer_submission_observed && until.contains(&initial.agent_status))
-    {
+    let delivery = crate::api::schema::AgentPromptDelivery::Submitted;
+    // The submission observation itself proved same-attempt composer clearance,
+    // so a matching status on `initial` belongs to a post-write sample rather
+    // than a pre-prompt idle frame.
+    if until.contains(&initial.agent_status) {
         return agent_prompt_success(request_id, initial, delivery).map(Some);
     }
     let prompt_activity_observed = prompt_started_working
@@ -526,9 +521,10 @@ fn observe_prompt_effect(
                 != crate::api::schema::ComposerStyleEvidence::Conflict;
         if same_attempt
             && stable_empty_region
-            && composer_observed
             && !prompted_submit_abandoned
             && !current.composer.submit_abandoned
+            && (composer_observed
+                || current.composer.state == crate::api::schema::ComposerState::Empty)
         {
             composer_clear_observed = true;
         }
@@ -1425,6 +1421,41 @@ mod tests {
             },
         );
         assert_eq!(response["result"]["delivery"], "submitted");
+    }
+
+    #[test]
+    fn prompt_agent_accepts_defer_window_draft_cleared_before_first_poll() {
+        // The prompt receipt is snapshotted before the draft echoes (Unknown),
+        // then the draft renders during the defer window and clears before the
+        // first post-ack poll (which therefore reports ComposerState::Empty
+        // with the same attempt_id). This must verify submission and satisfy
+        // --until working without any raw sequence fallback.
+        let prompted = with_composer(
+            test_agent(crate::api::schema::AgentStatus::Idle, 10),
+            crate::api::schema::ComposerState::Unknown,
+            Some("attempt-defer"),
+        );
+        let cleared = with_composer(
+            test_agent(crate::api::schema::AgentStatus::Working, 11),
+            crate::api::schema::ComposerState::Empty,
+            Some("attempt-defer"),
+        );
+        let response = run_prompt_harness(
+            "defer-window-clear",
+            "review the diff",
+            crate::api::schema::AgentStatus::Working,
+            2_000,
+            PromptHarness {
+                agents: VecDeque::from([
+                    test_agent(crate::api::schema::AgentStatus::Idle, 10),
+                    cleared,
+                ]),
+                prompted,
+                prompt_error: None,
+            },
+        );
+        assert_eq!(response["result"]["delivery"], "submitted", "{response}");
+        assert_eq!(response["result"]["agent"]["agent_status"], "working");
     }
 
     #[test]

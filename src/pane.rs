@@ -3869,6 +3869,20 @@ impl PaneRuntime {
         (frame, after)
     }
 
+    pub(crate) fn composer_frame_sampler(
+        &self,
+    ) -> Box<dyn Fn() -> (TerminalComposerFrame, u64) + Send + Sync> {
+        let terminal = Arc::clone(&self.terminal);
+        let detection_content_seq = Arc::clone(&self.detection_content_seq);
+        Box::new(move || {
+            let before = detection_content_seq.load(Ordering::Acquire);
+            let mut frame = terminal.composer_frame();
+            let after = detection_content_seq.load(Ordering::Acquire);
+            frame.frame_stable &= before == after;
+            (frame, after)
+        })
+    }
+
     pub(crate) fn detection_content_seq(&self) -> u64 {
         self.detection_content_seq.load(Ordering::Acquire)
     }
@@ -4389,6 +4403,7 @@ impl PaneRuntime {
             Err(poisoned) => poisoned.into_inner(),
         };
         self.content_seq.fetch_add(1, Ordering::AcqRel);
+        observe_detection_content_change(bytes, &self.detection_content_seq);
         let (tx, _rx) = mpsc::channel(1);
         let result = self.terminal.process_pty_bytes(self.pane_id, 0, bytes, &tx);
         self.content_seq.fetch_add(1, Ordering::Release);

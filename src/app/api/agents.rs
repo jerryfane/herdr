@@ -1429,13 +1429,45 @@ impl App {
         let submit_delay = agent_prompt_submit_delay(&params.text);
         let composer_baseline = runtime.detection_content_seq();
         let submit_watch = std::sync::Arc::new(crate::terminal::PromptSubmitWatch::default());
+        let occupant_check =
+            super::super::agents::runtime_agent_guard(runtime, expected_agent, expected_group);
+        let pre_enter_draft_check =
+            crate::detect::manifest::submission_verification_supported(expected_agent).then(|| {
+                (
+                    runtime.composer_frame_sampler(),
+                    std::sync::Arc::clone(&submit_watch),
+                )
+            });
         let guard = crate::pty::actor::SubmissionGuard {
-            occupant_unchanged: super::super::agents::runtime_agent_guard(
-                runtime,
-                expected_agent,
-                expected_group,
-            )
-            .into(),
+            occupant_unchanged: std::sync::Arc::new(move || {
+                if !occupant_check() {
+                    return false;
+                }
+                if let Some((sample_composer, watch)) = pre_enter_draft_check.as_ref() {
+                    let (frame, content_seq) = sample_composer();
+                    let write = crate::terminal::ComposerWrite {
+                        attempt_id: String::new(),
+                        source: crate::terminal::ComposerInputSource::AgentPrompt,
+                        baseline_content_seq: composer_baseline,
+                    };
+                    let assessment = crate::terminal::assess_composer(
+                        Some(&write),
+                        crate::detect::manifest::composer_visual_observation(
+                            expected_agent,
+                            &frame.screen,
+                            frame.cursor,
+                            frame.frame_stable,
+                            content_seq,
+                        ),
+                    );
+                    if assessment.state == crate::terminal::ComposerAssessmentState::DraftPresent {
+                        watch
+                            .draft_observed
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                true
+            }),
             watch: Some(std::sync::Arc::clone(&submit_watch)),
         };
         let completion = runtime
@@ -3539,6 +3571,93 @@ mod tests {
                 "empty effective prompt must not write focus, paste, or Enter to PTY"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn defer_window_draft_promotes_post_enter_empty_composer_to_empty() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_detected_state(Some(Agent::Claude), AgentState::Idle);
+        let (runtime, mut rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+                80, 24, 0, b"", 4,
+            );
+        let empty_box = concat!(
+            "\x1b[2J\x1b[H",
+            "────────────────────────────────────────\r\n",
+            "❯ \r\n",
+            "────────────────────────────────────────\x1b[2;3H"
+        );
+        let draft_box = concat!(
+            "\x1b[2J\x1b[H",
+            "────────────────────────────────────────\r\n",
+            "❯ hello\r\n",
+            "────────────────────────────────────────\x1b[2;8H"
+        );
+        runtime.test_process_pty_bytes(empty_box.as_bytes());
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        let response_rx = start_deferred_agent_prompt(
+            &mut app,
+            "req-defer-draft",
+            AgentPromptParams {
+                input_source: None,
+                guest_prompt: None,
+                target: "reviewer".into(),
+                text: "hello".into(),
+                wait: None,
+            },
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("text reaches PTY")
+            .expect("channel open");
+
+        // Echo the draft into Claude's composer during the 300ms defer window,
+        // before Enter fires.
+        app.state
+            .runtime_for_pane_in_workspace(&app.terminal_runtimes, 0, pane_id)
+            .expect("runtime present")
+            .test_process_pty_bytes(draft_box.as_bytes());
+
+        // Wait for Enter to be written and acknowledged.
+        let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("Enter reaches PTY")
+            .expect("channel open");
+        let response = response_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("prompt responds after Enter");
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        let ResponseResult::AgentPrompted { agent: receipt, .. } = success.result else {
+            panic!("expected prompted response: {response}");
+        };
+        assert_eq!(
+            receipt.composer.state,
+            crate::api::schema::ComposerState::Unknown,
+            "receipt captured before echo has Unknown state"
+        );
+
+        // Claude clears its composer immediately after Enter, before the first
+        // post-ack agent.get poll.
+        app.state
+            .runtime_for_pane_in_workspace(&app.terminal_runtimes, 0, pane_id)
+            .expect("runtime present")
+            .test_process_pty_bytes(empty_box.as_bytes());
+
+        let post_ack = app.agent_info(0, pane_id).expect("post-ack agent info");
+        assert_eq!(post_ack.composer.attempt_id, receipt.composer.attempt_id);
+        assert_eq!(
+            post_ack.composer.state,
+            crate::api::schema::ComposerState::Empty,
+            "defer-window draft + post-Enter empty composer must report ComposerState::Empty: {:?}",
+            post_ack.composer
+        );
     }
 
     #[tokio::test]
