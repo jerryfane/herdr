@@ -3810,6 +3810,13 @@ mod tests {
             ));
             app.save_session_now();
             assert!(!app.state.prompt_log.is_dirty());
+            let log_file = app.prompt_log_dir.join("prompt-log.json");
+            let stored_reports = |path: &std::path::Path| -> serde_json::Value {
+                let file: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+                file["reports"].clone()
+            };
+            assert!(stored_reports(&log_file).get(&prompt).is_some());
 
             app.handle_internal_event(AppEvent::PaneDied {
                 pane_id,
@@ -3823,9 +3830,17 @@ mod tests {
             if saved_in_background {
                 app.sync_session_save_schedule();
                 app.start_background_session_save();
-                if let Some(thread) = app.session_save_thread.take() {
-                    thread.join().unwrap();
-                }
+                let thread = app
+                    .session_save_thread
+                    .take()
+                    .expect("the pane exit should start a background save");
+                thread.join().unwrap();
+                // The background save itself dropped the report id on disk
+                // and kept the pane-exit checkpoint.
+                assert!(stored_reports(&log_file).get(&prompt).is_none());
+                let snapshot =
+                    crate::persist::load().expect("background save should keep the checkpoint");
+                assert_eq!(snapshot.workspaces.len(), 1);
                 // So is reading the reply after the exit.
                 assert_eq!(app.state.prompt_log.mark_read(None, true, now + 3).0, 1);
                 app.sync_session_save_schedule();

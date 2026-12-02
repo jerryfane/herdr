@@ -8,7 +8,7 @@
 //! The store lives next to `session.json` ([`crate::session::data_dir`]), so a
 //! named session keeps its own log.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -67,15 +67,6 @@ struct PromptLogFile {
     /// result, by terminal id, oldest first.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     releases: BTreeMap<String, Vec<ReleasedAgent>>,
-    /// Read only, from stores written before `releases`: the terminals whose
-    /// release waited.
-    #[serde(default, skip_serializing)]
-    released: BTreeSet<String>,
-    /// Read only, from stores written before `releases`: what each release
-    /// in `released` covered (its turn completions stayed in
-    /// `held_completions`).
-    #[serde(default, skip_serializing)]
-    released_agents: BTreeMap<String, ReleasedAgent>,
 }
 
 /// Snapshot passed to the background writer thread so no file I/O runs on the
@@ -329,8 +320,6 @@ impl PromptLog {
                 unmatched_reports,
                 held_completions: self.held_completions.clone(),
                 releases: self.released.clone(),
-                released: BTreeSet::new(),
-                released_agents: BTreeMap::new(),
             },
         })
     }
@@ -379,20 +368,6 @@ impl PromptLog {
     fn occupants(&self, terminal_id: &str) -> impl Iterator<Item = Occupant> {
         let released = self.released.get(terminal_id).map_or(0, Vec::len);
         (0..released).map(Some).chain([None])
-    }
-
-    /// The turn completions `occupant` on `terminal_id` still holds.
-    fn held_mut(
-        &mut self,
-        terminal_id: &str,
-        occupant: Occupant,
-    ) -> Option<&mut Vec<HeldCompletion>> {
-        held_in(
-            &mut self.released,
-            &mut self.held_completions,
-            terminal_id,
-            occupant,
-        )
     }
 
     /// Record a prompt sent via `agent.prompt` (owner `input_source: app` or
@@ -861,7 +836,12 @@ impl PromptLog {
         terminal_id: &str,
         occupant: Occupant,
     ) -> Option<HeldCompletion> {
-        let held = self.held_mut(terminal_id, occupant)?;
+        let held = held_in(
+            &mut self.released,
+            &mut self.held_completions,
+            terminal_id,
+            occupant,
+        )?;
         let completion = (!held.is_empty()).then(|| held.remove(0));
         if held.is_empty() && occupant.is_none() {
             self.held_completions.remove(terminal_id);
@@ -1602,9 +1582,8 @@ fn occupant_in(
         .position(|release| release.entries.contains(&entry.id))
 }
 
-/// The turn completions `occupant` on `terminal_id` still holds
-/// ([`PromptLog::held_mut`]), borrowed from the two queues alone so the caller
-/// can read the entries meanwhile.
+/// The turn completions `occupant` on `terminal_id` still holds, borrowed from
+/// the two queues alone so the caller can read the entries meanwhile.
 fn held_in<'a>(
     released: &'a mut BTreeMap<String, Vec<ReleasedAgent>>,
     held_completions: &'a mut BTreeMap<String, Vec<HeldCompletion>>,
@@ -1627,11 +1606,7 @@ fn held_in<'a>(
 /// a cold start retires them ([`PromptLog::mark_open_entries_gone`]). No entry
 /// is pending after a load, so what a pending entry held back applies now, as
 /// if its Enter had failed ([`PromptLog::replay`]), and so do the agent
-/// releases saved behind it ([`PromptLog::mark_terminal_gone`]). A store
-/// from before `releases` saved at most one release per terminal, in
-/// `released` and `released_agents`; it loads as that one release, with every
-/// turn completion held on the terminal, which applies ahead of the reports
-/// received after it.
+/// releases saved behind it ([`PromptLog::mark_terminal_gone`]).
 pub fn load_in(dir: &Path, now_ms: u64) -> PromptLog {
     let path = store_path_in(dir);
     let content = match std::fs::read_to_string(&path) {
@@ -1650,57 +1625,7 @@ pub fn load_in(dir: &Path, now_ms: u64) -> PromptLog {
         }
     };
     let stored = parsed.entries.len();
-    let mut released = std::mem::take(&mut parsed.releases);
-    if released.is_empty() {
-        // The release covers what `released_agents` names or, in a store from
-        // before that, what was open on the terminal and every unmatched id.
-        // Those stores replayed every report and turn completion held on the
-        // terminal before its release, so they are the released agent's.
-        for terminal_id in &parsed.released {
-            let mut release = parsed
-                .released_agents
-                .remove(terminal_id)
-                .unwrap_or_else(|| ReleasedAgent {
-                    entries: parsed
-                        .entries
-                        .iter()
-                        .filter(|entry| &entry.terminal_id == terminal_id && entry.state.is_open())
-                        .map(|entry| entry.id.clone())
-                        .collect(),
-                    arrival: u64::MAX,
-                    held_completions: Vec::new(),
-                });
-            // Of the parked reports, only those received by the release (its
-            // stored arrival cutoff) are the released agent's: a later one
-            // names a replacement's prompt, which stays outside it. The turn
-            // completions held on the terminal all move into the release and
-            // apply with it, first, so a later report, which counted them
-            // ahead of it in the terminal's one queue, has none ahead now.
-            let cutoff = release.arrival;
-            release.held_completions = parsed
-                .held_completions
-                .remove(terminal_id)
-                .unwrap_or_default();
-            for entry in &parsed.entries {
-                if &entry.terminal_id != terminal_id || release.entries.contains(&entry.id) {
-                    continue;
-                }
-                let Some(report) = parsed
-                    .reports
-                    .get_mut(&entry.id)
-                    .filter(|report| report.parked)
-                else {
-                    continue;
-                };
-                if report.arrival <= cutoff {
-                    release.entries.push(entry.id.clone());
-                } else {
-                    report.completions_ahead = 0;
-                }
-            }
-            released.insert(terminal_id.clone(), vec![release]);
-        }
-    }
+    let released = std::mem::take(&mut parsed.releases);
     let last_arrival = parsed
         .reports
         .values()
@@ -1712,13 +1637,7 @@ pub fn load_in(dir: &Path, now_ms: u64) -> PromptLog {
                 .flatten()
                 .map(|id| id.arrival),
         )
-        .chain(
-            released
-                .values()
-                .flatten()
-                .map(|release| release.arrival)
-                .filter(|arrival| *arrival != u64::MAX),
-        )
+        .chain(released.values().flatten().map(|release| release.arrival))
         .max()
         .unwrap_or(0);
     let mut log = PromptLog {
@@ -3911,16 +3830,8 @@ mod tests {
     }
 
     #[test]
-    fn a_store_with_bare_release_and_unmatched_ids_loads() {
+    fn a_store_with_bare_unmatched_ids_loads() {
         let mut log = PromptLog::default();
-        let gone = chat(
-            &mut log,
-            1_000,
-            "term-1",
-            PromptLogAuthor::Owner,
-            "old",
-            false,
-        );
         let kept = chat(
             &mut log,
             1_100,
@@ -3934,12 +3845,10 @@ mod tests {
             "revision": 3,
             "entries": log.entries(),
             "unmatched_reports": { "term-2": ["r2"] },
-            "released": ["term-1"],
         });
         std::fs::write(store_path_in(&dir), old.to_string()).unwrap();
         let mut loaded = load_in(&dir, 2_000);
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(state_of(&loaded, &gone), Some(PromptLogState::Gone));
         // A retry of the bare unmatched id still names no prompt.
         assert!(!loaded.advance_consumed("term-2", "r2", Some("same"), None, 2_100));
         assert_eq!(state_of(&loaded, &kept), Some(PromptLogState::Queued));
@@ -4170,10 +4079,9 @@ mod tests {
     }
 
     #[test]
-    fn a_store_with_a_release_in_both_legacy_fields_loads() {
-        // The shape stores had before scoped releases: the release under
-        // `released` and `released_agents`, the turn completions it waited
-        // on under `held_completions`.
+    fn a_store_with_the_unreleased_release_fields_loads_as_without_them() {
+        // Only unpublished dev builds wrote `released` and `released_agents`;
+        // a store carrying them loads as if they were absent.
         let mut log = PromptLog::default();
         let first = chat(
             &mut log,
@@ -4191,153 +4099,37 @@ mod tests {
             "later",
             true,
         );
-        let dir = temp_dir("legacy-release");
-        let old = serde_json::json!({
+        let base = serde_json::json!({
             "revision": 4,
             "entries": log.entries(),
-            "unmatched_reports": { "term-1": [
-                { "request_id": "before", "arrival": 1 },
-                { "request_id": "after", "arrival": 3 },
-            ] },
             "held_completions": { "term-1": [{
                 "state": "replied",
                 "completed_unix_ms": 1_500,
                 "reply": "first done",
                 "entries": [first],
             }] },
-            "released": ["term-1"],
-            "released_agents": { "term-1": { "entries": [first, later], "arrival": 2 } },
         });
-        std::fs::write(store_path_in(&dir), old.to_string()).unwrap();
-        let loaded = load_in(&dir, 2_000);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(reply_of(&loaded, &first), replied("first done"));
-        assert_eq!(state_of(&loaded, &later), Some(PromptLogState::Gone));
-        assert!(loaded.released.is_empty());
-        assert!(loaded.held_completions.is_empty());
-        // The ids received before the release go; the later one stays.
-        let kept: Vec<&str> = loaded.unmatched_reports["term-1"]
-            .iter()
-            .map(|id| id.request_id.as_str())
-            .collect();
-        assert_eq!(kept, ["after"]);
-        let file = serde_json::to_value(&loaded.dirty_snapshot().expect("dirty").file).unwrap();
-        assert!(file.get("released").is_none());
-        assert!(file.get("released_agents").is_none());
-        assert!(file.get("releases").is_none());
-    }
-
-    #[test]
-    fn review_legacy_release_keeps_a_replacement_prompt_reported_after_it() {
-        let mut log = PromptLog::default();
-        let first = chat(
-            &mut log,
-            1_000,
-            "term-1",
-            PromptLogAuthor::Owner,
-            "first",
-            false,
-        );
-        let replacement = chat(
-            &mut log,
-            1_100,
-            "term-1",
-            PromptLogAuthor::Owner,
-            "new",
-            true,
-        );
-        let dir = temp_dir("legacy-release-replacement");
-        // A base-version store: the old agent's release waits, recorded at
-        // arrival 1; the replacement's acknowledged prompt has a parked
-        // consumption report received after it.
-        let old = serde_json::json!({
-            "revision": 4,
-            "entries": log.entries(),
-            "reports": { replacement.clone(): {
-                "request_id": "r2",
-                "parked": true,
-                "reported_unix_ms": 1_200,
-                "arrival": 2,
-            } },
-            "released": ["term-1"],
-            "released_agents": { "term-1": { "entries": [first], "arrival": 1 } },
-        });
-        std::fs::write(store_path_in(&dir), old.to_string()).unwrap();
-        let loaded = load_in(&dir, 2_000);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(state_of(&loaded, &first), Some(PromptLogState::Gone));
+        let mut legacy = base.clone();
+        legacy["released"] = serde_json::json!(["term-1"]);
+        legacy["released_agents"] =
+            serde_json::json!({ "term-1": { "entries": [first, later], "arrival": 2 } });
+        let load = |store: &serde_json::Value, tag: &str| {
+            let dir = temp_dir(tag);
+            std::fs::write(store_path_in(&dir), store.to_string()).unwrap();
+            let mut loaded = load_in(&dir, 2_000);
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(loaded.released.is_empty());
+            loaded.advance_consumed("term-1", "r1", Some("later"), Some("later done"), 2_100);
+            let file = serde_json::to_value(&loaded.dirty_snapshot().expect("dirty").file).unwrap();
+            assert!(file.get("released").is_none());
+            assert!(file.get("released_agents").is_none());
+            assert!(file.get("releases").is_none());
+            file
+        };
         assert_eq!(
-            state_of(&loaded, &replacement),
-            Some(PromptLogState::Working)
+            load(&legacy, "unreleased-release-fields"),
+            load(&base, "no-release-fields")
         );
-        assert!(loaded.released.is_empty());
-    }
-
-    #[test]
-    fn review_legacy_release_with_a_held_completion_keeps_a_replacement_working() {
-        let mut log = PromptLog::default();
-        let first = chat(
-            &mut log,
-            1_000,
-            "term-1",
-            PromptLogAuthor::Owner,
-            "first",
-            false,
-        );
-        let replacement = chat(
-            &mut log,
-            1_300,
-            "term-1",
-            PromptLogAuthor::Owner,
-            "new",
-            true,
-        );
-        let dir = temp_dir("legacy-release-held-completion");
-        // A base-version store: the old agent's run finished while its report
-        // on a prompt whose Enter was pending (saved as unmatched) waited, and
-        // its release at arrival 1 queued behind that. The replacement's
-        // acknowledged prompt then got a consumption report, which counted the
-        // held run ahead of it in the terminal's one queue.
-        let old = serde_json::json!({
-            "revision": 4,
-            "entries": log.entries(),
-            "reports": { replacement.clone(): {
-                "request_id": "r2",
-                "parked": true,
-                "completions_ahead": 1,
-                "reported_unix_ms": 1_400,
-                "arrival": 2,
-            } },
-            "unmatched_reports": { "term-1": [{ "request_id": "r1", "arrival": 1 }] },
-            "held_completions": { "term-1": [{
-                "state": "replied",
-                "completed_unix_ms": 1_200,
-                "reply": "first done",
-                "entries": [first],
-            }] },
-            "released": ["term-1"],
-            "released_agents": { "term-1": {
-                "entries": [first, "pending-second"],
-                "arrival": 1,
-            } },
-        });
-        std::fs::write(store_path_in(&dir), old.to_string()).unwrap();
-        let loaded = load_in(&dir, 2_000);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(reply_of(&loaded, &first), replied("first done"));
-        assert_eq!(
-            state_of(&loaded, &replacement),
-            Some(PromptLogState::Working)
-        );
-        assert!(loaded.released.is_empty());
-        assert!(loaded.held_completions.is_empty());
-        assert!(!loaded.unmatched_reports.contains_key("term-1"));
-        // The report applied: it is saved as retry history, not parked again.
-        let file = serde_json::to_value(&loaded.dirty_snapshot().expect("dirty").file).unwrap();
-        let report = &file["reports"][&replacement];
-        assert_eq!(report["request_id"], "r2");
-        assert!(report.get("parked").is_none());
-        assert!(report.get("completions_ahead").is_none());
     }
 
     #[test]
