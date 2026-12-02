@@ -308,8 +308,6 @@ fn prompt_agent_with_effect_timeout(
         &target,
         &before_prompt,
         prompted,
-        prompt_state_change_seq,
-        prompt_started_working,
         composer_attempt_id.as_deref(),
         effect_deadline,
         stream,
@@ -320,10 +318,10 @@ fn prompt_agent_with_effect_timeout(
         return Ok(None);
     };
     let (mut initial, delivery, composer_submission_observed) = match effect {
-        PromptEffectOutcome::Submitted(agent, composer_cleared) => (
+        PromptEffectOutcome::Submitted(agent) => (
             agent,
             crate::api::schema::AgentPromptDelivery::Submitted,
-            composer_cleared,
+            true,
         ),
         PromptEffectOutcome::WrittenToPty(agent) => (
             agent,
@@ -444,7 +442,7 @@ fn agent_prompt_success(
 }
 
 enum PromptEffectOutcome {
-    Submitted(crate::api::schema::AgentInfo, bool),
+    Submitted(crate::api::schema::AgentInfo),
     WrittenToPty(crate::api::schema::AgentInfo),
     Response(String),
 }
@@ -456,17 +454,17 @@ enum PromptObservationVerdict {
     Unsubmitted,
 }
 
-/// Classifies only evidence attributable to this PTY write. A missing composer
-/// observation is not proof of non-submission, nor is a deadline.
+/// Classifies only attempt-bound composer evidence attributable to this PTY
+/// write. An uncorroborated lifecycle-sequence advance (which can come from a
+/// pre-Enter frame or competing write) never proves submission on its own; a
+/// missing composer observation is not proof of non-submission, nor is a
+/// deadline.
 fn classify_prompt_observation(
-    initially_working: bool,
-    baseline: u64,
-    current_sequence: u64,
     composer_clear_observed: bool,
     composer_matches: bool,
     timed_out: bool,
 ) -> Option<PromptObservationVerdict> {
-    if composer_clear_observed || (!initially_working && current_sequence > baseline) {
+    if composer_clear_observed {
         return Some(PromptObservationVerdict::Submitted);
     }
     if !timed_out {
@@ -486,8 +484,6 @@ fn observe_prompt_effect(
     target: &str,
     before_prompt: &crate::api::schema::AgentInfo,
     mut current: crate::api::schema::AgentInfo,
-    baseline: u64,
-    initially_working: bool,
     composer_attempt_id: Option<&str>,
     deadline: std::time::Instant,
     stream: &mut ApiStream,
@@ -516,13 +512,6 @@ fn observe_prompt_effect(
         let mut composer_clear_observed = false;
         let same_attempt = composer_attempt_id.is_some()
             && current.composer.attempt_id.as_deref() == composer_attempt_id;
-        let attempt_superseded = composer_attempt_id.is_some()
-            && current.composer.attempt_id.is_some()
-            && current.composer.attempt_id.as_deref() != composer_attempt_id;
-        let lifecycle_unattributable = initially_working
-            || attempt_superseded
-            || prompted_submit_abandoned
-            || current.composer.submit_abandoned;
         let composer_matches = same_attempt
             && current.composer.state == crate::api::schema::ComposerState::DraftPresent;
         if composer_matches {
@@ -535,23 +524,22 @@ fn observe_prompt_effect(
                 != crate::api::schema::ComposerCursorEvidence::Conflict
             && current.composer.evidence.style
                 != crate::api::schema::ComposerStyleEvidence::Conflict;
-        if same_attempt && stable_empty_region && composer_observed {
+        if same_attempt
+            && stable_empty_region
+            && composer_observed
+            && !prompted_submit_abandoned
+            && !current.composer.submit_abandoned
+        {
             composer_clear_observed = true;
         }
 
         match classify_prompt_observation(
-            lifecycle_unattributable,
-            baseline,
-            current.state_change_seq,
             composer_clear_observed,
             composer_matches,
             std::time::Instant::now() >= deadline,
         ) {
             Some(PromptObservationVerdict::Submitted) => {
-                return Ok(Some(PromptEffectOutcome::Submitted(
-                    current,
-                    composer_clear_observed,
-                )));
+                return Ok(Some(PromptEffectOutcome::Submitted(current)));
             }
             Some(PromptObservationVerdict::WrittenToPty) => {
                 return Ok(Some(PromptEffectOutcome::WrittenToPty(current)));
@@ -1340,44 +1328,37 @@ mod tests {
     #[test]
     fn prompt_observation_verdicts_preserve_the_evidence_boundaries() {
         assert_eq!(
-            classify_prompt_observation(false, 10, 11, false, false, false),
+            classify_prompt_observation(true, false, false),
             Some(PromptObservationVerdict::Submitted),
-            "a new lifecycle sequence is submission evidence"
+            "same-attempt composer clearance proves submission"
         );
         assert_eq!(
-            classify_prompt_observation(true, 10, 11, true, false, false),
-            Some(PromptObservationVerdict::Submitted),
-            "an already-working pane needs same-attempt composer clearance"
-        );
-        assert_eq!(
-            classify_prompt_observation(false, 10, 10, false, true, true),
+            classify_prompt_observation(false, true, true),
             Some(PromptObservationVerdict::Unsubmitted),
             "a same-attempt draft remains a real error, even at the caller deadline"
         );
         assert_eq!(
-            classify_prompt_observation(false, 10, 10, false, false, false),
+            classify_prompt_observation(false, false, false),
             None,
             "an inconclusive write may still gather evidence"
         );
         assert_eq!(
-            classify_prompt_observation(false, 10, 10, false, false, true),
+            classify_prompt_observation(false, false, true),
             Some(PromptObservationVerdict::WrittenToPty),
-            "observation expiry cannot erase an acknowledged PTY write"
-        );
-        assert_eq!(
-            classify_prompt_observation(true, 10, 11, false, false, true),
-            Some(PromptObservationVerdict::WrittenToPty),
-            "already-working lifecycle changes cannot prove this submission"
+            "observation expiry without composer proof returns written_to_pty"
         );
     }
 
     #[test]
-    fn prompt_agent_reports_submitted_from_a_new_lifecycle_sequence() {
+    fn prompt_agent_does_not_confirm_submission_from_uncorroborated_lifecycle_sequence() {
+        // Without same-attempt composer clearance, an Idle(10) -> Working(11)
+        // transition could come from a pre-Enter frame or competing write and
+        // must return written_to_pty rather than submitted.
         let response = run_prompt_harness(
-            "lifecycle-submitted",
+            "lifecycle-uncorroborated",
             "review the diff",
             crate::api::schema::AgentStatus::Working,
-            2_000,
+            200,
             PromptHarness {
                 agents: VecDeque::from([
                     test_agent(crate::api::schema::AgentStatus::Idle, 10),
@@ -1392,7 +1373,7 @@ mod tests {
             response["result"]["type"], "agent_prompted",
             "response: {response}"
         );
-        assert_eq!(response["result"]["delivery"], "submitted");
+        assert_eq!(response["result"]["delivery"], "written_to_pty");
     }
 
     #[test]
@@ -1859,25 +1840,78 @@ mod tests {
 
     #[test]
     fn prompt_agent_does_not_attribute_done_when_receipt_already_working() {
-        // Preflight saw Claude Idle(10), but the prompt receipt already saw
-        // Working(11) from an in-flight turn. When that turn completes to
-        // Done(12) with no composer evidence, it must NOT verify our prompt or
-        // satisfy --until done.
-        let response = run_prompt_harness(
-            "receipt-already-working",
-            "follow-up prompt",
-            crate::api::schema::AgentStatus::Done,
-            0,
-            PromptHarness {
-                agents: VecDeque::from([
-                    test_agent(crate::api::schema::AgentStatus::Idle, 10),
-                    test_agent(crate::api::schema::AgentStatus::Done, 12),
-                ]),
-                prompted: test_agent(crate::api::schema::AgentStatus::Working, 11),
-                prompt_error: None,
-            },
+        assert!(
+            crate::detect::manifest::submission_verification_supported(
+                crate::detect::Agent::Claude
+            ),
+            "claude must support composer verification so observe_prompt_effect polls"
         );
+        // Preflight saw Claude Idle(10), the prompt receipt already saw
+        // Working(11) from an in-flight turn, and a subsequent poll observes
+        // Done(12) with no composer evidence. Verify the observer actually
+        // fetches Done(12) and still returns written_to_pty rather than
+        // claiming submitted / satisfying --until done.
+        let idle = test_agent(crate::api::schema::AgentStatus::Idle, 10);
+        let working = test_agent(crate::api::schema::AgentStatus::Working, 11);
+        let done = test_agent(crate::api::schema::AgentStatus::Done, 12);
+        let done_observed = Arc::new(AtomicBool::new(false));
+        let done_observed_ref = Arc::clone(&done_observed);
+        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+        let responder = std::thread::spawn(move || {
+            let mut get_count = 0usize;
+            while let Some(message) = api_rx.blocking_recv() {
+                let id = message.request.id;
+                let response = match message.request.method {
+                    Method::AgentGet(_) => {
+                        get_count += 1;
+                        let agent = if get_count == 1 {
+                            idle.clone()
+                        } else {
+                            done_observed_ref.store(true, Ordering::SeqCst);
+                            done.clone()
+                        };
+                        success_agent_response(id, agent, false)
+                    }
+                    Method::AgentPrompt(_) => success_agent_response(id, working.clone(), true),
+                    other => panic!("unexpected prompt observation request: {other:?}"),
+                };
+                let _ = message.respond_to.send(response);
+            }
+        });
+        let (client, _server, path) = local_stream_pair();
+        let mut client = ApiStream::Local(client);
+        let response = prompt_agent_with_effect_timeout(
+            "receipt-already-working".into(),
+            crate::api::schema::AgentPromptParams {
+                input_source: None,
+                guest_prompt: None,
+                target: "reviewer".into(),
+                text: "follow-up prompt".into(),
+                wait: Some(crate::api::schema::AgentPromptWaitOptions {
+                    until: vec![crate::api::schema::AgentStatus::Done],
+                    timeout_ms: Some(300),
+                    submission_deadline: None,
+                }),
+            },
+            &mut client,
+            &api_tx,
+            &EventHub::default(),
+            &Arc::new(AtomicBool::new(true)),
+            300,
+        )
+        .expect("prompt wait succeeds")
+        .expect("connection remains active");
+        drop(api_tx);
+        responder.join().expect("responder joins");
+        drop(client);
+        let _ = std::fs::remove_file(path);
+        let response: serde_json::Value =
+            serde_json::from_str(&response).expect("decode prompt response");
 
+        assert!(
+            done_observed.load(Ordering::SeqCst),
+            "observer must actually fetch the Done(12) snapshot before expiring"
+        );
         assert_eq!(
             response["result"]["delivery"], "written_to_pty",
             "existing turn finishing after a Working receipt must not confirm submission: {response}"
