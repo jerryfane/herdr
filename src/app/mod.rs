@@ -1017,7 +1017,7 @@ impl App {
         }
 
         let cwd = self.resolve_new_terminal_cwd(None);
-        let preserve_checkpoint = self.pane_exit_checkpoint_pending && !self.state.session_dirty;
+        let preserve_checkpoint = self.pane_exit_checkpoint_protected();
 
         match self.create_workspace_with_options(cwd, true) {
             Ok(_) => {
@@ -3758,6 +3758,89 @@ mod tests {
             let snapshot = crate::persist::load().expect("newer session should be saved");
             assert_eq!(snapshot.workspaces.len(), 1);
             assert_eq!(snapshot.workspaces[0].custom_name.as_deref(), Some("newer"));
+        }
+
+        std::env::remove_var("XDG_CONFIG_HOME");
+        let _ = std::fs::remove_dir_all(config_home);
+    }
+
+    #[test]
+    fn prompt_log_saves_after_pane_exit_checkpoint_keep_it_on_shutdown() {
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let config_home = unique_temp_path("pane-exit-prompt-log-save");
+        std::env::set_var("XDG_CONFIG_HOME", &config_home);
+        std::env::remove_var(crate::session::SESSION_ENV_VAR);
+
+        for saved_in_background in [false, true] {
+            let mut app = test_app();
+            app.policy.persist_session = true;
+            let workspace = Workspace::test_new("checkpointed");
+            let pane_id = workspace.tabs[0].root_pane;
+            app.state.workspaces = vec![workspace];
+            app.state.active = Some(0);
+            app.state.ensure_test_terminals();
+            let terminal_id = app.state.workspaces[0]
+                .pane_state(pane_id)
+                .unwrap()
+                .attached_terminal_id
+                .as_str()
+                .to_owned();
+            // The pane's last prompt was reported and its run finished, all
+            // of it saved.
+            let now = crate::app::actions::current_unix_ms();
+            let log = &mut app.state.prompt_log;
+            let prompt = log.record_chat_prompt(
+                now,
+                "w1:p1".into(),
+                terminal_id.clone(),
+                None,
+                None,
+                crate::api::schema::PromptLogAuthor::Owner,
+                None,
+                "hi",
+                false,
+            );
+            assert!(log.settle_chat_prompt(&prompt, true, now));
+            log.advance_consumed(&terminal_id, "r1", Some("hi"), None, now + 1);
+            assert!(log.complete_turn(
+                &terminal_id,
+                crate::terminal::TurnOutcome::Completed,
+                now + 2,
+                Some("done"),
+            ));
+            app.save_session_now();
+            assert!(!app.state.prompt_log.is_dirty());
+
+            app.handle_internal_event(AppEvent::PaneDied {
+                pane_id,
+                exit_reason: crate::platform::ChildExitReason::Interrupted,
+                runtime_epoch: None,
+            });
+            assert!(app.state.workspaces.is_empty());
+            // Releasing the pane drops the finished prompt's report id: a
+            // change to the prompt log alone.
+            assert!(app.state.prompt_log.is_dirty());
+            if saved_in_background {
+                app.sync_session_save_schedule();
+                app.start_background_session_save();
+                if let Some(thread) = app.session_save_thread.take() {
+                    thread.join().unwrap();
+                }
+                // So is reading the reply after the exit.
+                assert_eq!(app.state.prompt_log.mark_read(None, true, now + 3).0, 1);
+                app.sync_session_save_schedule();
+            }
+            app.save_session_on_shutdown();
+
+            let snapshot = crate::persist::load().expect("pane-exit checkpoint should survive");
+            assert_eq!(snapshot.workspaces.len(), 1);
+            assert_eq!(
+                snapshot.workspaces[0].custom_name.as_deref(),
+                Some("checkpointed")
+            );
+            assert!(!app.state.prompt_log.is_dirty());
+            let saved = crate::persist::prompt_log::load_in(&app.prompt_log_dir, now + 4);
+            assert_eq!(saved.revision(), app.state.prompt_log.revision());
         }
 
         std::env::remove_var("XDG_CONFIG_HOME");

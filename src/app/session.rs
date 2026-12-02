@@ -129,10 +129,8 @@ impl App {
         }
 
         self.reap_finished_session_save();
-        if self.pane_exit_checkpoint_pending
-            && !self.state.session_dirty
-            && !self.state.prompt_log.is_dirty()
-        {
+        let keep_checkpoint = self.pane_exit_checkpoint_protected();
+        if keep_checkpoint && !self.state.prompt_log.is_dirty() {
             self.session_save_deadline = None;
             return;
         }
@@ -142,8 +140,10 @@ impl App {
             return;
         }
 
-        // A deadline set only for the prompt log skips the session snapshot.
-        let save_session = !self.prompt_log_only_save || self.state.session_dirty;
+        // A deadline set only for the prompt log skips the session snapshot,
+        // and so does a standing pane-exit checkpoint.
+        let save_session =
+            !keep_checkpoint && (!self.prompt_log_only_save || self.state.session_dirty);
         self.state.session_dirty = false;
         self.prompt_log_only_save = false;
         let batch = BackgroundSaveBatch {
@@ -154,7 +154,10 @@ impl App {
             self.session_save_deadline = None;
             return;
         }
-        self.pane_exit_checkpoint_pending = false;
+        if save_session {
+            // The snapshot replaces the checkpoint.
+            self.pane_exit_checkpoint_pending = false;
+        }
         self.session_save_deadline = None;
         let writer = self.session_writer.clone();
         match std::thread::Builder::new()
@@ -197,13 +200,13 @@ impl App {
         self.session_save_deadline = None;
     }
 
-    /// Write the prompt log to disk now, ahead of a live handoff: the
-    /// replacement server loads it from disk while it restores, and this one
-    /// saves nothing once the handoff commits. An in-flight background save
-    /// finishes first, so its older snapshot cannot land after this one. A
-    /// failed write is returned so the handoff can stop before it starts a
-    /// replacement that would load a stale log.
-    #[cfg(unix)]
+    /// Write the prompt log to disk now, without the session snapshot: ahead
+    /// of a live handoff, as the replacement server loads it from disk while
+    /// it restores and this one saves nothing once the handoff commits, and
+    /// at shutdown while a pane-exit checkpoint stands. An in-flight
+    /// background save finishes first, so its older snapshot cannot land
+    /// after this one. A failed write is returned so the handoff can stop
+    /// before it starts a replacement that would load a stale log.
     pub(crate) fn save_prompt_log_now(&mut self) -> std::io::Result<()> {
         if let Some(thread) = self.session_save_thread.take() {
             let _ = thread.join();
@@ -220,10 +223,15 @@ impl App {
         result
     }
 
+    /// True while session.json holds the layout from before a signaled pane
+    /// exit and nothing durable changed since: saves leave it in place, and
+    /// only the prompt log is written.
+    pub(super) fn pane_exit_checkpoint_protected(&self) -> bool {
+        self.pane_exit_checkpoint_pending && !self.state.session_dirty
+    }
+
     pub(crate) fn checkpoint_session_before_pane_exit(&mut self) {
-        if !self.policy.persist_session
-            || (self.pane_exit_checkpoint_pending && !self.state.session_dirty)
-        {
+        if !self.policy.persist_session || self.pane_exit_checkpoint_protected() {
             return;
         }
         self.save_session_now();
@@ -239,15 +247,11 @@ impl App {
     }
 
     pub(crate) fn save_session_on_shutdown(&mut self) {
-        if let Some(thread) = self.session_save_thread.take() {
-            let _ = thread.join();
-        }
-        self.apply_prompt_log_save_status();
-        if self.pane_exit_checkpoint_pending
-            && !self.state.session_dirty
-            && !self.state.prompt_log.is_dirty()
-        {
+        if self.pane_exit_checkpoint_protected() {
             self.session_save_deadline = None;
+            if let Err(err) = self.save_prompt_log_now() {
+                tracing::warn!(err = %err, "failed to save prompt log on shutdown");
+            }
             return;
         }
         self.save_session_now();

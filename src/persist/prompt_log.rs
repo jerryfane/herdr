@@ -366,10 +366,7 @@ impl PromptLog {
     /// The agent on its terminal `entry` belongs to: one whose release still
     /// waits and covers it, or the current one.
     fn occupant_of(&self, entry: &PromptLogEntry) -> Occupant {
-        self.released
-            .get(&entry.terminal_id)?
-            .iter()
-            .position(|release| release.entries.contains(&entry.id))
+        occupant_in(&self.released, entry)
     }
 
     /// True if `entry` is on `terminal_id` and belongs to `occupant`.
@@ -390,14 +387,12 @@ impl PromptLog {
         terminal_id: &str,
         occupant: Occupant,
     ) -> Option<&mut Vec<HeldCompletion>> {
-        match occupant {
-            Some(at) => self
-                .released
-                .get_mut(terminal_id)?
-                .get_mut(at)
-                .map(|release| &mut release.held_completions),
-            None => self.held_completions.get_mut(terminal_id),
-        }
+        held_in(
+            &mut self.released,
+            &mut self.held_completions,
+            terminal_id,
+            occupant,
+        )
     }
 
     /// Record a prompt sent via `agent.prompt` (owner `input_source: app` or
@@ -838,12 +833,15 @@ impl PromptLog {
                 report.parked = false;
                 let reply = report.reply.take();
                 let reported_unix_ms = report.reported_unix_ms;
-                let entry_id = entry.id.clone();
-                if let Some(completion) = self
-                    .held_mut(terminal_id, occupant)
-                    .and_then(|held| held.first_mut())
+                if let Some(completion) = held_in(
+                    &mut self.released,
+                    &mut self.held_completions,
+                    terminal_id,
+                    occupant,
+                )
+                .and_then(|held| held.first_mut())
                 {
-                    completion.entries.push(entry_id);
+                    completion.entries.push(entry.id.clone());
                 }
                 changed |= self.take_into_run(terminal_id, occupant, idx, reply, reported_unix_ms);
             }
@@ -914,16 +912,17 @@ impl PromptLog {
             changed = true;
         }
         if !self.has_working_in(terminal_id, occupant) {
-            let queued: Vec<String> = self
-                .entries
-                .iter()
-                .filter(|entry| {
-                    entry.state == PromptLogState::Queued
-                        && self.belongs(entry, terminal_id, occupant)
-                })
-                .map(|entry| entry.id.clone())
-                .collect();
-            self.queued_behind_log.extend(queued);
+            let released = &self.released;
+            self.queued_behind_log.extend(
+                self.entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.terminal_id == terminal_id
+                            && entry.state == PromptLogState::Queued
+                            && occupant_in(released, entry) == occupant
+                    })
+                    .map(|entry| entry.id.clone()),
+            );
             changed |= self.advance_ready_in(terminal_id, occupant);
         }
         changed
@@ -1018,6 +1017,9 @@ impl PromptLog {
             && !self.unmatched_reports.contains_key(terminal_id)
         {
             if forgotten {
+                // Saved like any change: a server that loaded the ids back
+                // would take a replacement agent's report reusing one for a
+                // retry.
                 self.touch();
             }
             return false;
@@ -1549,19 +1551,35 @@ fn remember_unmatched(
 /// those whose newest id arrived last. Returns true if any terminal lost
 /// them.
 fn trim_unmatched_terminals(unmatched: &mut BTreeMap<String, Vec<UnmatchedReport>>) -> bool {
-    let excess = unmatched.len().saturating_sub(MAX_UNMATCHED_TERMINALS);
-    if excess == 0 {
-        return false;
+    fn newest(ids: &[UnmatchedReport]) -> u64 {
+        ids.last().map_or(0, |id| id.arrival)
     }
-    let mut newest: Vec<(u64, String)> = unmatched
-        .iter()
-        .map(|(terminal_id, ids)| (ids.last().map_or(0, |id| id.arrival), terminal_id.clone()))
-        .collect();
-    newest.sort_unstable();
-    for (_, terminal_id) in newest.into_iter().take(excess) {
-        unmatched.remove(&terminal_id);
+    match unmatched.len().saturating_sub(MAX_UNMATCHED_TERMINALS) {
+        0 => false,
+        // One terminal over, as each new one makes it: drop the oldest.
+        1 => {
+            if let Some(oldest) = unmatched
+                .iter()
+                .min_by_key(|(_, ids)| newest(ids))
+                .map(|(terminal_id, _)| terminal_id.clone())
+            {
+                unmatched.remove(&oldest);
+            }
+            true
+        }
+        // Only a store from before the cap holds more.
+        excess => {
+            let mut by_newest: Vec<(u64, String)> = unmatched
+                .iter()
+                .map(|(terminal_id, ids)| (newest(ids), terminal_id.clone()))
+                .collect();
+            by_newest.sort_unstable();
+            for (_, terminal_id) in by_newest.into_iter().take(excess) {
+                unmatched.remove(&terminal_id);
+            }
+            true
+        }
     }
-    true
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1570,6 +1588,36 @@ fn is_false(value: &bool) -> bool {
 
 fn is_zero(value: &usize) -> bool {
     *value == 0
+}
+
+/// The agent on its terminal `entry` belongs to ([`PromptLog::occupant_of`]),
+/// read from the releases alone so the caller can change the rest meanwhile.
+fn occupant_in(
+    released: &BTreeMap<String, Vec<ReleasedAgent>>,
+    entry: &PromptLogEntry,
+) -> Occupant {
+    released
+        .get(&entry.terminal_id)?
+        .iter()
+        .position(|release| release.entries.contains(&entry.id))
+}
+
+/// The turn completions `occupant` on `terminal_id` still holds
+/// ([`PromptLog::held_mut`]), borrowed from the two queues alone so the caller
+/// can read the entries meanwhile.
+fn held_in<'a>(
+    released: &'a mut BTreeMap<String, Vec<ReleasedAgent>>,
+    held_completions: &'a mut BTreeMap<String, Vec<HeldCompletion>>,
+    terminal_id: &str,
+    occupant: Occupant,
+) -> Option<&'a mut Vec<HeldCompletion>> {
+    match occupant {
+        Some(at) => released
+            .get_mut(terminal_id)?
+            .get_mut(at)
+            .map(|release| &mut release.held_completions),
+        None => held_completions.get_mut(terminal_id),
+    }
 }
 
 /// Load the prompt log from `dir` leniently. Entries past retention are
@@ -1581,7 +1629,9 @@ fn is_zero(value: &usize) -> bool {
 /// if its Enter had failed ([`PromptLog::replay`]), and so do the agent
 /// releases saved behind it ([`PromptLog::mark_terminal_gone`]). A store
 /// from before `releases` saved at most one release per terminal, in
-/// `released` and `released_agents`; it loads as that one release.
+/// `released` and `released_agents`; it loads as that one release, with every
+/// turn completion held on the terminal, which applies ahead of the reports
+/// received after it.
 pub fn load_in(dir: &Path, now_ms: u64) -> PromptLog {
     let path = store_path_in(dir);
     let content = match std::fs::read_to_string(&path) {
@@ -1622,23 +1672,32 @@ pub fn load_in(dir: &Path, now_ms: u64) -> PromptLog {
                 });
             // Of the parked reports, only those received by the release (its
             // stored arrival cutoff) are the released agent's: a later one
-            // names a replacement's prompt, which stays outside it.
+            // names a replacement's prompt, which stays outside it. The turn
+            // completions held on the terminal all move into the release and
+            // apply with it, first, so a later report, which counted them
+            // ahead of it in the terminal's one queue, has none ahead now.
             let cutoff = release.arrival;
-            for entry in &parsed.entries {
-                if &entry.terminal_id == terminal_id
-                    && parsed
-                        .reports
-                        .get(&entry.id)
-                        .is_some_and(|report| report.parked && report.arrival <= cutoff)
-                    && !release.entries.contains(&entry.id)
-                {
-                    release.entries.push(entry.id.clone());
-                }
-            }
             release.held_completions = parsed
                 .held_completions
                 .remove(terminal_id)
                 .unwrap_or_default();
+            for entry in &parsed.entries {
+                if &entry.terminal_id != terminal_id || release.entries.contains(&entry.id) {
+                    continue;
+                }
+                let Some(report) = parsed
+                    .reports
+                    .get_mut(&entry.id)
+                    .filter(|report| report.parked)
+                else {
+                    continue;
+                };
+                if report.arrival <= cutoff {
+                    release.entries.push(entry.id.clone());
+                } else {
+                    report.completions_ahead = 0;
+                }
+            }
             released.insert(terminal_id.clone(), vec![release]);
         }
     }
@@ -4212,6 +4271,73 @@ mod tests {
             Some(PromptLogState::Working)
         );
         assert!(loaded.released.is_empty());
+    }
+
+    #[test]
+    fn review_legacy_release_with_a_held_completion_keeps_a_replacement_working() {
+        let mut log = PromptLog::default();
+        let first = chat(
+            &mut log,
+            1_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "first",
+            false,
+        );
+        let replacement = chat(
+            &mut log,
+            1_300,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "new",
+            true,
+        );
+        let dir = temp_dir("legacy-release-held-completion");
+        // A base-version store: the old agent's run finished while its report
+        // on a prompt whose Enter was pending (saved as unmatched) waited, and
+        // its release at arrival 1 queued behind that. The replacement's
+        // acknowledged prompt then got a consumption report, which counted the
+        // held run ahead of it in the terminal's one queue.
+        let old = serde_json::json!({
+            "revision": 4,
+            "entries": log.entries(),
+            "reports": { replacement.clone(): {
+                "request_id": "r2",
+                "parked": true,
+                "completions_ahead": 1,
+                "reported_unix_ms": 1_400,
+                "arrival": 2,
+            } },
+            "unmatched_reports": { "term-1": [{ "request_id": "r1", "arrival": 1 }] },
+            "held_completions": { "term-1": [{
+                "state": "replied",
+                "completed_unix_ms": 1_200,
+                "reply": "first done",
+                "entries": [first],
+            }] },
+            "released": ["term-1"],
+            "released_agents": { "term-1": {
+                "entries": [first, "pending-second"],
+                "arrival": 1,
+            } },
+        });
+        std::fs::write(store_path_in(&dir), old.to_string()).unwrap();
+        let loaded = load_in(&dir, 2_000);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(reply_of(&loaded, &first), replied("first done"));
+        assert_eq!(
+            state_of(&loaded, &replacement),
+            Some(PromptLogState::Working)
+        );
+        assert!(loaded.released.is_empty());
+        assert!(loaded.held_completions.is_empty());
+        assert!(!loaded.unmatched_reports.contains_key("term-1"));
+        // The report applied: it is saved as retry history, not parked again.
+        let file = serde_json::to_value(&loaded.dirty_snapshot().expect("dirty").file).unwrap();
+        let report = &file["reports"][&replacement];
+        assert_eq!(report["request_id"], "r2");
+        assert!(report.get("parked").is_none());
+        assert!(report.get("completions_ahead").is_none());
     }
 
     #[test]
