@@ -945,20 +945,20 @@ impl PromptLog {
         if self.entries[target].state != PromptLogState::Queued {
             return false;
         }
-        let ahead: Vec<usize> = (0..target)
-            .filter(|&idx| {
-                let entry = &self.entries[idx];
-                entry.state.is_open() && self.belongs(entry, terminal_id, occupant)
-            })
-            .collect();
-        for &idx in &ahead {
+        let mut last_closed = None;
+        for idx in 0..target {
+            let entry = &self.entries[idx];
+            if !entry.state.is_open() || !self.belongs(entry, terminal_id, occupant) {
+                continue;
+            }
             let entry = &mut self.entries[idx];
             entry.state = PromptLogState::Replied;
             entry.replied_unix_ms = Some(replied_unix_ms);
             entry.reply = None;
             self.queued_behind_log.remove(&entry.id);
+            last_closed = Some(idx);
         }
-        if let Some(&idx) = ahead.last() {
+        if let Some(idx) = last_closed {
             self.entries[idx].reply = reply;
         }
         let promoted = &mut self.entries[target];
@@ -1006,13 +1006,26 @@ impl PromptLog {
                 forgotten |= self.consumed_reports.remove(&entry.id).is_some();
             }
         }
+        let held_completions = self
+            .held_completions
+            .remove(terminal_id)
+            .unwrap_or_default();
+        // A release with nothing to retire changes nothing: skip it, so
+        // closing a terminal that never logged a prompt leaves the store
+        // clean.
+        if entries.is_empty()
+            && held_completions.is_empty()
+            && !self.unmatched_reports.contains_key(terminal_id)
+        {
+            if forgotten {
+                self.touch();
+            }
+            return false;
+        }
         let release = ReleasedAgent {
             entries,
             arrival: self.last_arrival,
-            held_completions: self
-                .held_completions
-                .remove(terminal_id)
-                .unwrap_or_default(),
+            held_completions,
         };
         self.released
             .entry(terminal_id.to_owned())
@@ -1185,7 +1198,9 @@ impl PromptLog {
         max_bytes: usize,
         needs_you_terminals: &HashSet<&str>,
     ) -> Result<PromptLogListView, &'static str> {
-        // Identify the oldest open entry per terminal_id (among listed entries).
+        // Identify the oldest open entry per terminal_id (among listed
+        // entries) of the agent occupying it now: the live needs-you state
+        // is that agent's, never a released one's whose rows still retire.
         let mut oldest_open_by_terminal: HashMap<&str, &str> = HashMap::new();
         let mut open: u32 = 0;
         let mut unread: u32 = 0;
@@ -1196,9 +1211,11 @@ impl PromptLog {
             }
             if entry.state.is_open() {
                 open = open.saturating_add(1);
-                oldest_open_by_terminal
-                    .entry(entry.terminal_id.as_str())
-                    .or_insert(entry.id.as_str());
+                if self.occupant_of(entry).is_none() {
+                    oldest_open_by_terminal
+                        .entry(entry.terminal_id.as_str())
+                        .or_insert(entry.id.as_str());
+                }
             } else if !entry.read {
                 unread = unread.saturating_add(1);
             }
@@ -1271,6 +1288,7 @@ impl PromptLog {
             .filter(|entry| {
                 entry.state.is_open()
                     && !self.pending.contains(&entry.id)
+                    && self.occupant_of(entry).is_none()
                     && needs_you_terminals.contains(entry.terminal_id.as_str())
             })
             .map(|entry| entry.terminal_id.as_str())
@@ -1524,15 +1542,26 @@ fn remember_unmatched(
     if ids.len() > MAX_UNMATCHED_REPORTS {
         ids.remove(0);
     }
-    if unmatched.len() > MAX_UNMATCHED_TERMINALS {
-        let stalest = unmatched
-            .iter()
-            .min_by_key(|(_, ids)| ids.last().map_or(0, |id| id.arrival))
-            .map(|(terminal_id, _)| terminal_id.clone());
-        if let Some(stalest) = stalest {
-            unmatched.remove(&stalest);
-        }
+    trim_unmatched_terminals(unmatched);
+}
+
+/// Keep the unmatched ids of at most [`MAX_UNMATCHED_TERMINALS`] terminals:
+/// those whose newest id arrived last. Returns true if any terminal lost
+/// them.
+fn trim_unmatched_terminals(unmatched: &mut BTreeMap<String, Vec<UnmatchedReport>>) -> bool {
+    let excess = unmatched.len().saturating_sub(MAX_UNMATCHED_TERMINALS);
+    if excess == 0 {
+        return false;
     }
+    let mut newest: Vec<(u64, String)> = unmatched
+        .iter()
+        .map(|(terminal_id, ids)| (ids.last().map_or(0, |id| id.arrival), terminal_id.clone()))
+        .collect();
+    newest.sort_unstable();
+    for (_, terminal_id) in newest.into_iter().take(excess) {
+        unmatched.remove(&terminal_id);
+    }
+    true
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1591,12 +1620,16 @@ pub fn load_in(dir: &Path, now_ms: u64) -> PromptLog {
                     arrival: u64::MAX,
                     held_completions: Vec::new(),
                 });
+            // Of the parked reports, only those received by the release (its
+            // stored arrival cutoff) are the released agent's: a later one
+            // names a replacement's prompt, which stays outside it.
+            let cutoff = release.arrival;
             for entry in &parsed.entries {
                 if &entry.terminal_id == terminal_id
                     && parsed
                         .reports
                         .get(&entry.id)
-                        .is_some_and(|report| report.parked)
+                        .is_some_and(|report| report.parked && report.arrival <= cutoff)
                     && !release.entries.contains(&entry.id)
                 {
                     release.entries.push(entry.id.clone());
@@ -1641,6 +1674,8 @@ pub fn load_in(dir: &Path, now_ms: u64) -> PromptLog {
     };
     log.normalize(now_ms);
     let mut changed = log.entries.len() != stored;
+    // A store from before the terminal cap can hold more retry history.
+    let trimmed = trim_unmatched_terminals(&mut log.unmatched_reports);
     let mut waiting: Vec<String> = log.held_completions.keys().cloned().collect();
     waiting.extend(log.released.keys().cloned());
     waiting.extend(
@@ -1661,7 +1696,7 @@ pub fn load_in(dir: &Path, now_ms: u64) -> PromptLog {
     if changed {
         log.revision = log.revision.saturating_add(1);
     }
-    if changed || !waiting.is_empty() {
+    if changed || trimmed || !waiting.is_empty() {
         log.touch();
     }
     log
@@ -4131,5 +4166,120 @@ mod tests {
         assert!(file.get("released").is_none());
         assert!(file.get("released_agents").is_none());
         assert!(file.get("releases").is_none());
+    }
+
+    #[test]
+    fn review_legacy_release_keeps_a_replacement_prompt_reported_after_it() {
+        let mut log = PromptLog::default();
+        let first = chat(
+            &mut log,
+            1_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "first",
+            false,
+        );
+        let replacement = chat(
+            &mut log,
+            1_100,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "new",
+            true,
+        );
+        let dir = temp_dir("legacy-release-replacement");
+        // A base-version store: the old agent's release waits, recorded at
+        // arrival 1; the replacement's acknowledged prompt has a parked
+        // consumption report received after it.
+        let old = serde_json::json!({
+            "revision": 4,
+            "entries": log.entries(),
+            "reports": { replacement.clone(): {
+                "request_id": "r2",
+                "parked": true,
+                "reported_unix_ms": 1_200,
+                "arrival": 2,
+            } },
+            "released": ["term-1"],
+            "released_agents": { "term-1": { "entries": [first], "arrival": 1 } },
+        });
+        std::fs::write(store_path_in(&dir), old.to_string()).unwrap();
+        let loaded = load_in(&dir, 2_000);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(state_of(&loaded, &first), Some(PromptLogState::Gone));
+        assert_eq!(
+            state_of(&loaded, &replacement),
+            Some(PromptLogState::Working)
+        );
+        assert!(loaded.released.is_empty());
+    }
+
+    #[test]
+    fn review_legacy_retry_history_is_trimmed_to_the_terminal_cap() {
+        let unmatched: serde_json::Map<String, serde_json::Value> = (1..=80u64)
+            .map(|n| {
+                (
+                    format!("old-{n:02}"),
+                    serde_json::json!([{ "request_id": format!("r{n}"), "arrival": n }]),
+                )
+            })
+            .collect();
+        let dir = temp_dir("legacy-retry-cap");
+        let old = serde_json::json!({ "revision": 1, "unmatched_reports": unmatched });
+        std::fs::write(store_path_in(&dir), old.to_string()).unwrap();
+        let mut loaded = load_in(&dir, 2_000);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(loaded.is_dirty());
+        assert_eq!(loaded.unmatched_reports.len(), MAX_UNMATCHED_TERMINALS);
+        assert!(!loaded.unmatched_reports.contains_key("old-16"));
+        assert!(loaded.unmatched_reports.contains_key("old-17"));
+        for n in 0..20 {
+            loaded.advance_consumed(&format!("new-{n}"), "r", Some("none"), None, 3_000);
+        }
+        let file = loaded.dirty_snapshot().expect("dirty").file;
+        assert!(file.unmatched_reports.len() <= MAX_UNMATCHED_TERMINALS);
+    }
+
+    #[test]
+    fn review_needs_you_marks_the_current_agents_prompt_not_a_released_ones() {
+        let mut log = PromptLog::default();
+        let (first, _steered) = release_behind_a_pending_enter(&mut log);
+        let typed = log
+            .record_terminal_prompt(
+                2_200,
+                "w1:p1".into(),
+                "term-1".into(),
+                Some("omp".into()),
+                None,
+                None,
+            )
+            .expect("the replacement's typed prompt is logged");
+        let needs_you: HashSet<&str> = ["term-1"].into_iter().collect();
+        let view = log
+            .list(true, None, None, LIST_PAGE_MAX_BYTES, &needs_you)
+            .unwrap();
+        let flag = |id: &str| {
+            view.entries
+                .iter()
+                .find(|listed| listed.entry.id == id)
+                .map(|listed| listed.needs_you)
+        };
+        assert_eq!(flag(&first), Some(false));
+        assert_eq!(flag(&typed), Some(true));
+        assert_eq!(log.needs_you_projection(&needs_you), ["term-1"]);
+
+        // With only the released agent's rows open, the current agent has
+        // no prompt to flag.
+        let mut log = PromptLog::default();
+        release_behind_a_pending_enter(&mut log);
+        assert!(log.needs_you_projection(&needs_you).is_empty());
+    }
+
+    #[test]
+    fn review_releasing_a_terminal_with_nothing_logged_leaves_the_store_clean() {
+        let mut log = PromptLog::default();
+        assert!(!log.mark_terminal_gone("term-9", 1_000));
+        assert!(!log.is_dirty());
+        assert!(log.released.is_empty());
     }
 }
