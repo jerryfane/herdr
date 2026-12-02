@@ -761,30 +761,187 @@ test("Oh My Pi settles when a turn yields while background jobs run", async () =
   expect(requestStates(requests)).toEqual(["idle", "working", "idle", "working"]);
 });
 
-test("Oh My Pi settles a yielded turn even when a job result wakes it at once", async () => {
-  const requests = await startRecordingServer("omp-awaiting-fast");
+// Answers each request as it arrives, except the one a test holds: its answer
+// waits for `release()`, as from a busy Herdr server.
+async function startHoldingServer(name: string) {
+  const holdingSocketPath = join(tmpdir(), `herdr-${name}-${process.pid}.sock`);
+  socketPath = holdingSocketPath;
+  await rm(holdingSocketPath, { force: true });
+
+  const requests: unknown[] = [];
+  const held: net.Socket[] = [];
+  let holdNext: ((request: unknown) => boolean) | undefined;
+  let arrival = Promise.withResolvers<void>();
+  const holdingServer = createServer((socket) => {
+    let input = "";
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk) => {
+      input += chunk;
+      const newline = input.indexOf("\n");
+      if (newline === -1) {
+        return;
+      }
+      const request = JSON.parse(input.slice(0, newline));
+      requests.push(request);
+      if (holdNext?.(request)) {
+        holdNext = undefined;
+        held.push(socket);
+      } else {
+        socket.end("{}\n");
+      }
+      arrival.resolve();
+      arrival = Promise.withResolvers<void>();
+    });
+  });
+  server = holdingServer;
+  await new Promise<void>((resolve, reject) => {
+    holdingServer.once("error", reject);
+    holdingServer.listen(originalPlatform === "win32" ? `\\\\.\\pipe\\${holdingSocketPath}` : holdingSocketPath, resolve);
+  });
+  configureIntegrationEnvironment(holdingSocketPath);
+
+  return {
+    requests,
+    hold(predicate: (request: unknown) => boolean) {
+      holdNext = predicate;
+    },
+    // Before the integration's 500 ms socket timeout, so nothing is resent.
+    release() {
+      for (const socket of held.splice(0)) {
+        socket.end("{}\n");
+      }
+    },
+    // Resolves as the `count`th request arrives. The timer only turns a
+    // missing request into a failure naming it; a passing run never waits on it.
+    async received(count: number): Promise<void> {
+      const timeout = Promise.withResolvers<never>();
+      const timer = setTimeout(
+        () => timeout.reject(new Error(`expected ${count} requests, received ${requests.length}`)),
+        1_000,
+      );
+      try {
+        while (requests.length < count) {
+          await Promise.race([arrival.promise, timeout.promise]);
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+  };
+}
+
+function requestKind(request: unknown): unknown {
+  if (!isRecord(request)) {
+    return undefined;
+  }
+  switch (request.method) {
+    case "pane.report_agent":
+      return requestState(request);
+    case "pane.report_agent_session":
+      return "session";
+    case "pane.report_agent_prompt":
+      return "prompt";
+    default:
+      return request.method;
+  }
+}
+
+function ompYieldContext(sessionFile: string | undefined) {
+  const context = {
+    idle: true,
+    hasUI: true,
+    isIdle: () => context.idle,
+    sessionManager: { getSessionFile: () => sessionFile, getSessionId: () => undefined },
+  };
+  return context;
+}
+
+const yieldEnd = { messages: [], willContinue: true, awaitingAsyncWork: true };
+
+test("Oh My Pi reports a yield even when a job result starts the next run at once", async () => {
+  const omp = await startHoldingServer("omp-yield-fast-wake");
+  // A yield is reported at once: the idle debounce plays no part.
+  process.env.HERDR_OMP_IDLE_DEBOUNCE_MS = "60000";
   const { handlers, pi } = createExtensionHarness();
   const { default: install } = await importFresh("./omp/herdr-agent-state.ts");
   install(pi);
-  let idle = true;
-  const context = {
-    hasUI: true,
-    isIdle: () => idle,
-    sessionManager: { getSessionFile: () => undefined, getSessionId: () => undefined },
-  };
+  const context = ompYieldContext(undefined);
 
   handlers.get("session_start")?.({ reason: "startup" }, context);
-  await waitFor(() => requestStates(requests).length === 1);
-  idle = false;
+  await omp.received(1);
+  context.idle = false;
   handlers.get("agent_start")?.({}, context);
-  await waitFor(() => requestStates(requests).length === 2);
+  await omp.received(2);
+  handlers.get("agent_end")?.(yieldEnd, context);
+  handlers.get("agent_start")?.({}, context);
+  await omp.received(4);
+  expect(requestStates(omp.requests)).toEqual(["idle", "working", "idle", "working"]);
+});
 
-  // The result was already queued: the next run starts before any report of
-  // the yield could be sent, yet Herdr still sees the turn end first.
-  handlers.get("agent_end")?.({ messages: [], willContinue: true, awaitingAsyncWork: true }, context);
+test("Oh My Pi keeps a yielded run whole while Herdr has not answered the state before it", async () => {
+  const omp = await startHoldingServer("omp-yield-held-idle");
+  process.env.HERDR_OMP_IDLE_DEBOUNCE_MS = "60000";
+  const { handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./omp/herdr-agent-state.ts");
+  install(pi);
+  const context = ompYieldContext(undefined);
+
+  // Herdr is slow to answer the startup Idle; meanwhile the agent runs,
+  // yields, and a job result wakes it.
+  omp.hold((request) => requestState(request) === "idle");
+  handlers.get("session_start")?.({ reason: "startup" }, context);
+  await omp.received(1);
+  context.idle = false;
   handlers.get("agent_start")?.({}, context);
-  await waitFor(() => requestStates(requests).length === 4);
-  expect(requestStates(requests)).toEqual(["idle", "working", "idle", "working"]);
+  handlers.get("agent_end")?.(yieldEnd, context);
+  handlers.get("agent_start")?.({}, context);
+  omp.release();
+  await omp.received(4);
+  expect(requestStates(omp.requests)).toEqual(["idle", "working", "idle", "working"]);
+});
+
+test("Oh My Pi sends a yield before the next run's session and prompt reports", async () => {
+  const omp = await startHoldingServer("omp-yield-order");
+  process.env.HERDR_OMP_IDLE_DEBOUNCE_MS = "60000";
+  const { handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./omp/herdr-agent-state.ts");
+  install(pi);
+  const context = ompYieldContext("/tmp/omp.jsonl");
+
+  handlers.get("session_start")?.({ reason: "startup" }, context);
+  await omp.received(2);
+  // Herdr is slow to answer the run's Working; meanwhile the agent yields, a
+  // job result wakes it, and the user steers the new run.
+  context.idle = false;
+  omp.hold((request) => requestState(request) === "working");
+  handlers.get("agent_start")?.({}, context);
+  await omp.received(4);
+  handlers.get("agent_end")?.(yieldEnd, context);
+  handlers.get("agent_start")?.({}, context);
+  handlers.get("message_start")?.({ message: { role: "user", content: "and then?" } }, context);
+  omp.release();
+  await omp.received(9);
+
+  expect(omp.requests.map(requestKind)).toEqual([
+    "session",
+    "idle",
+    "session",
+    "working",
+    "session",
+    "idle",
+    "session",
+    "working",
+    "prompt",
+  ]);
+  // Herdr refuses a state or session report older than one it accepted.
+  const seqs = omp.requests.flatMap((request) =>
+    isRecord(request) && isRecord(request.params) && typeof request.params.seq === "number"
+      ? [request.params.seq]
+      : [],
+  );
+  expect(seqs).toHaveLength(8);
+  expect(seqs).toEqual([...seqs].sort((a, b) => a - b));
+  expect(new Set(seqs).size).toBe(seqs.length);
 });
 
 test("Oh My Pi reports each user prompt entering the run with the reply before it", async () => {

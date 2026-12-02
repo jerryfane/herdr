@@ -228,7 +228,7 @@ pub struct App {
     session_writer: Arc<std::sync::Mutex<crate::persist::SessionWriter>>,
     /// Directory holding `prompt-log.json`: the session data dir, like `session.json`.
     prompt_log_dir: std::path::PathBuf,
-    /// Revisions the save thread committed or failed to write.
+    /// Prompt log generations the save thread committed or failed to write.
     prompt_log_save_status: Arc<session::PromptLogSaveStatus>,
     /// Revision last announced by `prompt_log.changed`.
     last_emitted_prompt_log_revision: u64,

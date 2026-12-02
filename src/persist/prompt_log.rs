@@ -8,7 +8,7 @@
 //! The store lives next to `session.json` ([`crate::session::data_dir`]), so a
 //! named session keeps its own log.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -40,8 +40,9 @@ pub const DEFAULT_LIST_LIMIT: u32 = 200;
 /// the 1 MiB response cap a saved-machine or federation bridge enforces
 /// (`FEDERATION_MAX_RESPONSE_BYTES`), leaving ample room for the envelope.
 pub const LIST_PAGE_MAX_BYTES: usize = 512 * 1024;
-/// Consumption report request ids remembered to recognise a transport retry.
-const RECENT_REPORT_IDS: usize = 64;
+/// Request ids of consumption reports with no entry kept per terminal, so a
+/// transport retry of one (seconds later) changes nothing.
+const MAX_UNMATCHED_REPORTS: usize = 32;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PromptLogFile {
@@ -49,19 +50,41 @@ struct PromptLogFile {
     revision: u64,
     #[serde(default)]
     entries: Vec<PromptLogEntry>,
+    /// Consumption reports naming the saved entries, by entry id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    reports: BTreeMap<String, ConsumedReport>,
+    /// Request ids of reports with no saved entry, by terminal id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    unmatched_reports: BTreeMap<String, Vec<UnmatchedReport>>,
+    /// Turn completions still held, by terminal id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    held_completions: BTreeMap<String, Vec<HeldCompletion>>,
+    /// Terminals whose agent was released while what it reported still waited
+    /// on a submission result. Written alongside `released_agents` so a store
+    /// from before it (terminal ids only) still loads.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    released: BTreeSet<String>,
+    /// What each release in `released` covers, by terminal id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    released_agents: BTreeMap<String, ReleasedAgent>,
 }
 
 /// Snapshot passed to the background writer thread so no file I/O runs on the
 /// main loop or in render/view paths.
 #[derive(Debug, Clone)]
 pub(crate) struct PromptLogSnapshot {
-    revision: u64,
-    entries: Vec<PromptLogEntry>,
+    generation: u64,
+    file: PromptLogFile,
 }
 
 impl PromptLogSnapshot {
     pub(crate) fn revision(&self) -> u64 {
-        self.revision
+        self.file.revision
+    }
+
+    /// The store generation this snapshot holds ([`PromptLog::mark_saved`]).
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 }
 
@@ -93,9 +116,15 @@ pub(crate) struct NewTerminalEntry {
 pub struct PromptLog {
     /// Stored oldest-first.
     entries: Vec<PromptLogEntry>,
+    /// Listed revision: bumped when the listed log changes, which publishes
+    /// `prompt_log.changed`.
     revision: u64,
-    /// Latest revision known to be on disk.
-    saved_revision: u64,
+    /// Bumped on every change to the stored state: the listed entries and the
+    /// bookkeeping saved with them (consumption reports, unmatched report ids,
+    /// held turn completions), so a handoff save carries all of it.
+    generation: u64,
+    /// Latest generation known to be on disk.
+    saved_generation: u64,
     /// Chat entries whose Enter has not been acknowledged yet. Hidden from
     /// `list` and snapshots; they only hold their place in the turn order.
     pending: HashSet<String>,
@@ -108,25 +137,119 @@ pub struct PromptLog {
     queued_behind_log: HashSet<String>,
     /// Entries an integration reported entering the conversation
     /// ([`Self::advance_consumed`]), by entry id: a later report with the same
-    /// text names the next such prompt.
+    /// text names the next such prompt, and a repeated request id is a retry.
     consumed_reports: HashMap<String, ConsumedReport>,
-    /// Request ids of the latest consumption reports, matched or not, oldest
-    /// first: a report repeating one is a transport retry. Kept apart from the
-    /// entries so a retry stays one after its prompt is removed (failed Enter).
-    recent_report_ids: VecDeque<String>,
+    /// Per terminal, the request ids of consumption reports that name no kept
+    /// entry: they matched none, the Enter of the one they named failed, or
+    /// retention dropped it ([`Self::normalize`]). A retry of one changes
+    /// nothing. At most [`MAX_UNMATCHED_REPORTS`] each, the newest by arrival,
+    /// oldest first.
+    unmatched_reports: BTreeMap<String, Vec<UnmatchedReport>>,
+    /// Per terminal, oldest first: turn completions that wait on a submission
+    /// result before they apply ([`Self::replay`]).
+    held_completions: BTreeMap<String, Vec<HeldCompletion>>,
+    /// Terminals whose agent was released while what it reported waited on a
+    /// submission result: the release applies after it ([`Self::replay`],
+    /// [`Self::mark_terminal_gone`]), to what the released agent left only.
+    released: BTreeMap<String, ReleasedAgent>,
+    /// Arrival sequence of the newest consumption report received.
+    last_arrival: u64,
     new_terminal_entries: Vec<NewTerminalEntry>,
     /// When the oldest entry passes [`MAX_AGE_MS`].
     next_expiry_unix_ms: Option<u64>,
 }
 
 /// An integration's report that a logged prompt entered the conversation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ConsumedReport {
-    /// Not applied yet: the Enter of this prompt, or of one ahead of it on its
-    /// terminal, is not acknowledged ([`PromptLog::apply_parked_reports`]).
+    /// The report's request id; a transport retry repeats it.
+    request_id: String,
+    /// Not applied yet ([`PromptLog::replay`]).
+    #[serde(default, skip_serializing_if = "is_false")]
     parked: bool,
     /// The reply the report carries for the prompts ahead, kept while parked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     reply: Option<String>,
+    /// Turn completions held on its terminal when it arrived: the agent
+    /// finished those runs before it took this prompt, so it applies after
+    /// them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    completions_ahead: usize,
+    /// When it was received: the entries ahead were answered by then.
+    #[serde(default)]
+    reported_unix_ms: u64,
+    /// Arrival sequence ([`PromptLog::last_arrival`]): retry history keeps the
+    /// newest reports by it.
+    #[serde(default)]
+    arrival: u64,
+}
+
+/// The request id of a consumption report kept with no entry, with its
+/// arrival sequence. A store from before the sequence holds bare ids, which
+/// load as the oldest.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "UnmatchedReportRepr")]
+struct UnmatchedReport {
+    request_id: String,
+    arrival: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum UnmatchedReportRepr {
+    Legacy(String),
+    Current {
+        request_id: String,
+        #[serde(default)]
+        arrival: u64,
+    },
+}
+
+impl From<UnmatchedReportRepr> for UnmatchedReport {
+    fn from(repr: UnmatchedReportRepr) -> Self {
+        match repr {
+            UnmatchedReportRepr::Legacy(request_id) => Self {
+                request_id,
+                arrival: 0,
+            },
+            UnmatchedReportRepr::Current {
+                request_id,
+                arrival,
+            } => Self {
+                request_id,
+                arrival,
+            },
+        }
+    }
+}
+
+/// A release waiting on a submission result ([`PromptLog::mark_terminal_gone`]):
+/// it retires only what the released agent left, never a replacement agent's
+/// prompts or reports on the same terminal.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ReleasedAgent {
+    /// The entries open on the terminal when the release was recorded.
+    #[serde(default)]
+    entries: Vec<String>,
+    /// The newest report arrival then: unmatched ids up to it go.
+    #[serde(default)]
+    arrival: u64,
+}
+
+/// A run the agent finished while a consumption report it sent waited on a
+/// submission result: which entries the run answered depends on that result,
+/// so its outcome is held until it is known ([`PromptLog::replay`]).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HeldCompletion {
+    state: PromptLogState,
+    completed_unix_ms: u64,
+    /// The run's final message preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reply: Option<String>,
+    /// The entries the run consumed: the acknowledged open entries when it
+    /// finished, and those its held reports take into it.
+    #[serde(default)]
+    entries: Vec<String>,
 }
 
 impl PromptLog {
@@ -135,7 +258,12 @@ impl PromptLog {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.revision != self.saved_revision
+        self.generation != self.saved_generation
+    }
+
+    /// The current store generation ([`Self::mark_saved`]).
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
     #[cfg(test)]
@@ -143,24 +271,51 @@ impl PromptLog {
         &self.entries
     }
 
+    /// The stored state to write, if it changed since the last committed save.
+    /// Pending entries are left out: a replacement server never sees them, so
+    /// a report naming one is saved as unmatched, like a failed Enter's.
     pub(crate) fn dirty_snapshot(&self) -> Option<PromptLogSnapshot> {
         if !self.is_dirty() {
             return None;
         }
+        let mut entries = Vec::with_capacity(self.entries.len());
+        let mut reports = BTreeMap::new();
+        let mut unmatched_reports = self.unmatched_reports.clone();
+        for entry in &self.entries {
+            let report = self.consumed_reports.get(&entry.id);
+            if self.pending.contains(&entry.id) {
+                if let Some(report) = report {
+                    remember_unmatched(
+                        &mut unmatched_reports,
+                        &entry.terminal_id,
+                        report.request_id.clone(),
+                        report.arrival,
+                    );
+                }
+                continue;
+            }
+            if let Some(report) = report {
+                reports.insert(entry.id.clone(), report.clone());
+            }
+            entries.push(entry.clone());
+        }
         Some(PromptLogSnapshot {
-            revision: self.revision,
-            entries: self
-                .entries
-                .iter()
-                .filter(|entry| !self.pending.contains(&entry.id))
-                .cloned()
-                .collect(),
+            generation: self.generation,
+            file: PromptLogFile {
+                revision: self.revision,
+                entries,
+                reports,
+                unmatched_reports,
+                held_completions: self.held_completions.clone(),
+                released: self.released.keys().cloned().collect(),
+                released_agents: self.released.clone(),
+            },
         })
     }
 
-    /// Record that `revision` is committed to disk.
-    pub(crate) fn mark_saved(&mut self, revision: u64) {
-        self.saved_revision = self.saved_revision.max(revision).min(self.revision);
+    /// Record that store generation `generation` is committed to disk.
+    pub(crate) fn mark_saved(&mut self, generation: u64) {
+        self.saved_generation = self.saved_generation.max(generation).min(self.generation);
     }
 
     /// True if `terminal_id` has a `working` entry (pending ones included).
@@ -241,42 +396,37 @@ impl PromptLog {
     }
 
     /// Resolve a pending chat entry from its submission result. A delivered
-    /// prompt becomes visible; a failed one is removed, with any consumption
-    /// report naming it. Either way, a queued entry with nothing left ahead of
-    /// it takes the turn ([`Self::advance_ready`]), and the consumption
-    /// reports this Enter held back apply ([`Self::apply_parked_reports`]).
-    /// Returns true if the visible log changed.
+    /// prompt becomes visible; a failed one is removed, and the request id of
+    /// a consumption report naming it is kept as unmatched, so a retry of that
+    /// report names no other entry. Either way, a queued entry with nothing
+    /// left ahead of it takes the turn ([`Self::advance_ready`]), and the
+    /// reports, turn completions and agent release this Enter held back apply
+    /// ([`Self::replay`]). Returns true if the visible log changed.
     pub fn settle_chat_prompt(&mut self, entry_id: &str, delivered: bool, now_ms: u64) -> bool {
         if !self.pending.remove(entry_id) {
             return false;
         }
-        if delivered {
-            if let Some(terminal_id) = self
-                .entries
-                .iter()
-                .find(|entry| entry.id == entry_id)
-                .map(|entry| entry.terminal_id.clone())
-            {
-                self.advance_ready(&terminal_id);
-                self.apply_parked_reports(&terminal_id, now_ms);
-            }
-            self.bump(now_ms);
-            return true;
-        }
-        self.queued_behind_log.remove(entry_id);
-        self.consumed_reports.remove(entry_id);
         let Some(idx) = self.entries.iter().position(|entry| entry.id == entry_id) else {
             return false;
         };
+        if delivered {
+            let terminal_id = self.entries[idx].terminal_id.clone();
+            self.advance_ready(&terminal_id);
+            self.replay(&terminal_id);
+            self.bump(now_ms);
+            return true;
+        }
         let removed = self.entries.remove(idx);
         self.refresh_expiry();
+        self.detach_entry(&removed);
         let promoted = self.advance_ready(&removed.terminal_id);
-        let applied = self.apply_parked_reports(&removed.terminal_id, now_ms);
-        if !promoted && !applied {
-            return false;
+        let replayed = self.replay(&removed.terminal_id);
+        if promoted || replayed {
+            self.bump(now_ms);
+            return true;
         }
-        self.bump(now_ms);
-        true
+        self.touch();
+        false
     }
 
     /// Promote the oldest `queued` entry on `terminal_id` to `working` when
@@ -384,14 +534,16 @@ impl PromptLog {
     /// the older ones finish without one. This holds for an unlogged run too
     /// (e.g. one typed in the terminal): prompts queued behind it were its
     /// input as well. A pending entry (Enter not acknowledged yet) was not
-    /// consumed and keeps its place, unless the integration reported it or a
-    /// later prompt entering the run: the run then took it, and the parked
-    /// reports up to that prompt apply first, so each reply lands on the
-    /// prompt it answered (an Enter failing afterwards still removes its
-    /// entry). With nothing `working` left, every remaining `queued` entry is
-    /// recorded as behind the log only, and the oldest takes the next turn
-    /// through [`Self::advance_ready`] once its Enter is acknowledged (or, if
-    /// its Enter fails, the next entry's). Returns true if any entry changed.
+    /// consumed and keeps its place: with nothing `working` left, every
+    /// remaining `queued` entry is recorded as behind the log only, and the
+    /// oldest takes the next turn through [`Self::advance_ready`] once its
+    /// Enter is acknowledged (or, if its Enter fails, the next entry's).
+    ///
+    /// A consumption report the run sent can still wait on an Enter that is
+    /// not acknowledged ([`Self::advance_consumed`]). Then the entries the run
+    /// answered depend on that submission result: the completion is held and
+    /// applies after the report, once the result is known
+    /// ([`Self::replay`]). Returns true if any entry changed.
     pub fn complete_turn(
         &mut self,
         terminal_id: &str,
@@ -403,68 +555,36 @@ impl PromptLog {
             TurnOutcome::Aborted => PromptLogState::Stopped,
             TurnOutcome::Completed => PromptLogState::Replied,
         };
-        // Waiting for the Enter would let this completion answer the prompts
-        // ahead of the reported one with the run's final message.
-        let reported_through = self.entries.iter().rposition(|entry| {
-            entry.terminal_id == terminal_id
-                && self
-                    .consumed_reports
-                    .get(&entry.id)
-                    .is_some_and(|report| report.parked)
-        });
-        let mut changed = false;
-        if let Some(last) = reported_through {
-            for idx in 0..=last {
-                let entry = &self.entries[idx];
-                if entry.terminal_id != terminal_id {
-                    continue;
-                }
-                let Some(report) = self
-                    .consumed_reports
-                    .get_mut(&entry.id)
-                    .filter(|report| report.parked)
-                else {
-                    continue;
-                };
-                report.parked = false;
-                let reply = report.reply.take();
-                changed |= self.take_into_run(terminal_id, idx, reply, completed_unix_ms);
-            }
-        }
-        let mut newest_closed = None;
-        for (idx, entry) in self.entries.iter_mut().enumerate() {
-            if entry.terminal_id == terminal_id
-                && entry.state.is_open()
-                && (!self.pending.contains(&entry.id)
-                    || reported_through.is_some_and(|last| idx <= last))
-            {
-                entry.state = state;
-                entry.replied_unix_ms = Some(completed_unix_ms);
-                entry.reply = None;
-                self.queued_behind_log.remove(&entry.id);
-                newest_closed = Some(idx);
-            }
-        }
-        if let Some(idx) = newest_closed {
-            self.entries[idx].reply = message
+        let completion = HeldCompletion {
+            state,
+            completed_unix_ms,
+            reply: message
                 .map(str::trim)
                 .filter(|text| !text.is_empty())
-                .map(truncate_reply);
-            changed = true;
+                .map(truncate_reply),
+            entries: self
+                .entries
+                .iter()
+                .filter(|entry| {
+                    entry.terminal_id == terminal_id
+                        && entry.state.is_open()
+                        && !self.pending.contains(&entry.id)
+                })
+                .map(|entry| entry.id.clone())
+                .collect(),
+        };
+        match self.held_completions.get_mut(terminal_id) {
+            Some(held) => held.push(completion),
+            None => {
+                self.held_completions
+                    .insert(terminal_id.to_owned(), vec![completion]);
+            }
         }
-        if !self.has_working(terminal_id) {
-            self.queued_behind_log.extend(
-                self.entries
-                    .iter()
-                    .filter(|entry| {
-                        entry.terminal_id == terminal_id && entry.state == PromptLogState::Queued
-                    })
-                    .map(|entry| entry.id.clone()),
-            );
-            changed |= self.advance_ready(terminal_id);
-        }
+        let changed = self.replay(terminal_id);
         if changed {
             self.bump(completed_unix_ms);
+        } else if self.held_completions.contains_key(terminal_id) {
+            self.touch();
         }
         changed
     }
@@ -472,23 +592,25 @@ impl PromptLog {
     /// The agent on `terminal_id` took a user prompt into the run it is
     /// working on (its integration reports each user message entering the
     /// conversation, e.g. omp steering and follow-up input). `request_id` is
-    /// the report's request id: one repeating the id of a recent report
-    /// ([`RECENT_REPORT_IDS`]) is a transport retry and changes nothing, even
-    /// if the first one matched no prompt or its prompt is gone.
+    /// the report's request id, scoped to the reporting terminal: one that
+    /// repeats a report received there (naming an entry, or kept as unmatched)
+    /// is a transport retry and changes nothing.
     ///
     /// The prompt is the oldest open entry no earlier report named whose
     /// submitted text matches `text` ([`prompt_text_matches`]), or without
     /// `text` the oldest such `queued` entry, so prompts with the same text are
-    /// taken in order. The report can arrive before the prompt's submission
-    /// settles: it applies once the Enter of the prompt and of every prompt
-    /// ahead of it was acknowledged ([`Self::apply_parked_reports`]), and is
-    /// dropped with a prompt whose Enter failed ([`Self::settle_chat_prompt`]).
+    /// taken in order; with none, the request id is kept as unmatched. The
+    /// report can arrive before the prompt's submission settles, and after the
+    /// completion of the run it belongs behind: it applies once the Enter of
+    /// the prompt and of every prompt ahead of it was acknowledged, after the
+    /// turn completions received before it ([`Self::replay`]); if the prompt's
+    /// Enter fails, it is kept as unmatched ([`Self::settle_chat_prompt`]).
     /// Applied to a `queued` prompt, every open entry ahead of it was answered
     /// by the run so far: they become `replied`, the newest of them with
     /// `reply`, and the prompt becomes `working`. A prompt already `working`
     /// (the one the run started with) and text no entry has (typed in the
-    /// terminal) change nothing; [`Self::complete_turn`] still closes what the
-    /// run consumed. Returns true if any entry changed.
+    /// terminal) change no listed entry; [`Self::complete_turn`] still closes
+    /// what the run consumed. Returns true if any entry changed.
     pub fn advance_consumed(
         &mut self,
         terminal_id: &str,
@@ -497,13 +619,9 @@ impl PromptLog {
         reply: Option<&str>,
         now_ms: u64,
     ) -> bool {
-        if self.recent_report_ids.iter().any(|id| id == request_id) {
+        if self.is_report_retry(terminal_id, request_id) {
             return false;
         }
-        if self.recent_report_ids.len() == RECENT_REPORT_IDS {
-            self.recent_report_ids.pop_front();
-        }
-        self.recent_report_ids.push_back(request_id.to_owned());
         let reported = text
             .map(collapse_whitespace)
             .filter(|text| !text.is_empty());
@@ -521,65 +639,184 @@ impl PromptLog {
             })
             .map(|entry| entry.id.clone())
         else {
+            self.last_arrival += 1;
+            remember_unmatched(
+                &mut self.unmatched_reports,
+                terminal_id,
+                request_id.to_owned(),
+                self.last_arrival,
+            );
+            self.touch();
             return false;
         };
+        self.last_arrival += 1;
         self.consumed_reports.insert(
             target,
             ConsumedReport {
+                request_id: request_id.to_owned(),
                 parked: true,
                 reply: reply
                     .map(str::trim)
                     .filter(|text| !text.is_empty())
                     .map(truncate_reply),
+                completions_ahead: self.held_completions.get(terminal_id).map_or(0, Vec::len),
+                reported_unix_ms: now_ms,
+                arrival: self.last_arrival,
             },
         );
-        if !self.apply_parked_reports(terminal_id, now_ms) {
-            return false;
+        if self.replay(terminal_id) {
+            self.bump(now_ms);
+            return true;
         }
-        self.bump(now_ms);
-        true
+        self.touch();
+        false
     }
 
-    /// Apply the consumption reports parked on `terminal_id`'s entries, oldest
-    /// prompt first, up to the first entry whose Enter is not acknowledged: a
-    /// report waits until its prompt and every prompt ahead of it settled, as
-    /// the agent receives them in that order. Returns true if any entry
-    /// changed; the caller bumps the revision.
-    fn apply_parked_reports(&mut self, terminal_id: &str, now_ms: u64) -> bool {
+    /// True if `request_id` repeats a consumption report received on
+    /// `terminal_id`: one naming an entry there, or one kept as unmatched.
+    /// Other terminals' reports never count: their ids are their own.
+    fn is_report_retry(&self, terminal_id: &str, request_id: &str) -> bool {
+        self.unmatched_reports
+            .get(terminal_id)
+            .is_some_and(|ids| ids.iter().any(|id| id.request_id == request_id))
+            || self.entries.iter().any(|entry| {
+                entry.terminal_id == terminal_id
+                    && self
+                        .consumed_reports
+                        .get(&entry.id)
+                        .is_some_and(|report| report.request_id == request_id)
+            })
+    }
+
+    /// Apply what the agent on `terminal_id` reported, in the order it
+    /// happened: its parked consumption reports, its held turn completions
+    /// and, last, its release ([`Self::mark_terminal_gone`]). The one path for
+    /// reports, completions, submission results, releases and loading.
+    ///
+    /// Reports apply oldest entry first, starting with those received before
+    /// the oldest held completion. The stopping boundary is the first entry
+    /// whose Enter is not acknowledged: the agent receives prompts in order, so
+    /// a report naming that entry or one behind it waits for its submission
+    /// result, and so does every completion and report received after it, and
+    /// the release. With no such report waiting, the oldest held completion
+    /// applies ([`Self::finish_turn`]) and the reports received after it are
+    /// next; once none is left, the release applies
+    /// ([`Self::finish_release`]). Returns true if any entry changed; the
+    /// caller bumps the revision.
+    fn replay(&mut self, terminal_id: &str) -> bool {
         let mut changed = false;
-        for idx in 0..self.entries.len() {
-            let entry = &self.entries[idx];
+        loop {
+            let mut behind_pending = false;
+            for idx in 0..self.entries.len() {
+                let entry = &self.entries[idx];
+                if entry.terminal_id != terminal_id {
+                    continue;
+                }
+                behind_pending |= self.pending.contains(&entry.id);
+                let Some(report) = self
+                    .consumed_reports
+                    .get_mut(&entry.id)
+                    .filter(|report| report.parked && report.completions_ahead == 0)
+                else {
+                    continue;
+                };
+                if behind_pending {
+                    return changed;
+                }
+                report.parked = false;
+                let reply = report.reply.take();
+                let reported_unix_ms = report.reported_unix_ms;
+                if let Some(completion) = self
+                    .held_completions
+                    .get_mut(terminal_id)
+                    .and_then(|held| held.first_mut())
+                {
+                    completion.entries.push(entry.id.clone());
+                }
+                changed |= self.take_into_run(terminal_id, idx, reply, reported_unix_ms);
+            }
+            let Some(completion) = self.take_held_completion(terminal_id) else {
+                changed |= self.finish_release(terminal_id);
+                return changed;
+            };
+            changed |= self.finish_turn(terminal_id, completion);
+        }
+    }
+
+    /// Dequeue the oldest held turn completion on `terminal_id`. In the same
+    /// step, every parked report on the terminal comes one completion closer
+    /// to applying, so reports and completions keep the order they arrived in.
+    fn take_held_completion(&mut self, terminal_id: &str) -> Option<HeldCompletion> {
+        let held = self.held_completions.get_mut(terminal_id)?;
+        let completion = (!held.is_empty()).then(|| held.remove(0));
+        if held.is_empty() {
+            self.held_completions.remove(terminal_id);
+        }
+        let completion = completion?;
+        for entry in &self.entries {
             if entry.terminal_id != terminal_id {
                 continue;
             }
-            if self.pending.contains(&entry.id) {
-                break;
-            }
-            let Some(report) = self
+            if let Some(report) = self
                 .consumed_reports
                 .get_mut(&entry.id)
                 .filter(|report| report.parked)
-            else {
-                continue;
-            };
-            report.parked = false;
-            let reply = report.reply.take();
-            changed |= self.take_into_run(terminal_id, idx, reply, now_ms);
+            {
+                report.completions_ahead = report.completions_ahead.saturating_sub(1);
+            }
+        }
+        Some(completion)
+    }
+
+    /// Apply a finished run: the entries it consumed that are still open take
+    /// its outcome, the newest with its reply. With nothing `working` left,
+    /// every remaining `queued` entry is behind the log only and the oldest
+    /// acknowledged one takes the next turn ([`Self::advance_ready`]). Returns
+    /// true if any entry changed.
+    fn finish_turn(&mut self, terminal_id: &str, completion: HeldCompletion) -> bool {
+        let mut newest_closed = None;
+        for (idx, entry) in self.entries.iter_mut().enumerate() {
+            if entry.terminal_id == terminal_id
+                && entry.state.is_open()
+                && completion.entries.contains(&entry.id)
+            {
+                entry.state = completion.state;
+                entry.replied_unix_ms = Some(completion.completed_unix_ms);
+                entry.reply = None;
+                self.queued_behind_log.remove(&entry.id);
+                newest_closed = Some(idx);
+            }
+        }
+        let mut changed = false;
+        if let Some(idx) = newest_closed {
+            self.entries[idx].reply = completion.reply;
+            changed = true;
+        }
+        if !self.has_working(terminal_id) {
+            self.queued_behind_log.extend(
+                self.entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.terminal_id == terminal_id && entry.state == PromptLogState::Queued
+                    })
+                    .map(|entry| entry.id.clone()),
+            );
+            changed |= self.advance_ready(terminal_id);
         }
         changed
     }
 
     /// The prompt at `target` entered the running turn. If it is `queued`, the
     /// open entries ahead of it on `terminal_id`, all acknowledged
-    /// ([`Self::apply_parked_reports`]), were answered: they become `replied`,
-    /// the newest with `reply`, and the prompt becomes `working`. Returns true
-    /// if it was `queued`.
+    /// ([`Self::replay`]), were answered by `replied_unix_ms`: they become
+    /// `replied`, the newest with `reply`, and the prompt becomes `working`.
+    /// Returns true if it was `queued`.
     fn take_into_run(
         &mut self,
         terminal_id: &str,
         target: usize,
         reply: Option<String>,
-        now_ms: u64,
+        replied_unix_ms: u64,
     ) -> bool {
         if self.entries[target].state != PromptLogState::Queued {
             return false;
@@ -588,7 +825,7 @@ impl PromptLog {
         for (idx, entry) in self.entries[..target].iter_mut().enumerate() {
             if entry.terminal_id == terminal_id && entry.state.is_open() {
                 entry.state = PromptLogState::Replied;
-                entry.replied_unix_ms = Some(now_ms);
+                entry.replied_unix_ms = Some(replied_unix_ms);
                 entry.reply = None;
                 self.queued_behind_log.remove(&entry.id);
                 newest_closed = Some(idx);
@@ -603,21 +840,85 @@ impl PromptLog {
         true
     }
 
-    /// Mark all open (`working` / `queued`) entries for `terminal_id` as `gone`
-    /// when the agent exits or the pane closes. Returns true if any entry changed.
+    /// The agent on `terminal_id` exited or its pane closed. Once what it
+    /// reported has applied, its open (`working` / `queued`) entries become
+    /// `gone` and its unmatched report ids go, as a released integration's
+    /// reports are refused ([`Self::finish_release`]).
+    ///
+    /// The release queues behind the reports and turn completions that wait
+    /// on a pending Enter ([`Self::replay`]): exits and submission results
+    /// come from different producers, so an exit says nothing about whether
+    /// that Enter landed. Its result still arrives, and promptly: once the
+    /// agent is gone, the submission's occupant guard withholds an Enter not
+    /// yet written and reports failure. Delivered, the held run splits its
+    /// replies between the entries as usual; failed, its final reply stays on
+    /// the entry that survived; either way the release applies then. A server
+    /// that stops before the result saves the release, and its replacement
+    /// applies it after treating that Enter as failed ([`load_in`]). Returns
+    /// true if any entry changed.
     pub fn mark_terminal_gone(&mut self, terminal_id: &str, now_ms: u64) -> bool {
-        self.mark_open_gone(|entry| entry.terminal_id == terminal_id, now_ms)
+        let release = self.released.entry(terminal_id.to_owned()).or_default();
+        release.arrival = self.last_arrival;
+        for entry in &self.entries {
+            if entry.terminal_id == terminal_id
+                && entry.state.is_open()
+                && !release.entries.contains(&entry.id)
+            {
+                release.entries.push(entry.id.clone());
+            }
+        }
+        let changed = self.replay(terminal_id);
+        if changed {
+            self.bump(now_ms);
+        } else if self.released.contains_key(terminal_id) {
+            self.touch();
+        }
+        changed
+    }
+
+    /// Apply the release queued for the agent on `terminal_id`, if any, now
+    /// that nothing it reported waits ([`Self::mark_terminal_gone`]): the
+    /// entries open when it was recorded become `gone` and the unmatched ids
+    /// received by then go. Returns true if any entry changed.
+    fn finish_release(&mut self, terminal_id: &str) -> bool {
+        let Some(release) = self.released.remove(terminal_id) else {
+            return false;
+        };
+        if let Some(ids) = self.unmatched_reports.get_mut(terminal_id) {
+            let before = ids.len();
+            ids.retain(|id| id.arrival > release.arrival);
+            let dropped = ids.len() != before;
+            if ids.is_empty() {
+                self.unmatched_reports.remove(terminal_id);
+            }
+            if dropped {
+                self.touch();
+            }
+        }
+        let entries: HashSet<String> = release.entries.into_iter().collect();
+        self.mark_open_gone(|entry| entries.contains(&entry.id))
     }
 
     /// Mark every open (`working` / `queued`) entry as `gone` after a cold
     /// start: the agents run as new processes, so the turns and queued input
-    /// those entries waited on did not survive. A live handoff keeps them, as
-    /// its agents keep running. Returns true if any entry changed.
+    /// those entries waited on did not survive, nor did their reports in
+    /// flight. A live handoff keeps them, as its agents keep running. Returns
+    /// true if any entry changed.
     pub fn mark_open_entries_gone(&mut self, now_ms: u64) -> bool {
-        self.mark_open_gone(|_| true, now_ms)
+        if !self.unmatched_reports.is_empty() {
+            self.unmatched_reports.clear();
+            self.touch();
+        }
+        let changed = self.mark_open_gone(|_| true);
+        if changed {
+            self.bump(now_ms);
+        }
+        changed
     }
 
-    fn mark_open_gone(&mut self, matches: impl Fn(&PromptLogEntry) -> bool, now_ms: u64) -> bool {
+    /// Mark the matching open entries `gone`. Returns true if any changed; the
+    /// caller bumps the revision.
+    fn mark_open_gone(&mut self, matches: impl Fn(&PromptLogEntry) -> bool) -> bool {
         let mut changed = false;
         for entry in &mut self.entries {
             if entry.state.is_open() && matches(entry) {
@@ -625,9 +926,6 @@ impl PromptLog {
                 self.queued_behind_log.remove(&entry.id);
                 changed = true;
             }
-        }
-        if changed {
-            self.bump(now_ms);
         }
         changed
     }
@@ -703,6 +1001,7 @@ impl PromptLog {
             return false;
         }
         self.revision = self.revision.saturating_add(1);
+        self.touch();
         true
     }
 
@@ -827,31 +1126,62 @@ impl PromptLog {
     fn bump(&mut self, now_ms: u64) {
         self.normalize(now_ms);
         self.revision = self.revision.saturating_add(1);
+        self.touch();
     }
 
-    /// Apply retention (age, then count) and drop bookkeeping for removed entries.
+    /// Record a change to the stored state that leaves the listed log alone
+    /// (bookkeeping only): it is saved without publishing a new revision.
+    fn touch(&mut self) {
+        self.generation = self.generation.saturating_add(1);
+    }
+
+    /// Apply retention (age, then count) and drop bookkeeping for removed
+    /// entries. The request id of a consumption report naming a removed entry
+    /// joins its terminal's unmatched ids, so a retry of it names no later
+    /// prompt. A removed pending entry resolves as a failed Enter would: what
+    /// waited on it on its terminal applies ([`Self::replay`]), and its own
+    /// submission result changes nothing.
     fn normalize(&mut self, now_ms: u64) {
         let cutoff = now_ms.saturating_sub(MAX_AGE_MS);
-        self.entries.retain(|entry| entry.created_unix_ms >= cutoff);
+        let mut removed: Vec<PromptLogEntry> = self
+            .entries
+            .extract_if(.., |entry| entry.created_unix_ms < cutoff)
+            .collect();
         if self.entries.len() > MAX_ENTRIES {
             let excess = self.entries.len() - MAX_ENTRIES;
-            self.entries.drain(0..excess);
+            removed.extend(self.entries.drain(..excess));
         }
-        if !self.pending.is_empty()
-            || !self.queued_behind_log.is_empty()
-            || !self.consumed_reports.is_empty()
-            || !self.new_terminal_entries.is_empty()
-        {
-            let ids: HashSet<&str> = self.entries.iter().map(|entry| entry.id.as_str()).collect();
-            self.pending.retain(|id| ids.contains(id.as_str()));
-            self.queued_behind_log
-                .retain(|id| ids.contains(id.as_str()));
-            self.consumed_reports
-                .retain(|id, _| ids.contains(id.as_str()));
-            self.new_terminal_entries
-                .retain(|new| ids.contains(new.entry_id.as_str()));
+        let mut unblocked: Vec<String> = Vec::new();
+        for entry in removed {
+            if self.detach_entry(&entry) && !unblocked.contains(&entry.terminal_id) {
+                unblocked.push(entry.terminal_id);
+            }
         }
         self.refresh_expiry();
+        for terminal_id in &unblocked {
+            self.advance_ready(terminal_id);
+            self.replay(terminal_id);
+        }
+    }
+
+    /// Drop the bookkeeping of an entry removed from the log (failed Enter or
+    /// retention): its queue membership goes, and the request id of a
+    /// consumption report naming it joins its terminal's unmatched ids by its
+    /// arrival, so a retry of it names no later prompt. The caller replays the
+    /// terminal. Returns true if the entry's Enter was still pending.
+    fn detach_entry(&mut self, entry: &PromptLogEntry) -> bool {
+        self.queued_behind_log.remove(&entry.id);
+        self.new_terminal_entries
+            .retain(|new| new.entry_id != entry.id);
+        if let Some(report) = self.consumed_reports.remove(&entry.id) {
+            remember_unmatched(
+                &mut self.unmatched_reports,
+                &entry.terminal_id,
+                report.request_id,
+                report.arrival,
+            );
+        }
+        self.pending.remove(&entry.id)
     }
 
     fn refresh_expiry(&mut self) {
@@ -998,13 +1328,46 @@ fn write_atomic_owner_only(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Keep an unmatched consumption report's request id under `terminal_id` in
+/// arrival order, at most [`MAX_UNMATCHED_REPORTS`]: the newest by arrival
+/// stay, so an id added late (an evicted entry's) never displaces one
+/// received after it.
+fn remember_unmatched(
+    unmatched: &mut BTreeMap<String, Vec<UnmatchedReport>>,
+    terminal_id: &str,
+    request_id: String,
+    arrival: u64,
+) {
+    let ids = unmatched.entry(terminal_id.to_owned()).or_default();
+    let at = ids.partition_point(|id| id.arrival <= arrival);
+    ids.insert(
+        at,
+        UnmatchedReport {
+            request_id,
+            arrival,
+        },
+    );
+    if ids.len() > MAX_UNMATCHED_REPORTS {
+        ids.remove(0);
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
 /// Load the prompt log from `dir` leniently. Entries past retention are
 /// dropped and the store comes back dirty, so the next save persists the drop.
-/// Open entries load as saved, for a live handoff whose agents keep running;
-/// a cold start retires them ([`PromptLog::mark_open_entries_gone`]). The
-/// consumption reports are not saved; a `working` entry loads as named by
-/// one, as its run took it in, so the next report with the same text names
-/// the next such prompt ([`PromptLog::advance_consumed`]).
+/// Open entries load as saved, with the consumption reports and turn
+/// completions saved with them, for a live handoff whose agents keep running;
+/// a cold start retires them ([`PromptLog::mark_open_entries_gone`]). No entry
+/// is pending after a load, so what a pending entry held back applies now, as
+/// if its Enter had failed ([`PromptLog::replay`]), and so does an agent
+/// release saved behind it ([`PromptLog::mark_terminal_gone`]).
 pub fn load_in(dir: &Path, now_ms: u64) -> PromptLog {
     let path = store_path_in(dir);
     let content = match std::fs::read_to_string(&path) {
@@ -1023,26 +1386,76 @@ pub fn load_in(dir: &Path, now_ms: u64) -> PromptLog {
         }
     };
     let stored = parsed.entries.len();
+    let mut released = parsed.released_agents;
+    released.retain(|terminal_id, _| parsed.released.contains(terminal_id));
+    for terminal_id in &parsed.released {
+        // A store from before `released_agents`: the release covers what was
+        // open on the terminal and every unmatched id.
+        released
+            .entry(terminal_id.clone())
+            .or_insert_with(|| ReleasedAgent {
+                entries: parsed
+                    .entries
+                    .iter()
+                    .filter(|entry| &entry.terminal_id == terminal_id && entry.state.is_open())
+                    .map(|entry| entry.id.clone())
+                    .collect(),
+                arrival: u64::MAX,
+            });
+    }
+    let last_arrival = parsed
+        .reports
+        .values()
+        .map(|report| report.arrival)
+        .chain(
+            parsed
+                .unmatched_reports
+                .values()
+                .flatten()
+                .map(|id| id.arrival),
+        )
+        .chain(
+            released
+                .values()
+                .map(|release| release.arrival)
+                .filter(|arrival| *arrival != u64::MAX),
+        )
+        .max()
+        .unwrap_or(0);
     let mut log = PromptLog {
         entries: parsed.entries,
         revision: parsed.revision,
-        saved_revision: parsed.revision,
+        consumed_reports: parsed.reports.into_iter().collect(),
+        unmatched_reports: parsed.unmatched_reports,
+        held_completions: parsed.held_completions,
+        released,
+        last_arrival,
         ..PromptLog::default()
     };
     log.normalize(now_ms);
-    for entry in &log.entries {
-        if entry.state == PromptLogState::Working {
-            log.consumed_reports.insert(
-                entry.id.clone(),
-                ConsumedReport {
-                    parked: false,
-                    reply: None,
-                },
-            );
-        }
+    let mut changed = log.entries.len() != stored;
+    let mut waiting: Vec<String> = log.held_completions.keys().cloned().collect();
+    waiting.extend(log.released.keys().cloned());
+    waiting.extend(
+        log.entries
+            .iter()
+            .filter(|entry| {
+                log.consumed_reports
+                    .get(&entry.id)
+                    .is_some_and(|report| report.parked)
+            })
+            .map(|entry| entry.terminal_id.clone()),
+    );
+    waiting.sort_unstable();
+    waiting.dedup();
+    for terminal_id in &waiting {
+        changed |= log.replay(terminal_id);
     }
-    if log.entries.len() != stored {
+    if changed {
         log.revision = log.revision.saturating_add(1);
+    }
+    if changed || !waiting.is_empty() {
+        log.touch();
     }
     log
 }
@@ -1052,11 +1465,7 @@ pub fn load_in(dir: &Path, now_ms: u64) -> PromptLog {
 pub(crate) fn save_snapshot_in(dir: &Path, snapshot: &PromptLogSnapshot) -> std::io::Result<()> {
     with_lock_in(dir, || {
         let path = store_path_in(dir);
-        let file = PromptLogFile {
-            revision: snapshot.revision,
-            entries: snapshot.entries.clone(),
-        };
-        let json = serde_json::to_vec_pretty(&file)?;
+        let json = serde_json::to_vec_pretty(&snapshot.file)?;
         write_atomic_owner_only(&path, &json)
     })
 }
@@ -1276,7 +1685,7 @@ mod tests {
         // The agent is running `behind`'s turn now.
         assert_eq!(state_of(&log, &behind), Some(PromptLogState::Working));
         let snapshot = log.dirty_snapshot().expect("dirty");
-        assert_eq!(snapshot.entries.len(), 1);
+        assert_eq!(snapshot.file.entries.len(), 1);
 
         // A failed prompt queued behind a busy agent is just dropped.
         let busy = pending_chat(&mut log, 2_000, "term-1", PromptLogAuthor::Owner, "c", true);
@@ -1712,166 +2121,6 @@ mod tests {
         assert_eq!(state_of(&log, &behind), Some(PromptLogState::Working));
     }
 
-    #[test]
-    fn a_retried_report_changes_nothing_after_its_prompt_is_gone_or_when_it_named_none() {
-        let mut log = PromptLog::default();
-        let first = chat(
-            &mut log,
-            1_000,
-            "term-1",
-            PromptLogAuthor::Owner,
-            "first",
-            false,
-        );
-        // The first report named a prompt whose Enter then failed.
-        let failed = pending_chat(
-            &mut log,
-            1_100,
-            "term-1",
-            PromptLogAuthor::Owner,
-            "again",
-            true,
-        );
-        assert!(!log.advance_consumed("term-1", "r1", Some("again"), Some("stale"), 1_200));
-        assert!(!log.settle_chat_prompt(&failed, false, 1_300));
-        // The first report named no logged prompt (typed in the terminal).
-        assert!(!log.advance_consumed("term-1", "r2", Some("later"), Some("stale"), 1_400));
-        let again = chat(
-            &mut log,
-            1_500,
-            "term-1",
-            PromptLogAuthor::Owner,
-            "again",
-            true,
-        );
-        let later = chat(
-            &mut log,
-            1_600,
-            "term-1",
-            PromptLogAuthor::Owner,
-            "later",
-            true,
-        );
-
-        let rev = log.revision();
-        assert!(!log.advance_consumed("term-1", "r1", Some("again"), Some("stale"), 1_700));
-        assert!(!log.advance_consumed("term-1", "r2", Some("later"), Some("stale"), 1_800));
-        assert_eq!(log.revision(), rev);
-        assert_eq!(
-            reply_of(&log, &first),
-            Some((PromptLogState::Working, None))
-        );
-        assert_eq!(state_of(&log, &again), Some(PromptLogState::Queued));
-        assert_eq!(state_of(&log, &later), Some(PromptLogState::Queued));
-    }
-
-    #[test]
-    fn a_report_before_idle_answers_the_prompts_ahead_when_its_enter_settles_after() {
-        let mut log = PromptLog::default();
-        let first = chat(
-            &mut log,
-            1_000,
-            "term-1",
-            PromptLogAuthor::Owner,
-            "first",
-            false,
-        );
-        let second = pending_chat(
-            &mut log,
-            1_100,
-            "term-1",
-            PromptLogAuthor::Owner,
-            "second",
-            true,
-        );
-        let third = pending_chat(
-            &mut log,
-            1_200,
-            "term-1",
-            PromptLogAuthor::Owner,
-            "third",
-            true,
-        );
-
-        // Report, then Idle, then the Enter acknowledgement.
-        assert!(!report(
-            &mut log,
-            "term-1",
-            Some("second"),
-            Some("first done"),
-            2_000
-        ));
-        assert!(log.complete_turn("term-1", TurnOutcome::Completed, 2_100, Some("second done")));
-        assert_eq!(
-            reply_of(&log, &first),
-            Some((PromptLogState::Replied, Some("first done".into())))
-        );
-        assert!(log.settle_chat_prompt(&second, true, 2_200));
-        assert_eq!(
-            reply_of(&log, &second),
-            Some((PromptLogState::Replied, Some("second done".into())))
-        );
-        // The unreported prompt behind it was not part of that run.
-        assert_eq!(state_of(&log, &third), Some(PromptLogState::Queued));
-        assert!(log.settle_chat_prompt(&third, true, 2_300));
-        assert_eq!(state_of(&log, &third), Some(PromptLogState::Working));
-    }
-
-    #[test]
-    fn same_text_reports_keep_their_order_across_a_live_handoff() {
-        let dir = temp_dir("handoff-consumed");
-        let mut log = PromptLog::default();
-        let go = chat(
-            &mut log,
-            1_000,
-            "term-1",
-            PromptLogAuthor::Owner,
-            "go",
-            false,
-        );
-        let first = chat(
-            &mut log,
-            1_100,
-            "term-1",
-            PromptLogAuthor::Owner,
-            "repeat",
-            true,
-        );
-        let second = chat(
-            &mut log,
-            1_200,
-            "term-1",
-            PromptLogAuthor::Owner,
-            "repeat",
-            true,
-        );
-        assert!(report(
-            &mut log,
-            "term-1",
-            Some("repeat"),
-            Some("gone"),
-            2_000
-        ));
-        assert_eq!(state_of(&log, &go), Some(PromptLogState::Replied));
-        assert_eq!(state_of(&log, &first), Some(PromptLogState::Working));
-        save_snapshot_in(&dir, &log.dirty_snapshot().expect("dirty")).unwrap();
-
-        let mut log = load_in(&dir, 2_100);
-        assert!(report(
-            &mut log,
-            "term-1",
-            Some("repeat"),
-            Some("once"),
-            2_200
-        ));
-        assert_eq!(
-            reply_of(&log, &first),
-            Some((PromptLogState::Replied, Some("once".into())))
-        );
-        assert_eq!(state_of(&log, &second), Some(PromptLogState::Working));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     // Guest labels come from the unix-only guest module.
     #[cfg(unix)]
     #[test]
@@ -2217,7 +2466,7 @@ mod tests {
             "new",
             false,
         );
-        log.mark_saved(log.revision());
+        log.mark_saved(log.generation());
         assert_eq!(log.next_expiry_unix_ms(), Some(1_000 + MAX_AGE_MS + 1));
 
         // Not due yet: nothing happens.
@@ -2264,7 +2513,7 @@ mod tests {
         let snapshot = loaded.dirty_snapshot().expect("expiry is persisted");
         assert!(snapshot.revision() > log.revision());
         save_snapshot_in(&dir, &snapshot).unwrap();
-        loaded.mark_saved(snapshot.revision());
+        loaded.mark_saved(snapshot.generation());
         assert!(!loaded.is_dirty());
         assert_eq!(load_in(&dir, 1_000 + MAX_AGE_MS + 1).entries().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2498,7 +2747,7 @@ mod tests {
         // Taking a snapshot does not mark it saved; only a committed write does.
         assert!(log.is_dirty());
         save_snapshot_in(&dir, &snap).unwrap();
-        log.mark_saved(snap.revision());
+        log.mark_saved(snap.generation());
         assert!(!log.is_dirty());
 
         #[cfg(unix)]
@@ -2606,5 +2855,793 @@ mod tests {
         assert!(log.dirty_snapshot().is_some());
         assert!(!dir.join("prompt-log.json.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Report attribution: delivery, completion, retries and handoff.
+
+    /// Save the log as a live handoff does and load it in the replacement.
+    fn hand_off(log: &PromptLog, now_ms: u64) -> PromptLog {
+        let dir = temp_dir("handoff");
+        save_snapshot_in(&dir, &log.dirty_snapshot().expect("dirty")).unwrap();
+        let loaded = load_in(&dir, now_ms);
+        let _ = std::fs::remove_dir_all(&dir);
+        loaded
+    }
+
+    fn replied(reply: &str) -> Option<(PromptLogState, Option<String>)> {
+        Some((PromptLogState::Replied, Some(reply.into())))
+    }
+
+    #[test]
+    fn review_independent_panes_reuse_request_id() {
+        let mut log = PromptLog::default();
+        let mut panes = Vec::new();
+        for terminal in ["term-1", "term-2"] {
+            let first = chat(
+                &mut log,
+                1_000,
+                terminal,
+                PromptLogAuthor::Owner,
+                "first",
+                false,
+            );
+            let second = chat(
+                &mut log,
+                1_100,
+                terminal,
+                PromptLogAuthor::Owner,
+                "second",
+                true,
+            );
+            panes.push((terminal, first, second));
+        }
+        // Request ids are unique per client only: the same id from another
+        // pane is another report, whether that one matched an entry or not.
+        assert!(!log.advance_consumed("term-3", "7", Some("typed"), None, 1_900));
+        for (terminal, first, second) in &panes {
+            assert!(log.advance_consumed(terminal, "7", Some("second"), Some("first done"), 2_000));
+            assert_eq!(reply_of(&log, first), replied("first done"));
+            assert_eq!(state_of(&log, second), Some(PromptLogState::Working));
+        }
+    }
+
+    #[test]
+    fn review_other_pane_traffic_does_not_forget_a_recent_matching_report() {
+        let mut log = PromptLog::default();
+        chat(
+            &mut log,
+            1_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "go",
+            false,
+        );
+        let matched = chat(
+            &mut log,
+            1_100,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "again",
+            true,
+        );
+        assert!(log.advance_consumed("term-1", "matched", Some("again"), Some("go done"), 2_000));
+        assert!(!log.advance_consumed("term-1", "unmatched", Some("typed"), None, 2_100));
+        // Another pane reports many prompts typed in its terminal.
+        for n in 0..64 {
+            let request_id = format!("other-{n}");
+            assert!(!log.advance_consumed("term-2", &request_id, Some("there"), None, 2_200));
+        }
+        // Both texts are queued again; the retries name neither prompt.
+        let next = chat(
+            &mut log,
+            2_300,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "again",
+            true,
+        );
+        let typed = chat(
+            &mut log,
+            2_400,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "typed",
+            true,
+        );
+        let revision = log.revision();
+        assert!(!log.advance_consumed("term-1", "matched", Some("again"), Some("go done"), 2_500));
+        assert!(!log.advance_consumed("term-1", "unmatched", Some("typed"), None, 2_600));
+        assert_eq!(log.revision(), revision);
+        assert_eq!(state_of(&log, &matched), Some(PromptLogState::Working));
+        assert_eq!(state_of(&log, &next), Some(PromptLogState::Queued));
+        assert_eq!(state_of(&log, &typed), Some(PromptLogState::Queued));
+    }
+
+    #[test]
+    fn a_retried_report_that_matched_nothing_names_no_prompt_queued_since() {
+        let mut log = PromptLog::default();
+        let first = chat(
+            &mut log,
+            1_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "first",
+            false,
+        );
+        // Typed in the terminal: no entry has the text.
+        assert!(!log.advance_consumed("term-1", "r1", Some("x"), Some("stale"), 2_000));
+        let queued = chat(&mut log, 2_100, "term-1", PromptLogAuthor::Owner, "x", true);
+        // The transport retries the report once that prompt is queued.
+        assert!(!log.advance_consumed("term-1", "r1", Some("x"), Some("stale"), 2_200));
+        assert_eq!(
+            reply_of(&log, &first),
+            Some((PromptLogState::Working, None))
+        );
+        assert_eq!(state_of(&log, &queued), Some(PromptLogState::Queued));
+    }
+
+    #[test]
+    fn a_retried_report_whose_prompts_enter_failed_names_no_prompt_queued_since() {
+        let mut log = PromptLog::default();
+        let first = chat(
+            &mut log,
+            1_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "first",
+            false,
+        );
+        let failed = pending_chat(&mut log, 1_100, "term-1", PromptLogAuthor::Owner, "x", true);
+        // The report names `failed`, whose Enter then fails: the agent took
+        // the same text typed in the terminal.
+        assert!(!log.advance_consumed("term-1", "r1", Some("x"), Some("stale"), 2_000));
+        assert!(!log.settle_chat_prompt(&failed, false, 2_100));
+        let queued = chat(&mut log, 2_200, "term-1", PromptLogAuthor::Owner, "x", true);
+        assert!(!log.advance_consumed("term-1", "r1", Some("x"), Some("stale"), 2_300));
+        assert_eq!(
+            reply_of(&log, &first),
+            Some((PromptLogState::Working, None))
+        );
+        assert_eq!(state_of(&log, &queued), Some(PromptLogState::Queued));
+    }
+
+    #[test]
+    fn review_handoff_before_first_consumption_report() {
+        let mut log = PromptLog::default();
+        let first = chat(
+            &mut log,
+            1_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "same",
+            false,
+        );
+        let second = chat(
+            &mut log,
+            1_100,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "same",
+            true,
+        );
+        let mut log = hand_off(&log, 1_500);
+        // The run's first prompt is reported after the handoff: it names
+        // `first`, which is already working.
+        assert!(!log.advance_consumed("term-1", "r1", Some("same"), None, 2_000));
+        assert_eq!(state_of(&log, &first), Some(PromptLogState::Working));
+        assert_eq!(state_of(&log, &second), Some(PromptLogState::Queued));
+        assert!(log.advance_consumed("term-1", "r2", Some("same"), Some("first done"), 2_100));
+        assert_eq!(reply_of(&log, &first), replied("first done"));
+        assert_eq!(state_of(&log, &second), Some(PromptLogState::Working));
+    }
+
+    #[test]
+    fn review_handoff_between_report_and_network_retry() {
+        let mut log = PromptLog::default();
+        let first = chat(
+            &mut log,
+            1_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "same",
+            false,
+        );
+        let second = chat(
+            &mut log,
+            1_100,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "same",
+            true,
+        );
+        assert!(!log.advance_consumed("term-1", "r1", Some("same"), None, 1_200));
+        let mut log = hand_off(&log, 1_500);
+        // The transport retries `r1` against the replacement server.
+        assert!(!log.advance_consumed("term-1", "r1", Some("same"), None, 2_000));
+        assert_eq!(state_of(&log, &first), Some(PromptLogState::Working));
+        assert_eq!(state_of(&log, &second), Some(PromptLogState::Queued));
+        assert!(log.advance_consumed("term-1", "r2", Some("same"), Some("first done"), 2_100));
+        assert_eq!(reply_of(&log, &first), replied("first done"));
+        assert_eq!(state_of(&log, &second), Some(PromptLogState::Working));
+    }
+
+    #[test]
+    fn a_handoff_saves_a_report_that_changed_no_listed_entry() {
+        let mut log = PromptLog::default();
+        let first = chat(
+            &mut log,
+            1_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "same",
+            false,
+        );
+        let second = chat(
+            &mut log,
+            1_100,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "same",
+            true,
+        );
+        let mut log = hand_off(&log, 1_200);
+        assert!(!log.is_dirty());
+        // Naming the working entry changes nothing listed, so no revision is
+        // published, but the report is state the next handoff must carry.
+        let revision = log.revision();
+        assert!(!log.advance_consumed("term-1", "r1", Some("same"), None, 1_300));
+        assert_eq!(log.revision(), revision);
+        assert!(log.is_dirty());
+        let mut log = hand_off(&log, 1_500);
+        assert!(log.advance_consumed("term-1", "r2", Some("same"), Some("first done"), 2_000));
+        assert_eq!(reply_of(&log, &first), replied("first done"));
+        assert_eq!(state_of(&log, &second), Some(PromptLogState::Working));
+    }
+
+    #[test]
+    fn a_report_retried_after_a_handoff_names_no_prompt_once_its_own_finished() {
+        let mut log = PromptLog::default();
+        let go = chat(
+            &mut log,
+            1_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "go",
+            false,
+        );
+        let first = chat(
+            &mut log,
+            1_100,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "same",
+            true,
+        );
+        assert!(log.advance_consumed("term-1", "r1", Some("same"), Some("go done"), 1_200));
+        assert!(log.complete_turn("term-1", TurnOutcome::Completed, 1_300, Some("same done")));
+        let busy = chat(
+            &mut log,
+            1_400,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "busy",
+            false,
+        );
+        let again = chat(
+            &mut log,
+            1_500,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "same",
+            true,
+        );
+        let mut log = hand_off(&log, 1_600);
+        // The transport retries `r1` against the replacement server.
+        assert!(!log.advance_consumed("term-1", "r1", Some("same"), Some("go done"), 2_000));
+        assert_eq!(reply_of(&log, &go), replied("go done"));
+        assert_eq!(reply_of(&log, &first), replied("same done"));
+        assert_eq!(reply_of(&log, &busy), Some((PromptLogState::Working, None)));
+        assert_eq!(state_of(&log, &again), Some(PromptLogState::Queued));
+    }
+
+    #[test]
+    fn review_report_then_idle_then_successful_enter_splits_the_replies() {
+        let mut log = PromptLog::default();
+        let first = chat(
+            &mut log,
+            1_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "first",
+            false,
+        );
+        let second = pending_chat(
+            &mut log,
+            1_100,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "second",
+            true,
+        );
+        // The agent reports `second` entering the run, then finishes the run,
+        // before Herdr hears that `second`'s Enter landed.
+        assert!(!log.advance_consumed("term-1", "r1", Some("second"), Some("first done"), 2_000));
+        assert!(!log.complete_turn("term-1", TurnOutcome::Completed, 2_100, Some("second done")));
+        assert_eq!(state_of(&log, &first), Some(PromptLogState::Working));
+        assert!(log.settle_chat_prompt(&second, true, 2_200));
+        assert_eq!(reply_of(&log, &first), replied("first done"));
+        assert_eq!(reply_of(&log, &second), replied("second done"));
+    }
+
+    #[test]
+    fn review_matching_unlogged_input_does_not_lose_the_final_reply_when_logged_enter_fails() {
+        let mut log = PromptLog::default();
+        let first = chat(
+            &mut log,
+            1_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "first",
+            false,
+        );
+        let second = pending_chat(
+            &mut log,
+            1_100,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "second",
+            true,
+        );
+        // The report and the run's end come from the same text typed in the
+        // terminal; the logged Enter then fails.
+        assert!(!log.advance_consumed("term-1", "r1", Some("second"), Some("first done"), 2_000));
+        assert!(!log.complete_turn("term-1", TurnOutcome::Completed, 2_100, Some("second done")));
+        assert!(log.settle_chat_prompt(&second, false, 2_200));
+        assert_eq!(state_of(&log, &second), None);
+        assert_eq!(reply_of(&log, &first), replied("second done"));
+    }
+
+    #[test]
+    fn a_pending_first_prompt_gets_its_reply_when_a_report_and_the_turn_end_overtake_its_enter() {
+        let mut log = PromptLog::default();
+        let first = pending_chat(
+            &mut log,
+            1_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "x",
+            false,
+        );
+        let second = chat(
+            &mut log,
+            1_100,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "y",
+            false,
+        );
+        assert_eq!(state_of(&log, &second), Some(PromptLogState::Queued));
+        assert!(!log.advance_consumed("term-1", "r1", Some("y"), Some("x done"), 2_000));
+        assert!(!log.complete_turn("term-1", TurnOutcome::Completed, 2_100, Some("y done")));
+        assert!(log.settle_chat_prompt(&first, true, 2_200));
+        assert_eq!(reply_of(&log, &first), replied("x done"));
+        assert_eq!(reply_of(&log, &second), replied("y done"));
+    }
+
+    #[test]
+    fn a_report_received_after_a_held_turn_end_applies_after_it() {
+        let mut log = PromptLog::default();
+        let first = chat(
+            &mut log,
+            1_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "first",
+            false,
+        );
+        let second = pending_chat(
+            &mut log,
+            1_100,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "second",
+            true,
+        );
+        assert!(!log.advance_consumed("term-1", "r1", Some("second"), Some("first done"), 2_000));
+        assert!(!log.complete_turn("term-1", TurnOutcome::Completed, 2_100, Some("second done")));
+        // The next run starts with a prompt sent once the agent was idle.
+        let third = chat(
+            &mut log,
+            2_200,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "third",
+            false,
+        );
+        assert!(!log.advance_consumed("term-1", "r2", Some("third"), None, 2_300));
+        assert!(log.settle_chat_prompt(&second, true, 2_400));
+        assert_eq!(reply_of(&log, &first), replied("first done"));
+        assert_eq!(reply_of(&log, &second), replied("second done"));
+        assert_eq!(state_of(&log, &third), Some(PromptLogState::Working));
+    }
+
+    #[test]
+    fn a_handoff_applies_held_turn_ends_as_if_the_pending_enter_failed() {
+        let mut log = PromptLog::default();
+        let first = chat(
+            &mut log,
+            1_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "first",
+            false,
+        );
+        let second = pending_chat(
+            &mut log,
+            1_100,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "second",
+            true,
+        );
+        assert!(!log.advance_consumed("term-1", "r1", Some("second"), Some("first done"), 2_000));
+        assert!(!log.complete_turn("term-1", TurnOutcome::Completed, 2_100, Some("second done")));
+        // The replacement never hears `second`'s submission result.
+        let mut log = hand_off(&log, 2_200);
+        assert_eq!(state_of(&log, &second), None);
+        assert_eq!(reply_of(&log, &first), replied("second done"));
+        // A retry of the report names no prompt queued since.
+        let busy = chat(
+            &mut log,
+            2_300,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "busy",
+            false,
+        );
+        let queued = chat(
+            &mut log,
+            2_400,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "second",
+            true,
+        );
+        assert!(!log.advance_consumed("term-1", "r1", Some("second"), Some("first done"), 2_500));
+        assert_eq!(reply_of(&log, &busy), Some((PromptLogState::Working, None)));
+        assert_eq!(state_of(&log, &queued), Some(PromptLogState::Queued));
+    }
+
+    /// `first` is working and `second`'s Enter is still pending when the agent
+    /// reports taking `second` into the run, then finishes the run.
+    fn hold_a_run_on_a_pending_enter(log: &mut PromptLog) -> (String, String) {
+        let first = chat(log, 1_000, "term-1", PromptLogAuthor::Owner, "first", false);
+        let second = pending_chat(log, 1_100, "term-1", PromptLogAuthor::Owner, "second", true);
+        assert!(!log.advance_consumed("term-1", "r1", Some("second"), Some("first done"), 2_000));
+        assert!(!log.complete_turn("term-1", TurnOutcome::Completed, 2_100, Some("second done")));
+        (first, second)
+    }
+
+    #[test]
+    fn review_exit_before_a_successful_enter_acknowledgement_splits_the_replies() {
+        let mut log = PromptLog::default();
+        let (first, second) = hold_a_run_on_a_pending_enter(&mut log);
+        // Herdr handles the agent's exit before `second`'s submission result.
+        log.mark_terminal_gone("term-1", 2_200);
+        log.settle_chat_prompt(&second, true, 2_300);
+        assert_eq!(reply_of(&log, &first), replied("first done"));
+        assert_eq!(reply_of(&log, &second), replied("second done"));
+    }
+
+    #[test]
+    fn an_agent_that_exits_while_a_turn_end_is_held_keeps_the_reply_it_gave_if_the_enter_fails() {
+        let mut log = PromptLog::default();
+        let (first, second) = hold_a_run_on_a_pending_enter(&mut log);
+        assert!(!log.mark_terminal_gone("term-1", 2_200));
+        assert_eq!(
+            reply_of(&log, &first),
+            Some((PromptLogState::Working, None))
+        );
+        assert!(log.settle_chat_prompt(&second, false, 2_300));
+        assert_eq!(reply_of(&log, &first), replied("second done"));
+        assert_eq!(state_of(&log, &second), None);
+        assert!(!log.unmatched_reports.contains_key("term-1"));
+    }
+
+    #[test]
+    fn an_exit_whose_pending_enter_never_settles_applies_after_a_handoff() {
+        let mut log = PromptLog::default();
+        let first = chat(
+            &mut log,
+            1_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "first",
+            false,
+        );
+        let second = pending_chat(
+            &mut log,
+            1_100,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "second",
+            true,
+        );
+        assert!(!log.advance_consumed("term-1", "r1", Some("second"), Some("first done"), 2_000));
+        assert!(!log.mark_terminal_gone("term-1", 2_100));
+        assert_eq!(state_of(&log, &first), Some(PromptLogState::Working));
+        // The server stops before `second`'s submission result; the
+        // replacement treats that Enter as failed, then applies the exit.
+        let log = hand_off(&log, 2_200);
+        assert_eq!(state_of(&log, &first), Some(PromptLogState::Gone));
+        assert_eq!(state_of(&log, &second), None);
+    }
+
+    #[test]
+    fn an_exit_with_nothing_waiting_on_a_pending_enter_retires_the_entries_at_once() {
+        let mut log = PromptLog::default();
+        let first = chat(
+            &mut log,
+            1_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "first",
+            false,
+        );
+        let second = pending_chat(
+            &mut log,
+            1_100,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "second",
+            true,
+        );
+        assert!(log.mark_terminal_gone("term-1", 2_000));
+        assert_eq!(state_of(&log, &first), Some(PromptLogState::Gone));
+        assert!(log.settle_chat_prompt(&second, true, 2_100));
+        assert_eq!(state_of(&log, &second), Some(PromptLogState::Gone));
+    }
+
+    #[test]
+    fn review_pending_blocker_evicted_before_its_acknowledgement_lets_the_held_run_settle() {
+        let mut log = PromptLog::default();
+        chat(
+            &mut log,
+            1_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "a",
+            false,
+        );
+        let blocker = pending_chat(&mut log, 1_100, "term-1", PromptLogAuthor::Owner, "b", true);
+        let third = chat(&mut log, 1_200, "term-1", PromptLogAuthor::Owner, "c", true);
+        assert!(!log.advance_consumed("term-1", "r1", Some("c"), Some("b done"), 2_000));
+        assert!(!log.complete_turn("term-1", TurnOutcome::Completed, 2_100, Some("c done")));
+        assert_eq!(state_of(&log, &third), Some(PromptLogState::Queued));
+        // Another agent's prompts push the first two entries past the cap.
+        for i in 0..MAX_ENTRIES - 1 {
+            chat(
+                &mut log,
+                3_000 + i as u64,
+                "term-2",
+                PromptLogAuthor::Owner,
+                "other",
+                false,
+            );
+        }
+        assert_eq!(state_of(&log, &blocker), None);
+        assert_eq!(reply_of(&log, &third), replied("c done"));
+        // The evicted entry's late acknowledgement changes nothing.
+        assert!(!log.settle_chat_prompt(&blocker, true, 4_000));
+        assert_eq!(reply_of(&log, &third), replied("c done"));
+    }
+
+    #[test]
+    fn review_retry_after_its_matched_entry_was_evicted_is_ignored() {
+        let mut log = PromptLog::default();
+        let first = chat(
+            &mut log,
+            1_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "first",
+            false,
+        );
+        let same = chat(
+            &mut log,
+            1_100,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "same",
+            true,
+        );
+        assert!(log.advance_consumed("term-1", "r1", Some("same"), Some("first done"), 2_000));
+        assert_eq!(reply_of(&log, &first), replied("first done"));
+        // Retention drops both entries before the report's transport retry.
+        for i in 0..MAX_ENTRIES {
+            chat(
+                &mut log,
+                3_000 + i as u64,
+                "term-2",
+                PromptLogAuthor::Owner,
+                "other",
+                false,
+            );
+        }
+        assert_eq!(state_of(&log, &same), None);
+        let busy = chat(
+            &mut log,
+            4_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "busy",
+            false,
+        );
+        let again = chat(
+            &mut log,
+            4_100,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "same",
+            true,
+        );
+        assert!(!log.advance_consumed("term-1", "r1", Some("same"), Some("stale"), 4_200));
+        assert_eq!(reply_of(&log, &busy), Some((PromptLogState::Working, None)));
+        assert_eq!(state_of(&log, &again), Some(PromptLogState::Queued));
+    }
+
+    #[test]
+    fn a_snapshot_without_report_bookkeeping_loads_clean() {
+        let mut log = PromptLog::default();
+        let id = chat(
+            &mut log,
+            1_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "go",
+            false,
+        );
+        let dir = temp_dir("bookkeeping-free");
+        let old = serde_json::json!({ "revision": 7, "entries": log.entries() });
+        std::fs::write(store_path_in(&dir), old.to_string()).unwrap();
+        let mut loaded = load_in(&dir, 2_000);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(loaded.revision(), 7);
+        assert!(!loaded.is_dirty());
+        assert!(loaded.complete_turn("term-1", TurnOutcome::Completed, 2_100, Some("done")));
+        assert_eq!(reply_of(&loaded, &id), replied("done"));
+    }
+
+    #[test]
+    fn review_same_terminal_restart_keeps_the_replacement_agents_prompt() {
+        let mut log = PromptLog::default();
+        let (first, second) = hold_a_run_on_a_pending_enter(&mut log);
+        // The old agent exits; an in-place restart keeps the terminal id and
+        // the replacement agent takes a new prompt before the old Enter's
+        // result arrives on its own event path.
+        assert!(!log.mark_terminal_gone("term-1", 2_200));
+        let new = chat(
+            &mut log,
+            2_300,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "new",
+            false,
+        );
+        log.settle_chat_prompt(&second, true, 2_400);
+        assert_eq!(reply_of(&log, &first), replied("first done"));
+        assert_eq!(reply_of(&log, &second), replied("second done"));
+        assert_eq!(state_of(&log, &new), Some(PromptLogState::Working));
+        assert!(log.complete_turn(
+            "term-1",
+            TurnOutcome::Completed,
+            2_500,
+            Some("new agent reply")
+        ));
+        assert_eq!(reply_of(&log, &new), replied("new agent reply"));
+    }
+
+    #[test]
+    fn review_recent_unmatched_retry_survives_old_row_evictions() {
+        let mut log = PromptLog::default();
+        // 32 matched rows on term-1, oldest in the log.
+        for i in 0..MAX_UNMATCHED_REPORTS as u64 {
+            let text = format!("old {i}");
+            chat(
+                &mut log,
+                1_000 + i,
+                "term-1",
+                PromptLogAuthor::Owner,
+                &text,
+                false,
+            );
+            log.advance_consumed("term-1", &format!("old-{i}"), Some(&text), None, 1_000 + i);
+            log.complete_turn("term-1", TurnOutcome::Completed, 1_000 + i, Some("done"));
+        }
+        // Fill the log.
+        for i in 0..(MAX_ENTRIES - MAX_UNMATCHED_REPORTS) as u64 {
+            chat(
+                &mut log,
+                2_000 + i,
+                "term-2",
+                PromptLogAuthor::Owner,
+                "other",
+                false,
+            );
+        }
+        assert_eq!(log.entries().len(), MAX_ENTRIES);
+        // A recent report on term-1 matches nothing.
+        assert!(!log.advance_consumed("term-1", "recent", Some("nothing"), None, 3_000));
+        // Activity on another terminal evicts the 32 old term-1 rows.
+        for i in 0..MAX_UNMATCHED_REPORTS as u64 {
+            chat(
+                &mut log,
+                3_100 + i,
+                "term-2",
+                PromptLogAuthor::Owner,
+                "other",
+                false,
+            );
+        }
+        assert!(log
+            .entries()
+            .iter()
+            .all(|entry| entry.terminal_id == "term-2"));
+        let busy = chat(
+            &mut log,
+            4_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "busy",
+            false,
+        );
+        let queued = chat(
+            &mut log,
+            4_100,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "same",
+            true,
+        );
+        // The transport retry of the recent report changes nothing.
+        assert!(!log.advance_consumed("term-1", "recent", Some("same"), Some("stale"), 4_200));
+        assert_eq!(reply_of(&log, &busy), Some((PromptLogState::Working, None)));
+        assert_eq!(state_of(&log, &queued), Some(PromptLogState::Queued));
+    }
+
+    #[test]
+    fn a_store_with_bare_release_and_unmatched_ids_loads() {
+        let mut log = PromptLog::default();
+        let gone = chat(
+            &mut log,
+            1_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "old",
+            false,
+        );
+        let kept = chat(
+            &mut log,
+            1_100,
+            "term-2",
+            PromptLogAuthor::Owner,
+            "same",
+            true,
+        );
+        let dir = temp_dir("bare-bookkeeping");
+        let old = serde_json::json!({
+            "revision": 3,
+            "entries": log.entries(),
+            "unmatched_reports": { "term-2": ["r2"] },
+            "released": ["term-1"],
+        });
+        std::fs::write(store_path_in(&dir), old.to_string()).unwrap();
+        let mut loaded = load_in(&dir, 2_000);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(state_of(&loaded, &gone), Some(PromptLogState::Gone));
+        // A retry of the bare unmatched id still names no prompt.
+        assert!(!loaded.advance_consumed("term-2", "r2", Some("same"), None, 2_100));
+        assert_eq!(state_of(&loaded, &kept), Some(PromptLogState::Queued));
+        assert!(!loaded.consumed_reports.contains_key(&kept));
     }
 }
