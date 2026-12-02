@@ -158,11 +158,11 @@ pub struct PromptLog {
     /// applies to that alone once nothing waits ([`Self::replay`]).
     released: BTreeMap<String, Vec<ReleasedAgent>>,
     /// Per terminal, oldest first: the request ids of the reports released
-    /// agents sent there that their release retired (applied reports on the
-    /// entries it covered or closed, unmatched ids received by then). A
-    /// delayed retry of one from the released integration changes nothing,
-    /// even when the replacement agent logs the same text under the same
-    /// hook source. Bounded like [`Self::unmatched_reports`].
+    /// agents sent there that their release retired (reports on the entries
+    /// it covered or closed, kept or not by then, and unmatched ids received
+    /// by then). A delayed retry of one from the released integration changes
+    /// nothing, even when the replacement agent logs the same text under the
+    /// same hook source. Bounded like [`Self::unmatched_reports`].
     retired_reports: BTreeMap<String, Vec<UnmatchedReport>>,
     /// Arrival sequence of the newest consumption report received.
     last_arrival: u64,
@@ -250,6 +250,12 @@ struct ReleasedAgent {
     /// The released agent's turn completions still held, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     held_completions: Vec<HeldCompletion>,
+    /// Request ids of the released agent's reports whose entries left the
+    /// log before it applied (a failed Enter, retention, or a pending Enter
+    /// a handoff left out): it retires them with the rest
+    /// ([`PromptLog::finish_release`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retired: Vec<UnmatchedReport>,
 }
 
 /// The agent on a terminal an operation covers: one whose release still
@@ -302,14 +308,17 @@ impl PromptLog {
         let mut entries = Vec::with_capacity(self.entries.len());
         let mut reports = BTreeMap::new();
         let mut unmatched_reports = self.unmatched_reports.clone();
+        let mut releases = self.released.clone();
         for entry in &self.entries {
             let report = self.consumed_reports.get(&entry.id);
             if self.pending.contains(&entry.id) {
                 // As if its Enter failed ([`Self::detach_entry`]).
-                if let Some(report) = report.filter(|_| self.occupant_of(entry).is_none()) {
-                    remember_unmatched(
+                if let Some(report) = report {
+                    keep_detached_report(
                         &mut unmatched_reports,
+                        &mut releases,
                         &entry.terminal_id,
+                        self.occupant_of(entry),
                         report.request_id.clone(),
                         report.arrival,
                     );
@@ -329,7 +338,7 @@ impl PromptLog {
                 reports,
                 unmatched_reports,
                 held_completions: self.held_completions.clone(),
-                releases: self.released.clone(),
+                releases,
                 retired_reports: self.retired_reports.clone(),
             },
         })
@@ -732,10 +741,12 @@ impl PromptLog {
         false
     }
 
-    /// True if `request_id` repeats a consumption report the current agent on
-    /// `terminal_id` sent: one naming its entry, or one kept as unmatched
-    /// after the newest release there still waiting. Other terminals' and
-    /// released agents' reports never count: their ids are their own.
+    /// True if `request_id` repeats a consumption report received on
+    /// `terminal_id` that still counts there: one the current agent sent
+    /// (naming its entry, or kept as unmatched after the newest release there
+    /// still waiting), or one a release there retired once it applied
+    /// ([`Self::retired_reports`]). Other terminals' ids, and those of
+    /// released agents whose release still waits, never count.
     fn is_report_retry(&self, terminal_id: &str, request_id: &str) -> bool {
         let released_through = self
             .released
@@ -1006,7 +1017,7 @@ impl PromptLog {
                         &mut self.retired_reports,
                         terminal_id,
                         report.request_id,
-                        self.last_arrival,
+                        report.arrival,
                     );
                 }
             }
@@ -1034,6 +1045,7 @@ impl PromptLog {
             entries,
             arrival: self.last_arrival,
             held_completions,
+            retired: Vec::new(),
         };
         self.released
             .entry(terminal_id.to_owned())
@@ -1051,9 +1063,10 @@ impl PromptLog {
     /// Apply the release at `at` in `terminal_id`'s queue now that nothing
     /// the released agent reported waits ([`Self::mark_terminal_gone`]): the
     /// entries it covers become `gone` if still open, and the request ids of
-    /// the reports naming them and the unmatched ids received by then move to
-    /// [`Self::retired_reports`], so a delayed retry of one changes nothing.
-    /// Returns true if any entry changed.
+    /// the reports naming them (kept on the release when the entry left the
+    /// log first) and the unmatched ids received by then move to
+    /// [`Self::retired_reports`] by their arrival, so a delayed retry of one
+    /// changes nothing. Returns true if any entry changed.
     fn finish_release(&mut self, terminal_id: &str, at: usize) -> bool {
         let Some(releases) = self.released.get_mut(terminal_id) else {
             return false;
@@ -1063,19 +1076,16 @@ impl PromptLog {
             self.released.remove(terminal_id);
         }
         if let Some(ids) = self.unmatched_reports.get_mut(terminal_id) {
-            let retired: Vec<UnmatchedReport> = ids
-                .extract_if(.., |id| id.arrival <= release.arrival)
-                .collect();
-            if ids.is_empty() {
-                self.unmatched_reports.remove(terminal_id);
-            }
-            for id in retired {
+            for id in ids.extract_if(.., |id| id.arrival <= release.arrival) {
                 remember_unmatched(
                     &mut self.retired_reports,
                     terminal_id,
                     id.request_id,
                     id.arrival,
                 );
+            }
+            if ids.is_empty() {
+                self.unmatched_reports.remove(terminal_id);
             }
         }
         for entry_id in &release.entries {
@@ -1084,9 +1094,17 @@ impl PromptLog {
                     &mut self.retired_reports,
                     terminal_id,
                     report.request_id,
-                    self.last_arrival,
+                    report.arrival,
                 );
             }
+        }
+        for id in release.retired {
+            remember_unmatched(
+                &mut self.retired_reports,
+                terminal_id,
+                id.request_id,
+                id.arrival,
+            );
         }
         self.touch();
         let entries: HashSet<&str> = release.entries.iter().map(String::as_str).collect();
@@ -1371,12 +1389,10 @@ impl PromptLog {
 
     /// Drop the bookkeeping of an entry removed from the log (failed Enter or
     /// retention): its queue membership and its place in a waiting release
-    /// go, and the request id of a consumption report naming it joins its
-    /// terminal's unmatched ids by its arrival, so a retry of it names no
-    /// later prompt. Only the current agent's ids join: a released agent's
-    /// retries are refused, so its ids are no retry history. The caller
-    /// replays the terminal. Returns true if the entry's Enter was still
-    /// pending.
+    /// go, and the request id of a consumption report naming it is kept
+    /// ([`keep_detached_report`]), so a retry of it names no later prompt.
+    /// The caller replays the terminal. Returns true if the entry's Enter
+    /// was still pending.
     fn detach_entry(&mut self, entry: &PromptLogEntry) -> bool {
         self.queued_behind_log.remove(&entry.id);
         self.new_terminal_entries
@@ -1392,14 +1408,14 @@ impl PromptLog {
             }
         }
         if let Some(report) = self.consumed_reports.remove(&entry.id) {
-            if occupant.is_none() {
-                remember_unmatched(
-                    &mut self.unmatched_reports,
-                    &entry.terminal_id,
-                    report.request_id,
-                    report.arrival,
-                );
-            }
+            keep_detached_report(
+                &mut self.unmatched_reports,
+                &mut self.released,
+                &entry.terminal_id,
+                occupant,
+                report.request_id,
+                report.arrival,
+            );
         }
         self.pending.remove(&entry.id)
     }
@@ -1546,6 +1562,34 @@ fn write_atomic_owner_only(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         return Err(err);
     }
     Ok(())
+}
+
+/// Keep the request id of a consumption report whose entry on `terminal_id`
+/// left the log, so a retry of it names no later prompt: the current agent's
+/// (`occupant` `None`) joins the terminal's unmatched ids by its arrival; a
+/// released agent's stays with its release, which retires it once it applies
+/// ([`PromptLog::finish_release`]) whether or not the entry survived.
+fn keep_detached_report(
+    unmatched: &mut BTreeMap<String, Vec<UnmatchedReport>>,
+    released: &mut BTreeMap<String, Vec<ReleasedAgent>>,
+    terminal_id: &str,
+    occupant: Occupant,
+    request_id: String,
+    arrival: u64,
+) {
+    let Some(at) = occupant else {
+        remember_unmatched(unmatched, terminal_id, request_id, arrival);
+        return;
+    };
+    if let Some(release) = released
+        .get_mut(terminal_id)
+        .and_then(|releases| releases.get_mut(at))
+    {
+        release.retired.push(UnmatchedReport {
+            request_id,
+            arrival,
+        });
+    }
 }
 
 /// Keep an unmatched consumption report's request id under `terminal_id` in
@@ -3987,6 +4031,121 @@ mod tests {
         ));
         assert!(!log.mark_terminal_gone("term-1", 2_100));
         (first, steered)
+    }
+
+    /// After the release of [`release_behind_a_pending_enter`] applied: the
+    /// replacement agent works on a prompt with a queued one carrying the
+    /// old steered prompt's text. A retry of the old report (`r1`) changes
+    /// nothing, across a handoff too, while a fresh id applies.
+    fn assert_old_retry_ignored_by_the_replacement(mut log: PromptLog) {
+        assert!(!log.released.contains_key("term-1"));
+        let busy = chat(
+            &mut log,
+            3_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "busy",
+            false,
+        );
+        let queued = chat(
+            &mut log,
+            3_100,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "old steered",
+            true,
+        );
+        for handed_off in [false, true] {
+            if handed_off {
+                log = hand_off(&log, 3_250);
+            }
+            assert!(!log.advance_consumed(
+                "term-1",
+                "r1",
+                Some("old steered"),
+                Some("wrong reply from old agent"),
+                3_300
+            ));
+            assert_eq!(reply_of(&log, &busy), Some((PromptLogState::Working, None)));
+            assert_eq!(state_of(&log, &queued), Some(PromptLogState::Queued));
+        }
+        assert!(log.advance_consumed(
+            "term-1",
+            "r2",
+            Some("old steered"),
+            Some("busy done"),
+            3_400
+        ));
+        assert_eq!(reply_of(&log, &busy), replied("busy done"));
+        assert_eq!(state_of(&log, &queued), Some(PromptLogState::Working));
+    }
+
+    #[test]
+    fn review_release_retires_the_report_of_a_prompt_whose_enter_failed() {
+        let mut log = PromptLog::default();
+        let (first, steered) = release_behind_a_pending_enter(&mut log);
+        // The failed Enter removes the steered prompt, and its report with
+        // it, before the release applies.
+        assert!(log.settle_chat_prompt(&steered, false, 2_200));
+        assert_eq!(state_of(&log, &first), Some(PromptLogState::Gone));
+        assert_old_retry_ignored_by_the_replacement(log);
+    }
+
+    #[test]
+    fn review_release_retires_the_report_of_a_prompt_a_handoff_left_out() {
+        let mut log = PromptLog::default();
+        let (first, _steered) = release_behind_a_pending_enter(&mut log);
+        // The handoff saves neither the pending prompt nor its report; the
+        // replacement server applies the release on load.
+        let log = hand_off(&log, 2_200);
+        assert_eq!(state_of(&log, &first), Some(PromptLogState::Gone));
+        assert_old_retry_ignored_by_the_replacement(log);
+    }
+
+    #[test]
+    fn review_retired_retry_history_keeps_the_newest_ids_at_capacity() {
+        let mut log = PromptLog::default();
+        // 32 reports on term-1 naming prompts their runs answered.
+        for i in 0..MAX_UNMATCHED_REPORTS as u64 {
+            let text = format!("old {i}");
+            chat(
+                &mut log,
+                1_000 + i,
+                "term-1",
+                PromptLogAuthor::Owner,
+                &text,
+                false,
+            );
+            log.advance_consumed("term-1", &format!("old-{i}"), Some(&text), None, 1_000 + i);
+            log.complete_turn("term-1", TurnOutcome::Completed, 1_000 + i, Some("done"));
+        }
+        // A newer report on term-1 matches nothing, then one arrives on
+        // another terminal.
+        assert!(!log.advance_consumed("term-1", "recent", Some("nothing"), None, 2_000));
+        assert!(!log.advance_consumed("term-2", "elsewhere", Some("nothing"), None, 2_100));
+        log.mark_terminal_gone("term-1", 2_200);
+        assert!(!log.released.contains_key("term-1"));
+        assert_eq!(log.retired_reports["term-1"].len(), MAX_UNMATCHED_REPORTS);
+        let busy = chat(
+            &mut log,
+            3_000,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "busy",
+            false,
+        );
+        let queued = chat(
+            &mut log,
+            3_100,
+            "term-1",
+            PromptLogAuthor::Owner,
+            "same",
+            true,
+        );
+        // The newest retired id stays: its retry changes nothing.
+        assert!(!log.advance_consumed("term-1", "recent", Some("same"), Some("stale"), 3_200));
+        assert_eq!(reply_of(&log, &busy), Some((PromptLogState::Working, None)));
+        assert_eq!(state_of(&log, &queued), Some(PromptLogState::Queued));
     }
 
     #[test]
