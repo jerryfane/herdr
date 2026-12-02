@@ -283,13 +283,18 @@ fn prompt_agent_with_effect_timeout(
         )
         .map(Some);
     }
+    let composer_attempt_id = prompted.composer.attempt_id.clone();
+    let enter_baseline = composer_attempt_id
+        .as_deref()
+        .and_then(|attempt_id| event_hub.prompt_enter_baseline(attempt_id));
     let prompt_started_working = before_prompt.agent_status
         == crate::api::schema::AgentStatus::Working
-        || prompted.agent_status == crate::api::schema::AgentStatus::Working;
-    let composer_attempt_id = prompted.composer.attempt_id.clone();
+        || prompted.agent_status == crate::api::schema::AgentStatus::Working
+        || enter_baseline.is_some_and(|enter| enter.working);
     let prompt_state_change_seq = before_prompt
         .state_change_seq
-        .max(prompted.state_change_seq);
+        .max(prompted.state_change_seq)
+        .max(enter_baseline.map_or(0, |enter| enter.state_change_seq));
     let until = agent_wait_statuses(wait.until);
     let cap_deadline =
         std::time::Instant::now() + std::time::Duration::from_millis(effect_timeout_cap_ms);
@@ -305,7 +310,9 @@ fn prompt_agent_with_effect_timeout(
         prompt_state_change_seq,
         prompt_started_working,
         composer_attempt_id.as_deref(),
+        enter_baseline,
         &prompt_flight,
+        event_hub,
         effect_deadline,
         stream,
         api_tx,
@@ -485,7 +492,9 @@ fn observe_prompt_effect(
     baseline: u64,
     initially_working: bool,
     composer_attempt_id: Option<&str>,
+    enter_baseline: Option<crate::api::event_hub::PromptEnterBaseline>,
     prompt_flight: &crate::api::event_hub::PromptFlightGuard,
+    event_hub: &EventHub,
     deadline: std::time::Instant,
     stream: &mut ApiStream,
     api_tx: &ApiRequestSender,
@@ -493,6 +502,7 @@ fn observe_prompt_effect(
 ) -> std::io::Result<Option<PromptEffectOutcome>> {
     let expected_name = before_prompt.name.as_deref().filter(|name| *name == target);
     let mut composer_observed = false;
+    let mut pre_enter_working_observed = false;
     let prompted_submit_abandoned = current.composer.submit_abandoned;
 
     loop {
@@ -516,7 +526,31 @@ fn observe_prompt_effect(
         let attempt_superseded = composer_attempt_id.is_some()
             && current.composer.attempt_id.is_some()
             && current.composer.attempt_id.as_deref() != composer_attempt_id;
+        let attributable_seq = if current.state_change_seq <= baseline {
+            baseline
+        } else if let Some(enter) = enter_baseline {
+            let eval = event_hub
+                .evaluate_post_enter_transitions(
+                    &before_prompt.terminal_id,
+                    enter,
+                    baseline,
+                    current.state_change_seq,
+                    current.agent_status == crate::api::schema::AgentStatus::Working,
+                )
+                .unwrap_or_default();
+            if eval.saw_pre_enter_working {
+                pre_enter_working_observed = true;
+            }
+            if eval.has_post_enter_transition && !pre_enter_working_observed {
+                current.state_change_seq
+            } else {
+                baseline
+            }
+        } else {
+            current.state_change_seq
+        };
         let lifecycle_unattributable = initially_working
+            || pre_enter_working_observed
             || prompt_flight.overlapped()
             || attempt_superseded
             || prompted_submit_abandoned
@@ -540,7 +574,7 @@ fn observe_prompt_effect(
         match classify_prompt_observation(
             lifecycle_unattributable,
             baseline,
-            current.state_change_seq,
+            attributable_seq,
             composer_clear_observed,
             composer_matches,
             std::time::Instant::now() >= deadline,
@@ -576,11 +610,11 @@ fn observe_prompt_effect(
                     }) =>
             {
                 // When lifecycle transitions cannot be uniquely attributed to
-                // this prompt (already working or overlapping sends) and the
-                // active manifest cannot observe the composer, waiting cannot
-                // improve this receipt. When lifecycle proof is attributable,
-                // keep polling until the caller deadline so a `state_change_seq`
-                // advance confirms submission.
+                // this prompt (already working, pre-Enter frame, or overlapping
+                // sends) and the active manifest cannot observe the composer,
+                // waiting cannot improve this receipt. When lifecycle proof is
+                // attributable, keep polling until the caller deadline so a
+                // post-Enter `state_change_seq` advance confirms submission.
                 return Ok(Some(PromptEffectOutcome::WrittenToPty(current)));
             }
             None => {}
@@ -591,14 +625,30 @@ fn observe_prompt_effect(
             continue;
         }
         std::thread::sleep(remaining.min(CONNECTION_POLL_INTERVAL));
-        current = match agent_get(request_id, target, api_tx) {
+        let probe_budget = deadline.saturating_duration_since(std::time::Instant::now());
+        if probe_budget.is_zero() {
+            continue;
+        }
+        let next = match agent_get_with_timeout(
+            request_id,
+            target,
+            api_tx,
+            probe_budget.min(APP_RESPONSE_TIMEOUT),
+        ) {
             Ok(agent) => agent,
             Err(_) => {
-                // The write has already been acknowledged. A failed probe
-                // cannot revoke it or establish non-submission.
+                // The write has already been acknowledged. A failed or timed-out
+                // probe cannot revoke it or establish non-submission.
                 return Ok(Some(PromptEffectOutcome::WrittenToPty(current)));
             }
         };
+        if std::time::Instant::now() >= deadline {
+            // Do not accept a transition observed after the caller's deadline;
+            // re-evaluate the pre-expiry state (returns WrittenToPty or
+            // Unsubmitted if our draft was already visible).
+            continue;
+        }
+        current = next;
     }
 }
 
@@ -840,6 +890,15 @@ pub(super) fn agent_get(
     target: &str,
     api_tx: &ApiRequestSender,
 ) -> Result<crate::api::schema::AgentInfo, ErrorResponse> {
+    agent_get_with_timeout(request_id, target, api_tx, APP_RESPONSE_TIMEOUT)
+}
+
+fn agent_get_with_timeout(
+    request_id: &str,
+    target: &str,
+    api_tx: &ApiRequestSender,
+    timeout: std::time::Duration,
+) -> Result<crate::api::schema::AgentInfo, ErrorResponse> {
     let response = dispatch_to_app_with_timeout(
         Request {
             id: format!("{request_id}:agent"),
@@ -848,7 +907,7 @@ pub(super) fn agent_get(
             }),
         },
         api_tx,
-        Some(APP_RESPONSE_TIMEOUT),
+        Some(timeout),
     );
     agent_from_response(request_id, &response)
 }
@@ -1974,6 +2033,215 @@ mod tests {
             agent_get_calls.load(Ordering::SeqCst),
             1,
             "exhausted caller timeout_ms must not restart polling after PTY ack"
+        );
+    }
+
+    #[test]
+    fn pre_enter_screen_frame_published_after_enter_returns_written_to_pty() {
+        let codex = |status, seq, attempt: Option<&str>| {
+            let mut agent = test_agent(status, seq);
+            agent.agent = Some("codex".into());
+            agent.composer.attempt_id = attempt.map(str::to_string);
+            agent
+        };
+        let run_with_origin =
+            |attempt: &str,
+             enter_content_seq: u64,
+             enter_hook_seq: u64,
+             origin: crate::terminal::LifecycleTransitionOrigin| {
+                let event_hub = EventHub::default();
+                let clock = Arc::new(crate::terminal::TerminalLifecycleClock::default());
+                clock.sync_state(10, false);
+                event_hub.register_terminal_lifecycle_clock("term_1", Arc::clone(&clock));
+                let idle = codex(crate::api::schema::AgentStatus::Idle, 10, Some(attempt));
+                let working = codex(crate::api::schema::AgentStatus::Working, 11, Some(attempt));
+                let (api_tx, mut api_rx) =
+                    mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+                let hub_for_responder = event_hub.clone();
+                let attempt_owned = attempt.to_string();
+                let responder = std::thread::spawn(move || {
+                    let mut prompted_sent = false;
+                    while let Some(message) = api_rx.blocking_recv() {
+                        let id = message.request.id;
+                        let response = match message.request.method {
+                            Method::AgentGet(_) => {
+                                let agent = if prompted_sent {
+                                    clock.publish_transition(11, true, origin);
+                                    working.clone()
+                                } else {
+                                    idle.clone()
+                                };
+                                success_agent_response(id, agent, false)
+                            }
+                            Method::AgentPrompt(_) => {
+                                prompted_sent = true;
+                                hub_for_responder.record_prompt_enter_baseline(
+                                    attempt_owned.clone(),
+                                    crate::api::event_hub::PromptEnterBaseline {
+                                        state_change_seq: 10,
+                                        working: false,
+                                        content_seq: enter_content_seq,
+                                        hook_seq: enter_hook_seq,
+                                    },
+                                );
+                                success_agent_response(id, idle.clone(), true)
+                            }
+                            other => panic!("unexpected prompt observation request: {other:?}"),
+                        };
+                        let _ = message.respond_to.send(response);
+                    }
+                });
+                let (client, _server, path) = local_stream_pair();
+                let mut client = ApiStream::Local(client);
+                let response = prompt_agent_with_effect_timeout(
+                    attempt.into(),
+                    crate::api::schema::AgentPromptParams {
+                        input_source: None,
+                        guest_prompt: None,
+                        target: "reviewer".into(),
+                        text: "check pre-enter frame".into(),
+                        wait: Some(crate::api::schema::AgentPromptWaitOptions {
+                            until: vec![crate::api::schema::AgentStatus::Working],
+                            timeout_ms: Some(2_000),
+                            submission_deadline: None,
+                        }),
+                    },
+                    &mut client,
+                    &api_tx,
+                    &event_hub,
+                    &Arc::new(AtomicBool::new(true)),
+                    2_000,
+                )
+                .expect("prompt wait succeeds")
+                .expect("connection remains active");
+                drop(api_tx);
+                responder.join().expect("responder joins");
+                drop(client);
+                let _ = std::fs::remove_file(path);
+                serde_json::from_str::<serde_json::Value>(&response).expect("decode response")
+            };
+
+        // Pre-Enter terminal frame (content_seq 6 <= enter_content_seq 6) detected after Enter
+        // must NOT confirm submission.
+        let pre_enter = run_with_origin(
+            "attempt-pre-enter-frame",
+            6,
+            0,
+            crate::terminal::LifecycleTransitionOrigin::ScreenFrame(6),
+        );
+        assert_eq!(
+            pre_enter["result"]["delivery"], "written_to_pty",
+            "pre-Enter screen frame must not confirm submission: {pre_enter}"
+        );
+
+        // Post-Enter terminal frame (content_seq 7 > enter_content_seq 6) confirms submission.
+        let post_enter = run_with_origin(
+            "attempt-post-enter-frame",
+            6,
+            0,
+            crate::terminal::LifecycleTransitionOrigin::ScreenFrame(7),
+        );
+        assert_eq!(
+            post_enter["result"]["delivery"], "submitted",
+            "post-Enter screen frame must confirm submission: {post_enter}"
+        );
+
+        // Post-Enter hook transition (hook_seq 1 > enter_hook_seq 0) confirms submission.
+        let post_enter_hook = run_with_origin(
+            "attempt-post-enter-hook",
+            6,
+            0,
+            crate::terminal::LifecycleTransitionOrigin::Hook(1),
+        );
+        assert_eq!(
+            post_enter_hook["result"]["delivery"], "submitted",
+            "post-Enter hook transition must confirm submission: {post_enter_hook}"
+        );
+    }
+
+    #[test]
+    fn stalled_agent_get_probe_is_bounded_by_caller_deadline() {
+        let codex = |status, seq| {
+            let mut agent = test_agent(status, seq);
+            agent.agent = Some("codex".into());
+            agent
+        };
+        let idle = codex(crate::api::schema::AgentStatus::Idle, 10);
+        let working = codex(crate::api::schema::AgentStatus::Working, 11);
+        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+        let responder = std::thread::spawn(move || {
+            let mut get_count = 0usize;
+            while let Some(message) = api_rx.blocking_recv() {
+                let id = message.request.id;
+                match message.request.method {
+                    Method::AgentGet(_) => {
+                        get_count += 1;
+                        if get_count == 1 {
+                            let _ = message.respond_to.send(success_agent_response(
+                                id,
+                                idle.clone(),
+                                false,
+                            ));
+                        } else {
+                            // Stall past the caller's 150ms deadline, then reply with a
+                            // post-deadline Working transition.
+                            std::thread::sleep(std::time::Duration::from_millis(600));
+                            let _ = message.respond_to.send(success_agent_response(
+                                id,
+                                working.clone(),
+                                false,
+                            ));
+                        }
+                    }
+                    Method::AgentPrompt(_) => {
+                        let _ =
+                            message
+                                .respond_to
+                                .send(success_agent_response(id, idle.clone(), true));
+                    }
+                    other => panic!("unexpected prompt observation request: {other:?}"),
+                }
+            }
+        });
+        let (client, _server, path) = local_stream_pair();
+        let mut client = ApiStream::Local(client);
+        let started = std::time::Instant::now();
+        let response = prompt_agent_with_effect_timeout(
+            "stalled-probe-deadline".into(),
+            crate::api::schema::AgentPromptParams {
+                input_source: None,
+                guest_prompt: None,
+                target: "reviewer".into(),
+                text: "slow probe".into(),
+                wait: Some(crate::api::schema::AgentPromptWaitOptions {
+                    until: vec![crate::api::schema::AgentStatus::Working],
+                    timeout_ms: Some(150),
+                    submission_deadline: None,
+                }),
+            },
+            &mut client,
+            &api_tx,
+            &EventHub::default(),
+            &Arc::new(AtomicBool::new(true)),
+            5_000,
+        )
+        .expect("prompt wait succeeds")
+        .expect("connection remains active");
+        let elapsed = started.elapsed();
+        drop(api_tx);
+        responder.join().expect("responder joins");
+        drop(client);
+        let _ = std::fs::remove_file(path);
+        let response: serde_json::Value =
+            serde_json::from_str(&response).expect("decode prompt response");
+
+        assert_eq!(
+            response["result"]["delivery"], "written_to_pty",
+            "post-deadline transition must not confirm submission: {response}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(450),
+            "stalled agent_get probe overran caller timeout_ms=150 (took {elapsed:?})"
         );
     }
 

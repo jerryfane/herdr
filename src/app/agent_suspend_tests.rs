@@ -58,6 +58,7 @@ fn detection_state(
         visible_working: false,
         process_exited,
         observed_at: at,
+        content_seq: None,
     });
 }
 

@@ -3888,6 +3888,7 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: std::time::Instant::now(),
+            content_seq: None,
         });
         assert_eq!(
             app.state.terminals.get(&terminal_id).unwrap().state,
@@ -3913,6 +3914,7 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: std::time::Instant::now(),
+            content_seq: None,
         });
         tokio::pin!(send);
 

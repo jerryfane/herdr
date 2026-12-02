@@ -18,6 +18,22 @@ struct EventHubState {
     local_evicted_through: u64,
     events: VecDeque<HubEvent>,
     prompt_flights: HashMap<String, PromptFlightState>,
+    terminal_clocks: HashMap<String, std::sync::Weak<crate::terminal::TerminalLifecycleClock>>,
+    prompt_enter_baselines: VecDeque<(String, PromptEnterBaseline)>,
+}
+
+const MAX_PROMPT_ENTER_BASELINES: usize = 256;
+
+/// Causal baseline captured immediately before Enter is written to the PTY for
+/// one prompt attempt. Kept out-of-band from the public `AgentInfo` receipt so
+/// the receipt stays a coherent snapshot while `observe_prompt_effect` can tell
+/// pre-Enter frames and transitions apart from post-Enter ones.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PromptEnterBaseline {
+    pub(crate) state_change_seq: u64,
+    pub(crate) working: bool,
+    pub(crate) content_seq: u64,
+    pub(crate) hook_seq: u64,
 }
 
 #[derive(Default)]
@@ -173,6 +189,80 @@ impl EventHub {
         if let Some(flight) = state.prompt_flights.get_mut(terminal_id) {
             flight.generation = flight.generation.wrapping_add(1);
         }
+    }
+
+    pub(crate) fn register_terminal_lifecycle_clock(
+        &self,
+        terminal_id: &str,
+        clock: std::sync::Arc<crate::terminal::TerminalLifecycleClock>,
+    ) {
+        let Ok(mut state) = self.inner.lock() else {
+            return;
+        };
+        state
+            .terminal_clocks
+            .retain(|_, existing| existing.strong_count() > 0);
+        state
+            .terminal_clocks
+            .insert(terminal_id.to_string(), std::sync::Arc::downgrade(&clock));
+    }
+
+    pub(super) fn evaluate_post_enter_transitions(
+        &self,
+        terminal_id: &str,
+        enter: PromptEnterBaseline,
+        baseline: u64,
+        current_seq: u64,
+        current_working: bool,
+    ) -> Option<crate::terminal::PostEnterTransitionEval> {
+        let clock = {
+            let Ok(state) = self.inner.lock() else {
+                return None;
+            };
+            state
+                .terminal_clocks
+                .get(terminal_id)
+                .and_then(std::sync::Weak::upgrade)
+        };
+        clock.map(|clock| {
+            clock.evaluate_post_enter_transitions(enter, baseline, current_seq, current_working)
+        })
+    }
+
+    pub(crate) fn record_prompt_enter_baseline(
+        &self,
+        attempt_id: String,
+        baseline: PromptEnterBaseline,
+    ) {
+        let Ok(mut state) = self.inner.lock() else {
+            return;
+        };
+        if let Some(existing) = state
+            .prompt_enter_baselines
+            .iter_mut()
+            .find(|(id, _)| *id == attempt_id)
+        {
+            existing.1 = baseline;
+            return;
+        }
+        state
+            .prompt_enter_baselines
+            .push_back((attempt_id, baseline));
+        while state.prompt_enter_baselines.len() > MAX_PROMPT_ENTER_BASELINES {
+            state.prompt_enter_baselines.pop_front();
+        }
+    }
+
+    pub(super) fn prompt_enter_baseline(&self, attempt_id: &str) -> Option<PromptEnterBaseline> {
+        let Ok(state) = self.inner.lock() else {
+            return None;
+        };
+        state
+            .prompt_enter_baselines
+            .iter()
+            .rev()
+            .find(|(id, _)| id == attempt_id)
+            .map(|(_, baseline)| *baseline)
     }
 
     /// Events after `cursor` together with the head to resume from and whether
