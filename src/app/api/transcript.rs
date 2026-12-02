@@ -322,6 +322,34 @@ mod tests {
         assert_eq!(first["result"]["entries"][0]["text"], "first");
     }
 
+    /// The reply carries the page as `Page` serializes: the origin replay
+    /// sizes a reply by the page alone, leaving headroom for the rest.
+    #[test]
+    fn the_reply_carries_the_page_as_it_serializes() {
+        let mut session = Fixture::new("api-page-shape");
+        session.user("first");
+        session.assistant(vec![text("hello")], "stop");
+        let source = TranscriptSource {
+            kind: TranscriptKind::Omp {
+                path: session.path.clone(),
+            },
+            agent: "omp".into(),
+            pane_id: "w1:p1".into(),
+            brokered_prompts: Vec::new(),
+        };
+        let Ok(page) = source.read_page(&PageRequest::default()) else {
+            panic!("the session has a page");
+        };
+        let mut reply = respond(&source, None)["result"].take();
+        let Some(fields) = reply.as_object_mut() else {
+            panic!("the reply is an object");
+        };
+        for key in ["type", "agent", "pane_id"] {
+            assert!(fields.remove(key).is_some(), "the reply has no {key}");
+        }
+        assert_eq!(reply, serde_json::to_value(&page).unwrap());
+    }
+
     #[test]
     fn agy_source_without_open_db_answers_transcript_unsupported() {
         let source = TranscriptSource {
