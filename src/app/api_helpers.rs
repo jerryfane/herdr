@@ -41,9 +41,8 @@ fn normalize_api_key_alias(key: &str) -> &str {
 }
 
 pub(super) fn encode_api_text(runtime: &crate::terminal::TerminalRuntime, text: &str) -> Vec<u8> {
-    let bracketed = runtime.bracketed_paste_enabled();
-    if bracketed {
-        format!("\x1b[200~{text}\x1b[201~").into_bytes()
+    if runtime.bracketed_paste_enabled() {
+        bracketed_paste(text)
     } else {
         text.as_bytes().to_vec()
     }
@@ -342,5 +341,20 @@ mod metadata_token_tests {
             .map(|index| (format!("key{index}"), Some("value".into())))
             .collect();
         assert!(normalize_metadata_tokens(too_many).is_err());
+    }
+
+    #[tokio::test]
+    async fn encode_api_text_strips_embedded_bracketed_paste_end() {
+        let (runtime, _rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        runtime.test_process_pty_bytes(b"\x1b[?2004h");
+
+        assert_eq!(
+            encode_api_text(&runtime, "before\x1b[201~after"),
+            b"\x1b[200~beforeafter\x1b[201~"
+        );
+        assert_eq!(
+            encode_api_text(&runtime, "a\x1b[2\x1b[201~01~b"),
+            b"\x1b[200~ab\x1b[201~"
+        );
     }
 }

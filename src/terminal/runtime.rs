@@ -348,6 +348,10 @@ impl TerminalRuntime {
         self.0.bracketed_paste_enabled()
     }
 
+    pub fn focus_reporting_enabled(&self) -> bool {
+        self.0.focus_reporting_enabled()
+    }
+
     pub fn mouse_reporting_enabled(&self) -> bool {
         self.0.mouse_reporting_enabled()
     }

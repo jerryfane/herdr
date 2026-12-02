@@ -21,6 +21,6 @@ priority = 100
 region = "bottom_non_empty_lines(5)"
 kind = "unknown"
 all = [
-  { line_regex = ['(?i)\benter\b.+$'] },
+  { line_regex = ['(?i)^\s*(?:[^❯>›\s].*)?\benter\s+(?:to\s+[a-z]+|confirm|select|submit|continue|accept|proceed)\b'] },
   { line_regex = ['(?i)\besc(?:ape)?\s+to\s+cancel\b'] },
 ]

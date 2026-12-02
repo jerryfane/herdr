@@ -1733,6 +1733,28 @@ pub(super) fn occupant_unchanged(
     expected_group == Some(job.process_group_id) && live_agent_in_job(job) == Some(expected)
 }
 
+const FOREGROUND_JOB_PROBE_ATTEMPTS: usize = 3;
+const FOREGROUND_JOB_PROBE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+
+fn probe_foreground_job_with_retry<F>(
+    attempts: usize,
+    retry_delay: std::time::Duration,
+    mut probe: F,
+) -> Option<crate::platform::ForegroundJob>
+where
+    F: FnMut() -> Option<crate::platform::ForegroundJob>,
+{
+    for attempt in 0..attempts.max(1) {
+        if let Some(job) = probe() {
+            return Some(job);
+        }
+        if attempt + 1 < attempts && !retry_delay.is_zero() {
+            std::thread::sleep(retry_delay);
+        }
+    }
+    None
+}
+
 /// Builds a guard that re-answers "is this still the SAME agent process?" at the
 /// moment it is called.
 ///
@@ -1742,7 +1764,13 @@ pub(super) fn occupant_unchanged(
 /// session that never received the prompt text. The foreground process group id
 /// distinguishes instances: a restarted agent gets a new one.
 pub(super) fn capture_occupant_group(runtime: &crate::terminal::TerminalRuntime) -> Option<u32> {
-    crate::detect::foreground_job(runtime.child_pid()?).map(|job| job.process_group_id)
+    let pid = runtime.child_pid()?;
+    probe_foreground_job_with_retry(
+        FOREGROUND_JOB_PROBE_ATTEMPTS,
+        FOREGROUND_JOB_PROBE_RETRY_DELAY,
+        || crate::detect::foreground_job(pid),
+    )
+    .map(|job| job.process_group_id)
 }
 
 pub(super) fn runtime_agent_guard(
@@ -1755,7 +1783,12 @@ pub(super) fn runtime_agent_guard(
         Some(pid) => occupant_unchanged(
             expected_group,
             expected,
-            crate::detect::foreground_job(pid).as_ref(),
+            probe_foreground_job_with_retry(
+                FOREGROUND_JOB_PROBE_ATTEMPTS,
+                FOREGROUND_JOB_PROBE_RETRY_DELAY,
+                || crate::detect::foreground_job(pid),
+            )
+            .as_ref(),
         ),
         // Only the test harness has a runtime without a child pid; a real pane
         // always has one, so its absence in production cannot confirm occupancy.
@@ -2004,6 +2037,50 @@ mod tests {
             None,
             crate::detect::Agent::Claude,
             Some(&job(4242, 4242, "claude"))
+        ));
+    }
+
+    #[test]
+    fn probe_foreground_job_retries_transient_none_without_retrying_mismatch() {
+        let mut calls = 0usize;
+        let recovered =
+            super::probe_foreground_job_with_retry(3, std::time::Duration::ZERO, || {
+                calls += 1;
+                if calls == 1 {
+                    None
+                } else {
+                    Some(job(4242, 4242, "claude"))
+                }
+            });
+        assert_eq!(calls, 2);
+        assert!(super::occupant_unchanged(
+            Some(4242),
+            crate::detect::Agent::Claude,
+            recovered.as_ref()
+        ));
+
+        let mut persistent_none_calls = 0usize;
+        let missing = super::probe_foreground_job_with_retry(3, std::time::Duration::ZERO, || {
+            persistent_none_calls += 1;
+            None
+        });
+        assert_eq!(persistent_none_calls, 3);
+        assert!(!super::occupant_unchanged(
+            Some(4242),
+            crate::detect::Agent::Claude,
+            missing.as_ref()
+        ));
+
+        let mut mismatch_calls = 0usize;
+        let wrong = super::probe_foreground_job_with_retry(3, std::time::Duration::ZERO, || {
+            mismatch_calls += 1;
+            Some(job(4242, 4242, "bash"))
+        });
+        assert_eq!(mismatch_calls, 1);
+        assert!(!super::occupant_unchanged(
+            Some(4242),
+            crate::detect::Agent::Claude,
+            wrong.as_ref()
         ));
     }
     use super::{agent_launch_argv, valid_agent_name};
