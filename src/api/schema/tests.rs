@@ -1322,6 +1322,7 @@ fn success_response_round_trips() {
                 transcript_agy: false,
                 prompt_log: false,
                 transcript_owner_origin: false,
+                transcript_origin_updates: false,
             }),
         },
     };

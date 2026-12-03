@@ -241,4 +241,11 @@ pub struct ServerCapabilities {
     /// the pane.
     #[serde(default)]
     pub transcript_owner_origin: bool,
+    /// An `agent.transcript` `after` page carries `origin_updates`: the
+    /// origin each entry an earlier page of its cursor delivered has now,
+    /// for the entries whose origin changed since (a prompt confirmed late,
+    /// a mark retention forgot). Older servers re-send such entries whole
+    /// instead, or not at all.
+    #[serde(default)]
+    pub transcript_origin_updates: bool,
 }

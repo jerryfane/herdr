@@ -33,7 +33,7 @@ cli_params! {
         pub max_bytes: Option<u32> => Field::new(None).input(bindings::transcript_max_bytes()),
         /// With `after`: the `before` cursor of the oldest page the client
         /// holds, or `""` when it holds the session from its start, so origin
-        /// marks that changed are re-sent for the history it scrolled in too.
+        /// changes (`origin_updates`) cover the history it scrolled in too.
         /// Older servers ignore it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub held_from: Option<String> => Field::new(None::<String>),
@@ -316,6 +316,17 @@ pub struct TranscriptWorking {
     pub intent: String,
     pub tool: String,
     pub since_ms: u64,
+}
+
+/// The origin an entry an earlier page delivered has now (see
+/// `origin_updates` on the `agent.transcript` reply).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TranscriptOriginUpdate {
+    /// The delivered entry's id.
+    pub id: String,
+    /// `mine` or `other` as on a `user` entry; `null` when the entry has no
+    /// origin now (unknown, or a mark retention forgot).
+    pub origin: Option<crate::terminal::TurnOrigin>,
 }
 
 /// One chat entry. Every entry has a stable, unique `id` and a `ts_ms`

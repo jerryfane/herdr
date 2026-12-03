@@ -21,8 +21,8 @@ use super::session::SessionSnapshot;
 use super::tabs::TabInfo;
 use super::topics::{AgentTopicInfo, AgentTopicSendMode, AgentTopicSuggestionInfo};
 use super::transcript::{
-    AskFormAnswer, PendingAsk, TranscriptEntry, TranscriptModel, TranscriptPlanItem,
-    TranscriptRecap, TranscriptSubagent, TranscriptWorking,
+    AskFormAnswer, PendingAsk, TranscriptEntry, TranscriptModel, TranscriptOriginUpdate,
+    TranscriptPlanItem, TranscriptRecap, TranscriptSubagent, TranscriptWorking,
 };
 use super::update::{
     UpdateAttempt, UpdateLatestBuild, UpdateMode, UpdateModeReason, UpdateRunningBuild,
@@ -267,10 +267,18 @@ pub enum ResponseResult {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subagents: Option<Vec<TranscriptSubagent>>,
         /// On an `after` page: the ids of the entries re-sent from before the
-        /// cursor (origin-mark replays and changed steps), in page order. Every
+        /// cursor (changed steps, plans and replies), in page order. Every
         /// other entry was appended since. Absent on newest and `before` pages.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resent: Option<Vec<String>>,
+        /// On an `after` page: the entries an earlier page of this cursor
+        /// delivered whose origin changed since, each with its origin now
+        /// (`null` when it no longer has one), oldest entry first. Clients
+        /// set or clear the held entry's `origin` by id and ignore ids they
+        /// do not hold. Omitted when empty; sent by servers advertising
+        /// `capabilities.transcript_origin_updates`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        origin_updates: Vec<TranscriptOriginUpdate>,
         /// The page shows the handovers between the agent's Inbox and its
         /// topics as `relay` entries: asked with `relay_entries`, and the
         /// session's topics could be read. Absent when the page shows them

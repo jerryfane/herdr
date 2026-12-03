@@ -2475,7 +2475,7 @@
               ]
             },
             "held_from": {
-              "description": "With `after`: the `before` cursor of the oldest page the client\nholds, or `\"\"` when it holds the session from its start, so origin\nmarks that changed are re-sent for the history it scrolled in too.\nOlder servers ignore it.",
+              "description": "With `after`: the `before` cursor of the oldest page the client\nholds, or `\"\"` when it holds the session from its start, so origin\nchanges (`origin_updates`) cover the history it scrolled in too.\nOlder servers ignore it.",
               "type": [
                 "string",
                 "null"
@@ -19534,6 +19534,13 @@
                     }
                   ]
                 },
+                "origin_updates": {
+                  "description": "On an `after` page: the entries an earlier page of this cursor\ndelivered whose origin changed since, each with its origin now\n(`null` when it no longer has one), oldest entry first. Clients\nset or clear the held entry's `origin` by id and ignore ids they\ndo not hold. Omitted when empty; sent by servers advertising\n`capabilities.transcript_origin_updates`.",
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/TranscriptOriginUpdate"
+                  },
+                  "type": "array"
+                },
                 "pane_id": {
                   "type": "string"
                 },
@@ -19571,7 +19578,7 @@
                   "type": "boolean"
                 },
                 "resent": {
-                  "description": "On an `after` page: the ids of the entries re-sent from before the\ncursor (origin-mark replays and changed steps), in page order. Every\nother entry was appended since. Absent on newest and `before` pages.",
+                  "description": "On an `after` page: the ids of the entries re-sent from before the\ncursor (changed steps, plans and replies), in page order. Every\nother entry was appended since. Absent on newest and `before` pages.",
                   "items": {
                     "type": "string"
                   },
@@ -21665,6 +21672,11 @@
               "description": "`agent.transcript` honours `max_bytes`: a newest or `before` page keeps\nonly its newest entries whose JSON fits. Older servers ignore the param\nand page by turns alone.",
               "type": "boolean"
             },
+            "transcript_origin_updates": {
+              "default": false,
+              "description": "An `agent.transcript` `after` page carries `origin_updates`: the\norigin each entry an earlier page of its cursor delivered has now,\nfor the entries whose origin changed since (a prompt confirmed late,\na mark retention forgot). Older servers re-send such entries whole\ninstead, or not at all.",
+              "type": "boolean"
+            },
             "transcript_owner_origin": {
               "default": false,
               "description": "`agent.transcript` marks a user turn `origin: \"mine\"` when herdr\nbrokered it for the owner's app (`agent.prompt` with\n`\"input_source\": \"app\"`, as an owner browser's prompts are). Older\nservers mark only `other` turns and omit `origin` on the owner's. On\neither, an omitted `origin` means unknown, such as text typed into\nthe pane.",
@@ -22380,6 +22392,30 @@
             "other"
           ],
           "type": "string"
+        },
+        "TranscriptOriginUpdate": {
+          "description": "The origin an entry an earlier page delivered has now (see\n`origin_updates` on the `agent.transcript` reply).",
+          "properties": {
+            "id": {
+              "description": "The delivered entry's id.",
+              "type": "string"
+            },
+            "origin": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/TurnOrigin"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`mine` or `other` as on a `user` entry; `null` when the entry has no\norigin now (unknown, or a mark retention forgot)."
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
         },
         "TranscriptPlanItem": {
           "properties": {

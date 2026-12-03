@@ -26,7 +26,7 @@ use crate::api::schema::{
 
 use super::normalize::{self, DETAIL_MAX_CHARS, NOTE_BODY_MAX_CHARS};
 use super::origin::{self, BrokeredPrompt};
-use super::replay::{self, Replay};
+use super::origin_updates::{HeldOrigins, HeldUsers};
 use super::{
     json_len, mark_origins, user_entry, MarkedTurn, Page, PageRequest, TranscriptError,
     DEFAULT_TURNS, MAX_TURNS, PAGE_RECORD_BUDGET,
@@ -797,16 +797,12 @@ enum AgyCursor {
         origins: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         floor: Option<u32>,
-        /// Where an origin replay under way resumes (see [`Replay`]).
+        /// The origins the client holds (see [`HeldOrigins`]). Absent in a
+        /// cursor from before origin updates, whose `replay`, `replay_end`
+        /// and `revisit` fields are ignored: every held user entry then owes
+        /// its origin.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        replay: Option<u32>,
-        /// Where it stops; absent in a cursor from before the replay kept its
-        /// end, which ends at `seen_next_idx`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        replay_end: Option<u32>,
-        /// The held steps from `floor` up to this go once more after it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        revisit: Option<u32>,
+        held: Option<String>,
         /// `(reply_idx, was_final, end_at_idx)` for the newest planner reply
         /// in the latest turn before `seen_next_idx`. `end_at_idx` is `Some(idx)`
         /// when `{step_id}:end` (`TurnEnd`) was emitted at step `idx`, so an
@@ -973,9 +969,7 @@ fn empty_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptErro
         running_emitted: Vec::new(),
         origins: Some(origin::fingerprint(&request.brokered_prompts)),
         floor: Some(0),
-        replay: None,
-        replay_end: None,
-        revisit: None,
+        held: Some(HeldOrigins::default().encode()),
         tip_reply: None,
     }
     .encode(&session_id);
@@ -991,6 +985,7 @@ fn empty_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptErro
         recap: None,
         subagents: None,
         resent: request.after.as_ref().map(|_| Vec::new()),
+        origin_updates: Vec::new(),
         relay_entries: false,
     })
 }
@@ -1197,9 +1192,8 @@ fn page_steps_with_db(
         prev_running_emitted,
         served_origins,
         served_floor,
-        issued_floor,
         prev_tip_reply,
-        carried,
+        mut held,
     ) = match (&request.before, &request.after) {
         (Some(token), _) => {
             let AgyCursor::Before { idx, id } = AgyCursor::decode(token, session_id)? else {
@@ -1218,7 +1212,6 @@ fn page_steps_with_db(
                 None,
                 None,
                 None,
-                None,
             )
         }
         (None, Some(token)) => {
@@ -1229,9 +1222,7 @@ fn page_steps_with_db(
                 running_emitted,
                 origins: prev_origins,
                 floor,
-                replay,
-                replay_end,
-                revisit,
+                held,
                 tip_reply,
             } = AgyCursor::decode(token, session_id)?
             else {
@@ -1246,7 +1237,11 @@ fn page_steps_with_db(
                     .ok_or(TranscriptError::CursorExpired)?;
             }
             let start = steps.partition_point(|s| s.idx < seen_next_idx);
-            let held = held_floor(steps, request.held_from.as_deref(), session_id, floor);
+            let served_floor = held_floor(steps, request.held_from.as_deref(), session_id, floor);
+            let held = held
+                .as_deref()
+                .and_then(HeldOrigins::decode)
+                .unwrap_or_else(|| HeldOrigins::unknown_before(seen_next_idx));
             (
                 start,
                 budget_end(steps, start),
@@ -1254,14 +1249,9 @@ fn page_steps_with_db(
                 running,
                 running_emitted,
                 prev_origins,
-                held,
-                floor,
+                served_floor,
                 tip_reply,
-                replay.map(|resume| Replay {
-                    resume,
-                    end: replay_end.unwrap_or(seen_next_idx),
-                    revisit,
-                }),
+                Some(held),
             )
         }
         (None, None) => {
@@ -1272,7 +1262,6 @@ fn page_steps_with_db(
                 false,
                 Vec::new(),
                 Vec::new(),
-                None,
                 None,
                 None,
                 None,
@@ -1442,19 +1431,6 @@ fn page_steps_with_db(
         }
     }
 
-    // The origin replay this poll owes (see the generic reader's `page`),
-    // sized last against the rest of the reply.
-    let owed = if is_after {
-        Replay::owed(
-            carried,
-            served_origins != Some(origins),
-            served_floor.unwrap_or(0),
-            issued_floor.unwrap_or(0),
-            steps.get(start).map_or(max_next_idx, |s| s.idx),
-        )
-    } else {
-        None
-    };
     let start = match request.max_bytes {
         Some(max_bytes) if !is_after => {
             let matched = marked_user_turns(steps, brokered_prompts);
@@ -1476,14 +1452,32 @@ fn page_steps_with_db(
             start
         }
     };
-
+    // The origin updates this poll owes (see the generic reader's `page`).
+    let mut origin_updates = Vec::new();
+    let held_end = steps.get(start).map_or(max_next_idx, |s| s.idx);
+    if let Some(held) = held.as_mut() {
+        let floor = served_floor.unwrap_or(0);
+        held.hold(floor, held_end);
+        let new_user = steps[start..]
+            .iter()
+            .any(|step| matches!(step.payload, StepPayload::User { .. }));
+        if served_origins != Some(origins) || new_user || held.owes(floor) {
+            let now = match marks.take() {
+                Some(marks) => marks,
+                None => marked_user_turns(steps, brokered_prompts),
+            };
+            origin_updates = held.update(floor, held_end, &now, &HeldSteps(steps))?;
+            marks = Some(now);
+        }
+    }
     let has_user = entries
         .iter()
         .any(|entry| matches!(entry, TranscriptEntry::User { .. }));
     if marks.is_none() && has_user {
         marks = Some(marked_user_turns(steps, brokered_prompts));
     }
-    mark_origins(&mut entries, marks.as_deref().unwrap_or_default());
+    let marks = marks.unwrap_or_default();
+    mark_origins(&mut entries, &marks);
 
     let before = (!is_after && start > 0).then(|| {
         let step = &steps[start];
@@ -1529,22 +1523,34 @@ fn page_steps_with_db(
     } else {
         Some(steps.get(start).map_or(max_next_idx, |s| s.idx))
     };
-
-    let mut cursor = AgyCursor::After {
+    // What the client holds once it has this page (see the generic reader's
+    // `page`).
+    let held = match held {
+        Some(mut held) => {
+            held.deliver(&marks, &HeldSteps(steps), held_end, seen_next_idx);
+            held
+        }
+        None if request.before.is_none() => {
+            let floor = floor.unwrap_or(0);
+            let mut held = HeldOrigins::unknown_before(floor);
+            held.deliver(&marks, &HeldSteps(steps), floor, seen_next_idx);
+            held
+        }
+        None => HeldOrigins::unknown_before(seen_next_idx),
+    };
+    let after = AgyCursor::After {
         seen_next_idx,
         tip,
         running,
         running_emitted,
         origins: Some(origins),
         floor,
-        replay: None,
-        replay_end: None,
-        revisit: None,
+        held: Some(held.encode()),
         tip_reply,
-    };
-    let after = cursor.encode(session_id);
+    }
+    .encode(session_id);
 
-    let mut page = Page {
+    Ok(Page {
         session_id: session_id.to_owned(),
         entries,
         before,
@@ -1556,85 +1562,37 @@ fn page_steps_with_db(
         recap: None,
         subagents: current_subagents(session_id, steps, db_path),
         resent,
+        origin_updates,
         relay_entries: false,
-    };
-    if let Some(owed) = owed {
-        let mut held = HeldSteps {
-            steps,
-            prompts: brokered_prompts,
-            marks,
-        };
-        // A later poll's cursor goes without the steps running now.
-        let mut least = cursor.clone();
-        if let AgyCursor::After {
-            running,
-            running_emitted,
-            ..
-        } = &mut least
-        {
-            running.clear();
-            running_emitted.clear();
-        }
-        let least_after = least.encode(session_id);
-        let next = replay::resend(
-            &mut page,
-            &least_after,
-            owed,
-            served_floor.unwrap_or(0),
-            &mut held,
-        )?;
-        if let (
-            Some(next),
-            AgyCursor::After {
-                replay,
-                replay_end,
-                revisit,
-                ..
-            },
-        ) = (next, &mut cursor)
-        {
-            *replay = Some(next.resume);
-            *replay_end = Some(next.end);
-            *revisit = next.revisit;
-            page.after = cursor.encode(session_id);
-        }
-    }
-    Ok(page)
+    })
 }
 
-/// The steps as an origin replay walks them: user steps rendered with their
-/// marks now.
-struct HeldSteps<'a> {
-    steps: &'a [DecodedStep],
-    prompts: &'a [BrokeredPrompt],
-    /// The prompts' marks, matched once a user step needs them.
-    marks: Option<Vec<MarkedTurn>>,
-}
+/// The steps as origin updates walk them.
+struct HeldSteps<'a>(&'a [DecodedStep]);
 
-impl replay::Held for HeldSteps<'_> {
+impl HeldUsers for HeldSteps<'_> {
     fn position(&self, number: u32) -> usize {
-        self.steps.partition_point(|step| step.idx < number)
+        self.0.partition_point(|step| step.idx < number)
     }
 
     fn number(&self, position: usize) -> u32 {
-        self.steps[position].idx
+        self.0[position].idx
     }
 
-    fn user_entries(
-        &mut self,
-        position: usize,
-    ) -> Result<Option<Vec<TranscriptEntry>>, TranscriptError> {
-        if !matches!(self.steps[position].payload, StepPayload::User { .. }) {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn user_id(&self, position: usize) -> Result<Option<String>, TranscriptError> {
+        if !matches!(self.0[position].payload, StepPayload::User { .. }) {
             return Ok(None);
         }
         let mut rendered = Vec::new();
-        render_step(self.steps, position, false, &mut rendered);
-        let (steps, prompts) = (self.steps, self.prompts);
-        let marks = self
-            .marks
-            .get_or_insert_with(|| marked_user_turns(steps, prompts));
-        mark_origins(&mut rendered, marks);
-        Ok(Some(rendered))
+        render_step(self.0, position, false, &mut rendered);
+        Ok(rendered.into_iter().find_map(|entry| match entry {
+            TranscriptEntry::User { id, .. } => Some(id),
+            _ => None,
+        }))
     }
 }
 
@@ -3166,6 +3124,7 @@ pub(crate) fn settle_test_ask_db(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::schema::TranscriptOriginUpdate;
 
     fn fixture_copy(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -3668,9 +3627,7 @@ mod tests {
             running_emitted: vec!["p1:thinking".into()],
             origins: Some(7),
             floor: Some(0),
-            replay: Some(1),
-            replay_end: Some(2),
-            revisit: Some(1),
+            held: Some("2+ ".into()),
             tip_reply: Some((1, true, Some(1))),
         };
         let encoded = cur.encode(weird_sess);
@@ -6375,7 +6332,7 @@ mod tests {
     }
 
     #[test]
-    fn an_after_page_resends_a_user_step_whose_mark_was_cleared() {
+    fn an_after_page_clears_the_origin_of_a_user_step_whose_mark_was_forgotten() {
         use crate::terminal::TurnOrigin;
         let steps = vec![
             DecodedStep {
@@ -6413,7 +6370,7 @@ mod tests {
         };
         let first = page_steps("s1", &steps, &marked, 20).unwrap();
         assert_eq!(origin_of_u0(&first), Some(Some(TurnOrigin::Other)));
-        // Retention forgot the prompt: the entry comes again without its mark.
+        // Retention forgot the prompt: the step's origin goes as an update.
         let cleared = page_steps(
             "s1",
             &steps,
@@ -6424,493 +6381,102 @@ mod tests {
             20,
         )
         .unwrap();
-        assert_eq!(origin_of_u0(&cleared), Some(None));
-        assert_eq!(cleared.resent, Some(vec!["u0".to_owned()]));
+        assert_eq!(origin_of_u0(&cleared), None);
+        assert_eq!(cleared.resent, Some(Vec::new()));
+        assert_eq!(
+            cleared.origin_updates,
+            [TranscriptOriginUpdate {
+                id: "u0".into(),
+                origin: None,
+            }]
+        );
+        let settled = page_steps(
+            "s1",
+            &steps,
+            &PageRequest {
+                after: Some(cleared.after),
+                ..Default::default()
+            },
+            20,
+        )
+        .unwrap();
+        assert!(settled.origin_updates.is_empty());
     }
 
-    /// Antigravity's side of the bounded origin replay: 40 long guest steps
-    /// held unmarked, one prompt-set change, then pages under the budget
-    /// until every step is marked once.
+    /// An after cursor from the origin replay (#645–#660) carries `replay`,
+    /// `replay_end` and `revisit` and no `held`: it still polls, and the
+    /// held steps' origins go once as updates.
     #[test]
-    fn an_origin_replay_of_long_history_is_paged_under_the_budget() {
-        use super::super::ORIGIN_REPLAY_BYTE_BUDGET;
+    fn an_origin_replay_cursor_still_polls_and_owes_every_held_origin() {
         use crate::terminal::TurnOrigin;
-        let mut steps = Vec::new();
-        let mut delivered = Vec::new();
-        for n in 0..40u32 {
-            let created_ms = 10_000 + u64::from(n) * 1000;
-            let text = format!("guest: question {n:02} {}", "x".repeat(28 * 1024));
-            delivered.push(BrokeredPrompt::new(
-                &text,
-                created_ms - 100,
-                TurnOrigin::Other,
-            ));
-            steps.push(DecodedStep {
-                idx: n * 2,
-                status: STATUS_DONE,
-                step_id: format!("u{n}"),
-                created_ms,
-                completed_ms: Some(created_ms),
-                payload: StepPayload::User { text },
-            });
-            steps.push(DecodedStep {
-                idx: n * 2 + 1,
-                status: STATUS_DONE,
-                step_id: format!("p{n}"),
-                created_ms: created_ms + 10,
-                completed_ms: Some(created_ms + 10),
-                payload: StepPayload::Planner {
-                    thinking: String::new(),
-                    reply: "answer".into(),
-                    has_tool_calls: false,
-                },
-            });
-        }
-        let user_ids = |page: &Page| -> Vec<(String, Option<TurnOrigin>)> {
-            page.entries
-                .iter()
-                .filter_map(|entry| match entry {
-                    TranscriptEntry::User { id, origin, .. } => Some((id.clone(), *origin)),
-                    _ => None,
-                })
-                .collect()
-        };
-        let newest = page_steps("s1", &steps, &PageRequest::default(), 40).unwrap();
-        let mut unmarked = user_ids(&newest);
-        let mut held_from = newest.before.clone();
-        while let Some(before) = held_from.clone() {
-            let older = page_steps(
-                "s1",
-                &steps,
-                &PageRequest {
-                    before: Some(before),
-                    ..Default::default()
-                },
-                40,
-            )
-            .unwrap();
-            unmarked.extend(user_ids(&older));
-            held_from = older.before;
-        }
-        assert_eq!(unmarked.len(), 40);
-        assert!(unmarked.iter().all(|(_, origin)| origin.is_none()));
-
-        let mut after = newest.after.clone();
-        let mut marked = Vec::new();
-        let mut replies = 0;
-        loop {
-            let page = page_steps(
-                "s1",
-                &steps,
-                &PageRequest {
-                    after: Some(after.clone()),
-                    held_from: Some(String::new()),
-                    brokered_prompts: delivered.clone(),
-                    ..Default::default()
-                },
-                40,
-            )
-            .unwrap();
-            let bytes = serde_json::to_vec(&page.entries).unwrap().len();
-            assert!(
-                bytes <= ORIGIN_REPLAY_BYTE_BUDGET,
-                "reply {replies} carried {bytes} bytes of entries"
-            );
-            let origins = user_ids(&page);
-            if origins.is_empty() {
-                break;
-            }
-            assert_ne!(page.after, after, "the cursor advances");
-            after = page.after;
-            marked.extend(origins);
-            replies += 1;
-            assert!(replies <= 40, "the replay never finishes");
-        }
-        assert!(replies > 1, "the replay was split");
-        assert!(marked
-            .iter()
-            .all(|(_, origin)| *origin == Some(TurnOrigin::Other)));
-        let mut marked: Vec<_> = marked.into_iter().map(|(id, _)| id).collect();
-        let mut expected: Vec<_> = unmarked.into_iter().map(|(id, _)| id).collect();
-        marked.sort();
-        expected.sort();
-        assert_eq!(marked, expected, "every step is marked exactly once");
-    }
-
-    /// Antigravity's side of the #645 review findings: beside 25 long new
-    /// replies the replay takes only the room they leave, and with a delivery
-    /// queued before every poll it carries on instead of restarting from the
-    /// floor, so all ten held steps are marked within two polls, each reply
-    /// under the federation proxy cap.
-    #[test]
-    fn an_origin_replay_keeps_its_progress_and_the_reply_under_the_cap() {
-        use super::super::tests::{resent_origins, wire_len};
-        use crate::terminal::TurnOrigin;
-        /// Appends a done user step and its reply; returns when it was made.
-        fn turn(steps: &mut Vec<DecodedStep>, text: &str, reply: String) -> u64 {
-            let idx = steps.len() as u32;
-            let created_ms = 10_000 + u64::from(idx) * 1000;
-            steps.push(DecodedStep {
-                idx,
-                status: STATUS_DONE,
-                step_id: format!("u{idx}"),
-                created_ms,
-                completed_ms: Some(created_ms),
-                payload: StepPayload::User { text: text.into() },
-            });
-            steps.push(DecodedStep {
-                idx: idx + 1,
-                status: STATUS_DONE,
-                step_id: format!("p{idx}"),
-                created_ms: created_ms + 10,
-                completed_ms: Some(created_ms + 10),
-                payload: StepPayload::Planner {
-                    thinking: String::new(),
-                    reply,
-                    has_tool_calls: false,
-                },
-            });
-            created_ms
-        }
-        let mut steps = Vec::new();
-        let mut delivered = Vec::new();
-        let mut questions = Vec::new();
-        for n in 0..10 {
-            let question = format!("guest: question {n:02} {}", "x".repeat(28 * 1024));
-            let created_ms = turn(&mut steps, &question, "answer".into());
-            delivered.push(BrokeredPrompt::new(
-                &question,
-                created_ms - 100,
-                TurnOrigin::Other,
-            ));
-            questions.push(question);
-        }
-        let held = page_steps("s1", &steps, &PageRequest::default(), 40).unwrap();
-        assert_eq!(held.before, None);
-        for n in 0..25 {
-            turn(
-                &mut steps,
-                &format!("owner: follow-up {n:02}"),
-                "y".repeat(32 * 1024),
-            );
-        }
-
-        let mut after = held.after.clone();
-        let mut marked = std::collections::HashSet::new();
-        for poll in 0..2 {
-            let queued = format!("guest: queued {poll}");
-            let created_ms = turn(&mut steps, &queued, "ok".into());
-            delivered.push(BrokeredPrompt::new(
-                &queued,
-                created_ms - 100,
-                TurnOrigin::Other,
-            ));
-            let page = page_steps(
-                "s1",
-                &steps,
-                &PageRequest {
-                    after: Some(after.clone()),
-                    brokered_prompts: delivered.clone(),
-                    ..Default::default()
-                },
-                40,
-            )
-            .unwrap();
-            let bytes = wire_len(&page);
-            assert!(
-                bytes <= crate::api::FEDERATION_MAX_RESPONSE_BYTES,
-                "poll {poll} made a {bytes}-byte reply"
-            );
-            assert_ne!(page.after, after, "the cursor advances");
-            after = page.after.clone();
-            marked.extend(
-                resent_origins(&page)
-                    .into_iter()
-                    .filter(|(_, origin)| *origin == Some(TurnOrigin::Other))
-                    .map(|(text, _)| text),
-            );
-        }
-        for (n, question) in questions.iter().enumerate() {
-            assert!(marked.contains(question), "held step {n} is still unmarked");
-        }
-    }
-
-    /// #650 review (P1): a held 320 KiB prompt is owed its mark on the poll
-    /// where the planner step after it settles in place with a 655 KiB reply.
-    /// No step index moves, but the reply goes only once: the prompt waits in
-    /// the cursor and goes on the next poll instead of being dropped.
-    #[test]
-    fn a_reply_settling_in_place_leaves_an_owed_mark_for_the_next_poll() {
-        use super::super::tests::{resent_origins, wire_len};
-        use crate::terminal::TurnOrigin;
-        let prompt = format!("guest: question {}", "x".repeat(320 * 1024));
-        let mut steps = vec![
+        let steps = vec![
             DecodedStep {
                 idx: 0,
                 status: STATUS_DONE,
                 step_id: "u0".into(),
-                created_ms: 10_000,
-                completed_ms: Some(10_000),
+                created_ms: 1000,
+                completed_ms: Some(1000),
                 payload: StepPayload::User {
-                    text: prompt.clone(),
+                    text: "continue".into(),
                 },
             },
             DecodedStep {
                 idx: 1,
-                status: STATUS_GENERATING,
+                status: STATUS_DONE,
                 step_id: "p1".into(),
-                created_ms: 10_010,
-                completed_ms: None,
+                created_ms: 1100,
+                completed_ms: Some(1100),
                 payload: StepPayload::Planner {
                     thinking: String::new(),
-                    reply: String::new(),
+                    reply: "on it".into(),
                     has_tool_calls: false,
                 },
             },
         ];
-        let held = page_steps("s1", &steps, &PageRequest::default(), 20).unwrap();
-        steps[1].status = STATUS_DONE;
-        steps[1].completed_ms = Some(10_020);
-        steps[1].payload = StepPayload::Planner {
-            thinking: String::new(),
-            reply: "y".repeat(655 * 1024),
-            has_tool_calls: false,
-        };
-        let delivered = vec![BrokeredPrompt::new(&prompt, 9_900, TurnOrigin::Other)];
-        let poll = |after: &str| {
-            let page = page_steps(
-                "s1",
-                &steps,
-                &PageRequest {
-                    after: Some(after.to_owned()),
-                    brokered_prompts: delivered.clone(),
-                    ..Default::default()
-                },
-                20,
-            )
-            .unwrap();
-            let bytes = wire_len(&page);
-            assert!(
-                bytes <= crate::api::FEDERATION_MAX_RESPONSE_BYTES,
-                "a {bytes}-byte reply"
-            );
-            page
-        };
-        let settled = poll(&held.after);
-        assert!(
-            settled.entries.iter().any(|entry| entry.id() == "p1:reply"),
-            "the settled reply goes"
-        );
-        assert!(
-            resent_origins(&settled).is_empty(),
-            "the prompt waits beside it"
-        );
-        let next = poll(&settled.after);
-        assert_eq!(resent_origins(&next), [(prompt, Some(TurnOrigin::Other))]);
-    }
-
-    /// #651: a long new guest turn on every poll, its prompt the newest of
-    /// the 200 retention keeps, so the prompts change on every poll and on
-    /// the second retention forgets u0's. The replay's active leg keeps its
-    /// end, so u0's cleared mark still goes within the bound [`Replay`]
-    /// states: `2·U` polls, `U` the user steps held when it became owed.
-    #[test]
-    fn an_origin_replay_under_constant_churn_comes_round_within_its_bound() {
-        use super::super::tests::{resent_origins, wire_len};
-        use super::super::BROKERED_PROMPT_LIMIT;
-        use crate::terminal::TurnOrigin;
-        /// Appends a done guest step and its reply; returns its prompt.
-        fn turn(steps: &mut Vec<DecodedStep>, name: &str) -> BrokeredPrompt {
-            let idx = steps.len() as u32;
-            let created_ms = 100_000 + u64::from(idx) * 1000;
-            let text = format!("guest: {name} {}", "x".repeat(320 * 1024));
-            let prompt = BrokeredPrompt::new(&text, created_ms - 100, TurnOrigin::Other);
-            steps.push(DecodedStep {
-                idx,
-                status: STATUS_DONE,
-                step_id: format!("u{idx}"),
-                created_ms,
-                completed_ms: Some(created_ms),
-                payload: StepPayload::User { text },
-            });
-            steps.push(DecodedStep {
-                idx: idx + 1,
-                status: STATUS_DONE,
-                step_id: format!("p{idx}"),
-                created_ms: created_ms + 10,
-                completed_ms: Some(created_ms + 10),
-                payload: StepPayload::Planner {
-                    thinking: String::new(),
-                    reply: "ok".into(),
-                    has_tool_calls: false,
-                },
-            });
-            prompt
-        }
-        let mut steps = Vec::new();
-        let mut retained: Vec<_> = (0..6)
-            .map(|n| turn(&mut steps, &format!("held {n}")))
-            .collect();
-        let u0 = match &steps[0].payload {
-            StepPayload::User { text } => text.clone(),
-            _ => unreachable!(),
-        };
-        // Prompts of turns this session never showed, delivered between u0
-        // and u1: the log is one short of what retention keeps.
-        let others = BROKERED_PROMPT_LIMIT - 1 - retained.len();
-        retained.splice(
-            1..1,
-            (0..others as u64).map(|n| {
-                BrokeredPrompt::new(
-                    &format!("guest: elsewhere {n}"),
-                    100_001 + n,
-                    TurnOrigin::Other,
-                )
-            }),
-        );
-        let request = |after: Option<String>, retained: &[BrokeredPrompt]| PageRequest {
-            after,
-            brokered_prompts: retained.to_vec(),
+        let marked = PageRequest {
+            brokered_prompts: vec![BrokeredPrompt::new("continue", 900, TurnOrigin::Other)],
             ..Default::default()
         };
-        let held = page_steps("s1", &steps, &request(None, &retained), 40).unwrap();
-        assert_eq!(held.before, None);
-        assert!(held.entries.iter().all(|entry| match entry {
-            TranscriptEntry::User { origin, .. } => *origin == Some(TurnOrigin::Other),
-            _ => true,
-        }));
-
-        let mut after = held.after;
-        let mut owed = None;
-        for poll in 1..=20 {
-            retained.push(turn(&mut steps, &format!("new {poll}")));
-            if retained.len() > BROKERED_PROMPT_LIMIT {
-                retained.remove(0);
-                // u0's prompt goes: its mark is owed from this poll on, with
-                // the user steps held now (the new turns delivered so far).
-                let users = steps.len() / 2 - 1;
-                owed.get_or_insert((poll, 2 * users));
-            }
-            let page =
-                page_steps("s1", &steps, &request(Some(after.clone()), &retained), 40).unwrap();
-            let bytes = wire_len(&page);
-            assert!(
-                bytes <= crate::api::FEDERATION_MAX_RESPONSE_BYTES,
-                "poll {poll} made a {bytes}-byte reply"
-            );
-            assert_ne!(page.after, after, "the cursor advances");
-            after = page.after.clone();
-            if resent_origins(&page).contains(&(u0.clone(), None)) {
-                let (since, bound) = owed.expect("u0's mark is owed once retention forgot it");
-                assert!(
-                    poll - since < bound,
-                    "u0 went {} polls after it was owed",
-                    poll - since
-                );
-                return;
-            }
-        }
-        panic!("u0's cleared mark never went (owed since {owed:?})");
-    }
-
-    /// #652 review (P1): a held 920 KiB pasted log is owed its mark on the
-    /// poll where a 48 KiB `ask_question` comes up. Beside the ask the log
-    /// does not fit that reply, but it fits one once the ask clears, so it
-    /// waits in the cursor and goes on a later poll instead of being passed
-    /// over for good.
-    #[test]
-    fn a_pending_ask_leaves_an_owed_mark_for_a_later_poll() {
-        use super::super::tests::{resent_origins, wire_len};
-        use crate::terminal::TurnOrigin;
-        let prompt = format!("guest: pasted log {}", "x".repeat(920 * 1024));
-        let mut steps = vec![
-            DecodedStep {
-                idx: 0,
-                status: STATUS_DONE,
-                step_id: "u0".into(),
-                created_ms: 10_000,
-                completed_ms: Some(10_000),
-                payload: StepPayload::User {
-                    text: prompt.clone(),
-                },
-            },
-            DecodedStep {
-                idx: 1,
-                status: STATUS_DONE,
-                step_id: "p1".into(),
-                created_ms: 10_010,
-                completed_ms: Some(10_020),
-                payload: StepPayload::Planner {
-                    thinking: String::new(),
-                    reply: "Which part of the log?".into(),
-                    has_tool_calls: true,
-                },
-            },
-        ];
-        let held = page_steps("s1", &steps, &PageRequest::default(), 20).unwrap();
-        steps.push(DecodedStep {
-            idx: 2,
-            status: STATUS_WAITING,
-            step_id: "g2".into(),
-            created_ms: 10_030,
-            completed_ms: None,
-            payload: StepPayload::Tool {
-                call_id: "c1".into(),
-                tool: "ask_question".into(),
-                args_json: Some(serde_json::json!({
-                    "questions": [{
-                        "question": "y".repeat(48 * 1024),
-                        "is_multi_select": false,
-                        "options": ["The errors", "All of it"]
-                    }]
-                })),
-                kv_args: Vec::new(),
-                ui_verb: None,
-                error_message: None,
-                ask_answer: None,
-                spawned_subagent_id: None,
-            },
-        });
-        let delivered = vec![BrokeredPrompt::new(&prompt, 9_900, TurnOrigin::Other)];
-        let poll = |steps: &[DecodedStep], after: &str| {
-            let page = page_steps(
-                "s1",
-                steps,
-                &PageRequest {
-                    after: Some(after.to_owned()),
-                    brokered_prompts: delivered.clone(),
-                    ..Default::default()
-                },
-                20,
-            )
+        let first = page_steps("s1", &steps, &marked, 20).unwrap();
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&first.after)
             .unwrap();
-            let bytes = wire_len(&page);
-            assert!(
-                bytes <= crate::api::FEDERATION_MAX_RESPONSE_BYTES,
-                "a {bytes}-byte reply"
-            );
-            page
-        };
-        let asking = poll(&steps, &held.after);
-        assert!(asking.pending_ask.is_some(), "the ask is pending");
-        assert!(
-            resent_origins(&asking).is_empty(),
-            "the log waits beside the ask"
-        );
+        let mut legacy: serde_json::Map<String, Value> = serde_json::from_slice(&raw).unwrap();
+        legacy.remove("held");
+        legacy.insert("replay".into(), 0.into());
+        legacy.insert("replay_end".into(), 2.into());
+        legacy.insert("revisit".into(), 1.into());
+        let legacy = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&legacy).unwrap());
 
-        steps[2].status = STATUS_CANCELED;
-        steps[2].completed_ms = Some(10_040);
-        let mut after = asking.after;
-        for _ in 0..2 {
-            let page = poll(&steps, &after);
-            assert!(page.pending_ask.is_none(), "the ask cleared");
-            let resent = resent_origins(&page);
-            if !resent.is_empty() {
-                assert_eq!(resent, [(prompt, Some(TurnOrigin::Other))]);
-                return;
-            }
-            after = page.after;
-        }
-        panic!("the log's mark never went once the ask cleared");
+        let next = page_steps(
+            "s1",
+            &steps,
+            &PageRequest {
+                after: Some(legacy),
+                ..marked.clone()
+            },
+            20,
+        )
+        .unwrap();
+        assert!(next.entries.is_empty());
+        assert_eq!(
+            next.origin_updates,
+            [TranscriptOriginUpdate {
+                id: "u0".into(),
+                origin: Some(TurnOrigin::Other),
+            }]
+        );
+        let settled = page_steps(
+            "s1",
+            &steps,
+            &PageRequest {
+                after: Some(next.after),
+                ..marked
+            },
+            20,
+        )
+        .unwrap();
+        assert!(settled.origin_updates.is_empty());
     }
 }
