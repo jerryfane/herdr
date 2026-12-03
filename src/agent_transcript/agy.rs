@@ -6546,12 +6546,16 @@ mod tests {
         use crate::terminal::TurnOrigin;
         let steps = two_user_steps();
         let first = page_steps("s1", &steps, &PageRequest::default(), 20).unwrap();
-        // Each update takes 100 bytes and the model 50: room for both
-        // updates without the model, for one with it.
+        // The model takes as much room as one update: room for both updates
+        // without the model, for one with it.
+        let update = crate::agent_transcript::json_len(&TranscriptOriginUpdate {
+            id: "s0".into(),
+            origin: Some(TurnOrigin::Mine),
+        }) + 1;
         let limit = crate::agent_transcript::ReplyLimit {
-            max_bytes: 200,
-            measure: std::sync::Arc::new(|page: &Page| {
-                100 * page.origin_updates.len() + if page.model.is_some() { 50 } else { 0 }
+            max_bytes: 2 * update,
+            measure: std::sync::Arc::new(move |page: &Page| {
+                update * (page.origin_updates.len() + usize::from(page.model.is_some()))
             }),
         };
         let request = PageRequest {
