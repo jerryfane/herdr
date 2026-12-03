@@ -22,10 +22,10 @@ region = "bottom_non_empty_lines(5)"
 kind = "unknown"
 any = [
   # Enter-first key-hint footer (same line with ·/•/|///,/or/2+ spaces, or adjacent
-  # split row). Optional prefix is restricted to real key-hint delimiters (·/•/|),
-  # rejecting prose clauses like "When prompted, press Return to continue or Esc to cancel".
-  { regex = ['(?im)^ *(?:[^❯>›\x{2800}-\x{28FF}\s][^;.,\n]*?[·•|] *)?(?:press +)?(?:enter|return|↵|⏎)(?: +to +[a-z]+(?: +[a-z]+){0,2}| *[=:] *[a-z]+(?: +[a-z]+){0,2}| +(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle)(?: +[a-z]+){0,2})(?: *[·•|/,] *[^·•|/;,.\n]{1,32})*(?: *(?:[·•|/,]| +or +|  +) *| *\r?\n *)esc(?:ape)?(?: +to +cancel| *[=:] *cancel| +cancel)(?: *$| *[·•|/,] *\S)'] },
-  # Esc-first same-line key-hint footer (e.g. "Esc to cancel · Enter to confirm",
-  # "Esc to cancel or Enter to confirm", "Esc to cancel, Enter to confirm, Tab to inspect").
-  { line_regex = ['(?i)^ *(?:[^❯>›\x{2800}-\x{28FF}\s][^;.,\n]*?[·•|] *)?esc(?:ape)?(?: +to +cancel| *[=:] *cancel| +cancel)(?: *[·•|/,] *[^·•|/;,.\n]{1,32})* *(?:[·•|/,]| +or +|  +) *(?:press +)?(?:enter|return|↵|⏎)(?: +to +[a-z]+(?: +[a-z]+){0,2}| *[=:] *[a-z]+(?: +[a-z]+){0,2}| +(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle)(?: +[a-z]+){0,2})(?: *$| *[·•|/,] *\S)'] },
+  # split row). Leading hints before , or / must start with a key glyph/name so prose
+  # clauses ("When prompted, press Return ...") and comma-separated middle prose
+  # ("Press Enter to continue, but if you change your mind, Esc to cancel") are rejected.
+  { regex = ['(?im)^ *(?:(?:[^❯>›\x{2800}-\x{28FF}\s][^;.,\n]*?[·•|]|(?:[↑↓←→▲▼↕↔?]|(?:tab|space|shift|ctrl|alt|meta|[a-z0-9]/[a-z0-9])\b)[^;.,\n]*?[·•|/,]) *)?(?:press +)?(?:enter|return|↵|⏎)(?: +to +[a-z]+(?: +[a-z]+){0,2}| *[=:] *[a-z]+(?: +[a-z]+){0,2}| +(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle)(?: +[a-z]+){0,2})(?: *[·•|] *[^·•|;.,\n]{1,32})*(?: *(?:[·•|/,]| +or +|  +) *| *\r?\n *)esc(?:ape)?(?: +to +cancel| *[=:] *cancel| +cancel)(?: *$| *[·•|/,] *\S)'] },
+  # Esc-first same-line key-hint footer.
+  { line_regex = ['(?i)^ *(?:(?:[^❯>›\x{2800}-\x{28FF}\s][^;.,\n]*?[·•|]|(?:[↑↓←→▲▼↕↔?]|(?:tab|space|shift|ctrl|alt|meta|[a-z0-9]/[a-z0-9])\b)[^;.,\n]*?[·•|/,]) *)?esc(?:ape)?(?: +to +cancel| *[=:] *cancel| +cancel)(?: *[·•|] *[^·•|;.,\n]{1,32})* *(?:[·•|/,]| +or +|  +) *(?:press +)?(?:enter|return|↵|⏎)(?: +to +[a-z]+(?: +[a-z]+){0,2}| *[=:] *[a-z]+(?: +[a-z]+){0,2}| +(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle)(?: +[a-z]+){0,2})(?: *$| *[·•|/,] *\S)'] },
 ]

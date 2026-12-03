@@ -371,6 +371,11 @@ pub struct TerminalState {
     /// the author of composer text. Durable because the fact is only observable
     /// at the moment the watch is discarded.
     pub(crate) prompt_claim_retired: bool,
+    /// Attempt id of the just-completed `AgentPrompt` whose draft was observed
+    /// and submitted before its turn retired the watch. Allows a post-completion
+    /// poll of a stably empty composer to still recognize the clear without
+    /// attributing any subsequent typed text (#31).
+    pub(crate) last_confirmed_submit_attempt_id: Option<String>,
     pub last_agent_state_change_seq: Option<u64>,
     /// Wall-clock ms when the agent's CURRENT status began — set at each transition to
     /// a DIFFERENT state. None until the first detected transition. NOT persisted, so it
@@ -500,6 +505,7 @@ impl TerminalState {
             prompt_submit_abandoned: None,
             displaced_submit_unknown: false,
             prompt_claim_retired: false,
+            last_confirmed_submit_attempt_id: None,
             last_agent_state_change_seq: None,
             agent_status_since_unix_ms: None,
             turn: 0,
@@ -593,6 +599,7 @@ impl TerminalState {
         baseline_content_seq: u64,
         force_new_attempt: bool,
     ) -> String {
+        self.last_confirmed_submit_attempt_id = None;
         if !force_new_attempt
             && self
                 .composer_write
@@ -687,6 +694,16 @@ impl TerminalState {
         // it is converted into a durable one right here.
         if let Some(watch) = self.prompt_submit_abandoned.take() {
             if watch.submitted.load(std::sync::atomic::Ordering::SeqCst) {
+                if watch
+                    .draft_observed
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    self.last_confirmed_submit_attempt_id = self
+                        .composer_write
+                        .as_ref()
+                        .filter(|write| write.source == super::ComposerInputSource::AgentPrompt)
+                        .map(|write| write.attempt_id.clone());
+                }
                 self.prompt_claim_retired = true;
             }
         }

@@ -3862,11 +3862,7 @@ impl PaneRuntime {
     }
 
     pub(crate) fn composer_frame(&self) -> (TerminalComposerFrame, u64) {
-        let before = self.detection_content_seq.load(Ordering::Acquire);
-        let mut frame = self.terminal.composer_frame();
-        let after = self.detection_content_seq.load(Ordering::Acquire);
-        frame.frame_stable &= before == after;
-        (frame, after)
+        Self::sample_composer_frame(&self.terminal, &self.detection_content_seq)
     }
 
     pub(crate) fn composer_frame_sampler(
@@ -3874,13 +3870,18 @@ impl PaneRuntime {
     ) -> Box<dyn Fn() -> (TerminalComposerFrame, u64) + Send + Sync> {
         let terminal = Arc::clone(&self.terminal);
         let detection_content_seq = Arc::clone(&self.detection_content_seq);
-        Box::new(move || {
-            let before = detection_content_seq.load(Ordering::Acquire);
-            let mut frame = terminal.composer_frame();
-            let after = detection_content_seq.load(Ordering::Acquire);
-            frame.frame_stable &= before == after;
-            (frame, after)
-        })
+        Box::new(move || Self::sample_composer_frame(&terminal, &detection_content_seq))
+    }
+
+    fn sample_composer_frame(
+        terminal: &PaneTerminal,
+        detection_content_seq: &AtomicU64,
+    ) -> (TerminalComposerFrame, u64) {
+        let before = detection_content_seq.load(Ordering::Acquire);
+        let mut frame = terminal.composer_frame();
+        let after = detection_content_seq.load(Ordering::Acquire);
+        frame.frame_stable &= before == after;
+        (frame, after)
     }
 
     pub(crate) fn detection_content_seq(&self) -> u64 {

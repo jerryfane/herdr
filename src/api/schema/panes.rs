@@ -868,6 +868,17 @@ pub struct ComposerEvidence {
     pub frame_stable: bool,
 }
 
+impl ComposerEvidence {
+    /// Visual eligibility for an empty composer clear: the frame is stable, the
+    /// composer region is empty, and neither cursor nor style signals conflict.
+    pub(crate) fn is_stable_empty(&self) -> bool {
+        self.frame_stable
+            && self.region == ComposerRegionEvidence::Empty
+            && self.cursor != ComposerCursorEvidence::Conflict
+            && self.style != ComposerStyleEvidence::Conflict
+    }
+}
+
 impl Default for ComposerEvidence {
     fn default() -> Self {
         Self {

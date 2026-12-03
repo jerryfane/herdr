@@ -3658,6 +3658,58 @@ mod tests {
             "defer-window draft + post-Enter empty composer must report ComposerState::Empty: {:?}",
             post_ack.composer
         );
+
+        // Even if the turn completes before the first post-ack poll (retiring
+        // the prompt claim), a stably empty composer preserves attempt-bound
+        // Empty evidence so wait.rs still recognizes the clear.
+        let now = std::time::Instant::now();
+        app.handle_internal_event(crate::events::AppEvent::StateChanged {
+            pane_id,
+            agent: Some(Agent::Claude),
+            state: AgentState::Working,
+            visible_blocker: false,
+            visible_working: true,
+            process_exited: false,
+            observed_at: now,
+            runtime_epoch: None,
+        });
+        app.handle_internal_event(crate::events::AppEvent::StateChanged {
+            pane_id,
+            agent: Some(Agent::Claude),
+            state: AgentState::Idle,
+            visible_blocker: false,
+            visible_working: false,
+            process_exited: false,
+            observed_at: now + Duration::from_millis(50),
+            runtime_epoch: None,
+        });
+        let post_complete = app.agent_info(0, pane_id).expect("post-complete info");
+        assert_eq!(
+            post_complete.composer.attempt_id, receipt.composer.attempt_id,
+            "completed turn with empty composer must keep confirmed attempt_id: {:?}",
+            post_complete.composer
+        );
+        assert_eq!(
+            post_complete.composer.state,
+            crate::api::schema::ComposerState::Empty,
+            "completed turn with empty composer must still report ComposerState::Empty: {:?}",
+            post_complete.composer
+        );
+
+        // Once new text appears in the composer after retirement (#31), it must
+        // NOT be attributed to the retired prompt.
+        app.state
+            .runtime_for_pane_in_workspace(&app.terminal_runtimes, 0, pane_id)
+            .expect("runtime present")
+            .test_process_pty_bytes(draft_box.as_bytes());
+        let after_new_text = app.agent_info(0, pane_id).expect("after new text info");
+        assert_eq!(
+            after_new_text.composer.state,
+            crate::api::schema::ComposerState::Unknown,
+            "post-completion text must remain Unknown (#31): {:?}",
+            after_new_text.composer
+        );
+        assert_eq!(after_new_text.composer.attempt_id, None);
     }
 
     #[tokio::test]

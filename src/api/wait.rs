@@ -512,13 +512,7 @@ fn observe_prompt_effect(
         if composer_matches {
             composer_observed = true;
         }
-        let stable_empty_region = current.composer.evidence.frame_stable
-            && current.composer.evidence.region
-                == crate::api::schema::ComposerRegionEvidence::Empty
-            && current.composer.evidence.cursor
-                != crate::api::schema::ComposerCursorEvidence::Conflict
-            && current.composer.evidence.style
-                != crate::api::schema::ComposerStyleEvidence::Conflict;
+        let stable_empty_region = current.composer.evidence.is_stable_empty();
         if same_attempt
             && stable_empty_region
             && !prompted_submit_abandoned

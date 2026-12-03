@@ -1184,6 +1184,7 @@ fn shared_enter_escape_footer_rejects_prose_and_working_footers() {
         "README: enter the project path; press Esc to cancel the installer.\n",
         "When prompted, press Return to continue or Esc to cancel\n",
         "When prompted, press Return to continue or Esc to cancel.\n",
+        "Press Enter to continue, but if you change your mind, Esc to cancel\n",
         "Press Enter to continue\nEsc to cancel the installer.\n",
     ] {
         let result = explain(Agent::Antigravity, prose);
@@ -1209,6 +1210,9 @@ fn shared_enter_escape_footer_matches_key_aliases_multiword_and_split_footers() 
         "Apply this change?\nEnter to confirm / Esc to cancel / Tab to inspect\n",
         "Apply this change?\nEsc to cancel, Enter to confirm, Tab to inspect\n",
         "Apply this change?\n↑/↓ Navigate between options · Enter to confirm · Esc to cancel\n",
+        "Apply this change?\n↑/↓ Navigate between options / Enter to confirm / Esc to cancel\n",
+        "Apply this change?\n↑/↓ Navigate between options, Enter to confirm, Esc to cancel\n",
+        "Apply this change?\n↑/↓ Navigate between options / Esc to cancel / Enter to confirm\n",
         "Apply this change?\nPress Enter to confirm or Esc to cancel\n",
         "Apply this change?\nEsc to cancel or Enter to confirm\n",
         "Apply this change?\nEsc to cancel · Enter to confirm\n",
