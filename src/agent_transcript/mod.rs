@@ -68,9 +68,10 @@ pub(crate) const ORIGIN_REPLAY_BYTE_BUDGET: usize = 256 * 1024;
 /// federation proxy (`proxy_federated_response` in src/api/server.rs) refuses
 /// a reply over [`crate::api::FEDERATION_MAX_RESPONSE_BYTES`] (1 MiB), and its
 /// client, seeing `delivery_unknown`, polls the same cursor again; so the
-/// replay takes only the room the rest of the reply leaves under this. It
-/// keeps 64 KiB aside for what the readers do not count: the JSON-RPC envelope,
-/// the agent and pane ids, field names and the cursor's replay fields.
+/// replay takes only the room the rest of the page leaves under this (the
+/// page's JSON as [`Page`] serializes it, the reply's projection of it). It
+/// keeps 64 KiB aside for what the page does not hold: the JSON-RPC envelope,
+/// the agent and pane ids, and the replay fields the cursor grows by.
 pub(crate) const ORIGIN_REPLAY_REPLY_BUDGET: usize =
     crate::api::FEDERATION_MAX_RESPONSE_BYTES - 64 * 1024;
 /// Session indexes kept warm; each is a few MB for a very long session.
@@ -102,7 +103,10 @@ pub(crate) struct PageRequest {
     pub(crate) relay_entries: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// One transcript page. It serializes as the `agent.transcript` reply carries
+/// it (`ResponseResult::AgentTranscript` without the agent and pane ids), so
+/// the origin replay sizes the reply by the page's own JSON.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub(crate) struct Page {
     pub(crate) session_id: String,
     pub(crate) entries: Vec<TranscriptEntry>,
@@ -110,14 +114,20 @@ pub(crate) struct Page {
     pub(crate) after: String,
     pub(crate) pending_ask: Option<PendingAsk>,
     pub(crate) working: Option<TranscriptWorking>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) model: Option<TranscriptModel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) plan: Option<Vec<TranscriptPlanItem>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) recap: Option<TranscriptRecap>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) subagents: Option<Vec<TranscriptSubagent>>,
     /// On an `after` page, the ids of the entries re-sent from before the
     /// cursor, in page order; `None` on newest and `before` pages.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) resent: Option<Vec<String>>,
     /// The page shows Inbox↔topic handovers as `relay` entries.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) relay_entries: bool,
 }
 
@@ -940,7 +950,6 @@ impl View<'_> {
                 .map(|entry| entry.id().to_owned())
                 .collect::<Vec<_>>()
         });
-        let advances = start < end;
         let mut marks = None;
         let start = match request.max_bytes {
             Some(max_bytes) if changed_since.is_none() => {
@@ -1022,13 +1031,7 @@ impl View<'_> {
                 prompts: brokered_prompts,
                 marks,
             };
-            let next = replay::resend(
-                &mut page,
-                owed,
-                served_floor.unwrap_or(0),
-                advances,
-                &mut held,
-            )?;
+            let next = replay::resend(&mut page, owed, served_floor.unwrap_or(0), &mut held)?;
             if next.is_some() {
                 page.after = cursor(next).encode(&page.session_id);
             }
