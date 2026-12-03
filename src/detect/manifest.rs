@@ -684,14 +684,11 @@ fn apply_input_evaluation(explain: &mut DetectionExplain, evaluation: InputEvalu
     explain.evaluated_input_rules = evaluation.evaluated_rules;
 }
 
-const SHARED_ENTER_ESCAPE_FOOTER_ID: &str = "shared_enter_escape_footer";
-const SHARED_ENTER_ESCAPE_FOOTER_PRIORITY: i32 = 100;
-const SHARED_ENTER_ESCAPE_FOOTER_REGION: &str = "bottom_non_empty_lines(5)";
-
 fn evaluate_input_rules(
     agent_manifest: Option<&LoadedManifest>,
     input: DetectionInput<'_>,
 ) -> InputEvaluation {
+    let shared = shared_input_manifest();
     let mut winner: Option<MatchedInputRule> = None;
     let mut evaluated_rules = Vec::new();
 
@@ -705,92 +702,19 @@ fn evaluate_input_rules(
             &mut evaluated_rules,
         );
     }
-    evaluate_shared_input_rules(input, &mut winner, &mut evaluated_rules);
-
-    InputEvaluation {
-        kind: winner.as_ref().map(|rule| rule.kind),
-        matched_rule: winner,
-        evaluated_rules,
-    }
-}
-
-fn evaluate_shared_input_rules(
-    input: DetectionInput<'_>,
-    winner: &mut Option<MatchedInputRule>,
-    evaluated_rules: &mut Vec<EvaluatedInputRule>,
-) {
-    let shared = shared_input_manifest();
     evaluate_input_rule_set(
         &shared.manifest.input_rules,
         &shared.compiled_input_rules,
         input,
         true,
-        winner,
-        evaluated_rules,
+        &mut winner,
+        &mut evaluated_rules,
     );
-    evaluate_shared_enter_escape_footer(input, winner, evaluated_rules);
-}
 
-fn evaluate_shared_enter_escape_footer(
-    input: DetectionInput<'_>,
-    winner: &mut Option<MatchedInputRule>,
-    evaluated_rules: &mut Vec<EvaluatedInputRule>,
-) {
-    let region_text = region(input, SHARED_ENTER_ESCAPE_FOOTER_REGION);
-    let matched = footer::matches_shared_enter_escape_footer(region_text);
-    evaluated_rules.push(EvaluatedInputRule {
-        id: SHARED_ENTER_ESCAPE_FOOTER_ID.to_string(),
-        priority: SHARED_ENTER_ESCAPE_FOOTER_PRIORITY,
-        region: SHARED_ENTER_ESCAPE_FOOTER_REGION.to_string(),
-        evidence: RuleEvidence {
-            contains: Vec::new(),
-            regex: Vec::new(),
-            line_regex: Vec::new(),
-            all_count: 0,
-            any_count: 0,
-            not_count: 0,
-            region_bytes: region_text.len(),
-            region_preview: bounded_preview(region_text),
-        },
-        kind: InputPromptKind::Unknown,
-        matched,
-        shared: true,
-    });
-    if matched {
-        record_input_rule_winner(
-            winner,
-            SHARED_ENTER_ESCAPE_FOOTER_ID,
-            SHARED_ENTER_ESCAPE_FOOTER_PRIORITY,
-            SHARED_ENTER_ESCAPE_FOOTER_REGION,
-            InputPromptKind::Unknown,
-            true,
-        );
-    }
-}
-
-fn record_input_rule_winner(
-    winner: &mut Option<MatchedInputRule>,
-    id: &str,
-    priority: i32,
-    region: &str,
-    kind: InputPromptKind,
-    shared: bool,
-) {
-    let should_replace = match winner {
-        None => true,
-        Some(previous) => {
-            priority > previous.priority
-                || (priority == previous.priority && previous.shared && !shared)
-        }
-    };
-    if should_replace {
-        *winner = Some(MatchedInputRule {
-            id: id.to_string(),
-            priority,
-            region: region.to_string(),
-            kind,
-            shared,
-        });
+    InputEvaluation {
+        kind: winner.as_ref().map(|rule| rule.kind),
+        matched_rule: winner,
+        evaluated_rules,
     }
 }
 
@@ -823,15 +747,24 @@ fn evaluate_input_rule_set(
             matched,
             shared,
         });
-        if matched {
-            record_input_rule_winner(
-                winner,
-                &rule.id,
-                rule.priority,
-                &rule.region,
-                rule.kind,
+        if !matched {
+            continue;
+        }
+        let should_replace = match winner {
+            None => true,
+            Some(previous) => {
+                rule.priority > previous.priority
+                    || (rule.priority == previous.priority && previous.shared && !shared)
+            }
+        };
+        if should_replace {
+            *winner = Some(MatchedInputRule {
+                id: rule.id.clone(),
+                priority: rule.priority,
+                region: rule.region.clone(),
+                kind: rule.kind,
                 shared,
-            );
+            });
         }
     }
 }
@@ -2043,8 +1976,6 @@ fn line_start_offset(content: &str, lines: &[&str], index: usize) -> usize {
         .sum::<usize>()
         .min(content.len())
 }
-
-mod footer;
 
 #[cfg(test)]
 mod tests;

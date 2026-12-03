@@ -15,6 +15,19 @@ region = "bottom_non_empty_lines(5)"
 kind = "select"
 contains = ["enter to select", "esc to cancel"]
 
-# `shared_enter_escape_footer` (priority 100, bottom_non_empty_lines(5), kind = "unknown")
-# is evaluated by the structured key-hint footer parser in `src/detect/manifest/footer.rs`
-# so key-hint grammar is defined once instead of duplicated across regex alternatives.
+[[input_rules]]
+id = "shared_enter_escape_footer"
+priority = 100
+region = "bottom_non_empty_lines(5)"
+kind = "unknown"
+any = [
+  # Same-line Enter + Esc key-hint footer (e.g. "Enter = accept · Esc to cancel",
+  # "Enter to confirm · Esc to cancel", "Press Enter to confirm or Esc to cancel",
+  # "↑/↓ Navigate · enter Confirm · esc to cancel"), rejecting prose sentences.
+  { line_regex = ['(?i)^[ \t]*(?:[^❯>›\x{2800}-\x{28FF}\s][^;\n]*?[·•|/,][ \t]*)?(?:press[ \t]+)?(?:enter|return|↵|⏎)(?:[ \t]+to[ \t]+[a-z]+|[ \t]*[=:][ \t]*[a-z]+|[ \t]+(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle))(?:[ \t]+all|[ \t]+answer|[ \t]+as[ \t]+default)?(?:[ \t]*[·•|][ \t]*[^·•|;.\n]{1,32})*[ \t]*(?:[·•|/,]|[ \t]+or[ \t]+|[ \t]{2,})[ \t]*esc(?:ape)?(?:[ \t]+to[ \t]+cancel|[ \t]*[=:][ \t]*cancel|[ \t]+cancel)(?:[ \t]*$|[ \t]*[·•|/,][ \t]*\S)'] },
+  { line_regex = ['(?i)^[ \t]*(?:[^❯>›\x{2800}-\x{28FF}\s][^;\n]*?[·•|/,][ \t]*)?esc(?:ape)?(?:[ \t]+to[ \t]+cancel|[ \t]*[=:][ \t]*cancel|[ \t]+cancel)(?:[ \t]*[·•|][ \t]*[^·•|;.\n]{1,32})*[ \t]*(?:[·•|/,]|[ \t]+or[ \t]+|[ \t]{2,})[ \t]*(?:press[ \t]+)?(?:enter|return|↵|⏎)(?:[ \t]+to[ \t]+[a-z]+|[ \t]*[=:][ \t]*[a-z]+|[ \t]+(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle))(?:[ \t]+all|[ \t]+answer|[ \t]+as[ \t]+default)?(?:[ \t]*$|[ \t]*[·•|/,][ \t]*\S)'] },
+  # Adjacent split-row key-hint footer (e.g. "Press Enter to continue\nEsc to cancel",
+  # "↑/↓ Navigate · enter Confirm\nEsc to cancel", "Enter Confirm\nEsc to cancel")
+  # with no intervening prompt box or unrelated rows.
+  { regex = ['(?im)^[ \t]*(?:[^❯>›\x{2800}-\x{28FF}\s][^;\n]*?[·•|][ \t]*)?(?:press[ \t]+)?(?:enter|return|↵|⏎)(?:[ \t]+to[ \t]+[a-z]+|[ \t]*[=:][ \t]*[a-z]+|[ \t]+(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle))(?:[ \t]+all|[ \t]+answer|[ \t]+as[ \t]+default)?(?:[ \t]*[·•|][ \t]*[^·•|;.\n]{1,32})*[ \t]*\r?\n[ \t]*esc(?:ape)?(?:[ \t]+to[ \t]+cancel|[ \t]*[=:][ \t]*cancel|[ \t]+cancel)(?:[ \t]*$|[ \t]*[·•|/,][ \t]*\S)'] },
+]
