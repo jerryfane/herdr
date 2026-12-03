@@ -235,8 +235,12 @@ fn transcript_response(
 ) -> String {
     // An `after` page admits the origin updates its reply has room for: a
     // federated owner reads this reply through a proxy that takes at most
-    // `FEDERATION_MAX_RESPONSE_BYTES`, its newline included.
-    let reply = params.after.is_some().then(|| {
+    // `FEDERATION_MAX_RESPONSE_BYTES`, its newline included. A guest's reply
+    // never passes that proxy: only the guest gate sets `guest`, and it asks
+    // this app directly and writes the projected reply to the guest link,
+    // which frames a reply of any length. Sizing the owner's reply there
+    // would count private fields the projection drops.
+    let reply = (params.after.is_some() && !params.guest).then(|| {
         let id = id.clone();
         let agent = source.agent.clone();
         let pane_id = source.pane_id.clone();
@@ -504,6 +508,74 @@ mod tests {
             sent,
             count - held_users,
             "every entry before the newest page"
+        );
+    }
+
+    /// A guest's reply goes to the guest link, never through a federation
+    /// proxy, and the guest gate strips private plan blockers from it: a
+    /// guest `after` reply admits its owed origin updates though the owner's
+    /// reply, blockers included, is past `FEDERATION_MAX_RESPONSE_BYTES`.
+    #[test]
+    fn a_guest_after_reply_is_not_held_to_the_owners_federation_room() {
+        use crate::agent_transcript::tests::call;
+
+        let mut session = Fixture::new("api-guest-origin-room");
+        for n in 0..3 {
+            session.user(&format!("turn {n}"));
+            session.assistant(vec![text("ok")], "stop");
+        }
+        session.assistant(vec![call("tasks", "todo", None, json!({}))], "toolUse");
+        session.result(
+            "tasks",
+            "todo",
+            false,
+            json!({"phases": [{"name": "Ship", "tasks": [{
+                "content": "Review",
+                "status": "blocked",
+                "blocker": "x".repeat(FEDERATION_MAX_RESPONSE_BYTES),
+            }]}]}),
+        );
+        session.user("next");
+        session.assistant(vec![text("ok")], "stop");
+        let source = TranscriptSource {
+            kind: TranscriptKind::Omp {
+                path: session.path.clone(),
+            },
+            agent: "omp".into(),
+            pane_id: "w1:p1".into(),
+            brokered_prompts: Vec::new(),
+        };
+        // The newest turn only: the client holds the three turns before it
+        // too (`held_from`), whose origins are unknown to it.
+        let newest: Value = serde_json::from_str(&transcript_response(
+            "t".into(),
+            &source,
+            serde_json::from_value(json!({"target": "omp", "limit": 1})).unwrap(),
+        ))
+        .unwrap();
+        let after = newest["result"]["after"].as_str().unwrap();
+        let poll = |guest: bool| {
+            let params = AgentTranscriptParams {
+                after: Some(after.to_owned()),
+                held_from: Some(String::new()),
+                guest,
+                ..serde_json::from_value(json!({"target": "omp"})).unwrap()
+            };
+            let line = transcript_response("t".into(), &source, params);
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+
+        let owner = poll(false);
+        assert!(
+            owner["result"]["origin_updates"].is_null(),
+            "the owner's reply has no room left"
+        );
+        let guest = poll(true);
+        assert_eq!(
+            guest["result"]["origin_updates"].as_array().map(Vec::len),
+            Some(3),
+            "{}",
+            guest["result"]["origin_updates"]
         );
     }
 
