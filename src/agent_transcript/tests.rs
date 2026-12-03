@@ -3834,12 +3834,13 @@ fn origin_updates_past_the_cap_go_on_the_next_poll() {
         "{:?}",
         third.origin_updates
     );
-    let mut sent: Vec<_> = [origin_updates(&first), origin_updates(&second)].concat();
+    let sent = [origin_updates(&first), origin_updates(&second)].concat();
     assert!(sent.iter().all(|(_, origin)| origin.is_none()));
     let len = sent.len();
-    sent.sort();
-    sent.dedup();
-    assert_eq!(sent.len(), len, "each entry once");
+    let mut ids: Vec<_> = sent.into_iter().map(|(id, _)| id).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), len, "each entry once");
     assert_eq!(len, count - 1, "every entry before the newest page");
 }
 

@@ -21,8 +21,8 @@ use super::session::SessionSnapshot;
 use super::tabs::TabInfo;
 use super::topics::{AgentTopicInfo, AgentTopicSendMode, AgentTopicSuggestionInfo};
 use super::transcript::{
-    AskFormAnswer, PendingAsk, TranscriptEntry, TranscriptModel, TranscriptPlanItem,
-    TranscriptRecap, TranscriptSubagent, TranscriptWorking,
+    AskFormAnswer, PendingAsk, TranscriptEntry, TranscriptModel, TranscriptOriginUpdate,
+    TranscriptPlanItem, TranscriptRecap, TranscriptSubagent, TranscriptWorking,
 };
 use super::update::{
     UpdateAttempt, UpdateLatestBuild, UpdateMode, UpdateModeReason, UpdateRunningBuild,

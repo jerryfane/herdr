@@ -378,17 +378,17 @@ mod tests {
                 users: users.clone(),
             };
             let random_marks = |rng: &mut Rng| -> Vec<(u32, TurnOrigin)> {
-                users
-                    .iter()
-                    .filter(|_| rng.below(2) == 0)
-                    .map(|&record| {
+                let mut marks = Vec::new();
+                for &record in &users {
+                    if rng.below(2) == 0 {
                         let origin = match rng.below(2) {
                             0 => TurnOrigin::Mine,
                             _ => TurnOrigin::Other,
                         };
-                        (record, origin)
-                    })
-                    .collect()
+                        marks.push((record, origin));
+                    }
+                }
+                marks
             };
             // The client read the newest page from `floor`, unmarked.
             let floor = rng.below(len as u64) as u32;
