@@ -6,8 +6,9 @@
 //! prompt and its turn loses the mark (#641 fails closed: no mark). An `after`
 //! cursor carries the origins its client holds ([`HeldOrigins`]); each poll
 //! sends the held entries whose origin differs now, at most
-//! [`ORIGIN_UPDATE_LIMIT`] of them, and the cursor keeps the rest owed for the
-//! next poll.
+//! [`ORIGIN_UPDATE_LIMIT`] of them and only as many as the reply has room for
+//! after its entries ([`super::ReplyLimit`]), and the cursor keeps the rest
+//! owed for the next poll.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -15,7 +16,7 @@ use std::fmt::Write as _;
 use crate::api::schema::TranscriptOriginUpdate;
 use crate::terminal::TurnOrigin;
 
-use super::{MarkedTurn, TranscriptError, ORIGIN_UPDATE_LIMIT};
+use super::{json_len, MarkedTurn, Page, ReplyLimit, TranscriptError, ORIGIN_UPDATE_LIMIT};
 
 /// The records a reader's origin updates walk, by position.
 pub(super) trait HeldUsers {
@@ -109,100 +110,20 @@ impl HeldOrigins {
 
     /// Fits the view to what the client holds now: the records from `floor`
     /// (the oldest it says it holds) up to `seen`. History newly held below
-    /// the view joins the records whose origins are unknown.
-    pub(super) fn hold(&mut self, floor: u32, seen: u32) {
+    /// the view joins the records whose origins are unknown. A `guest` holds
+    /// no `mine` mark: a cursor from before #666 may carry the owner's, but
+    /// no guest page ever showed them, so none is owed a clear.
+    pub(super) fn prepare(mut self, floor: u32, seen: u32, guest: bool) -> Prepared {
         self.known_from = self.known_from.clamp(floor, seen.max(floor));
         let known_from = self.known_from;
-        self.marks
-            .retain(|&(record, _)| record >= known_from && record < seen);
-    }
-
-    /// Whether this view owes updates whatever the marks do now: changes
-    /// left over from the last reply, or held records of unknown origin.
-    /// Call after [`Self::hold`].
-    pub(super) fn owes(&self, floor: u32) -> bool {
-        self.more || self.known_from > floor
-    }
-
-    /// The updates this poll owes, oldest entry first, at most
-    /// [`ORIGIN_UPDATE_LIMIT`]; the view becomes what the client holds once
-    /// it applies them. `marks` are the user turns' marks now, by position
-    /// (see [`super::View::marked_user_turns`]), oldest first. Changes in
-    /// the known records go first, then the unknown records newest first, so
-    /// a long scrolled-in history cannot hold back what the client just read.
-    pub(super) fn update(
-        &mut self,
-        floor: u32,
-        seen: u32,
-        marks: &[MarkedTurn],
-        held: &impl HeldUsers,
-    ) -> Result<Vec<TranscriptOriginUpdate>, TranscriptError> {
-        self.hold(floor, seen);
-        let now: Vec<(u32, &str, TurnOrigin)> = marks
-            .iter()
-            .map(|(position, id, origin)| (held.number(*position), id.as_str(), *origin))
-            .filter(|&(record, ..)| record >= floor && record < seen)
-            .collect();
-        let origin_now = |record: u32| {
-            now.binary_search_by_key(&record, |&(record, ..)| record)
-                .ok()
-                .map(|found| now[found].2)
-        };
-        let mut view: BTreeMap<u32, TurnOrigin> = self.marks.drain(..).collect();
-        let mut changed: BTreeMap<u32, (Option<&str>, Option<TurnOrigin>)> = BTreeMap::new();
-        for &(record, id, origin) in &now {
-            if record >= self.known_from && view.get(&record) != Some(&origin) {
-                changed.insert(record, (Some(id), Some(origin)));
-            }
+        self.marks.retain(|&(record, origin)| {
+            record >= known_from && record < seen && !(guest && origin == TurnOrigin::Mine)
+        });
+        Prepared {
+            held: self,
+            floor,
+            seen,
         }
-        for &record in view.keys() {
-            if origin_now(record).is_none() {
-                changed.insert(record, (None, None));
-            }
-        }
-        self.more = changed.len() > ORIGIN_UPDATE_LIMIT;
-        let mut owed = Vec::new();
-        for (record, (id, origin)) in changed.into_iter().take(ORIGIN_UPDATE_LIMIT) {
-            match origin {
-                Some(origin) => view.insert(record, origin),
-                None => view.remove(&record),
-            };
-            let id = match id {
-                Some(id) => Some(id.to_owned()),
-                None => {
-                    let position = held.position(record);
-                    if position < held.len() && held.number(position) == record {
-                        held.user_id(position)?
-                    } else {
-                        None
-                    }
-                }
-            };
-            if let Some(id) = id {
-                owed.push((record, TranscriptOriginUpdate { id, origin }));
-            }
-        }
-        let lowest = held.position(floor);
-        let mut position = held.position(self.known_from);
-        while position > lowest && owed.len() < ORIGIN_UPDATE_LIMIT {
-            position -= 1;
-            let record = held.number(position);
-            self.known_from = record;
-            let Some(id) = held.user_id(position)? else {
-                continue;
-            };
-            let origin = origin_now(record);
-            if let Some(origin) = origin {
-                view.insert(record, origin);
-            }
-            owed.push((record, TranscriptOriginUpdate { id, origin }));
-        }
-        if position <= lowest {
-            self.known_from = floor;
-        }
-        self.marks = view.into_iter().collect();
-        owed.sort_by_key(|&(record, _)| record);
-        Ok(owed.into_iter().map(|(_, update)| update).collect())
     }
 
     /// Adds the marks of the user entries a page delivered: its records from
@@ -218,6 +139,232 @@ impl HeldOrigins {
             let record = held.number(position);
             if record >= from && record < to {
                 self.marks.push((record, origin));
+            }
+        }
+    }
+}
+
+/// A view fitted to the records the client holds now (see
+/// [`HeldOrigins::prepare`]).
+#[derive(Debug)]
+pub(super) struct Prepared {
+    held: HeldOrigins,
+    floor: u32,
+    seen: u32,
+}
+
+impl Prepared {
+    /// Whether this view owes updates whatever the marks do now: changes
+    /// left over from the last reply, or held records of unknown origin.
+    pub(super) fn owes(&self) -> bool {
+        self.held.more || self.held.known_from > self.floor
+    }
+
+    /// Nothing owed: the client's origins are as served.
+    pub(super) fn settled(self) -> OwedUpdates {
+        OwedUpdates::none(self.held)
+    }
+
+    /// The updates this poll owes, at most [`ORIGIN_UPDATE_LIMIT`], in the
+    /// order they are worth sending: changes in the known records first,
+    /// then the unknown records newest first, so a long scrolled-in history
+    /// cannot hold back what the client just read. `marks` are the user
+    /// turns' marks now, by position (see [`super::View::marked_user_turns`]),
+    /// oldest first.
+    pub(super) fn plan(
+        self,
+        marks: &[MarkedTurn],
+        held: &impl HeldUsers,
+    ) -> Result<OwedUpdates, TranscriptError> {
+        let Self {
+            held: base,
+            floor,
+            seen,
+        } = self;
+        let now: Vec<(u32, &str, TurnOrigin)> = marks
+            .iter()
+            .map(|(position, id, origin)| (held.number(*position), id.as_str(), *origin))
+            .filter(|&(record, ..)| record >= floor && record < seen)
+            .collect();
+        let origin_now = |record: u32| {
+            now.binary_search_by_key(&record, |&(record, ..)| record)
+                .ok()
+                .map(|found| now[found].2)
+        };
+        let view: BTreeMap<u32, TurnOrigin> = base.marks.iter().copied().collect();
+        let mut changed: BTreeMap<u32, (Option<&str>, Option<TurnOrigin>)> = BTreeMap::new();
+        for &(record, id, origin) in &now {
+            if record >= base.known_from && view.get(&record) != Some(&origin) {
+                changed.insert(record, (Some(id), Some(origin)));
+            }
+        }
+        for &record in view.keys() {
+            if origin_now(record).is_none() {
+                changed.insert(record, (None, None));
+            }
+        }
+        let beyond = changed.len() > ORIGIN_UPDATE_LIMIT;
+        let mut steps = Vec::new();
+        let mut sent = 0;
+        for (record, (id, origin)) in changed.into_iter().take(ORIGIN_UPDATE_LIMIT) {
+            let id = match id {
+                Some(id) => Some(id.to_owned()),
+                None => {
+                    let position = held.position(record);
+                    if position < held.len() && held.number(position) == record {
+                        held.user_id(position)?
+                    } else {
+                        None
+                    }
+                }
+            };
+            sent += usize::from(id.is_some());
+            steps.push(Step {
+                record,
+                origin,
+                walked: false,
+                id,
+            });
+        }
+        let lowest = held.position(floor);
+        let mut position = held.position(base.known_from);
+        while position > lowest && sent < ORIGIN_UPDATE_LIMIT {
+            position -= 1;
+            let record = held.number(position);
+            let id = held.user_id(position)?;
+            sent += usize::from(id.is_some());
+            steps.push(Step {
+                record,
+                origin: origin_now(record),
+                walked: true,
+                id,
+            });
+        }
+        Ok(OwedUpdates {
+            base,
+            steps,
+            beyond,
+            known_from_all: (position <= lowest).then_some(floor),
+        })
+    }
+}
+
+/// One change a poll owes the client's view, and the update telling it.
+#[derive(Debug)]
+struct Step {
+    record: u32,
+    /// The record's origin now.
+    origin: Option<TurnOrigin>,
+    /// The unknown-origin walk reached the record: it and everything
+    /// after it are known once this is sent.
+    walked: bool,
+    /// The user entry the update names; `None` when the record renders
+    /// none, so only the view changes.
+    id: Option<String>,
+}
+
+/// The origin updates a poll owes, in the order they are worth sending (see
+/// [`Prepared::plan`]). A reply admits a prefix of them; the cursor it
+/// returns keeps the rest owed.
+#[derive(Debug)]
+pub(super) struct OwedUpdates {
+    /// The view before any of them.
+    base: HeldOrigins,
+    steps: Vec<Step>,
+    /// Changes past [`ORIGIN_UPDATE_LIMIT`] are owed too.
+    beyond: bool,
+    /// The walk reached the oldest held record: with every step sent, the
+    /// view knows the records from here on.
+    known_from_all: Option<u32>,
+}
+
+impl OwedUpdates {
+    /// Nothing owed: the cursor carries `held` as it is.
+    pub(super) fn none(held: HeldOrigins) -> Self {
+        Self {
+            base: held,
+            steps: Vec::new(),
+            beyond: false,
+            known_from_all: None,
+        }
+    }
+
+    /// The view once the client applies the first `count` updates, and those
+    /// updates, oldest entry first. Unsent changes stay owed.
+    fn admit(&self, count: usize) -> (HeldOrigins, Vec<TranscriptOriginUpdate>) {
+        let mut view: BTreeMap<u32, TurnOrigin> = self.base.marks.iter().copied().collect();
+        let mut known_from = self.base.known_from;
+        let mut sent = Vec::new();
+        let mut stopped = false;
+        for step in &self.steps {
+            if step.id.is_some() && sent.len() == count {
+                stopped = true;
+                break;
+            }
+            if step.walked {
+                known_from = step.record;
+            }
+            match step.origin {
+                Some(origin) => view.insert(step.record, origin),
+                None => view.remove(&step.record),
+            };
+            if let Some(id) = &step.id {
+                sent.push((
+                    step.record,
+                    TranscriptOriginUpdate {
+                        id: id.clone(),
+                        origin: step.origin,
+                    },
+                ));
+            }
+        }
+        if !stopped {
+            known_from = self.known_from_all.unwrap_or(known_from);
+        }
+        sent.sort_by_key(|&(record, _)| record);
+        let held = HeldOrigins {
+            known_from,
+            marks: view.into_iter().collect(),
+            more: self.beyond || stopped,
+        };
+        (held, sent.into_iter().map(|(_, update)| update).collect())
+    }
+
+    /// Sets the page's `origin_updates` and its `after` cursor, which
+    /// `cursor` encodes from the client's view once it applies them. With a
+    /// `reply` limit the reply keeps everything else and admits only the
+    /// updates that still fit, the most worth sending first; the rest stay
+    /// owed, so a reply whose entries alone fill it still advances.
+    pub(super) fn fill(
+        &self,
+        page: &mut Page,
+        reply: Option<&ReplyLimit>,
+        cursor: impl Fn(HeldOrigins) -> String,
+    ) {
+        let owed: Vec<_> = self.steps.iter().filter(|step| step.id.is_some()).collect();
+        let mut admitted = owed.len();
+        loop {
+            let (held, updates) = self.admit(admitted);
+            page.after = cursor(held);
+            page.origin_updates = updates;
+            let over = match reply {
+                Some(reply) if admitted > 0 => {
+                    (reply.measure)(page).saturating_sub(reply.max_bytes)
+                }
+                _ => 0,
+            };
+            if over == 0 {
+                return;
+            }
+            // Each update takes its JSON and a comma; leaving updates owed
+            // can change the cursor too, so the next round measures again.
+            let mut freed = 0;
+            while admitted > 0 && freed < over {
+                admitted -= 1;
+                freed += json_len(&TranscriptOriginUpdate {
+                    id: owed[admitted].id.clone().unwrap_or_default(),
+                    origin: owed[admitted].origin,
+                }) + 1;
             }
         }
     }
@@ -270,6 +417,39 @@ mod tests {
         }
     }
 
+    /// One poll whose reply admits `count` of the owed updates; the client's
+    /// view becomes the returned cursor's.
+    fn poll_some(
+        held: &mut HeldOrigins,
+        floor: u32,
+        seen: u32,
+        marks: &[MarkedTurn],
+        records: &Records,
+        count: usize,
+    ) -> Vec<TranscriptOriginUpdate> {
+        let owed = std::mem::take(held)
+            .prepare(floor, seen, false)
+            .plan(marks, records)
+            .unwrap();
+        let (next, updates) = owed.admit(count);
+        *held = next;
+        updates
+    }
+
+    fn poll(
+        held: &mut HeldOrigins,
+        floor: u32,
+        seen: u32,
+        marks: &[MarkedTurn],
+        records: &Records,
+    ) -> Vec<TranscriptOriginUpdate> {
+        poll_some(held, floor, seen, marks, records, usize::MAX)
+    }
+
+    fn owes(held: &HeldOrigins, floor: u32, seen: u32) -> bool {
+        held.clone().prepare(floor, seen, false).owes()
+    }
+
     #[test]
     fn the_cursor_form_round_trips() {
         let held = HeldOrigins {
@@ -314,13 +494,41 @@ mod tests {
         let mut held = HeldOrigins::unknown_before(0);
         held.deliver(&marked(&[]), &records, 0, 10);
         let now = marked(&[(5, TurnOrigin::Other)]);
-        let updates = held.update(0, 10, &now, &records).unwrap();
+        let updates = poll(&mut held, 0, 10, &now, &records);
         assert_eq!(updates, vec![update(5, Some(TurnOrigin::Other))]);
-        assert!(held.update(0, 10, &now, &records).unwrap().is_empty());
+        assert!(poll(&mut held, 0, 10, &now, &records).is_empty());
         // Forgotten: the mark clears, once.
-        let updates = held.update(0, 10, &[], &records).unwrap();
+        let updates = poll(&mut held, 0, 10, &[], &records);
         assert_eq!(updates, vec![update(5, None)]);
-        assert!(held.update(0, 10, &[], &records).unwrap().is_empty());
+        assert!(poll(&mut held, 0, 10, &[], &records).is_empty());
+    }
+
+    /// A reply with room for only some updates sends the most worth sending
+    /// (changed marks before unknown history) and owes the rest, which the
+    /// next polls send, each once.
+    #[test]
+    fn updates_a_reply_has_no_room_for_stay_owed() {
+        let records = Records {
+            len: 10,
+            users: vec![1, 3, 5, 7, 9],
+        };
+        let mut held = HeldOrigins::unknown_before(6);
+        held.deliver(&[], &records, 6, 10);
+        let now = marked(&[(3, TurnOrigin::Other), (7, TurnOrigin::Mine)]);
+        let first = poll_some(&mut held, 0, 10, &now, &records, 1);
+        assert_eq!(first, vec![update(7, Some(TurnOrigin::Mine))]);
+        assert!(owes(&held, 0, 10));
+        assert!(poll_some(&mut held, 0, 10, &now, &records, 0).is_empty());
+        assert!(owes(&held, 0, 10), "an empty reply still owes");
+        let second = poll_some(&mut held, 0, 10, &now, &records, 2);
+        assert_eq!(
+            second,
+            vec![update(3, Some(TurnOrigin::Other)), update(5, None)]
+        );
+        let third = poll(&mut held, 0, 10, &now, &records);
+        assert_eq!(third, vec![update(1, None)]);
+        assert!(!owes(&held, 0, 10));
+        assert!(poll(&mut held, 0, 10, &now, &records).is_empty());
     }
 
     #[test]
@@ -332,12 +540,11 @@ mod tests {
         };
         let now = marked(&[(3, TurnOrigin::Mine)]);
         let mut held = HeldOrigins::unknown_before(len);
-        held.hold(0, len);
-        assert!(held.owes(0));
+        assert!(owes(&held, 0, len));
         let mut seen = Vec::new();
         let mut replies = 0;
-        while held.owes(0) {
-            let updates = held.update(0, len, &now, &records).unwrap();
+        while owes(&held, 0, len) {
+            let updates = poll(&mut held, 0, len, &now, &records);
             assert!(updates.len() <= ORIGIN_UPDATE_LIMIT);
             seen.extend(updates);
             replies += 1;
@@ -347,7 +554,7 @@ mod tests {
         assert_eq!(seen.len(), len as usize, "each entry once");
         assert!(seen.contains(&update(3, Some(TurnOrigin::Mine))));
         assert!(seen.contains(&update(len - 1, None)));
-        assert!(held.update(0, len, &now, &records).unwrap().is_empty());
+        assert!(poll(&mut held, 0, len, &now, &records).is_empty());
     }
 
     /// A tiny deterministic PRNG (xorshift64*), so the property test needs
@@ -405,11 +612,14 @@ mod tests {
                         held_from = rng.below(held_from as u64 + 1) as u32;
                     }
                 }
-                // A replayed cursor (the reply was lost) owes as much again.
+                // A replayed cursor (the reply was lost) owes as much again;
+                // a reply may have room for only some updates.
                 let mut cursor = HeldOrigins::decode(&held.encode()).expect("own form");
-                let updates = cursor
-                    .update(held_from, len, &marked(&now), &records)
-                    .unwrap_or_else(|_| panic!("case {case}: error"));
+                let room = match rng.below(3) {
+                    0 => rng.below(4) as usize,
+                    _ => usize::MAX,
+                };
+                let updates = poll_some(&mut cursor, held_from, len, &marked(&now), &records, room);
                 assert!(updates.len() <= ORIGIN_UPDATE_LIMIT, "case {case}");
                 let mut ids: Vec<_> = updates.iter().map(|update| &update.id).collect();
                 ids.sort();
@@ -427,10 +637,8 @@ mod tests {
             // Marks settled: drain what is owed.
             let mut drains = 0;
             loop {
-                let updates = held
-                    .update(held_from, len, &marked(&now), &records)
-                    .unwrap();
-                if updates.is_empty() && !held.owes(held_from) {
+                let updates = poll(&mut held, held_from, len, &marked(&now), &records);
+                if updates.is_empty() && !owes(&held, held_from, len) {
                     break;
                 }
                 for update in updates {

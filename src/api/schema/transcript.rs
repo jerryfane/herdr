@@ -43,6 +43,10 @@ cli_params! {
         /// `capabilities.transcript_relay_entries`; older ones ignore it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         pub relay_entries: bool => Field::new(false),
+        /// Set by the guest gate, never on the wire: the reader keeps the
+        /// owner's `mine` origins out of the page and its cursor.
+        #[serde(skip)]
+        pub guest: bool => Field::new(false),
     }
 }
 
