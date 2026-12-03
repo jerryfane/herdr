@@ -909,17 +909,9 @@ all = [
         osc_title: "",
         osc_progress: "",
     };
-    let shared = shared_input_manifest();
     let mut winner = None;
     let mut evaluated_rules = Vec::new();
-    evaluate_input_rule_set(
-        &shared.manifest.input_rules,
-        &shared.compiled_input_rules,
-        input,
-        true,
-        &mut winner,
-        &mut evaluated_rules,
-    );
+    evaluate_shared_input_rules(input, &mut winner, &mut evaluated_rules);
     assert_eq!(
         winner
             .as_ref()
@@ -1186,12 +1178,31 @@ fn shared_enter_escape_footer_rejects_prose_and_working_footers() {
         "When prompted, press Return to continue or Esc to cancel.\n",
         "Press Enter to continue, but if you change your mind, Esc to cancel\n",
         "Press Enter to continue after setup or Esc to cancel\n",
+        "Press Enter to continue, I/O may take several minutes, Esc to cancel\n",
+        "Press Enter to continue, tab completion is not available here, Esc to cancel\n",
+        "Press Enter to continue, tab completion failed, Esc to cancel\n",
+        "Press Enter to continue · this change would restart a service / Esc to cancel\n",
         "Press Enter to continue\nEsc to cancel the installer.\n",
+        "Press Enter to continue\nEsc to cancel the installer\n",
     ] {
         let result = explain(Agent::Antigravity, prose);
         assert!(
             !result.input_pending,
             "prose must not trip {:?}: {prose}",
+            result.matched_input_rule
+        );
+    }
+
+    for working_prose in [
+        "⠋ Running migration\nPress Enter to continue, I/O may take several minutes, Esc to cancel\n────────────────────────────────────────────────────\n> \n────────────────────────────────────────────────────\nesc to cancel                 Gemini 4 Neon · high",
+        "⠋ Running migration\nPress Enter to continue, tab completion is not available here, Esc to cancel\n────────────────────────────────────────────────────\n> \n────────────────────────────────────────────────────\nesc to cancel                 Gemini 4 Neon · high",
+        "⠋ Running migration\nPress Enter to continue · this change would restart a service / Esc to cancel\n────────────────────────────────────────────────────\n> \n────────────────────────────────────────────────────\nesc to cancel                 Gemini 4 Neon · high",
+    ] {
+        let result = explain(Agent::Antigravity, working_prose);
+        assert_eq!(result.state, AgentState::Working, "screen: {working_prose}");
+        assert!(
+            !result.input_pending,
+            "working prose must not trip {:?}: {working_prose}",
             result.matched_input_rule
         );
     }
@@ -1218,10 +1229,17 @@ fn shared_enter_escape_footer_matches_key_aliases_multiword_and_split_footers() 
         "Apply this change?\n↑/↓ Navigate between options / Enter to confirm / Esc to cancel\n",
         "Apply this change?\n↑/↓ Navigate between options, Enter to confirm, Esc to cancel\n",
         "Apply this change?\n↑/↓ Navigate between options / Esc to cancel / Enter to confirm\n",
+        "Apply this change?\n▲/▼ Navigate / Enter to confirm / Esc to cancel\n",
+        "Apply this change?\nMeta+P for options / Enter to confirm / Esc to cancel\n",
         "Apply this change?\nF1 for help / Enter to confirm / Esc to cancel\n",
+        "Apply this change?\nF1 for help, Tab to inspect · Enter to confirm · Esc to cancel\n",
         "Apply this change?\nPress Tab to inspect / Enter to confirm / Esc to cancel\n",
         "Apply this change?\nPress Enter to confirm or Esc to cancel\n",
+        "Apply this change?\nPress Enter to confirm all or Esc to cancel\n",
         "Apply this change?\nEsc to cancel or Enter to confirm\n",
+        "Apply this change?\nEsc to cancel or Enter to confirm all\n",
+        "Apply this change?\nEnter to save as default or Esc to cancel\n",
+        "Apply this change?\nPress Enter to confirm or Esc to cancel, Tab to inspect\n",
         "Apply this change?\nEsc to cancel · Enter to confirm\n",
         "Confirm action?\nPress Enter to confirm selection\nEsc to cancel\n",
         "Confirm action?\n↑/↓ Navigate between options · Enter to confirm\nEsc to cancel\n",
@@ -1241,6 +1259,142 @@ fn shared_enter_escape_footer_matches_key_aliases_multiword_and_split_footers() 
             )),
             Some(("shared_enter_escape_footer", true, InputPromptKind::Unknown)),
             "screen: {screen}"
+        );
+    }
+}
+
+#[test]
+fn shared_enter_escape_footer_seeded_property_matrix() {
+    let enter_hints = [
+        "Enter to confirm",
+        "Press Enter to confirm all",
+        "Return to save changes",
+        "Enter to save as default",
+        "↵ to accept",
+        "Enter = accept",
+        "Enter: proceed",
+        "enter Confirm",
+        "Press Enter to confirm selection",
+    ];
+    let esc_hints = [
+        "Esc to cancel",
+        "Escape to cancel",
+        "Esc: cancel",
+        "Esc = cancel",
+        "esc cancel",
+        "Press Esc to cancel",
+    ];
+    let other_hints = [
+        "↑/↓ Navigate",
+        "↑/↓ Navigate between options",
+        "▲/▼ Navigate",
+        "Tab to inspect",
+        "Press Tab to inspect",
+        "Tab next",
+        "Shift+Tab back",
+        "F1 for help",
+        "Meta+P for options",
+        "Ctrl+G edit/expand command",
+        "Space to toggle",
+        "? for shortcuts",
+        "j/k move",
+    ];
+    let seps = [" · ", " • ", " | ", " / ", ", ", "  ", " or "];
+    let prose_traps = [
+        "When prompted",
+        "but if you change your mind",
+        "I/O may take several minutes",
+        "tab completion is not available here",
+        "tab completion failed",
+        "this change would restart a service",
+        "space was cleared",
+        "Gemini 4 Neon",
+    ];
+
+    let mut state: u64 = 0x5EED_F007_E420_2612;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+
+    // 300 randomized valid footers (mixed separators, arbitrary hint order, same-line & split-row)
+    for _ in 0..300 {
+        let enter = enter_hints[(next_u64() as usize) % enter_hints.len()];
+        let esc = esc_hints[(next_u64() as usize) % esc_hints.len()];
+        let mut parts: Vec<&str> = Vec::new();
+        let leading = (next_u64() % 3) as usize;
+        let middle = (next_u64() % 3) as usize;
+        let trailing = (next_u64() % 2) as usize;
+        let esc_first = next_u64() % 2 == 0;
+        let split_row = next_u64() % 5 == 0;
+
+        for _ in 0..leading {
+            parts.push(other_hints[(next_u64() as usize) % other_hints.len()]);
+        }
+        if split_row {
+            let mut row1 = String::new();
+            for part in &parts {
+                row1.push_str(part);
+                row1.push_str(seps[(next_u64() as usize) % seps.len()]);
+            }
+            if esc_first {
+                row1.push_str(esc);
+            } else {
+                row1.push_str(enter);
+            }
+            let mut row2 = String::from(if esc_first { enter } else { esc });
+            for _ in 0..trailing {
+                row2.push_str(seps[(next_u64() as usize) % seps.len()]);
+                row2.push_str(other_hints[(next_u64() as usize) % other_hints.len()]);
+            }
+            let screen = format!("Confirm action?\n{row1}\n{row2}\n");
+            assert!(
+                footer::matches_shared_enter_escape_footer(&screen),
+                "valid split footer missed: {screen:?}"
+            );
+        } else {
+            parts.push(if esc_first { esc } else { enter });
+            for _ in 0..middle {
+                parts.push(other_hints[(next_u64() as usize) % other_hints.len()]);
+            }
+            parts.push(if esc_first { enter } else { esc });
+            for _ in 0..trailing {
+                parts.push(other_hints[(next_u64() as usize) % other_hints.len()]);
+            }
+            let mut line = String::new();
+            for (idx, part) in parts.iter().enumerate() {
+                if idx > 0 {
+                    line.push_str(seps[(next_u64() as usize) % seps.len()]);
+                }
+                line.push_str(part);
+            }
+            let screen = format!("Confirm action?\n{line}\n");
+            assert!(
+                footer::matches_shared_enter_escape_footer(&screen),
+                "valid footer missed: {screen:?}"
+            );
+        }
+    }
+
+    // 200 randomized prose traps & adversarial Unicode strings (must reject & never panic)
+    for _ in 0..200 {
+        let enter = enter_hints[(next_u64() as usize) % enter_hints.len()];
+        let esc = esc_hints[(next_u64() as usize) % esc_hints.len()];
+        let trap = prose_traps[(next_u64() as usize) % prose_traps.len()];
+        let sep1 = seps[(next_u64() as usize) % seps.len()];
+        let sep2 = seps[(next_u64() as usize) % seps.len()];
+        let candidate = match next_u64() % 5 {
+            0 => format!("{trap}{sep1}{enter}{sep2}{esc}"),
+            1 => format!("{enter}{sep1}{trap}{sep2}{esc}"),
+            2 => format!("{enter}{sep1}{esc}{sep2}{trap}"),
+            3 => format!("> {enter}{sep1}{esc}"),
+            _ => format!("⠋ {enter}{sep1}{esc}"),
+        };
+        assert!(
+            !footer::matches_shared_enter_escape_footer(&candidate),
+            "prose trap falsely matched: {candidate:?}"
         );
     }
 }

@@ -15,20 +15,6 @@ region = "bottom_non_empty_lines(5)"
 kind = "select"
 contains = ["enter to select", "esc to cancel"]
 
-[[input_rules]]
-id = "shared_enter_escape_footer"
-priority = 100
-region = "bottom_non_empty_lines(5)"
-kind = "unknown"
-any = [
-  # Enter-first key-hint footer (same line or adjacent split row), with bullet/pipe
-  # prefix or key-prefixed comma/slash hints, and key-gated comma/slash middle hints.
-  { regex = ['(?im)^ *(?:[^❯>›⠁-⣿\s][^;.,\n]*?[·•|] *)?(?:press +)?(?:enter|return|↵|⏎)(?: +to +[a-z]+| *[=:] *[a-z]+| +(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle))(?: +[a-z]+){0,2}(?: *(?:[·•|] *[^;.,\n]+?|[,/] *(?:press +)?(?:[←-↕?]|(?:f\d+|tab|space|shift|ctrl|alt|\w/\w)[+\w]*\b)[^/;,.\n]*))*(?: *(?:[·•|/,]|  +) *| *\r?\n *)esc(?:ape)?(?: +to +| *[=:] *| +)cancel(?: *$| *[·•|/,] *\S)'] },
-  { regex = ['(?im)^ *(?:(?:press +)?(?:[←-↕?]|(?:f\d+|tab|space|shift|ctrl|alt|\w/\w)[+\w]*\b)[^;.,\n]*?[,/] *)+(?:press +)?(?:enter|return|↵|⏎)(?: +to +[a-z]+| *[=:] *[a-z]+| +(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle))(?: +[a-z]+){0,2}(?: *(?:[·•|] *[^;.,\n]+?|[,/] *(?:press +)?(?:[←-↕?]|(?:f\d+|tab|space|shift|ctrl|alt|\w/\w)[+\w]*\b)[^/;,.\n]*))*(?: *(?:[·•|/,]|  +) *| *\r?\n *)esc(?:ape)?(?: +to +| *[=:] *| +)cancel(?: *$| *[·•|/,] *\S)'] },
-  # Esc-first same-line key-hint footer.
-  { line_regex = ['(?i)^ *(?:[^❯>›⠁-⣿\s][^;.,\n]*?[·•|] *)?esc(?:ape)?(?: +to +| *[=:] *| +)cancel(?: *(?:[·•|] *[^;.,\n]+?|[,/] *(?:press +)?(?:[←-↕?]|(?:f\d+|tab|space|shift|ctrl|alt|\w/\w)[+\w]*\b)[^/;,.\n]*))* *(?:[·•|/,]|  +) *(?:press +)?(?:enter|return|↵|⏎)(?: +to +[a-z]+| *[=:] *[a-z]+| +(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle))(?: +[a-z]+){0,2}(?: *$| *[·•|/,] *\S)'] },
-  { line_regex = ['(?i)^ *(?:(?:press +)?(?:[←-↕?]|(?:f\d+|tab|space|shift|ctrl|alt|\w/\w)[+\w]*\b)[^;.,\n]*?[,/] *)+esc(?:ape)?(?: +to +| *[=:] *| +)cancel(?: *(?:[·•|] *[^;.,\n]+?|[,/] *(?:press +)?(?:[←-↕?]|(?:f\d+|tab|space|shift|ctrl|alt|\w/\w)[+\w]*\b)[^/;,.\n]*))* *(?:[·•|/,]|  +) *(?:press +)?(?:enter|return|↵|⏎)(?: +to +[a-z]+| *[=:] *[a-z]+| +(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle))(?: +[a-z]+){0,2}(?: *$| *[·•|/,] *\S)'] },
-  # Standalone single-word "or" confirmation footer without prose clauses.
-  { line_regex = ['(?i)^ *(?:press +)?(?:enter|return|↵|⏎)(?: +to +[a-z]+| *[=:] *[a-z]+| +(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle)) +or +esc(?:ape)?(?: +to +| *[=:] *| +)cancel *$'] },
-  { line_regex = ['(?i)^ *esc(?:ape)?(?: +to +| *[=:] *| +)cancel +or +(?:press +)?(?:enter|return|↵|⏎)(?: +to +[a-z]+| *[=:] *[a-z]+| +(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle)) *$'] },
-]
+# `shared_enter_escape_footer` (priority 100, bottom_non_empty_lines(5), kind = "unknown")
+# is evaluated by the structured key-hint footer parser in `src/detect/manifest/footer.rs`
+# so key-hint grammar is defined once instead of duplicated across regex alternatives.
