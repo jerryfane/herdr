@@ -1,9 +1,7 @@
 //! Structured parser for the built-in `shared_enter_escape_footer` input rule.
 //!
-//! Parses each footer line once into individual key hints (Enter, Esc-to-cancel,
-//! or another key hint) separated by any mix of supported delimiters, and checks
-//! either same-line or adjacent two-line Enter+Esc footers without duplicating
-//! key-hint grammars across regex alternatives.
+//! Defines each key hint once (using a single named-key inventory) and streams
+//! hard- and soft-delimited hints without heap allocations on the hot path.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FooterHintKind {
@@ -30,16 +28,68 @@ struct ParsedKeyHint<'a> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NamedKeyRole {
+    Enter,
+    Esc,
+    StandaloneWord,
+    ContextualWord,
+    ChordOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OtherKeyKind {
     Unambiguous,
     WordKey,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct FooterLineFlags {
-    has_enter: bool,
-    has_esc: bool,
-}
+const STATE_NEITHER: u8 = 0;
+const STATE_ENTER: u8 = 1;
+const STATE_ESC: u8 = 2;
+const STATE_BOTH: u8 = 3;
+
+const MASK_NEITHER: u8 = 1 << STATE_NEITHER;
+const MASK_ENTER: u8 = 1 << STATE_ENTER;
+const MASK_ESC: u8 = 1 << STATE_ESC;
+const MASK_BOTH: u8 = 1 << STATE_BOTH;
+
+const MAX_SOFT_SEPARATORS: usize = 24;
+
+// Single inventory of all named keys and their context eligibility.
+const NAMED_KEYS: &[(&str, NamedKeyRole)] = &[
+    ("enter", NamedKeyRole::Enter),
+    ("return", NamedKeyRole::Enter),
+    ("esc", NamedKeyRole::Esc),
+    ("escape", NamedKeyRole::Esc),
+    ("arrows", NamedKeyRole::StandaloneWord),
+    ("backspace", NamedKeyRole::StandaloneWord),
+    ("backtab", NamedKeyRole::StandaloneWord),
+    ("del", NamedKeyRole::StandaloneWord),
+    ("pagedown", NamedKeyRole::StandaloneWord),
+    ("pageup", NamedKeyRole::StandaloneWord),
+    ("pgdn", NamedKeyRole::StandaloneWord),
+    ("pgup", NamedKeyRole::StandaloneWord),
+    ("space", NamedKeyRole::StandaloneWord),
+    ("spacebar", NamedKeyRole::StandaloneWord),
+    ("tab", NamedKeyRole::StandaloneWord),
+    ("delete", NamedKeyRole::ContextualWord),
+    ("end", NamedKeyRole::ContextualWord),
+    ("home", NamedKeyRole::ContextualWord),
+    ("insert", NamedKeyRole::ContextualWord),
+    ("bs", NamedKeyRole::ChordOnly),
+    ("down", NamedKeyRole::ChordOnly),
+    ("ins", NamedKeyRole::ChordOnly),
+    ("left", NamedKeyRole::ChordOnly),
+    ("right", NamedKeyRole::ChordOnly),
+    ("up", NamedKeyRole::ChordOnly),
+];
+
+const MODIFIER_KEYS: &[&str] = &[
+    "alt", "cmd", "command", "control", "ctrl", "meta", "opt", "option", "shift", "super",
+];
+
+const SLASH_KEY_PAIRS: &[&str] = &[
+    "+/-", "[/]", "a/d", "h/l", "j/k", "k/j", "l/h", "n/p", "n/y", "p/n", "w/s", "y/n",
+];
 
 const BARE_ENTER_VERBS: &[&str] = &[
     "accept", "allow", "apply", "approve", "choose", "confirm", "continue", "finish", "keep", "ok",
@@ -74,56 +124,91 @@ const ENTER_QUALIFIERS: &[&str] = &[
     "value",
 ];
 
-const MODIFIER_KEYS: &[&str] = &[
-    "alt", "cmd", "command", "control", "ctrl", "meta", "opt", "option", "shift", "super",
-];
-
-const CHORD_NAMED_KEYS: &[&str] = &[
-    "backspace",
-    "bs",
-    "del",
+// Recognizable UI actions required as the leading action word for English
+// word keys (e.g. Tab, Space, Home, End, single-letter hotkeys).
+const WORD_KEY_ACTIONS: &[&str] = &[
+    "abort",
+    "accept",
+    "add",
+    "all",
+    "allow",
+    "amend",
+    "approve",
+    "back",
+    "bottom",
+    "cancel",
+    "change",
+    "check",
+    "choose",
+    "clear",
+    "close",
+    "collapse",
+    "complete",
+    "confirm",
+    "continue",
+    "copy",
+    "cycle",
+    "dedent",
     "delete",
-    "down",
-    "end",
-    "enter",
-    "esc",
-    "escape",
-    "home",
-    "ins",
+    "deny",
+    "details",
+    "diff",
+    "dismiss",
+    "edit",
+    "exit",
+    "expand",
+    "filter",
+    "focus",
+    "forward",
+    "go",
+    "help",
+    "hide",
+    "indent",
+    "info",
     "insert",
-    "left",
-    "pagedown",
-    "pageup",
-    "pgdn",
-    "pgup",
-    "return",
-    "right",
-    "space",
-    "spacebar",
-    "tab",
-    "up",
-];
-
-const STANDALONE_NAMED_KEYS: &[&str] = &[
-    "arrows",
-    "backspace",
-    "backtab",
-    "del",
-    "esc",
-    "escape",
-    "pagedown",
-    "pageup",
-    "pgdn",
-    "pgup",
-    "space",
-    "spacebar",
-    "tab",
-];
-
-const CONTEXTUAL_NAMED_KEYS: &[&str] = &["delete", "end", "home", "insert"];
-
-const SLASH_KEY_PAIRS: &[&str] = &[
-    "+/-", "[/]", "a/d", "h/l", "j/k", "k/j", "l/h", "n/p", "n/y", "p/n", "w/s", "y/n",
+    "inspect",
+    "jump",
+    "mark",
+    "menu",
+    "mode",
+    "more",
+    "move",
+    "navigate",
+    "next",
+    "none",
+    "open",
+    "options",
+    "paste",
+    "pick",
+    "prev",
+    "previous",
+    "preview",
+    "proceed",
+    "quit",
+    "redo",
+    "reject",
+    "remove",
+    "reset",
+    "retry",
+    "run",
+    "save",
+    "scroll",
+    "search",
+    "select",
+    "send",
+    "shortcuts",
+    "show",
+    "skip",
+    "sort",
+    "submit",
+    "switch",
+    "toggle",
+    "top",
+    "uncheck",
+    "undo",
+    "unindent",
+    "unmark",
+    "view",
 ];
 
 const PROSE_STOPWORDS: &[&str] = &[
@@ -134,31 +219,65 @@ const PROSE_STOPWORDS: &[&str] = &[
     "will", "would", "you", "your",
 ];
 
+const PROSE_STATUS_WORDS: &[&str] = &[
+    "blocked",
+    "broken",
+    "busy",
+    "closed",
+    "denied",
+    "disabled",
+    "done",
+    "dropped",
+    "empty",
+    "enabled",
+    "expired",
+    "failed",
+    "found",
+    "full",
+    "high",
+    "ignored",
+    "lost",
+    "low",
+    "missing",
+    "needed",
+    "pending",
+    "ready",
+    "required",
+    "running",
+    "slow",
+    "stuck",
+    "unavailable",
+    "waiting",
+];
+
 pub(super) fn matches_shared_enter_escape_footer(region_text: &str) -> bool {
-    let mut prev: Option<FooterLineFlags> = None;
+    let mut prev_mask = 0u8;
     for raw_line in region_text.lines() {
-        let current = parse_footer_line(raw_line);
-        if let Some(flags) = current {
-            if flags.has_enter && flags.has_esc {
-                return true;
-            }
-            if let Some(prev_flags) = prev {
-                let enter_then_esc = prev_flags.has_enter
-                    && !prev_flags.has_esc
-                    && !flags.has_enter
-                    && flags.has_esc;
-                let esc_then_enter = !prev_flags.has_enter
-                    && prev_flags.has_esc
-                    && flags.has_enter
-                    && !flags.has_esc;
-                if enter_then_esc || esc_then_enter {
-                    return true;
-                }
-            }
+        let current_mask = parse_footer_line_mask(raw_line);
+        if (current_mask & MASK_BOTH) != 0 {
+            return true;
         }
-        prev = current;
+        let enter_then_esc = (prev_mask & MASK_ENTER) != 0 && (current_mask & MASK_ESC) != 0;
+        let esc_then_enter = (prev_mask & MASK_ESC) != 0 && (current_mask & MASK_ENTER) != 0;
+        if enter_then_esc || esc_then_enter {
+            return true;
+        }
+        prev_mask = current_mask;
     }
     false
+}
+
+fn contains_ignore_ascii_case(haystack: &[&str], needle: &str) -> bool {
+    haystack
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(needle))
+}
+
+fn lookup_named_key(key: &str) -> Option<NamedKeyRole> {
+    NAMED_KEYS
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(key))
+        .map(|(_, role)| *role)
 }
 
 fn trim_horizontal(text: &str) -> &str {
@@ -169,38 +288,39 @@ fn is_horizontal_space(ch: char) -> bool {
     ch == ' ' || ch == '\t'
 }
 
-fn parse_footer_line(raw_line: &str) -> Option<FooterLineFlags> {
-    let line = trim_horizontal(raw_line);
-    if line.is_empty() || line.contains(';') {
-        return None;
-    }
-    let first = line.chars().next()?;
-    if matches!(first, '❯' | '>' | '›' | '"' | '\'' | '`')
-        || ('\u{2800}'..='\u{28FF}').contains(&first)
-    {
-        return None;
-    }
-    let last = line.chars().next_back()?;
-    if matches!(last, '.' | ';' | '!' | '?') {
-        return None;
-    }
-
-    let segments = split_footer_segments(line)?;
-    if segments.is_empty() {
-        return None;
-    }
-
-    let mut has_enter = false;
-    let mut has_esc = false;
-    for segment in segments {
-        match classify_hint(segment)? {
-            FooterHintKind::Enter => has_enter = true,
-            FooterHintKind::Esc => has_esc = true,
-            FooterHintKind::Other => {}
+fn combine_masks(lhs: u8, rhs: u8) -> u8 {
+    let mut out = 0u8;
+    for a in 0..4u8 {
+        if (lhs & (1 << a)) == 0 {
+            continue;
+        }
+        for b in 0..4u8 {
+            if (rhs & (1 << b)) == 0 {
+                continue;
+            }
+            out |= 1 << (a | b);
         }
     }
+    out
+}
 
-    Some(FooterLineFlags { has_enter, has_esc })
+fn hint_kind_bit(kind: FooterHintKind) -> u8 {
+    match kind {
+        FooterHintKind::Enter => STATE_ENTER,
+        FooterHintKind::Esc => STATE_ESC,
+        FooterHintKind::Other => STATE_NEITHER,
+    }
+}
+
+fn advance_mask(mask: u8, kind: FooterHintKind) -> u8 {
+    let bit = hint_kind_bit(kind);
+    let mut out = 0u8;
+    for state in 0..4u8 {
+        if (mask & (1 << state)) != 0 {
+            out |= 1 << (state | bit);
+        }
+    }
+    out
 }
 
 fn consume_horizontal_space(text: &str, start: usize) -> (usize, bool) {
@@ -232,88 +352,84 @@ fn match_ascii_or_separator(text: &str, start: usize) -> Option<usize> {
     (after_ws > after_or).then_some(after_ws)
 }
 
-fn split_footer_segments(line: &str) -> Option<Vec<&str>> {
-    let mut segments = Vec::new();
-    let mut seg_start = 0usize;
+fn parse_footer_line_mask(raw_line: &str) -> u8 {
+    let line = trim_horizontal(raw_line);
+    if line.is_empty() || line.contains(';') {
+        return 0;
+    }
+    let Some(first) = line.chars().next() else {
+        return 0;
+    };
+    if matches!(first, '❯' | '>' | '›' | '"' | '\'' | '`')
+        || ('\u{2800}'..='\u{28FF}').contains(&first)
+    {
+        return 0;
+    }
+    let Some(last) = line.chars().next_back() else {
+        return 0;
+    };
+    if matches!(last, '.' | ';' | '!' | '?') {
+        return 0;
+    }
+
+    // Stream hard-delimited chunks into a reachable (has_enter, has_esc) mask.
+    let mut line_mask = MASK_NEITHER;
+    let mut chunk_start = 0usize;
     let mut i = 0usize;
 
     while i < line.len() {
-        let ch = line[i..].chars().next()?;
+        let Some(ch) = line[i..].chars().next() else {
+            break;
+        };
         if matches!(ch, '·' | '•' | '|' | ',') {
-            let segment = trim_horizontal(&line[seg_start..i]);
-            if segment.is_empty() || segment.contains('.') {
-                return None;
+            let chunk = trim_horizontal(&line[chunk_start..i]);
+            let chunk_mask = classify_chunk_mask(chunk);
+            if chunk_mask == 0 {
+                return 0;
             }
-            segments.push(segment);
+            line_mask = combine_masks(line_mask, chunk_mask);
 
             let after_delim = i + ch.len_utf8();
             let (after_ws, _) = consume_horizontal_space(line, after_delim);
             if ch == ',' && after_ws > after_delim {
                 if let Some(after_or_ws) = match_ascii_or_separator(line, after_ws) {
                     i = after_or_ws;
-                    seg_start = i;
+                    chunk_start = i;
                     continue;
                 }
             }
             i = after_ws;
-            seg_start = i;
-            continue;
-        }
-
-        if ch == '/' {
-            let after_slash = i + 1;
-            let (after_ws, _) = consume_horizontal_space(line, after_slash);
-            if after_ws > after_slash {
-                let segment = trim_horizontal(&line[seg_start..i]);
-                if segment.is_empty() || segment.contains('.') {
-                    return None;
-                }
-                segments.push(segment);
-                i = after_ws;
-                seg_start = i;
-                continue;
-            }
-            i = after_slash;
+            chunk_start = i;
             continue;
         }
 
         if is_horizontal_space(ch) {
-            let (ws_end, has_tab) = consume_horizontal_space(line, i);
+            let (ws_end, _) = consume_horizontal_space(line, i);
             let rest = &line[ws_end..];
             if rest.starts_with('/') {
-                let segment = trim_horizontal(&line[seg_start..i]);
-                if segment.is_empty() || segment.contains('.') {
-                    return None;
-                }
-                segments.push(segment);
                 let after_slash = ws_end + 1;
                 let (after_ws, _) = consume_horizontal_space(line, after_slash);
-                i = after_ws;
-                seg_start = i;
-                continue;
+                if after_ws > after_slash {
+                    let chunk = trim_horizontal(&line[chunk_start..i]);
+                    let chunk_mask = classify_chunk_mask(chunk);
+                    if chunk_mask == 0 {
+                        return 0;
+                    }
+                    line_mask = combine_masks(line_mask, chunk_mask);
+                    i = after_ws;
+                    chunk_start = i;
+                    continue;
+                }
             }
             if let Some(after_or_ws) = match_ascii_or_separator(line, ws_end) {
-                let segment = trim_horizontal(&line[seg_start..i]);
-                if segment.is_empty() || segment.contains('.') {
-                    return None;
+                let chunk = trim_horizontal(&line[chunk_start..i]);
+                let chunk_mask = classify_chunk_mask(chunk);
+                if chunk_mask == 0 {
+                    return 0;
                 }
-                segments.push(segment);
+                line_mask = combine_masks(line_mask, chunk_mask);
                 i = after_or_ws;
-                seg_start = i;
-                continue;
-            }
-            if rest.starts_with(['·', '•', '|', ',']) {
-                i = ws_end;
-                continue;
-            }
-            if ws_end - i >= 2 || has_tab {
-                let segment = trim_horizontal(&line[seg_start..i]);
-                if segment.is_empty() || segment.contains('.') {
-                    return None;
-                }
-                segments.push(segment);
-                i = ws_end;
-                seg_start = i;
+                chunk_start = i;
                 continue;
             }
             i = ws_end;
@@ -323,12 +439,103 @@ fn split_footer_segments(line: &str) -> Option<Vec<&str>> {
         i += ch.len_utf8();
     }
 
-    let last_segment = trim_horizontal(&line[seg_start..]);
-    if last_segment.is_empty() || last_segment.contains('.') {
-        return None;
+    let last_chunk = trim_horizontal(&line[chunk_start..]);
+    let last_mask = classify_chunk_mask(last_chunk);
+    if last_mask == 0 {
+        return 0;
     }
-    segments.push(last_segment);
-    Some(segments)
+    combine_masks(line_mask, last_mask)
+}
+
+fn classify_chunk_mask(chunk: &str) -> u8 {
+    if chunk.is_empty() || chunk.contains('.') {
+        return 0;
+    }
+
+    // Soft-separator DP: '/' (compact or single-sided) and multi-space/tab runs
+    // may appear either inside a key/action token ("↑/↓", "edit/expand",
+    // "Press\tEnter", "Enter =  accept") or between complete hints
+    // ("Enter to confirm/Esc to cancel", "▲/▼ Navigate/Escape to cancel",
+    // "Enter to confirm  Esc to cancel"). When soft separators exist, evaluate
+    // both the whole chunk and every split so an ambiguous whole-chunk Other
+    // parse never hides an Enter/Esc split.
+    let mut seps = [(0usize, 0usize); MAX_SOFT_SEPARATORS];
+    let mut sep_count = 0usize;
+    let mut i = 0usize;
+
+    while i < chunk.len() {
+        let Some(ch) = chunk[i..].chars().next() else {
+            break;
+        };
+        if ch == '/' {
+            if sep_count == MAX_SOFT_SEPARATORS {
+                return 0;
+            }
+            let (after_ws, _) = consume_horizontal_space(chunk, i + 1);
+            seps[sep_count] = (i, after_ws);
+            sep_count += 1;
+            i = after_ws;
+            continue;
+        }
+        if is_horizontal_space(ch) {
+            let (ws_end, has_tab) = consume_horizontal_space(chunk, i);
+            if chunk[ws_end..].starts_with('/') {
+                if sep_count == MAX_SOFT_SEPARATORS {
+                    return 0;
+                }
+                let (after_ws, _) = consume_horizontal_space(chunk, ws_end + 1);
+                seps[sep_count] = (i, after_ws);
+                sep_count += 1;
+                i = after_ws;
+                continue;
+            }
+            if ws_end - i >= 2 || has_tab {
+                if sep_count == MAX_SOFT_SEPARATORS {
+                    return 0;
+                }
+                seps[sep_count] = (i, ws_end);
+                sep_count += 1;
+            }
+            i = ws_end;
+            continue;
+        }
+        i += ch.len_utf8();
+    }
+
+    if sep_count == 0 {
+        return classify_hint(chunk).map_or(0, |kind| advance_mask(MASK_NEITHER, kind));
+    }
+
+    let part_count = sep_count + 1;
+    let mut dp = [0u8; MAX_SOFT_SEPARATORS + 2];
+    dp[0] = MASK_NEITHER;
+
+    for start_idx in 0..part_count {
+        if dp[start_idx] == 0 {
+            continue;
+        }
+        let byte_start = if start_idx == 0 {
+            0
+        } else {
+            seps[start_idx - 1].1
+        };
+        for end_idx in (start_idx + 1)..=part_count {
+            let byte_end = if end_idx == part_count {
+                chunk.len()
+            } else {
+                seps[end_idx - 1].0
+            };
+            if byte_start >= byte_end {
+                continue;
+            }
+            let piece = trim_horizontal(&chunk[byte_start..byte_end]);
+            if let Some(kind) = classify_hint(piece) {
+                dp[end_idx] |= advance_mask(dp[start_idx], kind);
+            }
+        }
+    }
+
+    dp[part_count]
 }
 
 fn classify_hint(segment: &str) -> Option<FooterHintKind> {
@@ -337,52 +544,44 @@ fn classify_hint(segment: &str) -> Option<FooterHintKind> {
         return is_valid_enter_action(parsed.connector, parsed.action)
             .then_some(FooterHintKind::Enter);
     }
-    if is_esc_key(parsed.key) {
+    if lookup_named_key(parsed.key) == Some(NamedKeyRole::Esc) {
+        let mut words = parsed
+            .action
+            .split(is_horizontal_space)
+            .filter(|word| !word.is_empty());
+        let first = words.next()?;
+        let has_second = words.next().is_some();
         if matches!(
             parsed.connector,
             HintConnector::To | HintConnector::Symbol | HintConnector::Bare
-        ) && parsed.action.eq_ignore_ascii_case("cancel")
+        ) && first.eq_ignore_ascii_case("cancel")
+            && !has_second
         {
             return Some(FooterHintKind::Esc);
         }
         // Reject extended cancel prose such as "Esc to cancel the installer"
         // rather than letting it pass as a generic key hint.
-        if parsed
-            .action
-            .split(' ')
-            .next()
-            .is_some_and(|first| first.eq_ignore_ascii_case("cancel"))
-        {
+        if first.eq_ignore_ascii_case("cancel") {
             return None;
         }
     }
-    if let Some(kind) = classify_other_key(
+    let kind = classify_other_key(
         parsed.key,
         parsed.has_press,
         parsed.has_brackets,
         parsed.connector,
-    ) {
-        let max_words = match (kind, parsed.connector) {
-            (OtherKeyKind::WordKey, HintConnector::Bare) => 1,
-            (OtherKeyKind::WordKey, _) => 2,
-            (OtherKeyKind::Unambiguous, _) => 3,
-        };
-        if is_valid_other_action(parsed.action, max_words) {
-            return Some(FooterHintKind::Other);
-        }
-    }
-    None
+    )?;
+    is_valid_other_action(parsed.action, kind).then_some(FooterHintKind::Other)
 }
 
 fn strip_optional_press(segment: &str) -> (bool, &str) {
-    if segment.len() > 6
-        && segment.as_bytes()[..5].eq_ignore_ascii_case(b"press")
-        && segment.as_bytes()[5] == b' '
-    {
-        (true, &segment[6..])
-    } else {
-        (false, segment)
+    if segment.len() > 5 && segment.as_bytes()[..5].eq_ignore_ascii_case(b"press") {
+        let (ws_end, _) = consume_horizontal_space(segment, 5);
+        if ws_end > 5 && ws_end < segment.len() {
+            return (true, &segment[ws_end..]);
+        }
     }
+    (false, segment)
 }
 
 fn strip_key_brackets(key: &str) -> Option<(bool, &str)> {
@@ -390,8 +589,6 @@ fn strip_key_brackets(key: &str) -> Option<(bool, &str)> {
         (!inner.is_empty()).then_some((true, inner))
     } else if let Some(inner) = key.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
         (!inner.is_empty()).then_some((true, inner))
-    } else if key.starts_with(['[', '<']) || key.ends_with([']', '>']) {
-        None
     } else {
         Some((false, key))
     }
@@ -399,7 +596,7 @@ fn strip_key_brackets(key: &str) -> Option<(bool, &str)> {
 
 fn parse_key_hint(segment: &str) -> Option<ParsedKeyHint<'_>> {
     let (has_press, rest) = strip_optional_press(segment);
-    let sep_idx = rest.find([' ', '=', ':'])?;
+    let sep_idx = rest.find(|ch| is_horizontal_space(ch) || ch == '=' || ch == ':')?;
     let raw_key = &rest[..sep_idx];
     if raw_key.is_empty() {
         return None;
@@ -408,31 +605,33 @@ fn parse_key_hint(segment: &str) -> Option<ParsedKeyHint<'_>> {
     let tail = &rest[sep_idx..];
 
     let (connector, action) = if let Some(after_sym) = tail.strip_prefix(['=', ':']) {
-        (
-            HintConnector::Symbol,
-            after_sym.strip_prefix(' ').unwrap_or(after_sym),
-        )
-    } else if let Some(after_space) = tail.strip_prefix(' ') {
+        (HintConnector::Symbol, trim_horizontal(after_sym))
+    } else {
+        let (ws_end, _) = consume_horizontal_space(tail, 0);
+        if ws_end == 0 {
+            return None;
+        }
+        let after_space = &tail[ws_end..];
         if let Some(after_sym) = after_space.strip_prefix(['=', ':']) {
-            (
-                HintConnector::Symbol,
-                after_sym.strip_prefix(' ').unwrap_or(after_sym),
-            )
-        } else if after_space.len() > 3
-            && after_space.as_bytes()[..2].eq_ignore_ascii_case(b"to")
-            && after_space.as_bytes()[2] == b' '
+            (HintConnector::Symbol, trim_horizontal(after_sym))
+        } else if after_space.len() > 2 && after_space.as_bytes()[..2].eq_ignore_ascii_case(b"to") {
+            let (kw_ws_end, _) = consume_horizontal_space(after_space, 2);
+            if kw_ws_end > 2 {
+                (HintConnector::To, &after_space[kw_ws_end..])
+            } else {
+                (HintConnector::Bare, after_space)
+            }
+        } else if after_space.len() > 3 && after_space.as_bytes()[..3].eq_ignore_ascii_case(b"for")
         {
-            (HintConnector::To, &after_space[3..])
-        } else if after_space.len() > 4
-            && after_space.as_bytes()[..3].eq_ignore_ascii_case(b"for")
-            && after_space.as_bytes()[3] == b' '
-        {
-            (HintConnector::For, &after_space[4..])
+            let (kw_ws_end, _) = consume_horizontal_space(after_space, 3);
+            if kw_ws_end > 3 {
+                (HintConnector::For, &after_space[kw_ws_end..])
+            } else {
+                (HintConnector::Bare, after_space)
+            }
         } else {
             (HintConnector::Bare, after_space)
         }
-    } else {
-        return None;
     };
 
     if action.is_empty() {
@@ -449,44 +648,43 @@ fn parse_key_hint(segment: &str) -> Option<ParsedKeyHint<'_>> {
 }
 
 fn is_enter_key(key: &str) -> bool {
-    key.eq_ignore_ascii_case("enter")
-        || key.eq_ignore_ascii_case("return")
-        || matches!(key, "↵" | "⏎")
-}
-
-fn is_esc_key(key: &str) -> bool {
-    key.eq_ignore_ascii_case("esc") || key.eq_ignore_ascii_case("escape")
+    matches!(key, "↵" | "⏎") || lookup_named_key(key) == Some(NamedKeyRole::Enter)
 }
 
 fn is_valid_enter_action(connector: HintConnector, action: &str) -> bool {
     if connector == HintConnector::For {
         return false;
     }
-    let mut words = Vec::with_capacity(3);
-    for word in action.split(' ') {
-        if word.is_empty() || !word.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+    let mut words = [""; 3];
+    let mut count = 0usize;
+    for word in action
+        .split(is_horizontal_space)
+        .filter(|word| !word.is_empty())
+    {
+        if count == 3 || !word.bytes().all(|byte| byte.is_ascii_alphabetic()) {
             return false;
         }
-        words.push(word.to_ascii_lowercase());
-        if words.len() > 3 {
-            return false;
-        }
+        words[count] = word;
+        count += 1;
     }
-    let Some(verb) = words.first().map(String::as_str) else {
+    if count == 0 {
         return false;
-    };
+    }
+    let verb = words[0];
     let verb_ok = match connector {
-        HintConnector::To | HintConnector::Symbol => !ENTER_NON_VERBS.contains(&verb),
-        HintConnector::Bare => BARE_ENTER_VERBS.contains(&verb),
+        HintConnector::To | HintConnector::Symbol => {
+            !contains_ignore_ascii_case(ENTER_NON_VERBS, verb)
+        }
+        HintConnector::Bare => contains_ignore_ascii_case(BARE_ENTER_VERBS, verb),
         HintConnector::For => false,
     };
     if !verb_ok {
         return false;
     }
-    match words.len() {
+    match count {
         1 => true,
-        2 => ENTER_QUALIFIERS.contains(&words[1].as_str()),
-        3 => words[1] == "as" && words[2] == "default",
+        2 => contains_ignore_ascii_case(ENTER_QUALIFIERS, words[1]),
+        3 => words[1].eq_ignore_ascii_case("as") && words[2].eq_ignore_ascii_case("default"),
         _ => false,
     }
 }
@@ -521,48 +719,50 @@ fn is_glyph_key_token(key: &str) -> bool {
             .all(|part| !part.is_empty() && part.chars().all(is_key_glyph))
 }
 
-fn is_function_key(lower: &str) -> bool {
-    let Some(digits) = lower.strip_prefix('f') else {
+fn is_function_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    if bytes.len() < 2 || !bytes[0].eq_ignore_ascii_case(&b'f') {
         return false;
-    };
-    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    }
+    let digits = &key[1..];
+    if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
     matches!(digits.parse::<u8>(), Ok(1..=12))
 }
 
-fn is_modifier_chord(lower: &str) -> bool {
-    let mut parts = lower.split('+');
-    let Some(first) = parts.next() else {
+fn is_modifier_chord(key: &str) -> bool {
+    let Some((prefix, last)) = key.rsplit_once('+') else {
         return false;
     };
-    let rest: Vec<&str> = parts.collect();
-    if rest.is_empty() || !MODIFIER_KEYS.contains(&first) {
+    if prefix.is_empty() || last.is_empty() {
         return false;
     }
-    let (&last, middle) = rest.split_last().expect("rest is non-empty");
-    if !middle.iter().all(|part| MODIFIER_KEYS.contains(part)) {
+    if !prefix
+        .split('+')
+        .all(|part| contains_ignore_ascii_case(MODIFIER_KEYS, part))
+    {
         return false;
     }
     if last.len() == 1 {
         let byte = last.as_bytes()[0];
         return byte.is_ascii_alphanumeric() || matches!(byte, b'?' | b'/' | b'[' | b']' | b'-');
     }
-    CHORD_NAMED_KEYS.contains(&last) || is_function_key(last)
+    lookup_named_key(last).is_some() || is_function_key(last)
 }
 
-fn is_slash_paired_key(lower: &str) -> bool {
-    if SLASH_KEY_PAIRS.contains(&lower) {
+fn is_slash_paired_key(key: &str) -> bool {
+    if contains_ignore_ascii_case(SLASH_KEY_PAIRS, key) {
         return true;
     }
-    let Some((left, right)) = lower.split_once('/') else {
+    let Some((left, right)) = key.split_once('/') else {
         return false;
     };
     if left.is_empty() || right.is_empty() || right.contains('/') {
         return false;
     }
     let is_pair_member = |part: &str| {
-        CHORD_NAMED_KEYS.contains(&part) || is_function_key(part) || is_modifier_chord(part)
+        lookup_named_key(part).is_some() || is_function_key(part) || is_modifier_chord(part)
     };
     is_pair_member(left) && is_pair_member(right)
 }
@@ -573,33 +773,37 @@ fn classify_other_key(
     has_brackets: bool,
     connector: HintConnector,
 ) -> Option<OtherKeyKind> {
-    if is_glyph_key_token(key) {
+    if is_glyph_key_token(key)
+        || is_modifier_chord(key)
+        || is_slash_paired_key(key)
+        || is_function_key(key)
+    {
         return Some(OtherKeyKind::Unambiguous);
     }
-    let lower = key.to_ascii_lowercase();
-    if is_modifier_chord(&lower) || is_slash_paired_key(&lower) || is_function_key(&lower) {
-        return Some(OtherKeyKind::Unambiguous);
-    }
-    if STANDALONE_NAMED_KEYS.contains(&lower.as_str()) {
-        return Some(if has_brackets {
-            OtherKeyKind::Unambiguous
-        } else {
-            OtherKeyKind::WordKey
-        });
-    }
-    if has_press || has_brackets || connector != HintConnector::Bare {
-        if CONTEXTUAL_NAMED_KEYS.contains(&lower.as_str()) {
+    match lookup_named_key(key) {
+        Some(NamedKeyRole::StandaloneWord | NamedKeyRole::Esc) => {
             return Some(if has_brackets {
                 OtherKeyKind::Unambiguous
             } else {
                 OtherKeyKind::WordKey
             });
         }
-        if lower.len() == 1 {
-            let byte = lower.as_bytes()[0];
-            if byte.is_ascii_lowercase() && !matches!(byte, b'a' | b'i') {
-                return Some(OtherKeyKind::WordKey);
-            }
+        Some(NamedKeyRole::ContextualWord)
+            if has_press || has_brackets || connector != HintConnector::Bare =>
+        {
+            return Some(if has_brackets {
+                OtherKeyKind::Unambiguous
+            } else {
+                OtherKeyKind::WordKey
+            });
+        }
+        Some(_) => return None,
+        None => {}
+    }
+    if (has_press || has_brackets || connector != HintConnector::Bare) && key.len() == 1 {
+        let byte = key.as_bytes()[0].to_ascii_lowercase();
+        if byte.is_ascii_lowercase() && !matches!(byte, b'a' | b'i') {
+            return Some(OtherKeyKind::WordKey);
         }
     }
     None
@@ -612,15 +816,27 @@ fn is_action_word(word: &str) -> bool {
             .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphabetic()))
 }
 
-fn is_valid_other_action(action: &str, max_words: usize) -> bool {
+fn is_valid_other_action(action: &str, key_kind: OtherKeyKind) -> bool {
+    let max_words = match key_kind {
+        OtherKeyKind::Unambiguous => 3,
+        OtherKeyKind::WordKey => 2,
+    };
     let mut count = 0usize;
-    for word in action.split(' ') {
-        if !is_action_word(word) {
+    for word in action
+        .split(is_horizontal_space)
+        .filter(|word| !word.is_empty())
+    {
+        if !is_action_word(word) || contains_ignore_ascii_case(PROSE_STOPWORDS, word) {
             return false;
         }
-        let lower = word.to_ascii_lowercase();
-        if PROSE_STOPWORDS.contains(&lower.as_str()) {
-            return false;
+        if key_kind == OtherKeyKind::WordKey {
+            if count == 0 {
+                if !contains_ignore_ascii_case(WORD_KEY_ACTIONS, word) {
+                    return false;
+                }
+            } else if contains_ignore_ascii_case(PROSE_STATUS_WORDS, word) {
+                return false;
+            }
         }
         count += 1;
         if count > max_words {
