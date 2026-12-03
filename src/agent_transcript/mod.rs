@@ -968,7 +968,7 @@ impl View<'_> {
         // Otherwise the client's origins are as served and nothing is matched.
         let owed = match (changed_since, held.take()) {
             (Some(seen), Some(held)) => {
-                let held = held.prepare(served_floor.unwrap_or(0), seen);
+                let held = held.prepare(served_floor.unwrap_or(0), seen, request.guest);
                 let new_user =
                     (start..self.branch.len()).any(|position| self.kind(position) == Kind::User);
                 Some(

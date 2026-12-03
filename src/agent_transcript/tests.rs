@@ -3967,6 +3967,65 @@ fn a_guest_page_and_cursor_hold_no_mine_origin() {
     );
 }
 
+/// A guest polling with a cursor from before #666, shaped like the owner's
+/// and holding `mine` marks, under a reply too full for any update: the new
+/// cursor holds no `mine` (no guest page showed one, so none is owed).
+#[test]
+fn a_guest_polling_a_legacy_owner_cursor_under_a_full_reply_drops_mine() {
+    use crate::terminal::TurnOrigin;
+    use base64::Engine as _;
+
+    let held = |after: &str| {
+        let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let raw = String::from_utf8(engine.decode(after).unwrap()).unwrap();
+        let (_, held) = raw.rsplit_once('\n').unwrap();
+        held.strip_prefix('o').unwrap().to_owned()
+    };
+    let mut session = Fixture::new("origin-guest-legacy");
+    let mine_at = session.ms(session.next + 1);
+    session.user("from the app");
+    session.assistant(vec![text("ok")], "stop");
+    let other_at = session.ms(session.next + 1);
+    session.user("from a script");
+    session.assistant(vec![text("ok")], "stop");
+    let prompts = vec![
+        BrokeredPrompt::new("from the app", mine_at, TurnOrigin::Mine),
+        other_prompt("from a script", other_at),
+    ];
+    let owner = read_page(
+        &session.path,
+        &PageRequest {
+            brokered_prompts: prompts.clone(),
+            ..PageRequest::default()
+        },
+    )
+    .unwrap();
+    assert!(held(&owner.after).contains('m'), "{}", held(&owner.after));
+
+    let full = crate::agent_transcript::ReplyLimit {
+        max_bytes: 0,
+        measure: std::sync::Arc::new(|_| 1),
+    };
+    let guest = read_page(
+        &session.path,
+        &PageRequest {
+            after: Some(owner.after),
+            held_from: Some(String::new()),
+            brokered_prompts: prompts,
+            reply: Some(full),
+            guest: true,
+            ..PageRequest::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        guest.origin_updates.is_empty(),
+        "{:?}",
+        guest.origin_updates
+    );
+    assert!(!held(&guest.after).contains('m'), "{}", held(&guest.after));
+}
+
 #[test]
 fn an_after_page_clears_the_origin_of_a_user_entry_whose_mark_was_forgotten() {
     use crate::terminal::TurnOrigin;

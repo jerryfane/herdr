@@ -110,12 +110,15 @@ impl HeldOrigins {
 
     /// Fits the view to what the client holds now: the records from `floor`
     /// (the oldest it says it holds) up to `seen`. History newly held below
-    /// the view joins the records whose origins are unknown.
-    pub(super) fn prepare(mut self, floor: u32, seen: u32) -> Prepared {
+    /// the view joins the records whose origins are unknown. A `guest` holds
+    /// no `mine` mark: a cursor from before #666 may carry the owner's, but
+    /// no guest page ever showed them, so none is owed a clear.
+    pub(super) fn prepare(mut self, floor: u32, seen: u32, guest: bool) -> Prepared {
         self.known_from = self.known_from.clamp(floor, seen.max(floor));
         let known_from = self.known_from;
-        self.marks
-            .retain(|&(record, _)| record >= known_from && record < seen);
+        self.marks.retain(|&(record, origin)| {
+            record >= known_from && record < seen && !(guest && origin == TurnOrigin::Mine)
+        });
         Prepared {
             held: self,
             floor,
@@ -425,7 +428,7 @@ mod tests {
         count: usize,
     ) -> Vec<TranscriptOriginUpdate> {
         let owed = std::mem::take(held)
-            .prepare(floor, seen)
+            .prepare(floor, seen, false)
             .plan(marks, records)
             .unwrap();
         let (next, updates) = owed.admit(count);
@@ -444,7 +447,7 @@ mod tests {
     }
 
     fn owes(held: &HeldOrigins, floor: u32, seen: u32) -> bool {
-        held.clone().prepare(floor, seen).owes()
+        held.clone().prepare(floor, seen, false).owes()
     }
 
     #[test]

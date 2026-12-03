@@ -879,15 +879,14 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
             ..request.clone()
         };
         let (child_session_id, child_steps, child_model) = load_conversation(&child_path)?;
-        let mut page = page_steps_with_db(
+        return page_steps_with_db(
             &child_session_id,
             &child_steps,
             &child_request,
             limit,
             Some(&child_path),
-        )?;
-        page.model = child_model;
-        return Ok(page);
+            child_model,
+        );
     }
 
     if !path.exists() {
@@ -901,9 +900,9 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
     }
 
     let (session_id, steps, model) = load_conversation(path)?;
-    let mut page = page_steps_with_db(&session_id, &steps, request, limit, Some(path))?;
-    page.model = model;
-    Ok(page)
+    // The model goes in before the page admits origin updates, so the reply
+    // it measures is the reply sent.
+    page_steps_with_db(&session_id, &steps, request, limit, Some(path), model)
 }
 
 /// The newest pending `ask_question` in an `agy` conversation `.db`.
@@ -1166,7 +1165,7 @@ fn page_steps(
     request: &PageRequest,
     limit: usize,
 ) -> Result<Page, TranscriptError> {
-    page_steps_with_db(session_id, steps, request, limit, None)
+    page_steps_with_db(session_id, steps, request, limit, None, None)
 }
 
 fn page_steps_with_db(
@@ -1175,6 +1174,7 @@ fn page_steps_with_db(
     request: &PageRequest,
     limit: usize,
     db_path: Option<&Path>,
+    model: Option<TranscriptModel>,
 ) -> Result<Page, TranscriptError> {
     let brokered_prompts = request.brokered_prompts.as_slice();
     let origins = request.fingerprint(brokered_prompts);
@@ -1457,7 +1457,7 @@ fn page_steps_with_db(
     let held_end = steps.get(start).map_or(max_next_idx, |s| s.idx);
     let owed = match held {
         Some(held) => {
-            let held = held.prepare(served_floor.unwrap_or(0), held_end);
+            let held = held.prepare(served_floor.unwrap_or(0), held_end, request.guest);
             let new_user = steps[start..]
                 .iter()
                 .any(|step| matches!(step.payload, StepPayload::User { .. }));
@@ -1550,7 +1550,7 @@ fn page_steps_with_db(
         after: String::new(),
         pending_ask: current_pending_ask(steps),
         working: current_working(steps),
-        model: None,
+        model,
         plan: current_plan(steps),
         recap: None,
         subagents: current_subagents(session_id, steps, db_path),
@@ -6510,6 +6510,118 @@ mod tests {
             "{:?}",
             settled.origin_updates
         );
+    }
+
+    fn two_user_steps() -> Vec<DecodedStep> {
+        let step = |idx: u32, payload: StepPayload| DecodedStep {
+            idx,
+            status: STATUS_DONE,
+            step_id: format!("s{idx}"),
+            created_ms: 1000 * u64::from(idx + 1),
+            completed_ms: Some(1000 * u64::from(idx + 1)),
+            payload,
+        };
+        let reply = |idx| {
+            step(
+                idx,
+                StepPayload::Planner {
+                    thinking: String::new(),
+                    reply: "ok".into(),
+                    has_tool_calls: false,
+                },
+            )
+        };
+        vec![
+            step(0, StepPayload::User { text: "one".into() }),
+            reply(1),
+            step(2, StepPayload::User { text: "two".into() }),
+            reply(3),
+        ]
+    }
+
+    /// The model is on the page the reply limit measures (#666): with a
+    /// model, the reply that admits origin updates still fits.
+    #[test]
+    fn origin_updates_leave_room_for_the_model() {
+        use crate::terminal::TurnOrigin;
+        let steps = two_user_steps();
+        let first = page_steps("s1", &steps, &PageRequest::default(), 20).unwrap();
+        // Each update takes 100 bytes and the model 50: room for both
+        // updates without the model, for one with it.
+        let limit = crate::agent_transcript::ReplyLimit {
+            max_bytes: 200,
+            measure: std::sync::Arc::new(|page: &Page| {
+                100 * page.origin_updates.len() + if page.model.is_some() { 50 } else { 0 }
+            }),
+        };
+        let request = PageRequest {
+            after: Some(first.after),
+            held_from: Some(String::new()),
+            brokered_prompts: vec![
+                BrokeredPrompt::new("one", 900, TurnOrigin::Mine),
+                BrokeredPrompt::new("two", 2900, TurnOrigin::Mine),
+            ],
+            reply: Some(limit.clone()),
+            ..Default::default()
+        };
+        let model: TranscriptModel =
+            serde_json::from_value(serde_json::json!({"provider": "google", "id": "gemini-3-pro"}))
+                .unwrap();
+        let page = page_steps_with_db("s1", &steps, &request, 20, None, Some(model)).unwrap();
+        assert!(page.model.is_some());
+        assert_eq!(page.origin_updates.len(), 1, "{:?}", page.origin_updates);
+        assert!((limit.measure)(&page) <= limit.max_bytes);
+    }
+
+    /// A guest polling with a cursor from before #666, shaped like the
+    /// owner's and holding `mine` marks, under a reply too full for any
+    /// update: the new cursor holds no `mine`.
+    #[test]
+    fn a_guest_polling_a_legacy_owner_cursor_under_a_full_reply_drops_mine() {
+        use crate::terminal::TurnOrigin;
+        let steps = two_user_steps();
+        let prompts = vec![
+            BrokeredPrompt::new("one", 900, TurnOrigin::Mine),
+            BrokeredPrompt::new("two", 2900, TurnOrigin::Other),
+        ];
+        let held = |after: &str| match AgyCursor::decode(after, "s1").unwrap() {
+            AgyCursor::After { held, .. } => held.unwrap(),
+            cursor => panic!("{cursor:?}"),
+        };
+        let owner = page_steps(
+            "s1",
+            &steps,
+            &PageRequest {
+                brokered_prompts: prompts.clone(),
+                ..Default::default()
+            },
+            20,
+        )
+        .unwrap();
+        assert!(held(&owner.after).contains('m'), "{}", held(&owner.after));
+        let guest = page_steps(
+            "s1",
+            &steps,
+            &PageRequest {
+                after: Some(owner.after),
+                held_from: Some(String::new()),
+                brokered_prompts: prompts,
+                reply: Some(crate::agent_transcript::ReplyLimit {
+                    max_bytes: 0,
+                    measure: std::sync::Arc::new(|_| 1),
+                }),
+                guest: true,
+                ..Default::default()
+            },
+            20,
+        )
+        .unwrap();
+        assert!(
+            guest.origin_updates.is_empty(),
+            "{:?}",
+            guest.origin_updates
+        );
+        assert!(!held(&guest.after).contains('m'), "{}", held(&guest.after));
     }
 
     /// An after cursor from the origin replay (#645–#660) carries `replay`,
