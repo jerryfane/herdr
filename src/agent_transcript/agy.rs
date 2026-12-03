@@ -1570,7 +1570,7 @@ fn page_steps_with_db(
             origins: Some(origins),
             floor,
             held: Some(held.encode()),
-            tip_reply: tip_reply.clone(),
+            tip_reply,
         }
         .encode(session_id)
     });
