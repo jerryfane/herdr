@@ -627,7 +627,6 @@ mod tests {
             visible_working: true,
             process_exited: false,
             observed_at: started_at,
-            content_seq: None,
         });
 
         let plain_idle = AgentDetection {
@@ -697,7 +696,6 @@ mod tests {
             visible_working,
             process_exited,
             observed_at: started_at + AGENT_PENDING_IDLE_CAP,
-            content_seq: None,
         });
 
         assert_eq!(state.terminals[&terminal_id].turn, 1);

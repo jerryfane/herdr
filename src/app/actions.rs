@@ -170,12 +170,6 @@ pub fn notification_context(
     context
 }
 
-#[derive(Debug, Clone, Copy)]
-enum TransitionOriginSource {
-    Fixed(crate::terminal::LifecycleTransitionOrigin),
-    Hook,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaneStateUpdate {
     pub pane_id: PaneId,
@@ -1519,31 +1513,21 @@ impl AppState {
                 visible_working,
                 process_exited,
                 observed_at,
-                content_seq,
                 ..
-            } => {
-                let origin = content_seq
-                    .map(crate::terminal::LifecycleTransitionOrigin::ScreenFrame)
-                    .unwrap_or(crate::terminal::LifecycleTransitionOrigin::Unordered);
-                self.update_terminal_state_with_origin(
-                    pane_id,
-                    false,
-                    TransitionOriginSource::Fixed(origin),
-                    |terminal| {
-                        Some(terminal.set_detected_state_with_screen_signals_at(
-                            agent,
-                            state,
-                            visible_blocker,
-                            false,
-                            visible_working,
-                            process_exited,
-                            observed_at,
-                        ))
-                    },
-                )
+            } => self
+                .update_terminal_state(pane_id, |terminal| {
+                    Some(terminal.set_detected_state_with_screen_signals_at(
+                        agent,
+                        state,
+                        visible_blocker,
+                        false,
+                        visible_working,
+                        process_exited,
+                        observed_at,
+                    ))
+                })
                 .into_iter()
-                .collect()
-            }
+                .collect(),
             AppEvent::InputStateChanged { pane_id, kind, .. } => self
                 .update_terminal_input_state(pane_id, kind)
                 .into_iter()
@@ -1565,40 +1549,35 @@ impl AppState {
                 let runtime_agent = agent_label.clone();
                 let runtime_session_ref = session_ref.clone();
                 let reports_omp_runtime = source == "herdr:omp" && agent_label == "omp";
-                self.update_terminal_state_with_origin(
-                    pane_id,
-                    false,
-                    TransitionOriginSource::Hook,
-                    |terminal| {
-                        let mutation = if native_state_only {
-                            terminal.set_agent_session_ref(source, agent_label, session_ref, seq)
-                        } else {
-                            terminal.set_hook_authority_with_session_ref(
-                                source,
-                                agent_label,
-                                state,
-                                message,
+                self.update_terminal_state(pane_id, |terminal| {
+                    let mutation = if native_state_only {
+                        terminal.set_agent_session_ref(source, agent_label, session_ref, seq)
+                    } else {
+                        terminal.set_hook_authority_with_session_ref(
+                            source,
+                            agent_label,
+                            state,
+                            message,
+                            session_ref,
+                            seq,
+                        )
+                    };
+                    if mutation.is_some() && reports_omp_runtime {
+                        if let Some(session_ref) = runtime_session_ref.as_ref() {
+                            // OMP state reports carry the same exact leaf/PID proof as
+                            // lifecycle reports. Accept it under the same sequence gate so
+                            // a later successful state report cannot leave stale proof behind.
+                            terminal.set_reported_agent_session_runtime(
+                                &runtime_source,
+                                &runtime_agent,
                                 session_ref,
-                                seq,
-                            )
-                        };
-                        if mutation.is_some() && reports_omp_runtime {
-                            if let Some(session_ref) = runtime_session_ref.as_ref() {
-                                // OMP state reports carry the same exact leaf/PID proof as
-                                // lifecycle reports. Accept it under the same sequence gate so
-                                // a later successful state report cannot leave stale proof behind.
-                                terminal.set_reported_agent_session_runtime(
-                                    &runtime_source,
-                                    &runtime_agent,
-                                    session_ref,
-                                    session_cursor,
-                                    process_pid,
-                                );
-                            }
+                                session_cursor,
+                                process_pid,
+                            );
                         }
-                        mutation
-                    },
-                )
+                    }
+                    mutation
+                })
                 .into_iter()
                 .collect()
             }
@@ -1795,36 +1774,13 @@ impl AppState {
     where
         F: FnOnce(&mut crate::terminal::TerminalState) -> Option<TerminalStateMutation>,
     {
-        self.update_terminal_state_with_origin(
-            pane_id,
-            false,
-            TransitionOriginSource::Fixed(crate::terminal::LifecycleTransitionOrigin::Unordered),
-            update,
-        )
+        self.update_terminal_state_with_completion_policy(pane_id, false, update)
     }
 
     fn update_terminal_state_with_completion_policy<F>(
         &mut self,
         pane_id: PaneId,
         force_suppress_completion: bool,
-        update: F,
-    ) -> Option<PaneStateUpdate>
-    where
-        F: FnOnce(&mut crate::terminal::TerminalState) -> Option<TerminalStateMutation>,
-    {
-        self.update_terminal_state_with_origin(
-            pane_id,
-            force_suppress_completion,
-            TransitionOriginSource::Fixed(crate::terminal::LifecycleTransitionOrigin::Unordered),
-            update,
-        )
-    }
-
-    fn update_terminal_state_with_origin<F>(
-        &mut self,
-        pane_id: PaneId,
-        force_suppress_completion: bool,
-        origin_source: TransitionOriginSource,
         update: F,
     ) -> Option<PaneStateUpdate>
     where
@@ -1916,19 +1872,6 @@ impl AppState {
                 None;
             if let Some(terminal) = self.terminals.get_mut(&terminal_id) {
                 terminal.last_agent_state_change_seq = Some(self.next_agent_state_change_seq);
-                let origin = match origin_source {
-                    TransitionOriginSource::Fixed(origin) => origin,
-                    TransitionOriginSource::Hook => {
-                        crate::terminal::LifecycleTransitionOrigin::Hook(
-                            terminal.lifecycle_clock.advance_hook_seq(),
-                        )
-                    }
-                };
-                terminal.lifecycle_clock.publish_transition(
-                    self.next_agent_state_change_seq,
-                    change.state == AgentState::Working,
-                    origin,
-                );
                 // Stamp when this status began, so the app can render a compact
                 // "time in current state" badge (#173). Only here, inside the
                 // previous_state != state guard, so a same-status refresh never resets it.
@@ -3371,7 +3314,6 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
 
         let terminal_id = state.workspaces[0]
@@ -3399,7 +3341,6 @@ mod tests {
                 visible_working: false,
                 process_exited: false,
                 observed_at: std::time::Instant::now(),
-                content_seq: None,
             });
         };
         let terminal_id = state.workspaces[0]
@@ -3466,7 +3407,6 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
 
         let pane = state.workspaces[1].panes.get(&bg_pane_id).unwrap();
@@ -3501,7 +3441,6 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
 
         let terminal = state.terminals.get(&terminal_id).unwrap();
@@ -3525,7 +3464,6 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
 
         let pane = state.workspaces[1].panes.get(&bg_pane_id).unwrap();
@@ -3560,7 +3498,6 @@ mod tests {
                 visible_working: state == AgentState::Working,
                 process_exited: false,
                 observed_at: Instant::now(),
-                content_seq: None,
             });
         }
         let finished = app
@@ -3642,7 +3579,6 @@ mod tests {
                     visible_working: state == AgentState::Working,
                     process_exited: false,
                     observed_at: Instant::now(),
-                    content_seq: None,
                 });
             }
             let terminal = &app.terminals[&terminal_id];
@@ -3684,7 +3620,6 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: Instant::now(),
-            content_seq: None,
         });
         app.handle_app_event(AppEvent::CodexPromptObserved {
             pane_id,
@@ -3759,7 +3694,6 @@ mod tests {
                         visible_working: state == AgentState::Working,
                         process_exited: false,
                         observed_at: Instant::now(),
-                        content_seq: None,
                     });
                 }
                 assert!(!app.workspaces[1].panes[&pane_id].seen);
@@ -3818,7 +3752,6 @@ mod tests {
                 visible_working: false,
                 process_exited: false,
                 observed_at: Instant::now(),
-                content_seq: None,
             })
             .pop()
             .expect("direct idle state update");
@@ -3840,7 +3773,6 @@ mod tests {
                 visible_working: agent_state == AgentState::Working,
                 process_exited: false,
                 observed_at: Instant::now(),
-                content_seq: None,
             });
         }
         let update = state
@@ -3853,7 +3785,6 @@ mod tests {
                 visible_working: false,
                 process_exited: false,
                 observed_at: Instant::now(),
-                content_seq: None,
             })
             .pop()
             .expect("idle state update");
@@ -3880,7 +3811,6 @@ mod tests {
             visible_working: true,
             process_exited: false,
             observed_at: Instant::now(),
-            content_seq: None,
         });
         let exit_update = state
             .handle_app_event(AppEvent::StateChanged {
@@ -3892,7 +3822,6 @@ mod tests {
                 visible_working: false,
                 process_exited: true,
                 observed_at: Instant::now(),
-                content_seq: None,
             })
             .pop()
             .expect("process exit update");
@@ -3939,7 +3868,6 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
 
         let toast = state.toast.as_ref().unwrap();
@@ -3965,7 +3893,6 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
 
         assert!(state.toast.is_none());
@@ -3999,7 +3926,6 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
         let deadline = state.next_pending_agent_notification_deadline().unwrap();
 
@@ -4012,7 +3938,6 @@ mod tests {
             visible_working: true,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
 
         assert!(state.pending_agent_notifications.is_empty());
@@ -4037,7 +3962,6 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
         let deadline = state.next_pending_agent_notification_deadline().unwrap();
         state.active = Some(1);
@@ -4064,7 +3988,6 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
 
         let deadline = state.next_pending_agent_notification_deadline().unwrap();
@@ -4093,7 +4016,6 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
         let deadline = state.next_pending_agent_notification_deadline().unwrap();
         state.handle_app_event(AppEvent::PaneDied {
@@ -4265,7 +4187,6 @@ mod tests {
             visible_working: false,
             process_exited: true,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
 
         assert!(state.terminals[&terminal_id].reported_resume().is_none());
@@ -4400,7 +4321,6 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
         state.handle_app_event(AppEvent::HookStateReported {
             pane_id: bg_pane_id,
@@ -4422,7 +4342,6 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
 
         let terminal = state.terminals.get(&bg_terminal_id).unwrap();
@@ -4454,7 +4373,6 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
         state.handle_app_event(AppEvent::HookStateReported {
             pane_id,
@@ -4481,7 +4399,6 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
 
         let terminal = state.terminals.get(&terminal_id).unwrap();
@@ -4509,7 +4426,6 @@ mod tests {
             visible_working: true,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
         let terminal = state.terminals.get_mut(&terminal_id).unwrap();
         terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
@@ -4571,7 +4487,6 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
         state.handle_app_event(AppEvent::HookStateReported {
             pane_id,
@@ -4711,7 +4626,6 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
 
         let toast = state.toast.as_ref().unwrap();
@@ -4742,7 +4656,6 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
 
         let toast = state.toast.as_ref().unwrap();
@@ -4770,7 +4683,6 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
 
         let toast = state.toast.as_ref().unwrap();
@@ -4795,7 +4707,6 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
 
         assert!(state.toast.is_none());
@@ -4818,7 +4729,6 @@ mod tests {
             visible_working: false,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
 
         assert!(state.toast.is_none());
@@ -5422,7 +5332,6 @@ mod tests {
             visible_working: agent_state == AgentState::Working,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         };
 
         state.handle_app_event(make_state_change(AgentState::Idle));
@@ -5538,7 +5447,6 @@ mod tests {
             visible_working: true,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
 
         // The typed turn is logged, but with no known idle start any

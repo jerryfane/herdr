@@ -481,11 +481,8 @@ impl App {
         let (handoff_tx, handoff_rx) = std::sync::mpsc::channel::<PromptSubmission>();
         let waiter_respond_to = respond_to.clone();
         let event_tx = self.event_tx.clone();
-        let event_hub = self.event_hub.clone();
         let spawned = crate::thread_spawn::spawn_named("herdr-agent-prompt", move || {
-            let Ok((id, agent, completion, outcome, prompt_log_entry, submit_watch)) =
-                handoff_rx.recv()
-            else {
+            let Ok((id, agent, completion, outcome, prompt_log_entry)) = handoff_rx.recv() else {
                 return;
             };
             let result = completion.recv();
@@ -493,21 +490,6 @@ impl App {
             // written. Anything else drops the handle, which reports failure.
             // Either way the record is resolved before the caller hears back.
             let delivered = matches!(result, Ok(Ok(())));
-            if delivered {
-                if let (Some(attempt_id), Some(baseline)) = (
-                    agent.composer.attempt_id.as_deref(),
-                    submit_watch
-                        .enter_baseline
-                        .lock()
-                        .ok()
-                        .and_then(|guard| *guard),
-                ) {
-                    // Store the pre-Enter causal baseline out-of-band instead of
-                    // mutating `agent`, so the public `AgentInfo` receipt stays a
-                    // single coherent snapshot.
-                    event_hub.record_prompt_enter_baseline(attempt_id.to_string(), baseline);
-                }
-            }
             let tracked_delivery = delivered && outcome.is_some();
             match (outcome, delivered) {
                 (Some(outcome), true) => outcome.delivered(),
@@ -1427,21 +1409,6 @@ impl App {
                 return Err(encode_error(id, "agent_prompt_failed", err.to_string()));
             }
         }
-        let lifecycle_clock = self
-            .state
-            .workspaces
-            .get(ws_idx)
-            .and_then(|workspace| workspace.terminal_id(pane_id))
-            .and_then(|terminal_id| {
-                self.state.terminals.get(terminal_id).map(|terminal| {
-                    let clock = std::sync::Arc::clone(&terminal.lifecycle_clock);
-                    self.event_hub.register_terminal_lifecycle_clock(
-                        terminal_id.as_str(),
-                        std::sync::Arc::clone(&clock),
-                    );
-                    clock
-                })
-            });
         // Bind the occupant baseline HERE, before a single byte is written.
         // Capturing it after the blocking acknowledgement would adopt whatever
         // occupies the pane by then as the expected occupant.
@@ -1461,29 +1428,43 @@ impl App {
         };
         let submit_delay = agent_prompt_submit_delay(&params.text);
         let composer_baseline = runtime.detection_content_seq();
-        let detection_content_seq_handle = runtime.detection_content_seq_handle();
         let submit_watch = std::sync::Arc::new(crate::terminal::PromptSubmitWatch::default());
         let occupant_check =
             super::super::agents::runtime_agent_guard(runtime, expected_agent, expected_group);
-        let pre_enter_watch = std::sync::Arc::clone(&submit_watch);
+        let pre_enter_draft_check =
+            crate::detect::manifest::submission_verification_supported(expected_agent).then(|| {
+                (
+                    runtime.composer_frame_sampler(),
+                    std::sync::Arc::clone(&submit_watch),
+                )
+            });
         let guard = crate::pty::actor::SubmissionGuard {
             occupant_unchanged: std::sync::Arc::new(move || {
                 if !occupant_check() {
                     return false;
                 }
-                let content_seq =
-                    detection_content_seq_handle.load(std::sync::atomic::Ordering::SeqCst);
-                let stamp = lifecycle_clock
-                    .as_ref()
-                    .map(|clock| clock.snapshot())
-                    .unwrap_or_default();
-                if let Ok(mut slot) = pre_enter_watch.enter_baseline.lock() {
-                    *slot = Some(crate::api::PromptEnterBaseline {
-                        state_change_seq: stamp.state_change_seq,
-                        working: stamp.working,
-                        content_seq,
-                        hook_seq: stamp.hook_seq,
-                    });
+                if let Some((sample_composer, watch)) = pre_enter_draft_check.as_ref() {
+                    let (frame, content_seq) = sample_composer();
+                    let write = crate::terminal::ComposerWrite {
+                        attempt_id: String::new(),
+                        source: crate::terminal::ComposerInputSource::AgentPrompt,
+                        baseline_content_seq: composer_baseline,
+                    };
+                    let assessment = crate::terminal::assess_composer(
+                        Some(&write),
+                        crate::detect::manifest::composer_visual_observation(
+                            expected_agent,
+                            &frame.screen,
+                            frame.cursor,
+                            frame.frame_stable,
+                            content_seq,
+                        ),
+                    );
+                    if assessment.state == crate::terminal::ComposerAssessmentState::DraftPresent {
+                        watch
+                            .draft_observed
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
                 }
                 true
             }),
@@ -1551,14 +1532,7 @@ impl App {
         } else {
             None
         };
-        Ok((
-            id,
-            agent,
-            completion,
-            outcome,
-            prompt_log_entry,
-            submit_watch,
-        ))
+        Ok((id, agent, completion, outcome, prompt_log_entry))
     }
 
     pub(super) fn handle_agent_read(
@@ -1795,7 +1769,6 @@ type PromptSubmission = (
     Option<crate::agent_transcript::PromptOutcome>,
     // The pending prompt log entry this submission settles.
     Option<String>,
-    std::sync::Arc<crate::terminal::PromptSubmitWatch>,
 );
 
 struct ValidatedAgentPrompt {
@@ -2730,7 +2703,6 @@ mod tests {
             process_exited: true,
             observed_at,
             runtime_epoch: None,
-            content_seq: None,
         });
         app.handle_internal_event(crate::events::AppEvent::AgentProcessDetected {
             pane_id,
@@ -3602,6 +3574,145 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn defer_window_draft_promotes_post_enter_empty_composer_to_empty() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_detected_state(Some(Agent::Claude), AgentState::Idle);
+        let (runtime, mut rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+                80, 24, 0, b"", 4,
+            );
+        let empty_box = concat!(
+            "\x1b[2J\x1b[H",
+            "────────────────────────────────────────\r\n",
+            "❯ \r\n",
+            "────────────────────────────────────────\x1b[2;3H"
+        );
+        let draft_box = concat!(
+            "\x1b[2J\x1b[H",
+            "────────────────────────────────────────\r\n",
+            "❯ hello\r\n",
+            "────────────────────────────────────────\x1b[2;8H"
+        );
+        runtime.test_process_pty_bytes(empty_box.as_bytes());
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        let response_rx = start_deferred_agent_prompt(
+            &mut app,
+            "req-defer-draft",
+            AgentPromptParams {
+                input_source: None,
+                guest_prompt: None,
+                target: "reviewer".into(),
+                text: "hello".into(),
+                wait: None,
+            },
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("text reaches PTY")
+            .expect("channel open");
+
+        // Echo the draft into Claude's composer during the 300ms defer window,
+        // before Enter fires.
+        app.state
+            .runtime_for_pane_in_workspace(&app.terminal_runtimes, 0, pane_id)
+            .expect("runtime present")
+            .test_process_pty_bytes(draft_box.as_bytes());
+
+        // Wait for Enter to be written and acknowledged.
+        let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("Enter reaches PTY")
+            .expect("channel open");
+        let response = response_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("prompt responds after Enter");
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        let ResponseResult::AgentPrompted { agent: receipt, .. } = success.result else {
+            panic!("expected prompted response: {response}");
+        };
+        assert_eq!(
+            receipt.composer.state,
+            crate::api::schema::ComposerState::Unknown,
+            "receipt captured before echo has Unknown state"
+        );
+
+        // Claude clears its composer immediately after Enter, before the first
+        // post-ack agent.get poll.
+        app.state
+            .runtime_for_pane_in_workspace(&app.terminal_runtimes, 0, pane_id)
+            .expect("runtime present")
+            .test_process_pty_bytes(empty_box.as_bytes());
+
+        let post_ack = app.agent_info(0, pane_id).expect("post-ack agent info");
+        assert_eq!(post_ack.composer.attempt_id, receipt.composer.attempt_id);
+        assert_eq!(
+            post_ack.composer.state,
+            crate::api::schema::ComposerState::Empty,
+            "defer-window draft + post-Enter empty composer must report ComposerState::Empty: {:?}",
+            post_ack.composer
+        );
+
+        // Even if the turn completes before the first post-ack poll (retiring
+        // the prompt claim), a stably empty composer preserves attempt-bound
+        // Empty evidence so wait.rs still recognizes the clear.
+        let now = std::time::Instant::now();
+        app.handle_internal_event(crate::events::AppEvent::StateChanged {
+            pane_id,
+            agent: Some(Agent::Claude),
+            state: AgentState::Working,
+            visible_blocker: false,
+            visible_working: true,
+            process_exited: false,
+            observed_at: now,
+            runtime_epoch: None,
+        });
+        app.handle_internal_event(crate::events::AppEvent::StateChanged {
+            pane_id,
+            agent: Some(Agent::Claude),
+            state: AgentState::Idle,
+            visible_blocker: false,
+            visible_working: false,
+            process_exited: false,
+            observed_at: now + Duration::from_millis(50),
+            runtime_epoch: None,
+        });
+        let post_complete = app.agent_info(0, pane_id).expect("post-complete info");
+        assert_eq!(
+            post_complete.composer.attempt_id, receipt.composer.attempt_id,
+            "completed turn with empty composer must keep confirmed attempt_id: {:?}",
+            post_complete.composer
+        );
+        assert_eq!(
+            post_complete.composer.state,
+            crate::api::schema::ComposerState::Empty,
+            "completed turn with empty composer must still report ComposerState::Empty: {:?}",
+            post_complete.composer
+        );
+
+        // Once new text appears in the composer after retirement (#31), it must
+        // NOT be attributed to the retired prompt.
+        app.state
+            .runtime_for_pane_in_workspace(&app.terminal_runtimes, 0, pane_id)
+            .expect("runtime present")
+            .test_process_pty_bytes(draft_box.as_bytes());
+        let after_new_text = app.agent_info(0, pane_id).expect("after new text info");
+        assert_eq!(
+            after_new_text.composer.state,
+            crate::api::schema::ComposerState::Unknown,
+            "post-completion text must remain Unknown (#31): {:?}",
+            after_new_text.composer
+        );
+        assert_eq!(after_new_text.composer.attempt_id, None);
+    }
+
+    #[tokio::test]
     async fn non_wait_prompt_keeps_coherent_snapshot_when_status_changes_during_delay() {
         let mut app = app_with_agent();
         let pane_id = app.state.workspaces[0].tabs[0].root_pane;
@@ -3612,7 +3723,6 @@ mod tests {
         terminal.set_agent_name("reviewer".into());
         terminal.set_detected_state(Some(Agent::Codex), AgentState::Working);
         terminal.last_agent_state_change_seq = Some(8);
-        terminal.sync_lifecycle_clock();
         app.state.next_agent_state_change_seq = 8;
         let (runtime, mut rx) =
             crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
@@ -3646,7 +3756,6 @@ mod tests {
             process_exited: false,
             observed_at: std::time::Instant::now(),
             runtime_epoch: None,
-            content_seq: Some(1),
         });
 
         let response = response_rx
@@ -5327,7 +5436,6 @@ mod tests {
                 visible_working: false,
                 process_exited: false,
                 observed_at,
-                content_seq: None,
             }
         ));
         assert!(!app.handle_internal_event_with_render_impact(
@@ -5462,7 +5570,6 @@ mod tests {
             visible_working: false,
             process_exited: true,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
 
         assert_eq!(
@@ -5986,7 +6093,6 @@ mod tests {
             visible_working: state == AgentState::Working,
             process_exited: false,
             observed_at: std::time::Instant::now(),
-            content_seq: None,
         });
     }
 
@@ -8792,7 +8898,6 @@ mod tests {
                 visible_working: false,
                 process_exited,
                 observed_at: std::time::Instant::now(),
-                content_seq: None,
             });
         };
         let omp_starts = |app: &mut App, pid: u32, seq: u64| {

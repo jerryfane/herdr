@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
 use crate::api::schema::EventEnvelope;
 
@@ -17,67 +17,6 @@ struct EventHubState {
     /// all a `local_only` reader can have missed.
     local_evicted_through: u64,
     events: VecDeque<HubEvent>,
-    prompt_flights: HashMap<String, PromptFlightState>,
-    terminal_clocks: HashMap<String, std::sync::Weak<crate::terminal::TerminalLifecycleClock>>,
-    prompt_enter_baselines: VecDeque<(String, PromptEnterBaseline)>,
-}
-
-const MAX_PROMPT_ENTER_BASELINES: usize = 256;
-
-/// Causal baseline captured immediately before Enter is written to the PTY for
-/// one prompt attempt. Kept out-of-band from the public `AgentInfo` receipt so
-/// the receipt stays a coherent snapshot while `observe_prompt_effect` can tell
-/// pre-Enter frames and transitions apart from post-Enter ones.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct PromptEnterBaseline {
-    pub(crate) state_change_seq: u64,
-    pub(crate) working: bool,
-    pub(crate) content_seq: u64,
-    pub(crate) hook_seq: u64,
-}
-
-#[derive(Default)]
-struct PromptFlightState {
-    active: usize,
-    generation: u64,
-}
-
-/// Tracks overlapping `agent.prompt` submissions on the same terminal so a
-/// single lifecycle transition is never attributed to two overlapping prompts.
-pub(super) struct PromptFlightGuard {
-    inner: std::sync::Arc<std::sync::Mutex<EventHubState>>,
-    terminal_id: String,
-    generation: u64,
-    started_overlapped: bool,
-}
-
-impl PromptFlightGuard {
-    pub(super) fn overlapped(&self) -> bool {
-        if self.started_overlapped {
-            return true;
-        }
-        let Ok(state) = self.inner.lock() else {
-            return true;
-        };
-        state
-            .prompt_flights
-            .get(&self.terminal_id)
-            .is_none_or(|flight| flight.generation != self.generation)
-    }
-}
-
-impl Drop for PromptFlightGuard {
-    fn drop(&mut self) {
-        let Ok(mut state) = self.inner.lock() else {
-            return;
-        };
-        if let Some(flight) = state.prompt_flights.get_mut(&self.terminal_id) {
-            flight.active = flight.active.saturating_sub(1);
-            if flight.active == 0 {
-                state.prompt_flights.remove(&self.terminal_id);
-            }
-        }
-    }
 }
 
 struct HubEvent {
@@ -159,110 +98,6 @@ impl EventHub {
             return Vec::new();
         };
         state.events_after(sequence)
-    }
-
-    pub(super) fn begin_prompt_flight(&self, terminal_id: &str) -> PromptFlightGuard {
-        let (generation, started_overlapped) = match self.inner.lock() {
-            Ok(mut state) => {
-                let flight = state
-                    .prompt_flights
-                    .entry(terminal_id.to_string())
-                    .or_default();
-                flight.generation = flight.generation.wrapping_add(1);
-                flight.active += 1;
-                (flight.generation, flight.active > 1)
-            }
-            Err(_) => (0, true),
-        };
-        PromptFlightGuard {
-            inner: std::sync::Arc::clone(&self.inner),
-            terminal_id: terminal_id.to_string(),
-            generation,
-            started_overlapped,
-        }
-    }
-
-    pub(super) fn note_prompt_activity(&self, terminal_id: &str) {
-        let Ok(mut state) = self.inner.lock() else {
-            return;
-        };
-        if let Some(flight) = state.prompt_flights.get_mut(terminal_id) {
-            flight.generation = flight.generation.wrapping_add(1);
-        }
-    }
-
-    pub(crate) fn register_terminal_lifecycle_clock(
-        &self,
-        terminal_id: &str,
-        clock: std::sync::Arc<crate::terminal::TerminalLifecycleClock>,
-    ) {
-        let Ok(mut state) = self.inner.lock() else {
-            return;
-        };
-        state
-            .terminal_clocks
-            .retain(|_, existing| existing.strong_count() > 0);
-        state
-            .terminal_clocks
-            .insert(terminal_id.to_string(), std::sync::Arc::downgrade(&clock));
-    }
-
-    pub(super) fn evaluate_post_enter_transitions(
-        &self,
-        terminal_id: &str,
-        enter: PromptEnterBaseline,
-        baseline: u64,
-        current_seq: u64,
-        current_working: bool,
-    ) -> Option<crate::terminal::PostEnterTransitionEval> {
-        let clock = {
-            let Ok(state) = self.inner.lock() else {
-                return None;
-            };
-            state
-                .terminal_clocks
-                .get(terminal_id)
-                .and_then(std::sync::Weak::upgrade)
-        };
-        clock.map(|clock| {
-            clock.evaluate_post_enter_transitions(enter, baseline, current_seq, current_working)
-        })
-    }
-
-    pub(crate) fn record_prompt_enter_baseline(
-        &self,
-        attempt_id: String,
-        baseline: PromptEnterBaseline,
-    ) {
-        let Ok(mut state) = self.inner.lock() else {
-            return;
-        };
-        if let Some(existing) = state
-            .prompt_enter_baselines
-            .iter_mut()
-            .find(|(id, _)| *id == attempt_id)
-        {
-            existing.1 = baseline;
-            return;
-        }
-        state
-            .prompt_enter_baselines
-            .push_back((attempt_id, baseline));
-        while state.prompt_enter_baselines.len() > MAX_PROMPT_ENTER_BASELINES {
-            state.prompt_enter_baselines.pop_front();
-        }
-    }
-
-    pub(super) fn prompt_enter_baseline(&self, attempt_id: &str) -> Option<PromptEnterBaseline> {
-        let Ok(state) = self.inner.lock() else {
-            return None;
-        };
-        state
-            .prompt_enter_baselines
-            .iter()
-            .rev()
-            .find(|(id, _)| id == attempt_id)
-            .map(|(_, baseline)| *baseline)
     }
 
     /// Events after `cursor` together with the head to resume from and whether

@@ -243,6 +243,7 @@ impl App {
             // of provenance, attempt_id and author at report time. That is the
             // same degeneration family as the dead turn_at_write predicate.
             terminal.prompt_claim_retired = false;
+            terminal.last_confirmed_submit_attempt_id = None;
             if let Some(previous) = terminal.prompt_submit_abandoned.replace(flag) {
                 // "Unresolved" now means neither outcome was recorded: the
                 // watch grew a second flag in #31, so checking abandonment
@@ -650,10 +651,34 @@ impl App {
                     && composer.evidence.provenance
                         == crate::api::schema::ComposerProvenance::AgentPrompt
                 {
-                    composer.state = crate::api::schema::ComposerState::Unknown;
-                    composer.evidence.provenance = crate::api::schema::ComposerProvenance::None;
-                    composer.attempt_id = None;
-                    composer.author = None;
+                    let confirmed_retired_clear = !composer.submit_abandoned
+                        && composer.evidence.is_stable_empty()
+                        && composer.attempt_id.is_some()
+                        && terminal.last_confirmed_submit_attempt_id == composer.attempt_id;
+                    if confirmed_retired_clear {
+                        composer.state = crate::api::schema::ComposerState::Empty;
+                        composer.author = None;
+                    } else {
+                        composer.state = crate::api::schema::ComposerState::Unknown;
+                        composer.evidence.provenance = crate::api::schema::ComposerProvenance::None;
+                        composer.attempt_id = None;
+                        composer.author = None;
+                    }
+                } else if !spent
+                    && !composer.submit_abandoned
+                    && composer.evidence.provenance
+                        == crate::api::schema::ComposerProvenance::AgentPrompt
+                {
+                    if let Some(watch) = watch {
+                        if composer.state == crate::api::schema::ComposerState::DraftPresent {
+                            watch.draft_observed.store(true, Ordering::SeqCst);
+                        } else if watch.submitted.load(Ordering::SeqCst)
+                            && watch.draft_observed.load(Ordering::SeqCst)
+                            && composer.evidence.is_stable_empty()
+                        {
+                            composer.state = crate::api::schema::ComposerState::Empty;
+                        }
+                    }
                 }
                 composer
             })

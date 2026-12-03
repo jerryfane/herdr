@@ -309,7 +309,6 @@ fn active_pending_release(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn publish_state_changed_event(
     state_events: mpsc::Sender<AppEvent>,
     pane_id: PaneId,
@@ -320,7 +319,6 @@ async fn publish_state_changed_event(
     visible_working: bool,
     process_exited: bool,
     observed_at: std::time::Instant,
-    content_seq: Option<u64>,
 ) {
     // This runs on the async detector task, not the PTY reader thread.
     // Waiting for queue space here preserves correctness-critical state transitions
@@ -335,7 +333,6 @@ async fn publish_state_changed_event(
             visible_working,
             process_exited,
             observed_at,
-            content_seq,
         })
         .await
     {
@@ -425,7 +422,6 @@ struct AgentDetectionPublishUpdate {
     visible_blocker: bool,
     visible_working: bool,
     process_exited: bool,
-    content_seq: Option<u64>,
 }
 
 async fn apply_agent_detection_publish_update(
@@ -463,7 +459,6 @@ async fn apply_agent_detection_publish_update(
         update.visible_working,
         update.process_exited,
         observed_at,
-        update.content_seq,
     )
     .await;
 }
@@ -1309,7 +1304,7 @@ fn spawn_basic_detection_task(
             }
 
             let current_detection_content_seq = if agent.is_some() {
-                Some(detection_content_seq.load(Ordering::SeqCst))
+                Some(detection_content_seq.load(Ordering::Relaxed))
             } else {
                 None
             };
@@ -1326,12 +1321,8 @@ fn spawn_basic_detection_task(
                 DetectionScreenReadDecision::Skip => continue,
             }
 
-            let mut frame_content_seq = detection_content_seq.load(Ordering::SeqCst);
-            let content_changed = last_detection_text.refresh(agent, &content_seq, || {
-                let text = terminal.detection_text_for_cache();
-                frame_content_seq = detection_content_seq.load(Ordering::SeqCst);
-                text
-            });
+            let content_changed = last_detection_text
+                .refresh(agent, &content_seq, || terminal.detection_text_for_cache());
             let content = &last_detection_text.text;
             last_screen_scan_detection_content_seq = current_detection_content_seq;
             let osc_title = terminal.agent_osc_title();
@@ -1399,7 +1390,6 @@ fn spawn_basic_detection_task(
                             visible_blocker,
                             visible_working,
                             process_exited: publish_process_exited,
-                            content_seq: Some(frame_content_seq),
                         },
                         now,
                         &mut state,
@@ -3466,7 +3456,7 @@ impl PaneRuntime {
                     }
 
                     let current_detection_content_seq = if agent.is_some() {
-                        Some(detection_content_seq.load(Ordering::SeqCst))
+                        Some(detection_content_seq.load(Ordering::Relaxed))
                     } else {
                         None
                     };
@@ -3483,12 +3473,9 @@ impl PaneRuntime {
                         DetectionScreenReadDecision::Skip => continue,
                     }
 
-                    let mut frame_content_seq = detection_content_seq.load(Ordering::SeqCst);
                     let content_changed =
                         last_detection_text.refresh(agent, &text_content_seq, || {
-                            let text = terminal.detection_text_for_cache();
-                            frame_content_seq = detection_content_seq.load(Ordering::SeqCst);
-                            text
+                            terminal.detection_text_for_cache()
                         });
                     let content = &last_detection_text.text;
                     last_screen_scan_detection_content_seq = current_detection_content_seq;
@@ -3557,7 +3544,6 @@ impl PaneRuntime {
                                     visible_blocker,
                                     visible_working,
                                     process_exited: publish_process_exited,
-                                    content_seq: Some(frame_content_seq),
                                 },
                                 now,
                                 &mut state,
@@ -3876,19 +3862,30 @@ impl PaneRuntime {
     }
 
     pub(crate) fn composer_frame(&self) -> (TerminalComposerFrame, u64) {
-        let before = self.detection_content_seq.load(Ordering::Acquire);
-        let mut frame = self.terminal.composer_frame();
-        let after = self.detection_content_seq.load(Ordering::Acquire);
+        Self::sample_composer_frame(&self.terminal, &self.detection_content_seq)
+    }
+
+    pub(crate) fn composer_frame_sampler(
+        &self,
+    ) -> Box<dyn Fn() -> (TerminalComposerFrame, u64) + Send + Sync> {
+        let terminal = Arc::clone(&self.terminal);
+        let detection_content_seq = Arc::clone(&self.detection_content_seq);
+        Box::new(move || Self::sample_composer_frame(&terminal, &detection_content_seq))
+    }
+
+    fn sample_composer_frame(
+        terminal: &PaneTerminal,
+        detection_content_seq: &AtomicU64,
+    ) -> (TerminalComposerFrame, u64) {
+        let before = detection_content_seq.load(Ordering::Acquire);
+        let mut frame = terminal.composer_frame();
+        let after = detection_content_seq.load(Ordering::Acquire);
         frame.frame_stable &= before == after;
         (frame, after)
     }
 
     pub(crate) fn detection_content_seq(&self) -> u64 {
-        self.detection_content_seq.load(Ordering::SeqCst)
-    }
-
-    pub(crate) fn detection_content_seq_handle(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.detection_content_seq)
+        self.detection_content_seq.load(Ordering::Acquire)
     }
 
     pub fn terminal_title(&self) -> Option<String> {
@@ -4407,6 +4404,7 @@ impl PaneRuntime {
             Err(poisoned) => poisoned.into_inner(),
         };
         self.content_seq.fetch_add(1, Ordering::AcqRel);
+        observe_detection_content_change(bytes, &self.detection_content_seq);
         let (tx, _rx) = mpsc::channel(1);
         let result = self.terminal.process_pty_bytes(self.pane_id, 0, bytes, &tx);
         self.content_seq.fetch_add(1, Ordering::Release);
@@ -7251,7 +7249,6 @@ mod tests {
             false,
             false,
             std::time::Instant::now(),
-            None,
         );
         tokio::pin!(publish);
 
@@ -7291,7 +7288,6 @@ mod tests {
                 visible_working: false,
                 process_exited: false,
                 observed_at: _,
-                content_seq: None,
             } if delivered_pane == pane_id
         ));
     }

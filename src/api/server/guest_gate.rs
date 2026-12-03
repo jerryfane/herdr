@@ -5985,7 +5985,6 @@ pub(super) mod tests {
                         visible_working: false,
                         process_exited: false,
                         observed_at: Instant::now(),
-                        content_seq: None,
                     });
                 }
                 for (pane, from) in [

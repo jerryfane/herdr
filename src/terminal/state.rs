@@ -371,7 +371,11 @@ pub struct TerminalState {
     /// the author of composer text. Durable because the fact is only observable
     /// at the moment the watch is discarded.
     pub(crate) prompt_claim_retired: bool,
-    pub(crate) lifecycle_clock: std::sync::Arc<super::TerminalLifecycleClock>,
+    /// Attempt id of the just-completed `AgentPrompt` whose draft was observed
+    /// and submitted before its turn retired the watch. Allows a post-completion
+    /// poll of a stably empty composer to still recognize the clear without
+    /// attributing any subsequent typed text (#31).
+    pub(crate) last_confirmed_submit_attempt_id: Option<String>,
     pub last_agent_state_change_seq: Option<u64>,
     /// Wall-clock ms when the agent's CURRENT status began — set at each transition to
     /// a DIFFERENT state. None until the first detected transition. NOT persisted, so it
@@ -501,7 +505,7 @@ impl TerminalState {
             prompt_submit_abandoned: None,
             displaced_submit_unknown: false,
             prompt_claim_retired: false,
-            lifecycle_clock: std::sync::Arc::new(super::TerminalLifecycleClock::default()),
+            last_confirmed_submit_attempt_id: None,
             last_agent_state_change_seq: None,
             agent_status_since_unix_ms: None,
             turn: 0,
@@ -578,14 +582,6 @@ impl TerminalState {
         self.state = snapshot.authority.state;
         self.hook_authority = Some(snapshot.authority);
         self.agent_process_acquisition_pending = snapshot.acquisition_pending;
-        self.sync_lifecycle_clock();
-    }
-
-    pub(crate) fn sync_lifecycle_clock(&self) {
-        self.lifecycle_clock.sync_state(
-            self.last_agent_state_change_seq.unwrap_or(0),
-            self.state == AgentState::Working,
-        );
     }
 
     pub(crate) fn finish_agent_process_acquisition(&mut self) -> bool {
@@ -603,6 +599,7 @@ impl TerminalState {
         baseline_content_seq: u64,
         force_new_attempt: bool,
     ) -> String {
+        self.last_confirmed_submit_attempt_id = None;
         if !force_new_attempt
             && self
                 .composer_write
@@ -697,6 +694,16 @@ impl TerminalState {
         // it is converted into a durable one right here.
         if let Some(watch) = self.prompt_submit_abandoned.take() {
             if watch.submitted.load(std::sync::atomic::Ordering::SeqCst) {
+                if watch
+                    .draft_observed
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    self.last_confirmed_submit_attempt_id = self
+                        .composer_write
+                        .as_ref()
+                        .filter(|write| write.source == super::ComposerInputSource::AgentPrompt)
+                        .map(|write| write.attempt_id.clone());
+                }
                 self.prompt_claim_retired = true;
             }
         }
@@ -3204,7 +3211,6 @@ impl TerminalState {
         self.input_prompt_kind = None;
         self.composer_write = None;
         self.last_agent_state_change_seq = None;
-        self.sync_lifecycle_clock();
         self.agent_status_since_unix_ms = None;
         self.last_agent_completion_seq = None;
         self.launch_argv = None;
@@ -3392,7 +3398,6 @@ impl TerminalState {
         }
 
         self.state = state;
-        self.sync_lifecycle_clock();
         Some(EffectiveStateChange {
             previous_agent_label,
             previous_known_agent,
