@@ -285,6 +285,7 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         transcript_agy: true,
         prompt_log: true,
         transcript_owner_origin: true,
+        transcript_origin_updates: true,
     })
 }
 
@@ -4130,6 +4131,7 @@ mod tests {
                 transcript_agy: false,
                 prompt_log: false,
                 transcript_owner_origin: false,
+                transcript_origin_updates: false,
             }),
             None,
             None,
@@ -5031,6 +5033,10 @@ mod tests {
         assert_eq!(value["result"]["capabilities"]["transcript_agy"], true);
         assert_eq!(
             value["result"]["capabilities"]["transcript_owner_origin"],
+            true
+        );
+        assert_eq!(
+            value["result"]["capabilities"]["transcript_origin_updates"],
             true
         );
     }

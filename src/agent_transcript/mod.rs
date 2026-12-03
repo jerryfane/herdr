@@ -12,7 +12,7 @@ mod history;
 mod index;
 mod normalize;
 mod origin;
-mod replay;
+mod origin_updates;
 mod subagents;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -27,9 +27,9 @@ use base64::Engine as _;
 
 use crate::api::schema::{AskFormAnswer, PendingAsk};
 use crate::api::schema::{
-    TopicSuggestionState, TranscriptEntry, TranscriptModel, TranscriptPlanItem, TranscriptRecap,
-    TranscriptRelayDirection, TranscriptStepStatus, TranscriptSubagent, TranscriptTurnStatus,
-    TranscriptWorking,
+    TopicSuggestionState, TranscriptEntry, TranscriptModel, TranscriptOriginUpdate,
+    TranscriptPlanItem, TranscriptRecap, TranscriptRelayDirection, TranscriptStepStatus,
+    TranscriptSubagent, TranscriptTurnStatus, TranscriptWorking,
 };
 use index::{read_line, Kind, SessionIndex};
 use normalize::{
@@ -41,7 +41,7 @@ pub(crate) use origin::{
 };
 #[cfg(test)]
 pub(crate) use origin::{BROKERED_PROMPT_LIMIT, PENDING_PROMPT_LIMIT};
-use replay::Replay;
+use origin_updates::{HeldOrigins, HeldUsers};
 
 /// A user turn a remembered prompt produced: its branch position, its id and
 /// who sent the prompt.
@@ -59,21 +59,11 @@ pub(crate) const MAX_TURNS: u32 = 50;
 /// Rendered entries one page reads at most. A turn longer than this (hours of
 /// autonomous work) is split, so a page never parses a whole giant session.
 const PAGE_RECORD_BUDGET: usize = 1500;
-/// JSON bytes an `after` page re-sends at most for origin marks that changed
-/// (see [`View::page`] and [`replay`]): a client holding thousands of long
-/// prompts gets them over several polls. A single held entry larger than this
-/// goes alone, when the reply has room for it.
-pub(crate) const ORIGIN_REPLAY_BYTE_BUDGET: usize = 256 * 1024;
-/// JSON bytes an `after` reply carrying an origin replay comes to at most. The
-/// federation proxy (`proxy_federated_response` in src/api/server.rs) refuses
-/// a reply over [`crate::api::FEDERATION_MAX_RESPONSE_BYTES`] (1 MiB), and its
-/// client, seeing `delivery_unknown`, polls the same cursor again; so the
-/// replay takes only the room the rest of the page leaves under this (the
-/// page's JSON as [`Page`] serializes it, the reply's projection of it). It
-/// keeps 64 KiB aside for what the page does not hold: the JSON-RPC envelope,
-/// the agent and pane ids, and the replay fields the cursor grows by.
-pub(crate) const ORIGIN_REPLAY_REPLY_BUDGET: usize =
-    crate::api::FEDERATION_MAX_RESPONSE_BYTES - 64 * 1024;
+/// Origin updates one `after` reply carries at most (see [`origin_updates`]);
+/// the cursor keeps the rest owed for the next poll. Brokered prompts mark at
+/// most 400 turns, so every changed mark goes in one reply, and history of
+/// unknown origin takes the room left.
+pub(crate) const ORIGIN_UPDATE_LIMIT: usize = 1024;
 /// Session indexes kept warm; each is a few MB for a very long session.
 const CACHED_SESSIONS: usize = 8;
 
@@ -95,18 +85,16 @@ pub(crate) struct PageRequest {
     /// and topic pages.
     pub(crate) brokered_prompts: Vec<BrokeredPrompt>,
     /// With `after`: the `before` cursor of the oldest page the client holds,
-    /// or `""` when it holds the session from its start. Origin marks that
-    /// changed are re-sent from there instead of from the cursor's floor.
+    /// or `""` when it holds the session from its start. Origin updates
+    /// cover the user entries from there instead of from the cursor's floor.
     pub(crate) held_from: Option<String>,
     /// Show the handovers between the agent's Inbox and its topics as
     /// `relay` entries; without it they stay `user`/`note` entries.
     pub(crate) relay_entries: bool,
 }
 
-/// One transcript page. It serializes as the `agent.transcript` reply carries
-/// it (`ResponseResult::AgentTranscript` without the agent and pane ids), so
-/// the origin replay sizes the reply by the page's own JSON.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+/// One transcript page.
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Page {
     pub(crate) session_id: String,
     pub(crate) entries: Vec<TranscriptEntry>,
@@ -114,20 +102,17 @@ pub(crate) struct Page {
     pub(crate) after: String,
     pub(crate) pending_ask: Option<PendingAsk>,
     pub(crate) working: Option<TranscriptWorking>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) model: Option<TranscriptModel>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) plan: Option<Vec<TranscriptPlanItem>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) recap: Option<TranscriptRecap>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) subagents: Option<Vec<TranscriptSubagent>>,
     /// On an `after` page, the ids of the entries re-sent from before the
     /// cursor, in page order; `None` on newest and `before` pages.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) resent: Option<Vec<String>>,
+    /// On an `after` page, the origins now of the entries the cursor's
+    /// client holds whose origin changed (see [`origin_updates`]).
+    pub(crate) origin_updates: Vec<TranscriptOriginUpdate>,
     /// The page shows Inbox↔topic handovers as `relay` entries.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) relay_entries: bool,
 }
 
@@ -402,7 +387,7 @@ fn unwritten_page(path: &Path, request: &PageRequest) -> Result<Page, Transcript
         tip: None,
         origins: Some(origin::fingerprint(&request.brokered_prompts)),
         floor: Some(0),
-        replay: None,
+        held: Some(HeldOrigins::default()),
     }
     .encode(&session_id);
     Ok(Page {
@@ -417,6 +402,7 @@ fn unwritten_page(path: &Path, request: &PageRequest) -> Result<Page, Transcript
         recap: None,
         subagents: None,
         resent: request.after.as_ref().map(|_| Vec::new()),
+        origin_updates: Vec::new(),
         relay_entries: false,
     })
 }
@@ -567,14 +553,15 @@ enum Cursor {
         /// marked with; `None` in a cursor from before origins existed.
         origins: Option<u64>,
         /// The oldest record the client holds from the newest page it built
-        /// on: user entries before it are history it has not loaded, so a
-        /// changed fingerprint never re-sends them. `None` in a cursor from
-        /// before floors existed, which re-sends from the start.
+        /// on: user entries before it are history it has not loaded, so no
+        /// origin update names them. `None` in a cursor from before floors
+        /// existed, which covers the start.
         floor: Option<u32>,
-        /// An origin replay under way (see [`Replay`]), as the line
-        /// `resume end[ revisit]`. A cursor from before the replay kept its
-        /// end has only `resume`, and ends at `seen`.
-        replay: Option<Replay>,
+        /// The origins the client holds (see [`HeldOrigins`]), as the line
+        /// `o<held>`. `None` in a cursor from before origin updates (one
+        /// without the line, or with a #645–#660 replay line): every held
+        /// user entry then owes its origin.
+        held: Option<HeldOrigins>,
     },
 }
 
@@ -587,7 +574,7 @@ impl Cursor {
                 tip,
                 origins,
                 floor,
-                replay,
+                held,
             } => {
                 let tip = tip
                     .as_ref()
@@ -596,25 +583,21 @@ impl Cursor {
                 let origins = origins
                     .map(|origins| format!("\n{origins:x}"))
                     .unwrap_or_default();
-                // A replay line needs the floor line before it; a missing
-                // floor re-sends from the start, as floor 0 does.
-                let floor = replay
+                // The held line needs the floor line before it; a missing
+                // floor covers the start, as floor 0 does.
+                let floor = held
+                    .as_ref()
                     .map(|_| floor.unwrap_or(0))
                     .or(*floor)
                     .filter(|_| !origins.is_empty())
                     .map(|floor| format!("\n{floor}"))
                     .unwrap_or_default();
-                let replay = replay
+                let held = held
+                    .as_ref()
                     .filter(|_| !origins.is_empty())
-                    .map(|replay| {
-                        let revisit = replay
-                            .revisit
-                            .map(|revisit| format!(" {revisit}"))
-                            .unwrap_or_default();
-                        format!("\n{} {}{revisit}", replay.resume, replay.end)
-                    })
+                    .map(|held| format!("\no{}", held.encode()))
                     .unwrap_or_default();
-                format!("1\na\n{session_id}\n{seen}\n{tip}{origins}{floor}{replay}")
+                format!("1\na\n{session_id}\n{seen}\n{tip}{origins}{floor}{held}")
             }
         };
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
@@ -648,23 +631,24 @@ impl Cursor {
                 id: id.to_owned(),
             }),
             "a" => {
-                let (tip, origins, floor, replay) = match id.split_once('\n') {
+                let (tip, origins, floor, held) = match id.split_once('\n') {
                     Some((tip, rest)) => {
                         let mut rest = rest.splitn(3, '\n');
                         let origins = u64::from_str_radix(rest.next().unwrap_or_default(), 16)
                             .map_err(|_| TranscriptError::CursorExpired)?;
-                        let mut record = || {
-                            rest.next()
-                                .map(str::parse)
-                                .transpose()
-                                .map_err(|_| TranscriptError::CursorExpired)
-                        };
-                        let floor: Option<u32> = record()?;
-                        let replay = rest
+                        let floor: Option<u32> = rest
                             .next()
-                            .map(|line| decode_replay(line, number))
-                            .transpose()?;
-                        (tip, Some(origins), floor, replay)
+                            .map(str::parse)
+                            .transpose()
+                            .map_err(|_| TranscriptError::CursorExpired)?;
+                        // A line this did not write (a #645–#660 replay
+                        // line) leaves the held origins unknown, never an
+                        // error the client would poll into again.
+                        let held = rest
+                            .next()
+                            .and_then(|line| line.strip_prefix('o'))
+                            .and_then(HeldOrigins::decode);
+                        (tip, Some(origins), floor, held)
                     }
                     None => (id, None, None, None),
                 };
@@ -680,34 +664,12 @@ impl Cursor {
                     tip,
                     origins,
                     floor,
-                    replay,
+                    held,
                 })
             }
             _ => Err(TranscriptError::CursorExpired),
         }
     }
-}
-
-/// An `after` cursor's replay line; `seen` ends one with only `resume`.
-fn decode_replay(line: &str, seen: u32) -> Result<Replay, TranscriptError> {
-    let mut numbers = line.split(' ').map(str::parse::<u32>);
-    let mut next = || {
-        numbers
-            .next()
-            .transpose()
-            .map_err(|_| TranscriptError::CursorExpired)
-    };
-    let resume = next()?.ok_or(TranscriptError::CursorExpired)?;
-    let end = next()?.unwrap_or(seen);
-    let revisit = next()?;
-    if next()?.is_some() {
-        return Err(TranscriptError::CursorExpired);
-    }
-    Ok(Replay {
-        resume,
-        end,
-        revisit,
-    })
 }
 
 struct View<'a> {
@@ -718,38 +680,29 @@ struct View<'a> {
     relays: Relays,
 }
 
-/// The branch as an origin replay walks it: records by position, user
-/// records rendered with their marks now.
-struct HeldTurns<'v, 'a> {
-    view: &'v View<'a>,
-    prompts: &'v [BrokeredPrompt],
-    /// The prompts' marks, matched once a user record needs them.
-    marks: Option<Vec<MarkedTurn>>,
-}
-
-impl replay::Held for HeldTurns<'_, '_> {
+impl HeldUsers for View<'_> {
     fn position(&self, number: u32) -> usize {
-        self.view.branch.partition_point(|&record| record < number)
+        self.branch.partition_point(|&record| record < number)
     }
 
     fn number(&self, position: usize) -> u32 {
-        self.view.branch[position]
+        self.branch[position]
     }
 
-    fn user_entries(
-        &mut self,
-        position: usize,
-    ) -> Result<Option<Vec<TranscriptEntry>>, TranscriptError> {
-        if self.view.kind(position) != Kind::User {
+    fn len(&self) -> usize {
+        self.branch.len()
+    }
+
+    fn user_id(&self, position: usize) -> Result<Option<String>, TranscriptError> {
+        if self.kind(position) != Kind::User {
             return Ok(None);
         }
         let mut rendered = Vec::new();
-        self.view.render(position, position + 1, &mut rendered)?;
-        if self.marks.is_none() {
-            self.marks = Some(self.view.marked_user_turns(self.prompts)?);
-        }
-        mark_origins(&mut rendered, self.marks.as_deref().unwrap_or_default());
-        Ok(Some(rendered))
+        self.render(position, position + 1, &mut rendered)?;
+        Ok(rendered.into_iter().find_map(|entry| match entry {
+            TranscriptEntry::User { id, .. } => Some(id),
+            _ => None,
+        }))
     }
 }
 
@@ -848,7 +801,7 @@ impl View<'_> {
     ) -> Result<Page, TranscriptError> {
         let session_id = self.session_id().to_owned();
         let origins = origin::fingerprint(brokered_prompts);
-        let (start, end, changed_since, served_origins, served_floor, issued_floor, carried) =
+        let (start, end, changed_since, served_origins, served_floor, mut held) =
             match (&request.before, &request.after) {
                 (Some(token), _) => {
                     let Cursor::Before { record, id } = Cursor::decode(token, &session_id)? else {
@@ -858,15 +811,7 @@ impl View<'_> {
                         .valid_record(record, &id)
                         .and_then(|record| self.position_of(record))
                         .ok_or(TranscriptError::CursorExpired)?;
-                    (
-                        self.page_start(end, limit),
-                        end,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                    )
+                    (self.page_start(end, limit), end, None, None, None, None)
                 }
                 (None, Some(token)) => {
                     let Cursor::After {
@@ -874,7 +819,7 @@ impl View<'_> {
                         tip,
                         origins,
                         floor,
-                        replay,
+                        held,
                     } = Cursor::decode(token, &session_id)?
                     else {
                         return Err(TranscriptError::CursorExpired);
@@ -888,62 +833,31 @@ impl View<'_> {
                             .ok_or(TranscriptError::CursorExpired)?;
                     }
                     let start = self.branch.partition_point(|&record| record < seen);
-                    let held = self.held_floor(request.held_from.as_deref(), &session_id, floor);
+                    let served_floor =
+                        self.held_floor(request.held_from.as_deref(), &session_id, floor);
                     (
                         start,
                         self.budget_end(start),
                         Some(seen),
                         origins,
-                        held,
-                        floor,
-                        replay,
+                        served_floor,
+                        Some(held.unwrap_or_else(|| HeldOrigins::unknown_before(seen))),
                     )
                 }
                 (None, None) => {
                     let end = self.branch.len();
-                    (
-                        self.page_start(end, limit),
-                        end,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                    )
+                    (self.page_start(end, limit), end, None, None, None, None)
                 }
             };
         let floor_at = |floor: Option<u32>| {
             self.branch
                 .partition_point(|&record| record < floor.unwrap_or(0))
         };
-        // The origin replay this poll owes (see `replay`). The prompts this
-        // client was served with changed (a prompt was delivered, or one was
-        // forgotten): every user entry the client holds before its cursor goes
-        // again, under the same id, with its mark now or none, since it may
-        // have gone out unmarked or with a mark retention has since cleared
-        // (the cursor cannot tell which). Entries before its floor are history
-        // it has not loaded: an older page brings them marked, and a client
-        // that got them here would show them after its newest turn. With the
-        // same prompts, history the client newly says it holds (`held_from`
-        // below the floor its cursor was issued with) may have been loaded
-        // under other prompts: the user entries of that newly held range go
-        // again. The replay takes the room the rest of the reply leaves, and
-        // the cursor carries what is left to the next poll.
-        let owed = changed_since.and_then(|seen| {
-            Replay::owed(
-                carried,
-                served_origins != Some(origins),
-                served_floor.unwrap_or(0),
-                issued_floor.unwrap_or(0),
-                seen,
-            )
-        });
         let mut entries = Vec::new();
         if let Some(seen) = changed_since {
             self.resend_changed(seen, floor_at(served_floor), start, end, &mut entries)?;
         }
-        // Everything rendered so far precedes the new range: it is re-sent,
-        // as the replay put before it is.
+        // Everything rendered so far precedes the new range: it is re-sent.
         let resent = changed_since.map(|_| {
             entries
                 .iter()
@@ -964,13 +878,34 @@ impl View<'_> {
                 start
             }
         };
+        // The origin updates this poll owes (see `origin_updates`). Marks
+        // change when the prompts do (one was delivered or forgotten) or when
+        // a new user turn moves a match; the cursor may also still owe some
+        // (past the last reply's cap, or for held history of unknown origin).
+        // Otherwise the client's origins are as served and nothing is matched.
+        let mut origin_updates = Vec::new();
+        if let (Some(seen), Some(held)) = (changed_since, held.as_mut()) {
+            let floor = served_floor.unwrap_or(0);
+            held.hold(floor, seen);
+            let new_user =
+                (start..self.branch.len()).any(|position| self.kind(position) == Kind::User);
+            if served_origins != Some(origins) || new_user || held.owes(floor) {
+                let now = match marks.take() {
+                    Some(marks) => marks,
+                    None => self.marked_user_turns(brokered_prompts)?,
+                };
+                origin_updates = held.update(floor, seen, &now, self)?;
+                marks = Some(now);
+            }
+        }
         let has_user = entries
             .iter()
             .any(|entry| matches!(entry, TranscriptEntry::User { .. }));
         if marks.is_none() && has_user {
             marks = Some(self.marked_user_turns(brokered_prompts)?);
         }
-        mark_origins(&mut entries, marks.as_deref().unwrap_or_default());
+        let marks = marks.unwrap_or_default();
+        mark_origins(&mut entries, &marks);
         let before = (changed_since.is_none() && start > 0).then(|| {
             let record = self.branch[start];
             Cursor::Before {
@@ -998,20 +933,37 @@ impl View<'_> {
                     .unwrap_or(self.index.records.len() as u32),
             ),
         };
-        let cursor = |replay| Cursor::After {
+        // The origins the client holds once it has this page: an `after`
+        // page's, with the marks of the entries it delivered; a newest
+        // page's own marks from its floor. A `before` page's `after` cursor
+        // knows nothing of what the client holds.
+        let held = match (changed_since, held) {
+            (Some(served), Some(mut held)) => {
+                held.deliver(&marks, self, served, seen);
+                held
+            }
+            (None, _) if request.before.is_none() => {
+                let floor = floor.unwrap_or(0);
+                let mut held = HeldOrigins::unknown_before(floor);
+                held.deliver(&marks, self, floor, seen);
+                held
+            }
+            _ => HeldOrigins::unknown_before(seen),
+        };
+        let after = Cursor::After {
             seen,
-            tip: tip.clone(),
+            tip,
             origins: Some(origins),
             floor,
-            replay,
-        };
-        let after = cursor(None).encode(&session_id);
+            held: Some(held),
+        }
+        .encode(&session_id);
         let LiveState {
             ask: pending_ask,
             working,
             form_html: _,
         } = self.live_state()?;
-        let mut page = Page {
+        Ok(Page {
             session_id,
             entries,
             before,
@@ -1023,28 +975,9 @@ impl View<'_> {
             recap: self.current_recap()?,
             subagents: self.current_subagents()?,
             resent,
+            origin_updates,
             relay_entries: !matches!(self.relays, Relays::None),
-        };
-        if let Some(owed) = owed {
-            let mut held = HeldTurns {
-                view: self,
-                prompts: brokered_prompts,
-                marks,
-            };
-            // Every part of this cursor goes on later polls too.
-            let least_after = page.after.clone();
-            let next = replay::resend(
-                &mut page,
-                &least_after,
-                owed,
-                served_floor.unwrap_or(0),
-                &mut held,
-            )?;
-            if next.is_some() {
-                page.after = cursor(next).encode(&page.session_id);
-            }
-        }
-        Ok(page)
+        })
     }
 
     /// The selected model with the effort the harness runs it at.
@@ -1259,10 +1192,10 @@ impl View<'_> {
         Ok(None)
     }
 
-    /// The floor an `after` page re-sends origin marks from: the cursor's,
-    /// lowered to the oldest history the client says it holds (`held_from`).
-    /// A legacy cursor without a floor already re-sends from the start; a
-    /// `held_from` this file did not issue is ignored.
+    /// The oldest record an `after` page's origin updates cover: the
+    /// cursor's floor, lowered to the oldest history the client says it
+    /// holds (`held_from`). A legacy cursor without a floor already covers
+    /// the start; a `held_from` this file did not issue is ignored.
     fn held_floor(
         &self,
         held_from: Option<&str>,

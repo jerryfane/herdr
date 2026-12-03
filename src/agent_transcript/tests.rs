@@ -3367,8 +3367,27 @@ fn without_remembered_prompts_no_user_turn_is_marked() {
     );
 }
 
+/// The origins a page updates, by entry id.
+fn origin_updates(page: &Page) -> Vec<(String, Option<crate::terminal::TurnOrigin>)> {
+    page.origin_updates
+        .iter()
+        .map(|update| (update.id.clone(), update.origin))
+        .collect()
+}
+
+/// The ids of the user entries a page carries.
+fn user_ids(page: &Page) -> Vec<String> {
+    page.entries
+        .iter()
+        .filter_map(|entry| match entry {
+            TranscriptEntry::User { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
-fn every_user_entry_marked_after_it_was_sent_is_resent_on_the_next_after_page() {
+fn every_user_entry_marked_after_it_was_sent_gets_its_origin_on_the_next_after_page() {
     use crate::terminal::TurnOrigin;
 
     // Two automation prompts; the client first read both entries before
@@ -3392,8 +3411,11 @@ fn every_user_entry_marked_after_it_was_sent_is_resent_on_the_next_after_page() 
             ("second automation".into(), None)
         ]
     );
+    assert!(first.origin_updates.is_empty(), "newest pages have none");
+    let held = user_ids(&first);
 
-    // Both are confirmed; the next `after` page re-sends both, same ids.
+    // Both are confirmed; the next `after` page updates both by id, oldest
+    // first, and sends neither entry again.
     let delivered = vec![
         other_prompt("first automation", first_at),
         other_prompt("second automation", second_at),
@@ -3404,32 +3426,27 @@ fn every_user_entry_marked_after_it_was_sent_is_resent_on_the_next_after_page() 
         &request(Some(&first.after), delivered.clone()),
     )
     .unwrap();
+    assert!(user_origins(&next).is_empty(), "{:?}", next.entries);
     assert_eq!(
-        user_origins(&next),
+        origin_updates(&next),
         vec![
-            ("first automation".into(), Some(TurnOrigin::Other)),
-            ("second automation".into(), Some(TurnOrigin::Other))
+            (held[0].clone(), Some(TurnOrigin::Other)),
+            (held[1].clone(), Some(TurnOrigin::Other)),
         ]
     );
-    let ids = |page: &Page| -> Vec<String> {
-        page.entries
-            .iter()
-            .filter_map(|entry| match entry {
-                TranscriptEntry::User { id, .. } => Some(id.clone()),
-                _ => None,
-            })
-            .collect()
-    };
-    assert_eq!(ids(&next), ids(&first));
 
-    // Nothing changed since: they are not sent again.
+    // Nothing changed since: no update again.
     let again = read_page(&session.path, &request(Some(&next.after), delivered)).unwrap();
-    assert!(user_origins(&again).is_empty(), "{:?}", again.entries);
+    assert!(
+        again.origin_updates.is_empty(),
+        "{:?}",
+        again.origin_updates
+    );
 }
-
 /// An `after` page lists the entries it re-sent from before the cursor (the
-/// late-marked prompt and the step whose status changed), and nothing that
-/// was appended since, whatever its origin or clock.
+/// step whose status changed), and nothing that was appended since, whatever
+/// its origin or clock. The late-marked prompt is not re-sent: its origin
+/// goes as an update.
 #[test]
 fn an_after_page_lists_its_resent_entries() {
     let mut session = Fixture::new("resent");
@@ -3459,11 +3476,12 @@ fn an_after_page_lists_its_resent_entries() {
     )
     .unwrap();
     let step = format!("{message}:c1");
-    assert_eq!(next.resent, Some(vec![automation.clone(), step.clone()]));
+    assert_eq!(next.resent, Some(vec![step.clone()]));
+    assert_eq!(ids(&next.entries)[0], step, "re-sent entries come first");
+    assert!(!ids(&next.entries).contains(&automation), "{next:?}");
     assert_eq!(
-        &ids(&next.entries)[..2],
-        &[automation, step],
-        "re-sent entries come first"
+        origin_updates(&next),
+        vec![(automation, Some(crate::terminal::TurnOrigin::Other))]
     );
     let all = ids(&next.entries);
     assert!(all.contains(&guest), "{all:?}");
@@ -3517,12 +3535,11 @@ fn an_after_page_with_only_new_entries_has_an_empty_resent() {
 }
 
 /// A long-running agent shared with a guest: the client loaded only the
-/// newest turn. When the guest's next prompt is delivered, the fingerprint
-/// changes; the `after` page must not re-send the guest's older prompts from
-/// history the client never loaded, or the client appends them after its
-/// newest turn as prompts without replies.
+/// newest turn. When the guest's next prompt is delivered, the `after` page
+/// updates the held entry only: never the guest's older prompt from history
+/// the client never loaded.
 #[test]
-fn an_after_page_resends_marked_entries_only_from_the_clients_window() {
+fn an_after_page_updates_origins_only_in_the_clients_window() {
     use crate::terminal::TurnOrigin;
 
     let mut session = Fixture::new("origin-floor");
@@ -3545,6 +3562,7 @@ fn an_after_page_resends_marked_entries_only_from_the_clients_window() {
         user_origins(&first),
         vec![("guest: held question".into(), None)]
     );
+    let held = user_ids(&first);
 
     let new_at = session.ms(session.next + 1);
     session.user("guest: new question");
@@ -3560,33 +3578,36 @@ fn an_after_page_resends_marked_entries_only_from_the_clients_window() {
     )
     .unwrap();
     assert_eq!(
+        origin_updates(&next),
+        vec![(held[0].clone(), Some(TurnOrigin::Other))]
+    );
+    assert_eq!(
         user_origins(&next),
-        vec![
-            ("guest: held question".into(), Some(TurnOrigin::Other)),
-            ("guest: new question".into(), Some(TurnOrigin::Other)),
-        ]
+        vec![("guest: new question".into(), Some(TurnOrigin::Other))]
     );
 
-    // The floor stays with the window the next `after` page extends.
+    // The floor stays with the window the next `after` page extends: what it
+    // holds is as served, and the newest entry comes marked.
     let last_at = session.ms(session.next + 1);
     session.user("guest: last question");
     let mut all = delivered;
     all.push(other_prompt("guest: last question", last_at));
     let later = read_page(&session.path, &request(Some(&next.after), None, all)).unwrap();
+    assert!(
+        later.origin_updates.is_empty(),
+        "{:?}",
+        later.origin_updates
+    );
     assert_eq!(
         user_origins(&later),
-        vec![
-            ("guest: held question".into(), Some(TurnOrigin::Other)),
-            ("guest: new question".into(), Some(TurnOrigin::Other)),
-            ("guest: last question".into(), Some(TurnOrigin::Other)),
-        ]
+        vec![("guest: last question".into(), Some(TurnOrigin::Other))]
     );
 }
 
 /// The client read the newest turn, then scrolled in the older one while
 /// both prompts were still unconfirmed. Once both are delivered, its next
 /// `after` poll (on the newest page's cursor, saying it holds the session
-/// from its start) gets both entries back marked, not only the newest.
+/// from its start) updates both entries, oldest first, not only the newest.
 #[test]
 fn scrolled_history_receives_late_origin_updates() {
     use crate::terminal::TurnOrigin;
@@ -3620,6 +3641,7 @@ fn scrolled_history_receives_late_origin_updates() {
         vec![("guest: first question".into(), None)]
     );
     assert_eq!(older.before, None, "the client now holds the whole session");
+    let held = [user_ids(&older), user_ids(&newest)].concat();
 
     let delivered = vec![
         other_prompt("guest: first question", first_at),
@@ -3635,11 +3657,12 @@ fn scrolled_history_receives_late_origin_updates() {
         },
     )
     .unwrap();
+    assert!(user_origins(&next).is_empty(), "{:?}", next.entries);
     assert_eq!(
-        user_origins(&next),
+        origin_updates(&next),
         vec![
-            ("guest: first question".into(), Some(TurnOrigin::Other)),
-            ("guest: second question".into(), Some(TurnOrigin::Other)),
+            (held[0].clone(), Some(TurnOrigin::Other)),
+            (held[1].clone(), Some(TurnOrigin::Other)),
         ]
     );
 }
@@ -3648,9 +3671,9 @@ fn scrolled_history_receives_late_origin_updates() {
 /// unconfirmed, but its next `after` poll left before the scroll landed and
 /// still said it held only the newest page. That poll consumed the changed
 /// fingerprint. The poll after it, saying it holds the whole session with the
-/// same prompts, must still bring the newly held entry's late mark, once.
+/// same prompts, must still bring the newly held entry's late origin, once.
 #[test]
-fn a_widened_floor_replays_late_origins_of_newly_held_history() {
+fn a_widened_floor_updates_late_origins_of_newly_held_history() {
     use crate::terminal::TurnOrigin;
 
     let mut session = Fixture::new("origin-widened");
@@ -3702,249 +3725,50 @@ fn a_widened_floor_replays_late_origins_of_newly_held_history() {
     // In flight before the older page landed: the newest page's window only.
     let first = poll(&newest.after, newest.before.clone());
     assert_eq!(
-        user_origins(&first),
-        vec![("guest: newer question".into(), Some(TurnOrigin::Other))]
+        origin_updates(&first),
+        vec![(user_ids(&newest)[0].clone(), Some(TurnOrigin::Other))]
     );
-    // Same prompts, wider window: the newly held entry gets its mark.
+    // Same prompts, wider window: the newly held entry gets its origin.
     let widened = poll(&first.after, Some(String::new()));
     assert_eq!(
-        user_origins(&widened),
-        vec![("guest 2: older question".into(), Some(TurnOrigin::Other))]
+        origin_updates(&widened),
+        vec![(user_ids(&older)[0].clone(), Some(TurnOrigin::Other))]
     );
     // Nothing more once the window and the prompts are both as served.
     let settled = poll(&widened.after, Some(String::new()));
-    assert!(user_origins(&settled).is_empty(), "{:?}", settled.entries);
-}
-
-/// The client holds 40 long guest turns, read as a newest page and the
-/// history before it, all unmarked. One prompt-set change then marks every
-/// one of them. The replay comes back in pages under the replay budget (a
-/// federated reply is capped at 1 MiB), each cursor continuing where the last
-/// stopped, until all 40 are marked and nothing more is replayed.
-#[test]
-fn an_origin_replay_of_long_history_is_paged_under_the_budget() {
-    use crate::terminal::TurnOrigin;
-
-    let mut session = Fixture::new("origin-replay-budget");
-    let mut delivered = Vec::new();
-    for n in 0..40 {
-        let at = session.ms(session.next + 1);
-        let question = format!("guest: question {n:02} {}", "x".repeat(28 * 1024));
-        session.user(&question);
-        session.assistant(vec![text("answer")], "stop");
-        delivered.push(other_prompt(&question, at));
-    }
-    let newest = read_page(
-        &session.path,
-        &PageRequest {
-            limit: Some(40),
-            ..PageRequest::default()
-        },
-    )
-    .unwrap();
-    let mut held_from = newest.before.clone();
-    let mut unmarked = user_origins(&newest);
-    while let Some(before) = held_from.clone() {
-        let older = read_page(
-            &session.path,
-            &PageRequest {
-                before: Some(before),
-                ..PageRequest::default()
-            },
-        )
-        .unwrap();
-        unmarked.extend(user_origins(&older));
-        held_from = older.before;
-    }
-    assert_eq!(unmarked.len(), 40);
-    assert!(unmarked.iter().all(|(_, origin)| origin.is_none()));
-
-    let mut after = newest.after.clone();
-    let mut marked = Vec::new();
-    let mut replies = 0;
-    loop {
-        let page = read_page(
-            &session.path,
-            &PageRequest {
-                after: Some(after.clone()),
-                held_from: Some(String::new()),
-                brokered_prompts: delivered.clone(),
-                ..PageRequest::default()
-            },
-        )
-        .unwrap();
-        let bytes = serde_json::to_vec(&page.entries).unwrap().len();
-        assert!(
-            bytes <= crate::agent_transcript::ORIGIN_REPLAY_BYTE_BUDGET,
-            "reply {replies} carried {bytes} bytes of entries"
-        );
-        let origins = user_origins(&page);
-        if origins.is_empty() {
-            break;
-        }
-        assert_ne!(page.after, after, "the cursor advances");
-        after = page.after;
-        marked.extend(origins);
-        replies += 1;
-        assert!(replies <= 40, "the replay never finishes");
-    }
-    assert!(replies > 1, "the replay was split");
-    assert!(marked
-        .iter()
-        .all(|(_, origin)| *origin == Some(TurnOrigin::Other)));
-    let mut marked: Vec<_> = marked.into_iter().map(|(text, _)| text).collect();
-    let mut expected: Vec<_> = unmarked.into_iter().map(|(text, _)| text).collect();
-    marked.sort();
-    expected.sort();
-    assert_eq!(marked, expected, "every entry is marked exactly once");
-}
-
-/// `count` guest turns with 28 KiB questions; the questions, and the prompts
-/// that delivered them.
-fn long_guest_turns(session: &mut Fixture, count: usize) -> (Vec<String>, Vec<BrokeredPrompt>) {
-    let mut questions = Vec::new();
-    let mut delivered = Vec::new();
-    for n in 0..count {
-        let at = session.ms(session.next + 1);
-        let question = format!("guest: question {n:02} {}", "x".repeat(28 * 1024));
-        session.user(&question);
-        session.assistant(vec![text("answer")], "stop");
-        delivered.push(other_prompt(&question, at));
-        questions.push(question);
-    }
-    (questions, delivered)
-}
-
-/// Owner turns a poll brings as new: about 820 KB of answers.
-fn long_new_turns(session: &mut Fixture) {
-    for n in 0..25 {
-        session.user(&format!("owner: follow-up {n:02}"));
-        session.assistant(vec![text(&"y".repeat(32 * 1024))], "stop");
-    }
-}
-
-/// Bytes of the reply a peer sends with `page`: what the federation proxy
-/// refuses past `FEDERATION_MAX_RESPONSE_BYTES`.
-pub(crate) fn wire_len(page: &Page) -> usize {
-    let reply = crate::api::schema::SuccessResponse {
-        id: "req-1".into(),
-        result: crate::api::schema::ResponseResult::AgentTranscript {
-            agent: "omp".into(),
-            pane_id: "w1-1".into(),
-            session_id: page.session_id.clone(),
-            entries: page.entries.clone(),
-            before: page.before.clone(),
-            after: page.after.clone(),
-            pending_ask: page.pending_ask.clone(),
-            working: page.working.clone(),
-            model: page.model.clone(),
-            plan: page.plan.clone(),
-            recap: page.recap.clone(),
-            subagents: page.subagents.clone(),
-            resent: page.resent.clone(),
-            relay_entries: page.relay_entries,
-        },
-    };
-    serde_json::to_vec(&reply).unwrap().len() + 1
-}
-
-/// The user entries `page` re-sends, by text, with their marks.
-pub(crate) fn resent_origins(page: &Page) -> Vec<(String, Option<crate::terminal::TurnOrigin>)> {
-    let resent = page.resent.as_deref().unwrap_or_default();
-    page.entries
-        .iter()
-        .filter_map(|entry| match entry {
-            TranscriptEntry::User {
-                id, text, origin, ..
-            } if resent.contains(id) => Some((text.clone(), *origin)),
-            _ => None,
-        })
-        .collect()
-}
-
-/// #645 review: a poll that brought 821,412 bytes of new turns beside 259,317
-/// bytes of origin replay made a 1,080,413-byte reply, which the federation
-/// proxy refuses. The replay takes only the room the new turns leave, and the
-/// rest of it follows on the next poll.
-#[test]
-fn an_origin_replay_beside_new_turns_keeps_the_reply_under_the_proxy_cap() {
-    use crate::terminal::TurnOrigin;
-
-    let mut session = Fixture::new("origin-replay-reply-cap");
-    let (questions, delivered) = long_guest_turns(&mut session, 10);
-    let held = read_page(
-        &session.path,
-        &PageRequest {
-            limit: Some(10),
-            ..PageRequest::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(held.before, None);
-    assert!(user_origins(&held)
-        .iter()
-        .all(|(_, origin)| origin.is_none()));
-    long_new_turns(&mut session);
-
-    let mut after = held.after.clone();
-    let mut marked = Vec::new();
-    for poll in 0.. {
-        assert!(poll < 10, "the replay never finishes");
-        let page = read_page(
-            &session.path,
-            &PageRequest {
-                after: Some(after.clone()),
-                brokered_prompts: delivered.clone(),
-                ..PageRequest::default()
-            },
-        )
-        .unwrap();
-        let bytes = wire_len(&page);
-        assert!(
-            bytes <= crate::api::FEDERATION_MAX_RESPONSE_BYTES,
-            "poll {poll} made a {bytes}-byte reply"
-        );
-        if poll == 0 {
-            let new = user_origins(&page)
-                .into_iter()
-                .filter(|(text, _)| text.starts_with("owner: "))
-                .count();
-            assert_eq!(new, 25, "the new turns come first");
-        }
-        let resent = resent_origins(&page);
-        if poll > 0 && resent.is_empty() {
-            break;
-        }
-        assert_ne!(page.after, after, "the cursor advances");
-        after = page.after;
-        marked.extend(resent);
-    }
-    assert!(marked
-        .iter()
-        .all(|(_, origin)| *origin == Some(TurnOrigin::Other)));
-    let marked: Vec<_> = marked.into_iter().map(|(text, _)| text).collect();
-    assert_eq!(
-        marked, questions,
-        "every held turn is marked once, in order"
+    assert!(
+        settled.origin_updates.is_empty(),
+        "{:?}",
+        settled.origin_updates
     );
+    for page in [&first, &widened, &settled] {
+        assert!(user_origins(page).is_empty(), "{:?}", page.entries);
+    }
 }
 
-/// #645 review: one pasted prompt larger than the whole replay budget went
-/// out whole as the first replayed record, past the budget and, beside new
-/// turns, past the proxy cap. It now waits while the new turns leave it too
-/// little room, then goes alone, and every poll moves the cursor on.
+/// #652 review, without a byte budget: a held 950 KiB pasted log is marked
+/// late on the poll where an ask comes up. The update names the entry by id,
+/// so the reply stays small beside the ask, and it goes once.
 #[test]
-fn an_oversized_held_prompt_waits_for_room_then_goes_alone() {
+fn a_late_mark_on_a_huge_held_prompt_goes_once_beside_a_pending_ask() {
     use crate::terminal::TurnOrigin;
 
-    let mut session = Fixture::new("origin-replay-oversized");
+    let mut session = Fixture::new("origin-update-huge");
     let at = session.ms(session.next + 1);
-    let pasted = format!("guest: pasted log {}", "z".repeat(320 * 1024));
-    session.user(&pasted);
+    let pasted = format!("guest: pasted log {}", "z".repeat(950 * 1024));
+    let id = session.user(&pasted);
     session.assistant(vec![text("read it")], "stop");
-    let held = read_page(&session.path, &PageRequest::default()).unwrap();
+    let held = session.newest();
     assert_eq!(user_origins(&held), vec![(pasted.clone(), None)]);
-    long_new_turns(&mut session);
+    session.assistant(
+        vec![call(
+            "f1",
+            "ask",
+            Some("Asking"),
+            json!({"html": FORM_HTML}),
+        )],
+        "toolUse",
+    );
     let poll = |after: &str| {
         read_page(
             &session.path,
@@ -3956,146 +3780,116 @@ fn an_oversized_held_prompt_waits_for_room_then_goes_alone() {
         )
         .unwrap()
     };
-
-    let first = poll(&held.after);
-    let bytes = wire_len(&first);
+    let asking = poll(&held.after);
+    assert!(asking.pending_ask.is_some(), "the ask is pending");
     assert!(
-        bytes <= crate::api::FEDERATION_MAX_RESPONSE_BYTES,
-        "a {bytes}-byte reply"
+        user_origins(&asking).is_empty(),
+        "the log is not sent again"
     );
-    assert!(resent_origins(&first).is_empty(), "the pasted prompt waits");
-    assert_ne!(first.after, held.after, "the cursor advances");
-    let second = poll(&first.after);
-    let bytes = wire_len(&second);
+    assert_eq!(origin_updates(&asking), vec![(id, Some(TurnOrigin::Other))]);
+    let bytes = serde_json::to_vec(&asking.entries).unwrap().len()
+        + serde_json::to_vec(&asking.origin_updates).unwrap().len();
+    assert!(bytes < 64 * 1024, "a {bytes}-byte page");
+    let settled = poll(&asking.after);
     assert!(
-        bytes <= crate::api::FEDERATION_MAX_RESPONSE_BYTES,
-        "a {bytes}-byte reply"
+        settled.origin_updates.is_empty(),
+        "{:?}",
+        settled.origin_updates
     );
-    assert_eq!(
-        resent_origins(&second),
-        vec![(pasted.clone(), Some(TurnOrigin::Other))]
-    );
-    assert_ne!(second.after, first.after, "the cursor advances");
-    let settled = poll(&second.after);
-    assert!(resent_origins(&settled).is_empty(), "{:?}", settled.resent);
 }
 
-/// #645 review: with a guest delivery queued before every poll, each change
-/// of prompts restarted the replay from the floor, so polls resent the same
-/// oldest held turns and the newest one's late mark waited for a poll with no
-/// delivery. The replay now carries on through the held range and comes
-/// round to what it passed, so every held turn is marked within two polls
-/// while deliveries keep coming.
+/// More held entries owe their origin than one reply carries
+/// (`ORIGIN_UPDATE_LIMIT`): the rest stay owed in the cursor and go on the
+/// next poll, each entry once.
 #[test]
-fn an_origin_replay_keeps_its_progress_while_deliveries_keep_coming() {
-    use crate::terminal::TurnOrigin;
+fn origin_updates_past_the_cap_go_on_the_next_poll() {
+    use crate::agent_transcript::ORIGIN_UPDATE_LIMIT;
 
-    let mut session = Fixture::new("origin-replay-churn");
-    let (questions, mut delivered) = long_guest_turns(&mut session, 10);
-    let held = read_page(
-        &session.path,
-        &PageRequest {
-            limit: Some(10),
-            ..PageRequest::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(held.before, None);
-    assert!(user_origins(&held)
-        .iter()
-        .all(|(_, origin)| origin.is_none()));
-
-    let mut after = held.after.clone();
-    let mut marked = std::collections::HashSet::new();
-    for poll in 0..2 {
-        let at = session.ms(session.next + 1);
-        let queued = format!("guest: queued {poll}");
-        session.user(&queued);
+    let count = ORIGIN_UPDATE_LIMIT + 100;
+    let mut session = Fixture::new("origin-update-cap");
+    for n in 0..count {
+        session.user(&format!("turn {n}"));
         session.assistant(vec![text("ok")], "stop");
-        delivered.push(other_prompt(&queued, at));
-        let page = read_page(
-            &session.path,
-            &PageRequest {
-                after: Some(after.clone()),
-                brokered_prompts: delivered.clone(),
-                ..PageRequest::default()
-            },
-        )
-        .unwrap();
-        assert_ne!(page.after, after, "the cursor advances");
-        after = page.after.clone();
-        marked.extend(
-            resent_origins(&page)
-                .into_iter()
-                .filter(|(_, origin)| *origin == Some(TurnOrigin::Other))
-                .map(|(text, _)| text),
-        );
     }
-    for (n, question) in questions.iter().enumerate() {
-        assert!(marked.contains(question), "held turn {n} is still unmarked");
-    }
-}
-
-/// #647: with the same prompts, a client that newly holds older history gets
-/// the marks of that history alone, in pages under the budget: the replay
-/// stops at the floor its cursor was issued with instead of running on into
-/// the turns the client held all along.
-#[test]
-fn a_widened_floor_replay_stops_at_the_old_floor() {
-    use crate::terminal::TurnOrigin;
-
-    let mut session = Fixture::new("origin-widened-paged");
-    let (questions, delivered) = long_guest_turns(&mut session, 27);
-    let newest = read_page(
-        &session.path,
-        &PageRequest {
-            limit: Some(9),
-            brokered_prompts: delivered.clone(),
-            ..PageRequest::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(user_origins(&newest).len(), 9);
-    let poll = |after: &str, held_from: Option<String>| {
+    let newest = session.page(None, None, Some(1));
+    // The client now holds the whole session, the history before the newest
+    // page with no origins known: every entry there owes its origin.
+    let poll = |after: &str| {
         read_page(
             &session.path,
             &PageRequest {
                 after: Some(after.to_owned()),
-                held_from,
-                brokered_prompts: delivered.clone(),
+                held_from: Some(String::new()),
                 ..PageRequest::default()
             },
         )
         .unwrap()
     };
-    let first = poll(&newest.after, newest.before.clone());
-    assert!(user_origins(&first).is_empty(), "{:?}", first.resent);
-
-    let mut after = first.after.clone();
-    let mut batches = Vec::new();
-    loop {
-        let page = poll(&after, Some(String::new()));
-        let resent = resent_origins(&page);
-        if resent.is_empty() {
-            break;
-        }
-        assert!(resent
-            .iter()
-            .all(|(_, origin)| *origin == Some(TurnOrigin::Other)));
-        batches.push(resent.into_iter().map(|(text, _)| text).collect::<Vec<_>>());
-        after = page.after;
-        assert!(batches.len() <= 4, "the replay never finishes");
-    }
-    assert!(batches.len() > 1, "the replay was split");
-    assert_eq!(
-        batches.concat(),
-        questions[..18],
-        "the newly held turns, each once, and none held before"
+    let first = poll(&newest.after);
+    assert_eq!(first.origin_updates.len(), ORIGIN_UPDATE_LIMIT);
+    let second = poll(&first.after);
+    let third = poll(&second.after);
+    assert!(
+        third.origin_updates.is_empty(),
+        "{:?}",
+        third.origin_updates
     );
+    let mut sent: Vec<_> = [origin_updates(&first), origin_updates(&second)].concat();
+    assert!(sent.iter().all(|(_, origin)| origin.is_none()));
+    let len = sent.len();
+    sent.sort();
+    sent.dedup();
+    assert_eq!(sent.len(), len, "each entry once");
+    assert_eq!(len, count - 1, "every entry before the newest page");
+}
+
+/// An after cursor from the origin replay (#645–#660) ends in a replay line
+/// (`resume end revisit`, or `resume` alone in its first form) where this
+/// writes the held origins. It still polls, never an error the desktop would
+/// poll into again, and the held entries' origins go once as updates.
+#[test]
+fn an_origin_replay_cursor_still_polls_and_owes_every_held_origin() {
+    use crate::terminal::TurnOrigin;
+    use base64::Engine as _;
+
+    let mut session = Fixture::new("origin-legacy-cursor");
+    let at = session.ms(session.next + 1);
+    let id = session.user("guest: question");
+    session.assistant(vec![text("answer")], "stop");
+    let delivered = vec![other_prompt("guest: question", at)];
+    let request = |after: Option<String>| PageRequest {
+        after,
+        brokered_prompts: delivered.clone(),
+        ..PageRequest::default()
+    };
+    let first = read_page(&session.path, &request(None)).unwrap();
+    assert_eq!(
+        user_origins(&first),
+        vec![("guest: question".into(), Some(TurnOrigin::Other))]
+    );
+    let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let raw = String::from_utf8(engine.decode(&first.after).unwrap()).unwrap();
+    let (kept, held) = raw.rsplit_once('\n').unwrap();
+    assert!(held.starts_with('o'), "{raw:?}");
+    for replay in ["0 2 1", "0"] {
+        let legacy = engine.encode(format!("{kept}\n{replay}"));
+        let next = read_page(&session.path, &request(Some(legacy))).unwrap();
+        assert!(next.entries.is_empty(), "{:?}", next.entries);
+        assert_eq!(
+            origin_updates(&next),
+            vec![(id.clone(), Some(TurnOrigin::Other))]
+        );
+        let settled = read_page(&session.path, &request(Some(next.after))).unwrap();
+        assert!(
+            settled.origin_updates.is_empty(),
+            "{:?}",
+            settled.origin_updates
+        );
+    }
 }
 
 #[test]
-fn an_after_page_resends_a_user_entry_whose_mark_was_cleared() {
+fn an_after_page_clears_the_origin_of_a_user_entry_whose_mark_was_forgotten() {
     use crate::terminal::TurnOrigin;
     let mut session = Fixture::new("origin-cleared");
     let at = session.ms(session.next + 1);
@@ -4117,14 +3911,19 @@ fn an_after_page_resends_a_user_entry_whose_mark_was_cleared() {
         user_origins(&first),
         vec![("continue".into(), Some(TurnOrigin::Other))]
     );
-    // Retention forgot the prompt: the mark the client holds is stale, so the
-    // entry comes again without one.
+    // Retention forgot the prompt: the mark the client holds is stale, so it
+    // is cleared by id.
     let cleared = page(Some(first.after.clone()), Vec::new());
-    assert_eq!(user_origins(&cleared), vec![("continue".into(), None)]);
-    assert_eq!(cleared.resent, Some(vec![user]));
+    assert!(user_origins(&cleared).is_empty(), "{:?}", cleared.entries);
+    assert_eq!(cleared.resent, Some(Vec::new()));
+    assert_eq!(origin_updates(&cleared), vec![(user, None)]);
     // Nothing more once the prompts are as served.
     let settled = page(Some(cleared.after.clone()), Vec::new());
-    assert!(user_origins(&settled).is_empty(), "{:?}", settled.entries);
+    assert!(
+        settled.origin_updates.is_empty(),
+        "{:?}",
+        settled.origin_updates
+    );
 }
 
 const FORM_HTML: &str = r#"<form><p>Two picks.</p><fieldset><legend>Database</legend>

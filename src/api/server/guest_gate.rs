@@ -483,6 +483,7 @@ fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
         recap: _,
         subagents,
         resent,
+        origin_updates,
         relay_entries,
     } = result
     else {
@@ -583,6 +584,19 @@ fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
     }
     if let Some(resent) = resent {
         projected["resent"] = serde_json::to_value(resent).ok()?;
+    }
+    // An update reaches the guest as its entry does: `mine` stays the owner's.
+    if !origin_updates.is_empty() {
+        let origin_updates: Vec<_> = origin_updates
+            .into_iter()
+            .map(|mut update| {
+                update.origin = update
+                    .origin
+                    .filter(|origin| *origin == crate::terminal::TurnOrigin::Other);
+                update
+            })
+            .collect();
+        projected["origin_updates"] = serde_json::to_value(origin_updates).ok()?;
     }
     if relay_entries {
         projected["relay_entries"] = serde_json::Value::Bool(true);
@@ -3379,6 +3393,7 @@ pub(super) mod tests {
             recap: None,
             subagents: None,
             resent: Some(vec!["sg_1".into()]),
+            origin_updates: Vec::new(),
             relay_entries: true,
         })
         .unwrap();
@@ -3416,6 +3431,7 @@ pub(super) mod tests {
             recap: None,
             subagents: None,
             resent: None,
+            origin_updates: Vec::new(),
             relay_entries: true,
         })
         .unwrap();
@@ -4041,6 +4057,7 @@ pub(super) mod tests {
             recap: None,
             subagents: None,
             resent,
+            origin_updates: Vec::new(),
             relay_entries: false,
         };
         let projected = project_transcript(page(Some(vec!["old".into(), "note".into()]))).unwrap();
@@ -4056,11 +4073,12 @@ pub(super) mod tests {
         assert_eq!(projected["resent"], json!([]));
         let projected = project_transcript(page(None)).unwrap();
         assert!(projected.get("resent").is_none());
+        assert!(projected.get("origin_updates").is_none());
     }
 
     #[test]
     fn a_guest_transcript_keeps_other_marks_but_never_mine() {
-        use crate::api::schema::TranscriptAuthor;
+        use crate::api::schema::{TranscriptAuthor, TranscriptOriginUpdate};
         use crate::terminal::TurnOrigin;
         let user = |id: &str, origin| TranscriptEntry::User {
             id: id.into(),
@@ -4088,6 +4106,20 @@ pub(super) mod tests {
             recap: None,
             subagents: None,
             resent: None,
+            origin_updates: vec![
+                TranscriptOriginUpdate {
+                    id: "held-app".into(),
+                    origin: Some(TurnOrigin::Mine),
+                },
+                TranscriptOriginUpdate {
+                    id: "held-script".into(),
+                    origin: Some(TurnOrigin::Other),
+                },
+                TranscriptOriginUpdate {
+                    id: "held-forgotten".into(),
+                    origin: None,
+                },
+            ],
             relay_entries: false,
         })
         .unwrap();
@@ -4096,6 +4128,15 @@ pub(super) mod tests {
         assert!(entries[0].get("origin").is_none(), "{projected}");
         assert_eq!(entries[1]["origin"], "other");
         assert!(entries[2].get("origin").is_none(), "{projected}");
+        assert_eq!(
+            projected["origin_updates"],
+            json!([
+                {"id": "held-app", "origin": null},
+                {"id": "held-script", "origin": "other"},
+                {"id": "held-forgotten", "origin": null},
+            ]),
+            "{projected}"
+        );
     }
 
     #[test]

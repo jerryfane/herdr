@@ -2695,6 +2695,7 @@ mod tests {
                 transcript_agy: false,
                 prompt_log: false,
                 transcript_owner_origin: false,
+                transcript_origin_updates: false,
             }),
         };
         let missing_baseline = crate::api::RuntimeStatus {
@@ -2808,6 +2809,7 @@ mod tests {
                     transcript_agy: false,
                     prompt_log: false,
                     transcript_owner_origin: false,
+                    transcript_origin_updates: false,
                 }),
             },
         };
@@ -3108,6 +3110,7 @@ mod tests {
                     transcript_agy: false,
                     prompt_log: false,
                     transcript_owner_origin: false,
+                    transcript_origin_updates: false,
                 }),
             },
         };

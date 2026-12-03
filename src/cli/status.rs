@@ -465,6 +465,7 @@ mod tests {
                 transcript_agy: false,
                 prompt_log: false,
                 transcript_owner_origin: false,
+                transcript_origin_updates: false,
             }),
         }
     }
