@@ -332,9 +332,10 @@ impl OwedUpdates {
 
     /// Sets the page's `origin_updates` and its `after` cursor, which
     /// `cursor` encodes from the client's view once it applies them. With a
-    /// `reply` limit the reply keeps everything else and admits only the
-    /// updates that still fit, the most worth sending first; the rest stay
-    /// owed, so a reply whose entries alone fill it still advances.
+    /// `reply` limit the reply keeps everything else and admits the longest
+    /// prefix of the updates, the most worth sending first, whose measured
+    /// reply (cursor included) still fits; the rest stay owed, so a reply
+    /// whose entries alone fill it still advances.
     pub(super) fn fill(
         &self,
         page: &mut Page,
@@ -342,22 +343,30 @@ impl OwedUpdates {
         cursor: impl Fn(HeldOrigins) -> String,
     ) {
         let owed: Vec<_> = self.steps.iter().filter(|step| step.id.is_some()).collect();
-        let mut admitted = owed.len();
-        loop {
-            let (held, updates) = self.admit(admitted);
+        let set = |page: &mut Page, count: usize| {
+            let (held, updates) = self.admit(count);
             page.after = cursor(held);
             page.origin_updates = updates;
-            let over = match reply {
-                Some(reply) if admitted > 0 => {
-                    (reply.measure)(page).saturating_sub(reply.max_bytes)
-                }
-                _ => 0,
-            };
-            if over == 0 {
-                return;
-            }
-            // Each update takes its JSON and a comma; leaving updates owed
-            // can change the cursor too, so the next round measures again.
+        };
+        // The count the page carries now.
+        let mut shown = owed.len();
+        set(page, shown);
+        let Some(reply) = reply else {
+            return;
+        };
+        let mut over = (reply.measure)(page).saturating_sub(reply.max_bytes);
+        if shown == 0 || over == 0 {
+            return;
+        }
+        // `fitting` updates fit (none always does: the reply keeps the rest
+        // regardless), `too_many` do not.
+        let mut fitting = 0;
+        let mut too_many = shown;
+        // Shrink by estimate: each update takes its JSON and a comma. Leaving
+        // updates owed can shrink the cursor too, so the estimate can skip a
+        // count that fits; every count it lands on is measured.
+        let mut admitted = shown;
+        loop {
             let mut freed = 0;
             while admitted > 0 && freed < over {
                 admitted -= 1;
@@ -366,6 +375,31 @@ impl OwedUpdates {
                     origin: owed[admitted].origin,
                 }) + 1;
             }
+            if admitted == 0 {
+                break;
+            }
+            set(page, admitted);
+            shown = admitted;
+            over = (reply.measure)(page).saturating_sub(reply.max_bytes);
+            if over == 0 {
+                fitting = admitted;
+                break;
+            }
+            too_many = admitted;
+        }
+        // Then search the counts between for the most that measure in.
+        while too_many - fitting > 1 {
+            let count = fitting + (too_many - fitting) / 2;
+            set(page, count);
+            shown = count;
+            if (reply.measure)(page) <= reply.max_bytes {
+                fitting = count;
+            } else {
+                too_many = count;
+            }
+        }
+        if shown != fitting {
+            set(page, fitting);
         }
     }
 }
@@ -529,6 +563,70 @@ mod tests {
         assert_eq!(third, vec![update(1, None)]);
         assert!(!owes(&held, 0, 10));
         assert!(poll(&mut held, 0, 10, &now, &records).is_empty());
+    }
+
+    /// Leaving an update owed can shrink the cursor as well as the reply's
+    /// updates. A reply with room for exactly one of two updates admits it,
+    /// though an estimate from the updates' JSON alone frees too little for
+    /// one and skips past it to none, with the same choice on every poll.
+    #[test]
+    fn a_reply_admits_the_one_update_that_fits_once_the_cursor_shrinks() {
+        fn page() -> Page {
+            Page {
+                session_id: String::new(),
+                entries: Vec::new(),
+                before: None,
+                after: String::new(),
+                pending_ask: None,
+                working: None,
+                model: None,
+                plan: None,
+                recap: None,
+                subagents: None,
+                resent: None,
+                origin_updates: Vec::new(),
+                relay_entries: false,
+            }
+        }
+        // Each mark the client's view holds takes 40 cursor bytes.
+        fn cursor(held: HeldOrigins) -> String {
+            "m".repeat(40 * held.marks.len())
+        }
+        fn measure(page: &Page) -> usize {
+            1000 + page.after.len() + json_len(&page.origin_updates)
+        }
+        let records = Records {
+            len: 10,
+            users: vec![3, 7],
+        };
+        let mut held = HeldOrigins::unknown_before(0);
+        held.deliver(&[], &records, 0, 10);
+        let now = marked(&[(3, TurnOrigin::Other), (7, TurnOrigin::Other)]);
+        let owed = held.prepare(0, 10, false).plan(&now, &records).unwrap();
+        let admitted = |count| {
+            let (held, updates) = owed.admit(count);
+            let mut page = page();
+            page.after = cursor(held);
+            page.origin_updates = updates;
+            page
+        };
+        let one = measure(&admitted(1));
+        let two = admitted(2);
+        let estimate = json_len(&two.origin_updates[0]) + 1;
+        assert!(
+            measure(&two) - one > estimate,
+            "the update alone frees less than the reply's room needs"
+        );
+
+        let reply = ReplyLimit {
+            max_bytes: one,
+            measure: std::sync::Arc::new(measure),
+        };
+        let mut sent = page();
+        owed.fill(&mut sent, Some(&reply), cursor);
+        assert_eq!(sent.origin_updates.len(), 1, "{sent:?}");
+        assert_eq!(measure(&sent), one, "the reply takes its room exactly");
+        assert_eq!(sent, admitted(1));
     }
 
     #[test]
