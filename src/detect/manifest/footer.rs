@@ -52,7 +52,11 @@ const MASK_ENTER: u8 = 1 << STATE_ENTER;
 const MASK_ESC: u8 = 1 << STATE_ESC;
 const MASK_BOTH: u8 = 1 << STATE_BOTH;
 
-const MAX_SOFT_SEPARATORS: usize = 24;
+// Maximum soft separators that a single key hint can span internally (e.g.
+// slash-paired keys/actions or internal padding). Bounding lookahead per hint
+// keeps the DP strictly O(N) with zero heap allocations and no limit on total
+// footer length.
+const SOFT_WINDOW: usize = 8;
 
 // Single inventory of all named keys and their context eligibility.
 const NAMED_KEYS: &[(&str, NamedKeyRole)] = &[
@@ -96,9 +100,10 @@ const BARE_ENTER_VERBS: &[&str] = &[
     "open", "proceed", "retry", "run", "save", "select", "send", "submit", "toggle", "yes",
 ];
 
-const ENTER_NON_VERBS: &[&str] = &[
-    "a", "after", "an", "are", "at", "be", "before", "by", "for", "from", "if", "in", "is", "not",
-    "of", "on", "the", "to", "was", "were", "when", "with",
+const NON_VERB_WORDS: &[&str] = &[
+    "a", "after", "an", "another", "any", "are", "at", "be", "before", "both", "by", "each",
+    "every", "few", "for", "from", "if", "in", "is", "many", "most", "no", "none", "not", "of",
+    "on", "other", "several", "some", "the", "to", "was", "were", "when", "with",
 ];
 
 const ENTER_QUALIFIERS: &[&str] = &[
@@ -124,8 +129,8 @@ const ENTER_QUALIFIERS: &[&str] = &[
     "value",
 ];
 
-// Recognizable UI actions required as the leading action word for English
-// word keys (e.g. Tab, Space, Home, End, single-letter hotkeys).
+// Recognizable UI actions required as the leading action word for bare or
+// symbol-delimited English word keys (e.g. Tab, Space, Home, End, hotkeys).
 const WORD_KEY_ACTIONS: &[&str] = &[
     "abort",
     "accept",
@@ -134,6 +139,7 @@ const WORD_KEY_ACTIONS: &[&str] = &[
     "allow",
     "amend",
     "approve",
+    "autocomplete",
     "back",
     "bottom",
     "cancel",
@@ -209,6 +215,98 @@ const WORD_KEY_ACTIONS: &[&str] = &[
     "unindent",
     "unmark",
     "view",
+];
+
+// Recognizable UI object targets allowed as the second word of bare or
+// symbol-delimited word-key actions (e.g. "Tab cycle options", "Space select all"),
+// distinguishing imperative hints from status/adverb prose ("Tab: search complete",
+// "tab open elsewhere").
+const UI_ACTION_OBJECTS: &[&str] = &[
+    "all",
+    "answer",
+    "back",
+    "bottom",
+    "change",
+    "changes",
+    "choice",
+    "choices",
+    "code",
+    "column",
+    "columns",
+    "command",
+    "commands",
+    "default",
+    "defaults",
+    "detail",
+    "details",
+    "diff",
+    "down",
+    "entries",
+    "entry",
+    "field",
+    "fields",
+    "file",
+    "files",
+    "filter",
+    "focus",
+    "forward",
+    "full",
+    "help",
+    "history",
+    "in",
+    "info",
+    "input",
+    "item",
+    "items",
+    "left",
+    "line",
+    "lines",
+    "list",
+    "log",
+    "logs",
+    "match",
+    "matches",
+    "menu",
+    "mode",
+    "modes",
+    "more",
+    "next",
+    "none",
+    "option",
+    "options",
+    "out",
+    "output",
+    "page",
+    "pane",
+    "panel",
+    "panes",
+    "patch",
+    "plan",
+    "prev",
+    "preview",
+    "previous",
+    "prompt",
+    "result",
+    "results",
+    "right",
+    "row",
+    "rows",
+    "search",
+    "section",
+    "selected",
+    "selection",
+    "settings",
+    "shortcuts",
+    "status",
+    "tab",
+    "tabs",
+    "text",
+    "top",
+    "tree",
+    "up",
+    "value",
+    "view",
+    "window",
 ];
 
 const PROSE_STOPWORDS: &[&str] = &[
@@ -452,49 +550,62 @@ fn classify_chunk_mask(chunk: &str) -> u8 {
         return 0;
     }
 
-    // Soft-separator DP: '/' (compact or single-sided) and multi-space/tab runs
-    // may appear either inside a key/action token ("↑/↓", "edit/expand",
-    // "Press\tEnter", "Enter =  accept") or between complete hints
-    // ("Enter to confirm/Esc to cancel", "▲/▼ Navigate/Escape to cancel",
-    // "Enter to confirm  Esc to cancel"). When soft separators exist, evaluate
-    // both the whole chunk and every split so an ambiguous whole-chunk Other
-    // parse never hides an Enter/Esc split.
-    let mut seps = [(0usize, 0usize); MAX_SOFT_SEPARATORS];
-    let mut sep_count = 0usize;
-    let mut i = 0usize;
+    // Streaming bounded-lookahead DP over soft separators ('/' and multi-space/
+    // tab runs). Each hint can span at most SOFT_WINDOW - 1 internal soft
+    // separators, so arbitrarily long footers parse in O(N) time and O(1) stack.
+    let mut win_pos = [0usize; SOFT_WINDOW];
+    let mut win_mask = [0u8; SOFT_WINDOW];
+    let mut win_len = 1usize;
+    win_pos[0] = 0;
+    win_mask[0] = MASK_NEITHER;
 
+    let mut step_boundary = |sep_start: usize, sep_end: usize| -> u8 {
+        let mut next_mask = 0u8;
+        for idx in 0..win_len {
+            let prev_mask = win_mask[idx];
+            let byte_start = win_pos[idx];
+            if prev_mask == 0 || byte_start >= sep_start {
+                continue;
+            }
+            let piece = trim_horizontal(&chunk[byte_start..sep_start]);
+            if let Some(kind) = classify_hint(piece) {
+                next_mask |= advance_mask(prev_mask, kind);
+            }
+        }
+        if win_len == SOFT_WINDOW {
+            win_pos.copy_within(1..SOFT_WINDOW, 0);
+            win_mask.copy_within(1..SOFT_WINDOW, 0);
+            win_pos[SOFT_WINDOW - 1] = sep_end;
+            win_mask[SOFT_WINDOW - 1] = next_mask;
+        } else {
+            win_pos[win_len] = sep_end;
+            win_mask[win_len] = next_mask;
+            win_len += 1;
+        }
+        next_mask
+    };
+
+    let mut i = 0usize;
     while i < chunk.len() {
         let Some(ch) = chunk[i..].chars().next() else {
             break;
         };
         if ch == '/' {
-            if sep_count == MAX_SOFT_SEPARATORS {
-                return 0;
-            }
             let (after_ws, _) = consume_horizontal_space(chunk, i + 1);
-            seps[sep_count] = (i, after_ws);
-            sep_count += 1;
+            step_boundary(i, after_ws);
             i = after_ws;
             continue;
         }
         if is_horizontal_space(ch) {
             let (ws_end, has_tab) = consume_horizontal_space(chunk, i);
             if chunk[ws_end..].starts_with('/') {
-                if sep_count == MAX_SOFT_SEPARATORS {
-                    return 0;
-                }
                 let (after_ws, _) = consume_horizontal_space(chunk, ws_end + 1);
-                seps[sep_count] = (i, after_ws);
-                sep_count += 1;
+                step_boundary(i, after_ws);
                 i = after_ws;
                 continue;
             }
             if ws_end - i >= 2 || has_tab {
-                if sep_count == MAX_SOFT_SEPARATORS {
-                    return 0;
-                }
-                seps[sep_count] = (i, ws_end);
-                sep_count += 1;
+                step_boundary(i, ws_end);
             }
             i = ws_end;
             continue;
@@ -502,49 +613,17 @@ fn classify_chunk_mask(chunk: &str) -> u8 {
         i += ch.len_utf8();
     }
 
-    if sep_count == 0 {
-        return classify_hint(chunk).map_or(0, |kind| advance_mask(MASK_NEITHER, kind));
-    }
-
-    let part_count = sep_count + 1;
-    let mut dp = [0u8; MAX_SOFT_SEPARATORS + 2];
-    dp[0] = MASK_NEITHER;
-
-    for start_idx in 0..part_count {
-        if dp[start_idx] == 0 {
-            continue;
-        }
-        let byte_start = if start_idx == 0 {
-            0
-        } else {
-            seps[start_idx - 1].1
-        };
-        for end_idx in (start_idx + 1)..=part_count {
-            let byte_end = if end_idx == part_count {
-                chunk.len()
-            } else {
-                seps[end_idx - 1].0
-            };
-            if byte_start >= byte_end {
-                continue;
-            }
-            let piece = trim_horizontal(&chunk[byte_start..byte_end]);
-            if let Some(kind) = classify_hint(piece) {
-                dp[end_idx] |= advance_mask(dp[start_idx], kind);
-            }
-        }
-    }
-
-    dp[part_count]
+    step_boundary(chunk.len(), chunk.len())
 }
 
 fn classify_hint(segment: &str) -> Option<FooterHintKind> {
     let parsed = parse_key_hint(segment)?;
-    if is_enter_key(parsed.key) {
+    let named_role = lookup_named_key(parsed.key);
+    if matches!(parsed.key, "↵" | "⏎") || named_role == Some(NamedKeyRole::Enter) {
         return is_valid_enter_action(parsed.connector, parsed.action)
             .then_some(FooterHintKind::Enter);
     }
-    if lookup_named_key(parsed.key) == Some(NamedKeyRole::Esc) {
+    if named_role == Some(NamedKeyRole::Esc) {
         let mut words = parsed
             .action
             .split(is_horizontal_space)
@@ -567,11 +646,12 @@ fn classify_hint(segment: &str) -> Option<FooterHintKind> {
     }
     let kind = classify_other_key(
         parsed.key,
+        named_role,
         parsed.has_press,
         parsed.has_brackets,
         parsed.connector,
     )?;
-    is_valid_other_action(parsed.action, kind).then_some(FooterHintKind::Other)
+    is_valid_other_action(parsed.action, kind, parsed.connector).then_some(FooterHintKind::Other)
 }
 
 fn strip_optional_press(segment: &str) -> (bool, &str) {
@@ -647,10 +727,6 @@ fn parse_key_hint(segment: &str) -> Option<ParsedKeyHint<'_>> {
     })
 }
 
-fn is_enter_key(key: &str) -> bool {
-    matches!(key, "↵" | "⏎") || lookup_named_key(key) == Some(NamedKeyRole::Enter)
-}
-
 fn is_valid_enter_action(connector: HintConnector, action: &str) -> bool {
     if connector == HintConnector::For {
         return false;
@@ -673,7 +749,7 @@ fn is_valid_enter_action(connector: HintConnector, action: &str) -> bool {
     let verb = words[0];
     let verb_ok = match connector {
         HintConnector::To | HintConnector::Symbol => {
-            !contains_ignore_ascii_case(ENTER_NON_VERBS, verb)
+            !contains_ignore_ascii_case(NON_VERB_WORDS, verb)
         }
         HintConnector::Bare => contains_ignore_ascii_case(BARE_ENTER_VERBS, verb),
         HintConnector::For => false,
@@ -769,6 +845,7 @@ fn is_slash_paired_key(key: &str) -> bool {
 
 fn classify_other_key(
     key: &str,
+    named_role: Option<NamedKeyRole>,
     has_press: bool,
     has_brackets: bool,
     connector: HintConnector,
@@ -780,7 +857,7 @@ fn classify_other_key(
     {
         return Some(OtherKeyKind::Unambiguous);
     }
-    match lookup_named_key(key) {
+    match named_role {
         Some(NamedKeyRole::StandaloneWord | NamedKeyRole::Esc) => {
             return Some(if has_brackets {
                 OtherKeyKind::Unambiguous
@@ -816,32 +893,56 @@ fn is_action_word(word: &str) -> bool {
             .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphabetic()))
 }
 
-fn is_valid_other_action(action: &str, key_kind: OtherKeyKind) -> bool {
-    let max_words = match key_kind {
-        OtherKeyKind::Unambiguous => 3,
-        OtherKeyKind::WordKey => 2,
-    };
+fn all_slash_parts_in(word: &str, vocab: &[&str]) -> bool {
+    word.split('/')
+        .all(|part| contains_ignore_ascii_case(vocab, part))
+}
+
+fn is_valid_other_action(action: &str, key_kind: OtherKeyKind, connector: HintConnector) -> bool {
+    let mut words = [""; 3];
     let mut count = 0usize;
     for word in action
         .split(is_horizontal_space)
         .filter(|word| !word.is_empty())
     {
-        if !is_action_word(word) || contains_ignore_ascii_case(PROSE_STOPWORDS, word) {
+        if count == 3 || !is_action_word(word) || contains_ignore_ascii_case(PROSE_STOPWORDS, word)
+        {
             return false;
         }
-        if key_kind == OtherKeyKind::WordKey {
-            if count == 0 {
-                if !contains_ignore_ascii_case(WORD_KEY_ACTIONS, word) {
-                    return false;
-                }
-            } else if contains_ignore_ascii_case(PROSE_STATUS_WORDS, word) {
-                return false;
-            }
-        }
+        words[count] = word;
         count += 1;
-        if count > max_words {
-            return false;
+    }
+    if count == 0 {
+        return false;
+    }
+    if key_kind == OtherKeyKind::Unambiguous {
+        return true;
+    }
+
+    match connector {
+        // Explicit infinitive instruction (e.g. "Tab to autocomplete",
+        // "Tab to show pending", "Tab to edit/expand command").
+        HintConnector::To => words[0].split('/').all(|part| {
+            !contains_ignore_ascii_case(NON_VERB_WORDS, part)
+                && !contains_ignore_ascii_case(PROSE_STATUS_WORDS, part)
+        }),
+        // Explicit purpose hint (e.g. "Tab for options", "d for diff",
+        // "d for full diff").
+        HintConnector::For => {
+            count <= 2
+                && words[..count].iter().any(|word| {
+                    all_slash_parts_in(word, WORD_KEY_ACTIONS)
+                        || all_slash_parts_in(word, UI_ACTION_OBJECTS)
+                })
+        }
+        // Bare or symbol-delimited word key (e.g. "Tab next", "Tab edit/expand",
+        // "Tab cycle options", "Tab: inspect"): require a recognized UI action
+        // (or slash-compound of actions) and, when a second word is present, a
+        // recognized UI object rather than status/adverb prose.
+        HintConnector::Bare | HintConnector::Symbol => {
+            count <= 2
+                && all_slash_parts_in(words[0], WORD_KEY_ACTIONS)
+                && (count == 1 || all_slash_parts_in(words[1], UI_ACTION_OBJECTS))
         }
     }
-    count > 0
 }
