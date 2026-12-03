@@ -321,12 +321,14 @@ fn project_pong(result: ResponseResult) -> Option<serde_json::Value> {
     };
     // Only what this gate itself serves; the owner's capability set stays
     // private. `ask_form`: a guest answers form asks with `agent.answer_form`;
-    // `ask_dismiss`: it cancels a pending ask with `agent.dismiss_ask`.
+    // `ask_dismiss`: it cancels a pending ask with `agent.dismiss_ask`;
+    // `transcript_origin_updates`: its `after` pages carry `origin_updates`,
+    // projected to what a guest may see.
     Some(serde_json::json!({
         "type": "pong",
         "version": version,
         "protocol": protocol,
-        "capabilities": {"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true},
+        "capabilities": {"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true, "transcript_origin_updates": true},
     }))
 }
 
@@ -915,11 +917,13 @@ fn serve_request(
                 return paused(stream);
             };
             // The granted agent's own session file; cursors only resolve
-            // against the file they were issued for.
+            // against the file they were issued for. `guest` keeps the
+            // owner's `mine` origins out of the page and its cursor.
             let request = Request {
                 id: id.clone(),
                 method: Method::AgentTranscript(AgentTranscriptParams {
                     target: agent.pane_id,
+                    guest: true,
                     ..params
                 }),
             };
@@ -3961,6 +3965,7 @@ pub(super) mod tests {
                     subagent: None,
                     topic: None,
                     relay_entries: false,
+                    guest: false,
                 }),
             },
             &harness.api_tx,
@@ -4137,6 +4142,14 @@ pub(super) mod tests {
             ]),
             "{projected}"
         );
+        // The guest is told it gets them.
+        let pong = project_pong(ResponseResult::Pong {
+            version: "v".into(),
+            protocol: 1,
+            capabilities: None,
+        })
+        .unwrap();
+        assert_eq!(pong["capabilities"]["transcript_origin_updates"], true);
     }
 
     #[test]
@@ -4718,7 +4731,7 @@ pub(super) mod tests {
         );
         assert_eq!(
             pong[0]["result"]["capabilities"],
-            json!({"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true}),
+            json!({"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true, "transcript_origin_updates": true}),
             "only what the gate serves"
         );
 

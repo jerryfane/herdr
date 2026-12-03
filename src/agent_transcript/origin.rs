@@ -444,7 +444,7 @@ fn evict_excess(
 /// whether the prompts it was served with have changed since. A list of
 /// non-owner prompts alone keeps the fingerprint it had before owner prompts
 /// were remembered.
-pub(super) fn fingerprint(prompts: &[BrokeredPrompt]) -> u64 {
+pub(super) fn fingerprint<'a>(prompts: impl IntoIterator<Item = &'a BrokeredPrompt>) -> u64 {
     let mut hasher = Sha256::new();
     for prompt in prompts {
         hasher.update(prompt.sha256.as_bytes());

@@ -4,9 +4,13 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 
-use crate::agent_transcript::{self, PageRequest};
-use crate::api::schema::{AgentTranscriptParams, ErrorBody, Method, Request, ResponseResult};
+use crate::agent_transcript::{self, Page, PageRequest, ReplyLimit};
+use crate::api::schema::{
+    AgentTranscriptParams, ErrorBody, Method, Request, ResponseResult, SuccessResponse,
+};
+use crate::api::FEDERATION_MAX_RESPONSE_BYTES;
 use crate::app::App;
 
 use super::responses::{encode_error, encode_error_body, encode_success};
@@ -231,6 +235,23 @@ fn transcript_response(
     source: &TranscriptSource,
     params: AgentTranscriptParams,
 ) -> String {
+    // An `after` page admits the origin updates its reply has room for: a
+    // federated owner reads this reply through a proxy that takes at most
+    // `FEDERATION_MAX_RESPONSE_BYTES`, its newline included.
+    let reply = {
+        let id = id.clone();
+        let agent = source.agent.clone();
+        let pane_id = source.pane_id.clone();
+        ReplyLimit {
+            max_bytes: FEDERATION_MAX_RESPONSE_BYTES,
+            measure: Arc::new(move |page: &Page| {
+                agent_transcript::json_len(&SuccessResponse {
+                    id: id.clone(),
+                    result: transcript_result(agent.clone(), pane_id.clone(), page.clone()),
+                }) + 1
+            }),
+        }
+    };
     let request = PageRequest {
         brokered_prompts: source.brokered_prompts.clone(),
         before: params.before,
@@ -241,27 +262,13 @@ fn transcript_response(
         subagent: params.subagent,
         topic: params.topic,
         relay_entries: params.relay_entries,
+        reply: Some(reply),
+        guest: params.guest,
     };
     match source.read_page(&request) {
         Ok(page) => encode_success(
             id,
-            ResponseResult::AgentTranscript {
-                agent: source.agent.clone(),
-                pane_id: source.pane_id.clone(),
-                session_id: page.session_id,
-                entries: page.entries,
-                before: page.before,
-                after: page.after,
-                pending_ask: page.pending_ask,
-                working: page.working,
-                model: page.model,
-                plan: page.plan,
-                recap: page.recap,
-                subagents: page.subagents,
-                resent: page.resent,
-                origin_updates: page.origin_updates,
-                relay_entries: page.relay_entries,
-            },
+            transcript_result(source.agent.clone(), source.pane_id.clone(), page),
         ),
         Err(TranscriptReadError::NoConversation) => encode_error(
             id,
@@ -269,6 +276,26 @@ fn transcript_response(
             "the agent has not opened a conversation database",
         ),
         Err(TranscriptReadError::Read(error)) => encode_error(id, error.code(), error.message()),
+    }
+}
+
+fn transcript_result(agent: String, pane_id: String, page: Page) -> ResponseResult {
+    ResponseResult::AgentTranscript {
+        agent,
+        pane_id,
+        session_id: page.session_id,
+        entries: page.entries,
+        before: page.before,
+        after: page.after,
+        pending_ask: page.pending_ask,
+        working: page.working,
+        model: page.model,
+        plan: page.plan,
+        recap: page.recap,
+        subagents: page.subagents,
+        resent: page.resent,
+        origin_updates: page.origin_updates,
+        relay_entries: page.relay_entries,
     }
 }
 
@@ -290,8 +317,78 @@ mod tests {
             subagent: None,
             topic: None,
             relay_entries: false,
+            guest: false,
         };
         serde_json::from_str(&transcript_response("t".into(), source, params)).unwrap()
+    }
+
+    /// An `after` reply that owes the most origin updates and delivers an
+    /// entry near the federation cap (#664) admits only the updates that fit:
+    /// a proxy reading at most `FEDERATION_MAX_RESPONSE_BYTES`, newline
+    /// included, takes every reply, and later polls drain the rest.
+    #[test]
+    fn an_after_reply_admits_only_the_origin_updates_its_federation_room_takes() {
+        use crate::agent_transcript::ORIGIN_UPDATE_LIMIT;
+
+        let mut session = Fixture::new("api-origin-room");
+        let count = ORIGIN_UPDATE_LIMIT + 100;
+        for n in 0..count {
+            session.user(&format!("turn {n}"));
+            session.assistant(vec![text("ok")], "stop");
+        }
+        let source = TranscriptSource {
+            kind: TranscriptKind::Omp {
+                path: session.path.clone(),
+            },
+            agent: "omp".into(),
+            pane_id: "w1:p1".into(),
+            brokered_prompts: Vec::new(),
+        };
+        // A client holding the whole session: every entry before the newest
+        // page owes its (unknown) origin.
+        let poll = |after: &str| {
+            let params = AgentTranscriptParams {
+                after: Some(after.to_owned()),
+                held_from: Some(String::new()),
+                ..serde_json::from_value(json!({"target": "omp"})).unwrap()
+            };
+            let line = transcript_response("t".into(), &source, params);
+            assert!(
+                line.len() < FEDERATION_MAX_RESPONSE_BYTES,
+                "{} bytes with the newline",
+                line.len() + 1
+            );
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        let newest = respond(&source, None);
+        let held_users = newest["result"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["kind"] == "user")
+            .count();
+        session.user(&"x".repeat(1000 * 1024));
+        session.assistant(vec![text("ok")], "stop");
+
+        let first = poll(newest["result"]["after"].as_str().unwrap());
+        assert_eq!(first["result"]["entries"][0]["kind"], "user");
+        let admitted = first["result"]["origin_updates"].as_array().unwrap().len();
+        assert!(admitted > 0 && admitted < ORIGIN_UPDATE_LIMIT, "{admitted}");
+        let mut ids = Vec::new();
+        let mut reply = first;
+        while let Some(updates) = reply["result"]["origin_updates"].as_array() {
+            ids.extend(updates.iter().map(ToString::to_string));
+            reply = poll(reply["result"]["after"].as_str().unwrap());
+        }
+        let sent = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), sent, "each entry once");
+        assert_eq!(
+            sent,
+            count - held_users,
+            "every entry before the newest page"
+        );
     }
 
     #[test]

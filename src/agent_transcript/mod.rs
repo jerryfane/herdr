@@ -41,7 +41,7 @@ pub(crate) use origin::{
 };
 #[cfg(test)]
 pub(crate) use origin::{BROKERED_PROMPT_LIMIT, PENDING_PROMPT_LIMIT};
-use origin_updates::{HeldOrigins, HeldUsers};
+use origin_updates::{HeldOrigins, HeldUsers, OwedUpdates};
 
 /// A user turn a remembered prompt produced: its branch position, its id and
 /// who sent the prompt.
@@ -61,8 +61,8 @@ pub(crate) const MAX_TURNS: u32 = 50;
 const PAGE_RECORD_BUDGET: usize = 1500;
 /// Origin updates one `after` reply carries at most (see [`origin_updates`]);
 /// the cursor keeps the rest owed for the next poll. Brokered prompts mark at
-/// most 400 turns, so every changed mark goes in one reply, and history of
-/// unknown origin takes the room left.
+/// most 400 turns, so every changed mark fits under the count, and history of
+/// unknown origin takes the room left. A [`ReplyLimit`] can admit fewer.
 pub(crate) const ORIGIN_UPDATE_LIMIT: usize = 1024;
 /// Session indexes kept warm; each is a few MB for a very long session.
 const CACHED_SESSIONS: usize = 8;
@@ -91,6 +91,59 @@ pub(crate) struct PageRequest {
     /// Show the handovers between the agent's Inbox and its topics as
     /// `relay` entries; without it they stay `user`/`note` entries.
     pub(crate) relay_entries: bool,
+    /// The reply the page goes out in: an `after` page then admits only the
+    /// origin updates that fit after its entries. `None` admits every owed
+    /// one, up to [`ORIGIN_UPDATE_LIMIT`].
+    pub(crate) reply: Option<ReplyLimit>,
+    /// A guest reads the page: only `other` origins are theirs (see
+    /// [`PageRequest::visible`]).
+    pub(crate) guest: bool,
+}
+
+impl PageRequest {
+    /// [`origin::fingerprint`] of `prompts` as this page's client sees them.
+    /// A guest's covers only the `other` prompts, so nothing in its cursor
+    /// follows the owner's `mine` ones. A `mine` prompt can move which turn
+    /// a same-text `other` prompt sent within seconds of it matches; a
+    /// guest's page then catches up with the next user turn.
+    fn fingerprint(&self, prompts: &[BrokeredPrompt]) -> u64 {
+        origin::fingerprint(
+            prompts.iter().filter(|prompt| {
+                !self.guest || prompt.origin == crate::terminal::TurnOrigin::Other
+            }),
+        )
+    }
+
+    /// `marks` as this page's client sees them: a guest only the `other`
+    /// ones. Its entries, origin updates and the origins its cursor holds
+    /// all come from these, so a guest's cursor never encodes `mine`.
+    fn visible(&self, mut marks: Vec<MarkedTurn>) -> Vec<MarkedTurn> {
+        if self.guest {
+            marks.retain(|&(_, _, origin)| origin == crate::terminal::TurnOrigin::Other);
+        }
+        marks
+    }
+}
+
+/// The reply a page goes out in. A transport caps a reply's size (a
+/// federation proxy reads at most `FEDERATION_MAX_RESPONSE_BYTES`); an
+/// `after` page keeps its entries and admits the origin updates the rest of
+/// the room takes (see [`origin_updates`]).
+#[derive(Clone)]
+pub(crate) struct ReplyLimit {
+    /// The most bytes the serialized reply, its newline included, may take.
+    pub(crate) max_bytes: usize,
+    /// The bytes the serialized reply carrying a page takes, its newline
+    /// included.
+    pub(crate) measure: Arc<dyn Fn(&Page) -> usize + Send + Sync>,
+}
+
+impl std::fmt::Debug for ReplyLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReplyLimit")
+            .field("max_bytes", &self.max_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One transcript page.
@@ -342,6 +395,15 @@ fn relay_sender(
     }
 }
 
+/// The id of a topic turn's `n`th entry (see `View::relays_into_topic`): the
+/// record's id for the first, `<id>:<n>` for later ones.
+fn piece_id(id: &str, n: usize) -> String {
+    match n {
+        0 => id.to_owned(),
+        n => format!("{id}:{n}"),
+    }
+}
+
 /// Length of `value` serialized as JSON, without building the string.
 pub(crate) fn json_len(value: &impl serde::Serialize) -> usize {
     struct Count(usize);
@@ -385,7 +447,7 @@ fn unwritten_page(path: &Path, request: &PageRequest) -> Result<Page, Transcript
     let after = Cursor::After {
         seen: 0,
         tip: None,
-        origins: Some(origin::fingerprint(&request.brokered_prompts)),
+        origins: Some(request.fingerprint(&request.brokered_prompts)),
         floor: Some(0),
         held: Some(HeldOrigins::default()),
     }
@@ -693,16 +755,34 @@ impl HeldUsers for View<'_> {
         self.branch.len()
     }
 
+    /// The id `render` gives the record's user entry, without rendering it.
     fn user_id(&self, position: usize) -> Result<Option<String>, TranscriptError> {
         if self.kind(position) != Kind::User {
             return Ok(None);
         }
-        let mut rendered = Vec::new();
-        self.render(position, position + 1, &mut rendered)?;
-        Ok(rendered.into_iter().find_map(|entry| match entry {
-            TranscriptEntry::User { id, .. } => Some(id),
-            _ => None,
-        }))
+        let record = self.branch[position];
+        let Some(line) = self.parse::<UserLine>(record)? else {
+            return Ok(None);
+        };
+        let text = normalize::content_text(&line.message.content);
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        let id = &*self.index.record(record).id;
+        // A topic's turn the Inbox or other topics handed messages to splits
+        // (see `relays_into_topic`); its first text piece is the user entry.
+        let Relays::IntoTopic(titles) = &self.relays else {
+            return Ok(Some(id.to_owned()));
+        };
+        let Some(pieces) =
+            normalize::relays_into_topic(&text, |sender, _| relay_sender(titles, sender))
+        else {
+            return Ok(Some(id.to_owned()));
+        };
+        Ok(pieces
+            .iter()
+            .position(|piece| matches!(piece, normalize::TopicTurnPiece::Text(_)))
+            .map(|n| piece_id(id, n)))
     }
 }
 
@@ -800,7 +880,10 @@ impl View<'_> {
         brokered_prompts: &[BrokeredPrompt],
     ) -> Result<Page, TranscriptError> {
         let session_id = self.session_id().to_owned();
-        let origins = origin::fingerprint(brokered_prompts);
+        let origins = request.fingerprint(brokered_prompts);
+        let marked = || -> Result<Vec<MarkedTurn>, TranscriptError> {
+            Ok(request.visible(self.marked_user_turns(brokered_prompts)?))
+        };
         let (start, end, changed_since, served_origins, served_floor, mut held) =
             match (&request.before, &request.after) {
                 (Some(token), _) => {
@@ -867,7 +950,7 @@ impl View<'_> {
         let mut marks = None;
         let start = match request.max_bytes {
             Some(max_bytes) if changed_since.is_none() => {
-                let matched = self.marked_user_turns(brokered_prompts)?;
+                let matched = marked()?;
                 let start =
                     self.render_within(start, end, max_bytes as usize, &matched, &mut entries)?;
                 marks = Some(matched);
@@ -881,28 +964,34 @@ impl View<'_> {
         // The origin updates this poll owes (see `origin_updates`). Marks
         // change when the prompts do (one was delivered or forgotten) or when
         // a new user turn moves a match; the cursor may also still owe some
-        // (past the last reply's cap, or for held history of unknown origin).
+        // (past the last reply's room, or for held history of unknown origin).
         // Otherwise the client's origins are as served and nothing is matched.
-        let mut origin_updates = Vec::new();
-        if let (Some(seen), Some(held)) = (changed_since, held.as_mut()) {
-            let floor = served_floor.unwrap_or(0);
-            held.hold(floor, seen);
-            let new_user =
-                (start..self.branch.len()).any(|position| self.kind(position) == Kind::User);
-            if served_origins != Some(origins) || new_user || held.owes(floor) {
-                let now = match marks.take() {
-                    Some(marks) => marks,
-                    None => self.marked_user_turns(brokered_prompts)?,
-                };
-                origin_updates = held.update(floor, seen, &now, self)?;
-                marks = Some(now);
+        let owed = match (changed_since, held.take()) {
+            (Some(seen), Some(held)) => {
+                let held = held.prepare(served_floor.unwrap_or(0), seen);
+                let new_user =
+                    (start..self.branch.len()).any(|position| self.kind(position) == Kind::User);
+                Some(
+                    if served_origins != Some(origins) || new_user || held.owes() {
+                        let now = match marks.take() {
+                            Some(marks) => marks,
+                            None => marked()?,
+                        };
+                        let owed = held.plan(&now, self)?;
+                        marks = Some(now);
+                        owed
+                    } else {
+                        held.settled()
+                    },
+                )
             }
-        }
+            _ => None,
+        };
         let has_user = entries
             .iter()
             .any(|entry| matches!(entry, TranscriptEntry::User { .. }));
         if marks.is_none() && has_user {
-            marks = Some(self.marked_user_turns(brokered_prompts)?);
+            marks = Some(marked()?);
         }
         let marks = marks.unwrap_or_default();
         mark_origins(&mut entries, &marks);
@@ -937,37 +1026,27 @@ impl View<'_> {
         // page's, with the marks of the entries it delivered; a newest
         // page's own marks from its floor. A `before` page's `after` cursor
         // knows nothing of what the client holds.
-        let held = match (changed_since, held) {
-            (Some(served), Some(mut held)) => {
-                held.deliver(&marks, self, served, seen);
-                held
-            }
-            (None, _) if request.before.is_none() => {
+        let (owed, delivered_from) = match owed {
+            Some(owed) => (owed, changed_since),
+            None if request.before.is_none() => {
                 let floor = floor.unwrap_or(0);
-                let mut held = HeldOrigins::unknown_before(floor);
-                held.deliver(&marks, self, floor, seen);
-                held
+                (
+                    OwedUpdates::none(HeldOrigins::unknown_before(floor)),
+                    Some(floor),
+                )
             }
-            _ => HeldOrigins::unknown_before(seen),
+            None => (OwedUpdates::none(HeldOrigins::unknown_before(seen)), None),
         };
-        let after = Cursor::After {
-            seen,
-            tip,
-            origins: Some(origins),
-            floor,
-            held: Some(held),
-        }
-        .encode(&session_id);
         let LiveState {
             ask: pending_ask,
             working,
             form_html: _,
         } = self.live_state()?;
-        Ok(Page {
-            session_id,
+        let mut page = Page {
+            session_id: session_id.clone(),
             entries,
             before,
-            after,
+            after: String::new(),
             pending_ask,
             working,
             model: self.current_model()?,
@@ -975,9 +1054,23 @@ impl View<'_> {
             recap: self.current_recap()?,
             subagents: self.current_subagents()?,
             resent,
-            origin_updates,
+            origin_updates: Vec::new(),
             relay_entries: !matches!(self.relays, Relays::None),
-        })
+        };
+        owed.fill(&mut page, request.reply.as_ref(), |mut held| {
+            if let Some(from) = delivered_from {
+                held.deliver(&marks, self, from, seen);
+            }
+            Cursor::After {
+                seen,
+                tip: tip.clone(),
+                origins: Some(origins),
+                floor,
+                held: Some(held),
+            }
+            .encode(&session_id)
+        });
+        Ok(page)
     }
 
     /// The selected model with the effort the harness runs it at.
@@ -1377,10 +1470,7 @@ impl View<'_> {
             Some((from, topic_id, text))
         })?;
         let entries = pieces.into_iter().enumerate().map(|(n, piece)| {
-            let id = match n {
-                0 => id.to_owned(),
-                n => format!("{id}:{n}"),
-            };
+            let id = piece_id(id, n);
             match piece {
                 normalize::TopicTurnPiece::Relay((from, topic_id, text)) => {
                     TranscriptEntry::Relay {

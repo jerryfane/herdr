@@ -208,6 +208,7 @@ fn request(before: Option<&str>, after: Option<&str>, limit: Option<u32>) -> Pag
         subagent: None,
         topic: None,
         relay_entries: false,
+        ..PageRequest::default()
     }
 }
 
@@ -3887,6 +3888,83 @@ fn an_origin_replay_cursor_still_polls_and_owes_every_held_origin() {
             settled.origin_updates
         );
     }
+}
+
+/// A guest reads only `other` origins (#664), in its entries, its origin
+/// updates and the held origins its cursor carries: no `mine` mark of the
+/// owner's goes to it, and its cursor still polls.
+#[test]
+fn a_guest_page_and_cursor_hold_no_mine_origin() {
+    use crate::terminal::TurnOrigin;
+    use base64::Engine as _;
+
+    // The held origins: the cursor's last line, after its `o`.
+    let held = |after: &str| {
+        let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let raw = String::from_utf8(engine.decode(after).unwrap()).unwrap();
+        let (_, held) = raw.rsplit_once('\n').unwrap();
+        held.strip_prefix('o').unwrap().to_owned()
+    };
+    let mut session = Fixture::new("origin-guest-cursor");
+    let mine_at = session.ms(session.next + 1);
+    session.user("from the app");
+    session.assistant(vec![text("ok")], "stop");
+    let other_at = session.ms(session.next + 1);
+    session.user("from a script");
+    session.assistant(vec![text("ok")], "stop");
+    let mut prompts = vec![
+        BrokeredPrompt::new("from the app", mine_at, TurnOrigin::Mine),
+        other_prompt("from a script", other_at),
+    ];
+    let request = |prompts: &[BrokeredPrompt], after: Option<&str>, guest| PageRequest {
+        after: after.map(str::to_owned),
+        held_from: after.map(|_| String::new()),
+        brokered_prompts: prompts.to_vec(),
+        guest,
+        ..PageRequest::default()
+    };
+
+    let owner = read_page(&session.path, &request(&prompts, None, false)).unwrap();
+    assert!(held(&owner.after).contains('m'), "{}", held(&owner.after));
+    let guest = read_page(&session.path, &request(&prompts, None, true)).unwrap();
+    assert_eq!(
+        user_origins(&guest),
+        vec![
+            ("from the app".into(), None),
+            ("from a script".into(), Some(TurnOrigin::Other)),
+        ]
+    );
+    assert!(!held(&guest.after).contains('m'), "{}", held(&guest.after));
+
+    // The owner sends another prompt: the guest's poll delivers it unmarked.
+    let again_at = session.ms(session.next + 1);
+    session.user("again from the app");
+    session.assistant(vec![text("ok")], "stop");
+    prompts.push(BrokeredPrompt::new(
+        "again from the app",
+        again_at,
+        TurnOrigin::Mine,
+    ));
+    let next = read_page(&session.path, &request(&prompts, Some(&guest.after), true)).unwrap();
+    assert_eq!(
+        user_origins(&next),
+        vec![("again from the app".into(), None)]
+    );
+    assert!(
+        next.origin_updates
+            .iter()
+            .all(|update| update.origin != Some(TurnOrigin::Mine)),
+        "{:?}",
+        next.origin_updates
+    );
+    assert!(!held(&next.after).contains('m'), "{}", held(&next.after));
+    let settled = read_page(&session.path, &request(&prompts, Some(&next.after), true)).unwrap();
+    assert!(settled.entries.is_empty(), "{:?}", settled.entries);
+    assert!(
+        settled.origin_updates.is_empty(),
+        "{:?}",
+        settled.origin_updates
+    );
 }
 
 #[test]

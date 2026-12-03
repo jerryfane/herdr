@@ -26,7 +26,7 @@ use crate::api::schema::{
 
 use super::normalize::{self, DETAIL_MAX_CHARS, NOTE_BODY_MAX_CHARS};
 use super::origin::{self, BrokeredPrompt};
-use super::origin_updates::{HeldOrigins, HeldUsers};
+use super::origin_updates::{HeldOrigins, HeldUsers, OwedUpdates};
 use super::{
     json_len, mark_origins, user_entry, MarkedTurn, Page, PageRequest, TranscriptError,
     DEFAULT_TURNS, MAX_TURNS, PAGE_RECORD_BUDGET,
@@ -967,7 +967,7 @@ fn empty_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptErro
         tip: None,
         running: Vec::new(),
         running_emitted: Vec::new(),
-        origins: Some(origin::fingerprint(&request.brokered_prompts)),
+        origins: Some(request.fingerprint(&request.brokered_prompts)),
         floor: Some(0),
         held: Some(HeldOrigins::default().encode()),
         tip_reply: None,
@@ -1177,7 +1177,8 @@ fn page_steps_with_db(
     db_path: Option<&Path>,
 ) -> Result<Page, TranscriptError> {
     let brokered_prompts = request.brokered_prompts.as_slice();
-    let origins = origin::fingerprint(brokered_prompts);
+    let origins = request.fingerprint(brokered_prompts);
+    let marked = || request.visible(marked_user_turns(steps, brokered_prompts));
     let max_next_idx = steps.last().map_or(0, |s| s.idx.saturating_add(1));
 
     let pos_of_idx = |target_idx: u32| -> Option<usize> {
@@ -1193,7 +1194,7 @@ fn page_steps_with_db(
         served_origins,
         served_floor,
         prev_tip_reply,
-        mut held,
+        held,
     ) = match (&request.before, &request.after) {
         (Some(token), _) => {
             let AgyCursor::Before { idx, id } = AgyCursor::decode(token, session_id)? else {
@@ -1433,7 +1434,7 @@ fn page_steps_with_db(
 
     let start = match request.max_bytes {
         Some(max_bytes) if !is_after => {
-            let matched = marked_user_turns(steps, brokered_prompts);
+            let matched = marked();
             let kept = render_within(
                 steps,
                 start,
@@ -1453,28 +1454,31 @@ fn page_steps_with_db(
         }
     };
     // The origin updates this poll owes (see the generic reader's `page`).
-    let mut origin_updates = Vec::new();
     let held_end = steps.get(start).map_or(max_next_idx, |s| s.idx);
-    if let Some(held) = held.as_mut() {
-        let floor = served_floor.unwrap_or(0);
-        held.hold(floor, held_end);
-        let new_user = steps[start..]
-            .iter()
-            .any(|step| matches!(step.payload, StepPayload::User { .. }));
-        if served_origins != Some(origins) || new_user || held.owes(floor) {
-            let now = match marks.take() {
-                Some(marks) => marks,
-                None => marked_user_turns(steps, brokered_prompts),
-            };
-            origin_updates = held.update(floor, held_end, &now, &HeldSteps(steps))?;
-            marks = Some(now);
+    let owed = match held {
+        Some(held) => {
+            let held = held.prepare(served_floor.unwrap_or(0), held_end);
+            let new_user = steps[start..]
+                .iter()
+                .any(|step| matches!(step.payload, StepPayload::User { .. }));
+            Some(
+                if served_origins != Some(origins) || new_user || held.owes() {
+                    let now = marks.take().unwrap_or_else(marked);
+                    let owed = held.plan(&now, &HeldSteps(steps))?;
+                    marks = Some(now);
+                    owed
+                } else {
+                    held.settled()
+                },
+            )
         }
-    }
+        None => None,
+    };
     let has_user = entries
         .iter()
         .any(|entry| matches!(entry, TranscriptEntry::User { .. }));
     if marks.is_none() && has_user {
-        marks = Some(marked_user_turns(steps, brokered_prompts));
+        marks = Some(marked());
     }
     let marks = marks.unwrap_or_default();
     mark_origins(&mut entries, &marks);
@@ -1525,36 +1529,25 @@ fn page_steps_with_db(
     };
     // What the client holds once it has this page (see the generic reader's
     // `page`).
-    let held = match held {
-        Some(mut held) => {
-            held.deliver(&marks, &HeldSteps(steps), held_end, seen_next_idx);
-            held
-        }
+    let (owed, delivered_from) = match owed {
+        Some(owed) => (owed, Some(held_end)),
         None if request.before.is_none() => {
             let floor = floor.unwrap_or(0);
-            let mut held = HeldOrigins::unknown_before(floor);
-            held.deliver(&marks, &HeldSteps(steps), floor, seen_next_idx);
-            held
+            (
+                OwedUpdates::none(HeldOrigins::unknown_before(floor)),
+                Some(floor),
+            )
         }
-        None => HeldOrigins::unknown_before(seen_next_idx),
+        None => (
+            OwedUpdates::none(HeldOrigins::unknown_before(seen_next_idx)),
+            None,
+        ),
     };
-    let after = AgyCursor::After {
-        seen_next_idx,
-        tip,
-        running,
-        running_emitted,
-        origins: Some(origins),
-        floor,
-        held: Some(held.encode()),
-        tip_reply,
-    }
-    .encode(session_id);
-
-    Ok(Page {
+    let mut page = Page {
         session_id: session_id.to_owned(),
         entries,
         before,
-        after,
+        after: String::new(),
         pending_ask: current_pending_ask(steps),
         working: current_working(steps),
         model: None,
@@ -1562,9 +1555,26 @@ fn page_steps_with_db(
         recap: None,
         subagents: current_subagents(session_id, steps, db_path),
         resent,
-        origin_updates,
+        origin_updates: Vec::new(),
         relay_entries: false,
-    })
+    };
+    owed.fill(&mut page, request.reply.as_ref(), |mut held| {
+        if let Some(from) = delivered_from {
+            held.deliver(&marks, &HeldSteps(steps), from, seen_next_idx);
+        }
+        AgyCursor::After {
+            seen_next_idx,
+            tip: tip.clone(),
+            running: running.clone(),
+            running_emitted: running_emitted.clone(),
+            origins: Some(origins),
+            floor,
+            held: Some(held.encode()),
+            tip_reply: tip_reply.clone(),
+        }
+        .encode(session_id)
+    });
+    Ok(page)
 }
 
 /// The steps as origin updates walk them.
@@ -1584,15 +1594,11 @@ impl HeldUsers for HeldSteps<'_> {
     }
 
     fn user_id(&self, position: usize) -> Result<Option<String>, TranscriptError> {
-        if !matches!(self.0[position].payload, StepPayload::User { .. }) {
-            return Ok(None);
-        }
-        let mut rendered = Vec::new();
-        render_step(self.0, position, false, &mut rendered);
-        Ok(rendered.into_iter().find_map(|entry| match entry {
-            TranscriptEntry::User { id, .. } => Some(id),
+        let step = &self.0[position];
+        Ok(match &step.payload {
+            StepPayload::User { text } if !text.trim().is_empty() => Some(step.step_id.clone()),
             _ => None,
-        }))
+        })
     }
 }
 
@@ -6401,6 +6407,109 @@ mod tests {
         )
         .unwrap();
         assert!(settled.origin_updates.is_empty());
+    }
+
+    /// A guest reads only `other` origins (#664), in its entries, its origin
+    /// updates and the held origins its cursor carries: no `mine` mark of
+    /// the owner's goes to it, and its cursor still polls.
+    #[test]
+    fn a_guest_page_and_cursor_hold_no_mine_origin() {
+        use crate::terminal::TurnOrigin;
+        let step = |idx: u32, payload: StepPayload| DecodedStep {
+            idx,
+            status: STATUS_DONE,
+            step_id: format!("s{idx}"),
+            created_ms: 1000 * u64::from(idx + 1),
+            completed_ms: Some(1000 * u64::from(idx + 1)),
+            payload,
+        };
+        let user = |idx, text: &str| step(idx, StepPayload::User { text: text.into() });
+        let reply = |idx| {
+            step(
+                idx,
+                StepPayload::Planner {
+                    thinking: String::new(),
+                    reply: "ok".into(),
+                    has_tool_calls: false,
+                },
+            )
+        };
+        let mut steps = vec![
+            user(0, "from the app"),
+            reply(1),
+            user(2, "from a script"),
+            reply(3),
+        ];
+        let mut prompts = vec![
+            BrokeredPrompt::new("from the app", 900, TurnOrigin::Mine),
+            BrokeredPrompt::new("from a script", 2900, TurnOrigin::Other),
+        ];
+        let request = |prompts: &[BrokeredPrompt], after: Option<&str>, guest| PageRequest {
+            after: after.map(str::to_owned),
+            held_from: after.map(|_| String::new()),
+            brokered_prompts: prompts.to_vec(),
+            guest,
+            ..Default::default()
+        };
+        let held = |after: &str| match AgyCursor::decode(after, "s1").unwrap() {
+            AgyCursor::After { held, .. } => held.unwrap(),
+            cursor => panic!("{cursor:?}"),
+        };
+        let origins = |page: &Page| -> Vec<_> {
+            page.entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    TranscriptEntry::User { id, origin, .. } => Some((id.clone(), *origin)),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let owner = page_steps("s1", &steps, &request(&prompts, None, false), 20).unwrap();
+        assert!(held(&owner.after).contains('m'), "{}", held(&owner.after));
+        let guest = page_steps("s1", &steps, &request(&prompts, None, true), 20).unwrap();
+        assert_eq!(
+            origins(&guest),
+            [("s0".into(), None), ("s2".into(), Some(TurnOrigin::Other))]
+        );
+        assert!(!held(&guest.after).contains('m'), "{}", held(&guest.after));
+
+        // The owner sends another prompt: the guest's poll delivers it unmarked.
+        steps.extend([user(4, "again from the app"), reply(5)]);
+        prompts.push(BrokeredPrompt::new(
+            "again from the app",
+            4900,
+            TurnOrigin::Mine,
+        ));
+        let next = page_steps(
+            "s1",
+            &steps,
+            &request(&prompts, Some(&guest.after), true),
+            20,
+        )
+        .unwrap();
+        assert_eq!(origins(&next), [("s4".into(), None)]);
+        assert!(
+            next.origin_updates
+                .iter()
+                .all(|update| update.origin != Some(TurnOrigin::Mine)),
+            "{:?}",
+            next.origin_updates
+        );
+        assert!(!held(&next.after).contains('m'), "{}", held(&next.after));
+        let settled = page_steps(
+            "s1",
+            &steps,
+            &request(&prompts, Some(&next.after), true),
+            20,
+        )
+        .unwrap();
+        assert!(settled.entries.is_empty(), "{:?}", settled.entries);
+        assert!(
+            settled.origin_updates.is_empty(),
+            "{:?}",
+            settled.origin_updates
+        );
     }
 
     /// An after cursor from the origin replay (#645–#660) carries `replay`,
