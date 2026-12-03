@@ -1564,7 +1564,25 @@ fn page_steps_with_db(
             prompts: brokered_prompts,
             marks,
         };
-        let next = replay::resend(&mut page, owed, served_floor.unwrap_or(0), &mut held)?;
+        // A later poll's cursor goes without the steps running now.
+        let mut least = cursor.clone();
+        if let AgyCursor::After {
+            running,
+            running_emitted,
+            ..
+        } = &mut least
+        {
+            running.clear();
+            running_emitted.clear();
+        }
+        let least_after = least.encode(session_id);
+        let next = replay::resend(
+            &mut page,
+            &least_after,
+            owed,
+            served_floor.unwrap_or(0),
+            &mut held,
+        )?;
         if let (
             Some(next),
             AgyCursor::After {
@@ -6793,5 +6811,106 @@ mod tests {
             }
         }
         panic!("u0's cleared mark never went (owed since {owed:?})");
+    }
+
+    /// #652 review (P1): a held 920 KiB pasted log is owed its mark on the
+    /// poll where a 48 KiB `ask_question` comes up. Beside the ask the log
+    /// does not fit that reply, but it fits one once the ask clears, so it
+    /// waits in the cursor and goes on a later poll instead of being passed
+    /// over for good.
+    #[test]
+    fn a_pending_ask_leaves_an_owed_mark_for_a_later_poll() {
+        use super::super::tests::{resent_origins, wire_len};
+        use crate::terminal::TurnOrigin;
+        let prompt = format!("guest: pasted log {}", "x".repeat(920 * 1024));
+        let mut steps = vec![
+            DecodedStep {
+                idx: 0,
+                status: STATUS_DONE,
+                step_id: "u0".into(),
+                created_ms: 10_000,
+                completed_ms: Some(10_000),
+                payload: StepPayload::User {
+                    text: prompt.clone(),
+                },
+            },
+            DecodedStep {
+                idx: 1,
+                status: STATUS_DONE,
+                step_id: "p1".into(),
+                created_ms: 10_010,
+                completed_ms: Some(10_020),
+                payload: StepPayload::Planner {
+                    thinking: String::new(),
+                    reply: "Which part of the log?".into(),
+                    has_tool_calls: true,
+                },
+            },
+        ];
+        let held = page_steps("s1", &steps, &PageRequest::default(), 20).unwrap();
+        steps.push(DecodedStep {
+            idx: 2,
+            status: STATUS_WAITING,
+            step_id: "g2".into(),
+            created_ms: 10_030,
+            completed_ms: None,
+            payload: StepPayload::Tool {
+                call_id: "c1".into(),
+                tool: "ask_question".into(),
+                args_json: Some(serde_json::json!({
+                    "questions": [{
+                        "question": "y".repeat(48 * 1024),
+                        "is_multi_select": false,
+                        "options": ["The errors", "All of it"]
+                    }]
+                })),
+                kv_args: Vec::new(),
+                ui_verb: None,
+                error_message: None,
+                ask_answer: None,
+                spawned_subagent_id: None,
+            },
+        });
+        let delivered = vec![BrokeredPrompt::new(&prompt, 9_900, TurnOrigin::Other)];
+        let poll = |steps: &[DecodedStep], after: &str| {
+            let page = page_steps(
+                "s1",
+                steps,
+                &PageRequest {
+                    after: Some(after.to_owned()),
+                    brokered_prompts: delivered.clone(),
+                    ..Default::default()
+                },
+                20,
+            )
+            .unwrap();
+            let bytes = wire_len(&page);
+            assert!(
+                bytes <= crate::api::FEDERATION_MAX_RESPONSE_BYTES,
+                "a {bytes}-byte reply"
+            );
+            page
+        };
+        let asking = poll(&steps, &held.after);
+        assert!(asking.pending_ask.is_some(), "the ask is pending");
+        assert!(
+            resent_origins(&asking).is_empty(),
+            "the log waits beside the ask"
+        );
+
+        steps[2].status = STATUS_CANCELED;
+        steps[2].completed_ms = Some(10_040);
+        let mut after = asking.after;
+        for _ in 0..2 {
+            let page = poll(&steps, &after);
+            assert!(page.pending_ask.is_none(), "the ask cleared");
+            let resent = resent_origins(&page);
+            if !resent.is_empty() {
+                assert_eq!(resent, [(prompt, Some(TurnOrigin::Other))]);
+                return;
+            }
+            after = page.after;
+        }
+        panic!("the log's mark never went once the ask cleared");
     }
 }

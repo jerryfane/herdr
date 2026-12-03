@@ -1031,7 +1031,15 @@ impl View<'_> {
                 prompts: brokered_prompts,
                 marks,
             };
-            let next = replay::resend(&mut page, owed, served_floor.unwrap_or(0), &mut held)?;
+            // Every part of this cursor goes on later polls too.
+            let least_after = page.after.clone();
+            let next = replay::resend(
+                &mut page,
+                &least_after,
+                owed,
+                served_floor.unwrap_or(0),
+                &mut held,
+            )?;
             if next.is_some() {
                 page.after = cursor(next).encode(&page.session_id);
             }
