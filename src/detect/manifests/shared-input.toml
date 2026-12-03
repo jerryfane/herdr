@@ -21,11 +21,14 @@ priority = 100
 region = "bottom_non_empty_lines(5)"
 kind = "unknown"
 any = [
-  # Enter-first key-hint footer (same line with ·/•/|///,/or/2+ spaces, or adjacent
-  # split row). Leading hints before , or / must start with a key glyph/name so prose
-  # clauses ("When prompted, press Return ...") and comma-separated middle prose
-  # ("Press Enter to continue, but if you change your mind, Esc to cancel") are rejected.
-  { regex = ['(?im)^ *(?:(?:[^❯>›\x{2800}-\x{28FF}\s][^;.,\n]*?[·•|]|(?:[↑↓←→▲▼↕↔?]|(?:tab|space|shift|ctrl|alt|meta|[a-z0-9]/[a-z0-9])\b)[^;.,\n]*?[·•|/,]) *)?(?:press +)?(?:enter|return|↵|⏎)(?: +to +[a-z]+(?: +[a-z]+){0,2}| *[=:] *[a-z]+(?: +[a-z]+){0,2}| +(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle)(?: +[a-z]+){0,2})(?: *[·•|] *[^·•|;.,\n]{1,32})*(?: *(?:[·•|/,]| +or +|  +) *| *\r?\n *)esc(?:ape)?(?: +to +cancel| *[=:] *cancel| +cancel)(?: *$| *[·•|/,] *\S)'] },
+  # Enter-first key-hint footer (same line or adjacent split row), with bullet/pipe
+  # prefix or key-prefixed comma/slash hints, and key-gated comma/slash middle hints.
+  { regex = ['(?im)^ *(?:[^❯>›⠁-⣿\s][^;.,\n]*?[·•|] *)?(?:press +)?(?:enter|return|↵|⏎)(?: +to +[a-z]+| *[=:] *[a-z]+| +(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle))(?: +[a-z]+){0,2}(?: *(?:[·•|] *[^;.,\n]+?|[,/] *(?:press +)?(?:[←-↕?]|(?:f\d+|tab|space|shift|ctrl|alt|\w/\w)[+\w]*\b)[^/;,.\n]*))*(?: *(?:[·•|/,]|  +) *| *\r?\n *)esc(?:ape)?(?: +to +| *[=:] *| +)cancel(?: *$| *[·•|/,] *\S)'] },
+  { regex = ['(?im)^ *(?:(?:press +)?(?:[←-↕?]|(?:f\d+|tab|space|shift|ctrl|alt|\w/\w)[+\w]*\b)[^;.,\n]*?[,/] *)+(?:press +)?(?:enter|return|↵|⏎)(?: +to +[a-z]+| *[=:] *[a-z]+| +(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle))(?: +[a-z]+){0,2}(?: *(?:[·•|] *[^;.,\n]+?|[,/] *(?:press +)?(?:[←-↕?]|(?:f\d+|tab|space|shift|ctrl|alt|\w/\w)[+\w]*\b)[^/;,.\n]*))*(?: *(?:[·•|/,]|  +) *| *\r?\n *)esc(?:ape)?(?: +to +| *[=:] *| +)cancel(?: *$| *[·•|/,] *\S)'] },
   # Esc-first same-line key-hint footer.
-  { line_regex = ['(?i)^ *(?:(?:[^❯>›\x{2800}-\x{28FF}\s][^;.,\n]*?[·•|]|(?:[↑↓←→▲▼↕↔?]|(?:tab|space|shift|ctrl|alt|meta|[a-z0-9]/[a-z0-9])\b)[^;.,\n]*?[·•|/,]) *)?esc(?:ape)?(?: +to +cancel| *[=:] *cancel| +cancel)(?: *[·•|] *[^·•|;.,\n]{1,32})* *(?:[·•|/,]| +or +|  +) *(?:press +)?(?:enter|return|↵|⏎)(?: +to +[a-z]+(?: +[a-z]+){0,2}| *[=:] *[a-z]+(?: +[a-z]+){0,2}| +(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle)(?: +[a-z]+){0,2})(?: *$| *[·•|/,] *\S)'] },
+  { line_regex = ['(?i)^ *(?:[^❯>›⠁-⣿\s][^;.,\n]*?[·•|] *)?esc(?:ape)?(?: +to +| *[=:] *| +)cancel(?: *(?:[·•|] *[^;.,\n]+?|[,/] *(?:press +)?(?:[←-↕?]|(?:f\d+|tab|space|shift|ctrl|alt|\w/\w)[+\w]*\b)[^/;,.\n]*))* *(?:[·•|/,]|  +) *(?:press +)?(?:enter|return|↵|⏎)(?: +to +[a-z]+| *[=:] *[a-z]+| +(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle))(?: +[a-z]+){0,2}(?: *$| *[·•|/,] *\S)'] },
+  { line_regex = ['(?i)^ *(?:(?:press +)?(?:[←-↕?]|(?:f\d+|tab|space|shift|ctrl|alt|\w/\w)[+\w]*\b)[^;.,\n]*?[,/] *)+esc(?:ape)?(?: +to +| *[=:] *| +)cancel(?: *(?:[·•|] *[^;.,\n]+?|[,/] *(?:press +)?(?:[←-↕?]|(?:f\d+|tab|space|shift|ctrl|alt|\w/\w)[+\w]*\b)[^/;,.\n]*))* *(?:[·•|/,]|  +) *(?:press +)?(?:enter|return|↵|⏎)(?: +to +[a-z]+| *[=:] *[a-z]+| +(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle))(?: +[a-z]+){0,2}(?: *$| *[·•|/,] *\S)'] },
+  # Standalone single-word "or" confirmation footer without prose clauses.
+  { line_regex = ['(?i)^ *(?:press +)?(?:enter|return|↵|⏎)(?: +to +[a-z]+| *[=:] *[a-z]+| +(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle)) +or +esc(?:ape)?(?: +to +| *[=:] *| +)cancel *$'] },
+  { line_regex = ['(?i)^ *esc(?:ape)?(?: +to +| *[=:] *| +)cancel +or +(?:press +)?(?:enter|return|↵|⏎)(?: +to +[a-z]+| *[=:] *[a-z]+| +(?:confirm|select|submit|continue|accept|proceed|save|apply|send|choose|open|run|toggle)) *$'] },
 ]
