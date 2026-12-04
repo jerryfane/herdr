@@ -323,10 +323,6 @@ pub(crate) fn extract_db_from_open_files(
         return presence_locks.get(pref).cloned();
     }
 
-    if db_candidates.len() == 1 {
-        return Some(db_candidates[0].1.clone());
-    }
-
     if let Some((_, path)) = db_candidates
         .iter()
         .find(|(id, _)| presence_locks.contains_key(id))
@@ -334,11 +330,15 @@ pub(crate) fn extract_db_from_open_files(
         return Some(path.clone());
     }
 
-    if let Some((_, path)) = db_candidates.first() {
+    // agy holds the presence lock of the conversation its UI shows. Subagents
+    // run in the same process and keep their own `.db` open without a lock,
+    // and the root's `.db` may be closed while one works, so a lock outranks
+    // an unlocked open `.db`.
+    if let Some((_, path)) = presence_locks.iter().min_by(|a, b| a.0.cmp(b.0)) {
         return Some(path.clone());
     }
 
-    presence_locks.into_values().next()
+    db_candidates.into_iter().next().map(|(_, path)| path)
 }
 
 fn default_conversation_db_path(id: &str) -> Option<PathBuf> {
@@ -3453,6 +3453,20 @@ mod tests {
             extract_db_from_open_files(&lock_only, None),
             Some(PathBuf::from(
                 "/home/u/.gemini/antigravity-cli/conversations/def-456.db"
+            ))
+        );
+
+        // While a subagent works, agy keeps the subagent's `.db` open without
+        // a lock and may close the root's; the root's presence lock wins.
+        let subagent_open = vec![
+            PathBuf::from("/root/.gemini/antigravity-cli/conversations/sub-1.db"),
+            PathBuf::from("/root/.gemini/antigravity-cli/conversations/sub-2.db"),
+            PathBuf::from("/root/.gemini/antigravity-cli/presence/root-1.lock"),
+        ];
+        assert_eq!(
+            extract_db_from_open_files(&subagent_open, None),
+            Some(PathBuf::from(
+                "/root/.gemini/antigravity-cli/conversations/root-1.db"
             ))
         );
 
