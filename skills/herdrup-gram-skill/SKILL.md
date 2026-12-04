@@ -69,8 +69,10 @@ The web viewer is built for untrusted files, so it is strict:
   (`chart.png`, `style.css`) do not resolve, and `localStorage` and cookies are
   not available.
 - **No navigation.** Links and forms do nothing; the page cannot leave itself.
-- **No `<iframe>`.** Current app versions show frames empty. Lay mockups out one
-  after another on the page instead.
+- **Avoid `<iframe>`.** Frames show content only in app 1.3.33 or later, only when
+  JavaScript is on in Settings, and only for inline content (`srcdoc`,
+  `about:blank`, `data:`). With JavaScript off, the default, a frame is an empty
+  box. Lay mockups out one after another on the page instead.
 - **Phone width.** Add `<meta name="viewport" content="width=device-width,initial-scale=1">`
   and avoid fixed widths wider than a phone, so the page fits without zooming.
 - **Colours.** The viewer is white underneath. Set both background and text
