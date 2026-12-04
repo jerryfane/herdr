@@ -10,13 +10,6 @@
 //! parent in `parentSession`. omp persists no progress beyond the spawn, so
 //! the newest tool intent comes from that file's tail, which also settles a
 //! subagent when neither `async-result` nor `wait` settled it in the parent.
-//!
-//! A background `task` op run from an `eval` cell leaves no `task` result: the
-//! cell's output carries omp's spawn text instead ("Spawned agent `…` (job
-//! `…`)", or "Spawned N background agents" with one "- `…` (job `…`)" line
-//! each). Those ids count only once their own file names this session as its
-//! parent, so quoted text spawns nothing. Blocking spawns print no such text
-//! and stay unlisted.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -26,7 +19,6 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
-use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -836,50 +828,6 @@ struct Spawn {
     position: usize,
     /// When the agent's session exited while this one still ran.
     exited_ms: Option<u64>,
-    /// Named only by an `eval` cell's spawn text; listed once its own file
-    /// names this session as its parent.
-    from_eval_text: bool,
-}
-
-/// One background spawn in omp's spawn text, with the job id it names. A
-/// batch lists its spawns on following lines, which an `eval` cell may print
-/// with escaped (`\n`) newlines.
-static EVAL_SPAWN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"Spawned agent `[^`\n]+` \(job `([A-Za-z0-9_-]+)`\)",
-        r"|Spawned \d+ background agents? using task\.((?:(?:\n|\\n)- `[^`\n]+` \(job `[A-Za-z0-9_-]+`\))+)",
-    ))
-    .expect("static spawn-text regex")
-});
-
-static EVAL_SPAWN_ITEM: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\(job `([A-Za-z0-9_-]+)`\)").expect("static spawn-item regex"));
-
-/// Whether an `eval` result line may carry omp's spawn text; the text itself
-/// is read only when subagents are listed.
-pub(super) fn eval_names_spawns(body: &[u8]) -> bool {
-    let has = |needle: &[u8]| body.windows(needle.len()).any(|window| window == needle);
-    has(b"(job `") && has(b"Spawned ")
-}
-
-/// The job ids an `eval` cell's output names as background spawns, in order.
-fn eval_spawned_ids(text: &str) -> Vec<String> {
-    let mut ids: Vec<String> = Vec::new();
-    for spawn in EVAL_SPAWN.captures_iter(text) {
-        if let Some(id) = spawn.get(1) {
-            ids.push(id.as_str().to_owned());
-        } else if let Some(batch) = spawn.get(2) {
-            ids.extend(
-                EVAL_SPAWN_ITEM
-                    .captures_iter(batch.as_str())
-                    .filter_map(|item| item.get(1))
-                    .map(|id| id.as_str().to_owned()),
-            );
-        }
-    }
-    let mut seen = std::collections::HashSet::new();
-    ids.retain(|id| seen.insert(id.clone()));
-    ids
 }
 
 fn progress_status(status: Option<&str>) -> TranscriptSubagentStatus {
@@ -925,41 +873,6 @@ impl View<'_> {
                             subagent,
                             position,
                             exited_ms: None,
-                            from_eval_text: false,
-                        };
-                        match by_id.get(&spawn.subagent.id) {
-                            Some(&slot) => spawns[slot] = spawn,
-                            None => {
-                                by_id.insert(spawn.subagent.id.clone(), spawns.len());
-                                spawns.push(spawn);
-                            }
-                        }
-                    }
-                }
-                Kind::EvalTaskResult => {
-                    let Some(line) = self.parse::<ResultLine>(record)? else {
-                        continue;
-                    };
-                    let at_ms = normalize::ts_ms(line.message.timestamp, line.timestamp.as_deref());
-                    let text = normalize::content_text(&line.message.content);
-                    for id in eval_spawned_ids(&text) {
-                        let spawn = Spawn {
-                            subagent: TranscriptSubagent {
-                                agent: String::new(),
-                                label: None,
-                                task: None,
-                                status: TranscriptSubagentStatus::Running,
-                                started_ms: at_ms,
-                                finished_ms: None,
-                                duration_ms: None,
-                                last_intent: None,
-                                last_ms: None,
-                                has_transcript: false,
-                                id,
-                            },
-                            position,
-                            exited_ms: None,
-                            from_eval_text: true,
                         };
                         match by_id.get(&spawn.subagent.id) {
                             Some(&slot) => spawns[slot] = spawn,
@@ -1075,12 +988,10 @@ impl View<'_> {
                 (None, None) => {}
             }
         }
-        // An older one its own file shows finished is no longer listed, nor
-        // spawn text that no file of this session's backs.
+        // An older one its own file shows finished is no longer listed.
         spawns.retain(|spawn| {
-            (!spawn.from_eval_text || spawn.subagent.has_transcript)
-                && (spawn.subagent.status == TranscriptSubagentStatus::Running
-                    || in_newest_turn(spawn.position))
+            spawn.subagent.status == TranscriptSubagentStatus::Running
+                || in_newest_turn(spawn.position)
         });
 
         spawns.sort_by(|a, b| {
