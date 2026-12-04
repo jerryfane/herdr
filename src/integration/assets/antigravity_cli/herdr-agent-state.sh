@@ -3,7 +3,7 @@
 # managed by herdr; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # HERDR_INTEGRATION_ID=antigravity_cli
-# HERDR_INTEGRATION_VERSION=5
+# HERDR_INTEGRATION_VERSION=6
 
 # Session-only: this hook reports the Antigravity conversation, and the command
 # that resumes it, so Herdr can resume the pane. Lifecycle state comes from
@@ -163,6 +163,14 @@ def session_flags(args):
 
 session_id = text("conversationId")
 if session_id is None:
+    raise SystemExit(0)
+
+# A subagent runs inside the same agy process, so its invocations run this hook
+# too, with its own conversationId and the pane'"'"'s conversation as
+# rootConversationId. The pane keeps showing the root conversation, which is
+# the one to resume.
+root_id = text("rootConversationId")
+if root_id is not None and root_id != session_id:
     raise SystemExit(0)
 
 seq = time.time_ns()

@@ -5368,6 +5368,80 @@ fn antigravity_cli_hook_resume_command_keeps_agy_session_flags() {
     let _ = fs::remove_dir_all(base);
 }
 
+/// agy runs a subagent in the root's process, so the hook also runs for the
+/// subagent's invocations; those carry the root as `rootConversationId` and
+/// must not move the pane to the subagent's conversation.
+#[cfg(unix)]
+#[test]
+fn antigravity_cli_hook_reports_only_the_root_conversation() {
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
+    use std::process::Command;
+
+    let base = unique_base_without_clearing_env();
+    fs::create_dir_all(&base).unwrap();
+    let hook = base.join(ANTIGRAVITY_CLI_HOOK_INSTALL_NAME);
+    fs::write(&hook, ANTIGRAVITY_CLI_HOOK_ASSET).unwrap();
+    let unique = base.file_name().unwrap().to_string_lossy().into_owned();
+    let socket = PathBuf::from(format!(
+        "/tmp/herdr-agy-root-{}.sock",
+        unique.trim_start_matches("herdr-integration-install-test-")
+    ));
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    // Runs the hook to completion, then returns the session it reported, if
+    // any. A report waits in the listener's backlog after the hook exits.
+    let reported = |payload: Value| -> Option<String> {
+        let path = base.join("payload.json");
+        fs::write(&path, payload.to_string()).unwrap();
+        let status = Command::new("sh")
+            .arg(&hook)
+            .arg("session")
+            .stdin(fs::File::open(&path).unwrap())
+            .stdout(std::process::Stdio::null())
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w1:p2")
+            .env("HERDR_SOCKET_PATH", &socket)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                let mut request = String::new();
+                stream.read_to_string(&mut request).unwrap();
+                let request: Value = serde_json::from_str(request.trim()).unwrap();
+                Some(
+                    request["params"]["agent_session_id"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                )
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => None,
+            Err(err) => panic!("accept failed: {err}"),
+        }
+    };
+
+    assert_eq!(
+        reported(json!({ "conversationId": "root-1", "rootConversationId": "root-1" })),
+        Some("root-1".to_owned())
+    );
+    assert_eq!(
+        reported(json!({ "conversationId": "sub-1", "rootConversationId": "root-1" })),
+        None
+    );
+    // agy versions without the field keep reporting every conversation.
+    assert_eq!(
+        reported(json!({ "conversationId": "root-2" })),
+        Some("root-2".to_owned())
+    );
+
+    let _ = fs::remove_file(&socket);
+    let _ = fs::remove_dir_all(base);
+}
+
 /// Both agy hooks carry exactly the commands Herdr's validator accepts, and
 /// still report the session when they leave the command out. `report` runs a
 /// hook under an agy launched with `flags` and returns the reported command.
@@ -5552,7 +5626,7 @@ fn antigravity_cli_windows_hook_resume_command_follows_the_validator() {
 }
 
 #[test]
-fn antigravity_cli_v4_install_is_outdated_until_reinstalled() {
+fn antigravity_cli_v5_install_is_outdated_until_reinstalled() {
     let _lock = integration_env_lock();
     let base = unique_base();
     let agy_dir = base.join(".gemini").join("config");
@@ -5561,7 +5635,7 @@ fn antigravity_cli_v4_install_is_outdated_until_reinstalled() {
     fs::write(
         hook_dir.join(ANTIGRAVITY_CLI_HOOK_INSTALL_NAME),
         ANTIGRAVITY_CLI_HOOK_ASSET
-            .replace("HERDR_INTEGRATION_VERSION=5", "HERDR_INTEGRATION_VERSION=4"),
+            .replace("HERDR_INTEGRATION_VERSION=6", "HERDR_INTEGRATION_VERSION=5"),
     )
     .unwrap();
     std::env::set_var(ANTIGRAVITY_CLI_CONFIG_DIR_ENV_VAR, &agy_dir);
@@ -5574,8 +5648,8 @@ fn antigravity_cli_v4_install_is_outdated_until_reinstalled() {
     };
     let outdated = status();
     assert_eq!(outdated.state, IntegrationStatusKind::Outdated);
-    assert_eq!(outdated.installed_version, Some(4));
-    assert_eq!(outdated.expected_version, 5);
+    assert_eq!(outdated.installed_version, Some(5));
+    assert_eq!(outdated.expected_version, 6);
 
     install_antigravity_cli().unwrap();
     assert_eq!(status().state, IntegrationStatusKind::Current);

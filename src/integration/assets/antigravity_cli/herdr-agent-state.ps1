@@ -2,7 +2,7 @@
 # managed by herdr; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # HERDR_INTEGRATION_ID=antigravity_cli
-# HERDR_INTEGRATION_VERSION=5
+# HERDR_INTEGRATION_VERSION=6
 
 # Session-only: this hook reports the Antigravity conversation, and the command
 # that resumes it, so Herdr can resume the pane. Lifecycle state comes from
@@ -35,6 +35,13 @@ if ($null -eq $payload) { Exit-Hook }
 
 $conversationId = if ($payload.conversationId -is [string]) { $payload.conversationId } else { $null }
 if ([string]::IsNullOrWhiteSpace($conversationId)) { Exit-Hook }
+
+# A subagent runs inside the same agy process, so its invocations run this hook
+# too, with its own conversationId and the pane's conversation as
+# rootConversationId. The pane keeps showing the root conversation, which is
+# the one to resume.
+$rootConversationId = if ($payload.rootConversationId -is [string]) { $payload.rootConversationId } else { $null }
+if (-not [string]::IsNullOrEmpty($rootConversationId) -and $rootConversationId -cne $conversationId) { Exit-Hook }
 
 # Launch flags that set how the session runs, so a resumed pane runs the same
 # way, for example still without permission prompts. Flags that pick a
