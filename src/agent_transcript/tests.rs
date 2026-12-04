@@ -2245,8 +2245,8 @@ fn subagents_without_a_task_record_show_only_while_they_work() {
 }
 
 #[test]
-fn a_subagent_without_a_task_record_goes_when_its_turn_finishes() {
-    let mut session = Fixture::new("eval-subagent-yield");
+fn a_subagent_without_a_task_record_shows_until_its_session_exits() {
+    let mut session = Fixture::new("eval-subagent-exit");
     let parent_session = session.path.to_string_lossy().into_owned();
     session.user("Fix it");
     let worker = eval_child(
@@ -2255,43 +2255,50 @@ fn a_subagent_without_a_task_record_goes_when_its_turn_finishes() {
         &parent_session,
         "2026-10-23T10:00:02.000Z",
     );
+    let running = || vec![("Worker".to_owned(), TranscriptSubagentStatus::Running)];
+    // A partial yield, a provider error before a retry, and a final yield
+    // with its session kept open: none of them is an end.
     append(
         &worker,
         &[
-            json!({"type": "message", "id": "w1", "parentId": null, "timestamp": "2026-10-23T10:00:03.000Z", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "k1", "name": "yield", "arguments": {"data": {}}}], "stopReason": "toolUse", "timestamp": 1}}),
-            json!({"type": "custom", "customType": "tool_execution_start", "id": "w2", "parentId": "w1", "timestamp": "2026-10-23T10:00:04.000Z", "data": {"toolCallId": "k1", "toolName": "yield", "startedAt": "2026-10-23T10:00:04.000Z", "intent": "Submitting the fix"}}),
+            json!({"type": "message", "id": "w1", "parentId": null, "timestamp": "2026-10-23T10:00:03.000Z", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "k1", "name": "yield", "arguments": {"type": ["findings"], "data": {}}}], "stopReason": "toolUse", "timestamp": 1}}),
+            json!({"type": "custom", "customType": "tool_execution_start", "id": "w2", "parentId": "w1", "timestamp": "2026-10-23T10:00:04.000Z", "data": {"toolCallId": "k1", "toolName": "yield", "startedAt": "2026-10-23T10:00:04.000Z", "intent": "Submitting findings"}}),
+            json!({"type": "message", "id": "w3", "parentId": "w2", "timestamp": "2026-10-23T10:00:05.000Z", "message": {"role": "toolResult", "toolCallId": "k1", "toolName": "yield", "isError": false, "content": [{"type": "text", "text": "Partial result submitted."}], "details": {"type": ["findings"]}, "timestamp": 2}}),
         ],
     );
-    assert_eq!(
-        subagent_states(&session.newest()),
-        vec![("Worker".into(), TranscriptSubagentStatus::Running)]
-    );
-    // Its yield answered while omp keeps its session open: no `session_exit`.
+    assert_eq!(subagent_states(&session.newest()), running());
     append(
         &worker,
         &[
-            json!({"type": "message", "id": "w3", "parentId": "w2", "timestamp": "2026-10-23T10:00:05.000Z", "message": {"role": "toolResult", "toolCallId": "k1", "toolName": "yield", "isError": false, "content": [{"type": "text", "text": "Result submitted."}], "details": {"status": "success"}, "timestamp": 2}}),
+            json!({"type": "message", "id": "w4", "parentId": "w3", "timestamp": "2026-10-23T10:00:06.000Z", "message": {"role": "assistant", "content": [], "stopReason": "error", "errorMessage": "529 overloaded", "timestamp": 3}}),
         ],
     );
-    assert_eq!(session.newest().subagents, None);
-    // More work for it lists it again; a final stop finishes that turn.
+    assert_eq!(subagent_states(&session.newest()), running());
     append(
         &worker,
         &[
-            json!({"type": "message", "id": "w4", "parentId": "w3", "timestamp": "2026-10-23T10:00:06.000Z", "message": {"role": "user", "content": [{"type": "text", "text": "One more thing"}], "timestamp": 3}}),
+            json!({"type": "message", "id": "w5", "parentId": "w4", "timestamp": "2026-10-23T10:00:07.000Z", "message": {"role": "toolResult", "toolCallId": "k2", "toolName": "yield", "isError": false, "content": [{"type": "text", "text": "Result submitted."}], "details": {"status": "success"}, "timestamp": 4}}),
         ],
     );
-    assert_eq!(
-        subagent_states(&session.newest()),
-        vec![("Worker".into(), TranscriptSubagentStatus::Running)]
-    );
+    assert_eq!(subagent_states(&session.newest()), running());
+    // Its session exits: it is gone.
     append(
         &worker,
         &[
-            json!({"type": "message", "id": "w5", "parentId": "w4", "timestamp": "2026-10-23T10:00:07.000Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "Done."}], "stopReason": "stop", "timestamp": 4}}),
+            json!({"type": "custom", "customType": "session_exit", "id": "w6", "parentId": "w5", "timestamp": "2026-10-23T10:00:08.000Z", "data": {"reason": "signal", "kind": "normal"}}),
         ],
     );
     assert_eq!(session.newest().subagents, None);
+    // The agent exits and `omp --restore` resumes the subagent in its file.
+    session.push(json!({"type": "custom", "customType": "session_exit", "data": {"reason": "signal", "kind": "normal"}}));
+    session.user("Continue");
+    append(
+        &worker,
+        &[
+            json!({"type": "custom", "customType": "tool_execution_start", "id": "w7", "parentId": "w6", "timestamp": "2026-10-23T10:00:30.000Z", "data": {"toolCallId": "k3", "toolName": "bash", "startedAt": "2026-10-23T10:00:30.000Z", "intent": "Rerunning the tests"}}),
+        ],
+    );
+    assert_eq!(subagent_states(&session.newest()), running());
 }
 
 #[test]
@@ -2363,31 +2370,6 @@ fn rewinding_off_a_task_spawn_does_not_list_its_subagent_without_its_record() {
         Some(&kept),
     );
     assert_eq!(session.newest().subagents, None);
-}
-
-#[test]
-fn a_subagent_without_a_task_record_from_before_its_agent_exited_is_not_listed() {
-    let mut session = Fixture::new("eval-subagent-exit");
-    let parent_session = session.path.to_string_lossy().into_owned();
-    session.user("Fix it");
-    eval_child(
-        &session.path,
-        "Before",
-        &parent_session,
-        "2026-10-23T10:00:01.500Z",
-    );
-    session.push(json!({"type": "custom", "customType": "session_exit", "data": {"reason": "dispose", "kind": "normal"}}));
-    session.user("Again");
-    eval_child(
-        &session.path,
-        "After",
-        &parent_session,
-        "2026-10-23T10:00:03.500Z",
-    );
-    assert_eq!(
-        subagent_states(&session.newest()),
-        vec![("After".into(), TranscriptSubagentStatus::Running)]
-    );
 }
 
 #[test]
