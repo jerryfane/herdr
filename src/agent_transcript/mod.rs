@@ -1175,16 +1175,17 @@ impl View<'_> {
     /// whole seconds, so an entry in the recap's own second counts as newer.
     fn history_recap(&self) -> Result<Option<TranscriptRecap>, TranscriptError> {
         let Some(&latest) = self.branch.iter().rev().find(|&&record| {
-            let kind = self.index.record(record).kind;
-            kind.is_tool_result()
-                || matches!(
-                    kind,
-                    Kind::User
-                        | Kind::Assistant
-                        | Kind::TodoResult
-                        | Kind::Compaction
-                        | Kind::ResetBoundary
-                )
+            matches!(
+                self.index.record(record).kind,
+                Kind::User
+                    | Kind::Assistant
+                    | Kind::ToolResult
+                    | Kind::TaskResult
+                    | Kind::WaitResult
+                    | Kind::TodoResult
+                    | Kind::Compaction
+                    | Kind::ResetBoundary
+            )
         }) else {
             return Ok(None);
         };
@@ -1245,15 +1246,17 @@ impl View<'_> {
                         .rev()
                         .map(|&id| self.index.record(id))
                         .find(|entry| {
-                            entry.kind.is_tool_result()
-                                || matches!(
-                                    entry.kind,
-                                    Kind::User
-                                        | Kind::Assistant
-                                        | Kind::TodoResult
-                                        | Kind::Compaction
-                                        | Kind::ResetBoundary
-                                )
+                            matches!(
+                                entry.kind,
+                                Kind::User
+                                    | Kind::Assistant
+                                    | Kind::ToolResult
+                                    | Kind::TaskResult
+                                    | Kind::WaitResult
+                                    | Kind::TodoResult
+                                    | Kind::Compaction
+                                    | Kind::ResetBoundary
+                            )
                         })
                         .filter(|entry| entry.kind == Kind::Assistant)
                         .map(|entry| entry.id.as_ref());
@@ -1270,10 +1273,12 @@ impl View<'_> {
                 }
                 Kind::User
                 | Kind::Assistant
+                | Kind::ToolResult
+                | Kind::TaskResult
+                | Kind::WaitResult
                 | Kind::TodoResult
                 | Kind::Compaction
                 | Kind::ResetBoundary => return Ok(None),
-                kind if kind.is_tool_result() => return Ok(None),
                 _ => {}
             }
         }
@@ -1586,7 +1591,6 @@ impl View<'_> {
                 Kind::ToolResult
                 | Kind::TaskResult
                 | Kind::WaitResult
-                | Kind::EvalTaskResult
                 | Kind::ResetBoundary
                 | Kind::SessionExit
                 | Kind::Hidden
