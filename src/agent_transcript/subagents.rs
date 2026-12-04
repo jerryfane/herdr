@@ -12,11 +12,12 @@
 //! subagent when neither `async-result` nor `wait` settled it in the parent.
 //!
 //! A `task` op run from an `eval` cell records none of that in the parent. Its
-//! subagent shows only while it works: a file in that directory that names
-//! this session as its parent, that no `task` record spawned, started after
-//! the newest `/clear` and exit of this agent, whose own turn has neither
-//! ended nor finished, and that was written within `ACTIVE_CHILD_MS`.
-//! Finished ones are not listed; nothing else says how they ended.
+//! subagent is listed as running from what is certain alone: a file in that
+//! directory that names this session as its parent, that no `task` record
+//! spawned, started after the newest `/clear`, whose session has not exited
+//! since its last activity, and that was written within `ACTIVE_CHILD_MS`.
+//! Its yields and stops are not read as an end (omp may keep it working), so
+//! one that finished but stays open shows until it exits or goes quiet.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -46,9 +47,9 @@ const CHILD_HEADER_BYTES: u64 = 16 * 1024;
 /// growing, so a session with many of them reads each tail once.
 const CACHED_CHILDREN: usize = 512;
 /// How recently a subagent file with no `task` record of its own must have
-/// been written to count as working. omp caps a tool call (and, here, a
-/// subagent run) at an hour, so a quiet tool still shows; a file older than
-/// that belongs to an agent that stopped without saying so.
+/// been written to still be listed. A fallback for files that never record an
+/// exit (a crashed agent), not proof that the subagent stopped: an hour covers
+/// omp's longest tool timeout, so a quiet tool call still shows.
 const ACTIVE_CHILD_MS: u64 = 60 * 60 * 1000;
 /// A directory listed this soon after it changed may miss an entry created in
 /// the same timestamp tick, so the listing is not kept as current.
@@ -277,9 +278,9 @@ fn session_header(path: &Path) -> HeaderRead {
 }
 
 /// `parent`'s subagents that no `task` record on the visible branch lists
-/// (`known`) and that are working now: started at or after `since_ms`, their
-/// own turn neither ended nor finished, and written within `ACTIVE_CHILD_MS`
-/// of `now`.
+/// (`known`) and that may be working: started at or after `since_ms`, no
+/// exit since their last activity, and written within `ACTIVE_CHILD_MS` of
+/// `now`.
 fn active_children(
     parent: &Path,
     known: &HashMap<String, usize>,
@@ -305,7 +306,7 @@ fn active_children(
         let Some(tail) = child_tail(parent, &id) else {
             continue;
         };
-        if tail.ended.is_some() || tail.idle {
+        if tail.ended.is_some() {
             continue;
         }
         active.push(TranscriptSubagent {
@@ -332,9 +333,6 @@ struct ChildTail {
     last_ms: Option<u64>,
     /// How and when it ended, once its session exited for good.
     ended: Option<(TranscriptSubagentStatus, u64)>,
-    /// Its newest turn finished (a successful `yield`, or a final stop) while
-    /// its session may stay open for more work.
-    idle: bool,
 }
 
 /// The newest tool intent in the last `CHILD_TAIL_BYTES` of a subagent's file
@@ -393,7 +391,6 @@ fn read_child_tail(path: &Path) -> std::io::Result<ChildTail> {
         match (line.kind.as_str(), line.custom_type.as_deref()) {
             ("custom", Some("tool_execution_start")) => {
                 tail.ended = None;
-                tail.idle = false;
                 if let Some(intent) = line
                     .data
                     .as_ref()
@@ -436,21 +433,13 @@ fn read_child_tail(path: &Path) -> std::io::Result<ChildTail> {
                 match message.role.as_deref() {
                     Some("toolResult") if message.tool_name.as_deref() == Some("yield") => {
                         answered = !message.is_error;
-                        tail.idle = answered;
                     }
-                    Some("assistant") => {
-                        tail.idle = matches!(
-                            message.stop_reason.as_deref(),
-                            Some("stop" | "error" | "aborted")
-                        );
-                        last_stop = message.stop_reason;
-                    }
+                    Some("assistant") => last_stop = message.stop_reason,
                     Some("user") => {
                         answered = false;
                         last_stop = None;
-                        tail.idle = false;
                     }
-                    _ => tail.idle = false,
+                    _ => {}
                 }
             }
             _ => {}
@@ -1083,9 +1072,6 @@ impl View<'_> {
         let in_newest_turn = |position: usize| newest_prompt.is_none_or(|prompt| position > prompt);
         let mut spawns: Vec<Spawn> = Vec::new();
         let mut by_id: HashMap<String, usize> = HashMap::new();
-        // Subagents started before this agent's newest exit ran in its earlier
-        // process; one without a readable time leaves none.
-        let mut exited_since = 0;
         for (position, &record) in self.branch.iter().enumerate() {
             match self.index.record(record).kind {
                 Kind::TaskResult => {
@@ -1171,7 +1157,6 @@ impl View<'_> {
                         .parse::<StampLine>(record)?
                         .and_then(|line| line.timestamp)
                         .and_then(|stamp| normalize::parse_iso8601_ms(&stamp));
-                    exited_since = at_ms.map_or(u64::MAX, |ms| ms.saturating_add(1));
                     for spawn in &mut spawns {
                         if spawn.subagent.status != TranscriptSubagentStatus::Running {
                             continue;
@@ -1222,16 +1207,15 @@ impl View<'_> {
         });
 
         // Subagents no `task` record lists (spawned from `eval` cells), while
-        // they work. None from before the newest `/clear` or exit; a `/clear`
-        // without a readable time lists none.
+        // they may be working. None from before the newest `/clear`; a
+        // `/clear` without a readable time lists none.
         let since_ms = match self.index.reset() {
             None => Some(0),
             Some(reset) => self
                 .parse::<StampLine>(reset)?
                 .and_then(|line| line.timestamp)
                 .and_then(|stamp| normalize::parse_iso8601_ms(&stamp)),
-        }
-        .map(|since_ms| since_ms.max(exited_since));
+        };
         if let Some(since_ms) = since_ms {
             let mut active = active_children(parent, &by_id, since_ms, SystemTime::now());
             if !active.is_empty() {
