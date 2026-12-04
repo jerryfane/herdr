@@ -1182,7 +1182,6 @@ impl View<'_> {
                     | Kind::ToolResult
                     | Kind::TaskResult
                     | Kind::WaitResult
-                    | Kind::EvalTaskResult
                     | Kind::TodoResult
                     | Kind::Compaction
                     | Kind::ResetBoundary
@@ -1254,7 +1253,6 @@ impl View<'_> {
                                     | Kind::ToolResult
                                     | Kind::TaskResult
                                     | Kind::WaitResult
-                                    | Kind::EvalTaskResult
                                     | Kind::TodoResult
                                     | Kind::Compaction
                                     | Kind::ResetBoundary
@@ -1278,7 +1276,6 @@ impl View<'_> {
                 | Kind::ToolResult
                 | Kind::TaskResult
                 | Kind::WaitResult
-                | Kind::EvalTaskResult
                 | Kind::TodoResult
                 | Kind::Compaction
                 | Kind::ResetBoundary => return Ok(None),
@@ -1594,7 +1591,6 @@ impl View<'_> {
                 Kind::ToolResult
                 | Kind::TaskResult
                 | Kind::WaitResult
-                | Kind::EvalTaskResult
                 | Kind::ResetBoundary
                 | Kind::SessionExit
                 | Kind::Hidden

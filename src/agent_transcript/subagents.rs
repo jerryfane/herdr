@@ -10,10 +10,6 @@
 //! parent in `parentSession`. omp persists no progress beyond the spawn, so
 //! the newest tool intent comes from that file's tail, which also settles a
 //! subagent when neither `async-result` nor `wait` settled it in the parent.
-//!
-//! A `task` op run from an `eval` cell leaves no spawn record: the `eval`
-//! result keeps only the cell's printed output. Its subagents are the files
-//! in that directory whose session started while the cell ran.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -22,7 +18,6 @@ use std::io::{Read as _, Seek as _, SeekFrom};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
-use std::time::SystemTime;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -47,27 +42,14 @@ const CACHED_CHILDREN: usize = 512;
 static CHILD_TAILS: LazyLock<Mutex<HashMap<PathBuf, (u64, ChildTail)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Sessions directories whose subagent files were listed; see
-/// `children_started_between`.
-const CACHED_DIRS: usize = 64;
-/// How far around an `eval` cell's run a subagent's session may start and
-/// still count as spawned by it (the cell returns before the file is written).
-const EVAL_SPAWN_SLACK_MS: u64 = 10_000;
-
-/// A sessions directory's modification time when it was listed, and each
-/// `.jsonl` file's id with its session's start (`None`: another parent's).
-struct ChildDir {
-    modified: Option<SystemTime>,
-    children: HashMap<String, Option<u64>>,
-}
-
-static CHILD_DIRS: LazyLock<Mutex<HashMap<PathBuf, ChildDir>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
 /// The session file path of `parent`'s subagent `id`, when the id is a plain
 /// omp agent id (no separators, so the path stays in `parent`'s directory).
 pub(super) fn child_path(parent: &Path, id: &str) -> Option<PathBuf> {
-    if !is_plain_id(id) || parent.extension()? != "jsonl" {
+    let plain = !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+    if !plain || parent.extension()? != "jsonl" {
         return None;
     }
     Some(
@@ -75,88 +57,6 @@ pub(super) fn child_path(parent: &Path, id: &str) -> Option<PathBuf> {
             .with_file_name(parent.file_stem()?)
             .join(format!("{id}.jsonl")),
     )
-}
-
-/// An omp agent id that names a file in its parent's directory.
-fn is_plain_id(id: &str) -> bool {
-    !id.is_empty()
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
-}
-
-/// `parent`'s subagents whose sessions started in `from_ms..=until_ms`, with
-/// those starts. A header never changes, so each file's is read once; the
-/// directory is listed again only once it changed.
-fn children_started_between(parent: &Path, from_ms: u64, until_ms: u64) -> Vec<(String, u64)> {
-    let Some(dir) = parent
-        .file_stem()
-        .filter(|_| parent.extension().is_some_and(|ext| ext == "jsonl"))
-        .map(|stem| parent.with_file_name(stem))
-    else {
-        return Vec::new();
-    };
-    let Ok(modified) = std::fs::metadata(&dir).and_then(|meta| meta.modified()) else {
-        return Vec::new();
-    };
-    let mut cache = CHILD_DIRS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let stale = cache
-        .get(&dir)
-        .is_none_or(|listed| listed.modified != Some(modified));
-    if stale {
-        let mut known = cache
-            .remove(&dir)
-            .map(|listed| listed.children)
-            .unwrap_or_default();
-        let mut children = HashMap::new();
-        // A file whose header is not written yet is read again next time.
-        let mut settled = true;
-        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let path = entry.path();
-            let Some(id) = path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .filter(|id| path.extension().is_some_and(|ext| ext == "jsonl") && is_plain_id(id))
-            else {
-                continue;
-            };
-            let started = match known.remove(id) {
-                Some(started) => started,
-                None => match session_header(&path) {
-                    HeaderRead::Session(header) => header
-                        .parent
-                        .filter(|named| named.as_path() == parent)
-                        .and(header.started_ms),
-                    HeaderRead::NotSession => None,
-                    HeaderRead::Pending => {
-                        settled = false;
-                        continue;
-                    }
-                },
-            };
-            children.insert(id.to_owned(), started);
-        }
-        if cache.len() >= CACHED_DIRS {
-            cache.clear();
-        }
-        let modified = settled.then_some(modified);
-        cache.insert(dir.clone(), ChildDir { modified, children });
-    }
-    let mut found: Vec<(String, u64)> = cache
-        .get(&dir)
-        .map(|listed| {
-            listed
-                .children
-                .iter()
-                .filter_map(|(id, started)| Some((id.clone(), (*started)?)))
-                .filter(|(_, started)| (from_ms..=until_ms).contains(started))
-                .collect()
-        })
-        .unwrap_or_default();
-    found.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    found
 }
 
 /// The session file of `parent`'s subagent `id`, when there is one that
@@ -192,123 +92,26 @@ fn child_tail(parent: &Path, id: &str) -> Option<ChildTail> {
     Some(tail)
 }
 
-/// A session file's header: the parent it names and when it started.
-struct SessionHeader {
-    parent: Option<PathBuf>,
-    started_ms: Option<u64>,
-}
-
-/// What a file's first lines say about its session header.
-enum HeaderRead {
-    Session(SessionHeader),
-    /// Complete lines without one: another kind of file (`changes.jsonl`).
-    NotSession,
-    /// Unreadable, or still being written.
-    Pending,
-}
-
 /// The `parentSession` of the session header in `path`'s first lines.
 fn header_parent(path: &Path) -> Option<PathBuf> {
-    match session_header(path) {
-        HeaderRead::Session(header) => header.parent,
-        HeaderRead::NotSession | HeaderRead::Pending => None,
-    }
-}
-
-/// The session header in `path`'s first lines. omp writes a title line and
-/// the header first, so two complete lines without it mean there is none.
-fn session_header(path: &Path) -> HeaderRead {
     #[derive(Deserialize)]
-    struct Line {
+    struct Header {
         #[serde(rename = "type", default)]
         kind: Option<String>,
         #[serde(rename = "parentSession", default)]
         parent_session: Option<String>,
-        #[serde(default)]
-        timestamp: Option<String>,
     }
     let mut head = Vec::new();
-    let read =
-        File::open(path).and_then(|file| file.take(CHILD_HEADER_BYTES).read_to_end(&mut head));
-    if read.is_err() {
-        return HeaderRead::Pending;
-    }
-    let header = head
-        .split(|&byte| byte == b'\n')
-        .filter_map(|line| serde_json::from_slice::<Line>(line).ok())
-        .find(|line| line.kind.as_deref() == Some("session"));
-    match header {
-        Some(header) => HeaderRead::Session(SessionHeader {
-            parent: header.parent_session.map(PathBuf::from),
-            started_ms: header
-                .timestamp
-                .as_deref()
-                .and_then(normalize::parse_iso8601_ms),
-        }),
-        None if head.iter().filter(|&&byte| byte == b'\n').count() >= 2
-            || head.len() as u64 >= CHILD_HEADER_BYTES =>
-        {
-            HeaderRead::NotSession
-        }
-        None => HeaderRead::Pending,
-    }
-}
-
-/// An `eval` tool result line, as far as its cells' `task` ops.
-#[derive(Deserialize)]
-struct EvalLine {
-    #[serde(default)]
-    timestamp: Option<String>,
-    message: EvalMessage,
-}
-
-#[derive(Deserialize)]
-struct EvalMessage {
-    #[serde(default)]
-    timestamp: Option<u64>,
-    #[serde(default)]
-    details: Option<EvalDetails>,
-}
-
-#[derive(Deserialize)]
-struct EvalDetails {
-    #[serde(default)]
-    cells: Vec<EvalCell>,
-}
-
-#[derive(Deserialize)]
-struct EvalCell {
-    #[serde(rename = "statusEvents", default)]
-    status_events: Vec<EvalStatusEvent>,
-    #[serde(rename = "durationMs", default)]
-    duration_ms: Option<u64>,
-}
-
-#[derive(Deserialize)]
-struct EvalStatusEvent {
-    #[serde(default)]
-    op: Option<String>,
-    #[serde(rename = "hasError", default)]
-    has_error: bool,
-}
-
-impl EvalLine {
-    fn ran_task(&self) -> bool {
-        self.message.details.as_ref().is_some_and(|details| {
-            details.cells.iter().any(|cell| {
-                cell.status_events
-                    .iter()
-                    .any(|event| event.op.as_deref() == Some("task") && !event.has_error)
-            })
-        })
-    }
-}
-
-/// Whether an `eval` tool result line ran omp's `task` op without an error.
-pub(super) fn eval_ran_task(body: &[u8]) -> bool {
-    body.windows(b"\"statusEvents\"".len())
-        .any(|window| window == b"\"statusEvents\"")
-        && serde_json::from_slice::<EvalLine>(body).is_ok_and(|line| line.ran_task())
+    File::open(path)
+        .ok()?
+        .take(CHILD_HEADER_BYTES)
+        .read_to_end(&mut head)
+        .ok()?;
+    head.split(|&byte| byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Header>(line).ok())
+        .find(|header| header.kind.as_deref() == Some("session"))?
+        .parent_session
+        .map(PathBuf::from)
 }
 
 /// What a subagent's own file says about it.
@@ -1078,49 +881,6 @@ impl View<'_> {
                                 spawns.push(spawn);
                             }
                         }
-                    }
-                }
-                Kind::EvalTaskResult => {
-                    let Some(line) = self.parse::<EvalLine>(record)? else {
-                        continue;
-                    };
-                    let at_ms = normalize::ts_ms(line.message.timestamp, line.timestamp.as_deref());
-                    let ran_ms: u64 = line
-                        .message
-                        .details
-                        .iter()
-                        .flat_map(|details| &details.cells)
-                        .filter_map(|cell| cell.duration_ms)
-                        .sum();
-                    let from_ms = at_ms
-                        .saturating_sub(ran_ms)
-                        .saturating_sub(EVAL_SPAWN_SLACK_MS);
-                    let until_ms = at_ms.saturating_add(EVAL_SPAWN_SLACK_MS);
-                    for (id, started_ms) in
-                        children_started_between(self.index.path(), from_ms, until_ms)
-                    {
-                        // A `task` result's own record says more.
-                        if by_id.contains_key(&id) {
-                            continue;
-                        }
-                        by_id.insert(id.clone(), spawns.len());
-                        spawns.push(Spawn {
-                            subagent: TranscriptSubagent {
-                                agent: String::new(),
-                                label: None,
-                                task: None,
-                                status: TranscriptSubagentStatus::Running,
-                                started_ms,
-                                finished_ms: None,
-                                duration_ms: None,
-                                last_intent: None,
-                                last_ms: None,
-                                has_transcript: false,
-                                id,
-                            },
-                            position,
-                            exited_ms: None,
-                        });
                     }
                 }
                 Kind::AsyncResult => {
