@@ -12,13 +12,14 @@
 //! subagent when neither `async-result` nor `wait` settled it in the parent.
 //!
 //! A `task` op run from an `eval` cell records none of that in the parent. Its
-//! subagent shows only while it visibly works: a file in that directory that
-//! names this session as its parent, started after the newest `/clear`, has
-//! not ended, and was written within `ACTIVE_CHILD_MS`. Finished ones are not
-//! listed; nothing else says how they ended.
+//! subagent shows only while it works: a file in that directory that names
+//! this session as its parent, that no `task` record spawned, started after
+//! the newest `/clear` and exit of this agent, whose own turn has neither
+//! ended nor finished, and that was written within `ACTIVE_CHILD_MS`.
+//! Finished ones are not listed; nothing else says how they ended.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::ops::ControlFlow;
@@ -45,8 +46,13 @@ const CHILD_HEADER_BYTES: u64 = 16 * 1024;
 /// growing, so a session with many of them reads each tail once.
 const CACHED_CHILDREN: usize = 512;
 /// How recently a subagent file with no `task` record of its own must have
-/// been written to count as working.
-const ACTIVE_CHILD_MS: u64 = 120_000;
+/// been written to count as working. omp caps a tool call (and, here, a
+/// subagent run) at an hour, so a quiet tool still shows; a file older than
+/// that belongs to an agent that stopped without saying so.
+const ACTIVE_CHILD_MS: u64 = 60 * 60 * 1000;
+/// A directory listed this soon after it changed may miss an entry created in
+/// the same timestamp tick, so the listing is not kept as current.
+const SETTLED_DIR_MS: u64 = 2_000;
 /// Sessions directories whose subagent files were listed; see `child_starts`.
 const CACHED_DIRS: usize = 64;
 
@@ -151,7 +157,12 @@ fn child_starts(parent: &Path, since_ms: u64) -> Vec<(String, u64)> {
         if cache.len() >= CACHED_DIRS {
             cache.clear();
         }
-        let modified = complete.then_some(modified);
+        // An entry created in the tick the directory last changed leaves its
+        // time as is; only a listing taken well after that change is current.
+        let settled = SystemTime::now()
+            .duration_since(modified)
+            .is_ok_and(|age| age >= Duration::from_millis(SETTLED_DIR_MS));
+        let modified = (complete && settled).then_some(modified);
         cache.insert(dir.clone(), ChildDir { modified, children });
     }
     cache
@@ -265,9 +276,10 @@ fn session_header(path: &Path) -> HeaderRead {
     }
 }
 
-/// `parent`'s subagents that no `task` record lists (`known`) and that are
-/// working now: started at or after `since_ms`, not ended, and written within
-/// `ACTIVE_CHILD_MS` of `now`.
+/// `parent`'s subagents that no `task` record on the visible branch lists
+/// (`known`) and that are working now: started at or after `since_ms`, their
+/// own turn neither ended nor finished, and written within `ACTIVE_CHILD_MS`
+/// of `now`.
 fn active_children(
     parent: &Path,
     known: &HashMap<String, usize>,
@@ -293,7 +305,7 @@ fn active_children(
         let Some(tail) = child_tail(parent, &id) else {
             continue;
         };
-        if tail.ended.is_some() {
+        if tail.ended.is_some() || tail.idle {
             continue;
         }
         active.push(TranscriptSubagent {
@@ -320,6 +332,9 @@ struct ChildTail {
     last_ms: Option<u64>,
     /// How and when it ended, once its session exited for good.
     ended: Option<(TranscriptSubagentStatus, u64)>,
+    /// Its newest turn finished (a successful `yield`, or a final stop) while
+    /// its session may stay open for more work.
+    idle: bool,
 }
 
 /// The newest tool intent in the last `CHILD_TAIL_BYTES` of a subagent's file
@@ -378,6 +393,7 @@ fn read_child_tail(path: &Path) -> std::io::Result<ChildTail> {
         match (line.kind.as_str(), line.custom_type.as_deref()) {
             ("custom", Some("tool_execution_start")) => {
                 tail.ended = None;
+                tail.idle = false;
                 if let Some(intent) = line
                     .data
                     .as_ref()
@@ -420,13 +436,21 @@ fn read_child_tail(path: &Path) -> std::io::Result<ChildTail> {
                 match message.role.as_deref() {
                     Some("toolResult") if message.tool_name.as_deref() == Some("yield") => {
                         answered = !message.is_error;
+                        tail.idle = answered;
                     }
-                    Some("assistant") => last_stop = message.stop_reason,
+                    Some("assistant") => {
+                        tail.idle = matches!(
+                            message.stop_reason.as_deref(),
+                            Some("stop" | "error" | "aborted")
+                        );
+                        last_stop = message.stop_reason;
+                    }
                     Some("user") => {
                         answered = false;
                         last_stop = None;
+                        tail.idle = false;
                     }
-                    _ => {}
+                    _ => tail.idle = false,
                 }
             }
             _ => {}
@@ -1059,6 +1083,9 @@ impl View<'_> {
         let in_newest_turn = |position: usize| newest_prompt.is_none_or(|prompt| position > prompt);
         let mut spawns: Vec<Spawn> = Vec::new();
         let mut by_id: HashMap<String, usize> = HashMap::new();
+        // Subagents started before this agent's newest exit ran in its earlier
+        // process; one without a readable time leaves none.
+        let mut exited_since = 0;
         for (position, &record) in self.branch.iter().enumerate() {
             match self.index.record(record).kind {
                 Kind::TaskResult => {
@@ -1144,6 +1171,7 @@ impl View<'_> {
                         .parse::<StampLine>(record)?
                         .and_then(|line| line.timestamp)
                         .and_then(|stamp| normalize::parse_iso8601_ms(&stamp));
+                    exited_since = at_ms.map_or(u64::MAX, |ms| ms.saturating_add(1));
                     for spawn in &mut spawns {
                         if spawn.subagent.status != TranscriptSubagentStatus::Running {
                             continue;
@@ -1194,7 +1222,7 @@ impl View<'_> {
         });
 
         // Subagents no `task` record lists (spawned from `eval` cells), while
-        // they visibly work. None from before the newest `/clear`; a `/clear`
+        // they work. None from before the newest `/clear` or exit; a `/clear`
         // without a readable time lists none.
         let since_ms = match self.index.reset() {
             None => Some(0),
@@ -1202,18 +1230,22 @@ impl View<'_> {
                 .parse::<StampLine>(reset)?
                 .and_then(|line| line.timestamp)
                 .and_then(|stamp| normalize::parse_iso8601_ms(&stamp)),
-        };
+        }
+        .map(|since_ms| since_ms.max(exited_since));
         if let Some(since_ms) = since_ms {
+            let mut active = active_children(parent, &by_id, since_ms, SystemTime::now());
+            if !active.is_empty() {
+                // A `task` record off the visible branch still owns its subagent.
+                let spawned = self.spawned_ids()?;
+                active.retain(|subagent| !spawned.contains(&subagent.id));
+                active.sort_by(|a, b| a.id.cmp(&b.id));
+            }
             let position = self.branch.len();
-            spawns.extend(
-                active_children(parent, &by_id, since_ms, SystemTime::now())
-                    .into_iter()
-                    .map(|subagent| Spawn {
-                        subagent,
-                        position,
-                        exited_ms: None,
-                    }),
-            );
+            spawns.extend(active.into_iter().map(|subagent| Spawn {
+                subagent,
+                position,
+                exited_ms: None,
+            }));
         }
 
         spawns.sort_by(|a, b| {
@@ -1226,6 +1258,25 @@ impl View<'_> {
         });
         spawns.truncate(MAX_SUBAGENTS);
         Ok((!spawns.is_empty()).then(|| spawns.into_iter().map(|spawn| spawn.subagent).collect()))
+    }
+
+    /// Every subagent a `task` record in this session spawned, on any branch.
+    fn spawned_ids(&self) -> Result<HashSet<String>, TranscriptError> {
+        let mut ids = HashSet::new();
+        for (record, entry) in (0u32..).zip(&self.index.records) {
+            if entry.kind != Kind::TaskResult {
+                continue;
+            }
+            let Some(line) = self.parse::<ResultLine>(record)? else {
+                continue;
+            };
+            ids.extend(
+                spawned(line.message.details.as_ref(), false, 0)
+                    .into_iter()
+                    .map(|subagent| subagent.id),
+            );
+        }
+        Ok(ids)
     }
 }
 
