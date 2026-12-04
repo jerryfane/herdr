@@ -2113,6 +2113,124 @@ fn a_background_task_is_a_running_subagent_until_its_async_result() {
 }
 
 #[test]
+fn subagents_without_a_task_record_show_only_while_they_work() {
+    let mut session = Fixture::new("active-subagents");
+    let parent = session.path.clone();
+    let parent_session = parent.to_string_lossy().into_owned();
+    let dir = parent.with_file_name(parent.file_stem().unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    // A subagent file started at `started`, naming `named` as its parent.
+    let child = |id: &str, named: &str, started: &str| {
+        let header = json!({
+            "type": "session", "version": 3, "id": format!("child-{id}"),
+            "timestamp": started, "cwd": "/tmp/project", "parentSession": named,
+        });
+        let path = dir.join(format!("{id}.jsonl"));
+        std::fs::write(&path, format!("{header}\n")).unwrap();
+        path
+    };
+    let age = |path: &Path, seconds: u64| {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(seconds))
+            .unwrap();
+    };
+
+    session.user("Fix both slices");
+    // Spawned from `eval` cells: no `task` record in this session.
+    let working = child("Working", &parent_session, "2026-10-23T10:00:02.000Z");
+    append(
+        &working,
+        &[
+            json!({"type": "message", "id": "w1", "parentId": null, "timestamp": "2026-10-23T10:00:03.000Z", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "k1", "name": "read", "arguments": {"path": "src/main.rs"}}], "stopReason": "toolUse", "timestamp": 1}}),
+            json!({"type": "custom", "customType": "tool_execution_start", "id": "w2", "parentId": "w1", "timestamp": "2026-10-23T10:00:04.000Z", "data": {"toolCallId": "k1", "toolName": "read", "startedAt": "2026-10-23T10:00:04.000Z", "intent": "Reading the runner"}}),
+        ],
+    );
+    let idle = child("Idle", &parent_session, "2026-10-23T10:00:02.000Z");
+    age(&idle, 600);
+    let ended = child("Ended", &parent_session, "2026-10-23T10:00:02.000Z");
+    append(
+        &ended,
+        &[
+            json!({"type": "message", "id": "e1", "parentId": null, "timestamp": "2026-10-23T10:00:03.000Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "Done."}], "stopReason": "stop", "timestamp": 1}}),
+            json!({"type": "custom", "customType": "session_exit", "id": "e2", "parentId": "e1", "timestamp": "2026-10-23T10:00:04.000Z", "data": {"reason": "dispose", "kind": "normal"}}),
+        ],
+    );
+    child(
+        "Elsewhere",
+        "/tmp/other-session.jsonl",
+        "2026-10-23T10:00:02.000Z",
+    );
+    std::fs::write(dir.join("changes.jsonl"), "{\"a\":1}\n{\"b\":2}\n").unwrap();
+    // A `task` spawn: its own record describes it, once.
+    session.assistant(
+        vec![call(
+            "t1",
+            "task",
+            None,
+            json!({"name": "Rev", "task": "Review"}),
+        )],
+        "toolUse",
+    );
+    session.result(
+        "t1",
+        "task",
+        false,
+        spawn_details(&[("Rev", "Review", Some("review"))]),
+    );
+    child("Rev", &parent_session, "2026-10-23T10:00:04.000Z");
+    session.assistant(vec![text("Both are running.")], "stop");
+    task_settled(&mut session, "Rev", "completed", 1_000);
+
+    let page = session.newest();
+    let subagents = page.subagents.as_ref().unwrap();
+    assert_eq!(
+        subagent_states(&page),
+        vec![
+            ("Working".into(), TranscriptSubagentStatus::Running),
+            ("Rev".into(), TranscriptSubagentStatus::Completed),
+        ],
+        "only a working file without a record; the task record keeps its own row"
+    );
+    assert_eq!(
+        subagents[0].last_intent.as_deref(),
+        Some("Reading the runner")
+    );
+    assert_eq!(subagents[0].started_ms, T0_MS + 2_000);
+    assert!(subagents[0].has_transcript);
+    assert_eq!(subagents[1].label.as_deref(), Some("review"));
+
+    // It stays while it works, across a newer prompt; it goes once idle.
+    session.user("How is it going?");
+    assert_eq!(
+        subagent_states(&session.newest()),
+        vec![("Working".into(), TranscriptSubagentStatus::Running)]
+    );
+    age(&working, 600);
+    assert_eq!(session.newest().subagents, None);
+
+    // `/clear` forgets those started before it, even while they work.
+    let fresh = |path: &Path| {
+        append(
+            path,
+            &[
+                json!({"type": "custom", "customType": "note", "id": "n", "parentId": null, "timestamp": "2026-10-23T10:00:30.000Z"}),
+            ],
+        )
+    };
+    fresh(&working);
+    session.push(json!({"type": "reset_boundary"}));
+    session.user("Start over");
+    child("After", &parent_session, "2026-10-23T10:59:00.000Z");
+    assert_eq!(
+        subagent_states(&session.newest()),
+        vec![("After".into(), TranscriptSubagentStatus::Running)]
+    );
+}
+
+#[test]
 fn an_exit_or_a_clear_settles_running_subagents() {
     let mut session = Fixture::new("subagents-exit");
     session.user("Start the long one");
