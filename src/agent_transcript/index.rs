@@ -236,6 +236,13 @@ impl SessionIndex {
         &self.branch[self.branch_start..]
     }
 
+    /// The newest `/clear` on the active branch, when there is one.
+    pub(super) fn reset(&self) -> Option<u32> {
+        self.branch_start
+            .checked_sub(1)
+            .and_then(|position| self.branch.get(position).copied())
+    }
+
     /// Model selection survives `/clear`, but not a switch to a different branch.
     pub(super) fn model_records(&self) -> impl Iterator<Item = u32> + '_ {
         self.branch.iter().rev().copied().filter(|&record| {
