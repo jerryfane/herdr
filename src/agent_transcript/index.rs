@@ -46,6 +46,9 @@ pub(super) enum Kind {
     /// subagent. Polling-only `wait` results stay `ToolResult` so paging never
     /// re-parses them.
     WaitResult,
+    /// An `eval` tool result whose cell ran omp's `task` op. The subagents it
+    /// spawned are recorded only in their own session files.
+    EvalTaskResult,
     /// A `custom_message` shown to the user.
     Note,
     /// An `async-result` note: shown like any note, and it settles the
@@ -77,6 +80,7 @@ impl Kind {
             Kind::ToolResult
                 | Kind::TaskResult
                 | Kind::WaitResult
+                | Kind::EvalTaskResult
                 | Kind::Hidden
                 | Kind::ResetBoundary
                 | Kind::SessionExit
@@ -379,6 +383,9 @@ impl SessionIndex {
                             Some("todo") => Kind::TodoResult,
                             Some("task") => Kind::TaskResult,
                             Some("wait") if wait_settles_task(body) => Kind::WaitResult,
+                            Some("eval") if super::subagents::eval_ran_task(body) => {
+                                Kind::EvalTaskResult
+                            }
                             _ => Kind::ToolResult,
                         }
                     }
@@ -425,12 +432,14 @@ impl SessionIndex {
             }
             _ => Kind::Hidden,
         };
-        let failed = matches!(kind, Kind::ToolResult | Kind::TaskResult | Kind::WaitResult)
-            && head
-                .message
-                .as_ref()
-                .and_then(|message| message.is_error)
-                .unwrap_or(false);
+        let failed = matches!(
+            kind,
+            Kind::ToolResult | Kind::TaskResult | Kind::WaitResult | Kind::EvalTaskResult
+        ) && head
+            .message
+            .as_ref()
+            .and_then(|message| message.is_error)
+            .unwrap_or(false);
         let parent = head
             .parent_id
             .as_deref()
