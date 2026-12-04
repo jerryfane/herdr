@@ -46,6 +46,10 @@ pub(super) enum Kind {
     /// subagent. Polling-only `wait` results stay `ToolResult` so paging never
     /// re-parses them.
     WaitResult,
+    /// An `eval` tool result whose output names background `task` spawns
+    /// (omp's "Spawned agent `…` (job `…`)" text): a cell keeps no other
+    /// record of them.
+    EvalTaskResult,
     /// A `custom_message` shown to the user.
     Note,
     /// An `async-result` note: shown like any note, and it settles the
@@ -69,22 +73,28 @@ pub(super) enum Kind {
 }
 
 impl Kind {
+    /// Tool results: their status is in their call's record.
+    pub(super) fn is_tool_result(self) -> bool {
+        matches!(
+            self,
+            Kind::ToolResult | Kind::TaskResult | Kind::WaitResult | Kind::EvalTaskResult
+        )
+    }
+
     /// Entries a page reads and pays for. Tool results render nothing of
     /// their own (their status is in the record) and bookkeeping is skipped.
     pub(super) fn is_rendered(self) -> bool {
-        !matches!(
-            self,
-            Kind::ToolResult
-                | Kind::TaskResult
-                | Kind::WaitResult
-                | Kind::Hidden
-                | Kind::ResetBoundary
-                | Kind::SessionExit
-                | Kind::ModelChange
-                | Kind::ThinkingLevelChange
-                | Kind::Recap
-                | Kind::SuggestionState
-        )
+        !(self.is_tool_result()
+            || matches!(
+                self,
+                Kind::Hidden
+                    | Kind::ResetBoundary
+                    | Kind::SessionExit
+                    | Kind::ModelChange
+                    | Kind::ThinkingLevelChange
+                    | Kind::Recap
+                    | Kind::SuggestionState
+            ))
     }
 }
 
@@ -379,6 +389,9 @@ impl SessionIndex {
                             Some("todo") => Kind::TodoResult,
                             Some("task") => Kind::TaskResult,
                             Some("wait") if wait_settles_task(body) => Kind::WaitResult,
+                            Some("eval") if super::subagents::eval_names_spawns(body) => {
+                                Kind::EvalTaskResult
+                            }
                             _ => Kind::ToolResult,
                         }
                     }
@@ -425,7 +438,7 @@ impl SessionIndex {
             }
             _ => Kind::Hidden,
         };
-        let failed = matches!(kind, Kind::ToolResult | Kind::TaskResult | Kind::WaitResult)
+        let failed = kind.is_tool_result()
             && head
                 .message
                 .as_ref()
