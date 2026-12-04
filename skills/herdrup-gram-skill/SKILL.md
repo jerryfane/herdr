@@ -42,6 +42,43 @@ herdr gram send --file ./out/report.pdf "the report you asked for"
 herdr gram send --file ./screenshot.png            # no caption
 ```
 
+### How the owner's phone opens a file
+
+| File | Opens as |
+|---|---|
+| `.md`, `.markdown` | Formatted text (rendered markdown) |
+| `.html`, `.htm`, `.xhtml`, `.svg` | The app's safe web viewer (rules below) |
+| PDF, images, video, plain text, Office files | iOS Quick Look |
+
+For a report or a set of mockups, a PDF, PNG images or a markdown file is the
+safest choice. Send HTML only when it follows every rule below; otherwise the
+owner may get a blank or broken page.
+
+### HTML rules
+
+The web viewer is built for untrusted files, so it is strict:
+
+- **No JavaScript.** Scripts are off unless the owner turns them on in Settings.
+  A page that builds itself with JavaScript shows blank. Send the final HTML,
+  already rendered.
+- **No network.** Nothing loads over `http`, `https` or websockets: no web fonts,
+  no CDN CSS or scripts, no remote images. Put CSS in a `<style>` tag, use system
+  fonts (`font-family: -apple-system, system-ui, sans-serif`), and embed images as
+  inline `<svg>` or `data:` URIs.
+- **One self-contained file.** The page has no base URL, so relative paths
+  (`chart.png`, `style.css`) do not resolve, and `localStorage` and cookies are
+  not available.
+- **No navigation.** Links and forms do nothing; the page cannot leave itself.
+- **No `<iframe>`.** Current app versions show frames empty. Lay mockups out one
+  after another on the page instead.
+- **Phone width.** Add `<meta name="viewport" content="width=device-width,initial-scale=1">`
+  and avoid fixed widths wider than a phone, so the page fits without zooming.
+- **Colours.** The viewer is white underneath. Set both background and text
+  colours, or neither.
+
+Before sending, open the file in a browser with JavaScript disabled and the
+network off. What you see there is what the owner sees.
+
 ## Pick up work the owner queued
 
 The owner posts tasks either to a **shared queue** (any agent may claim) or
