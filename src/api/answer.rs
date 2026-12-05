@@ -39,12 +39,18 @@ struct Timing {
     confirm_poll: Duration,
     /// How long to look for the answer after Enter.
     confirm_timeout: Duration,
+    /// How long to look for the cancelled result after Esc. omp's Esc
+    /// aborts the whole turn and writes "Ask input was cancelled" only once
+    /// that abort settles: 7.5–11.6 s on dev2306 (2026-12-05), past
+    /// `confirm_timeout`. Under the desktop's 30 s and the app's 60 s.
+    dismiss_timeout: Duration,
 }
 
 const LIVE: Timing = Timing {
     selector_pause: Duration::from_millis(50),
     confirm_poll: Duration::from_millis(100),
     confirm_timeout: Duration::from_secs(5),
+    dismiss_timeout: Duration::from_secs(20),
 };
 
 pub(super) fn answer_agent(
@@ -163,7 +169,7 @@ fn dismiss_omp(
     selector::SelectorPane::send_keys(&mut pane, &["escape"])?;
     // Esc is out: a retry must not press it again into whatever comes next.
     claim.keep();
-    let deadline = Instant::now() + timing.confirm_timeout;
+    let deadline = Instant::now() + timing.dismiss_timeout;
     loop {
         match crate::agent_transcript::ask_cancelled(session_path, &params.ask_id) {
             Ok(Some(true)) => return Ok(()),
@@ -221,7 +227,7 @@ fn dismiss_agy(
     };
     agy::drive_dismiss(&mut pane, &pending.questions, || claim.keep())?;
     claim.keep();
-    let deadline = Instant::now() + timing.confirm_timeout;
+    let deadline = Instant::now() + timing.dismiss_timeout;
     loop {
         match crate::agent_transcript::agy::ask_cancelled(db_path, &params.ask_id) {
             Ok(Some(true)) => return Ok(()),
