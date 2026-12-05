@@ -11,6 +11,7 @@ const FAST: Timing = Timing {
     selector_pause: Duration::ZERO,
     confirm_poll: Duration::from_millis(5),
     confirm_timeout: Duration::from_millis(150),
+    dismiss_timeout: Duration::from_millis(2_000),
 };
 
 /// An omp pane behind the app: a boxed ask dialog that arrows move through
@@ -70,29 +71,31 @@ impl FakeOmp {
                 writeln!(file, "{line}").unwrap();
             }
             // omp's Esc: the ask throws, recorded as an error result.
-            "escape" if self.records_answer => {
-                let line = json!({
-                    "type": "message",
-                    "id": "e_result",
-                    "parentId": "e_ask",
-                    "message": {
-                        "role": "toolResult",
-                        "toolCallId": self.ask_id,
-                        "toolName": "ask",
-                        "isError": true,
-                        "content": [{"type": "text", "text": "Ask tool was cancelled by the user"}],
-                        "details": {},
-                    },
-                });
-                use std::io::Write;
-                let mut file = std::fs::OpenOptions::new()
-                    .append(true)
-                    .open(&self.session)
-                    .unwrap();
-                writeln!(file, "{line}").unwrap();
-            }
+            "escape" if self.records_answer => self.write_cancelled(),
             _ => {}
         }
+    }
+
+    fn write_cancelled(&self) {
+        let line = json!({
+            "type": "message",
+            "id": "e_result",
+            "parentId": "e_ask",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": self.ask_id,
+                "toolName": "ask",
+                "isError": true,
+                "content": [{"type": "text", "text": "Ask tool was cancelled by the user"}],
+                "details": {},
+            },
+        });
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&self.session)
+            .unwrap();
+        writeln!(file, "{line}").unwrap();
     }
 }
 
@@ -347,6 +350,26 @@ fn dismiss_without_a_cancelled_result_times_out() {
     harness.omp.lock().unwrap().records_answer = false;
     let response = harness.dismiss(&harness.ask_id());
     assert_eq!(error_code(&response), "timeout");
+    assert_eq!(harness.keys(), ["escape"]);
+}
+
+/// omp's Esc aborts the whole turn and writes the cancelled result only once
+/// that settles, seconds after an answer would have confirmed.
+#[test]
+fn dismiss_waits_for_a_cancelled_result_that_lands_after_the_answer_wait() {
+    let harness = harness(deploy_question());
+    harness.omp.lock().unwrap().records_answer = false;
+    let omp = Arc::clone(&harness.omp);
+    let late = std::thread::spawn(move || {
+        std::thread::sleep(FAST.confirm_timeout * 2);
+        omp.lock().unwrap().write_cancelled();
+    });
+    let response = harness.dismiss(&harness.ask_id());
+    late.join().unwrap();
+    assert_eq!(
+        response["result"],
+        json!({"type": "ask_dismissed", "dismissed": true})
+    );
     assert_eq!(harness.keys(), ["escape"]);
 }
 
