@@ -251,6 +251,12 @@ pub(crate) fn dispatch_guests(cfg: PushConfig, notifications: Vec<PushNotificati
     }
 }
 
+/// Byte length of the APNs body a Live Activity update with `content_state` is sent as,
+/// measured with the widest timestamp so the caller's budget holds for every send.
+pub(crate) fn live_activity_payload_len(content_state: &serde_json::Value) -> usize {
+    apns::live_activity_payload(content_state, u64::MAX).len()
+}
+
 /// Hand one Live Activity content-state to a detached sender thread; see
 /// [`dispatch`].
 pub(crate) fn dispatch_live_activity(
@@ -560,7 +566,12 @@ pub(crate) fn deliver_live_activity(
     if !may_deliver(&cfg) {
         return;
     }
-    let activities = crate::persist::activities::load();
+    // Only this session's activities: the registry is shared by every named session.
+    let session = crate::session::active_name();
+    let activities: Vec<_> = crate::persist::activities::load()
+        .into_iter()
+        .filter(|activity| activity.belongs_to_session(session.as_deref()))
+        .collect();
     let (direct, relayed) = split_by_route(&cfg, &activities, |activity| {
         activity.relay_capability.as_deref()
     });

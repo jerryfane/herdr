@@ -2283,6 +2283,7 @@ impl App {
             activity_push_token: token.to_string(),
             registered_unix_ms: unix_millis_now(),
             relay_capability,
+            session: crate::session::active_name(),
         };
         match crate::persist::activities::upsert(activity) {
             Ok(_) => {
@@ -2523,6 +2524,10 @@ fn live_activity_content_state(agents: &[crate::api::schema::AgentInfo]) -> serd
     const MAX_ACTIVITY_NAME_CHARS: usize = 36;
     const MAX_ACTIVITY_HARNESS_CHARS: usize = 16;
     const MAX_ACTIVITY_CONTEXT_CHARS: usize = 24;
+    const MAX_ACTIVITY_HEADLINE_CHARS: usize = 64;
+    /// APNs refuses a payload over 4096 bytes; keep the whole envelope under it with room
+    /// to spare, dropping the lowest-ranked rows first.
+    const MAX_ACTIVITY_PAYLOAD_BYTES: usize = 3800;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ActivityGroup {
@@ -2581,10 +2586,10 @@ fn live_activity_content_state(agents: &[crate::api::schema::AgentInfo]) -> serd
 
     fn bounded_activity_text(text: &str, max_chars: usize) -> String {
         let trimmed = text.trim();
-        if max_chars <= 1 || trimmed.chars().count() <= max_chars {
+        if trimmed.chars().count() <= max_chars {
             return trimmed.to_string();
         }
-        let mut out: String = trimmed.chars().take(max_chars - 1).collect();
+        let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
         out.push('…');
         out
     }
@@ -2623,7 +2628,8 @@ fn live_activity_content_state(agents: &[crate::api::schema::AgentInfo]) -> serd
             if trimmed.is_empty() {
                 return None;
             }
-            trimmed.split('/').rfind(|seg| !seg.is_empty())
+            // A Windows peer's cwd reaches a Unix coordinator too, so both separators.
+            trimmed.split(['/', '\\']).rfind(|seg| !seg.is_empty())
         });
         let machine = agent
             .machine_label
@@ -2641,10 +2647,13 @@ fn live_activity_content_state(agents: &[crate::api::schema::AgentInfo]) -> serd
         raw.map(|text| bounded_activity_text(&text, MAX_ACTIVITY_CONTEXT_CHARS))
     }
 
+    // An archived agent has no pane to open and is not part of the live fleet.
     let mut ordered: Vec<(&AgentInfo, ActivityGroup, bool)> = agents
         .iter()
+        .filter(|agent| agent.archived.is_none())
         .map(|agent| (agent, resolved_group(agent), has_unconfirmed_status(agent)))
         .collect();
+    let total_count = ordered.len();
 
     let needs_you_count = ordered
         .iter()
@@ -2707,6 +2716,7 @@ fn live_activity_content_state(agents: &[crate::api::schema::AgentInfo]) -> serd
         ),
         None => ("No agents".to_string(), "idle"),
     };
+    let headline = bounded_activity_text(&headline, MAX_ACTIVITY_HEADLINE_CHARS);
 
     // Only the working state carries a start time (Unix SECONDS) — the lead agent's
     // last completed-turn boundary ≈ its current turn's start. The iOS widget drives a
@@ -2727,7 +2737,7 @@ fn live_activity_content_state(agents: &[crate::api::schema::AgentInfo]) -> serd
     };
     let agent_id = lead.map(|(agent, _, _)| agent.pane_id.as_str());
 
-    let rows: Vec<serde_json::Value> = ordered
+    let mut rows: Vec<serde_json::Value> = ordered
         .into_iter()
         .take(MAX_ACTIVITY_ROWS)
         .map(|(agent, group, unconfirmed_status)| {
@@ -2773,18 +2783,28 @@ fn live_activity_content_state(agents: &[crate::api::schema::AgentInfo]) -> serd
         })
         .collect();
 
-    serde_json::json!({
-        "headline": headline,
-        "status": status,
-        "needsYouCount": needs_you_count,
-        "unconfirmedCount": unconfirmed_count,
-        "workingCount": working_count,
-        "totalCount": agents.len(),
-        "workingSince": working_since,
-        "blockedSince": blocked_since,
-        "agentID": agent_id,
-        "rows": rows,
-    })
+    let content_state = |rows: &[serde_json::Value]| {
+        serde_json::json!({
+            "headline": headline,
+            "status": status,
+            "needsYouCount": needs_you_count,
+            "unconfirmedCount": unconfirmed_count,
+            "workingCount": working_count,
+            "totalCount": total_count,
+            "workingSince": working_since,
+            "blockedSince": blocked_since,
+            "agentID": agent_id,
+            "rows": rows,
+        })
+    };
+    let mut state = content_state(&rows);
+    while !rows.is_empty()
+        && crate::push::live_activity_payload_len(&state) > MAX_ACTIVITY_PAYLOAD_BYTES
+    {
+        rows.pop();
+        state = content_state(&rows);
+    }
+    state
 }
 
 #[cfg(test)]
@@ -3114,6 +3134,64 @@ mod live_activity_content_state_tests {
             "APNs Live Activity payload must stay under 4096 bytes, got {}",
             bytes.len()
         );
+    }
+
+    #[test]
+    fn context_takes_the_last_folder_of_a_windows_cwd() {
+        let agents = [agent_with_fields(serde_json::json!({
+            "pane_id": "p-win",
+            "name": "builder",
+            "cwd": "C:\\Users\\alice\\projects\\herdr\\",
+            "agent_status": "working",
+        }))];
+        let cs = live_activity_content_state(&agents);
+        assert_eq!(cs["rows"][0]["context"], "herdr");
+    }
+
+    #[test]
+    fn archived_agents_take_no_headline_row_or_count() {
+        let mut agents = vec![agent_with_fields(serde_json::json!({
+            "pane_id": "p-live",
+            "name": "live",
+        }))];
+        agents.extend((0..5).map(|i| {
+            agent_with_fields(serde_json::json!({
+                "pane_id": "",
+                "name": format!("archived-{i}"),
+                "archived": { "at": "2026-12-05T00:00:00Z", "by": "test" },
+            }))
+        }));
+        let cs = live_activity_content_state(&agents);
+        assert_eq!(cs["headline"], "live");
+        assert_eq!(cs["agentID"], "p-live");
+        assert_eq!(cs["totalCount"], 1);
+        let rows = cs["rows"].as_array().expect("rows array");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], "p-live");
+    }
+
+    #[test]
+    fn oversized_rows_are_dropped_from_the_end_with_routing_ids_intact() {
+        // Routing IDs are never truncated, so long federated pane IDs plus multi-byte text
+        // can push five rows past APNs' 4096-byte limit.
+        let agents: Vec<AgentInfo> = (0..5)
+            .map(|i| {
+                agent_with_fields(serde_json::json!({
+                    "pane_id": format!("{i}-{}", "m".repeat(700)),
+                    "name": "名前".repeat(30),
+                    "cwd": format!("/srv/{}", "ü".repeat(40)),
+                    "agent_status": "blocked",
+                    "status_since_unix_ms": 1_750_000_000_000_u64 + i,
+                }))
+            })
+            .collect();
+        let cs = live_activity_content_state(&agents);
+        let rows = cs["rows"].as_array().expect("rows array");
+        assert!(rows.len() < 5, "some rows must be dropped");
+        assert!(crate::push::live_activity_payload_len(&cs) <= 4096);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row["id"], format!("{i}-{}", "m".repeat(700)));
+        }
     }
 
     #[test]

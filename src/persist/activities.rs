@@ -7,8 +7,10 @@
 //!
 //! A Live Activity token is PER-ACTIVITY (one running Live Activity), distinct from
 //! the single device push token in [`crate::persist::devices`] — a device may hold
-//! several at once. The daemon pushes its session's aggregate agent status to every
-//! registered token, so no per-session key is needed: this daemon IS the session.
+//! several at once. The file is shared by every named session on the machine, so each
+//! record keeps the session that registered it and a daemon pushes only to its own
+//! session's activities: another session's agents and session-local pane links must
+//! never reach an activity the user started for this one.
 //! Like the device store, the file is owner-only (0600) on Unix because it holds
 //! relay capabilities.
 
@@ -31,6 +33,17 @@ pub struct RegisteredActivity {
     /// verbatim to the relay; never parsed or logged. Absent on legacy records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_capability: Option<String>,
+    /// The named session whose daemon registered this activity; `None` is the default
+    /// session, which also owns legacy records written before sessions were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+impl RegisteredActivity {
+    /// Whether the daemon of `session` (`None` = default) delivers to this activity.
+    pub fn belongs_to_session(&self, session: Option<&str>) -> bool {
+        self.session.as_deref() == session
+    }
 }
 
 fn registry_path() -> PathBuf {
@@ -143,11 +156,13 @@ mod tests {
                 activity_push_token: "aaaa".to_string(),
                 registered_unix_ms: 1,
                 relay_capability: None,
+                session: None,
             },
             RegisteredActivity {
                 activity_push_token: "bbbb".to_string(),
                 registered_unix_ms: 2,
                 relay_capability: Some("hpr1.c2VhbGVk".to_string()),
+                session: Some("work".to_string()),
             },
         ];
         save_to_path(&path, &activities).unwrap();
@@ -167,7 +182,24 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].activity_push_token, "abcd");
         assert_eq!(loaded[0].relay_capability, None);
+        assert!(loaded[0].belongs_to_session(None));
+        assert!(!loaded[0].belongs_to_session(Some("work")));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_activity_belongs_only_to_the_session_that_registered_it() {
+        let activity = |session: Option<&str>| RegisteredActivity {
+            activity_push_token: "abcd".to_string(),
+            registered_unix_ms: 1,
+            relay_capability: None,
+            session: session.map(str::to_string),
+        };
+        assert!(activity(Some("work")).belongs_to_session(Some("work")));
+        assert!(!activity(Some("work")).belongs_to_session(None));
+        assert!(!activity(Some("work")).belongs_to_session(Some("throwaway")));
+        assert!(activity(None).belongs_to_session(None));
+        assert!(!activity(None).belongs_to_session(Some("throwaway")));
     }
 
     #[cfg(unix)]

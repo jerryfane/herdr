@@ -975,6 +975,12 @@ pub fn agent_status_event(agent: &AgentInfo) -> PaneAgentStatusChangedEvent {
 /// forward ([`PeerCacheEntry::clamp_turn`]), a resync is authoritative, and a
 /// poll only takes a relayed baseline newer than itself.
 fn apply_status_event(agent: &mut AgentInfo, event: &PaneAgentStatusChangedEvent) {
+    // `status_since_unix_ms` belongs to the state it was stamped for. The event carries no
+    // time of its own, so a changed state has no known start until the next snapshot
+    // brings the peer's; keeping the old one would time a new wait from the old work.
+    if agent.agent_status != event.agent_status || agent.input_pending != event.input_pending {
+        agent.status_since_unix_ms = None;
+    }
     agent.agent_status = event.agent_status;
     agent.input_pending = event.input_pending;
     agent.input_prompt_kind = event.input_prompt_kind;
@@ -1057,6 +1063,26 @@ mod tests {
         assert_eq!(reachability_for_misses(2), Reachability::Degraded);
         assert_eq!(reachability_for_misses(3), Reachability::Unreachable);
         assert_eq!(reachability_for_misses(9), Reachability::Unreachable);
+    }
+
+    #[test]
+    fn a_streamed_status_change_drops_the_previous_states_start() {
+        let mut stored = agent(AgentStatus::Working, "w");
+        stored.status_since_unix_ms = Some(1_000);
+
+        let mut unchanged = stored.clone();
+        apply_status_event(
+            &mut unchanged,
+            &agent_status_event(&agent(AgentStatus::Working, "w")),
+        );
+        assert_eq!(unchanged.status_since_unix_ms, Some(1_000));
+
+        apply_status_event(
+            &mut stored,
+            &agent_status_event(&agent(AgentStatus::Blocked, "w")),
+        );
+        assert_eq!(stored.agent_status, AgentStatus::Blocked);
+        assert_eq!(stored.status_since_unix_ms, None);
     }
 
     #[test]
