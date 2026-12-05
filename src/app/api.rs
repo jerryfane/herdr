@@ -2623,7 +2623,7 @@ fn live_activity_content_state(agents: &[crate::api::schema::AgentInfo]) -> serd
             if trimmed.is_empty() {
                 return None;
             }
-            trimmed.split('/').filter(|seg| !seg.is_empty()).next_back()
+            trimmed.split('/').rfind(|seg| !seg.is_empty())
         });
         let machine = agent
             .machine_label
