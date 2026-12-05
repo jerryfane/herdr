@@ -103,6 +103,42 @@ pub fn active_name() -> Option<String> {
         .filter(|name| validate_name(name).is_ok())
 }
 
+/// The active session's identity as stored on disk (`default` for the default session),
+/// for state that must follow the session across restarts. A case-insensitive volume
+/// resolves `work` to an existing `Work` directory, so both spellings name one session.
+pub fn active_identity() -> String {
+    match active_name() {
+        Some(name) => stored_session_name(&crate::config::config_dir().join("sessions"), &name),
+        None => DEFAULT_SESSION_NAME.to_string(),
+    }
+}
+
+/// The spelling of `name` among the entries of `sessions_dir`: the exact entry when one
+/// exists (always, for a running session on a case-sensitive volume), else the single
+/// entry equal ignoring ASCII case, else `name` itself.
+fn stored_session_name(sessions_dir: &Path, name: &str) -> String {
+    let Ok(entries) = std::fs::read_dir(sessions_dir) else {
+        return name.to_string();
+    };
+    let mut folded = Vec::new();
+    for entry in entries.flatten() {
+        let entry_name = entry.file_name();
+        let Some(entry_name) = entry_name.to_str() else {
+            continue;
+        };
+        if entry_name == name {
+            return name.to_string();
+        }
+        if entry_name.eq_ignore_ascii_case(name) {
+            folded.push(entry_name.to_string());
+        }
+    }
+    match folded.as_slice() {
+        [only] => only.clone(),
+        _ => name.to_string(),
+    }
+}
+
 pub fn local_attach_command() -> String {
     match active_name() {
         Some(name) => format!("herdr session attach {name}"),
@@ -594,6 +630,29 @@ mod tests {
 
     fn env_lock() -> &'static Mutex<()> {
         crate::config::test_config_env_lock()
+    }
+
+    #[test]
+    fn a_session_resolves_to_its_stored_spelling() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-session-spelling-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(dir.join("Work")).unwrap();
+        // Only `Work` is stored, as a case-insensitive volume reports `work`.
+        assert_eq!(stored_session_name(&dir, "work"), "Work");
+        assert_eq!(stored_session_name(&dir, "Work"), "Work");
+        assert_eq!(stored_session_name(&dir, "other"), "other");
+        // Distinct spellings on a case-sensitive volume stay distinct.
+        std::fs::create_dir_all(dir.join("work")).unwrap();
+        assert_eq!(stored_session_name(&dir, "work"), "work");
+        assert_eq!(stored_session_name(&dir, "Work"), "Work");
+        assert_eq!(stored_session_name(&dir, "WORK"), "WORK");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(windows)]

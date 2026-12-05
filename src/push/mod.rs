@@ -568,8 +568,7 @@ pub(crate) fn deliver_live_activity(
     }
     // The registry is shared by every named session: full content only to this session's
     // own activities, the row-less summary to records whose owner is unknown.
-    let session = crate::session::active_name()
-        .unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.to_string());
+    let session = crate::session::active_identity();
     let mut owned = Vec::new();
     let mut legacy = Vec::new();
     for activity in crate::persist::activities::load() {

@@ -2283,10 +2283,7 @@ impl App {
             activity_push_token: token.to_string(),
             registered_unix_ms: unix_millis_now(),
             relay_capability,
-            session: Some(
-                crate::session::active_name()
-                    .unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.to_string()),
-            ),
+            session: Some(crate::session::active_identity()),
         };
         match crate::persist::activities::upsert(activity) {
             Ok(_) => {
