@@ -2283,7 +2283,10 @@ impl App {
             activity_push_token: token.to_string(),
             registered_unix_ms: unix_millis_now(),
             relay_capability,
-            session: crate::session::active_name(),
+            session: Some(
+                crate::session::active_name()
+                    .unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.to_string()),
+            ),
         };
         match crate::persist::activities::upsert(activity) {
             Ok(_) => {
@@ -2594,6 +2597,29 @@ fn live_activity_content_state(agents: &[crate::api::schema::AgentInfo]) -> serd
         out
     }
 
+    /// When the agent's current state began, only where that is known to belong to it: a
+    /// wrong timer is worse than none. A remote agent has none, because the federation
+    /// cache keeps a stamp across streamed transitions. A wait has the lifecycle stamp of
+    /// a Blocked agent only; an input-only wait is not stamped. A turn has the stamp of a
+    /// Working agent, else its last completed-turn boundary.
+    fn reliable_since_ms(agent: &AgentInfo, group: ActivityGroup) -> Option<u64> {
+        if agent.machine_id.is_some() {
+            return None;
+        }
+        match group {
+            ActivityGroup::NeedsYou if agent.agent_status == AgentStatus::Blocked => {
+                agent.status_since_unix_ms
+            }
+            ActivityGroup::Working => agent.status_since_unix_ms.or_else(|| {
+                agent
+                    .last_completed_turn
+                    .as_ref()
+                    .map(|turn| turn.completed_unix_ms)
+            }),
+            ActivityGroup::NeedsYou | ActivityGroup::Unrecognised | ActivityGroup::Idle => None,
+        }
+    }
+
     fn federated_display_name(
         raw: &str,
         machine_id: Option<&str>,
@@ -2628,8 +2654,16 @@ fn live_activity_content_state(agents: &[crate::api::schema::AgentInfo]) -> serd
             if trimmed.is_empty() {
                 return None;
             }
-            // A Windows peer's cwd reaches a Unix coordinator too, so both separators.
-            trimmed.split(['/', '\\']).rfind(|seg| !seg.is_empty())
+            // A Windows peer's cwd reaches a Unix coordinator too. Only a drive or UNC
+            // path splits on `\`, which is a valid character in a POSIX file name.
+            let bytes = trimmed.as_bytes();
+            let windows = trimmed.starts_with("\\\\")
+                || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':');
+            if windows {
+                trimmed.split(['/', '\\']).rfind(|seg| !seg.is_empty())
+            } else {
+                trimmed.split('/').rfind(|seg| !seg.is_empty())
+            }
         });
         let machine = agent
             .machine_label
@@ -2730,14 +2764,14 @@ fn live_activity_content_state(agents: &[crate::api::schema::AgentInfo]) -> serd
         None
     };
     let blocked_since = if status == "needsYou" {
-        lead.and_then(|(agent, _, _)| agent.status_since_unix_ms)
+        lead.and_then(|(agent, group, _)| reliable_since_ms(agent, group))
             .map(|ms| ms as f64 / 1000.0)
     } else {
         None
     };
     let agent_id = lead.map(|(agent, _, _)| agent.pane_id.as_str());
 
-    let mut rows: Vec<serde_json::Value> = ordered
+    let rows: Vec<serde_json::Value> = ordered
         .into_iter()
         .take(MAX_ACTIVITY_ROWS)
         .map(|(agent, group, unconfirmed_status)| {
@@ -2761,15 +2795,7 @@ fn live_activity_content_state(agents: &[crate::api::schema::AgentInfo]) -> serd
                 ActivityGroup::Unrecognised => true,
                 ActivityGroup::Working | ActivityGroup::Idle => false,
             };
-            let since = agent
-                .status_since_unix_ms
-                .or_else(|| {
-                    agent
-                        .last_completed_turn
-                        .as_ref()
-                        .map(|turn| turn.completed_unix_ms)
-                })
-                .map(|ms| ms as f64 / 1000.0);
+            let since = reliable_since_ms(agent, group).map(|ms| ms as f64 / 1000.0);
 
             serde_json::json!({
                 "id": agent.pane_id,
@@ -2783,26 +2809,28 @@ fn live_activity_content_state(agents: &[crate::api::schema::AgentInfo]) -> serd
         })
         .collect();
 
-    let content_state = |rows: &[serde_json::Value]| {
-        serde_json::json!({
-            "headline": headline,
-            "status": status,
-            "needsYouCount": needs_you_count,
-            "unconfirmedCount": unconfirmed_count,
-            "workingCount": working_count,
-            "totalCount": total_count,
-            "workingSince": working_since,
-            "blockedSince": blocked_since,
-            "agentID": agent_id,
-            "rows": rows,
-        })
-    };
-    let mut state = content_state(&rows);
-    while !rows.is_empty()
-        && crate::push::live_activity_payload_len(&state) > MAX_ACTIVITY_PAYLOAD_BYTES
-    {
-        rows.pop();
-        state = content_state(&rows);
+    let mut state = serde_json::json!({
+        "headline": headline,
+        "status": status,
+        "needsYouCount": needs_you_count,
+        "unconfirmedCount": unconfirmed_count,
+        "workingCount": working_count,
+        "totalCount": total_count,
+        "workingSince": working_since,
+        "blockedSince": blocked_since,
+        "agentID": agent_id,
+        "rows": rows,
+    });
+    // Lowest-ranked rows go first, then the summary's optional open-link; routing IDs are
+    // dropped whole, never cut.
+    while crate::push::live_activity_payload_len(&state) > MAX_ACTIVITY_PAYLOAD_BYTES {
+        if let Some(rows) = state["rows"].as_array_mut().filter(|rows| !rows.is_empty()) {
+            rows.pop();
+        } else if !state["agentID"].is_null() {
+            state["agentID"] = serde_json::Value::Null;
+        } else {
+            break;
+        }
     }
     state
 }
@@ -3021,6 +3049,45 @@ mod live_activity_content_state_tests {
     }
 
     #[test]
+    fn timers_are_omitted_where_their_start_is_not_known() {
+        let turn = serde_json::json!({ "turn": 1, "turn_epoch": 1, "completed_unix_ms": 1_700_000_000_000_u64 });
+        let agents = [
+            // A remote agent's cached stamp can belong to an earlier state.
+            agent_with_fields(serde_json::json!({
+                "pane_id": "deadbeef/p-remote",
+                "name": "deadbeef/remote",
+                "machine_id": "deadbeef",
+                "agent_status": "blocked",
+                "status_since_unix_ms": 1_710_000_000_000_u64,
+            })),
+            // An input-only wait: the stamp is the working start, not the wait's.
+            agent_with_fields(serde_json::json!({
+                "pane_id": "p-input",
+                "name": "input-wait",
+                "agent_status": "working",
+                "input_pending": true,
+                "status_since_unix_ms": 1_720_000_000_000_u64,
+                "last_completed_turn": turn,
+            })),
+            // Blocked without a stamp must not fall back to an older completed turn.
+            agent_with_fields(serde_json::json!({
+                "pane_id": "p-blocked",
+                "name": "blocked-no-stamp",
+                "agent_status": "blocked",
+                "last_completed_turn": turn,
+            })),
+        ];
+        let cs = live_activity_content_state(&agents);
+        assert_eq!(cs["needsYouCount"], 3);
+        assert!(cs["blockedSince"].is_null());
+        let rows = cs["rows"].as_array().expect("rows array");
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            assert!(row["since"].is_null(), "{} has a timer", row["id"]);
+        }
+    }
+
+    #[test]
     fn row_text_fields_are_bounded_with_ellipsis() {
         let long_name = "a".repeat(50);
         let long_harness = "claude-code-super-long-harness";
@@ -3149,6 +3216,18 @@ mod live_activity_content_state_tests {
     }
 
     #[test]
+    fn a_backslash_in_a_posix_folder_name_is_kept() {
+        let agents = [agent_with_fields(serde_json::json!({
+            "pane_id": "p-posix",
+            "name": "builder",
+            "cwd": "/home/alice/vendor\\project",
+            "agent_status": "working",
+        }))];
+        let cs = live_activity_content_state(&agents);
+        assert_eq!(cs["rows"][0]["context"], "vendor\\project");
+    }
+
+    #[test]
     fn archived_agents_take_no_headline_row_or_count() {
         let mut agents = vec![agent_with_fields(serde_json::json!({
             "pane_id": "p-live",
@@ -3192,6 +3271,21 @@ mod live_activity_content_state_tests {
         for (i, row) in rows.iter().enumerate() {
             assert_eq!(row["id"], format!("{i}-{}", "m".repeat(700)));
         }
+    }
+
+    #[test]
+    fn an_oversized_summary_link_is_dropped_whole() {
+        let pane_id = format!("p-{}", "m".repeat(5_000));
+        let agents = [agent_with_fields(serde_json::json!({
+            "pane_id": pane_id,
+            "name": "lead",
+            "agent_status": "blocked",
+        }))];
+        let cs = live_activity_content_state(&agents);
+        assert!(crate::push::live_activity_payload_len(&cs) <= 4096);
+        assert!(cs["agentID"].is_null());
+        assert_eq!(cs["rows"].as_array().map(Vec::len), Some(0));
+        assert_eq!(cs["headline"], "lead");
     }
 
     #[test]

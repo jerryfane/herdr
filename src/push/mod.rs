@@ -22,7 +22,7 @@ use std::collections::HashSet;
 
 use crate::api::schema::NotificationsStatusState;
 use crate::config::{PushConfig, PushMode};
-use crate::persist::activities::RegisteredActivity;
+use crate::persist::activities::{ActivityRoute, RegisteredActivity};
 use crate::persist::devices::RegisteredDevice;
 
 use self::apns::DeliveryOutcome;
@@ -566,24 +566,52 @@ pub(crate) fn deliver_live_activity(
     if !may_deliver(&cfg) {
         return;
     }
-    // Only this session's activities: the registry is shared by every named session.
-    let session = crate::session::active_name();
-    let activities: Vec<_> = crate::persist::activities::load()
-        .into_iter()
-        .filter(|activity| activity.belongs_to_session(session.as_deref()))
-        .collect();
-    let (direct, relayed) = split_by_route(&cfg, &activities, |activity| {
+    // The registry is shared by every named session: full content only to this session's
+    // own activities, the row-less summary to records whose owner is unknown.
+    let session = crate::session::active_name()
+        .unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.to_string());
+    let mut owned = Vec::new();
+    let mut legacy = Vec::new();
+    for activity in crate::persist::activities::load() {
+        match activity.route_for_session(&session) {
+            ActivityRoute::Owned => owned.push(activity),
+            ActivityRoute::Legacy => legacy.push(activity),
+            ActivityRoute::Other => {}
+        }
+    }
+    // The timestamp is assigned by the caller in SOURCE ORDER (see
+    // emit_live_activity_updates), not here per-thread, so out-of-order sender threads
+    // can't let a stale snapshot win.
+    if !owned.is_empty() {
+        let payload = apns::live_activity_payload(&content_state, timestamp);
+        deliver_live_activity_payload(&cfg, &payload, &owned);
+    }
+    if !legacy.is_empty() {
+        let payload = apns::live_activity_payload(&legacy_content_state(content_state), timestamp);
+        deliver_live_activity_payload(&cfg, &payload, &legacy);
+    }
+}
+
+/// The content-state for an activity whose owning session is unknown: no agent rows and
+/// no pane link, which are local to the session that computed them.
+fn legacy_content_state(mut content_state: serde_json::Value) -> serde_json::Value {
+    content_state["rows"] = serde_json::Value::Array(Vec::new());
+    content_state["agentID"] = serde_json::Value::Null;
+    content_state
+}
+
+/// Route one Live Activity payload to `activities` (direct APNs or the relay) and prune
+/// any token reported gone.
+fn deliver_live_activity_payload(
+    cfg: &PushConfig,
+    payload: &str,
+    activities: &[RegisteredActivity],
+) {
+    let (direct, relayed) = split_by_route(cfg, activities, |activity| {
         activity.relay_capability.as_deref()
     });
-    if direct.is_empty() && relayed.is_empty() {
-        return;
-    }
-    // The whole session shares ONE content-state, so build the payload once. The timestamp
-    // is assigned by the caller in SOURCE ORDER (see emit_live_activity_updates), not here
-    // per-thread, so out-of-order sender threads can't let a stale snapshot win.
-    let payload = apns::live_activity_payload(&content_state, timestamp);
     if !direct.is_empty() {
-        deliver_live_activity_direct(&cfg, &payload, &direct);
+        deliver_live_activity_direct(cfg, payload, &direct);
     }
     if !relayed.is_empty() {
         let mut tokens_to_prune: HashSet<String> = HashSet::new();
@@ -595,7 +623,7 @@ pub(crate) fn deliver_live_activity(
                 &cfg.relay_url,
                 capability,
                 RelayPushType::LiveActivity,
-                &payload,
+                payload,
             ) == RelayOutcome::PruneToken
             {
                 tokens_to_prune.insert(activity.activity_push_token.clone());
@@ -724,6 +752,22 @@ fn prune_activity_tokens(tokens: HashSet<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_activity_with_no_known_session_gets_no_rows_or_link() {
+        let state = serde_json::json!({
+            "headline": "builder",
+            "status": "needsYou",
+            "needsYouCount": 1,
+            "agentID": "w1:p2",
+            "rows": [{ "id": "w1:p2", "name": "builder" }],
+        });
+        let legacy = legacy_content_state(state);
+        assert_eq!(legacy["rows"], serde_json::json!([]));
+        assert!(legacy["agentID"].is_null());
+        assert_eq!(legacy["headline"], "builder");
+        assert_eq!(legacy["needsYouCount"], 1);
+    }
 
     fn cfg(enabled: bool, fill: bool) -> PushConfig {
         PushConfig {

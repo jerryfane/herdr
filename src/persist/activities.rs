@@ -33,16 +33,33 @@ pub struct RegisteredActivity {
     /// verbatim to the relay; never parsed or logged. Absent on legacy records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_capability: Option<String>,
-    /// The named session whose daemon registered this activity; `None` is the default
-    /// session, which also owns legacy records written before sessions were recorded.
+    /// The session whose daemon registered this activity, `default` included. `None` marks
+    /// a record written before owners were recorded: its session is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
 }
 
+/// How one session's daemon treats a registered activity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityRoute {
+    /// Registered by this session: it gets the full content-state.
+    Owned,
+    /// Owner unknown (a record from before owners were recorded): every session sends it
+    /// the summary without session-local rows and links, as before rows existed, until the
+    /// app re-registers the token and its owner is recorded.
+    Legacy,
+    /// Registered by another session.
+    Other,
+}
+
 impl RegisteredActivity {
-    /// Whether the daemon of `session` (`None` = default) delivers to this activity.
-    pub fn belongs_to_session(&self, session: Option<&str>) -> bool {
-        self.session.as_deref() == session
+    /// The route the daemon of `session` (by name, `default` for the default) takes.
+    pub fn route_for_session(&self, session: &str) -> ActivityRoute {
+        match self.session.as_deref() {
+            None => ActivityRoute::Legacy,
+            Some(owner) if owner == session => ActivityRoute::Owned,
+            Some(_) => ActivityRoute::Other,
+        }
     }
 }
 
@@ -182,24 +199,39 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].activity_push_token, "abcd");
         assert_eq!(loaded[0].relay_capability, None);
-        assert!(loaded[0].belongs_to_session(None));
-        assert!(!loaded[0].belongs_to_session(Some("work")));
+        assert_eq!(loaded[0].session, None);
+        assert_eq!(
+            loaded[0].route_for_session("default"),
+            ActivityRoute::Legacy
+        );
+        assert_eq!(loaded[0].route_for_session("work"), ActivityRoute::Legacy);
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
-    fn an_activity_belongs_only_to_the_session_that_registered_it() {
-        let activity = |session: Option<&str>| RegisteredActivity {
+    fn only_the_registering_session_owns_an_activity() {
+        let activity = |session: &str| RegisteredActivity {
             activity_push_token: "abcd".to_string(),
             registered_unix_ms: 1,
             relay_capability: None,
-            session: session.map(str::to_string),
+            session: Some(session.to_string()),
         };
-        assert!(activity(Some("work")).belongs_to_session(Some("work")));
-        assert!(!activity(Some("work")).belongs_to_session(None));
-        assert!(!activity(Some("work")).belongs_to_session(Some("throwaway")));
-        assert!(activity(None).belongs_to_session(None));
-        assert!(!activity(None).belongs_to_session(Some("throwaway")));
+        assert_eq!(
+            activity("work").route_for_session("work"),
+            ActivityRoute::Owned
+        );
+        assert_eq!(
+            activity("work").route_for_session("default"),
+            ActivityRoute::Other
+        );
+        assert_eq!(
+            activity("default").route_for_session("default"),
+            ActivityRoute::Owned
+        );
+        assert_eq!(
+            activity("default").route_for_session("throwaway"),
+            ActivityRoute::Other
+        );
     }
 
     #[cfg(unix)]
