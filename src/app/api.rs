@@ -2511,40 +2511,181 @@ fn is_executable_file(path: &std::path::Path) -> bool {
 
 /// Aggregate a session's agents into the Live Activity content-state the widget renders.
 /// Keys MUST match the app's `AgentActivityAttributes.State` (camelCase). The status +
-/// priority mirror the iOS `AgentGroup` / `LiveActivityController` mapping so the background
-/// (push) and foreground (in-app) computations agree: needs-you (blocked/unknown) outranks
-/// working, which outranks idle; a dead pane simply drops off this live list.
+/// priority mirror the iOS `AgentGroup` / `AgentList.activityContent` mapping so the
+/// background (push) and foreground (in-app) computations agree: needs-you (confirmed, then
+/// unconfirmed, then unrecognised) outranks working, which outranks idle; a dead pane
+/// simply drops off this live list.
 fn live_activity_content_state(agents: &[crate::api::schema::AgentInfo]) -> serde_json::Value {
-    use crate::api::schema::AgentStatus;
+    use crate::api::federation_store::Reachability;
+    use crate::api::schema::{AgentInfo, AgentStatus};
 
-    fn rank(status: AgentStatus) -> u8 {
-        match status {
-            AgentStatus::Blocked => 0,
-            AgentStatus::Unknown => 2,
-            AgentStatus::Working => 3,
-            AgentStatus::Idle | AgentStatus::Done => 4,
-        }
-    }
-    fn status_str(status: AgentStatus) -> &'static str {
-        match status {
-            AgentStatus::Blocked | AgentStatus::Unknown => "needsYou",
-            AgentStatus::Working => "working",
-            AgentStatus::Idle | AgentStatus::Done => "idle",
-        }
+    const MAX_ACTIVITY_ROWS: usize = 5;
+    const MAX_ACTIVITY_NAME_CHARS: usize = 36;
+    const MAX_ACTIVITY_HARNESS_CHARS: usize = 16;
+    const MAX_ACTIVITY_CONTEXT_CHARS: usize = 24;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ActivityGroup {
+        NeedsYou,
+        Unrecognised,
+        Working,
+        Idle,
     }
 
-    let needs_you_count = agents
+    fn has_unconfirmed_status(agent: &AgentInfo) -> bool {
+        matches!(
+            agent.reachability,
+            Some(Reachability::Degraded | Reachability::Unreachable)
+        )
+    }
+
+    fn resolved_group(agent: &AgentInfo) -> ActivityGroup {
+        if agent.agent_status == AgentStatus::Blocked || agent.input_pending {
+            return ActivityGroup::NeedsYou;
+        }
+        if agent.agent_status == AgentStatus::Unknown
+            && agent.last_known_status == Some(AgentStatus::Blocked)
+        {
+            return ActivityGroup::NeedsYou;
+        }
+        match agent.agent_status {
+            AgentStatus::Blocked => ActivityGroup::NeedsYou,
+            AgentStatus::Unknown => ActivityGroup::Unrecognised,
+            AgentStatus::Working => ActivityGroup::Working,
+            AgentStatus::Idle | AgentStatus::Done => ActivityGroup::Idle,
+        }
+    }
+
+    fn row_rank(group: ActivityGroup, unconfirmed_status: bool) -> u8 {
+        match group {
+            ActivityGroup::NeedsYou => {
+                if unconfirmed_status {
+                    1
+                } else {
+                    0
+                }
+            }
+            ActivityGroup::Unrecognised => 3,
+            ActivityGroup::Working => 4,
+            ActivityGroup::Idle => 5,
+        }
+    }
+
+    fn group_status_word(group: ActivityGroup) -> &'static str {
+        match group {
+            ActivityGroup::NeedsYou | ActivityGroup::Unrecognised => "needsYou",
+            ActivityGroup::Working => "working",
+            ActivityGroup::Idle => "idle",
+        }
+    }
+
+    fn bounded_activity_text(text: &str, max_chars: usize) -> String {
+        let trimmed = text.trim();
+        if max_chars <= 1 || trimmed.chars().count() <= max_chars {
+            return trimmed.to_string();
+        }
+        let mut out: String = trimmed.chars().take(max_chars - 1).collect();
+        out.push('…');
+        out
+    }
+
+    fn federated_display_name(
+        raw: &str,
+        machine_id: Option<&str>,
+        machine_label: Option<&str>,
+    ) -> String {
+        if let (Some(id), Some(label)) = (machine_id, machine_label) {
+            if !label.is_empty() {
+                if let Some(rest) = raw.strip_prefix(id).and_then(|s| s.strip_prefix('/')) {
+                    return format!("{label}/{rest}");
+                }
+            }
+        }
+        raw.to_string()
+    }
+
+    fn display_name(agent: &AgentInfo) -> String {
+        let raw = agent
+            .name
+            .as_deref()
+            .or(agent.terminal_title_stripped.as_deref())
+            .unwrap_or(agent.pane_id.as_str());
+        federated_display_name(
+            raw,
+            agent.machine_id.as_deref(),
+            agent.machine_label.as_deref(),
+        )
+    }
+
+    fn activity_context(agent: &AgentInfo, display: &str) -> Option<String> {
+        let folder = agent.cwd.as_deref().and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            trimmed.split('/').filter(|seg| !seg.is_empty()).next_back()
+        });
+        let machine = agent
+            .machine_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let raw = match (machine, folder) {
+            (Some(m), Some(f)) if !display.starts_with(&format!("{m}/")) => {
+                Some(format!("{m} · {f}"))
+            }
+            (_, Some(f)) => Some(f.to_string()),
+            (Some(m), None) => Some(m.to_string()),
+            (None, None) => None,
+        };
+        raw.map(|text| bounded_activity_text(&text, MAX_ACTIVITY_CONTEXT_CHARS))
+    }
+
+    let mut ordered: Vec<(&AgentInfo, ActivityGroup, bool)> = agents
         .iter()
-        .filter(|agent| agent.agent_status == AgentStatus::Blocked)
+        .map(|agent| (agent, resolved_group(agent), has_unconfirmed_status(agent)))
+        .collect();
+
+    let needs_you_count = ordered
+        .iter()
+        .filter(|(_, group, _)| {
+            matches!(group, ActivityGroup::NeedsYou | ActivityGroup::Unrecognised)
+        })
         .count();
-    let working_count = agents
+    let unconfirmed_count = ordered
         .iter()
-        .filter(|agent| agent.agent_status == AgentStatus::Working)
+        .filter(|(_, group, unconfirmed_status)| {
+            (*group == ActivityGroup::NeedsYou && *unconfirmed_status)
+                || *group == ActivityGroup::Unrecognised
+        })
+        .count();
+    let working_count = ordered
+        .iter()
+        .filter(|(_, group, _)| *group == ActivityGroup::Working)
         .count();
 
-    let lead = agents.iter().min_by_key(|agent| rank(agent.agent_status));
+    ordered.sort_by(
+        |(a_agent, a_group, a_unconfirmed), (b_agent, b_group, b_unconfirmed)| {
+            row_rank(*a_group, *a_unconfirmed)
+                .cmp(&row_rank(*b_group, *b_unconfirmed))
+                .then_with(|| {
+                    let a_ts = a_agent
+                        .last_completed_turn
+                        .as_ref()
+                        .map(|turn| turn.completed_unix_ms);
+                    let b_ts = b_agent
+                        .last_completed_turn
+                        .as_ref()
+                        .map(|turn| turn.completed_unix_ms);
+                    b_ts.cmp(&a_ts)
+                })
+                .then_with(|| a_agent.pane_id.cmp(&b_agent.pane_id))
+        },
+    );
+    let lead = ordered.first().copied();
+
     let (headline, status) = match lead {
-        Some(agent) => (
+        Some((agent, group, _)) => (
             // A remote agent's name is stored "<machine-id>/<name>" for addressing; the
             // headline is read on a lock screen, so it shows the agent's own name.
             agent
@@ -2562,7 +2703,7 @@ fn live_activity_content_state(agents: &[crate::api::schema::AgentInfo]) -> serd
                 .or_else(|| agent.terminal_title_stripped.clone())
                 .or_else(|| agent.agent.clone())
                 .unwrap_or_else(|| "agent".to_string()),
-            status_str(agent.agent_status),
+            group_status_word(group),
         ),
         None => ("No agents".to_string(), "idle"),
     };
@@ -2573,19 +2714,76 @@ fn live_activity_content_state(agents: &[crate::api::schema::AgentInfo]) -> serd
     // animates, so the working state shows real motion even on a locked phone. Null
     // otherwise. Key is camelCase to match the client's `ContentState` Codable.
     let working_since = if status == "working" {
-        lead.and_then(|agent| agent.last_completed_turn.as_ref())
+        lead.and_then(|(agent, _, _)| agent.last_completed_turn.as_ref())
             .map(|turn| turn.completed_unix_ms as f64 / 1000.0)
     } else {
         None
     };
+    let blocked_since = if status == "needsYou" {
+        lead.and_then(|(agent, _, _)| agent.status_since_unix_ms)
+            .map(|ms| ms as f64 / 1000.0)
+    } else {
+        None
+    };
+    let agent_id = lead.map(|(agent, _, _)| agent.pane_id.as_str());
+
+    let rows: Vec<serde_json::Value> = ordered
+        .into_iter()
+        .take(MAX_ACTIVITY_ROWS)
+        .map(|(agent, group, unconfirmed_status)| {
+            let display = display_name(agent);
+            let trimmed_display = display.trim();
+            let raw_name = if trimmed_display.is_empty() {
+                agent.pane_id.as_str()
+            } else {
+                trimmed_display
+            };
+            let name = bounded_activity_text(raw_name, MAX_ACTIVITY_NAME_CHARS);
+            let harness = agent
+                .agent
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| bounded_activity_text(s, MAX_ACTIVITY_HARNESS_CHARS));
+            let context = activity_context(agent, &display);
+            let row_unconfirmed = match group {
+                ActivityGroup::NeedsYou => unconfirmed_status,
+                ActivityGroup::Unrecognised => true,
+                ActivityGroup::Working | ActivityGroup::Idle => false,
+            };
+            let since = agent
+                .status_since_unix_ms
+                .or_else(|| {
+                    agent
+                        .last_completed_turn
+                        .as_ref()
+                        .map(|turn| turn.completed_unix_ms)
+                })
+                .map(|ms| ms as f64 / 1000.0);
+
+            serde_json::json!({
+                "id": agent.pane_id,
+                "name": name,
+                "harness": harness,
+                "context": context,
+                "status": group_status_word(group),
+                "unconfirmed": row_unconfirmed,
+                "since": since,
+            })
+        })
+        .collect();
 
     serde_json::json!({
         "headline": headline,
         "status": status,
         "needsYouCount": needs_you_count,
+        "unconfirmedCount": unconfirmed_count,
         "workingCount": working_count,
         "totalCount": agents.len(),
         "workingSince": working_since,
+        "blockedSince": blocked_since,
+        "agentID": agent_id,
+        "rows": rows,
     })
 }
 
@@ -2667,6 +2865,294 @@ mod live_activity_content_state_tests {
         // Non-working lead → null regardless of any turn boundary.
         let cs = live_activity_content_state(&[agent("idle", Some("a"))]);
         assert!(cs["workingSince"].is_null());
+    }
+
+    fn agent_with_fields(fields: serde_json::Value) -> AgentInfo {
+        let mut base = serde_json::json!({
+            "terminal_id": "t",
+            "agent_status": "idle",
+            "workspace_id": "ws",
+            "tab_id": "tab",
+            "pane_id": "pane",
+            "focused": false,
+            "revision": 1,
+        });
+        if let (Some(base_obj), serde_json::Value::Object(extra_obj)) =
+            (base.as_object_mut(), fields)
+        {
+            base_obj.extend(extra_obj);
+        }
+        serde_json::from_value(base).expect("agent info deserializes")
+    }
+
+    #[test]
+    fn rows_are_ranked_stably_and_capped_at_five() {
+        let agents = [
+            agent_with_fields(serde_json::json!({
+                "pane_id": "p-idle-1",
+                "name": "idle-one",
+                "agent_status": "idle",
+            })),
+            agent_with_fields(serde_json::json!({
+                "pane_id": "p-work-1",
+                "name": "work-one",
+                "agent_status": "working",
+            })),
+            agent_with_fields(serde_json::json!({
+                "pane_id": "p-unknown",
+                "name": "unknown-one",
+                "agent_status": "unknown",
+            })),
+            agent_with_fields(serde_json::json!({
+                "pane_id": "p-degraded-blocked",
+                "name": "stale-blocked",
+                "agent_status": "unknown",
+                "reachability": "degraded",
+                "last_known_status": "blocked",
+            })),
+            agent_with_fields(serde_json::json!({
+                "pane_id": "p-blocked-1",
+                "name": "blocked-first",
+                "agent_status": "blocked",
+                "status_since_unix_ms": 1_700_000_123_000_u64,
+            })),
+            agent_with_fields(serde_json::json!({
+                "pane_id": "p-blocked-2",
+                "name": "blocked-second",
+                "agent_status": "blocked",
+            })),
+            agent_with_fields(serde_json::json!({
+                "pane_id": "p-done",
+                "name": "done-one",
+                "agent_status": "done",
+            })),
+        ];
+
+        let cs = live_activity_content_state(&agents);
+        assert_eq!(cs["status"], "needsYou");
+        assert_eq!(cs["agentID"], "p-blocked-1");
+        assert_eq!(cs["blockedSince"], 1_700_000_123.0);
+        assert_eq!(cs["needsYouCount"], 4);
+        assert_eq!(cs["unconfirmedCount"], 2);
+        assert_eq!(cs["workingCount"], 1);
+        assert_eq!(cs["totalCount"], 7);
+
+        let rows = cs["rows"].as_array().expect("rows array");
+        assert_eq!(rows.len(), 5);
+        let ids: Vec<&str> = rows
+            .iter()
+            .map(|r| r["id"].as_str().expect("row id"))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "p-blocked-1",
+                "p-blocked-2",
+                "p-degraded-blocked",
+                "p-unknown",
+                "p-work-1",
+            ]
+        );
+        assert_eq!(rows[0]["status"], "needsYou");
+        assert_eq!(rows[0]["unconfirmed"], false);
+        assert_eq!(rows[2]["status"], "needsYou");
+        assert_eq!(rows[2]["unconfirmed"], true);
+        assert_eq!(rows[3]["status"], "needsYou");
+        assert_eq!(rows[3]["unconfirmed"], true);
+        assert_eq!(rows[4]["status"], "working");
+        assert_eq!(rows[4]["unconfirmed"], false);
+    }
+
+    #[test]
+    fn per_row_since_uses_status_since_with_completed_turn_fallback() {
+        let agents = [
+            agent_with_fields(serde_json::json!({
+                "pane_id": "p-status",
+                "name": "has-status-since",
+                "agent_status": "blocked",
+                "status_since_unix_ms": 1_710_000_000_000_u64,
+                "last_completed_turn": { "turn": 1, "turn_epoch": 1, "completed_unix_ms": 1_700_000_000_000_u64 },
+            })),
+            agent_with_fields(serde_json::json!({
+                "pane_id": "p-fallback",
+                "name": "fallback-turn",
+                "agent_status": "working",
+                "last_completed_turn": { "turn": 2, "turn_epoch": 1, "completed_unix_ms": 1_705_000_500_u64 },
+            })),
+            agent_with_fields(serde_json::json!({
+                "pane_id": "p-none",
+                "name": "no-anchor",
+                "agent_status": "idle",
+            })),
+        ];
+
+        let cs = live_activity_content_state(&agents);
+        assert_eq!(cs["blockedSince"], 1_710_000_000.0);
+        let rows = cs["rows"].as_array().expect("rows array");
+        assert_eq!(rows[0]["since"], 1_710_000_000.0);
+        assert_eq!(rows[1]["since"], 1_705_000.5);
+        assert!(rows[2]["since"].is_null());
+
+        // Non-needsYou lead sets blockedSince to null.
+        let cs_working = live_activity_content_state(&agents[1..]);
+        assert_eq!(cs_working["status"], "working");
+        assert!(cs_working["blockedSince"].is_null());
+        assert_eq!(cs_working["agentID"], "p-fallback");
+    }
+
+    #[test]
+    fn row_text_fields_are_bounded_with_ellipsis() {
+        let long_name = "a".repeat(50);
+        let long_harness = "claude-code-super-long-harness";
+        let long_cwd = format!("/home/user/{}", "foldername".repeat(4));
+        let agents = [
+            agent_with_fields(serde_json::json!({
+                "pane_id": "p-long",
+                "name": long_name,
+                "agent": long_harness,
+                "cwd": long_cwd,
+                "agent_status": "working",
+            })),
+            agent_with_fields(serde_json::json!({
+                "pane_id": "p-title-fallback",
+                "terminal_title_stripped": "  from-title  ",
+                "agent_status": "idle",
+            })),
+            agent_with_fields(serde_json::json!({
+                "pane_id": "p-id-fallback",
+                "agent_status": "idle",
+            })),
+        ];
+
+        let cs = live_activity_content_state(&agents);
+        let rows = cs["rows"].as_array().expect("rows array");
+
+        let name = rows[0]["name"].as_str().expect("name");
+        assert_eq!(name.chars().count(), 36);
+        assert!(name.ends_with('…'));
+
+        let harness = rows[0]["harness"].as_str().expect("harness");
+        assert_eq!(harness.chars().count(), 16);
+        assert!(harness.ends_with('…'));
+
+        let context = rows[0]["context"].as_str().expect("context");
+        assert_eq!(context.chars().count(), 24);
+        assert!(context.ends_with('…'));
+
+        assert_eq!(rows[1]["name"], "p-id-fallback");
+        assert_eq!(rows[2]["name"], "from-title");
+    }
+
+    #[test]
+    fn context_derivation_uses_cwd_folder_and_machine_label() {
+        let agents = [
+            // Local agent with cwd (including trailing slash) -> last path component.
+            agent_with_fields(serde_json::json!({
+                "pane_id": "p-local",
+                "name": "local",
+                "cwd": "/Users/alice/projects/herdr/",
+                "agent_status": "blocked",
+            })),
+            // Remote agent whose federated "<machine_id>/<name>" becomes "<label>/<name>" ->
+            // display name starts with "<label>/", so context is just the folder.
+            agent_with_fields(serde_json::json!({
+                "pane_id": "p-fed-prefixed",
+                "name": "deadbeef/builder",
+                "machine_id": "deadbeef",
+                "machine_label": "mac-mini",
+                "cwd": "/work/herdr",
+                "agent_status": "working",
+            })),
+            // Remote agent without "<label>/" prefix -> "<label> · <folder>".
+            agent_with_fields(serde_json::json!({
+                "pane_id": "p-fed-unprefixed",
+                "name": "reviewer",
+                "machine_id": "deadbeef",
+                "machine_label": "box",
+                "cwd": "/work/app",
+                "agent_status": "idle",
+            })),
+            // Machine label with no cwd -> "<label>".
+            agent_with_fields(serde_json::json!({
+                "pane_id": "p-label-only",
+                "name": "ops",
+                "machine_label": "prod-1",
+                "agent_status": "idle",
+            })),
+        ];
+
+        let cs = live_activity_content_state(&agents);
+        let rows = cs["rows"].as_array().expect("rows array");
+        assert_eq!(rows[0]["context"], "herdr");
+        assert_eq!(rows[1]["name"], "mac-mini/builder");
+        assert_eq!(rows[1]["context"], "herdr");
+        assert_eq!(rows[2]["context"], "box · app");
+        assert_eq!(rows[3]["context"], "prod-1");
+    }
+
+    #[test]
+    fn payload_with_five_long_rows_stays_under_apns_limit() {
+        let agents: Vec<AgentInfo> = (0..7)
+            .map(|i| {
+                agent_with_fields(serde_json::json!({
+                    "pane_id": format!("machine-long-id-000000000000000{i}/w1:p{i}"),
+                    "name": format!("very-long-agent-name-that-exceeds-the-thirty-six-char-cap-{i}"),
+                    "agent": "claude-code-very-long-harness-name",
+                    "machine_label": "my-very-long-machine-label",
+                    "cwd": format!("/Users/someone/extremely/deep/directory/structure/project-name-{i}"),
+                    "agent_status": "blocked",
+                    "status_since_unix_ms": 1_750_000_000_000_u64 + i as u64,
+                }))
+            })
+            .collect();
+
+        let cs = live_activity_content_state(&agents);
+        assert_eq!(cs["rows"].as_array().expect("rows").len(), 5);
+        let bytes = serde_json::to_vec(&cs).expect("serialize content state");
+        assert!(
+            bytes.len() < 4096,
+            "APNs Live Activity payload must stay under 4096 bytes, got {}",
+            bytes.len()
+        );
+    }
+
+    #[test]
+    fn within_rank_sorts_by_completed_turn_desc_then_pane_id_asc() {
+        let agents = [
+            agent_with_fields(serde_json::json!({
+                "pane_id": "p-0",
+                "name": "none-turn",
+                "agent_status": "working",
+            })),
+            agent_with_fields(serde_json::json!({
+                "pane_id": "p-b",
+                "name": "turn-100-b",
+                "agent_status": "working",
+                "last_completed_turn": { "turn": 1, "turn_epoch": 1, "completed_unix_ms": 100_u64 },
+            })),
+            agent_with_fields(serde_json::json!({
+                "pane_id": "p-a",
+                "name": "turn-100-a",
+                "agent_status": "working",
+                "last_completed_turn": { "turn": 1, "turn_epoch": 1, "completed_unix_ms": 100_u64 },
+            })),
+            agent_with_fields(serde_json::json!({
+                "pane_id": "p-z",
+                "name": "turn-300",
+                "agent_status": "working",
+                "last_completed_turn": { "turn": 2, "turn_epoch": 1, "completed_unix_ms": 300_u64 },
+            })),
+        ];
+
+        let cs = live_activity_content_state(&agents);
+        let ids: Vec<&str> = cs["rows"]
+            .as_array()
+            .expect("rows array")
+            .iter()
+            .map(|r| r["id"].as_str().expect("row id"))
+            .collect();
+        assert_eq!(ids, vec!["p-z", "p-a", "p-b", "p-0"]);
+        assert_eq!(cs["agentID"], "p-z");
     }
 }
 
