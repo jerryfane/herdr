@@ -1,6 +1,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use interprocess::local_socket::traits::Stream as _;
@@ -103,40 +104,74 @@ pub fn active_name() -> Option<String> {
         .filter(|name| validate_name(name).is_ok())
 }
 
-/// The active session's identity as stored on disk (`default` for the default session),
-/// for state that must follow the session across restarts. A case-insensitive volume
-/// resolves `work` to an existing `Work` directory, so both spellings name one session.
-pub fn active_identity() -> String {
-    match active_name() {
-        Some(name) => stored_session_name(&crate::config::config_dir().join("sessions"), &name),
-        None => DEFAULT_SESSION_NAME.to_string(),
+/// File in a session's directory holding its owner key.
+const SESSION_KEY_FILE: &str = ".session-key";
+
+/// This session's owner key for state shared by every session (such as Live Activity
+/// registrations): a random key kept in the session's own directory. Every path that reaches
+/// the directory (`work` for `Work` on a case-insensitive volume) reads its key, and distinct
+/// directories hold distinct keys. The process keeps the key it first read for its directory
+/// path, so a directory moved aside or replaced under a running server never hands it another
+/// session's key. `None` while the directory is missing or its key cannot be read or created.
+pub fn active_key() -> Option<String> {
+    static KEY: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
+    cached_session_key(&KEY, &data_dir())
+}
+
+fn cached_session_key(cache: &Mutex<Option<(PathBuf, String)>>, dir: &Path) -> Option<String> {
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((path, key)) = cache.as_ref() {
+        if path == dir {
+            return Some(key.clone());
+        }
+    }
+    let key = session_key_in(dir)?;
+    *cache = Some((dir.to_path_buf(), key.clone()));
+    Some(key)
+}
+
+/// Read the key in `dir`, creating it when the directory exists without one. Never creates
+/// the directory. An unreadable or partly written key yields `None`, never a new key.
+fn session_key_in(dir: &Path) -> Option<String> {
+    let path = dir.join(SESSION_KEY_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(key) => return valid_session_key(&key),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            tracing::warn!(path = %path.display(), %err, "session key unreadable");
+            return None;
+        }
+    }
+    if !dir.is_dir() {
+        return None;
+    }
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes).ok()?;
+    let key: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(mut file) => file.write_all(key.as_bytes()).ok().map(|()| key),
+        // Another process created it first: use its key.
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|key| valid_session_key(&key))
+        }
+        Err(err) => {
+            tracing::warn!(path = %path.display(), %err, "session key not created");
+            None
+        }
     }
 }
 
-/// The spelling of `name` among the entries of `sessions_dir`: the exact entry when one
-/// exists (always, for a running session on a case-sensitive volume), else the single
-/// entry equal ignoring ASCII case, else `name` itself.
-fn stored_session_name(sessions_dir: &Path, name: &str) -> String {
-    let Ok(entries) = std::fs::read_dir(sessions_dir) else {
-        return name.to_string();
-    };
-    let mut folded = Vec::new();
-    for entry in entries.flatten() {
-        let entry_name = entry.file_name();
-        let Some(entry_name) = entry_name.to_str() else {
-            continue;
-        };
-        if entry_name == name {
-            return name.to_string();
-        }
-        if entry_name.eq_ignore_ascii_case(name) {
-            folded.push(entry_name.to_string());
-        }
-    }
-    match folded.as_slice() {
-        [only] => only.clone(),
-        _ => name.to_string(),
-    }
+fn valid_session_key(key: &str) -> Option<String> {
+    let key = key.trim();
+    (key.len() == 32 && key.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| key.to_string())
 }
 
 pub fn local_attach_command() -> String {
@@ -632,27 +667,63 @@ mod tests {
         crate::config::test_config_env_lock()
     }
 
-    #[test]
-    fn a_session_resolves_to_its_stored_spelling() {
+    fn temp_sessions_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "herdr-session-spelling-{}-{}",
+            "herdr-session-key-{label}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
-        std::fs::create_dir_all(dir.join("Work")).unwrap();
-        // Only `Work` is stored, as a case-insensitive volume reports `work`.
-        assert_eq!(stored_session_name(&dir, "work"), "Work");
-        assert_eq!(stored_session_name(&dir, "Work"), "Work");
-        assert_eq!(stored_session_name(&dir, "other"), "other");
-        // Distinct spellings on a case-sensitive volume stay distinct.
-        std::fs::create_dir_all(dir.join("work")).unwrap();
-        assert_eq!(stored_session_name(&dir, "work"), "work");
-        assert_eq!(stored_session_name(&dir, "Work"), "Work");
-        assert_eq!(stored_session_name(&dir, "WORK"), "WORK");
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_session_key_belongs_to_the_directory_not_the_path() {
+        let root = temp_sessions_dir("dir");
+        let one = root.join("one");
+        let two = root.join("two");
+        std::fs::create_dir_all(&one).unwrap();
+        std::fs::create_dir_all(&two).unwrap();
+        let key = session_key_in(&one).unwrap();
+        assert_eq!(session_key_in(&one).as_deref(), Some(key.as_str()));
+        assert_ne!(session_key_in(&two).unwrap(), key);
+        // A second path to the same directory, as `work` reaches `Work` on a
+        // case-insensitive volume, reads the same key even when the parent is not listable.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::os::unix::fs::symlink(&one, root.join("alias")).unwrap();
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o300)).unwrap();
+            assert_eq!(session_key_in(&root.join("alias")), Some(key.clone()));
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let missing = root.join("missing");
+        assert_eq!(session_key_in(&missing), None);
+        assert!(!missing.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_running_session_keeps_its_key_when_its_directory_is_replaced() {
+        let root = temp_sessions_dir("replaced");
+        let dir = root.join("work");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = Mutex::new(None);
+        let key = cached_session_key(&cache, &dir).unwrap();
+        std::fs::rename(&dir, root.join("moved")).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let replacement = session_key_in(&dir).unwrap();
+        assert_ne!(replacement, key);
+        assert_eq!(cached_session_key(&cache, &dir), Some(key));
+        // A server that first asks after its directory is gone gets no key, not a neighbour's.
+        assert_eq!(
+            cached_session_key(&Mutex::new(None), &root.join("gone")),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(windows)]

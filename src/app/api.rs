@@ -2279,11 +2279,20 @@ impl App {
             return responses::encode_success(id, ResponseResult::Ok {});
         }
 
+        // An activity is owned by this session's directory key; without one it could only be
+        // recorded with no owner, so refuse and let the app retry.
+        let Some(session_key) = crate::session::active_key() else {
+            return responses::encode_error(
+                id,
+                "activity_registry_save_failed",
+                "this session's directory key is unavailable",
+            );
+        };
         let activity = crate::persist::activities::RegisteredActivity {
             activity_push_token: token.to_string(),
             registered_unix_ms: unix_millis_now(),
             relay_capability,
-            session: Some(crate::session::active_identity()),
+            session_key: Some(session_key),
         };
         match crate::persist::activities::upsert(activity) {
             Ok(_) => {

@@ -597,6 +597,9 @@ impl App {
         let prompt_log_dir = crate::session::data_dir();
         let prompt_log = if policy.persist_session {
             let now_ms = actions::current_unix_ms();
+            // Pin this session's owner key while its directory is known to be this server's.
+            #[cfg(not(test))]
+            let _ = crate::session::active_key();
             let mut prompt_log = crate::persist::prompt_log::load_in(&prompt_log_dir, now_ms);
             // Any start that does not inherit the previous server's running
             // agents runs new agent processes: the turns and queued input of

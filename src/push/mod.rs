@@ -566,13 +566,14 @@ pub(crate) fn deliver_live_activity(
     if !may_deliver(&cfg) {
         return;
     }
-    // The registry is shared by every named session: full content only to this session's
-    // own activities, the row-less summary to records whose owner is unknown.
-    let session = crate::session::active_identity();
+    // The registry is shared by every named session: full content only to activities this
+    // session's directory key owns (none while the key is unknown), the row-less summary to
+    // records whose owner is unknown.
+    let session_key = crate::session::active_key();
     let mut owned = Vec::new();
     let mut legacy = Vec::new();
     for activity in crate::persist::activities::load() {
-        match activity.route_for_session(&session) {
+        match activity.route_for(session_key.as_deref()) {
             ActivityRoute::Owned => owned.push(activity),
             ActivityRoute::Legacy => legacy.push(activity),
             ActivityRoute::Other => {}

@@ -8,9 +8,10 @@
 //! A Live Activity token is PER-ACTIVITY (one running Live Activity), distinct from
 //! the single device push token in [`crate::persist::devices`] — a device may hold
 //! several at once. The file is shared by every named session on the machine, so each
-//! record keeps the session that registered it and a daemon pushes only to its own
-//! session's activities: another session's agents and session-local pane links must
-//! never reach an activity the user started for this one.
+//! record keeps the owner key of the session directory that registered it
+//! ([`crate::session::active_key`]) and a daemon pushes only to its own session's
+//! activities: another session's agents and session-local pane links must never reach an
+//! activity the user started for this one.
 //! Like the device store, the file is owner-only (0600) on Unix because it holds
 //! relay capabilities.
 
@@ -33,10 +34,11 @@ pub struct RegisteredActivity {
     /// verbatim to the relay; never parsed or logged. Absent on legacy records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_capability: Option<String>,
-    /// The session whose daemon registered this activity, `default` included. `None` marks
-    /// a record written before owners were recorded: its session is unknown.
+    /// The owner key of the session directory whose daemon registered this activity
+    /// ([`crate::session::active_key`]). `None` marks a record written before owners were
+    /// recorded: its session is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session: Option<String>,
+    pub session_key: Option<String>,
 }
 
 /// How one session's daemon treats a registered activity.
@@ -48,17 +50,18 @@ pub enum ActivityRoute {
     /// the summary without session-local rows and links, as before rows existed, until the
     /// app re-registers the token and its owner is recorded.
     Legacy,
-    /// Registered by another session.
+    /// Registered by another session, or this daemon's own key is unknown.
     Other,
 }
 
 impl RegisteredActivity {
-    /// The route the daemon of `session` (by name, `default` for the default) takes.
-    pub fn route_for_session(&self, session: &str) -> ActivityRoute {
-        match self.session.as_deref() {
-            None => ActivityRoute::Legacy,
-            Some(owner) if owner == session => ActivityRoute::Owned,
-            Some(_) => ActivityRoute::Other,
+    /// The route taken by the daemon whose session key is `key`; a daemon without a key
+    /// owns nothing.
+    pub fn route_for(&self, key: Option<&str>) -> ActivityRoute {
+        match (self.session_key.as_deref(), key) {
+            (None, _) => ActivityRoute::Legacy,
+            (Some(owner), Some(key)) if owner == key => ActivityRoute::Owned,
+            (Some(_), _) => ActivityRoute::Other,
         }
     }
 }
@@ -173,13 +176,13 @@ mod tests {
                 activity_push_token: "aaaa".to_string(),
                 registered_unix_ms: 1,
                 relay_capability: None,
-                session: None,
+                session_key: None,
             },
             RegisteredActivity {
                 activity_push_token: "bbbb".to_string(),
                 registered_unix_ms: 2,
                 relay_capability: Some("hpr1.c2VhbGVk".to_string()),
-                session: Some("work".to_string()),
+                session_key: Some("0123456789abcdef0123456789abcdef".to_string()),
             },
         ];
         save_to_path(&path, &activities).unwrap();
@@ -199,39 +202,24 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].activity_push_token, "abcd");
         assert_eq!(loaded[0].relay_capability, None);
-        assert_eq!(loaded[0].session, None);
-        assert_eq!(
-            loaded[0].route_for_session("default"),
-            ActivityRoute::Legacy
-        );
-        assert_eq!(loaded[0].route_for_session("work"), ActivityRoute::Legacy);
+        assert_eq!(loaded[0].session_key, None);
+        assert_eq!(loaded[0].route_for(Some("k1")), ActivityRoute::Legacy);
+        assert_eq!(loaded[0].route_for(None), ActivityRoute::Legacy);
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn only_the_registering_session_owns_an_activity() {
-        let activity = |session: &str| RegisteredActivity {
+        let activity = |key: &str| RegisteredActivity {
             activity_push_token: "abcd".to_string(),
             registered_unix_ms: 1,
             relay_capability: None,
-            session: Some(session.to_string()),
+            session_key: Some(key.to_string()),
         };
-        assert_eq!(
-            activity("work").route_for_session("work"),
-            ActivityRoute::Owned
-        );
-        assert_eq!(
-            activity("work").route_for_session("default"),
-            ActivityRoute::Other
-        );
-        assert_eq!(
-            activity("default").route_for_session("default"),
-            ActivityRoute::Owned
-        );
-        assert_eq!(
-            activity("default").route_for_session("throwaway"),
-            ActivityRoute::Other
-        );
+        assert_eq!(activity("k1").route_for(Some("k1")), ActivityRoute::Owned);
+        assert_eq!(activity("k1").route_for(Some("k2")), ActivityRoute::Other);
+        // A daemon that cannot read its own key owns nothing.
+        assert_eq!(activity("k1").route_for(None), ActivityRoute::Other);
     }
 
     #[cfg(unix)]
