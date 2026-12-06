@@ -259,6 +259,7 @@ fn transcript_response(
         max_bytes: params.max_bytes,
         held_from: params.held_from,
         subagent: params.subagent,
+        review: params.review,
         topic: params.topic,
         relay_entries: params.relay_entries,
         reply,
@@ -292,6 +293,7 @@ fn transcript_result(agent: String, pane_id: String, page: Page) -> ResponseResu
         plan: page.plan,
         recap: page.recap,
         subagents: page.subagents,
+        reviews: page.reviews,
         resent: page.resent,
         origin_updates: page.origin_updates,
         relay_entries: page.relay_entries,
@@ -328,6 +330,8 @@ struct MeasuredResult<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     subagents: Option<&'a [crate::api::schema::TranscriptSubagent]>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    reviews: Option<&'a [crate::api::schema::TranscriptReview]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     resent: Option<&'a [String]>,
     #[serde(skip_serializing_if = "no_updates")]
     origin_updates: &'a [crate::api::schema::TranscriptOriginUpdate],
@@ -353,6 +357,7 @@ impl<'a> MeasuredReply<'a> {
                 plan: page.plan.as_deref(),
                 recap: page.recap.as_ref(),
                 subagents: page.subagents.as_deref(),
+                reviews: page.reviews.as_deref(),
                 resent: page.resent.as_deref(),
                 origin_updates: &page.origin_updates,
                 relay_entries: page.relay_entries,
@@ -395,6 +400,7 @@ mod tests {
             max_bytes: None,
             held_from: None,
             subagent: None,
+            review: None,
             topic: None,
             relay_entries: false,
             reply: None,
@@ -410,6 +416,11 @@ mod tests {
         .unwrap()]);
         full.recap = Some(serde_json::from_value(json!({"turn_id": "u", "text": "r"})).unwrap());
         full.subagents = Some(Vec::new());
+        full.reviews = Some(vec![serde_json::from_value(json!({
+            "run_id": "r", "status": "running", "location": "remote", "requested_ms": 1,
+            "has_transcript": true,
+        }))
+        .unwrap()]);
         full.resent = Some(vec!["e".into()]);
         full.origin_updates =
             vec![serde_json::from_value(json!({"id": "e", "origin": "mine"})).unwrap()];
@@ -435,6 +446,7 @@ mod tests {
             max_bytes: None,
             held_from: None,
             subagent: None,
+            review: None,
             topic: None,
             relay_entries: false,
             guest: false,

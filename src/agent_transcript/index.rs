@@ -46,6 +46,9 @@ pub(super) enum Kind {
     /// subagent. Polling-only `wait` results stay `ToolResult` so paging never
     /// re-parses them.
     WaitResult,
+    /// A `bash` tool result with a `run: ` line: maybe a `gitmoot review
+    /// request`'s, which prints the run id it queued that way.
+    ReviewResult,
     /// A `custom_message` shown to the user.
     Note,
     /// An `async-result` note: shown like any note, and it settles the
@@ -77,6 +80,7 @@ impl Kind {
             Kind::ToolResult
                 | Kind::TaskResult
                 | Kind::WaitResult
+                | Kind::ReviewResult
                 | Kind::Hidden
                 | Kind::ResetBoundary
                 | Kind::SessionExit
@@ -386,6 +390,7 @@ impl SessionIndex {
                             Some("todo") => Kind::TodoResult,
                             Some("task") => Kind::TaskResult,
                             Some("wait") if wait_settles_task(body) => Kind::WaitResult,
+                            Some("bash") if contains(body, b"run: ") => Kind::ReviewResult,
                             _ => Kind::ToolResult,
                         }
                     }
@@ -432,12 +437,14 @@ impl SessionIndex {
             }
             _ => Kind::Hidden,
         };
-        let failed = matches!(kind, Kind::ToolResult | Kind::TaskResult | Kind::WaitResult)
-            && head
-                .message
-                .as_ref()
-                .and_then(|message| message.is_error)
-                .unwrap_or(false);
+        let failed = matches!(
+            kind,
+            Kind::ToolResult | Kind::TaskResult | Kind::WaitResult | Kind::ReviewResult
+        ) && head
+            .message
+            .as_ref()
+            .and_then(|message| message.is_error)
+            .unwrap_or(false);
         let parent = head
             .parent_id
             .as_deref()

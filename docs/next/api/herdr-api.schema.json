@@ -2502,6 +2502,13 @@
               "description": "Show the messages omp hands between the agent's Inbox and its\ntopics as `relay` entries; without it they stay `user`/`note`\nentries, as before. Honoured by servers that advertise\n`capabilities.transcript_relay_entries`; older ones ignore it.",
               "type": "boolean"
             },
+            "review": {
+              "description": "Page this gitmoot review run's conversation instead of the agent's\n(a `run_id` from the page's `reviews`). Owner only. Honoured by\nservers that advertise `capabilities.agent_transcript_review`; an\nolder one ignores it and pages the agent's own conversation, so\nnever send it to them.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "subagent": {
               "type": [
                 "string",
@@ -19587,6 +19594,16 @@
                     "null"
                   ]
                 },
+                "reviews": {
+                  "description": "The gitmoot reviews the agent requested since the newest `/clear`:\nevery unfinished one, then those finished that were requested in\nthe newest turn; newest first, at most 10. Omitted when there are\nnone (and on `subagent` and `review` pages).",
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/TranscriptReview"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
                 "session_id": {
                   "type": "string"
                 },
@@ -21521,6 +21538,11 @@
               "description": "Serves `agent.transcript`: an omp agent's conversation as chat entries.",
               "type": "boolean"
             },
+            "agent_transcript_review": {
+              "default": false,
+              "description": "`agent.transcript` honours `review` (pages a gitmoot review run's own\nconversation). A server without it ignores the field and pages the\nagent's own conversation, so clients must not send `review` to it.",
+              "type": "boolean"
+            },
             "agent_transcript_topic": {
               "default": false,
               "description": "`agent.transcript` honours `topic` (pages a topic's own conversation).\nA server without it ignores the field and pages the agent's main\nconversation, so clients must not send `topic` to it.",
@@ -22470,6 +22492,154 @@
             "to_inbox"
           ],
           "type": "string"
+        },
+        "TranscriptReview": {
+          "description": "A review the agent requested with `gitmoot review request`.",
+          "properties": {
+            "findings": {
+              "description": "The verdict's findings count, once finished.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "finished_ms": {
+              "description": "When the run finished, once it has.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "has_transcript": {
+              "description": "gitmoot can export the run's conversation (`review` paging).",
+              "type": "boolean"
+            },
+            "head_sha": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "location": {
+              "$ref": "#/schemas/success_response/$defs/TranscriptReviewLocation"
+            },
+            "machine": {
+              "description": "`local` only: this host's name.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pull_request": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "repo": {
+              "description": "`owner/repo`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "requested_ms": {
+              "description": "When the agent requested the review.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "reviewer": {
+              "description": "The gitmoot reviewer that runs it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "run_id": {
+              "description": "The gitmoot run id; `agent.transcript` with `review` set to it pages\nthe review's conversation.",
+              "type": "string"
+            },
+            "sandbox": {
+              "description": "`remote` only: the sandbox template, when gitmoot records one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "$ref": "#/schemas/success_response/$defs/TranscriptReviewStatus"
+            },
+            "summary": {
+              "description": "The verdict's summary; owner only.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "run_id",
+            "status",
+            "location",
+            "requested_ms",
+            "has_transcript"
+          ],
+          "type": "object"
+        },
+        "TranscriptReviewLocation": {
+          "description": "Where gitmoot runs a review.",
+          "oneOf": [
+            {
+              "const": "local",
+              "description": "On this machine (`machine` names it).",
+              "type": "string"
+            },
+            {
+              "const": "remote",
+              "description": "In a remote sandbox (`sandbox` names its template, when known).",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "gitmoot has not answered yet.",
+              "type": "string"
+            }
+          ]
+        },
+        "TranscriptReviewStatus": {
+          "description": "Where a gitmoot review run stands, from `gitmoot run show`.",
+          "oneOf": [
+            {
+              "enum": [
+                "queued",
+                "running",
+                "approved",
+                "changes_requested",
+                "blocked",
+                "failed",
+                "cancelled"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "gitmoot has not answered yet, is not installed, or reports a state\nthis server does not know.",
+              "type": "string"
+            }
+          ]
         },
         "TranscriptStepStatus": {
           "enum": [

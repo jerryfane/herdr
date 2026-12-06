@@ -8,6 +8,7 @@
 
 pub(crate) mod agy;
 pub(crate) mod ask_form;
+mod gitmoot_reviews;
 mod history;
 mod index;
 mod normalize;
@@ -28,8 +29,8 @@ use base64::Engine as _;
 use crate::api::schema::{AskFormAnswer, PendingAsk};
 use crate::api::schema::{
     TopicSuggestionState, TranscriptEntry, TranscriptModel, TranscriptOriginUpdate,
-    TranscriptPlanItem, TranscriptRecap, TranscriptRelayDirection, TranscriptStepStatus,
-    TranscriptSubagent, TranscriptTurnStatus, TranscriptWorking,
+    TranscriptPlanItem, TranscriptRecap, TranscriptRelayDirection, TranscriptReview,
+    TranscriptStepStatus, TranscriptSubagent, TranscriptTurnStatus, TranscriptWorking,
 };
 use index::{read_line, Kind, SessionIndex};
 use normalize::{
@@ -80,6 +81,10 @@ pub(crate) struct PageRequest {
     /// Page this topic's own session file instead of the agent's; with
     /// `subagent`, that topic's subagent.
     pub(crate) topic: Option<String>,
+    /// Page this gitmoot review run's conversation (exported by gitmoot)
+    /// instead of the agent's; the run must be one the agent (or `topic`)
+    /// requested.
+    pub(crate) review: Option<String>,
     /// The pane's remembered brokered prompts, oldest first; their user turns
     /// are marked with their origin (`mine` or `other`). Ignored for subagent
     /// and topic pages.
@@ -159,6 +164,9 @@ pub(crate) struct Page {
     pub(crate) plan: Option<Vec<TranscriptPlanItem>>,
     pub(crate) recap: Option<TranscriptRecap>,
     pub(crate) subagents: Option<Vec<TranscriptSubagent>>,
+    /// The gitmoot reviews the agent requested (see [`gitmoot_reviews`]);
+    /// `None` when there are none, and on subagent and review pages.
+    pub(crate) reviews: Option<Vec<TranscriptReview>>,
     /// On an `after` page, the ids of the entries re-sent from before the
     /// cursor, in page order; `None` on newest and `before` pages.
     pub(crate) resent: Option<Vec<String>>,
@@ -181,6 +189,11 @@ pub(crate) enum TranscriptError {
     SubagentNotFound,
     /// The session records no topic with that id.
     TopicNotFound,
+    /// The session requested no gitmoot review with that run id.
+    ReviewNotFound,
+    /// gitmoot is not installed, or the review's conversation could not be
+    /// exported.
+    ReviewUnavailable(String),
 }
 
 impl TranscriptError {
@@ -191,6 +204,8 @@ impl TranscriptError {
             Self::InvalidRequest(_) => "invalid_request",
             Self::SubagentNotFound => "subagent_not_found",
             Self::TopicNotFound => "topic_not_found",
+            Self::ReviewNotFound => "review_not_found",
+            Self::ReviewUnavailable(_) => "review_unavailable",
         }
     }
 
@@ -203,6 +218,10 @@ impl TranscriptError {
             Self::InvalidRequest(message) => (*message).into(),
             Self::SubagentNotFound => "no subagent of this agent has that id".into(),
             Self::TopicNotFound => "no topic of this agent has that id".into(),
+            Self::ReviewNotFound => "this agent requested no gitmoot review with that id".into(),
+            Self::ReviewUnavailable(reason) => {
+                format!("the gitmoot review's conversation is unavailable: {reason}")
+            }
         }
     }
 }
@@ -306,7 +325,8 @@ fn topic_titles(session: &Path) -> Option<HashMap<String, String>> {
 }
 
 /// One page of `path`'s conversation, as the owner sees it, or of its topic
-/// `request.topic`'s, or of the subagent `request.subagent` of either.
+/// `request.topic`'s, or of the subagent `request.subagent` or the gitmoot
+/// review `request.review` of either.
 pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptError> {
     if request.before.is_some() && request.after.is_some() {
         return Err(TranscriptError::InvalidRequest(
@@ -323,6 +343,14 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
         }
         None => (path, request.brokered_prompts.as_slice()),
     };
+    if let Some(run_id) = request.review.as_deref() {
+        if request.subagent.is_some() {
+            return Err(TranscriptError::InvalidRequest(
+                "pass either subagent or review, not both",
+            ));
+        }
+        return gitmoot_reviews::review_page(path, run_id, request, limit);
+    }
     match request.subagent.as_deref() {
         Some(id) => {
             let child =
@@ -463,6 +491,7 @@ fn unwritten_page(path: &Path, request: &PageRequest) -> Result<Page, Transcript
         plan: None,
         recap: None,
         subagents: None,
+        reviews: None,
         resent: request.after.as_ref().map(|_| Vec::new()),
         origin_updates: Vec::new(),
         relay_entries: false,
@@ -1053,6 +1082,12 @@ impl View<'_> {
             plan: self.current_plan()?,
             recap: self.current_recap()?,
             subagents: self.current_subagents()?,
+            // A subagent's or a review's page lists no reviews of its own.
+            reviews: if request.subagent.is_none() && request.review.is_none() {
+                self.current_reviews()?
+            } else {
+                None
+            },
             resent,
             origin_updates: Vec::new(),
             relay_entries: !matches!(self.relays, Relays::None),
@@ -1182,6 +1217,7 @@ impl View<'_> {
                     | Kind::ToolResult
                     | Kind::TaskResult
                     | Kind::WaitResult
+                    | Kind::ReviewResult
                     | Kind::TodoResult
                     | Kind::Compaction
                     | Kind::ResetBoundary
@@ -1253,6 +1289,7 @@ impl View<'_> {
                                     | Kind::ToolResult
                                     | Kind::TaskResult
                                     | Kind::WaitResult
+                                    | Kind::ReviewResult
                                     | Kind::TodoResult
                                     | Kind::Compaction
                                     | Kind::ResetBoundary
@@ -1276,6 +1313,7 @@ impl View<'_> {
                 | Kind::ToolResult
                 | Kind::TaskResult
                 | Kind::WaitResult
+                | Kind::ReviewResult
                 | Kind::TodoResult
                 | Kind::Compaction
                 | Kind::ResetBoundary => return Ok(None),
@@ -1591,6 +1629,7 @@ impl View<'_> {
                 Kind::ToolResult
                 | Kind::TaskResult
                 | Kind::WaitResult
+                | Kind::ReviewResult
                 | Kind::ResetBoundary
                 | Kind::SessionExit
                 | Kind::Hidden

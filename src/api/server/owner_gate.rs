@@ -165,6 +165,7 @@ const CHAT_CAPABILITIES: &[&str] = &[
     "prompt_log",
     "transcript_owner_origin",
     "transcript_origin_updates",
+    "agent_transcript_review",
 ];
 const TERMINAL_CAPABILITIES: &[&str] = &[
     "pane_input_stream",
