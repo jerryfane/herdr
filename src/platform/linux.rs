@@ -250,8 +250,10 @@ fn copy_config_xattrs(source: RawFd, destination: RawFd) -> std::io::Result<()> 
 
 pub fn raise_server_nofile_limit() {}
 
-/// Keeps the server resident when `HERDR_LOCK_MEMORY=1`: on a host under memory pressure
-/// every client request otherwise waits on the server's pages coming back from swap.
+/// Keeps the server resident when `[server] lock_memory = true` or `HERDR_LOCK_MEMORY=1`: on a
+/// host under memory pressure every client request otherwise waits on the server's pages coming
+/// back from swap. The config key lets a live update turn the lock on: the handed-off server
+/// inherits its predecessor's environment but reads the config itself.
 ///
 /// `MCL_ONFAULT` locks pages only as they are touched, so thread stacks and allocator
 /// reservations are not faulted in whole. The lock needs `RLIMIT_MEMLOCK` unlimited (for a
@@ -260,8 +262,10 @@ pub fn raise_server_nofile_limit() {}
 /// enough to go by: `CapEff` also lists capabilities a user namespace grants, which the
 /// kernel does not honour for this limit. Locks are not inherited by pane children (fork)
 /// and are dropped on exec.
-pub fn lock_server_memory() {
-    if std::env::var_os("HERDR_LOCK_MEMORY").as_deref() != Some(std::ffi::OsStr::new("1")) {
+pub fn lock_server_memory(configured: bool) {
+    if !configured
+        && std::env::var_os("HERDR_LOCK_MEMORY").as_deref() != Some(std::ffi::OsStr::new("1"))
+    {
         return;
     }
     let mut limit = libc::rlimit {
@@ -269,12 +273,17 @@ pub fn lock_server_memory() {
         rlim_max: 0,
     };
     // SAFETY: `limit` is a valid, writable rlimit.
-    let unlimited = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) } == 0
-        && limit.rlim_cur == libc::RLIM_INFINITY;
-    if !unlimited {
+    if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) } != 0 {
+        tracing::warn!(
+            err = %std::io::Error::last_os_error(),
+            "could not read RLIMIT_MEMLOCK; server memory not locked"
+        );
+        return;
+    }
+    if limit.rlim_cur != libc::RLIM_INFINITY {
         tracing::warn!(
             limit = limit.rlim_cur,
-            "HERDR_LOCK_MEMORY is set but RLIMIT_MEMLOCK is not unlimited; server memory not locked"
+            "memory lock requested but RLIMIT_MEMLOCK is not unlimited; server memory not locked"
         );
         return;
     }

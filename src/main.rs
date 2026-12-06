@@ -241,6 +241,9 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # allow_unelevated_clients = false
 # headless_cols = 120
 # headless_rows = 40
+# Linux only: keep the server's memory out of swap. Needs an unlimited memlock limit
+# (LimitMEMLOCK=infinity for a systemd service). Applies at server start and update handoff.
+# lock_memory = false
 
 # [worktrees]
 # directory = "~/.herdr/worktrees"
