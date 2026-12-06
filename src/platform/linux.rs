@@ -250,6 +250,55 @@ fn copy_config_xattrs(source: RawFd, destination: RawFd) -> std::io::Result<()> 
 
 pub fn raise_server_nofile_limit() {}
 
+/// Keeps the server resident when `HERDR_LOCK_MEMORY=1`: on a host under memory pressure
+/// every client request otherwise waits on the server's pages coming back from swap.
+///
+/// `MCL_ONFAULT` locks pages only as they are touched, so thread stacks and allocator
+/// reservations are not faulted in whole. The lock is skipped unless the process may lock
+/// without bound (`RLIMIT_MEMLOCK` unlimited, or `CAP_IPC_LOCK`): under a finite limit
+/// `MCL_FUTURE` would make later allocations fail instead. Locks are not inherited by
+/// pane children (fork) and are dropped on exec.
+pub fn lock_server_memory() {
+    if std::env::var_os("HERDR_LOCK_MEMORY").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid, writable rlimit.
+    let unlimited = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) } == 0
+        && limit.rlim_cur == libc::RLIM_INFINITY;
+    if !unlimited && !has_effective_capability(CAP_IPC_LOCK) {
+        tracing::warn!(
+            limit = limit.rlim_cur,
+            "HERDR_LOCK_MEMORY is set but memory locking is limited; server memory not locked"
+        );
+        return;
+    }
+    // SAFETY: mlockall only changes this process's paging policy.
+    if unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE | libc::MCL_ONFAULT) } == 0 {
+        tracing::info!("server memory locked against swap");
+    } else {
+        tracing::warn!(err = %std::io::Error::last_os_error(), "failed to lock server memory");
+    }
+}
+
+/// `CAP_IPC_LOCK` in `linux/capability.h`.
+const CAP_IPC_LOCK: u32 = 14;
+
+/// Whether `capability` is in this process's effective set (`CapEff` in `/proc/self/status`).
+fn has_effective_capability(capability: u32) -> bool {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return false;
+    };
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapEff:"))
+        .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+        .is_some_and(|mask| mask & (1u64 << capability) != 0)
+}
+
 pub(crate) fn should_draw_host_cursor_by_default() -> bool {
     running_inside_wsl()
 }

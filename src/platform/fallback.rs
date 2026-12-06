@@ -136,6 +136,9 @@ fn shell_quote(value: &str) -> String {
 /// Unsupported platform stub.
 pub fn raise_server_nofile_limit() {}
 
+/// Unsupported platform stub.
+pub fn lock_server_memory() {}
+
 pub(crate) fn should_draw_host_cursor_by_default() -> bool {
     false
 }

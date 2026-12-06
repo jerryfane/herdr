@@ -22,6 +22,7 @@ pub fn run_server() -> io::Result<()> {
         }
     }
     crate::platform::raise_server_nofile_limit();
+    crate::platform::lock_server_memory();
 
     if handoff_import {
         let socket_path = args

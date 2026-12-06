@@ -399,6 +399,9 @@ pub fn raise_server_nofile_limit() {
     }
 }
 
+/// Memory locking is a Linux server option (`MCL_ONFAULT`).
+pub fn lock_server_memory() {}
+
 fn raise_nofile_limit(
     target: libc::rlim_t,
 ) -> std::io::Result<Option<(libc::rlim_t, libc::rlim_t)>> {
