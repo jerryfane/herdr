@@ -862,6 +862,10 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
     if request.topic.is_some() {
         return Err(TranscriptError::TopicNotFound);
     }
+    // gitmoot reviews are only read from omp sessions.
+    if request.review.is_some() {
+        return Err(TranscriptError::ReviewNotFound);
+    }
 
     let limit = request.limit.unwrap_or(DEFAULT_TURNS).clamp(1, MAX_TURNS) as usize;
     if let Some(sub_id) = request.subagent.as_deref() {
@@ -983,6 +987,7 @@ fn empty_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptErro
         plan: None,
         recap: None,
         subagents: None,
+        reviews: None,
         resent: request.after.as_ref().map(|_| Vec::new()),
         origin_updates: Vec::new(),
         relay_entries: false,
@@ -1554,6 +1559,7 @@ fn page_steps_with_db(
         plan: current_plan(steps),
         recap: None,
         subagents: current_subagents(session_id, steps, db_path),
+        reviews: None,
         resent,
         origin_updates: Vec::new(),
         relay_entries: false,

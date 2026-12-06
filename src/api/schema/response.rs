@@ -22,7 +22,7 @@ use super::tabs::TabInfo;
 use super::topics::{AgentTopicInfo, AgentTopicSendMode, AgentTopicSuggestionInfo};
 use super::transcript::{
     AskFormAnswer, PendingAsk, TranscriptEntry, TranscriptModel, TranscriptOriginUpdate,
-    TranscriptPlanItem, TranscriptRecap, TranscriptSubagent, TranscriptWorking,
+    TranscriptPlanItem, TranscriptRecap, TranscriptReview, TranscriptSubagent, TranscriptWorking,
 };
 use super::update::{
     UpdateAttempt, UpdateLatestBuild, UpdateMode, UpdateModeReason, UpdateRunningBuild,
@@ -266,6 +266,12 @@ pub enum ResponseResult {
         /// newest first, at most 20.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subagents: Option<Vec<TranscriptSubagent>>,
+        /// The gitmoot reviews the agent requested since the newest `/clear`:
+        /// every unfinished one, then those finished that were requested in
+        /// the newest turn; newest first, at most 10. Omitted when there are
+        /// none (and on `subagent` and `review` pages).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reviews: Option<Vec<TranscriptReview>>,
         /// On an `after` page: the ids of the entries re-sent from before the
         /// cursor (changed steps, plans and replies), in page order. Every
         /// other entry was appended since. Absent on newest and `before` pages.

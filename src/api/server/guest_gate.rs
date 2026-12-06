@@ -465,8 +465,9 @@ fn project_history(result: ResponseResult) -> Option<serde_json::Value> {
 }
 
 /// The granted agent's conversation without the owner's private parts: no
-/// notes (the owner's fleet traffic), no step details (commands and paths) and
-/// no subagent assignments. A pending ask keeps its `answerable` and
+/// notes (the owner's fleet traffic), no step details (commands and paths), no
+/// subagent assignments and no review verdicts or review conversations. A
+/// pending ask keeps its `answerable` and
 /// `dismissable`: the guest answers or dismisses it as the owner would (the
 /// gate serves only the granted agent's transcript, the one agent where it
 /// may call `agent.answer*` and `agent.dismiss_ask`).
@@ -484,6 +485,7 @@ fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
         plan,
         recap: _,
         subagents,
+        reviews,
         resent,
         origin_updates,
         relay_entries,
@@ -566,6 +568,14 @@ fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
         }
         subagents
     });
+    // A review's verdict and its conversation are the owner's.
+    let reviews = reviews.map(|mut reviews| {
+        for review in &mut reviews {
+            review.summary = None;
+            review.has_transcript = false;
+        }
+        reviews
+    });
     let mut projected = serde_json::json!({
         "type": "agent_transcript",
         "agent": agent,
@@ -583,6 +593,9 @@ fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
     });
     if let Some(subagents) = subagents {
         projected["subagents"] = serde_json::to_value(subagents).ok()?;
+    }
+    if let Some(reviews) = reviews {
+        projected["reviews"] = serde_json::to_value(reviews).ok()?;
     }
     if let Some(resent) = resent {
         projected["resent"] = serde_json::to_value(resent).ok()?;
@@ -907,10 +920,13 @@ fn serve_request(
         }
         Method::AgentTranscript(params) => {
             let state = grant_state(guest, api_tx);
-            // A subagent's conversation is the owner's (`project_transcript`
-            // would have to strip every part of it), so asking for one is
-            // refused like any target outside the grant.
-            if params.subagent.is_some() || !names_grant(&params.target, guest, state.pane_id()) {
+            // A subagent's or a review's conversation is the owner's
+            // (`project_transcript` would have to strip every part of it), so
+            // asking for one is refused like any target outside the grant.
+            if params.subagent.is_some()
+                || params.review.is_some()
+                || !names_grant(&params.target, guest, state.pane_id())
+            {
                 return forbidden(stream);
             }
             let GrantState::Live(agent) = state else {
@@ -3396,6 +3412,7 @@ pub(super) mod tests {
             plan: None,
             recap: None,
             subagents: None,
+            reviews: None,
             resent: Some(vec!["sg_1".into()]),
             origin_updates: Vec::new(),
             relay_entries: true,
@@ -3434,12 +3451,63 @@ pub(super) mod tests {
             plan: None,
             recap: None,
             subagents: None,
+            reviews: None,
             resent: None,
             origin_updates: Vec::new(),
             relay_entries: true,
         })
         .unwrap();
         assert_eq!(projected["entries"], json!([to_topic]));
+    }
+
+    #[test]
+    fn a_guest_sees_reviews_without_verdicts_or_conversations() {
+        use crate::api::schema::{
+            TranscriptReview, TranscriptReviewLocation, TranscriptReviewStatus,
+        };
+        let review = TranscriptReview {
+            run_id: "run-1".into(),
+            repo: Some("o/r".into()),
+            pull_request: Some(7),
+            head_sha: Some("abc".into()),
+            reviewer: Some("rev".into()),
+            model: Some("m".into()),
+            status: TranscriptReviewStatus::ChangesRequested,
+            location: TranscriptReviewLocation::Remote,
+            machine: None,
+            sandbox: Some("tpl".into()),
+            requested_ms: 1,
+            finished_ms: Some(2),
+            summary: Some("private-verdict-text".into()),
+            findings: Some(3),
+            has_transcript: true,
+        };
+        let projected = project_transcript(ResponseResult::AgentTranscript {
+            agent: "a".into(),
+            pane_id: "p".into(),
+            session_id: "s".into(),
+            entries: Vec::new(),
+            before: None,
+            after: "cursor".into(),
+            pending_ask: None,
+            working: None,
+            model: None,
+            plan: None,
+            recap: None,
+            subagents: None,
+            reviews: Some(vec![review]),
+            resent: None,
+            origin_updates: Vec::new(),
+            relay_entries: false,
+        })
+        .unwrap();
+        let review = &projected["reviews"][0];
+        assert_eq!(review["run_id"], "run-1", "{projected}");
+        assert_eq!(review["status"], "changes_requested");
+        assert_eq!(review["findings"], 3);
+        assert!(review["summary"].is_null());
+        assert_eq!(review["has_transcript"], false);
+        assert!(!projected.to_string().contains("private-verdict-text"));
     }
 
     /// Open the granted stream and read up to its `stream_started` ack.
@@ -3963,6 +4031,7 @@ pub(super) mod tests {
                     max_bytes: None,
                     held_from: None,
                     subagent: None,
+                    review: None,
                     topic: None,
                     relay_entries: false,
                     guest: false,
@@ -4061,6 +4130,7 @@ pub(super) mod tests {
             plan: None,
             recap: None,
             subagents: None,
+            reviews: None,
             resent,
             origin_updates: Vec::new(),
             relay_entries: false,
@@ -4110,6 +4180,7 @@ pub(super) mod tests {
             plan: None,
             recap: None,
             subagents: None,
+            reviews: None,
             resent: None,
             origin_updates: vec![
                 TranscriptOriginUpdate {
@@ -4278,6 +4349,11 @@ pub(super) mod tests {
             );
             assert_eq!(code(&lines), "guest_forbidden", "{subagent} -> {lines:?}");
         }
+        let lines = harness.call(
+            &guest,
+            json!({"id": "t", "method": "agent.transcript", "params": {"target": "llm-opt", "review": "run-1"}}),
+        );
+        assert_eq!(code(&lines), "guest_forbidden", "review -> {lines:?}");
     }
 
     #[test]

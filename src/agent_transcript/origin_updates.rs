@@ -583,6 +583,7 @@ mod tests {
                 plan: None,
                 recap: None,
                 subagents: None,
+                reviews: None,
                 resent: None,
                 origin_updates: Vec::new(),
                 relay_entries: false,

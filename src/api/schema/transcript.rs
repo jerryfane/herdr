@@ -18,6 +18,11 @@ cli_params! {
         pub limit: Option<u32> => Field::new(None).input(bindings::transcript_limit()),
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub subagent: Option<String> => Field::new(None).input(bindings::transcript_subagent()),
+        /// Page this gitmoot review run's conversation instead of the agent's
+        /// (a `run_id` from the page's `reviews`). Owner only. Servers that
+        /// never list `reviews` never hand out an id to send here.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub review: Option<String> => Field::new(None).input(bindings::transcript_review()),
         /// Page this topic's own conversation instead of the agent's (an id
         /// from `agent.topics.list` or the agent's `topic_sessions`). With
         /// `subagent`, pages that topic's subagent. Honoured by servers that
@@ -145,6 +150,65 @@ pub struct TranscriptSubagent {
 pub struct TranscriptRecap {
     pub turn_id: String,
     pub text: String,
+}
+
+/// Where a gitmoot review run stands, from `gitmoot run show`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptReviewStatus {
+    Queued,
+    Running,
+    Approved,
+    ChangesRequested,
+    Blocked,
+    Failed,
+    Cancelled,
+    /// gitmoot has not answered yet, is not installed, or reports a state
+    /// this server does not know.
+    Unknown,
+}
+
+/// Where gitmoot runs a review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptReviewLocation {
+    /// On this machine (`machine` names it).
+    Local,
+    /// In a remote sandbox (`sandbox` names its template, when known).
+    Remote,
+    /// gitmoot has not answered yet.
+    Unknown,
+}
+
+/// A review the agent requested with `gitmoot review request`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TranscriptReview {
+    /// The gitmoot run id; `agent.transcript` with `review` set to it pages
+    /// the review's conversation.
+    pub run_id: String,
+    /// `owner/repo`.
+    pub repo: Option<String>,
+    pub pull_request: Option<u64>,
+    pub head_sha: Option<String>,
+    /// The gitmoot reviewer that runs it.
+    pub reviewer: Option<String>,
+    pub model: Option<String>,
+    pub status: TranscriptReviewStatus,
+    pub location: TranscriptReviewLocation,
+    /// `local` only: this host's name.
+    pub machine: Option<String>,
+    /// `remote` only: the sandbox template, when gitmoot records one.
+    pub sandbox: Option<String>,
+    /// When the agent requested the review.
+    pub requested_ms: u64,
+    /// When the run finished, once it has.
+    pub finished_ms: Option<u64>,
+    /// The verdict's summary; owner only.
+    pub summary: Option<String>,
+    /// The verdict's findings count, once finished.
+    pub findings: Option<u32>,
+    /// gitmoot can export the run's conversation (`review` paging).
+    pub has_transcript: bool,
 }
 
 #[derive(
