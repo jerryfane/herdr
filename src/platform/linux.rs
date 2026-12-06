@@ -254,10 +254,12 @@ pub fn raise_server_nofile_limit() {}
 /// every client request otherwise waits on the server's pages coming back from swap.
 ///
 /// `MCL_ONFAULT` locks pages only as they are touched, so thread stacks and allocator
-/// reservations are not faulted in whole. The lock is skipped unless the process may lock
-/// without bound (`RLIMIT_MEMLOCK` unlimited, or `CAP_IPC_LOCK`): under a finite limit
-/// `MCL_FUTURE` would make later allocations fail instead. Locks are not inherited by
-/// pane children (fork) and are dropped on exec.
+/// reservations are not faulted in whole. The lock needs `RLIMIT_MEMLOCK` unlimited (for a
+/// systemd service, `LimitMEMLOCK=infinity`): under a finite limit `MCL_FUTURE` makes later
+/// stack and heap allocations fail once the locked total reaches it. A capability is not
+/// enough to go by: `CapEff` also lists capabilities a user namespace grants, which the
+/// kernel does not honour for this limit. Locks are not inherited by pane children (fork)
+/// and are dropped on exec.
 pub fn lock_server_memory() {
     if std::env::var_os("HERDR_LOCK_MEMORY").as_deref() != Some(std::ffi::OsStr::new("1")) {
         return;
@@ -269,10 +271,10 @@ pub fn lock_server_memory() {
     // SAFETY: `limit` is a valid, writable rlimit.
     let unlimited = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) } == 0
         && limit.rlim_cur == libc::RLIM_INFINITY;
-    if !unlimited && !has_effective_capability(CAP_IPC_LOCK) {
+    if !unlimited {
         tracing::warn!(
             limit = limit.rlim_cur,
-            "HERDR_LOCK_MEMORY is set but memory locking is limited; server memory not locked"
+            "HERDR_LOCK_MEMORY is set but RLIMIT_MEMLOCK is not unlimited; server memory not locked"
         );
         return;
     }
@@ -282,21 +284,6 @@ pub fn lock_server_memory() {
     } else {
         tracing::warn!(err = %std::io::Error::last_os_error(), "failed to lock server memory");
     }
-}
-
-/// `CAP_IPC_LOCK` in `linux/capability.h`.
-const CAP_IPC_LOCK: u32 = 14;
-
-/// Whether `capability` is in this process's effective set (`CapEff` in `/proc/self/status`).
-fn has_effective_capability(capability: u32) -> bool {
-    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
-        return false;
-    };
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("CapEff:"))
-        .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
-        .is_some_and(|mask| mask & (1u64 << capability) != 0)
 }
 
 pub(crate) fn should_draw_host_cursor_by_default() -> bool {
