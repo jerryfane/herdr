@@ -248,4 +248,9 @@ pub struct ServerCapabilities {
     /// instead, or not at all.
     #[serde(default)]
     pub transcript_origin_updates: bool,
+    /// `agent.transcript` honours `review` (pages a gitmoot review run's own
+    /// conversation). A server without it ignores the field and pages the
+    /// agent's own conversation, so clients must not send `review` to it.
+    #[serde(default)]
+    pub agent_transcript_review: bool,
 }

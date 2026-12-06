@@ -15,7 +15,7 @@
 //! paged like a subagent's.
 
 use std::collections::HashMap;
-use std::io::{self, Read as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -86,19 +86,25 @@ impl Runner for Cli {
             return Err(io::Error::other("gitmoot stdout was not captured"));
         };
         // Drained on its own thread so a large export never fills the pipe
-        // while this one waits for the exit.
-        let reader = match crate::thread_spawn::spawn_named("herdr-gitmoot-read", move || {
+        // while this one waits for the exit. The deadline bounds the drain
+        // too: a helper the child started can hold the pipe open after it
+        // exits.
+        let (sender, drained) = std::sync::mpsc::channel();
+        if let Err(error) = crate::thread_spawn::spawn_named("herdr-gitmoot-read", move || {
             let mut out = Vec::new();
-            stdout.read_to_end(&mut out).map(|_| out)
+            let _ = sender.send(stdout.read_to_end(&mut out).map(|_| out));
         }) {
-            Ok(reader) => reader,
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error);
-            }
-        };
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
         let deadline = Instant::now() + timeout;
+        let timed_out = || {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("gitmoot did not answer within {}s", timeout.as_secs()),
+            )
+        };
         let status = loop {
             if let Some(status) = child.try_wait()? {
                 break status;
@@ -106,16 +112,17 @@ impl Runner for Cli {
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("gitmoot did not answer within {}s", timeout.as_secs()),
-                ));
+                return Err(timed_out());
             }
             std::thread::sleep(Duration::from_millis(25));
         };
-        let out = reader
-            .join()
-            .map_err(|_| io::Error::other("the gitmoot output reader panicked"))??;
+        let out = match drained.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(out) => out?,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Err(timed_out()),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("the gitmoot output reader panicked"));
+            }
+        };
         if !status.success() {
             return Err(io::Error::other(format!("gitmoot exited with {status}")));
         }
@@ -270,7 +277,11 @@ struct ExportSlot {
     /// Messages the file holds.
     messages: usize,
     exported: Instant,
-    /// Exported after the run finished: the file is final.
+    /// The run had finished before this export began.
+    run_finished: bool,
+    /// The file is final: the run had finished and its export held messages.
+    /// An empty export is tried again, as gitmoot may not have written the
+    /// conversation yet.
     complete: bool,
     exporting: bool,
     used: Instant,
@@ -287,6 +298,9 @@ pub(super) struct Gitmoot {
     background: bool,
     runs: Mutex<HashMap<String, RunSlot>>,
     exports: Mutex<HashMap<String, ExportSlot>>,
+    /// One per run whose first export is running: a page that asks then
+    /// waits for it instead of starting another.
+    export_gates: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     swept: AtomicBool,
 }
 
@@ -321,6 +335,7 @@ impl Gitmoot {
             background,
             runs: Mutex::new(HashMap::new()),
             exports: Mutex::new(HashMap::new()),
+            export_gates: Mutex::new(HashMap::new()),
             swept: AtomicBool::new(false),
         }
     }
@@ -434,10 +449,7 @@ impl Gitmoot {
             }
         };
         match due {
-            None => {
-                self.export(id, finished)
-                    .map_err(TranscriptError::ReviewUnavailable)?;
-            }
+            None => self.first_export(id, finished, &path)?,
             Some(false) => {}
             Some(true) if !self.background => {
                 if let Err(error) = self.export(id, finished) {
@@ -461,8 +473,40 @@ impl Gitmoot {
         Ok(path)
     }
 
+    /// Exports run `id` for its first page. One export per run: a page that
+    /// asks while another page's export runs waits for it and reads its file.
+    fn first_export(&self, id: &str, finished: bool, path: &Path) -> Result<(), TranscriptError> {
+        let gate = Arc::clone(lock(&self.export_gates).entry(id.to_owned()).or_default());
+        let result = {
+            let _exporting = lock(&*gate);
+            if path.is_file() && lock(&self.exports).contains_key(id) {
+                Ok(())
+            } else {
+                self.export(id, finished)
+            }
+        };
+        // The last page out drops the gate (the map holds one reference, this
+        // page the other; a page that waits takes its own under this lock).
+        let mut gates = lock(&self.export_gates);
+        if gates
+            .get(id)
+            .is_some_and(|held| Arc::ptr_eq(held, &gate) && Arc::strong_count(held) == 2)
+        {
+            gates.remove(id);
+        }
+        result.map_err(TranscriptError::ReviewUnavailable)
+    }
+
+    /// Run `id` had finished when it was exported, and the export held no
+    /// conversation.
+    fn has_no_conversation(&self, id: &str) -> bool {
+        lock(&self.exports)
+            .get(id)
+            .is_some_and(|slot| slot.run_finished && slot.messages == 0)
+    }
+
     /// Exports run `id`'s conversation to its session file. `finished`: the
-    /// run had finished before the export began, so the file is final.
+    /// run had finished before the export began.
     fn export(&self, id: &str, finished: bool) -> Result<(), String> {
         let out = match self.runner.run(
             &["run", "transcript", id, "--export", "jsonl"],
@@ -497,7 +541,8 @@ impl Gitmoot {
             ExportSlot {
                 messages,
                 exported: now,
-                complete: finished,
+                run_finished: finished,
+                complete: finished && messages > 0,
                 exporting: false,
                 used: now,
             },
@@ -529,7 +574,11 @@ impl Gitmoot {
             std::process::id(),
             TEMP.fetch_add(1, Ordering::Relaxed)
         ));
-        if let Err(error) = std::fs::write(&temp, content) {
+        // Owner-only from creation: the conversation is the owner's, so no
+        // other account reads it, whatever the umask and the directory allow.
+        let written = crate::platform::create_private_file(&temp)
+            .and_then(|mut file| file.write_all(content.as_bytes()));
+        if let Err(error) = written {
             let _ = std::fs::remove_file(&temp);
             return Err(error);
         }
@@ -663,16 +712,23 @@ fn session_lines(run_id: &str, export: &[u8]) -> (String, usize) {
     (out, messages.len())
 }
 
-/// The run id in a `gitmoot review request`'s output: its `run: <id>` line.
-fn requested_run(output: &str) -> Option<String> {
-    output.lines().find_map(|line| {
-        let id = line
+/// The run ids in a `gitmoot review request`'s output: each `run: <id>`
+/// line, in order. One shell call can request several reviews.
+fn requested_runs(output: &str) -> Vec<String> {
+    let mut runs: Vec<String> = Vec::new();
+    for line in output.lines() {
+        let Some(id) = line
             .trim()
-            .strip_prefix("run: ")?
-            .split_whitespace()
-            .next()?;
-        is_run_id(id).then(|| id.to_owned())
-    })
+            .strip_prefix("run: ")
+            .and_then(|rest| rest.split_whitespace().next())
+        else {
+            continue;
+        };
+        if is_run_id(id) && !runs.iter().any(|run| run == id) {
+            runs.push(id.to_owned());
+        }
+    }
+    runs
 }
 
 /// What a `gitmoot review request` command line names, for a review gitmoot
@@ -733,7 +789,13 @@ struct Request {
 
 /// `request` as gitmoot's `answer` describes it, the command line filling in
 /// what gitmoot has not said.
-fn review(request: Request, answer: &Answer, host: Option<&str>) -> TranscriptReview {
+/// `no_conversation`: its export, taken after it finished, held none.
+fn review(
+    request: Request,
+    answer: &Answer,
+    host: Option<&str>,
+    no_conversation: bool,
+) -> TranscriptReview {
     let info = match answer {
         Answer::Run(info) => Some(info),
         Answer::Pending | Answer::Missing => None,
@@ -765,8 +827,10 @@ fn review(request: Request, answer: &Answer, host: Option<&str>) -> TranscriptRe
         finished_ms: finished.and_then(|info| info.updated_ms),
         summary: info.and_then(|info| info.summary.clone()),
         findings: finished.and_then(|info| info.findings),
-        // A queued run has not started a conversation yet.
-        has_transcript: info.is_some_and(|info| info.status != TranscriptReviewStatus::Queued),
+        // A queued run has not started a conversation yet, and a run that
+        // ended without one (cancelled while queued) has none to open.
+        has_transcript: !no_conversation
+            && info.is_some_and(|info| info.status != TranscriptReviewStatus::Queued),
     }
 }
 
@@ -783,20 +847,30 @@ impl View<'_> {
             let Some(line) = self.parse::<ResultLine>(record)? else {
                 continue;
             };
-            let Some(run_id) = requested_run(&normalize::content_text(&line.message.content))
-            else {
+            let runs = requested_runs(&normalize::content_text(&line.message.content));
+            if runs.is_empty() {
                 continue;
-            };
+            }
             let Some((command, requested_ms)) = self.request_call(position, record)? else {
                 continue;
             };
-            requests.retain(|request| request.run_id != run_id);
-            requests.push(Request {
-                run_id,
-                args: RequestArgs::parse(&command),
-                requested_ms,
-                position,
-            });
+            // The command line fills in what gitmoot has not said yet, but
+            // which of several requests it names is not known: with more
+            // than one run, each waits for its own `run show`.
+            let single = runs.len() == 1;
+            for run_id in runs {
+                requests.retain(|request| request.run_id != run_id);
+                requests.push(Request {
+                    run_id,
+                    args: if single {
+                        RequestArgs::parse(&command)
+                    } else {
+                        RequestArgs::default()
+                    },
+                    requested_ms,
+                    position,
+                });
+            }
         }
         Ok(requests)
     }
@@ -859,8 +933,10 @@ impl View<'_> {
             .filter_map(|request| {
                 let answer = gitmoot.answer(&request.run_id);
                 let in_newest_turn = newest_prompt.is_none_or(|prompt| request.position > prompt);
-                (!answer.finished() || in_newest_turn)
-                    .then(|| review(request, &answer, gitmoot.host.as_deref()))
+                (!answer.finished() || in_newest_turn).then(|| {
+                    let no_conversation = gitmoot.has_no_conversation(&request.run_id);
+                    review(request, &answer, gitmoot.host.as_deref(), no_conversation)
+                })
             })
             .collect();
         reviews.sort_by_key(|review| std::cmp::Reverse(review.requested_ms));
@@ -903,6 +979,11 @@ fn review_page_with(
         ));
     }
     let file = gitmoot.session_file(run_id, answer.finished())?;
+    if gitmoot.has_no_conversation(run_id) {
+        return Err(TranscriptError::ReviewUnavailable(
+            "this review ended without a conversation".to_owned(),
+        ));
+    }
     let mut page = with_index(&file, |view| view.page(request, limit, &[]))?;
     // The reviewer's own subagents and questions are not this agent's.
     page.subagents = None;
@@ -1240,6 +1321,95 @@ mod tests {
             50,
         );
         assert!(matches!(unknown, Err(TranscriptError::ReviewNotFound)));
+        let _ = std::fs::remove_dir_all(&gitmoot.dir);
+    }
+
+    /// One `message_end` line of a gitmoot export: a one-message conversation.
+    fn one_message_export() -> String {
+        let event = json!({"type": "message_end", "message": {"role": "assistant",
+            "content": [text("looks fine")], "stopReason": "stop",
+            "timestamp": 1_792_749_602_000_u64}});
+        json!({"kind": "raw", "text": event.to_string()}).to_string()
+    }
+
+    #[test]
+    fn one_call_requesting_two_reviews_lists_both() {
+        let mut session = Fixture::new("review-two");
+        session.user("review both");
+        bash(
+            &mut session,
+            "c1",
+            "gitmoot review request --repo o/r --pr 7 --head-sha aaa && \
+             gitmoot review request --repo o/r --pr 8 --head-sha bbb",
+            "run: run-a (queued)\nwatch: a\nrun: run-b (queued)\nwatch: b\n",
+        );
+        let (runner, _) = fake(&[("run-b", show("running", json!({})))], "");
+        let gitmoot = gitmoot(runner, "two");
+        let listed = reviews(&session, &gitmoot);
+        let mut listed_ids = ids(&listed);
+        listed_ids.sort_unstable();
+        assert_eq!(listed_ids, vec!["run-a", "run-b"]);
+        // Which request named which run is not known: neither takes the
+        // first command's pull request.
+        assert!(listed.iter().all(|review| review.pull_request.is_none()));
+        let second = review_page_with(
+            &gitmoot,
+            &session.path,
+            "run-b",
+            &PageRequest::default(),
+            50,
+        );
+        assert!(second.is_ok(), "{:?}", second.err());
+        let _ = std::fs::remove_dir_all(&gitmoot.dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_review_conversation_is_written_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mut session = Fixture::new("review-private");
+        session.user("review it");
+        request(&mut session, "c1", "run-a");
+        let (runner, _) = fake(
+            &[("run-a", show("succeeded", json!({})))],
+            &one_message_export(),
+        );
+        let gitmoot = gitmoot(runner, "private");
+        review_page_with(
+            &gitmoot,
+            &session.path,
+            "run-a",
+            &PageRequest::default(),
+            50,
+        )
+        .unwrap();
+        let mode = std::fs::metadata(gitmoot.export_path("run-a"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+        let _ = std::fs::remove_dir_all(&gitmoot.dir);
+    }
+
+    #[test]
+    fn a_finished_review_without_a_conversation_offers_none() {
+        let mut session = Fixture::new("review-empty");
+        session.user("review it");
+        request(&mut session, "c1", "run-a");
+        let (runner, _) = fake(&[("run-a", show("cancelled", json!({})))], "");
+        let gitmoot = gitmoot(runner, "empty");
+        let page = review_page_with(
+            &gitmoot,
+            &session.path,
+            "run-a",
+            &PageRequest::default(),
+            50,
+        );
+        assert!(matches!(page, Err(TranscriptError::ReviewUnavailable(_))));
+        assert!(!reviews(&session, &gitmoot)[0].has_transcript);
+        // Not final: a later export may still bring the conversation.
+        assert!(!lock(&gitmoot.exports)["run-a"].complete);
         let _ = std::fs::remove_dir_all(&gitmoot.dir);
     }
 }

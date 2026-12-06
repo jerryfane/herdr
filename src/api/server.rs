@@ -286,6 +286,8 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         prompt_log: true,
         transcript_owner_origin: true,
         transcript_origin_updates: true,
+        // Review pages are read from gitmoot exports on disk, on every platform.
+        agent_transcript_review: true,
     })
 }
 
@@ -2363,27 +2365,31 @@ fn maybe_route_to_peer(
         && !peer_target.agent_transcript_topic()
     {
         Some("agent_transcript_topic")
+    } else if matches!(&request.method, Method::AgentTranscript(params) if params.review.is_some())
+        && !peer_target.agent_transcript_review()
+    {
+        Some("agent_transcript_review")
     } else {
         None
     };
     if let Some(capability) = unsupported {
+        let (code, feature) = if capability == "agent_transcript_review" {
+            ("reviews_unsupported", "gitmoot review conversations")
+        } else {
+            ("topics_unsupported", "topics")
+        };
         let response = ErrorResponse {
             id: request_id.to_owned(),
             error: ErrorBody {
-                code: "topics_unsupported".into(),
+                code: code.into(),
                 message: format!(
-                    "machine {alias} has not advertised {capability}, so it cannot serve topics; update Herdr there"
+                    "machine {alias} has not advertised {capability}, so it cannot serve {feature}; update Herdr there"
                 ),
             },
         };
         let result = write_json_line_allow_disconnect(stream, &response);
         match &result {
-            Ok(()) => crate::logging::api_request_completed(
-                request_id,
-                method,
-                "topics_unsupported",
-                changes_ui,
-            ),
+            Ok(()) => crate::logging::api_request_completed(request_id, method, code, changes_ui),
             Err(err) => crate::logging::api_request_failed(request_id, method, &err.to_string()),
         }
         return Some(result);
@@ -4132,6 +4138,7 @@ mod tests {
                 prompt_log: false,
                 transcript_owner_origin: false,
                 transcript_origin_updates: false,
+                agent_transcript_review: false,
             }),
             None,
             None,

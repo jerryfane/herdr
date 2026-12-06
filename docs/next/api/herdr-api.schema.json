@@ -2503,7 +2503,7 @@
               "type": "boolean"
             },
             "review": {
-              "description": "Page this gitmoot review run's conversation instead of the agent's\n(a `run_id` from the page's `reviews`). Owner only. Servers that\nnever list `reviews` never hand out an id to send here.",
+              "description": "Page this gitmoot review run's conversation instead of the agent's\n(a `run_id` from the page's `reviews`). Owner only. Honoured by\nservers that advertise `capabilities.agent_transcript_review`; an\nolder one ignores it and pages the agent's own conversation, so\nnever send it to them.",
               "type": [
                 "string",
                 "null"
@@ -21536,6 +21536,11 @@
             "agent_transcript": {
               "default": false,
               "description": "Serves `agent.transcript`: an omp agent's conversation as chat entries.",
+              "type": "boolean"
+            },
+            "agent_transcript_review": {
+              "default": false,
+              "description": "`agent.transcript` honours `review` (pages a gitmoot review run's own\nconversation). A server without it ignores the field and pages the\nagent's own conversation, so clients must not send `review` to it.",
               "type": "boolean"
             },
             "agent_transcript_topic": {

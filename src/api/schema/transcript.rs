@@ -19,8 +19,10 @@ cli_params! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub subagent: Option<String> => Field::new(None).input(bindings::transcript_subagent()),
         /// Page this gitmoot review run's conversation instead of the agent's
-        /// (a `run_id` from the page's `reviews`). Owner only. Servers that
-        /// never list `reviews` never hand out an id to send here.
+        /// (a `run_id` from the page's `reviews`). Owner only. Honoured by
+        /// servers that advertise `capabilities.agent_transcript_review`; an
+        /// older one ignores it and pages the agent's own conversation, so
+        /// never send it to them.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub review: Option<String> => Field::new(None).input(bindings::transcript_review()),
         /// Page this topic's own conversation instead of the agent's (an id
