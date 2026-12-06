@@ -33,6 +33,12 @@
           "type": "integer",
           "default": "40",
           "description": "Virtual terminal height used for layout and newly created panes when no client is attached. Must be greater than zero."
+        },
+        {
+          "key": "server.lock_memory",
+          "type": "boolean",
+          "default": "false",
+          "description": "Linux only: lock the server's memory so it is never swapped out, keeping clients responsive on a host under memory pressure. Requires an unlimited memlock limit (for a systemd service, LimitMEMLOCK=infinity); otherwise the server logs a warning and runs unlocked. Applies at server startup and when an update hands off to the new server; config reload does not change it. The HERDR_LOCK_MEMORY=1 environment variable has the same effect."
         }
       ]
     },
