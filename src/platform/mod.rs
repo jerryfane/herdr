@@ -773,6 +773,10 @@ mod fallback;
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub use fallback::*;
 
+/// Memory locking (`HERDR_LOCK_MEMORY`) is a Linux server option.
+#[cfg(not(target_os = "linux"))]
+pub fn lock_server_memory() {}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn available_pane_shell_from_job(child_pid: u32, job: ForegroundJob) -> Option<String> {
     if job.process_group_id != child_pid

@@ -250,6 +250,42 @@ fn copy_config_xattrs(source: RawFd, destination: RawFd) -> std::io::Result<()> 
 
 pub fn raise_server_nofile_limit() {}
 
+/// Keeps the server resident when `HERDR_LOCK_MEMORY=1`: on a host under memory pressure
+/// every client request otherwise waits on the server's pages coming back from swap.
+///
+/// `MCL_ONFAULT` locks pages only as they are touched, so thread stacks and allocator
+/// reservations are not faulted in whole. The lock needs `RLIMIT_MEMLOCK` unlimited (for a
+/// systemd service, `LimitMEMLOCK=infinity`): under a finite limit `MCL_FUTURE` makes later
+/// stack and heap allocations fail once the locked total reaches it. A capability is not
+/// enough to go by: `CapEff` also lists capabilities a user namespace grants, which the
+/// kernel does not honour for this limit. Locks are not inherited by pane children (fork)
+/// and are dropped on exec.
+pub fn lock_server_memory() {
+    if std::env::var_os("HERDR_LOCK_MEMORY").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid, writable rlimit.
+    let unlimited = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) } == 0
+        && limit.rlim_cur == libc::RLIM_INFINITY;
+    if !unlimited {
+        tracing::warn!(
+            limit = limit.rlim_cur,
+            "HERDR_LOCK_MEMORY is set but RLIMIT_MEMLOCK is not unlimited; server memory not locked"
+        );
+        return;
+    }
+    // SAFETY: mlockall only changes this process's paging policy.
+    if unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE | libc::MCL_ONFAULT) } == 0 {
+        tracing::info!("server memory locked against swap");
+    } else {
+        tracing::warn!(err = %std::io::Error::last_os_error(), "failed to lock server memory");
+    }
+}
+
 pub(crate) fn should_draw_host_cursor_by_default() -> bool {
     running_inside_wsl()
 }
