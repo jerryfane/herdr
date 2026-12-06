@@ -462,6 +462,9 @@ impl PeerRoute {
                 self.state
                     .transcript_relay_entries
                     .store(false, Ordering::Release);
+                self.state
+                    .agent_transcript_review
+                    .store(false, Ordering::Release);
             }
             *current = Some(remote_boot_id.to_owned());
             restarted

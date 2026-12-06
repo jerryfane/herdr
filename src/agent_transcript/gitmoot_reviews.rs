@@ -15,11 +15,12 @@
 //! paged like a subagent's.
 
 use std::collections::HashMap;
+use std::hash::{Hash as _, Hasher as _};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::Deserialize;
@@ -49,6 +50,9 @@ const CACHED_RUNS: usize = 256;
 const MAX_FETCHES: usize = 4;
 /// Exported conversations kept on disk.
 const CACHED_EXPORTS: usize = 32;
+/// First exports of different runs at once at most; a page past them is
+/// told to try again rather than holding its request worker.
+const MAX_COLD_EXPORTS: usize = 2;
 /// Exported conversations a previous process left behind are removed once
 /// they are this old.
 const STALE_EXPORT: Duration = Duration::from_secs(24 * 60 * 60);
@@ -273,18 +277,45 @@ struct RunSlot {
     used: Instant,
 }
 
+/// What a run's last export found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Exported {
+    /// Its first export is still running.
+    Pending,
+    /// The session file holds `messages` messages; its content hashes to
+    /// `digest`.
+    Written { messages: usize, digest: u64 },
+    /// gitmoot could not export it; no file unless an earlier export wrote one.
+    Failed(String),
+}
+
 struct ExportSlot {
-    /// Messages the file holds.
-    messages: usize,
-    exported: Instant,
-    /// The run had finished before this export began.
+    exported: Exported,
+    /// The run had finished before the export that `exported` records began.
     run_finished: bool,
-    /// The file is final: the run had finished and its export held messages.
-    /// An empty export is tried again, as gitmoot may not have written the
-    /// conversation yet.
-    complete: bool,
+    /// When the last export ended.
+    at: Instant,
     exporting: bool,
     used: Instant,
+}
+
+impl ExportSlot {
+    /// Final: the run had finished and its export held the conversation. An
+    /// empty or failed export is tried again, as gitmoot may not have
+    /// written the conversation yet.
+    fn complete(&self) -> bool {
+        self.run_finished
+            && matches!(self.exported, Exported::Written { messages, .. } if messages > 0)
+    }
+
+    /// The run had finished, and its export held no conversation.
+    fn no_conversation(&self) -> bool {
+        self.run_finished
+            && matches!(
+                self.exported,
+                Exported::Written { messages: 0, .. } | Exported::Failed(_)
+            )
+    }
 }
 
 /// gitmoot, its answers and its exported conversations.
@@ -298,9 +329,8 @@ pub(super) struct Gitmoot {
     background: bool,
     runs: Mutex<HashMap<String, RunSlot>>,
     exports: Mutex<HashMap<String, ExportSlot>>,
-    /// One per run whose first export is running: a page that asks then
-    /// waits for it instead of starting another.
-    export_gates: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Signalled when an export ends, for the pages waiting on a first one.
+    export_done: Condvar,
     swept: AtomicBool,
 }
 
@@ -335,7 +365,7 @@ impl Gitmoot {
             background,
             runs: Mutex::new(HashMap::new()),
             exports: Mutex::new(HashMap::new()),
-            export_gates: Mutex::new(HashMap::new()),
+            export_done: Condvar::new(),
             swept: AtomicBool::new(false),
         }
     }
@@ -424,77 +454,109 @@ impl Gitmoot {
         self.dir.join(format!("{id}.jsonl"))
     }
 
-    /// The omp-shaped session file of run `id`'s conversation: exported now
-    /// when there is none yet, else the last export, exported again behind
-    /// the page when the run was still going and the export is due.
+    /// The omp-shaped session file of run `id`'s conversation. The first page
+    /// exports it; pages that ask meanwhile wait for that export and share
+    /// its outcome, a failure included. Later pages read the last export and
+    /// export again behind the page while the conversation can still change
+    /// (the run was going, or the last export failed or held nothing).
     fn session_file(
         self: &Arc<Self>,
         id: &str,
         finished: bool,
     ) -> Result<PathBuf, TranscriptError> {
         let path = self.export_path(id);
-        let now = Instant::now();
-        let due = {
-            let mut exports = lock(&self.exports);
-            match exports.get_mut(id) {
-                Some(slot) if path.is_file() => {
-                    slot.used = now;
-                    let due = !slot.complete
-                        && !slot.exporting
-                        && now.duration_since(slot.exported) >= TRANSCRIPT_REFRESH;
-                    slot.exporting |= due;
-                    Some(due)
-                }
-                _ => None,
-            }
+        let mut exports = lock(&self.exports);
+        let cold = match exports.get(id) {
+            None => true,
+            // Its file was removed underneath (a sweep, a person): start over.
+            Some(slot) => matches!(slot.exported, Exported::Written { .. }) && !path.is_file(),
         };
-        match due {
-            None => self.first_export(id, finished, &path)?,
-            Some(false) => {}
-            Some(true) if !self.background => {
-                if let Err(error) = self.export(id, finished) {
-                    tracing::debug!(run = id, %error, "gitmoot review: export failed");
-                }
+        if cold {
+            let loading = exports
+                .values()
+                .filter(|slot| slot.exported == Exported::Pending)
+                .count();
+            if loading >= MAX_COLD_EXPORTS {
+                return Err(TranscriptError::ReviewUnavailable(
+                    "other review conversations are loading; try again shortly".to_owned(),
+                ));
             }
-            Some(true) => {
-                let this = Arc::clone(self);
-                let run = id.to_owned();
-                let spawned = crate::thread_spawn::spawn_named("herdr-gitmoot-export", move || {
-                    if let Err(error) = this.export(&run, finished) {
-                        tracing::debug!(run, %error, "gitmoot review: export failed");
-                    }
-                });
-                if let Err(error) = spawned {
-                    tracing::debug!(%error, "gitmoot review: could not start the exporter");
-                    self.end_export(id);
-                }
-            }
+            let now = Instant::now();
+            exports.insert(
+                id.to_owned(),
+                ExportSlot {
+                    exported: Exported::Pending,
+                    run_finished: finished,
+                    at: now,
+                    exporting: true,
+                    used: now,
+                },
+            );
+            drop(exports);
+            self.export(id, finished);
+            exports = lock(&self.exports);
+        } else {
+            // Another page's first export: wait for its outcome.
+            exports = self
+                .export_done
+                .wait_timeout_while(
+                    exports,
+                    EXPORT_TIMEOUT + Duration::from_secs(5),
+                    |exports| {
+                        exports
+                            .get(id)
+                            .is_some_and(|slot| slot.exported == Exported::Pending)
+                    },
+                )
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
         }
-        Ok(path)
+        let now = Instant::now();
+        let Some(slot) = exports.get_mut(id) else {
+            return Err(TranscriptError::ReviewUnavailable(
+                "the review's conversation was dropped; try again".to_owned(),
+            ));
+        };
+        slot.used = now;
+        let outcome = match &slot.exported {
+            Exported::Pending => Err("the review's conversation is still loading".to_owned()),
+            Exported::Failed(error) => Err(error.clone()),
+            Exported::Written { .. } if slot.no_conversation() => {
+                Err("this review ended without a conversation".to_owned())
+            }
+            Exported::Written { .. } => Ok(path),
+        };
+        let due = !cold
+            && !slot.complete()
+            && !slot.exporting
+            && now.duration_since(slot.at) >= TRANSCRIPT_REFRESH;
+        slot.exporting |= due;
+        drop(exports);
+        if due {
+            self.refresh_export(id, finished);
+        }
+        outcome.map_err(TranscriptError::ReviewUnavailable)
     }
 
-    /// Exports run `id` for its first page. One export per run: a page that
-    /// asks while another page's export runs waits for it and reads its file.
-    fn first_export(&self, id: &str, finished: bool, path: &Path) -> Result<(), TranscriptError> {
-        let gate = Arc::clone(lock(&self.export_gates).entry(id.to_owned()).or_default());
-        let result = {
-            let _exporting = lock(&*gate);
-            if path.is_file() && lock(&self.exports).contains_key(id) {
-                Ok(())
-            } else {
-                self.export(id, finished)
-            }
-        };
-        // The last page out drops the gate (the map holds one reference, this
-        // page the other; a page that waits takes its own under this lock).
-        let mut gates = lock(&self.export_gates);
-        if gates
-            .get(id)
-            .is_some_and(|held| Arc::ptr_eq(held, &gate) && Arc::strong_count(held) == 2)
-        {
-            gates.remove(id);
+    /// Exports run `id` again: behind the page, or in line when refreshes
+    /// run before the page reads.
+    fn refresh_export(self: &Arc<Self>, id: &str, finished: bool) {
+        if !self.background {
+            self.export(id, finished);
+            return;
         }
-        result.map_err(TranscriptError::ReviewUnavailable)
+        let this = Arc::clone(self);
+        let run = id.to_owned();
+        let spawned = crate::thread_spawn::spawn_named("herdr-gitmoot-export", move || {
+            this.export(&run, finished);
+        });
+        if let Err(error) = spawned {
+            tracing::debug!(%error, "gitmoot review: could not start the exporter");
+            if let Some(slot) = lock(&self.exports).get_mut(id) {
+                slot.exporting = false;
+                slot.at = Instant::now();
+            }
+        }
     }
 
     /// Run `id` had finished when it was exported, and the export held no
@@ -502,65 +564,73 @@ impl Gitmoot {
     fn has_no_conversation(&self, id: &str) -> bool {
         lock(&self.exports)
             .get(id)
-            .is_some_and(|slot| slot.run_finished && slot.messages == 0)
+            .is_some_and(ExportSlot::no_conversation)
     }
 
-    /// Exports run `id`'s conversation to its session file. `finished`: the
-    /// run had finished before the export began.
-    fn export(&self, id: &str, finished: bool) -> Result<(), String> {
-        let out = match self.runner.run(
+    /// Exports run `id`'s conversation to its session file and records what
+    /// it found. `finished`: the run had finished before the export began. A
+    /// failed export keeps the file an earlier one wrote.
+    fn export(&self, id: &str, finished: bool) {
+        let exported = match self.runner.run(
             &["run", "transcript", id, "--export", "jsonl"],
             EXPORT_TIMEOUT,
         ) {
-            Ok(out) => out,
-            Err(error) => {
-                self.end_export(id);
-                return Err(if error.kind() == io::ErrorKind::NotFound {
-                    "gitmoot is not installed".to_owned()
-                } else {
-                    error.to_string()
-                });
+            Ok(out) => self.write_session(id, &out),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Exported::Failed("gitmoot is not installed".to_owned())
             }
+            Err(error) => Exported::Failed(error.to_string()),
         };
-        let (content, messages) = session_lines(id, &out);
-        let path = self.export_path(id);
-        let unchanged = path.is_file()
-            && lock(&self.exports)
-                .get(id)
-                .is_some_and(|slot| slot.messages == messages);
-        if !unchanged {
-            if let Err(error) = self.write_export(&path, &content) {
-                self.end_export(id);
-                return Err(format!("could not write {}: {error}", path.display()));
-            }
+        if let Exported::Failed(error) = &exported {
+            tracing::debug!(run = id, %error, "gitmoot review: export failed");
         }
         let now = Instant::now();
         let mut exports = lock(&self.exports);
-        exports.insert(
-            id.to_owned(),
-            ExportSlot {
-                messages,
-                exported: now,
-                run_finished: finished,
-                complete: finished && messages > 0,
-                exporting: false,
-                used: now,
-            },
-        );
+        let slot = exports.entry(id.to_owned()).or_insert(ExportSlot {
+            exported: Exported::Pending,
+            run_finished: finished,
+            at: now,
+            exporting: false,
+            used: now,
+        });
+        let keeps_file = matches!(exported, Exported::Failed(_))
+            && matches!(slot.exported, Exported::Written { .. });
+        if !keeps_file {
+            slot.exported = exported;
+            slot.run_finished = finished;
+        }
+        slot.exporting = false;
+        slot.at = now;
         for evicted in evict(&mut exports, CACHED_EXPORTS, id, |slot| {
             (!slot.exporting).then_some(slot.used)
         }) {
             let _ = std::fs::remove_file(self.export_path(&evicted));
         }
-        Ok(())
+        drop(exports);
+        self.export_done.notify_all();
     }
 
-    /// Ends an export that wrote nothing; the next page tries again once due.
-    fn end_export(&self, id: &str) {
-        if let Some(slot) = lock(&self.exports).get_mut(id) {
-            slot.exporting = false;
-            slot.exported = Instant::now();
+    /// Writes run `id`'s session file from export `out`, unless the file
+    /// already holds exactly that conversation.
+    fn write_session(&self, id: &str, out: &[u8]) -> Exported {
+        let (content, messages) = session_lines(id, out);
+        let mut hasher = std::hash::DefaultHasher::new();
+        content.hash(&mut hasher);
+        let written = Exported::Written {
+            messages,
+            digest: hasher.finish(),
+        };
+        let path = self.export_path(id);
+        let unchanged = path.is_file()
+            && lock(&self.exports)
+                .get(id)
+                .is_some_and(|slot| slot.exported == written);
+        if !unchanged {
+            if let Err(error) = self.write_export(&path, &content) {
+                return Exported::Failed(format!("could not write {}: {error}", path.display()));
+            }
         }
+        written
     }
 
     fn write_export(&self, path: &Path, content: &str) -> io::Result<()> {
@@ -979,11 +1049,6 @@ fn review_page_with(
         ));
     }
     let file = gitmoot.session_file(run_id, answer.finished())?;
-    if gitmoot.has_no_conversation(run_id) {
-        return Err(TranscriptError::ReviewUnavailable(
-            "this review ended without a conversation".to_owned(),
-        ));
-    }
     let mut page = with_index(&file, |view| view.page(request, limit, &[]))?;
     // The reviewer's own subagents and questions are not this agent's.
     page.subagents = None;
@@ -1409,7 +1474,83 @@ mod tests {
         assert!(matches!(page, Err(TranscriptError::ReviewUnavailable(_))));
         assert!(!reviews(&session, &gitmoot)[0].has_transcript);
         // Not final: a later export may still bring the conversation.
-        assert!(!lock(&gitmoot.exports)["run-a"].complete);
+        assert!(!lock(&gitmoot.exports)["run-a"].complete());
+        let _ = std::fs::remove_dir_all(&gitmoot.dir);
+    }
+
+    /// gitmoot answering `run show` with `show` and each export with the next
+    /// of `exports` (the last one again once they run out).
+    struct Scripted {
+        show: Value,
+        exports: Mutex<Vec<Result<String, io::ErrorKind>>>,
+    }
+
+    impl Runner for Scripted {
+        fn run(&self, args: &[&str], _timeout: Duration) -> io::Result<Vec<u8>> {
+            match args {
+                ["run", "show", _, "--json"] => Ok(self.show.to_string().into_bytes()),
+                ["run", "transcript", _, "--export", "jsonl"] => {
+                    let mut exports = lock(&self.exports);
+                    let next = if exports.len() > 1 {
+                        exports.remove(0)
+                    } else {
+                        exports[0].clone()
+                    };
+                    next.map(String::into_bytes).map_err(io::Error::from)
+                }
+                _ => Err(io::Error::other("unexpected call")),
+            }
+        }
+    }
+
+    fn scripted(state: &str, exports: Vec<Result<String, io::ErrorKind>>) -> Box<dyn Runner> {
+        Box::new(Scripted {
+            show: show(state, json!({})),
+            exports: Mutex::new(exports),
+        })
+    }
+
+    #[test]
+    fn a_cancelled_review_whose_export_fails_offers_no_conversation() {
+        let mut session = Fixture::new("review-failed");
+        session.user("review it");
+        request(&mut session, "c1", "run-a");
+        let gitmoot = gitmoot(
+            scripted("cancelled", vec![Err(io::ErrorKind::Other)]),
+            "failed",
+        );
+        let page = review_page_with(
+            &gitmoot,
+            &session.path,
+            "run-a",
+            &PageRequest::default(),
+            50,
+        );
+        assert!(matches!(page, Err(TranscriptError::ReviewUnavailable(_))));
+        assert!(!reviews(&session, &gitmoot)[0].has_transcript);
+        let _ = std::fs::remove_dir_all(&gitmoot.dir);
+    }
+
+    #[test]
+    fn a_re_export_with_as_many_messages_replaces_the_old_conversation() {
+        let message = |words: &str| {
+            let event = json!({"type": "message_end", "message": {"role": "assistant",
+                "content": [text(words)], "stopReason": "stop",
+                "timestamp": 1_792_749_602_000_u64}});
+            json!({"kind": "raw", "text": event.to_string()}).to_string()
+        };
+        let gitmoot = gitmoot(
+            scripted(
+                "succeeded",
+                vec![Ok(message("draft verdict")), Ok(message("final verdict"))],
+            ),
+            "same-count",
+        );
+        gitmoot.export("run-a", false);
+        gitmoot.export("run-a", true);
+        let file = std::fs::read_to_string(gitmoot.export_path("run-a")).unwrap();
+        assert!(file.contains("final verdict"), "{file}");
+        assert!(lock(&gitmoot.exports)["run-a"].complete());
         let _ = std::fs::remove_dir_all(&gitmoot.dir);
     }
 }

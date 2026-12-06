@@ -1026,8 +1026,9 @@ fn agent_transcript(params: AgentTranscriptParams) -> std::io::Result<i32> {
 type CapabilityCheck = fn(&crate::api::schema::ServerCapabilities) -> bool;
 
 /// Send `agent.transcript`. With `topic`, only to a server that advertises
-/// `agent_transcript_topic`: an older one ignores `topic` and would answer
-/// with the agent's main conversation as if it were the topic's.
+/// `agent_transcript_topic`, and with `review` only to one that advertises
+/// `agent_transcript_review`: an older one ignores either and would answer
+/// with the agent's main conversation as if it were the topic's or review's.
 fn transcript_request(
     params: AgentTranscriptParams,
     send: impl FnOnce(&Request) -> std::io::Result<serde_json::Value>,
@@ -1036,25 +1037,43 @@ fn transcript_request(
         CapabilityCheck,
     ) -> std::io::Result<Option<serde_json::Value>>,
 ) -> std::io::Result<serde_json::Value> {
-    let wants_topic = params.topic.is_some();
+    let needs: Option<(CapabilityCheck, &str, &str)> =
+        match (params.topic.is_some(), params.review.is_some()) {
+            (false, false) => None,
+            (true, false) => Some((
+                |capabilities| capabilities.agent_transcript_topic,
+                "topics_unsupported",
+                "--topic",
+            )),
+            (false, true) => Some((
+                |capabilities| capabilities.agent_transcript_review,
+                "reviews_unsupported",
+                "--review",
+            )),
+            (true, true) => Some((
+                |capabilities| {
+                    capabilities.agent_transcript_topic && capabilities.agent_transcript_review
+                },
+                "reviews_unsupported",
+                "--topic with --review",
+            )),
+        };
     let request = Request {
         id: "cli:agent:transcript".into(),
         method: Method::AgentTranscript(params),
     };
-    if !wants_topic {
+    let Some((supported, code, flag)) = needs else {
         return send(&request);
-    }
-    if let Some(response) =
-        send_if_supported(&request, |capabilities| capabilities.agent_transcript_topic)?
-    {
+    };
+    if let Some(response) = send_if_supported(&request, supported)? {
         return Ok(response);
     }
     serde_json::to_value(ErrorResponse {
         id: request.id,
         error: ErrorBody {
-            code: "topics_unsupported".into(),
+            code: code.into(),
             message: format!(
-                "the server at {} does not support --topic (it would page the main conversation); update it",
+                "the server at {} does not support {flag} (it would page the main conversation); update it",
                 super::target::socket_label()
             ),
         },
@@ -1110,6 +1129,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!(response["result"], "main page");
+    }
+
+    #[test]
+    fn transcript_review_is_refused_by_a_server_without_the_capability() {
+        let params = |review: &str| -> AgentTranscriptParams {
+            serde_json::from_value(serde_json::json!({"target": "builder", "review": review}))
+                .unwrap()
+        };
+        let server = |advertised: bool| {
+            move |_: &Request, supported: CapabilityCheck| {
+                let mut capabilities = crate::api::default_capabilities().unwrap();
+                capabilities.agent_transcript_review = advertised;
+                Ok(supported(&capabilities).then(|| serde_json::json!({"result": "review page"})))
+            }
+        };
+        let response = transcript_request(
+            params("run-1"),
+            |_| panic!("a review request must never fall back to the agent's conversation"),
+            server(false),
+        )
+        .unwrap();
+        assert_eq!(
+            response["error"]["code"], "reviews_unsupported",
+            "{response}"
+        );
+        let response = transcript_request(
+            params("run-1"),
+            |_| panic!("a review request goes through the capability gate"),
+            server(true),
+        )
+        .unwrap();
+        assert_eq!(response["result"], "review page");
     }
 
     /// AXIS — ROUND-3 FINDING 4: BOTH arms of the lossy `--yes` refusal.
