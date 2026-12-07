@@ -1128,57 +1128,40 @@ impl App {
                 return true;
             }
         };
+        let (pool, busy_code, busy_message, reader_label) = if params.thumbnail.is_some() {
+            (
+                &*GRAM_THUMBNAIL_POOL,
+                "busy",
+                "too many thumbnail requests in progress; retry shortly",
+                "gram thumbnail reader",
+            )
+        } else {
+            (
+                &*FULL_GRAM_DOWNLOAD_POOL,
+                "gram_file_busy",
+                "too many full gram attachment downloads in progress; retry shortly",
+                "gram file reader",
+            )
+        };
         let reply = respond_to.clone();
         let reply_id = id.clone();
-        if params.thumbnail.is_some() {
-            let work_id = reply_id.clone();
-            let submitted = GRAM_THUMBNAIL_POOL.submit(FullDownloadJob {
-                id: reply_id,
-                reply,
-                work: Box::new(move || gram_file_response(work_id, &params, identity.as_deref())),
-            });
-            match submitted {
-                Ok(()) => {}
-                Err(FullDownloadSubmitError::Busy) => {
-                    let _ = respond_to.send(encode_error(
-                        id,
-                        "busy",
-                        "too many thumbnail requests in progress; retry shortly",
-                    ));
-                }
-                Err(FullDownloadSubmitError::Spawn(err)) => {
-                    tracing::warn!(err = %err, "failed to spawn gram thumbnail reader");
-                    let _ = respond_to.send(encode_error(
-                        id,
-                        "gram_file_error",
-                        format!("could not start the file reader: {err}"),
-                    ));
-                }
+        let work_id = reply_id.clone();
+        match pool.submit(FullDownloadJob {
+            id: reply_id,
+            reply,
+            work: Box::new(move || gram_file_response(work_id, &params, identity.as_deref())),
+        }) {
+            Ok(()) => {}
+            Err(FullDownloadSubmitError::Busy) => {
+                let _ = respond_to.send(encode_error(id, busy_code, busy_message));
             }
-        } else {
-            let work_id = reply_id.clone();
-            let submitted = FULL_GRAM_DOWNLOAD_POOL.submit(FullDownloadJob {
-                id: reply_id,
-                reply,
-                work: Box::new(move || gram_file_response(work_id, &params, identity.as_deref())),
-            });
-            match submitted {
-                Ok(()) => {}
-                Err(FullDownloadSubmitError::Busy) => {
-                    let _ = respond_to.send(encode_error(
-                        id,
-                        "gram_file_busy",
-                        "too many full gram attachment downloads in progress; retry shortly",
-                    ));
-                }
-                Err(FullDownloadSubmitError::Spawn(err)) => {
-                    tracing::warn!(err = %err, "failed to spawn gram file reader");
-                    let _ = respond_to.send(encode_error(
-                        id,
-                        "gram_file_error",
-                        format!("could not start the file reader: {err}"),
-                    ));
-                }
+            Err(FullDownloadSubmitError::Spawn(err)) => {
+                tracing::warn!(err = %err, reader = reader_label, "failed to spawn gram reader");
+                let _ = respond_to.send(encode_error(
+                    id,
+                    "gram_file_error",
+                    format!("could not start the file reader: {err}"),
+                ));
             }
         }
         true

@@ -4731,4 +4731,300 @@ mod tests {
             "pending turn origin must survive registry replacement under full event_tx"
         );
     }
+
+    #[tokio::test]
+    async fn direct_ctrl_c_stamps_seq_and_publishes_atomically_before_idle_caused_by_bytes() {
+        let mut app = test_app();
+        let ws = Workspace::test_new("ws-atomic-ctrl-c-idle");
+        let pane_id = ws.tabs[0].root_pane;
+        app.state.workspaces = vec![ws];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+
+        let terminal_id = app.state.workspaces[0]
+            .pane_state(pane_id)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        let (runtime, mut pty_rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, 8);
+        app.terminal_runtimes.insert(terminal_id.clone(), runtime);
+
+        let registry = crate::api::input_registry::DirectInputRegistry::new();
+        app.set_direct_input_registry(Arc::clone(&registry));
+        let public_pane_id = app.public_pane_id(0, pane_id).unwrap();
+
+        app.handle_internal_event(AppEvent::StateChanged {
+            runtime_epoch: None,
+            pane_id,
+            agent: Some(Agent::Pi),
+            state: AgentState::Working,
+            visible_blocker: false,
+            visible_working: false,
+            process_exited: false,
+            observed_at: std::time::Instant::now(),
+        });
+
+        let target = registry.lookup_pane(&public_pane_id).unwrap();
+        let (idle_sent_tx, idle_sent_rx) = std::sync::mpsc::channel::<()>();
+        // Pause sender right after `try_send_bytes` delivers Ctrl+C to the PTY,
+        // until the PTY/detector thread observes those bytes and enqueues Idle.
+        target.set_after_try_send_hook(move || {
+            idle_sent_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("PTY thread should enqueue Idle after receiving Ctrl+C");
+        });
+
+        let event_tx = app.event_tx.clone();
+        let pty_thread = std::thread::spawn(move || {
+            let received = pty_rx.blocking_recv().expect("PTY receives Ctrl+C");
+            assert_eq!(received, bytes::Bytes::from_static(b"\x03"));
+            event_tx
+                .try_send(AppEvent::StateChanged {
+                    runtime_epoch: None,
+                    pane_id,
+                    agent: Some(Agent::Pi),
+                    state: AgentState::Idle,
+                    visible_blocker: false,
+                    visible_working: false,
+                    process_exited: false,
+                    observed_at: std::time::Instant::now(),
+                })
+                .expect("Idle enqueues cleanly");
+            idle_sent_tx.send(()).unwrap();
+        });
+
+        target
+            .send_text(
+                "\x03",
+                Some(crate::api::schema::InputSource::App),
+                None,
+                None,
+            )
+            .unwrap();
+        pty_thread.join().unwrap();
+
+        app.drain_all_internal_events();
+
+        let terminal = app.state.terminals.get(&terminal_id).unwrap();
+        assert_eq!(terminal.state, AgentState::Idle);
+        let latest = terminal
+            .last_completed_turn()
+            .expect("Working->Idle must record a completed turn");
+        assert_eq!(
+            latest.outcome,
+            crate::terminal::TurnOutcome::Aborted,
+            "Ctrl+C must stamp seq before try_send_bytes so Idle caused by Ctrl+C always gets a higher seq"
+        );
+        assert_eq!(
+            latest.turn_origin,
+            Some(crate::terminal::TurnOrigin::Mine),
+            "Ctrl+C metadata must apply before Idle caused by Ctrl+C"
+        );
+    }
+
+    #[tokio::test]
+    async fn out_of_order_direct_input_meta_wake_never_drains_ahead_of_earlier_state_changed() {
+        let mut app = test_app();
+        let ws = Workspace::test_new("ws-causal-out-of-order");
+        let pane_id = ws.tabs[0].root_pane;
+        app.state.workspaces = vec![ws];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+
+        let terminal_id = app.state.workspaces[0]
+            .pane_state(pane_id)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        let (runtime, mut pty_rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, 8);
+        app.terminal_runtimes.insert(terminal_id.clone(), runtime);
+
+        let registry = crate::api::input_registry::DirectInputRegistry::new();
+        app.set_direct_input_registry(Arc::clone(&registry));
+        let public_pane_id = app.public_pane_id(0, pane_id).unwrap();
+
+        app.handle_internal_event(AppEvent::StateChanged {
+            runtime_epoch: None,
+            pane_id,
+            agent: Some(Agent::Pi),
+            state: AgentState::Working,
+            visible_blocker: false,
+            visible_working: false,
+            process_exited: false,
+            observed_at: std::time::Instant::now(),
+        });
+
+        // Reserve an earlier order_seq (simulating a backpressured StateChanged
+        // that stamped order_seq=N before awaiting channel capacity), then send
+        // Ctrl+C (order_seq=N+1) so DirectInputMeta(N+1) enters event_rx AHEAD
+        // of StateChanged(N), then enqueue StateChanged(N) behind it.
+        let earlier_idle_seq = crate::events::next_app_event_order_seq();
+        let target = registry.lookup_pane(&public_pane_id).unwrap();
+        target
+            .send_text(
+                "\x03",
+                Some(crate::api::schema::InputSource::App),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            pty_rx.try_recv().unwrap(),
+            bytes::Bytes::from_static(b"\x03")
+        );
+
+        app.event_tx
+            .try_send_with_seq(
+                earlier_idle_seq,
+                AppEvent::StateChanged {
+                    runtime_epoch: None,
+                    pane_id,
+                    agent: Some(Agent::Pi),
+                    state: AgentState::Idle,
+                    visible_blocker: false,
+                    visible_working: false,
+                    process_exited: false,
+                    observed_at: std::time::Instant::now(),
+                },
+            )
+            .unwrap();
+
+        app.drain_all_internal_events();
+
+        let terminal = app.state.terminals.get(&terminal_id).unwrap();
+        assert_eq!(terminal.state, AgentState::Idle);
+        let latest = terminal
+            .last_completed_turn()
+            .expect("Working->Idle must record a completed turn");
+        assert_eq!(
+            latest.outcome,
+            crate::terminal::TurnOutcome::Completed,
+            "DirectInputMeta(N+1) queued ahead of StateChanged(N) must not abort the earlier turn"
+        );
+        assert_ne!(
+            latest.turn_origin,
+            Some(crate::terminal::TurnOrigin::Mine),
+            "later owner Ctrl+C must not reattribute earlier StateChanged(N)"
+        );
+    }
+
+    #[tokio::test]
+    async fn backpressured_state_changed_dispatches_before_later_direct_ctrl_c_taking_freed_slot() {
+        let mut app = test_app();
+        let ws = Workspace::test_new("ws-backpressured-causal");
+        let pane_id = ws.tabs[0].root_pane;
+        app.state.workspaces = vec![ws];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+
+        let terminal_id = app.state.workspaces[0]
+            .pane_state(pane_id)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        let (runtime, mut pty_rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, 8);
+        app.terminal_runtimes.insert(terminal_id.clone(), runtime);
+
+        let registry = crate::api::input_registry::DirectInputRegistry::new();
+        app.set_direct_input_registry(Arc::clone(&registry));
+        let public_pane_id = app.public_pane_id(0, pane_id).unwrap();
+
+        app.handle_internal_event(AppEvent::StateChanged {
+            runtime_epoch: None,
+            pane_id,
+            agent: Some(Agent::Pi),
+            state: AgentState::Working,
+            visible_blocker: false,
+            visible_working: false,
+            process_exited: false,
+            observed_at: std::time::Instant::now(),
+        });
+
+        // Saturate event_tx completely.
+        for i in 0..APP_EVENT_CHANNEL_CAPACITY {
+            app.event_tx
+                .try_send(AppEvent::UpdateReady {
+                    version: format!("8.0.{i}"),
+                    install_command: "herdr update".into(),
+                })
+                .unwrap();
+        }
+
+        // Start a backpressured async `send` of StateChanged(Idle): it stamps
+        // its order_seq and registers in `pending_sends` before awaiting space.
+        let event_tx = app.event_tx.clone();
+        let idle_task = tokio::spawn(async move {
+            event_tx
+                .send(AppEvent::StateChanged {
+                    runtime_epoch: None,
+                    pane_id,
+                    agent: Some(Agent::Pi),
+                    state: AgentState::Idle,
+                    visible_blocker: false,
+                    visible_working: false,
+                    process_exited: false,
+                    observed_at: std::time::Instant::now(),
+                })
+                .await
+                .unwrap();
+        });
+
+        // Wait until the backpressured StateChanged has stamped & registered its seq.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while app.event_rx.min_pending_send_seq().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for backpressured StateChanged to register pending seq"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        // Free channel space and immediately send a LATER Ctrl+C whose
+        // DirectInputMeta wake races into the freed slot ahead of idle_task.
+        app.drain_internal_events();
+        let target = registry.lookup_pane(&public_pane_id).unwrap();
+        target
+            .send_text(
+                "\x03",
+                Some(crate::api::schema::InputSource::App),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            pty_rx.try_recv().unwrap(),
+            bytes::Bytes::from_static(b"\x03")
+        );
+
+        // Even if we drain synchronously before idle_task completes, the later
+        // Ctrl+C must be held back until StateChanged(Idle) lands and runs.
+        app.drain_all_internal_events();
+        idle_task.await.unwrap();
+        app.drain_all_internal_events();
+
+        let terminal = app.state.terminals.get(&terminal_id).unwrap();
+        assert_eq!(terminal.state, AgentState::Idle);
+        let latest = terminal
+            .last_completed_turn()
+            .expect("Working->Idle must record a completed turn");
+        assert_eq!(
+            latest.outcome,
+            crate::terminal::TurnOutcome::Completed,
+            "later Ctrl+C winning a freed slot must not abort an earlier backpressured StateChanged"
+        );
+        assert_ne!(
+            latest.turn_origin,
+            Some(crate::terminal::TurnOrigin::Mine),
+            "later owner Ctrl+C must not taint earlier backpressured StateChanged"
+        );
+    }
 }

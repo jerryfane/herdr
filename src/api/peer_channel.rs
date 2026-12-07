@@ -527,6 +527,22 @@ impl ConnectionShared {
         }
     }
 
+    fn has_waiter(&self, channel_id: &str) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|pending| pending.contains_key(channel_id))
+    }
+
+    fn retain_waiting_partials(&self, partials: &mut HashMap<String, PartialFramedReply>) {
+        let guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        match guard.as_ref() {
+            Some(pending) => partials.retain(|frame, _| pending.contains_key(frame)),
+            None => partials.clear(),
+        }
+    }
+
     fn deliver(&self, channel_id: &str, reply: io::Result<Reply>) {
         let waiter = self
             .pending
@@ -942,11 +958,25 @@ fn dispatch_replies(reader: &mut impl BufRead, shared: &ConnectionShared) -> io:
             partials.remove(&header.frame);
             continue;
         }
-        if !partials.contains_key(&header.frame) && partials.len() >= MAX_PARTIAL_FRAMES {
-            return io::Error::new(
-                io::ErrorKind::InvalidData,
-                "federation peer channel exceeded partial frame limit",
-            );
+        // Never allocate or retain partial payloads for unknown, timed-out, or
+        // cancelled callers.
+        if !shared.has_waiter(&header.frame) {
+            partials.remove(&header.frame);
+            if let Err(error) = drain_exact(reader, header.len) {
+                return error;
+            }
+            continue;
+        }
+        if !partials.contains_key(&header.frame) {
+            if !partials.is_empty() {
+                shared.retain_waiting_partials(&mut partials);
+            }
+            if partials.len() >= MAX_PARTIAL_FRAMES {
+                return io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "federation peer channel exceeded partial frame limit",
+                );
+            }
         }
         let partial = partials.entry(header.frame.clone()).or_default();
         if partial.too_long
@@ -1304,6 +1334,94 @@ mod tests {
         assert!(
             rx_2.try_recv().is_err(),
             "req-2 must not be misdelivered a reply reassembled under frame req-1"
+        );
+    }
+
+    #[test]
+    fn framed_reader_discards_orphaned_partials_without_exceeding_limit_or_breaking_valid_replies()
+    {
+        let mut wire = Vec::new();
+        wire.extend_from_slice(
+            br#"{"id":"herdr-peer-channel:hello","result":{"type":"bridge_hello","frames":true}}"#,
+        );
+        wire.push(b'\n');
+
+        // Send 100 partial (non-last) chunks for unknown/cancelled frame IDs
+        // (well above MAX_PARTIAL_FRAMES), none of which have a waiting caller.
+        let orphan_count = MAX_PARTIAL_FRAMES.max(100) + 36;
+        for i in 0..orphan_count {
+            let chunk = br#"{"id":"orphan","partial":true"#;
+            crate::remote::bridge_frame::write_frame_header(
+                &mut wire,
+                &format!("orphan-{i}"),
+                chunk.len(),
+                false,
+                false,
+                false,
+            );
+            wire.extend_from_slice(chunk);
+        }
+
+        // Follow with a valid two-chunk framed reply for a live waiting caller.
+        let part1 = br#"{"id":"valid-req","#;
+        let part2 = br#""result":{"type":"ok"}}"#;
+        crate::remote::bridge_frame::write_frame_header(
+            &mut wire,
+            "valid-req",
+            part1.len(),
+            false,
+            false,
+            false,
+        );
+        wire.extend_from_slice(part1);
+        crate::remote::bridge_frame::write_frame_header(
+            &mut wire,
+            "valid-req",
+            part2.len(),
+            true,
+            false,
+            false,
+        );
+        wire.extend_from_slice(part2);
+
+        #[cfg(unix)]
+        let child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("true")
+            .spawn()
+            .expect("spawn dummy child");
+        #[cfg(windows)]
+        let child = Command::new("cmd")
+            .args(["/C", "exit 0"])
+            .spawn()
+            .expect("spawn dummy child");
+        let shared = ConnectionShared {
+            pending: Mutex::new(Some(HashMap::new())),
+            proved: AtomicBool::new(false),
+            framed: AtomicBool::new(false),
+            hello_id: "herdr-peer-channel:hello".into(),
+            child: Mutex::new(child),
+        };
+        let hello_rx = shared.register("herdr-peer-channel:hello").unwrap();
+        let valid_rx = shared.register("valid-req").unwrap();
+
+        let mut cursor = io::Cursor::new(wire);
+        let err = dispatch_replies(&mut cursor, &shared);
+        let _ = shared.child.lock().unwrap().wait();
+
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::UnexpectedEof,
+            "orphaned partial chunks must be discarded without hitting partial limit: {err}"
+        );
+        assert!(hello_rx.try_recv().is_ok());
+        let reply = valid_rx
+            .try_recv()
+            .expect("valid framed reply must still be delivered")
+            .expect("valid framed reply must succeed");
+        assert_eq!(
+            reply.line,
+            br#"{"id":"valid-req","result":{"type":"ok"}}"#.to_vec()
         );
     }
 }

@@ -513,7 +513,8 @@ static STORE_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedGuestStore>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static STORE_CACHE_TICK: AtomicU64 = AtomicU64::new(1);
 #[cfg(test)]
-static STORE_CACHE_DISK_LOADS: AtomicU64 = AtomicU64::new(0);
+static STORE_CACHE_DISK_LOADS: LazyLock<Mutex<HashMap<PathBuf, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn store_file_stamp(path: &Path) -> io::Result<Option<StoreFileStamp>> {
     match fs::metadata(path) {
@@ -531,8 +532,26 @@ pub(crate) fn invalidate_store_cache(dir: &Path) {
 }
 
 #[cfg(test)]
-pub(crate) fn store_cache_disk_loads_for_test() -> u64 {
-    STORE_CACHE_DISK_LOADS.load(Ordering::Acquire)
+fn store_cache_count_key(dir: &Path) -> PathBuf {
+    fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
+
+#[cfg(test)]
+fn record_store_cache_disk_load_for_test(dir: &Path) {
+    let mut counts = STORE_CACHE_DISK_LOADS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    *counts.entry(store_cache_count_key(dir)).or_insert(0) += 1;
+}
+
+#[cfg(test)]
+pub(crate) fn store_cache_disk_loads_for_test(dir: &Path) -> u64 {
+    STORE_CACHE_DISK_LOADS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&store_cache_count_key(dir))
+        .copied()
+        .unwrap_or(0)
 }
 
 /// Read `guests.json` from a single open file descriptor, verify its stamp
@@ -541,12 +560,13 @@ pub(crate) fn store_cache_disk_loads_for_test() -> u64 {
 /// An out-of-band replacement between open and post-read stat returns
 /// `cacheable_stamp = None` so stale bytes are never cached under a new stamp.
 fn read_store_and_verified_stamp(
+    _dir: &Path,
     path: &Path,
     before_open: impl FnOnce(),
     after_fd_read: impl FnOnce(),
 ) -> io::Result<(GuestStore, Option<Option<StoreFileStamp>>)> {
     #[cfg(test)]
-    STORE_CACHE_DISK_LOADS.fetch_add(1, Ordering::Release);
+    record_store_cache_disk_load_for_test(_dir);
     // Repair permissions BEFORE opening so an owner-owned file with an
     // unreadable mode (e.g. 0000) is restored to 0600 before File::open.
     repair_mode(path, FILE_MODE)?;
@@ -580,8 +600,10 @@ fn read_store_and_verified_stamp(
 }
 
 fn load_store_unlocked(dir: &Path) -> io::Result<GuestStore> {
-    let (store, _) = read_store_and_verified_stamp(&dir.join("guests.json"), || {}, || {})?;
-    Ok(store)
+    let Some(bytes) = read_private(&dir.join("guests.json"))? else {
+        return Ok(GuestStore::default());
+    };
+    serde_json::from_slice(&bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
 fn write_store_unlocked(dir: &Path, store: &GuestStore) -> io::Result<()> {
@@ -625,7 +647,7 @@ fn load_store_cached_with_hooks(
     }
 
     let (store, cacheable_stamp) = with_lock(dir, || {
-        read_store_and_verified_stamp(&path, before_open, after_fd_read)
+        read_store_and_verified_stamp(dir, &path, before_open, after_fd_read)
     })?;
 
     let store = Arc::new(store);

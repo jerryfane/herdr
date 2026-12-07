@@ -3,12 +3,13 @@
 //! Background tasks (PTY child watchers, future hook listeners, etc.) send
 //! events to the main loop through this channel. No polling needed.
 
-use std::collections::BTreeSet;
+use std::cmp::{Ordering as CmpOrdering, Reverse};
+use std::collections::{BTreeSet, BinaryHeap};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 use crate::detect::{Agent, AgentState};
 use crate::layout::PaneId;
@@ -38,19 +39,43 @@ pub struct SequencedAppEvent {
     pub(crate) event: AppEvent,
 }
 
+#[derive(Debug)]
+struct OrderedAppEvent(SequencedAppEvent);
+
+impl PartialEq for OrderedAppEvent {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.order_seq == other.0.order_seq
+    }
+}
+
+impl Eq for OrderedAppEvent {}
+
+impl PartialOrd for OrderedAppEvent {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrderedAppEvent {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        self.0.order_seq.cmp(&other.0.order_seq)
+    }
+}
+
 #[derive(Debug, Default)]
 struct PendingEventSends {
     count: AtomicUsize,
     seqs: Mutex<BTreeSet<u64>>,
+    notify: Notify,
 }
 
 impl PendingEventSends {
-    fn insert(&self, seq: u64) {
-        self.seqs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(seq);
+    fn begin_send(&self) -> (u64, PendingSendGuard<'_>) {
+        let mut seqs = self.seqs.lock().unwrap_or_else(PoisonError::into_inner);
+        let seq = next_app_event_order_seq();
+        seqs.insert(seq);
         self.count.fetch_add(1, Ordering::AcqRel);
+        (seq, PendingSendGuard { pending: self, seq })
     }
 
     fn remove(&self, seq: u64) {
@@ -61,7 +86,12 @@ impl PendingEventSends {
             .remove(&seq);
         if removed {
             self.count.fetch_sub(1, Ordering::AcqRel);
+            self.notify.notify_waiters();
         }
+    }
+
+    fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
     }
 
     fn min_seq(&self) -> Option<u64> {
@@ -81,13 +111,6 @@ struct PendingSendGuard<'a> {
     seq: u64,
 }
 
-impl<'a> PendingSendGuard<'a> {
-    fn register(pending: &'a PendingEventSends, seq: u64) -> Self {
-        pending.insert(seq);
-        Self { pending, seq }
-    }
-}
-
 impl Drop for PendingSendGuard<'_> {
     fn drop(&mut self) {
         self.pending.remove(self.seq);
@@ -105,23 +128,21 @@ pub struct AppEventSender {
 
 impl AppEventSender {
     pub async fn send(&self, event: AppEvent) -> Result<(), mpsc::error::SendError<AppEvent>> {
-        let order_seq = next_app_event_order_seq();
+        let (order_seq, _guard) = self.pending_sends.begin_send();
         match self.inner.try_send(SequencedAppEvent { order_seq, event }) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Closed(item)) => Err(mpsc::error::SendError(item.event)),
-            Err(mpsc::error::TrySendError::Full(item)) => {
-                let _guard = PendingSendGuard::register(&self.pending_sends, order_seq);
-                self.inner
-                    .send(item)
-                    .await
-                    .map_err(|err| mpsc::error::SendError(err.0.event))
-            }
+            Err(mpsc::error::TrySendError::Full(item)) => self
+                .inner
+                .send(item)
+                .await
+                .map_err(|err| mpsc::error::SendError(err.0.event)),
         }
     }
 
     #[allow(clippy::result_large_err)]
     pub fn try_send(&self, event: AppEvent) -> Result<(), mpsc::error::TrySendError<AppEvent>> {
-        let order_seq = next_app_event_order_seq();
+        let (order_seq, _guard) = self.pending_sends.begin_send();
         self.try_send_with_seq(order_seq, event)
     }
 
@@ -145,58 +166,130 @@ impl AppEventSender {
 
     #[allow(clippy::result_large_err)]
     pub fn blocking_send(&self, event: AppEvent) -> Result<(), mpsc::error::SendError<AppEvent>> {
-        let order_seq = next_app_event_order_seq();
+        let (order_seq, _guard) = self.pending_sends.begin_send();
         match self.inner.try_send(SequencedAppEvent { order_seq, event }) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Closed(item)) => Err(mpsc::error::SendError(item.event)),
-            Err(mpsc::error::TrySendError::Full(item)) => {
-                let _guard = PendingSendGuard::register(&self.pending_sends, order_seq);
-                self.inner
-                    .blocking_send(item)
-                    .map_err(|err| mpsc::error::SendError(err.0.event))
-            }
+            Err(mpsc::error::TrySendError::Full(item)) => self
+                .inner
+                .blocking_send(item)
+                .map_err(|err| mpsc::error::SendError(err.0.event)),
         }
     }
 }
 
-/// Receiver half of the internal app event channel.
+/// Receiver half of the internal app event channel. Reorders already-queued
+/// events by monotonic `order_seq` and holds back higher-seq events while an
+/// earlier-stamped send is still awaiting channel capacity.
 #[derive(Debug)]
 pub struct AppEventReceiver {
     inner: mpsc::Receiver<SequencedAppEvent>,
     pending_sends: Arc<PendingEventSends>,
+    buffered: BinaryHeap<Reverse<OrderedAppEvent>>,
+    capacity: usize,
 }
 
 impl AppEventReceiver {
+    fn drain_inner_into_buffer(&mut self) {
+        while self.buffered.len() < self.capacity {
+            match self.inner.try_recv() {
+                Ok(ev) => self.buffered.push(Reverse(OrderedAppEvent(ev))),
+                Err(_) => break,
+            }
+        }
+        // If an earlier pending send just landed in `inner` behind a full
+        // buffer of newer events, pull until we surface an event before it or
+        // drain `inner` so the pending send cannot stay blocked on channel space.
+        if let Some(min_pending) = self.pending_sends.min_seq() {
+            while self
+                .buffered
+                .peek()
+                .is_some_and(|top| top.0 .0.order_seq >= min_pending)
+            {
+                match self.inner.try_recv() {
+                    Ok(ev) => self.buffered.push(Reverse(OrderedAppEvent(ev))),
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
     pub(crate) async fn recv_sequenced(&mut self) -> Option<SequencedAppEvent> {
-        self.inner.recv().await
+        loop {
+            match self.try_recv_sequenced() {
+                Ok(ev) => return Some(ev),
+                Err(mpsc::error::TryRecvError::Disconnected) => return None,
+                Err(mpsc::error::TryRecvError::Empty) => {}
+            }
+            let pending_sends = Arc::clone(&self.pending_sends);
+            let pending_notified = pending_sends.notified();
+            tokio::pin!(pending_notified);
+            pending_notified.as_mut().enable();
+            match self.try_recv_sequenced() {
+                Ok(ev) => return Some(ev),
+                Err(mpsc::error::TryRecvError::Disconnected) => return None,
+                Err(mpsc::error::TryRecvError::Empty) => {}
+            }
+            tokio::select! {
+                maybe = self.inner.recv() => {
+                    match maybe {
+                        Some(ev) => self.buffered.push(Reverse(OrderedAppEvent(ev))),
+                        None => {
+                            if let Some(Reverse(OrderedAppEvent(ev))) = self.buffered.pop() {
+                                return Some(ev);
+                            }
+                            return None;
+                        }
+                    }
+                }
+                _ = &mut pending_notified => {}
+            }
+        }
     }
 
     pub(crate) fn try_recv_sequenced(
         &mut self,
     ) -> Result<SequencedAppEvent, mpsc::error::TryRecvError> {
-        self.inner.try_recv()
+        self.drain_inner_into_buffer();
+        let min_pending = self.pending_sends.min_seq();
+        if let Some(Reverse(OrderedAppEvent(top))) = self.buffered.peek() {
+            if min_pending.is_none_or(|pending| top.order_seq < pending) {
+                return Ok(self.buffered.pop().expect("peeked buffered event").0 .0);
+            }
+            return Err(mpsc::error::TryRecvError::Empty);
+        }
+        if self.inner.is_closed() {
+            Err(mpsc::error::TryRecvError::Disconnected)
+        } else {
+            Err(mpsc::error::TryRecvError::Empty)
+        }
     }
 
     #[cfg(test)]
     pub(crate) async fn recv(&mut self) -> Option<AppEvent> {
-        self.inner.recv().await.map(|item| item.event)
+        self.recv_sequenced().await.map(|item| item.event)
     }
 
     #[cfg(test)]
     pub(crate) fn try_recv(&mut self) -> Result<AppEvent, mpsc::error::TryRecvError> {
-        self.inner.try_recv().map(|item| item.event)
+        self.try_recv_sequenced().map(|item| item.event)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.inner.is_empty()
+        self.buffered.is_empty() && self.inner.is_empty()
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.inner.len()
+        self.buffered.len() + self.inner.len()
     }
 
     pub(crate) fn min_pending_send_seq(&self) -> Option<u64> {
         self.pending_sends.min_seq()
+    }
+
+    pub(crate) fn min_queued_seq(&mut self) -> Option<u64> {
+        self.drain_inner_into_buffer();
+        self.buffered.peek().map(|top| top.0 .0.order_seq)
     }
 }
 
@@ -211,6 +304,8 @@ pub fn app_event_channel(buffer: usize) -> (AppEventSender, AppEventReceiver) {
         AppEventReceiver {
             inner: rx,
             pending_sends,
+            buffered: BinaryHeap::new(),
+            capacity: buffer.max(1),
         },
     )
 }

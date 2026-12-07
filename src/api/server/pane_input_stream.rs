@@ -1265,26 +1265,25 @@ mod tests {
         client.flush().unwrap();
 
         // Wait until the frame passed the initial check and entered the backpressure retry loop.
-        let deadline = std::time::Instant::now() + Duration::from_secs(1);
-        while full_checks.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert!(full_checks.load(Ordering::Acquire) >= 1);
-        std::thread::sleep(Duration::from_millis(20));
-
-        // Revoke the grant BEFORE freeing a slot in the PTY channel.
-        revoked.store(true, Ordering::Release);
-        std::thread::sleep(Duration::from_millis(25));
-        assert_eq!(
-            pty_rx.try_recv().unwrap(),
-            bytes::Bytes::from_static(b"prefill")
+        assert!(
+            target.wait_for_backpressure_attempt(1, Duration::from_secs(2)),
+            "expected stream frame to enter backpressure retry loop"
         );
+        assert!(full_checks.load(Ordering::Acquire) >= 1);
 
+        // Revoke the grant BEFORE freeing a slot in the PTY channel and verify
+        // the stream rejects the frame while the PTY channel is still full.
+        revoked.store(true, Ordering::Release);
         let reply_line = read_response_line(&mut client);
         let reply: serde_json::Value = serde_json::from_str(&reply_line).unwrap();
         assert_eq!(
             reply["error"]["code"], "owner_not_granted",
             "revoked grant during backpressure retry must abort the stream: {reply}"
+        );
+
+        assert_eq!(
+            pty_rx.try_recv().unwrap(),
+            bytes::Bytes::from_static(b"prefill")
         );
         assert!(
             pty_rx.try_recv().is_err(),

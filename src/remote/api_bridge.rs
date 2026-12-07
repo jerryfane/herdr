@@ -313,14 +313,18 @@ struct BridgeJobQueueState {
     live_interactive_workers: usize,
     live_general_workers: usize,
     idle_interactive_workers: usize,
+    prefer_general_next: bool,
 }
 
 /// Shared work queue for `api-bridge --multi`:
 /// - Dedicated interactive workers pop ONLY from `interactive`, so general
 ///   traffic can never starve interactive input.
-/// - General workers pop from `interactive` FIRST and then `general`, so a
-///   burst of 5+ interactive inputs immediately uses idle general workers
-///   instead of queuing behind held interactive jobs.
+/// - Every accepted interactive job (reserved slots plus spillover capacity
+///   shared with `general`) stays in the single `interactive` FIFO, so an
+///   overflowed interactive job can never starve behind newer interactive input.
+/// - General workers help drain `interactive` immediately when `general` is
+///   empty (so a burst of 5+ interactive inputs uses idle general workers) and
+///   alternate fairly between `interactive` and `general` when both are non-empty.
 struct BridgeJobQueue {
     state: Mutex<BridgeJobQueueState>,
     interactive_ready: Condvar,
@@ -337,10 +341,19 @@ impl BridgeJobQueue {
                 live_interactive_workers: interactive_workers,
                 live_general_workers: general_workers,
                 idle_interactive_workers: 0,
+                prefer_general_next: false,
             }),
             interactive_ready: Condvar::new(),
             any_ready: Condvar::new(),
         }
+    }
+
+    fn shared_used(state: &BridgeJobQueueState) -> usize {
+        state.general.len()
+            + state
+                .interactive
+                .len()
+                .saturating_sub(MULTI_INTERACTIVE_QUEUE)
     }
 
     fn try_push_interactive(&self, job: MultiJob) -> Result<(), QueuePushError> {
@@ -348,7 +361,9 @@ impl BridgeJobQueue {
         if state.live_interactive_workers == 0 && state.live_general_workers == 0 {
             return Err(QueuePushError::Disconnected(job));
         }
-        if state.interactive.len() < MULTI_INTERACTIVE_QUEUE {
+        let can_admit = state.interactive.len() < MULTI_INTERACTIVE_QUEUE
+            || (state.live_general_workers > 0 && Self::shared_used(&state) < MULTI_MAX_IN_FLIGHT);
+        if can_admit {
             state.interactive.push_back(job);
             if state.interactive.len() <= state.idle_interactive_workers {
                 self.interactive_ready.notify_one();
@@ -358,10 +373,6 @@ impl BridgeJobQueue {
                 }
                 self.any_ready.notify_one();
             }
-            Ok(())
-        } else if state.live_general_workers > 0 && state.general.len() < MULTI_MAX_IN_FLIGHT {
-            state.general.push_back(job);
-            self.any_ready.notify_one();
             Ok(())
         } else {
             Err(QueuePushError::Full(job))
@@ -373,7 +384,7 @@ impl BridgeJobQueue {
         if state.live_general_workers == 0 {
             return Err(QueuePushError::Disconnected(job));
         }
-        if state.general.len() < MULTI_MAX_IN_FLIGHT {
+        if Self::shared_used(&state) < MULTI_MAX_IN_FLIGHT {
             state.general.push_back(job);
             self.any_ready.notify_one();
             Ok(())
@@ -403,10 +414,27 @@ impl BridgeJobQueue {
     fn pop_general(&self) -> Option<MultiJob> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
-            if let Some(job) = state.interactive.pop_front() {
-                return Some(job);
-            }
-            if let Some(job) = state.general.pop_front() {
+            let job = match (!state.interactive.is_empty(), !state.general.is_empty()) {
+                (true, true) => {
+                    if state.prefer_general_next {
+                        state.prefer_general_next = false;
+                        state.general.pop_front()
+                    } else {
+                        state.prefer_general_next = true;
+                        state.interactive.pop_front()
+                    }
+                }
+                (true, false) => {
+                    state.prefer_general_next = true;
+                    state.interactive.pop_front()
+                }
+                (false, true) => {
+                    state.prefer_general_next = false;
+                    state.general.pop_front()
+                }
+                (false, false) => None,
+            };
+            if let Some(job) = job {
                 return Some(job);
             }
             if state.closed {
@@ -2319,5 +2347,75 @@ mod tests {
             bridge.send(&cancel(&format!("cis{slot}"), &format!("islow{slot}")));
         }
         bridge.finish();
+    }
+
+    #[test]
+    fn bridge_job_queue_keeps_overflow_interactive_in_strict_fifo_and_fairly_serves_general() {
+        let outbox = Outbox::default();
+        let make_job = |id: &str| MultiJob {
+            line: Vec::new(),
+            id: id.to_owned(),
+            key: outbox.begin(id),
+        };
+        let queue = BridgeJobQueue::new(MULTI_INTERACTIVE_WORKERS, MULTI_MAX_IN_FLIGHT);
+
+        // Fill the entire reserved interactive queue plus one overflow interactive job.
+        for i in 0..MULTI_INTERACTIVE_QUEUE {
+            assert!(queue
+                .try_push_interactive(make_job(&format!("i-{i}")))
+                .is_ok());
+        }
+        assert!(queue.try_push_interactive(make_job("overflow-16")).is_ok());
+
+        // Continuously push 240 newer interactive jobs as workers pop: the overflow
+        // job must still dequeue at its exact FIFO position (index 16), never
+        // starving behind newer interactive traffic.
+        let mut popped_ids = Vec::new();
+        for n in 0..240 {
+            let job = if n % 2 == 0 {
+                queue.pop_interactive().unwrap()
+            } else {
+                queue.pop_general().unwrap()
+            };
+            outbox.end(job.key);
+            popped_ids.push(job.id);
+            assert!(queue
+                .try_push_interactive(make_job(&format!("newer-{n}")))
+                .is_ok());
+        }
+        assert_eq!(
+            popped_ids[MULTI_INTERACTIVE_QUEUE], "overflow-16",
+            "overflow interactive job must dequeue in strict FIFO order before newer interactive jobs"
+        );
+
+        // Drain remaining interactive jobs, then verify general jobs never starve
+        // behind interactive traffic on general workers.
+        queue.close();
+        while let Some(job) = queue.pop_interactive() {
+            outbox.end(job.key);
+        }
+
+        let fair_queue = BridgeJobQueue::new(MULTI_INTERACTIVE_WORKERS, MULTI_MAX_IN_FLIGHT);
+        for i in 0..4 {
+            assert!(fair_queue
+                .try_push_interactive(make_job(&format!("int-{i}")))
+                .is_ok());
+            assert!(fair_queue
+                .try_push_general(make_job(&format!("gen-{i}")))
+                .is_ok());
+        }
+        let mut saw_general = 0usize;
+        let mut saw_interactive = 0usize;
+        for _ in 0..8 {
+            let job = fair_queue.pop_general().unwrap();
+            if job.id.starts_with("gen-") {
+                saw_general += 1;
+            } else {
+                saw_interactive += 1;
+            }
+            outbox.end(job.key);
+        }
+        assert_eq!(saw_general, 4);
+        assert_eq!(saw_interactive, 4);
     }
 }

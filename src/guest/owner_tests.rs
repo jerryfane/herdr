@@ -968,14 +968,14 @@ mod admission {
 
         // Prime cache on first read.
         assert_eq!(principal.current(now), Ok(OwnerScope::Terminal));
-        let loads_after_first = store::store_cache_disk_loads_for_test();
+        let loads_after_first = store::store_cache_disk_loads_for_test(&host.dir.0);
 
         // Repeated per-frame checks hit the in-memory cache with zero extra disk loads.
         for _ in 0..50 {
             assert_eq!(principal.current(now), Ok(OwnerScope::Terminal));
         }
         assert_eq!(
-            store::store_cache_disk_loads_for_test(),
+            store::store_cache_disk_loads_for_test(&host.dir.0),
             loads_after_first,
             "unchanged guests.json must not be re-parsed on every frame"
         );

@@ -731,12 +731,13 @@ impl HeadlessServer {
         &mut self,
         sequenced: crate::events::SequencedAppEvent,
     ) -> bool {
-        if let AppEvent::DirectInputMeta { up_to_seq } = sequenced.event {
-            self.app.drain_direct_input_meta_up_to(up_to_seq);
+        let Some(event) = self
+            .app
+            .take_sequenced_internal_event_for_dispatch(sequenced)
+        else {
             return false;
-        }
-        self.app.drain_direct_input_meta_up_to(sequenced.order_seq);
-        self.handle_internal_event_with_forwarding(sequenced.event)
+        };
+        self.handle_internal_event_with_forwarding(event)
     }
 
     pub(super) fn drain_internal_events_with_forwarding_up_to(

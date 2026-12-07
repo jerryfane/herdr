@@ -1521,17 +1521,44 @@ impl App {
         self.handle_api_request_after_internal_events_drained(request)
     }
 
+    /// Prepare one causally sequenced internal event for dispatch by applying
+    /// any direct-input metadata causally ordered at or before it. Returns
+    /// `None` for `DirectInputMeta` wake events (already handled), or
+    /// `Some(event)` for the caller to dispatch.
+    ///
+    /// Shared by `HeadlessServer` (which forwards client notifications) and
+    /// `App` tests so causal sequencing lives in a single production helper.
+    pub(crate) fn take_sequenced_internal_event_for_dispatch(
+        &mut self,
+        sequenced: crate::events::SequencedAppEvent,
+    ) -> Option<AppEvent> {
+        if let AppEvent::DirectInputMeta { up_to_seq } = sequenced.event {
+            let mut cutoff = up_to_seq;
+            if let Some(min_pending) = self.event_rx.min_pending_send_seq() {
+                cutoff = cutoff.min(min_pending.saturating_sub(1));
+            }
+            if let Some(min_queued) = self.event_rx.min_queued_seq() {
+                cutoff = cutoff.min(min_queued.saturating_sub(1));
+            }
+            self.drain_direct_input_meta_up_to(cutoff);
+            if cutoff < up_to_seq {
+                self.direct_input_meta_queue.notify_overflow();
+            }
+            return None;
+        }
+        self.drain_direct_input_meta_up_to(sequenced.order_seq);
+        Some(sequenced.event)
+    }
+
     #[cfg(test)]
     pub(crate) fn handle_sequenced_internal_event_with_render_impact(
         &mut self,
         sequenced: crate::events::SequencedAppEvent,
     ) -> bool {
-        if let AppEvent::DirectInputMeta { up_to_seq } = sequenced.event {
-            self.drain_direct_input_meta_up_to(up_to_seq);
+        let Some(event) = self.take_sequenced_internal_event_for_dispatch(sequenced) else {
             return false;
-        }
-        self.drain_direct_input_meta_up_to(sequenced.order_seq);
-        self.handle_internal_event_with_render_impact(sequenced.event)
+        };
+        self.handle_internal_event_with_render_impact(event)
     }
 
     pub(crate) fn apply_direct_input_meta(
