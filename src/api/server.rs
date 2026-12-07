@@ -2880,6 +2880,7 @@ pub(crate) fn handle_reverse_gram(request: Request, tx: &ApiRequestSender) -> St
     handle_request(request, tx, None, None, None, None)
 }
 
+#[cfg(any(unix, test))]
 fn handle_request(
     request: Request,
     api_tx: &ApiRequestSender,

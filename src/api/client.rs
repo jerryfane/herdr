@@ -1165,33 +1165,40 @@ mod tests {
         let running = Arc::new(AtomicBool::new(true));
 
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (sent_tx, sent_rx) = std::sync::mpsc::channel();
         let sender = std::thread::spawn(move || {
             for i in 0..10 {
                 ready_rx.recv().unwrap();
                 // Wait briefly so `next_frame` enters `ApiStreamRead::Pending` on EVERY frame,
                 // never coalescing frames across a single sleep.
                 std::thread::sleep(Duration::from_millis(2));
+                let sent_at = Instant::now();
                 writeln!(writer, "{{\"seq\":{i}}}").unwrap();
                 writer.flush().unwrap();
+                sent_tx.send(sent_at).unwrap();
             }
         });
 
-        let started = Instant::now();
+        let mut total_wake_latency = Duration::ZERO;
         for i in 0..10 {
             ready_tx.send(()).unwrap();
             let frame = stream
                 .next_frame(4096, Duration::from_secs(2), &running)
                 .unwrap()
                 .unwrap();
+            let received_at = Instant::now();
+            let sent_at = sent_rx.recv().unwrap();
+            total_wake_latency += received_at.saturating_duration_since(sent_at);
             assert_eq!(frame, format!("{{\"seq\":{i}}}"));
         }
-        let elapsed = started.elapsed();
         sender.join().unwrap();
 
-        // A blind 20ms sleep per Pending frame takes ~200ms for 10 ping-pong frames.
+        // Exclude sender's thread::sleep timer slack (which can be ~15ms/iter on virtualized
+        // macOS runners) and measure only post-write wakeup latency across 10 ping-pong frames.
+        // A blind 20ms sleep averages ~15ms/frame (~150ms total); poll(2) wakes in <1ms/frame.
         assert!(
-            elapsed < Duration::from_millis(120),
-            "FederatedStream::next_frame took {elapsed:?} for 10 frames (expected poll(2) wakeup)"
+            total_wake_latency < Duration::from_millis(100),
+            "FederatedStream::next_frame post-write wake latency took {total_wake_latency:?} for 10 frames (expected poll(2) wakeup)"
         );
     }
 }
