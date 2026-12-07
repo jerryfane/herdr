@@ -14,7 +14,7 @@
 //! per export to an omp-shaped session file under the state directory and
 //! paged like a subagent's.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::hash::{Hash as _, Hasher as _};
 use std::io::{self, Read, Write as _};
 use std::path::{Path, PathBuf};
@@ -45,12 +45,16 @@ const SHOW_TIMEOUT: Duration = Duration::from_secs(30);
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Runs whose answer is remembered.
 const CACHED_RUNS: usize = 256;
-/// `gitmoot run show` calls in flight at most; the other due runs wait in
-/// line, so one page gets every run it lists answered.
+/// `gitmoot run show` calls in flight at most; the other due runs wait for
+/// a worker, so one page gets every run it lists answered.
 const MAX_FETCHES: usize = 4;
-/// Runs waiting in line at most; a run past them is asked on a later page,
-/// so pages of other conversations never wait behind a long line.
-const MAX_QUEUED: usize = 64;
+/// How long after a page lists a run its status is kept fresh: longer than
+/// the slowest client poll (30 s), so a listed review never goes stale.
+const WANTED_FOR: Duration = Duration::from_secs(60);
+/// How old an unfinished run's answer may get before it is no longer shown
+/// as current: above `STATUS_REFRESH` plus `SHOW_TIMEOUT`, so only a run the
+/// pages stopped listing reaches it.
+const STALE_ANSWER: Duration = Duration::from_secs(60);
 /// Exported conversations kept on disk.
 const CACHED_EXPORTS: usize = 32;
 /// Exports at once at most: first exports, refreshes and probes alike. A
@@ -317,6 +321,65 @@ struct RunSlot {
     fetched: Option<Instant>,
     fetching: bool,
     used: Instant,
+    /// When a page last listed the run: its status is kept fresh until
+    /// `WANTED_FOR` after.
+    wanted: Instant,
+}
+
+impl RunSlot {
+    fn new(now: Instant) -> Self {
+        Self {
+            answer: Answer::Pending,
+            fetched: None,
+            fetching: false,
+            used: now,
+            wanted: now,
+        }
+    }
+
+    /// Due a `gitmoot run show`: listed lately, unfinished, not being asked,
+    /// and its answer old enough.
+    fn due(&self, now: Instant) -> bool {
+        !self.fetching
+            && !self.answer.finished()
+            && now.duration_since(self.wanted) < WANTED_FOR
+            && self
+                .fetched
+                .is_none_or(|at| now.duration_since(at) >= STATUS_REFRESH)
+    }
+
+    /// The answer is current: final, or given by gitmoot within
+    /// `STALE_ANSWER`. A run the pages stopped listing is not refreshed, so
+    /// its old answer may no longer hold.
+    fn current(&self, now: Instant) -> bool {
+        self.answer.finished()
+            || self
+                .fetched
+                .is_some_and(|at| now.duration_since(at) < STALE_ANSWER)
+    }
+
+    /// Whether the answer to show is final, without copying it.
+    fn shows_finished(&self, now: Instant) -> bool {
+        self.current(now) && self.answer.finished()
+    }
+
+    /// The answer to show: one that is no longer current shows as not yet
+    /// answered (the command line fills in what it can).
+    fn shown(&self, now: Instant) -> Answer {
+        match &self.answer {
+            Answer::Run(_) if !self.current(now) => Answer::Pending,
+            answer => answer.clone(),
+        }
+    }
+
+    /// Ends a fetch at `now`; `None` keeps the previous answer.
+    fn settle(&mut self, answer: Option<Answer>, now: Instant) {
+        self.fetching = false;
+        self.fetched = Some(now);
+        if let Some(answer) = answer {
+            self.answer = answer;
+        }
+    }
 }
 
 /// What a run's last export found.
@@ -390,15 +453,11 @@ pub(super) struct Gitmoot {
     swept: AtomicBool,
 }
 
-/// What gitmoot said about each run, and the runs waiting to ask it again.
-/// One lock keeps a run's `fetching` flag and its place in line together.
+/// What gitmoot said about each run, and the workers asking it again.
 #[derive(Default)]
 struct Runs {
     slots: HashMap<String, RunSlot>,
-    /// Runs due a `gitmoot run show` behind the page, oldest first; each
-    /// has `fetching` set.
-    queue: VecDeque<String>,
-    /// Workers answering `queue`.
+    /// Workers asking gitmoot about due runs (`RunSlot::due`).
     workers: usize,
 }
 
@@ -438,102 +497,116 @@ impl Gitmoot {
         }
     }
 
-    /// What gitmoot last said about run `id`, without asking it again.
-    fn cached(&self, id: &str) -> Answer {
+    /// The first `MAX_REVIEWS` of `candidates` (newest first) that `keep`
+    /// accepts, given whether each shows a final answer, with the answers
+    /// to show: one snapshot under one lock. Marks each listed run wanted.
+    fn list(
+        &self,
+        candidates: &[Request],
+        keep: impl Fn(&Request, bool) -> bool,
+    ) -> Vec<(usize, Answer)> {
+        let now = Instant::now();
         let mut runs = lock(&self.runs);
-        runs.slots.get_mut(id).map_or(Answer::Pending, |slot| {
-            slot.used = Instant::now();
-            slot.answer.clone()
-        })
+        let mut listed = Vec::new();
+        for (index, request) in candidates.iter().enumerate() {
+            if listed.len() == MAX_REVIEWS {
+                break;
+            }
+            let finished = runs
+                .slots
+                .get(&request.run_id)
+                .is_some_and(|slot| slot.shows_finished(now));
+            if !keep(request, finished) {
+                continue;
+            }
+            let slot = runs
+                .slots
+                .entry(request.run_id.clone())
+                .or_insert_with(|| RunSlot::new(now));
+            slot.used = now;
+            slot.wanted = now;
+            listed.push((index, slot.shown(now)));
+        }
+        evict(&mut runs.slots, CACHED_RUNS, "", |slot| {
+            (!slot.fetching).then_some(slot.used)
+        });
+        listed
     }
 
-    /// What gitmoot last said about run `id`, asking it again behind the
-    /// page when that answer is due and the line has room.
+    /// What gitmoot says about run `id`, asking it again when that is due:
+    /// behind the page, or before it reads when not in the background.
     fn answer(self: &Arc<Self>, id: &str) -> Answer {
-        let now = Instant::now();
-        let (answer, due, start_worker) = {
-            let mut guard = lock(&self.runs);
-            let runs = &mut *guard;
-            let line_open = !self.background || runs.queue.len() < MAX_QUEUED;
-            let slot = runs.slots.entry(id.to_owned()).or_insert_with(|| RunSlot {
-                answer: Answer::Pending,
-                fetched: None,
-                fetching: false,
-                used: now,
-            });
+        {
+            let now = Instant::now();
+            let mut runs = lock(&self.runs);
+            let slot = runs
+                .slots
+                .entry(id.to_owned())
+                .or_insert_with(|| RunSlot::new(now));
             slot.used = now;
-            let due = line_open
-                && !slot.fetching
-                && !slot.answer.finished()
-                && slot
-                    .fetched
-                    .is_none_or(|at| now.duration_since(at) >= STATUS_REFRESH);
-            slot.fetching |= due;
-            let answer = slot.answer.clone();
-            let start_worker = due && self.background && {
-                runs.queue.push_back(id.to_owned());
-                runs.workers < MAX_FETCHES
-            };
-            if start_worker {
-                runs.workers += 1;
-            }
+            slot.wanted = now;
             evict(&mut runs.slots, CACHED_RUNS, id, |slot| {
                 (!slot.fetching).then_some(slot.used)
             });
-            (answer, due, start_worker)
-        };
-        if !due {
-            return answer;
         }
-        if !self.background {
-            self.fetch(id);
-            return lock(&self.runs)
-                .slots
-                .get(id)
-                .map_or(Answer::Pending, |slot| slot.answer.clone());
-        }
-        if start_worker {
-            self.start_worker();
-        }
-        answer
+        self.refresh();
+        let now = Instant::now();
+        lock(&self.runs)
+            .slots
+            .get(id)
+            .map_or(Answer::Pending, |slot| slot.shown(now))
     }
 
-    /// Starts a worker answering the runs in line.
-    fn start_worker(self: &Arc<Self>) {
-        let this = Arc::clone(self);
-        if let Err(error) =
-            crate::thread_spawn::spawn_named("herdr-gitmoot-show", move || this.drain_fetches())
-        {
-            tracing::debug!(%error, "gitmoot review: could not start the status reader");
-            // No worker left to answer them: the runs wait for their next
-            // refresh instead.
+    /// Asks gitmoot about every due run: before returning when not in the
+    /// background, else by up to `MAX_FETCHES` workers, oldest answer first.
+    fn refresh(self: &Arc<Self>) {
+        if !self.background {
+            self.drain(false);
+            return;
+        }
+        let start = {
             let now = Instant::now();
-            let mut guard = lock(&self.runs);
-            let runs = &mut *guard;
-            runs.workers -= 1;
-            if runs.workers == 0 {
-                for id in runs.queue.drain(..) {
-                    if let Some(slot) = runs.slots.get_mut(&id) {
-                        slot.fetching = false;
-                        slot.fetched = Some(now);
-                    }
-                }
+            let mut runs = lock(&self.runs);
+            let due = runs.slots.values().filter(|slot| slot.due(now)).count();
+            let start = due.min(MAX_FETCHES.saturating_sub(runs.workers));
+            runs.workers += start;
+            start
+        };
+        for _ in 0..start {
+            let this = Arc::clone(self);
+            if let Err(error) =
+                crate::thread_spawn::spawn_named("herdr-gitmoot-show", move || this.drain(true))
+            {
+                tracing::debug!(%error, "gitmoot review: could not start the status reader");
+                // The runs stay due; a later page starts a worker for them.
+                lock(&self.runs).workers -= 1;
             }
         }
     }
 
-    /// Answers the runs in line until none is left.
-    fn drain_fetches(&self) {
+    /// Asks gitmoot about due runs until none is left. A `worker` leaves the
+    /// count in the same step that finds nothing due, so a page that saw it
+    /// counted cannot leave a due run without one.
+    fn drain(&self, worker: bool) {
         loop {
-            let next = {
+            let id = {
+                let now = Instant::now();
                 let mut runs = lock(&self.runs);
-                let next = runs.queue.pop_front();
-                if next.is_none() {
+                let next = runs
+                    .slots
+                    .iter_mut()
+                    .filter(|(_, slot)| slot.due(now))
+                    .min_by_key(|(_, slot)| slot.fetched)
+                    .map(|(id, slot)| {
+                        slot.fetching = true;
+                        id.clone()
+                    });
+                if next.is_none() && worker {
                     runs.workers -= 1;
                 }
                 next
             };
-            let Some(id) = next else {
+            let Some(id) = id else {
                 return;
             };
             self.fetch(&id);
@@ -558,18 +631,8 @@ impl Gitmoot {
                 None
             }
         };
-        self.settle(id, answer);
-    }
-
-    /// Ends a fetch of run `id`; `None` keeps the previous answer.
-    fn settle(&self, id: &str, answer: Option<Answer>) {
-        let mut runs = lock(&self.runs);
-        if let Some(slot) = runs.slots.get_mut(id) {
-            slot.fetching = false;
-            slot.fetched = Some(Instant::now());
-            if let Some(answer) = answer {
-                slot.answer = answer;
-            }
+        if let Some(slot) = lock(&self.runs).slots.get_mut(id) {
+            slot.settle(answer, Instant::now());
         }
     }
 
@@ -1179,30 +1242,33 @@ impl View<'_> {
             .rposition(|&record| self.index.record(record).kind == Kind::User);
         let in_newest_turn =
             |request: &Request| newest_prompt.is_none_or(|prompt| request.position > prompt);
-        // The cached answers decide which reviews the page lists, so a page
-        // asks gitmoot only about those, not about the history behind them.
-        let mut listed: Vec<Request> = requests
+        let keep = |request: &Request, finished: bool| !finished || in_newest_turn(request);
+        let mut candidates: Vec<Request> = requests.into_iter().rev().collect();
+        candidates.sort_by_key(|request| std::cmp::Reverse(request.requested_ms));
+        // The answers known so far pick what the page lists: only those are
+        // asked about, not the history behind them. The list is then picked
+        // again, from one snapshot, with what gitmoot has answered since: a
+        // review that just finished in an earlier turn leaves, and the next
+        // candidate takes its place (asked about on the next page).
+        gitmoot.list(&candidates, keep);
+        gitmoot.refresh();
+        let listed = gitmoot.list(&candidates, keep);
+        let mut answers: HashMap<usize, Answer> = listed.into_iter().collect();
+        let reviews: Vec<TranscriptReview> = candidates
             .into_iter()
-            .rev()
-            .filter(|request| {
-                !gitmoot.cached(&request.run_id).finished() || in_newest_turn(request)
-            })
-            .collect();
-        listed.sort_by_key(|request| std::cmp::Reverse(request.requested_ms));
-        listed.truncate(MAX_REVIEWS);
-        let reviews: Vec<TranscriptReview> = listed
-            .into_iter()
-            .filter_map(|request| {
-                let answer = gitmoot.answer(&request.run_id);
-                // An answer that just arrived can finish a review that
-                // belongs to an earlier turn.
-                (!answer.finished() || in_newest_turn(&request)).then(|| {
-                    if answer.finished() {
-                        gitmoot.probe(&request.run_id);
-                    }
-                    let conversation = gitmoot.conversation(&request.run_id);
-                    review(request, &answer, gitmoot.host.as_deref(), conversation)
-                })
+            .enumerate()
+            .filter_map(|(index, request)| {
+                let answer = answers.remove(&index)?;
+                if answer.finished() {
+                    gitmoot.probe(&request.run_id);
+                }
+                let conversation = gitmoot.conversation(&request.run_id);
+                Some(review(
+                    request,
+                    &answer,
+                    gitmoot.host.as_deref(),
+                    conversation,
+                ))
             })
             .collect();
         Ok((!reviews.is_empty()).then_some(reviews))
@@ -1463,11 +1529,14 @@ mod tests {
     }
 
     /// gitmoot answering every `run show` with `show` once `open` is set,
-    /// noting the runs asked about, and each export with nothing.
+    /// noting the runs asked about and the most asked at once, and each
+    /// export with nothing.
     struct Gated {
         show: Value,
         open: Arc<(Mutex<bool>, Condvar)>,
         asked: Arc<Mutex<Vec<String>>>,
+        in_flight: AtomicUsize,
+        peak: Arc<AtomicUsize>,
     }
 
     impl Runner for Gated {
@@ -1476,6 +1545,8 @@ mod tests {
                 return Ok(Vec::new());
             };
             lock(&self.asked).push((*id).to_owned());
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now, Ordering::SeqCst);
             let (open, opened) = &*self.open;
             let mut guard = lock(open);
             while !*guard {
@@ -1483,50 +1554,66 @@ mod tests {
                     .wait(guard)
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
             }
+            drop(guard);
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
             Ok(self.show.to_string().into_bytes())
         }
     }
 
-    /// A background gitmoot answering `show` once its gate opens; the gate,
-    /// and the runs asked about.
-    #[allow(clippy::type_complexity)] // A test fixture's three handles.
-    fn gated(
-        tag: &str,
-        show: Value,
-    ) -> (
-        Arc<Gitmoot>,
-        Arc<(Mutex<bool>, Condvar)>,
-        Arc<Mutex<Vec<String>>>,
-    ) {
-        let open = Arc::new((Mutex::new(false), Condvar::new()));
-        let asked = Arc::new(Mutex::new(Vec::new()));
-        let runner = Gated {
-            show,
-            open: Arc::clone(&open),
-            asked: Arc::clone(&asked),
-        };
-        let dir =
-            std::env::temp_dir().join(format!("herdr-gitmoot-test-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let gitmoot = Arc::new(Gitmoot::new(Box::new(runner), dir, None, true));
-        (gitmoot, open, asked)
+    /// A background gitmoot behind a gate.
+    struct Gate {
+        gitmoot: Arc<Gitmoot>,
+        open: Arc<(Mutex<bool>, Condvar)>,
+        asked: Arc<Mutex<Vec<String>>>,
+        peak: Arc<AtomicUsize>,
     }
 
-    /// Opens `gate` and waits until every worker has answered its line.
-    fn release(gitmoot: &Gitmoot, gate: &(Mutex<bool>, Condvar)) {
-        *lock(&gate.0) = true;
-        gate.1.notify_all();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            {
-                let runs = lock(&gitmoot.runs);
-                if runs.workers == 0 && runs.queue.is_empty() {
-                    return;
-                }
+    impl Gate {
+        fn new(tag: &str, show: Value) -> Self {
+            let open = Arc::new((Mutex::new(false), Condvar::new()));
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let runner = Gated {
+                show,
+                open: Arc::clone(&open),
+                asked: Arc::clone(&asked),
+                in_flight: AtomicUsize::new(0),
+                peak: Arc::clone(&peak),
+            };
+            let dir = std::env::temp_dir()
+                .join(format!("herdr-gitmoot-test-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let gitmoot = Arc::new(Gitmoot::new(Box::new(runner), dir, None, true));
+            Self {
+                gitmoot,
+                open,
+                asked,
+                peak,
             }
-            assert!(Instant::now() < deadline, "gitmoot was never answered");
-            std::thread::sleep(Duration::from_millis(5));
         }
+
+        /// Opens the gate and waits until every worker has finished.
+        fn release(&self) {
+            *lock(&self.open.0) = true;
+            self.open.1.notify_all();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while lock(&self.gitmoot.runs).workers > 0 {
+                assert!(Instant::now() < deadline, "gitmoot was never answered");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// The runs gitmoot was asked about, sorted.
+        fn asked(&self) -> Vec<String> {
+            let mut asked = lock(&self.asked).clone();
+            asked.sort();
+            asked
+        }
+    }
+
+    fn sorted(mut ids: Vec<String>) -> Vec<String> {
+        ids.sort();
+        ids
     }
 
     #[test]
@@ -1536,13 +1623,15 @@ mod tests {
         for n in 0..MAX_REVIEWS {
             request(&mut session, &format!("c{n}"), &format!("run-{n}"));
         }
-        let approved = show("succeeded", json!({"result": {"decision": "approved"}}));
-        let (gitmoot, gate, _) = gated("queue", approved);
+        let gate = Gate::new(
+            "queue",
+            show("succeeded", json!({"result": {"decision": "approved"}})),
+        );
         // One read while gitmoot is slow asks about more runs than run at
         // once; nobody reads the session again until gitmoot has answered.
-        reviews(&session, &gitmoot);
-        release(&gitmoot, &gate);
-        let statuses: Vec<_> = reviews(&session, &gitmoot)
+        reviews(&session, &gate.gitmoot);
+        gate.release();
+        let statuses: Vec<_> = reviews(&session, &gate.gitmoot)
             .into_iter()
             .map(|review| review.status)
             .collect();
@@ -1560,22 +1649,21 @@ mod tests {
         for n in 0..40 {
             request(&mut session, &format!("c{n}"), &format!("run-{n}"));
         }
-        let running = show("running", json!({}));
-        let (gitmoot, gate, asked) = gated("history", running);
-        let listed: Vec<String> = reviews(&session, &gitmoot)
+        let gate = Gate::new("history", show("running", json!({})));
+        let listed: Vec<String> = reviews(&session, &gate.gitmoot)
             .into_iter()
             .map(|review| review.run_id)
             .collect();
-        release(&gitmoot, &gate);
-        let mut asked = lock(&asked).clone();
-        asked.sort();
-        let mut expected = listed;
-        expected.sort();
-        assert_eq!(asked, expected, "only the listed reviews are asked about");
+        gate.release();
+        assert_eq!(
+            gate.asked(),
+            sorted(listed),
+            "only the listed reviews are asked about"
+        );
     }
 
     #[test]
-    fn the_line_for_gitmoot_stays_bounded_across_conversations() {
+    fn every_conversation_gets_its_listed_reviews_answered_four_at_a_time() {
         let sessions: Vec<Fixture> = (0..8)
             .map(|s| {
                 let mut session = Fixture::new(&format!("review-line-{s}"));
@@ -1586,30 +1674,71 @@ mod tests {
                 session
             })
             .collect();
-        let running = show("running", json!({}));
-        let (gitmoot, gate, asked) = gated("line", running);
+        let gate = Gate::new("line", show("running", json!({})));
+        // One read each while gitmoot is slow; nobody reads again.
+        let mut listed = Vec::new();
         for session in &sessions {
-            reviews(session, &gitmoot);
+            listed.extend(
+                reviews(session, &gate.gitmoot)
+                    .into_iter()
+                    .map(|review| review.run_id),
+            );
         }
-        release(&gitmoot, &gate);
-        let asked = lock(&asked).len();
-        assert!(
-            asked <= MAX_QUEUED + MAX_FETCHES,
-            "{asked} runs were let in line"
+        gate.release();
+        assert_eq!(
+            gate.asked(),
+            sorted(listed),
+            "every listed review is asked about"
         );
-        // The runs left out are asked on a later page.
-        for session in &sessions {
-            reviews(session, &gitmoot);
+        assert!(gate.peak.load(Ordering::SeqCst) <= MAX_FETCHES);
+    }
+
+    #[test]
+    fn a_review_that_finished_earlier_gives_its_place_to_the_next() {
+        let mut session = Fixture::new("review-refill");
+        session.user("one");
+        request(&mut session, "c-old", "run-old");
+        for n in 0..MAX_REVIEWS {
+            request(&mut session, &format!("c{n}"), &format!("run-{n}"));
         }
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while lock(&gitmoot.runs)
-            .slots
-            .values()
-            .any(|slot| slot.fetched.is_none())
-        {
-            assert!(Instant::now() < deadline, "a run was never asked about");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        session.user("two");
+        let done = show("succeeded", json!({"result": {"decision": "approved"}}));
+        let mut shows: Vec<(String, Value)> = (0..MAX_REVIEWS)
+            .map(|n| (format!("run-{n}"), done.clone()))
+            .collect();
+        shows.push(("run-old".to_owned(), show("running", json!({}))));
+        let shows: Vec<(&str, Value)> = shows
+            .iter()
+            .map(|(id, show)| (id.as_str(), show.clone()))
+            .collect();
+        let (runner, _) = fake(&shows, "");
+        // The ten newer reviews finish (in an earlier turn) while the page
+        // reads: the older, still running one takes their place.
+        let listed = reviews(&session, &gitmoot(runner, "refill"));
+        assert_eq!(ids(&listed), vec!["run-old"]);
+    }
+
+    #[test]
+    fn an_old_unfinished_answer_is_not_shown_as_current() {
+        let now = Instant::now();
+        let running = parse_run_show(show("running", json!({})).to_string().as_bytes()).unwrap();
+        let mut slot = RunSlot::new(now);
+        slot.settle(Some(Answer::Run(running)), now);
+        assert!(matches!(slot.shown(now), Answer::Run(_)));
+        // A review the pages stopped listing: its running answer is a
+        // minute old and may no longer hold.
+        let later = now + STALE_ANSWER;
+        assert_eq!(slot.shown(later), Answer::Pending);
+        assert!(!slot.due(later), "not listed lately: not asked again");
+        // A final answer stays.
+        let approved = parse_run_show(
+            show("succeeded", json!({"result": {"decision": "approved"}}))
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        slot.settle(Some(Answer::Run(approved)), now);
+        assert!(slot.shows_finished(later));
     }
 
     #[test]
