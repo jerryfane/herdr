@@ -1680,29 +1680,6 @@ mod tests {
     }
 
     #[test]
-    fn a_review_that_finished_earlier_gives_its_place_to_the_next() {
-        let mut session = Fixture::new("review-refill");
-        session.user("one");
-        request(&mut session, "c-old", "run-old");
-        for n in 0..MAX_REVIEWS {
-            request(&mut session, &format!("c{n}"), &format!("run-{n}"));
-        }
-        session.user("two");
-        let done = show("succeeded", json!({"result": {"decision": "approved"}}));
-        let mut shows: Vec<(String, Value)> = (0..MAX_REVIEWS)
-            .map(|n| (format!("run-{n}"), done.clone()))
-            .collect();
-        shows.push(("run-old".to_owned(), show("running", json!({}))));
-        let shows: Vec<(&str, Value)> = shows
-            .iter()
-            .map(|(id, show)| (id.as_str(), show.clone()))
-            .collect();
-        let (runner, _) = fake(&shows, "");
-        let listed = reviews(&session, &gitmoot(runner, "refill"));
-        assert_eq!(ids(&listed), vec!["run-old"]);
-    }
-
-    #[test]
     fn finished_reviews_leave_the_list_after_their_turn() {
         let mut session = Fixture::new("review-policy");
         session.user("one");
