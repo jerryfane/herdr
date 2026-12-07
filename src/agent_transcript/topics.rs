@@ -12,10 +12,12 @@
 //! again from the start.
 
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
 
 use serde::Deserialize;
 
@@ -24,8 +26,41 @@ use crate::api::schema::AgentTopicSession;
 const LIFECYCLE_TYPE: &str = "vibe-session-lifecycle";
 /// Where a session file's header must appear.
 const HEADER_BYTES: u64 = 16 * 1024;
-/// Session files whose scan is remembered.
-const CACHED_SCANS: usize = 64;
+/// Session files whose scan is remembered (evicted one-by-one LRU).
+const CACHED_SCANS: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            ctime: meta.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 struct Scan {
@@ -33,6 +68,10 @@ struct Scan {
     header: Vec<u8>,
     /// Bytes of whole lines read so far.
     scanned: u64,
+    /// Metadata stamp when the file was fully scanned up to EOF.
+    stamp: Option<FileStamp>,
+    /// Monotonic recency counter for single-entry LRU eviction.
+    last_used: u64,
     /// Topics in spawn order.
     topics: Vec<Topic>,
 }
@@ -46,6 +85,24 @@ struct Topic {
 
 static SCANS: LazyLock<Mutex<HashMap<PathBuf, Scan>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static SCAN_USE_TICK: AtomicU64 = AtomicU64::new(1);
+
+fn next_use_tick() -> u64 {
+    SCAN_USE_TICK.fetch_add(1, Ordering::Relaxed)
+}
+
+fn evict_lru_if_full(scans: &mut HashMap<PathBuf, Scan>, cap: usize, incoming: &Path) {
+    if scans.contains_key(incoming) || scans.len() < cap {
+        return;
+    }
+    if let Some(oldest) = scans
+        .iter()
+        .min_by_key(|(_, scan)| scan.last_used)
+        .map(|(path, _)| path.clone())
+    {
+        scans.remove(&oldest);
+    }
+}
 
 /// The topic transcripts of the session in `session`, in spawn order: every
 /// topic the session file records whose own session file exists.
@@ -76,6 +133,38 @@ pub(super) fn topic_session(session: &Path, id: &str) -> Option<PathBuf> {
 }
 
 fn scan(session: &Path) -> std::io::Result<Vec<Topic>> {
+    scan_with_capacity(session, &SCANS, CACHED_SCANS)
+}
+
+fn scan_with_capacity(
+    session: &Path,
+    cache: &Mutex<HashMap<PathBuf, Scan>>,
+    capacity: usize,
+) -> std::io::Result<Vec<Topic>> {
+    let meta = match fs::metadata(session) {
+        Ok(meta) => meta,
+        // omp names a new session's file before its first turn writes it.
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && session.parent().is_some_and(Path::is_dir) =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(error),
+    };
+    let stamp = FileStamp::from_metadata(&meta);
+    {
+        let mut scans = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = scans.get_mut(session) {
+            if cached.stamp == Some(stamp) && cached.scanned == stamp.len {
+                cached.last_used = next_use_tick();
+                return Ok(cached.topics.clone());
+            }
+        }
+    }
+
     let mut file = match File::open(session) {
         Ok(file) => file,
         // omp names a new session's file before its first turn writes it.
@@ -88,11 +177,14 @@ fn scan(session: &Path) -> std::io::Result<Vec<Topic>> {
         Err(error) => return Err(error),
     };
     let header = session_header(&mut file)?;
-    let len = file.metadata()?.len();
-    let previous = SCANS
+    let post_meta = file.metadata()?;
+    let len = post_meta.len();
+    let post_stamp = FileStamp::from_metadata(&post_meta);
+    let previous = cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(session);
+        .get(session)
+        .cloned();
     let mut scan = previous
         .filter(|scan| scan.header == header && scan.scanned <= len)
         .unwrap_or_else(|| Scan {
@@ -115,13 +207,13 @@ fn scan(session: &Path) -> std::io::Result<Vec<Topic>> {
             apply(&mut scan.topics, &line);
         }
     }
+    scan.stamp = (scan.scanned == len).then_some(post_stamp);
+    scan.last_used = next_use_tick();
     let topics = scan.topics.clone();
-    let mut scans = SCANS
+    let mut scans = cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if scans.len() >= CACHED_SCANS {
-        scans.clear();
-    }
+    evict_lru_if_full(&mut scans, capacity, session);
     scans.insert(session.to_path_buf(), scan);
     Ok(topics)
 }
@@ -311,6 +403,35 @@ mod tests {
         let session = Fixture::new("topics-fresh");
         std::fs::remove_file(&session.path).unwrap();
         assert_eq!(topic_sessions(&session.path).unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn topics_cache_evicts_single_lru_entry_instead_of_clearing_all() {
+        let cache: Mutex<HashMap<PathBuf, Scan>> = Mutex::new(HashMap::new());
+        let s0 = Fixture::new("topics-lru-0");
+        let s1 = Fixture::new("topics-lru-1");
+        let s2 = Fixture::new("topics-lru-2");
+        let s3 = Fixture::new("topics-lru-3");
+
+        // Fill cache to capacity 3.
+        scan_with_capacity(&s0.path, &cache, 3).unwrap();
+        scan_with_capacity(&s1.path, &cache, 3).unwrap();
+        scan_with_capacity(&s2.path, &cache, 3).unwrap();
+        // Touch s0 so s1 becomes the least recently used entry.
+        scan_with_capacity(&s0.path, &cache, 3).unwrap();
+        // Adding a 4th session must evict ONLY s1, keeping s0, s2, s3 cached.
+        scan_with_capacity(&s3.path, &cache, 3).unwrap();
+
+        let scans = cache.lock().unwrap();
+        assert_eq!(
+            scans.len(),
+            3,
+            "eviction must drop one LRU entry rather than wiping the entire cache"
+        );
+        assert!(scans.contains_key(&s0.path));
+        assert!(!scans.contains_key(&s1.path));
+        assert!(scans.contains_key(&s2.path));
+        assert!(scans.contains_key(&s3.path));
     }
 }
 

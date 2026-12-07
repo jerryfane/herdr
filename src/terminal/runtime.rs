@@ -533,6 +533,10 @@ impl TerminalRuntime {
         self.0.try_send_bytes(bytes)
     }
 
+    pub(crate) fn direct_input_handle(&self) -> crate::pane::DirectInputHandle {
+        self.0.direct_input_handle()
+    }
+
     pub(crate) fn validate_input_submission(&self, bytes: &[u8]) -> std::io::Result<()> {
         self.0.validate_input_submission(bytes)
     }

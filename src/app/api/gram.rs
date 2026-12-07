@@ -885,34 +885,19 @@ impl App {
     }
 
     pub(super) fn handle_gram_get_file(&mut self, id: String, params: GramGetFileParams) -> String {
-        let (message_id, file) = match self.gram_file_for_download(&params) {
-            Ok(found) => found,
+        let identity = match self.gram_download_caller_identity(&params) {
+            Ok(identity) => identity,
             Err(error) => return encode_error_body(id, error),
         };
-        if let Some(thumbnail) = params.thumbnail {
-            return gram_thumbnail_response(id, message_id, file, thumbnail.max_px);
-        }
-        match crate::persist::gram_files::read_message_file(&message_id, &file.name) {
-            Ok(bytes) => {
-                let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                encode_success(
-                    id,
-                    ResponseResult::GramFileContent {
-                        name: file.name,
-                        mime: file.mime,
-                        size: file.size,
-                        data_base64,
-                    },
-                )
-            }
-            Err(err) => encode_error(id, "gram_file_error", format!("failed to read file: {err}")),
-        }
+        gram_file_response(id, &params, identity.as_deref())
     }
 
-    /// Answers `gram.get_file` with `thumbnail` through `respond_to`: the
-    /// caller is checked here, the image decoded on a worker thread. Returns
-    /// false for any other request.
-    pub(crate) fn handle_deferred_gram_thumbnail_request(
+    /// Answers `gram.get_file` (both full attachments and thumbnails) through
+    /// `respond_to`: `no_session` and `caller_pane_id` are resolved here, while
+    /// `gram::load()`, disk read, base64 encoding, and thumbnail rendering run
+    /// on a worker thread so the main loop never stalls on disk or `.gram.lock`.
+    /// Returns false for any other request.
+    pub(crate) fn handle_deferred_gram_file_request(
         &self,
         request: Request,
         respond_to: Sender<String>,
@@ -920,12 +905,9 @@ impl App {
         let Method::GramGetFile(params) = request.method else {
             return false;
         };
-        let Some(thumbnail) = params.thumbnail else {
-            return false;
-        };
         let id = request.id;
-        let (message_id, file) = match self.gram_file_for_download(&params) {
-            Ok(found) => found,
+        let identity = match self.gram_download_caller_identity(&params) {
+            Ok(identity) => identity,
             Err(error) => {
                 let _ = respond_to.send(encode_error_body(id, error));
                 return true;
@@ -933,32 +915,31 @@ impl App {
         };
         let reply = respond_to.clone();
         let reply_id = id.clone();
-        let spawned = crate::thread_spawn::spawn_named("herdr-gram-thumbnail", move || {
-            let _ = reply.send(gram_thumbnail_response(
-                reply_id,
-                message_id,
-                file,
-                thumbnail.max_px,
-            ));
+        let thread_name = if params.thumbnail.is_some() {
+            "herdr-gram-thumbnail"
+        } else {
+            "herdr-gram-file"
+        };
+        let spawned = crate::thread_spawn::spawn_named(thread_name, move || {
+            let _ = reply.send(gram_file_response(reply_id, &params, identity.as_deref()));
         });
         if let Err(err) = spawned {
-            tracing::warn!(err = %err, "failed to spawn gram thumbnail renderer");
+            tracing::warn!(err = %err, "failed to spawn gram file reader");
             let _ = respond_to.send(encode_error(
                 id,
                 "gram_file_error",
-                format!("could not start the thumbnail renderer: {err}"),
+                format!("could not start the file reader: {err}"),
             ));
         }
         true
     }
 
-    /// The message id and attachment `gram.get_file` reads, once the caller
-    /// may: the owner (no caller pane) may download any file; an agent may
-    /// download only a file on a message it can see.
-    fn gram_file_for_download(
+    /// Resolve `no_session` and `caller_pane_id` on the app thread before
+    /// handing the disk/base64/thumbnail work to a worker thread.
+    fn gram_download_caller_identity(
         &self,
         params: &GramGetFileParams,
-    ) -> Result<(String, GramFile), ErrorBody> {
+    ) -> Result<Option<String>, ErrorBody> {
         let error = |code: &str, message: &str| ErrorBody {
             code: code.into(),
             message: message.into(),
@@ -966,32 +947,15 @@ impl App {
         if self.no_session {
             return Err(error("gram_unavailable", GRAM_UNAVAILABLE));
         }
-        let identity = match params.caller_pane_id.as_deref() {
-            Some(pane) => Some(self.caller_identity(pane).ok_or_else(|| {
+        match params.caller_pane_id.as_deref() {
+            Some(pane) => Ok(Some(self.caller_identity(pane).ok_or_else(|| {
                 error(
                     "unknown_caller",
                     "caller_pane_id is not a known pane; omit it to read as the owner",
                 )
-            })?),
-            None => None,
-        };
-        let item = crate::persist::gram::load()
-            .into_iter()
-            .find(|item| item.id == params.id)
-            .ok_or_else(|| error("not_found", "no gram message with that id"))?;
-        if identity
-            .as_deref()
-            .is_some_and(|identity| !agent_can_see(&item, identity))
-        {
-            return Err(error(
-                "forbidden",
-                "you can only download a file on a message you can see",
-            ));
+            })?)),
+            None => Ok(None),
         }
-        let file = item
-            .file
-            .ok_or_else(|| error("no_file", "that message has no attached file"))?;
-        Ok((item.id, file))
     }
     pub(super) fn handle_gram_get_file_chunk(
         &mut self,
@@ -1399,6 +1363,46 @@ fn gram_unavailable(id: String) -> String {
 }
 
 const GRAM_UNAVAILABLE: &str = "gram requires the shared herdr server";
+
+/// The reply to `gram.get_file` (full attachment or thumbnail). Loads the gram
+/// store, checks agent visibility, and reads/encodes the attachment off the app
+/// thread.
+fn gram_file_response(id: String, params: &GramGetFileParams, identity: Option<&str>) -> String {
+    let Some(item) = crate::persist::gram::load()
+        .into_iter()
+        .find(|item| item.id == params.id)
+    else {
+        return encode_error(id, "not_found", "no gram message with that id");
+    };
+    if identity.is_some_and(|identity| !agent_can_see(&item, identity)) {
+        return encode_error(
+            id,
+            "forbidden",
+            "you can only download a file on a message you can see",
+        );
+    }
+    let Some(file) = item.file else {
+        return encode_error(id, "no_file", "that message has no attached file");
+    };
+    if let Some(thumbnail) = params.thumbnail {
+        return gram_thumbnail_response(id, item.id, file, thumbnail.max_px);
+    }
+    match crate::persist::gram_files::read_message_file(&item.id, &file.name) {
+        Ok(bytes) => {
+            let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            encode_success(
+                id,
+                ResponseResult::GramFileContent {
+                    name: file.name,
+                    mime: file.mime,
+                    size: file.size,
+                    data_base64,
+                },
+            )
+        }
+        Err(err) => encode_error(id, "gram_file_error", format!("failed to read file: {err}")),
+    }
+}
 
 /// The reply to `gram.get_file {thumbnail}` for the attachment `file` of
 /// `message_id`. Decodes the image on a miss, so it runs off the app thread
@@ -2308,6 +2312,37 @@ mod tests {
             list_digest("store-1", &messages),
             list_digest("store-1", &messages)
         );
+    }
+
+    #[test]
+    fn deferred_gram_get_file_answers_full_attachment_on_worker_thread() {
+        with_gram_dirs("deferred-full-file", |app| {
+            let payload = b"full gram attachment payload for worker thread";
+            let (message_id, _file) = post_image(app, "up-full", payload);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let handled = app.handle_deferred_gram_file_request(
+                Request {
+                    id: "gf-1".into(),
+                    method: Method::GramGetFile(GramGetFileParams {
+                        id: message_id,
+                        caller_pane_id: None,
+                        thumbnail: None,
+                    }),
+                },
+                tx,
+            );
+            assert!(
+                handled,
+                "full gram.get_file (thumbnail: None) must be deferred to a worker thread"
+            );
+            let raw = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(parsed["result"]["type"], "gram_file_content", "{parsed}");
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(parsed["result"]["data_base64"].as_str().unwrap())
+                .unwrap();
+            assert_eq!(decoded, payload);
+        });
     }
 
     /// ...and a function of the CONTENT, so any change the client would render also

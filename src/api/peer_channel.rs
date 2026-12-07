@@ -60,6 +60,10 @@ const CHANNEL_RETRY_MAX: Duration = Duration::from_secs(30);
 /// deadline.
 const CHANNEL_WAIT_POLL: Duration = Duration::from_millis(20);
 const CHANNEL_ID_PREFIX: &str = "herdr-peer-channel:";
+/// Maximum byte length of one framed reply header line (`{"frame":...}`).
+const MAX_FRAME_HEADER_BYTES: usize = 4 * 1024;
+/// Upper bound on concurrent partially-reassembled framed replies.
+const MAX_PARTIAL_FRAMES: usize = API_BRIDGE_MULTI_MAX_IN_FLIGHT * 4;
 
 /// Builds the command that starts `api-bridge --multi` on the peer. The
 /// channel sets the command's stdio itself.
@@ -73,12 +77,18 @@ pub(crate) struct PeerChannel {
     closed: AtomicBool,
     in_flight: AtomicUsize,
     next_id: AtomicU64,
+    /// Monotonic generation bumped on `recycle()`, `close()`, or
+    /// `drop_connection()` so an in-flight `Connection::open()` started before
+    /// a reset never installs a stale connection.
+    open_generation: AtomicU64,
     state: Mutex<ChannelState>,
 }
 
 #[derive(Default)]
 struct ChannelState {
     connection: Option<Arc<Connection>>,
+    /// True while one caller is executing `Connection::open()` outside the lock.
+    opening: bool,
     /// Consecutive failed opens or connections that died before answering
     /// any request.
     failures: u32,
@@ -103,8 +113,19 @@ impl PeerChannel {
             closed: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
             next_id: AtomicU64::new(0),
+            open_generation: AtomicU64::new(0),
             state: Mutex::new(ChannelState::default()),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_framed_for_test(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .connection
+            .as_ref()
+            .is_some_and(|conn| conn.shared.framed.load(Ordering::Acquire))
     }
 
     /// Record whether the peer's latest poll advertised `api_bridge_multi`.
@@ -127,6 +148,7 @@ impl PeerChannel {
     /// stdin closes and its process is stopped, so the bridge never has a
     /// request taken from it. The next lease opens a new bridge at once.
     pub(crate) fn recycle(&self) {
+        self.open_generation.fetch_add(1, Ordering::AcqRel);
         let retired = self
             .state
             .lock()
@@ -139,6 +161,7 @@ impl PeerChannel {
     }
 
     fn drop_connection(&self) {
+        self.open_generation.fetch_add(1, Ordering::AcqRel);
         let connection = self
             .state
             .lock()
@@ -207,44 +230,82 @@ impl PeerChannel {
     }
 
     fn connection(&self, running: Option<&AtomicBool>) -> Option<Arc<Connection>> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(connection) = &state.connection {
-            if !connection.shared.is_dead() {
-                return Some(Arc::clone(connection));
+        let start_generation = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(connection) = &state.connection {
+                if !connection.shared.is_dead() {
+                    return Some(Arc::clone(connection));
+                }
+                let proved = connection.shared.proved.load(Ordering::Acquire);
+                state.connection = None;
+                // A connection that answered requests before dying is replaced at
+                // once; one that keeps dying unproven backs off like a failed open.
+                state.failures = if proved { 1 } else { state.failures + 1 };
+                state.retry_at = Some(Instant::now() + retry_delay(state.failures - 1));
             }
-            let proved = connection.shared.proved.load(Ordering::Acquire);
-            state.connection = None;
-            // A connection that answered requests before dying is replaced at
-            // once; one that keeps dying unproven backs off like a failed open.
-            state.failures = if proved { 1 } else { state.failures + 1 };
-            state.retry_at = Some(Instant::now() + retry_delay(state.failures - 1));
+            if state
+                .retry_at
+                .is_some_and(|retry_at| Instant::now() < retry_at)
+            {
+                return None;
+            }
+            if state.opening {
+                // Another thread is already opening the SSH channel; fall back
+                // immediately instead of blocking up to 15s on `self.state`.
+                return None;
+            }
+            state.opening = true;
+            self.open_generation.load(Ordering::Acquire)
+        };
+
+        struct OpeningReset<'a>(&'a PeerChannel);
+        impl Drop for OpeningReset<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .opening = false;
+            }
         }
-        if state
-            .retry_at
-            .is_some_and(|retry_at| Instant::now() < retry_at)
-        {
-            return None;
-        }
+        let reset_guard = OpeningReset(self);
+
         let abort = || {
             self.closed.load(Ordering::Acquire)
+                || !self.advertised.load(Ordering::Acquire)
+                || self.open_generation.load(Ordering::Acquire) != start_generation
                 || running.is_some_and(|running| !running.load(Ordering::Relaxed))
         };
         let handshake_id = self.next_channel_id();
-        match Connection::open(&self.launcher, &handshake_id, &abort) {
-            Ok(connection) if !abort() => {
-                let connection = Arc::new(connection);
-                state.connection = Some(Arc::clone(&connection));
-                state.retry_at = None;
-                Some(connection)
+        let hello_id = self.next_channel_id();
+        let opened = Connection::open(&self.launcher, &handshake_id, &hello_id, &abort);
+
+        // Install or discard under the lock, then release `opening` before
+        // dropping any discarded connection outside the lock.
+        let (installed, discarded) = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.opening = false;
+            match opened {
+                Ok(connection) if !abort() => {
+                    let connection = Arc::new(connection);
+                    state.connection = Some(Arc::clone(&connection));
+                    state.retry_at = None;
+                    (Some(connection), None)
+                }
+                Ok(connection) => (None, Some(connection)),
+                Err(error) => {
+                    if !abort() {
+                        state.failures += 1;
+                        state.retry_at = Some(Instant::now() + retry_delay(state.failures));
+                        tracing::warn!(%error, "federation peer channel did not open; using per-request bridge");
+                    }
+                    (None, None)
+                }
             }
-            Ok(_) => None,
-            Err(error) => {
-                state.failures += 1;
-                state.retry_at = Some(Instant::now() + retry_delay(state.failures));
-                tracing::warn!(%error, "federation peer channel did not open; using per-request bridge");
-                None
-            }
-        }
+        };
+        std::mem::forget(reset_guard);
+        drop(discarded);
+        installed
     }
 
     fn next_channel_id(&self) -> String {
@@ -425,6 +486,12 @@ struct ConnectionShared {
     pending: Mutex<Option<HashMap<String, mpsc::SyncSender<io::Result<Reply>>>>>,
     /// The connection answered a request (not just the verification ping).
     proved: AtomicBool,
+    /// True once `bridge.hello {frames: true}` was accepted and the reader
+    /// switched to framed mode.
+    framed: AtomicBool,
+    /// Expected channel id of the `bridge.hello` handshake reply so the reader
+    /// switches to framed mode on the exact reply line with zero race.
+    hello_id: String,
     child: Mutex<Child>,
 }
 
@@ -499,6 +566,7 @@ impl Connection {
     fn open(
         launcher: &ChannelLauncher,
         handshake_id: &str,
+        hello_id: &str,
         abort: &dyn Fn() -> bool,
     ) -> io::Result<Self> {
         let mut command = launcher()?;
@@ -520,6 +588,8 @@ impl Connection {
         let shared = Arc::new(ConnectionShared {
             pending: Mutex::new(Some(HashMap::new())),
             proved: AtomicBool::new(false),
+            framed: AtomicBool::new(false),
+            hello_id: hello_id.to_owned(),
             child: Mutex::new(child),
         });
         let reader_shared = Arc::clone(&shared);
@@ -539,33 +609,24 @@ impl Connection {
             stdin: Mutex::new(Some(stdin)),
             reader: Mutex::new(Some(reader)),
         };
-        connection.verify(handshake_id, abort)?;
+        connection.verify(handshake_id, hello_id, abort)?;
         Ok(connection)
     }
 
-    /// Ping through the new channel and require `api_bridge_multi` in the
-    /// answer, proving the remote binary runs `api-bridge --multi` for the
-    /// selected session.
-    fn verify(&self, handshake_id: &str, abort: &dyn Fn() -> bool) -> io::Result<()> {
-        let mut line = serde_json::to_vec(&Request {
-            id: handshake_id.to_owned(),
-            method: Method::Ping(PingParams::default()),
-        })
-        .map_err(io::Error::other)?;
-        line.push(b'\n');
-        let replies = self
-            .send(handshake_id, &line)
-            .map_err(|error| match error {
-                ProxyError::Connect(error) | ProxyError::Read(error) => error,
-            })?;
-        let deadline = Instant::now() + CHANNEL_OPEN_TIMEOUT;
-        let reply = loop {
+    fn wait_handshake_reply(
+        &self,
+        replies: &mpsc::Receiver<io::Result<Reply>>,
+        deadline: Instant,
+        abort: &dyn Fn() -> bool,
+        what: &str,
+    ) -> io::Result<Reply> {
+        loop {
             match replies.recv_timeout(CHANNEL_WAIT_POLL) {
-                Ok(reply) => break reply?,
+                Ok(reply) => return reply,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
-                        "federation peer channel closed before answering its ping",
+                        format!("federation peer channel closed before answering its {what}"),
                     ));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -579,10 +640,37 @@ impl Connection {
             if Instant::now() >= deadline {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "federation peer channel did not answer its ping",
+                    format!("federation peer channel did not answer its {what}"),
                 ));
             }
-        };
+        }
+    }
+
+    /// Ping through the new channel and require `api_bridge_multi` in the
+    /// answer, proving the remote binary runs `api-bridge --multi` for the
+    /// selected session. When the peer also advertises `api_bridge_frames`,
+    /// negotiate `bridge.hello {frames: true}` so large replies interleave and
+    /// never HoL-block concurrent interactive keystrokes (falling back cleanly
+    /// to unframed mode if the bridge rejects `bridge.hello`).
+    fn verify(
+        &self,
+        handshake_id: &str,
+        hello_id: &str,
+        abort: &dyn Fn() -> bool,
+    ) -> io::Result<()> {
+        let mut line = serde_json::to_vec(&Request {
+            id: handshake_id.to_owned(),
+            method: Method::Ping(PingParams::default()),
+        })
+        .map_err(io::Error::other)?;
+        line.push(b'\n');
+        let replies = self
+            .send(handshake_id, &line)
+            .map_err(|error| match error {
+                ProxyError::Connect(error) | ProxyError::Read(error) => error,
+            })?;
+        let deadline = Instant::now() + CHANNEL_OPEN_TIMEOUT;
+        let reply = self.wait_handshake_reply(&replies, deadline, abort, "ping")?;
         let pong: serde_json::Value = serde_json::from_slice(&reply.line)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let multi = pong
@@ -593,14 +681,39 @@ impl Connection {
                 .pointer("/result/capabilities/api_bridge_multi")
                 .and_then(serde_json::Value::as_bool)
                 == Some(true);
-        if multi {
-            Ok(())
-        } else {
-            Err(io::Error::new(
+        if !multi {
+            return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "federation peer api-bridge does not advertise api_bridge_multi",
-            ))
+            ));
         }
+
+        let supports_frames = pong
+            .pointer("/result/capabilities/api_bridge_frames")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        if supports_frames {
+            let mut hello_line = serde_json::to_vec(&serde_json::json!({
+                "id": hello_id,
+                "method": "bridge.hello",
+                "params": { "frames": true },
+            }))
+            .map_err(io::Error::other)?;
+            hello_line.push(b'\n');
+            let hello_replies = self
+                .send(hello_id, &hello_line)
+                .map_err(|error| match error {
+                    ProxyError::Connect(error) | ProxyError::Read(error) => error,
+                })?;
+            let hello_reply =
+                self.wait_handshake_reply(&hello_replies, deadline, abort, "bridge.hello")?;
+            if !bridge_hello_enabled_frames(&hello_reply.line) {
+                tracing::debug!(
+                    "federation peer bridge did not enable frames on bridge.hello; staying unframed"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Register `channel_id`, then write `line`. A failed write kills the
@@ -695,8 +808,47 @@ fn read_replies(stdout: ChildStdout, shared: &ConnectionShared) {
     shared.kill();
 }
 
-/// Hand every response line to its waiter until the channel ends or garbles;
-/// returns why it stopped.
+fn bridge_hello_enabled_frames(line: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
+        return false;
+    };
+    value
+        .pointer("/result/type")
+        .and_then(serde_json::Value::as_str)
+        == Some("bridge_hello")
+        && value
+            .pointer("/result/frames")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+}
+
+#[derive(Deserialize)]
+struct FrameHeader {
+    frame: String,
+    len: usize,
+    last: bool,
+    #[serde(default)]
+    abort: bool,
+}
+
+#[derive(Default)]
+struct PartialFramedReply {
+    buf: Vec<u8>,
+    too_long: bool,
+}
+
+fn drain_exact(reader: &mut impl BufRead, mut remaining: usize) -> io::Result<()> {
+    let mut discard = [0u8; 8192];
+    while remaining > 0 {
+        let step = remaining.min(discard.len());
+        reader.read_exact(&mut discard[..step])?;
+        remaining -= step;
+    }
+    Ok(())
+}
+
+/// Hand every response line (or interleaved frame after `bridge.hello`) to its
+/// waiter until the channel ends or garbles; returns why it stopped.
 fn dispatch_replies(reader: &mut impl BufRead, shared: &ConnectionShared) -> io::Error {
     let garbled = || {
         io::Error::new(
@@ -705,40 +857,148 @@ fn dispatch_replies(reader: &mut impl BufRead, shared: &ConnectionShared) -> io:
         )
     };
     let mut line = Vec::new();
+    let mut framed = false;
+    let mut partials: HashMap<String, PartialFramedReply> = HashMap::new();
     loop {
-        match read_reply_line(reader, &mut line) {
+        if !framed {
+            match read_reply_line(reader, &mut line) {
+                Err(error) => return error,
+                Ok(ReplyLine::Eof) => {
+                    return io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "federation peer channel closed",
+                    );
+                }
+                Ok(ReplyLine::Line) => {
+                    let Some(trimmed) = trimmed_range(&line) else {
+                        continue;
+                    };
+                    line.truncate(trimmed.end);
+                    line.drain(..trimmed.start);
+                    let Some((channel_id, id)) = channel_id(&line, true) else {
+                        return garbled();
+                    };
+                    if channel_id == shared.hello_id && bridge_hello_enabled_frames(&line) {
+                        framed = true;
+                        shared.framed.store(true, Ordering::Release);
+                    }
+                    let line = std::mem::take(&mut line);
+                    shared.deliver(&channel_id, Ok(Reply { line, id }));
+                }
+                Ok(ReplyLine::TooLong) => {
+                    let start = trimmed_range(&line).map_or(0, |range| range.start);
+                    let Some((channel_id, _)) = channel_id(&line[start..], false) else {
+                        return garbled();
+                    };
+                    shared.deliver(
+                        &channel_id,
+                        Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "federation response line is too large",
+                        )),
+                    );
+                }
+            }
+            continue;
+        }
+
+        // Framed mode: each frame is `<header JSON>\n<len raw bytes>`.
+        line.clear();
+        let header_limit = MAX_FRAME_HEADER_BYTES as u64 + 1;
+        match reader
+            .by_ref()
+            .take(header_limit)
+            .read_until(b'\n', &mut line)
+        {
             Err(error) => return error,
-            Ok(ReplyLine::Eof) => {
+            Ok(0) => {
                 return io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "federation peer channel closed",
                 );
             }
-            Ok(ReplyLine::Line) => {
-                let Some(trimmed) = trimmed_range(&line) else {
-                    continue;
-                };
-                line.truncate(trimmed.end);
-                line.drain(..trimmed.start);
-                let Some((channel_id, id)) = channel_id(&line, true) else {
-                    return garbled();
-                };
-                let line = std::mem::take(&mut line);
-                shared.deliver(&channel_id, Ok(Reply { line, id }));
+            Ok(_) => {}
+        }
+        if line.last() != Some(&b'\n') {
+            return io::Error::new(
+                io::ErrorKind::InvalidData,
+                "federation peer channel sent a truncated or oversized frame header",
+            );
+        }
+        line.pop();
+        let header: FrameHeader = match serde_json::from_slice(&line) {
+            Ok(header) => header,
+            Err(_) => {
+                return io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "federation peer channel sent an invalid frame header",
+                );
             }
-            Ok(ReplyLine::TooLong) => {
-                let start = trimmed_range(&line).map_or(0, |range| range.start);
-                let Some((channel_id, _)) = channel_id(&line[start..], false) else {
-                    return garbled();
-                };
+        };
+        if header.len > PEER_CHANNEL_MAX_RESPONSE_BYTES {
+            return io::Error::new(
+                io::ErrorKind::InvalidData,
+                "federation peer channel sent an oversized frame payload",
+            );
+        }
+        if header.abort {
+            if let Err(error) = drain_exact(reader, header.len) {
+                return error;
+            }
+            partials.remove(&header.frame);
+            continue;
+        }
+        if !partials.contains_key(&header.frame) && partials.len() >= MAX_PARTIAL_FRAMES {
+            return io::Error::new(
+                io::ErrorKind::InvalidData,
+                "federation peer channel exceeded partial frame limit",
+            );
+        }
+        let partial = partials.entry(header.frame.clone()).or_default();
+        if partial.too_long
+            || partial.buf.len().saturating_add(header.len) > PEER_CHANNEL_MAX_RESPONSE_BYTES
+        {
+            partial.too_long = true;
+            partial.buf.clear();
+            if let Err(error) = drain_exact(reader, header.len) {
+                return error;
+            }
+        } else if header.len > 0 {
+            let start = partial.buf.len();
+            partial.buf.resize(start + header.len, 0);
+            if let Err(error) = reader.read_exact(&mut partial.buf[start..]) {
+                return error;
+            }
+        }
+        if header.last {
+            let Some(mut completed) = partials.remove(&header.frame) else {
+                continue;
+            };
+            if completed.too_long {
                 shared.deliver(
-                    &channel_id,
+                    &header.frame,
                     Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "federation response line is too large",
                     )),
                 );
+                continue;
             }
+            let Some(trimmed) = trimmed_range(&completed.buf) else {
+                return garbled();
+            };
+            completed.buf.truncate(trimmed.end);
+            completed.buf.drain(..trimmed.start);
+            let Some((channel_id, id)) = channel_id(&completed.buf, true) else {
+                return garbled();
+            };
+            shared.deliver(
+                &channel_id,
+                Ok(Reply {
+                    line: completed.buf,
+                    id,
+                }),
+            );
         }
     }
 }

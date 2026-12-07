@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::api::input_registry::{DirectInputRegistry, DirectSendError};
 use crate::api::schema::{
     ErrorBody, ErrorResponse, Method, PaneInputStreamParams, PaneSendInputParams,
     PaneSendTextParams, Request, ResponseResult, SuccessResponse,
@@ -29,7 +30,10 @@ use crate::api::schema::{
 use crate::api::{ApiRequestSender, ApiStream};
 use crate::ipc::is_connection_closed_error;
 
-use super::stream_read::{read_line, stream_is_running};
+use super::stream_read::{
+    begin_channel_reads, end_channel_reads, stream_is_running, LineReader,
+    SMALL_LINE_READ_CHUNK_BYTES,
+};
 use super::{
     api_response_outcome, dispatch_to_app_with_timeout, write_json_line,
     write_json_line_allow_disconnect, write_text_line_allow_disconnect, APP_RESPONSE_TIMEOUT,
@@ -77,6 +81,7 @@ struct InputFrameError {
 /// `fenced` is the caller's mount namespace when the caller is inside a pane
 /// fence: the open and every frame then go through the own-pane check, so a
 /// stream cannot outlive the caller's ownership of the pane.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn serve(
     mut stream: ApiStream,
     request_id: String,
@@ -84,6 +89,7 @@ pub(super) fn serve(
     fenced: Option<u64>,
     api_tx: &ApiRequestSender,
     running: &Arc<AtomicBool>,
+    direct_input: Option<&Arc<DirectInputRegistry>>,
 ) -> std::io::Result<()> {
     serve_with_open_timeout(
         &mut stream,
@@ -94,6 +100,7 @@ pub(super) fn serve(
         running,
         APP_RESPONSE_TIMEOUT,
         None,
+        direct_input,
     )
 }
 
@@ -108,6 +115,7 @@ pub(super) type StreamGuard<'a> = &'a mut dyn FnMut(bool) -> Option<String>;
 /// that line is sent and the stream ends, so a removed, expired or narrowed
 /// grant cannot type another key. Unix only, like the owner gate.
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn serve_guarded(
     stream: &mut ApiStream,
     request_id: String,
@@ -115,6 +123,7 @@ pub(super) fn serve_guarded(
     api_tx: &ApiRequestSender,
     running: &Arc<AtomicBool>,
     guard: StreamGuard<'_>,
+    direct_input: Option<&Arc<DirectInputRegistry>>,
 ) -> std::io::Result<()> {
     serve_with_open_timeout(
         stream,
@@ -125,6 +134,7 @@ pub(super) fn serve_guarded(
         running,
         APP_RESPONSE_TIMEOUT,
         Some(guard),
+        direct_input,
     )
 }
 
@@ -143,16 +153,23 @@ fn scoped(method: Method, fenced: Option<u64>) -> Method {
 fn serve_with_open_timeout(
     stream: &mut ApiStream,
     request_id: String,
-    params: PaneInputStreamParams,
+    mut params: PaneInputStreamParams,
     fenced: Option<u64>,
     api_tx: &ApiRequestSender,
     running: &Arc<AtomicBool>,
     open_timeout: Duration,
     guard: Option<StreamGuard<'_>>,
+    direct_input: Option<&Arc<DirectInputRegistry>>,
 ) -> std::io::Result<()> {
     let pane_id = params.pane_id.clone();
     let input_source = params.input_source;
     let stream_active = Arc::new(AtomicBool::new(true));
+    let attachment_id = if fenced.is_none() {
+        direct_input.map(|registry| registry.next_attachment_id())
+    } else {
+        None
+    };
+    params.stream_attachment_id = attachment_id;
 
     // Open handshake: validate the pane exists (and reject an unknown pane) before
     // upgrading the connection into a held-open frame loop.
@@ -167,9 +184,15 @@ fn serve_with_open_timeout(
         Some(open_timeout),
     );
     if api_response_outcome(&open_response) != "ok" {
+        if let (Some(registry), Some(attachment_id)) = (direct_input, attachment_id) {
+            registry.remove_attachment(attachment_id);
+        }
         stream_active.store(false, Ordering::Release);
         return write_text_line_allow_disconnect(stream, &open_response);
     }
+
+    let direct_target =
+        attachment_id.and_then(|id| direct_input.and_then(|registry| registry.take_attachment(id)));
 
     if let Err(err) = write_json_line(
         stream,
@@ -195,6 +218,8 @@ fn serve_with_open_timeout(
         running,
         &stream_active,
         guard,
+        direct_target,
+        direct_input,
     );
     stream_active.store(false, Ordering::Release);
     result
@@ -211,17 +236,56 @@ fn serve_frames(
     running: &Arc<AtomicBool>,
     stream_active: &Arc<AtomicBool>,
     mut guard: Option<StreamGuard<'_>>,
+    mut direct_target: Option<Arc<crate::api::input_registry::DirectInputTarget>>,
+    direct_input: Option<&Arc<DirectInputRegistry>>,
 ) -> std::io::Result<()> {
+    let read_mode = begin_channel_reads(stream)?;
+    let result = serve_frames_buffered(
+        stream,
+        read_mode,
+        request_id,
+        pane_id,
+        input_source,
+        fenced,
+        api_tx,
+        running,
+        stream_active,
+        &mut guard,
+        &mut direct_target,
+        direct_input,
+    );
+    end_channel_reads(stream, read_mode);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_frames_buffered(
+    stream: &mut ApiStream,
+    read_mode: super::stream_read::ChannelReadMode,
+    request_id: &str,
+    pane_id: &str,
+    input_source: Option<crate::api::schema::InputSource>,
+    fenced: Option<u64>,
+    api_tx: &ApiRequestSender,
+    running: &Arc<AtomicBool>,
+    stream_active: &Arc<AtomicBool>,
+    guard: &mut Option<StreamGuard<'_>>,
+    direct_target: &mut Option<Arc<crate::api::input_registry::DirectInputTarget>>,
+    direct_input: Option<&Arc<DirectInputRegistry>>,
+) -> std::io::Result<()> {
+    let mut reader = LineReader::with_chunk_size(SMALL_LINE_READ_CHUNK_BYTES);
     let mut last_seq: Option<u64> = None;
     while stream_is_running(running, stream_active) {
         let mut ended = None;
-        let read = read_line(
+        let read = reader.read_line_guarded(
             stream,
+            read_mode,
             running,
             stream_active,
             MAX_INPUT_FRAME_BYTES,
             INPUT_FRAME_IDLE_TIMEOUT,
             INPUT_FRAME_TOTAL_TIMEOUT,
+            None,
             "input frame",
             &mut || {
                 ended = guard.as_mut().and_then(|guard| guard(false));
@@ -274,6 +338,51 @@ fn serve_frames(
 
         let ack = frame.ack;
         let seq = frame.seq;
+        // In full, on this thread, after the frame was read: a grant removed
+        // a moment ago never gets this frame through.
+        if let Some(line) = guard.as_mut().and_then(|guard| guard(true)) {
+            return write_text_line_allow_disconnect(stream, &line);
+        }
+
+        // Direct fast path: unfenced raw text frames push straight to the pane's
+        // PTY actor without waiting on the single-threaded HeadlessServer loop.
+        if frame.keys.is_empty() && fenced.is_none() {
+            if let Some(target) = direct_target.as_ref().filter(|target| target.is_alive()) {
+                match target.send_text(
+                    &frame.text,
+                    input_source,
+                    Some(running),
+                    Some(stream_active),
+                ) {
+                    Ok(()) => {
+                        if ack {
+                            write_json_line_allow_disconnect(stream, &InputAck { seq, ok: true })?;
+                        }
+                        continue;
+                    }
+                    Err(DirectSendError::Cancelled) => return Ok(()),
+                    Err(DirectSendError::Full) => {
+                        write_json_line_allow_disconnect(
+                            stream,
+                            &InputFrameError {
+                                seq,
+                                error: ErrorBody {
+                                    code: "pane_send_failed".into(),
+                                    message: "pty input queue is full".into(),
+                                },
+                            },
+                        )?;
+                        return Ok(());
+                    }
+                    Err(DirectSendError::Closed) => {
+                        *direct_target = None;
+                    }
+                }
+            } else if direct_target.is_some() {
+                *direct_target = None;
+            }
+        }
+
         // Raw terminal bytes (the client's keystroke stream) go through send_text
         // so control bytes — backspace, ctrl-c, shift+tab, arrows — reach the PTY
         // RAW. send_input would run them through encode_api_text, which
@@ -281,7 +390,8 @@ fn serve_frames(
         // 2004 on (interactive shells, editors, Claude Code), turning a control
         // byte into inert paste content instead of a key action (issue #62). Only
         // frames that carry named `keys` need the send_input encoding path.
-        let method = if frame.keys.is_empty() {
+        let is_raw_text = frame.keys.is_empty();
+        let method = if is_raw_text {
             Method::PaneSendText(PaneSendTextParams {
                 pane_id: pane_id.to_string(),
                 text: frame.text,
@@ -296,11 +406,6 @@ fn serve_frames(
                 input_source,
             })
         };
-        // In full, on this thread, after the frame was read: a grant removed
-        // a moment ago never gets this frame through.
-        if let Some(line) = guard.as_mut().and_then(|guard| guard(true)) {
-            return write_text_line_allow_disconnect(stream, &line);
-        }
         let response = dispatch_to_app_with_timeout(
             Request {
                 id: format!("{request_id}:frame:{seq}"),
@@ -311,6 +416,9 @@ fn serve_frames(
         );
 
         if api_response_outcome(&response) == "ok" {
+            if is_raw_text && fenced.is_none() && direct_target.is_none() {
+                *direct_target = direct_input.and_then(|registry| registry.lookup_pane(pane_id));
+            }
             if ack {
                 write_json_line_allow_disconnect(stream, &InputAck { seq, ok: true })?;
             }
@@ -345,7 +453,7 @@ mod tests {
     #[cfg(unix)]
     use crate::ipc::LocalStream;
     #[cfg(unix)]
-    use interprocess::local_socket::traits::Listener as _;
+    use interprocess::local_socket::traits::{Listener as _, Stream as _};
     #[cfg(unix)]
     use std::io::{BufRead, BufReader, Write};
     #[cfg(unix)]
@@ -441,6 +549,9 @@ mod tests {
     fn dispatches_text_as_send_text_keys_as_send_input_with_sparse_acks() {
         let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
         let (mut client, server, _path) = local_stream_pair();
+        client
+            .set_recv_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
 
         let running = Arc::new(AtomicBool::new(true));
         let server_running = Arc::clone(&running);
@@ -497,6 +608,9 @@ mod tests {
     fn reports_open_error_before_ack_for_unknown_pane() {
         let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
         let (mut client, server, _path) = local_stream_pair();
+        client
+            .set_recv_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
 
         let running = Arc::new(AtomicBool::new(true));
         let server_running = Arc::clone(&running);
@@ -530,6 +644,9 @@ mod tests {
     fn rejects_non_increasing_seq_and_closes() {
         let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
         let (mut client, server, _path) = local_stream_pair();
+        client
+            .set_recv_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
 
         let running = Arc::new(AtomicBool::new(true));
         let server_running = Arc::clone(&running);
@@ -567,6 +684,9 @@ mod tests {
     fn rejects_malformed_frame_and_closes() {
         let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
         let (mut client, server, _path) = local_stream_pair();
+        client
+            .set_recv_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
 
         let running = Arc::new(AtomicBool::new(true));
         let server_running = Arc::clone(&running);
@@ -596,6 +716,9 @@ mod tests {
     fn fenced_stream_open_and_frames_are_own_pane_scoped_without_writing() {
         let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
         let (mut client, server, _path) = local_stream_pair();
+        client
+            .set_recv_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
         let running = Arc::new(AtomicBool::new(true));
         let server_running = Arc::clone(&running);
         let server_thread = std::thread::spawn(move || {
@@ -605,10 +728,12 @@ mod tests {
                 PaneInputStreamParams {
                     pane_id: "w1:p2".into(),
                     input_source: None,
+                    stream_attachment_id: None,
                 },
                 Some(42),
                 &api_tx,
                 &server_running,
+                None,
             )
         });
 
@@ -660,5 +785,321 @@ mod tests {
         assert!(keys_only.text.is_empty());
         assert_eq!(keys_only.keys, vec!["ctrl+c".to_string()]);
         assert!(keys_only.ack);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_fast_path_delivers_pipelined_frames_while_app_loop_is_blocked() {
+        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let (pty_tx, mut pty_rx) = mpsc::channel::<bytes::Bytes>(32);
+        let (event_tx, mut event_rx) = mpsc::channel::<crate::events::AppEvent>(8);
+        let alive = Arc::new(AtomicBool::new(true));
+        let registry = DirectInputRegistry::new();
+        let target = crate::api::input_registry::DirectInputTarget::new(
+            crate::terminal::TerminalId::from_persisted("t1".into()),
+            crate::pane::DirectInputHandle::test_from_channel(pty_tx, Arc::clone(&alive)),
+            event_tx,
+        );
+
+        let (mut client, server, _path) = local_stream_pair();
+        client
+            .set_recv_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let running = Arc::new(AtomicBool::new(true));
+        let server_running = Arc::clone(&running);
+        let server_registry = Arc::clone(&registry);
+        let server_thread = std::thread::spawn(move || {
+            serve(
+                ApiStream::Local(server),
+                "in_direct".into(),
+                PaneInputStreamParams {
+                    pane_id: "w1:p1".into(),
+                    input_source: Some(crate::api::schema::InputSource::App),
+                    stream_attachment_id: None,
+                },
+                None,
+                &api_tx,
+                &server_running,
+                Some(&server_registry),
+            )
+        });
+
+        // Answer ONLY the open handshake (binding the attachment target), then
+        // stop polling `api_rx` completely to simulate a stalled main loop.
+        let open = api_rx.blocking_recv().unwrap();
+        let attachment_id = match &open.request.method {
+            Method::PaneInputStreamOpen(params) => params
+                .stream_attachment_id
+                .expect("direct input open must mint attachment id"),
+            other => panic!("unexpected open request: {other:?}"),
+        };
+        registry.register_attachment(attachment_id, Arc::clone(&target));
+        respond_ok(open);
+        let ack: SuccessResponse = serde_json::from_str(&read_response_line(&mut client)).unwrap();
+        assert_eq!(ack.id, "in_direct");
+
+        // Pipeline 20 raw text frames in a single write while `api_rx` is never polled.
+        let mut burst = String::new();
+        for seq in 1..=20 {
+            let ack_flag = if seq == 20 { r#","ack":true"# } else { "" };
+            burst.push_str(&format!(r#"{{"seq":{seq},"text":"k{seq}"{ack_flag}}}"#));
+            burst.push('\n');
+        }
+        let started = std::time::Instant::now();
+        client.write_all(burst.as_bytes()).unwrap();
+        client.flush().unwrap();
+
+        let ack: InputAck = serde_json::from_str(&read_response_line(&mut client)).unwrap();
+        assert_eq!(ack.seq, 20);
+        assert!(ack.ok);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "direct fast-path burst should not wait on main loop: {:?}",
+            started.elapsed()
+        );
+
+        let mut received = Vec::new();
+        while let Ok(bytes) = pty_rx.try_recv() {
+            received.push(String::from_utf8(bytes.to_vec()).unwrap());
+        }
+        let expected: Vec<String> = (1..=20).map(|seq| format!("k{seq}")).collect();
+        assert_eq!(received, expected);
+        assert!(
+            api_rx.try_recv().is_err(),
+            "raw text frames must bypass the blocked app loop"
+        );
+        assert!(
+            matches!(
+                event_rx.try_recv(),
+                Ok(crate::events::AppEvent::DirectInputMeta { .. })
+            ),
+            "direct input must emit coalesced metadata event"
+        );
+
+        drop(client);
+        running.store(false, Ordering::Relaxed);
+        assert!(server_thread.join().unwrap().is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_fast_path_waits_on_full_pty_channel_instead_of_dropping_stream() {
+        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let (pty_tx, mut pty_rx) = mpsc::channel::<bytes::Bytes>(1);
+        let (event_tx, _event_rx) = mpsc::channel::<crate::events::AppEvent>(4);
+        // Pre-fill the single slot so the first direct write hits Full.
+        pty_tx
+            .try_send(bytes::Bytes::from_static(b"prefill"))
+            .unwrap();
+
+        let alive = Arc::new(AtomicBool::new(true));
+        let registry = DirectInputRegistry::new();
+        let target = crate::api::input_registry::DirectInputTarget::new(
+            crate::terminal::TerminalId::from_persisted("t1".into()),
+            crate::pane::DirectInputHandle::test_from_channel(pty_tx, Arc::clone(&alive)),
+            event_tx,
+        );
+
+        let (mut client, server, _path) = local_stream_pair();
+        client
+            .set_recv_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let running = Arc::new(AtomicBool::new(true));
+        let server_running = Arc::clone(&running);
+        let server_registry = Arc::clone(&registry);
+        let server_thread = std::thread::spawn(move || {
+            serve(
+                ApiStream::Local(server),
+                "in_bp".into(),
+                PaneInputStreamParams {
+                    pane_id: "w1:p1".into(),
+                    input_source: None,
+                    stream_attachment_id: None,
+                },
+                None,
+                &api_tx,
+                &server_running,
+                Some(&server_registry),
+            )
+        });
+
+        let open = api_rx.blocking_recv().unwrap();
+        let attachment_id = match &open.request.method {
+            Method::PaneInputStreamOpen(params) => params.stream_attachment_id.unwrap(),
+            other => panic!("unexpected open request: {other:?}"),
+        };
+        registry.register_attachment(attachment_id, Arc::clone(&target));
+        respond_ok(open);
+        let _open_ack = read_response_line(&mut client);
+
+        let drainer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            let mut got = Vec::new();
+            for _ in 0..3 {
+                got.push(String::from_utf8(pty_rx.blocking_recv().unwrap().to_vec()).unwrap());
+            }
+            got
+        });
+
+        client
+            .write_all(b"{\"seq\":1,\"text\":\"a\"}\n{\"seq\":2,\"text\":\"b\",\"ack\":true}\n")
+            .unwrap();
+        client.flush().unwrap();
+
+        let ack: InputAck = serde_json::from_str(&read_response_line(&mut client)).unwrap();
+        assert_eq!(ack.seq, 2);
+        assert!(ack.ok);
+        assert_eq!(drainer.join().unwrap(), vec!["prefill", "a", "b"]);
+
+        drop(client);
+        running.store(false, Ordering::Relaxed);
+        assert!(server_thread.join().unwrap().is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_fast_path_send_text_bypasses_blocked_app_loop_for_raw_text_only() {
+        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let (pty_tx, mut pty_rx) = mpsc::channel::<bytes::Bytes>(8);
+        let (event_tx, _event_rx) = mpsc::channel::<crate::events::AppEvent>(8);
+        let alive = Arc::new(AtomicBool::new(true));
+        let registry = DirectInputRegistry::new();
+        registry.register_pane(
+            "w1:p1".into(),
+            crate::api::input_registry::DirectInputTarget::new(
+                crate::terminal::TerminalId::from_persisted("t1".into()),
+                crate::pane::DirectInputHandle::test_from_channel(pty_tx, Arc::clone(&alive)),
+                event_tx,
+            ),
+        );
+
+        let (mut client, server, _path) = local_stream_pair();
+        client
+            .set_recv_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let running = Arc::new(AtomicBool::new(true));
+        let server_running = Arc::clone(&running);
+        let event_hub = EventHub::default();
+        let server_registry = Arc::clone(&registry);
+        let server_api_tx = api_tx.clone();
+        let server_thread = std::thread::spawn(move || {
+            super::super::handle_principal_connection_with_input(
+                ApiStream::Local(server),
+                &server_api_tx,
+                &event_hub,
+                &server_running,
+                None,
+                None,
+                super::super::ConnectionPrincipal::Owner,
+                &std::collections::HashMap::new(),
+                None,
+                Some(&server_registry),
+            )
+        });
+
+        // Raw `pane.send_text` succeeds immediately even though nobody drains `api_rx`.
+        client
+            .write_all(
+                br#"{"id":"st_1","method":"pane.send_text","params":{"pane_id":"w1:p1","text":"hi"}}"#,
+            )
+            .unwrap();
+        client.write_all(b"\n").unwrap();
+        client.flush().unwrap();
+
+        let ack: SuccessResponse = serde_json::from_str(&read_response_line(&mut client)).unwrap();
+        assert_eq!(ack.id, "st_1");
+        assert_eq!(ack.result, ResponseResult::Ok {});
+        assert_eq!(pty_rx.try_recv().unwrap(), bytes::Bytes::from_static(b"hi"));
+        assert!(api_rx.try_recv().is_err());
+        assert!(server_thread.join().unwrap().is_ok());
+
+        // Bracketed `pane.send_text` must still go to `api_rx` for DECSET 2004 check.
+        let (mut client2, server2, _path2) = local_stream_pair();
+        let server_running2 = Arc::clone(&running);
+        let event_hub2 = EventHub::default();
+        let server_registry2 = Arc::clone(&registry);
+        let server_thread2 = std::thread::spawn(move || {
+            super::super::handle_principal_connection_with_input(
+                ApiStream::Local(server2),
+                &api_tx,
+                &event_hub2,
+                &server_running2,
+                None,
+                None,
+                super::super::ConnectionPrincipal::Owner,
+                &std::collections::HashMap::new(),
+                None,
+                Some(&server_registry2),
+            )
+        });
+        client2
+            .write_all(
+                br#"{"id":"st_2","method":"pane.send_text","params":{"pane_id":"w1:p1","text":"paste","bracketed":true}}"#,
+            )
+            .unwrap();
+        client2.write_all(b"\n").unwrap();
+        client2.flush().unwrap();
+        let req = api_rx.blocking_recv().unwrap();
+        assert!(matches!(
+            req.request.method,
+            Method::PaneSendText(ref p) if p.bracketed && p.text == "paste"
+        ));
+        respond_ok(req);
+        let ack2: SuccessResponse =
+            serde_json::from_str(&read_response_line(&mut client2)).unwrap();
+        assert_eq!(ack2.id, "st_2");
+        assert!(server_thread2.join().unwrap().is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn buffered_reader_handles_pipelined_multi_frame_burst_across_chunk_boundary() {
+        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let (mut client, server, _path) = local_stream_pair();
+        client
+            .set_recv_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let running = Arc::new(AtomicBool::new(true));
+        let server_running = Arc::clone(&running);
+        let event_hub = EventHub::default();
+        let server_thread = std::thread::spawn(move || {
+            super::super::handle_connection(server, &api_tx, &event_hub, &server_running, None)
+        });
+
+        open_ok(&mut client, &mut api_rx, "pane_1");
+
+        // Include a 12 KiB frame that crosses the 8 KiB buffered read chunk
+        // boundary alongside small pipelined frames in one socket write.
+        let large_text = "x".repeat(12 * 1024);
+        let mut payload = String::new();
+        for seq in 1..=10 {
+            let text = if seq == 5 { large_text.as_str() } else { "a" };
+            let ack = if seq == 10 { r#","ack":true"# } else { "" };
+            payload.push_str(&format!(r#"{{"seq":{seq},"text":"{text}"{ack}}}"#));
+            payload.push('\n');
+        }
+        client.write_all(payload.as_bytes()).unwrap();
+        client.flush().unwrap();
+
+        for seq in 1..=10 {
+            let msg = api_rx.blocking_recv().unwrap();
+            match &msg.request.method {
+                Method::PaneSendText(params) => {
+                    let expected_len = if seq == 5 { 12 * 1024 } else { 1 };
+                    assert_eq!(params.text.len(), expected_len, "seq {seq}");
+                }
+                other => panic!("unexpected request for seq {seq}: {other:?}"),
+            }
+            respond_ok(msg);
+        }
+
+        let ack: InputAck = serde_json::from_str(&read_response_line(&mut client)).unwrap();
+        assert_eq!(ack.seq, 10);
+        assert!(ack.ok);
+
+        drop(client);
+        running.store(false, Ordering::Relaxed);
+        assert!(server_thread.join().unwrap().is_ok());
     }
 }

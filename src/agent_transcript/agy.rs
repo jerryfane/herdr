@@ -9,8 +9,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, SystemTime};
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
 use rusqlite::{Connection, OpenFlags};
@@ -168,6 +168,61 @@ pub(crate) fn resolve_db_path(
     None
 }
 
+/// How long a failed process-tree conversation-id lookup for a pane's shell
+/// PID is cached before rescanning `/proc`. Prevents `agent.list` polls from
+/// scanning every PID and `/proc/<pid>/fd` on the host every 5 seconds for an
+/// unresolvable `agy` pane.
+const NEGATIVE_RESOLVE_TTL: Duration = Duration::from_secs(30);
+const MAX_NEGATIVE_RESOLVE_CACHE: usize = 128;
+
+static NEGATIVE_RESOLVE_CACHE: LazyLock<Mutex<HashMap<u32, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(crate) fn invalidate_negative_resolve_cache(shell_pid: u32) {
+    NEGATIVE_RESOLVE_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&shell_pid);
+}
+
+fn resolve_with_negative_cache(
+    cache: &Mutex<HashMap<u32, Instant>>,
+    shell_pid: u32,
+    now: Instant,
+    ttl: Duration,
+    probe: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    {
+        let mut misses = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(&missed_at) = misses.get(&shell_pid) {
+            if now.saturating_duration_since(missed_at) < ttl {
+                return None;
+            }
+            misses.remove(&shell_pid);
+        }
+    }
+    let resolved = probe();
+    let mut misses = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if resolved.is_some() {
+        misses.remove(&shell_pid);
+    } else {
+        if !misses.contains_key(&shell_pid) && misses.len() >= MAX_NEGATIVE_RESOLVE_CACHE {
+            misses.retain(|_, missed_at| now.saturating_duration_since(*missed_at) < ttl);
+            if misses.len() >= MAX_NEGATIVE_RESOLVE_CACHE {
+                if let Some(oldest) = misses
+                    .iter()
+                    .min_by_key(|(_, missed_at)| **missed_at)
+                    .map(|(&pid, _)| pid)
+                {
+                    misses.remove(&oldest);
+                }
+            }
+        }
+        misses.insert(shell_pid, now);
+    }
+    resolved
+}
+
 /// Resolve the live Antigravity conversation ID for a pane from its open
 /// conversation database path (or CLI flags / reported session).
 pub(crate) fn resolve_conversation_id(
@@ -175,6 +230,20 @@ pub(crate) fn resolve_conversation_id(
     reported_session_id: Option<&str>,
     reported_session_path: Option<&Path>,
 ) -> Option<String> {
+    if reported_session_id.is_none() && reported_session_path.is_none() {
+        if let Some(pid) = shell_pid {
+            return resolve_with_negative_cache(
+                &NEGATIVE_RESOLVE_CACHE,
+                pid,
+                Instant::now(),
+                NEGATIVE_RESOLVE_TTL,
+                || {
+                    let db_path = resolve_db_path(Some(pid), None, None)?;
+                    conversation_id_from_db_path(&db_path)
+                },
+            );
+        }
+    }
     let db_path = resolve_db_path(shell_pid, reported_session_id, reported_session_path)?;
     conversation_id_from_db_path(&db_path)
 }
@@ -6723,5 +6792,40 @@ mod tests {
         )
         .unwrap();
         assert!(settled.origin_updates.is_empty());
+    }
+
+    #[test]
+    fn negative_resolve_cache_skips_repeat_probes_until_ttl_expires() {
+        let cache: Mutex<HashMap<u32, Instant>> = Mutex::new(HashMap::new());
+        let t0 = Instant::now();
+        let ttl = Duration::from_secs(30);
+        let mut probes = 0usize;
+
+        // First miss records the negative lookup.
+        let first = resolve_with_negative_cache(&cache, 4242, t0, ttl, || {
+            probes += 1;
+            None
+        });
+        assert_eq!(first, None);
+        assert_eq!(probes, 1);
+
+        // Repeat lookup within TTL skips the expensive /proc scan.
+        let second =
+            resolve_with_negative_cache(&cache, 4242, t0 + Duration::from_secs(5), ttl, || {
+                probes += 1;
+                Some("unexpected".into())
+            });
+        assert_eq!(second, None);
+        assert_eq!(probes, 1);
+
+        // After TTL expires, probe runs again and clears the negative entry on hit.
+        let third =
+            resolve_with_negative_cache(&cache, 4242, t0 + Duration::from_secs(31), ttl, || {
+                probes += 1;
+                Some("conv-123".into())
+            });
+        assert_eq!(third.as_deref(), Some("conv-123"));
+        assert_eq!(probes, 2);
+        assert!(!cache.lock().unwrap().contains_key(&4242));
     }
 }

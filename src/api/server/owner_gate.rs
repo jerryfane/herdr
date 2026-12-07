@@ -229,8 +229,9 @@ fn serve_owner_with(
     let stream = ApiStream::Local(crate::ipc::LocalStream::from(
         interprocess::os::unix::uds_local_socket::Stream::from(stream),
     ));
+    let direct_input = remote_gate::direct_input();
     // No federation peers: nothing an owner browser asks routes outbound.
-    super::handle_principal_connection(
+    super::handle_principal_connection_with_input(
         stream,
         api_tx,
         event_hub,
@@ -240,6 +241,7 @@ fn serve_owner_with(
         ConnectionPrincipal::OwnerBrowser(principal),
         &HashMap::new(),
         None,
+        direct_input.as_ref(),
     )
 }
 
@@ -248,6 +250,7 @@ fn serve_owner_with(
 /// (`owner_not_granted`, `owner_expired`), a line is not a request, the
 /// browser leaves, or [`SESSION_IDLE_TIMEOUT`] passes without a request. An
 /// `owner_forbidden` reply leaves the session open.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn serve_session(
     mut stream: ApiStream,
     mut request: Request,
@@ -255,9 +258,18 @@ pub(super) fn serve_session(
     api_tx: &ApiRequestSender,
     event_hub: &EventHub,
     running: &Arc<AtomicBool>,
+    direct_input: Option<&Arc<crate::api::input_registry::DirectInputRegistry>>,
 ) -> std::io::Result<()> {
     loop {
-        if serve_request(&mut stream, request, owner, api_tx, event_hub, running)? {
+        if serve_request(
+            &mut stream,
+            request,
+            owner,
+            api_tx,
+            event_hub,
+            running,
+            direct_input,
+        )? {
             return Ok(());
         }
         let Some(next) =
@@ -357,6 +369,7 @@ fn needs_running_agent(method: &Method) -> bool {
 /// Answers one request. `Ok(true)` when the session must not read another
 /// request after it: it took the connection over (a stream) or the grant
 /// ended.
+#[allow(clippy::too_many_arguments)]
 fn serve_request(
     stream: &mut ApiStream,
     mut request: Request,
@@ -364,6 +377,7 @@ fn serve_request(
     api_tx: &ApiRequestSender,
     event_hub: &EventHub,
     running: &Arc<AtomicBool>,
+    direct_input: Option<&Arc<crate::api::input_registry::DirectInputRegistry>>,
 ) -> std::io::Result<bool> {
     let id = request.id.clone();
     let method = crate::api::api_method_name(&request.method);
@@ -556,9 +570,15 @@ fn serve_request(
         Method::PaneInputStream(params) => {
             // Checked in full before each frame is typed, and throttled on
             // the read's idle wakes.
-            pane_input_stream::serve_guarded(stream, id, params, api_tx, running, &mut |now| {
-                guard.check(now)
-            })?;
+            pane_input_stream::serve_guarded(
+                stream,
+                id,
+                params,
+                api_tx,
+                running,
+                &mut |now| guard.check(now),
+                direct_input,
+            )?;
             Ok(true)
         }
         // The owner's Gram. Remote Gram goes to the coordinator's restricted
@@ -604,7 +624,7 @@ fn serve_request(
             }
             pass(stream, id, method, api_tx)
         }
-        method => pass(stream, id, method, api_tx),
+        method => pass_with_input(stream, id, method, api_tx, direct_input),
     }
 }
 
@@ -679,7 +699,25 @@ fn pass(
     method: Method,
     api_tx: &ApiRequestSender,
 ) -> std::io::Result<bool> {
-    let response = handle_request(Request { id, method }, api_tx, None, None, None, None);
+    pass_with_input(stream, id, method, api_tx, None)
+}
+
+fn pass_with_input(
+    stream: &mut ApiStream,
+    id: String,
+    method: Method,
+    api_tx: &ApiRequestSender,
+    direct_input: Option<&Arc<crate::api::input_registry::DirectInputRegistry>>,
+) -> std::io::Result<bool> {
+    let response = super::handle_request_with_input(
+        Request { id, method },
+        api_tx,
+        None,
+        None,
+        None,
+        None,
+        direct_input,
+    );
     write_text_line_allow_disconnect(stream, &response)?;
     Ok(false)
 }

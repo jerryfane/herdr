@@ -306,6 +306,11 @@ pub enum AppEvent {
     WorktreeRemoveFinished(Box<WorktreeRemoveResult>),
     /// Background worktree discovery completed for an API list/open request.
     WorktreeReadFinished(Box<WorktreeReadResult>),
+    /// Direct fast-path PTY input was written off the app loop; drain its
+    /// coalesced composer/origin/turn-abort metadata onto `AppState`.
+    DirectInputMeta {
+        target: std::sync::Arc<crate::api::input_registry::DirectInputTarget>,
+    },
 }
 
 impl AppEvent {

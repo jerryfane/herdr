@@ -9,6 +9,7 @@ pub(crate) mod fence_policy;
 #[cfg(unix)]
 pub(crate) mod gram_gateway;
 pub(crate) mod gram_relay;
+pub(crate) mod input_registry;
 pub(crate) mod output_registry;
 pub(crate) mod peer_channel;
 #[cfg(unix)]

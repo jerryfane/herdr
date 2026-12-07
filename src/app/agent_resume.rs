@@ -609,6 +609,7 @@ impl App {
 
         let launch_mark = runtime.user_input_mark();
         self.terminal_runtimes.insert(terminal_id.clone(), runtime);
+        self.register_direct_input_for_terminal(&terminal_id);
         self.topics_busy_input_mark
             .insert(terminal_id.clone(), launch_mark);
         if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {

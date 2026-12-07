@@ -134,6 +134,7 @@ pub struct ServerHandle {
     /// changes apply live. With no peer endpoint it drives zero poll threads and
     /// an empty registry, preserving local API behavior. Joined on drop.
     federation_manager: Arc<FederationPeerManager>,
+    direct_input: Arc<crate::api::input_registry::DirectInputRegistry>,
     path: PathBuf,
     identity: SocketFileIdentity,
     running: Arc<AtomicBool>,
@@ -177,6 +178,12 @@ impl ServerHandle {
     /// manager this server boot-spawned and reads on the hot proxy path.
     pub fn federation_manager(&self) -> Arc<FederationPeerManager> {
         Arc::clone(&self.federation_manager)
+    }
+
+    pub(crate) fn direct_input_registry(
+        &self,
+    ) -> Arc<crate::api::input_registry::DirectInputRegistry> {
+        Arc::clone(&self.direct_input)
     }
 }
 
@@ -352,8 +359,14 @@ fn start_server_inner(
     // default-session rule (`FederationConfig::for_session`).
     let session = crate::session::active_name();
     federation_manager.reconcile_config_for_session(federation, session.as_deref());
+    let direct_input = crate::api::input_registry::DirectInputRegistry::new();
     #[cfg(unix)]
-    remote_gate::install_context(api_tx.clone(), event_hub.clone(), Arc::clone(&running));
+    remote_gate::install_context(
+        api_tx.clone(),
+        event_hub.clone(),
+        Arc::clone(&running),
+        Arc::clone(&direct_input),
+    );
 
     let listener_running = Arc::clone(&running);
     let listener_api_tx = api_tx.clone();
@@ -361,6 +374,7 @@ fn start_server_inner(
     let listener_capabilities = capabilities.clone();
     let listener_server_stop = server_stop.clone();
     let listener_federation_manager = Arc::clone(&federation_manager);
+    let listener_direct_input = Arc::clone(&direct_input);
     let spawned = crate::thread_spawn::spawn_named("herdr-api-accept", move || {
         run_accept_loop(
             listener.incoming(),
@@ -373,6 +387,7 @@ fn start_server_inner(
                 let server_stop = listener_server_stop.clone();
                 let connection_running = Arc::clone(&listener_running);
                 let federation_manager = Arc::clone(&listener_federation_manager);
+                let direct_input = Arc::clone(&listener_direct_input);
                 #[cfg(unix)]
                 let ssh_agents = ssh_agents.clone();
                 spawn_connection_handler(move || {
@@ -380,7 +395,7 @@ fn start_server_inner(
                     // concurrent reconcile (add/remove/change peer) is picked
                     // up without restarting the accept loop.
                     let federation_peers = federation_manager.registry_snapshot();
-                    if let Err(err) = handle_connection_with_stop(
+                    if let Err(err) = handle_principal_connection_with_input(
                         ApiStream::Local(stream),
                         &api_tx,
                         &event_hub,
@@ -389,10 +404,11 @@ fn start_server_inner(
                         server_stop.as_ref(),
                         // Local unix-socket connections are never federation
                         // peers, so they bypass the capability-tier gate.
-                        None,
+                        ConnectionPrincipal::Owner,
                         &federation_peers,
                         #[cfg(unix)]
                         ssh_agents.as_ref(),
+                        Some(&direct_input),
                     ) {
                         warn!(err = %err, "api connection failed");
                     }
@@ -437,6 +453,7 @@ fn start_server_inner(
         _thread: thread,
         federation_thread,
         federation_manager,
+        direct_input,
         path,
         identity,
         running,
@@ -1621,6 +1638,33 @@ fn parse_request_line(line: &str) -> Result<Request, ErrorResponse> {
 
 #[allow(clippy::too_many_arguments)]
 fn handle_principal_connection(
+    stream: ApiStream,
+    api_tx: &ApiRequestSender,
+    event_hub: &EventHub,
+    running: &Arc<AtomicBool>,
+    capabilities: Option<ServerCapabilities>,
+    server_stop: Option<&ServerStop>,
+    principal: ConnectionPrincipal,
+    federation_peers: &HashMap<String, PeerRoute>,
+    #[cfg(unix)] ssh_agents: Option<&crate::platform::ssh_agent::SshAgentRegistry>,
+) -> std::io::Result<()> {
+    handle_principal_connection_with_input(
+        stream,
+        api_tx,
+        event_hub,
+        running,
+        capabilities,
+        server_stop,
+        principal,
+        federation_peers,
+        #[cfg(unix)]
+        ssh_agents,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_principal_connection_with_input(
     mut stream: ApiStream,
     api_tx: &ApiRequestSender,
     event_hub: &EventHub,
@@ -1630,6 +1674,7 @@ fn handle_principal_connection(
     principal: ConnectionPrincipal,
     federation_peers: &HashMap<String, PeerRoute>,
     #[cfg(unix)] ssh_agents: Option<&crate::platform::ssh_agent::SshAgentRegistry>,
+    direct_input: Option<&Arc<crate::api::input_registry::DirectInputRegistry>>,
 ) -> std::io::Result<()> {
     if let Err(err) = stream.set_send_timeout(Some(STREAM_WRITE_TIMEOUT)) {
         debug!(err = %err, "api connection write timeout unavailable");
@@ -1675,7 +1720,15 @@ fn handle_principal_connection(
     // grant scope, and it never routes to federation peers.
     #[cfg(unix)]
     if let ConnectionPrincipal::OwnerBrowser(owner) = &principal {
-        return owner_gate::serve_session(stream, request, owner, api_tx, event_hub, running);
+        return owner_gate::serve_session(
+            stream,
+            request,
+            owner,
+            api_tx,
+            event_hub,
+            running,
+            direct_input,
+        );
     }
     let federation = match &principal {
         ConnectionPrincipal::Federation(peer) => Some(peer),
@@ -1913,6 +1966,7 @@ fn handle_principal_connection(
                 fenced_stream_namespace,
                 api_tx,
                 running,
+                direct_input,
             );
             match &result {
                 Ok(()) => crate::logging::api_request_completed(
@@ -2025,7 +2079,7 @@ fn handle_principal_connection(
                 }
                 _ => None,
             };
-            let response = handle_request(
+            let response = handle_request_with_input(
                 Request {
                     id: request_id.clone(),
                     method: method_body,
@@ -2035,6 +2089,7 @@ fn handle_principal_connection(
                 server_stop,
                 stop_caller,
                 Some(response_write_rx),
+                direct_input,
             );
             let result = write_text_line_allow_disconnect(&mut stream, &response);
             let _ = response_write_tx.send(());
@@ -2833,6 +2888,26 @@ fn handle_request(
     stop_caller: Option<String>,
     response_write_complete: Option<std::sync::mpsc::Receiver<()>>,
 ) -> String {
+    handle_request_with_input(
+        request,
+        api_tx,
+        capabilities,
+        server_stop,
+        stop_caller,
+        response_write_complete,
+        None,
+    )
+}
+
+fn handle_request_with_input(
+    request: Request,
+    api_tx: &ApiRequestSender,
+    capabilities: Option<ServerCapabilities>,
+    server_stop: Option<&ServerStop>,
+    stop_caller: Option<String>,
+    response_write_complete: Option<std::sync::mpsc::Receiver<()>>,
+    direct_input: Option<&Arc<crate::api::input_registry::DirectInputRegistry>>,
+) -> String {
     if matches!(&request.method, Method::Ping(_)) {
         let capabilities = advertise_topics_switch(capabilities, topics_switch_configured());
         return serde_json::to_string(&SuccessResponse {
@@ -2921,6 +2996,40 @@ fn handle_request(
             "server_unavailable",
             "server is shutting down".into(),
         );
+    }
+
+    // Direct fast path for unfenced local `pane.send_text` with `bracketed: false`:
+    // bypasses `HeadlessServer::run()` so raw typing never blocks behind slow
+    // main-loop calls. Fenced callers arrive wrapped in `Method::FenceScoped`,
+    // and bracketed pastes need the terminal's live DECSET 2004 state, so both
+    // continue through the app loop.
+    if let (Some(registry), Method::PaneSendText(params)) = (direct_input, &request.method) {
+        if !params.bracketed {
+            if let Some(target) = registry.lookup_pane(&params.pane_id) {
+                match target.send_text(&params.text, params.input_source, None, None) {
+                    Ok(()) => {
+                        return serde_json::to_string(&SuccessResponse {
+                            id: request.id,
+                            result: ResponseResult::Ok {},
+                        })
+                        .unwrap_or_else(|_| "{}".to_string());
+                    }
+                    Err(crate::api::input_registry::DirectSendError::Full) => {
+                        return error_response_json(
+                            request.id,
+                            "pane_send_failed",
+                            "pty input queue is full".into(),
+                        );
+                    }
+                    Err(
+                        crate::api::input_registry::DirectSendError::Closed
+                        | crate::api::input_registry::DirectSendError::Cancelled,
+                    ) => {
+                        registry.unregister_pane(&params.pane_id);
+                    }
+                }
+            }
+        }
     }
 
     dispatch_to_app(request, api_tx, None, response_write_complete, None)

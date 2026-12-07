@@ -124,13 +124,15 @@ impl App {
                 .record_pane_focus_change(previous_focus, ws_idx, new_pane.pane_id);
             self.state.mode = crate::app::Mode::Terminal;
         }
+        let new_terminal_id = new_pane.terminal.id.clone();
         self.terminal_runtimes
-            .insert(new_pane.terminal.id.clone(), new_pane.runtime);
+            .insert(new_terminal_id.clone(), new_pane.runtime);
         self.state
             .remove_alias_shadowed_by_new_pane(new_pane.pane_id);
         self.state
             .terminals
-            .insert(new_pane.terminal.id.clone(), new_pane.terminal);
+            .insert(new_terminal_id.clone(), new_pane.terminal);
+        self.register_direct_input_for_terminal(&new_terminal_id);
         self.schedule_session_save();
         let pane = self.pane_info(ws_idx, new_pane.pane_id).unwrap();
         self.emit_event(EventEnvelope {
@@ -1190,8 +1192,24 @@ impl App {
         let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };
-        if self.lookup_runtime_sender(ws_idx, pane_id).is_none() {
+        let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
             return pane_not_found(id, &params.pane_id);
+        };
+        if let (Some(registry), Some(terminal_id)) = (
+            self.direct_input.as_ref(),
+            self.state.terminal_id_for_pane(ws_idx, pane_id),
+        ) {
+            let target = crate::api::input_registry::DirectInputTarget::new(
+                terminal_id,
+                runtime.direct_input_handle(),
+                self.event_tx.clone(),
+            );
+            if let Some(attachment_id) = params.stream_attachment_id {
+                registry.register_attachment(attachment_id, std::sync::Arc::clone(&target));
+            }
+            if let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) {
+                registry.register_pane(public_pane_id, target);
+            }
         }
         encode_success(id, ResponseResult::Ok {})
     }
@@ -2463,6 +2481,9 @@ impl App {
         };
         if let Err(err) = runtime.try_send_bytes(bytes) {
             return encode_error(id, "pane_send_failed", err.to_string());
+        }
+        if let Some(terminal_id) = self.state.terminal_id_for_pane(ws_idx, pane_id) {
+            self.register_direct_input_for_terminal(&terminal_id);
         }
         self.record_pane_composer_write(
             ws_idx,

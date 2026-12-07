@@ -87,6 +87,7 @@ pub fn run_server() -> io::Result<()> {
         )?;
         app.set_federation_store(federation_store);
         app.set_federation_manager(_api_server.federation_manager());
+        app.set_direct_input_registry(_api_server.direct_input_registry());
         seed_startup_workspace_if_empty(&mut app);
 
         // Create the headless server.
@@ -225,6 +226,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         )?;
         app.set_federation_store(federation_store);
         app.set_federation_manager(api_server.federation_manager());
+        app.set_direct_input_registry(api_server.direct_input_registry());
         let mut server = HeadlessServer::new(
             app,
             &loaded_config.diagnostics,

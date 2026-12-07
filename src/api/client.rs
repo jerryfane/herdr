@@ -401,13 +401,18 @@ impl FederatedStream {
                     }
                 }
                 ApiStreamRead::Pending => {
-                    if Instant::now() >= deadline {
+                    let now = Instant::now();
+                    if now >= deadline {
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
                             "federated stream idle timeout: peer sent no frame",
                         ));
                     }
-                    std::thread::sleep(BOUNDED_READ_POLL_INTERVAL);
+                    let wait =
+                        BOUNDED_READ_POLL_INTERVAL.min(deadline.saturating_duration_since(now));
+                    if !self.stream.wait_readable(wait)? {
+                        std::thread::sleep(wait);
+                    }
                 }
             }
         }
@@ -637,13 +642,19 @@ fn read_bounded_response_line(
                 }
             }
             Ok(ApiStreamRead::Pending) => {
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if now >= deadline {
                     break Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "timed out reading federation response",
                     ));
                 }
-                std::thread::sleep(BOUNDED_READ_POLL_INTERVAL);
+                let wait = BOUNDED_READ_POLL_INTERVAL.min(deadline.saturating_duration_since(now));
+                match stream.wait_readable(wait) {
+                    Ok(true) => {}
+                    Ok(false) => std::thread::sleep(wait),
+                    Err(err) => break Err(err),
+                }
             }
             Err(err) => break Err(err),
         }
@@ -1129,5 +1140,58 @@ mod tests {
             endpoint_to_target("tcp://127.0.0.1", None),
             Err(EndpointParseError::UnresolvedTcpAddress { .. })
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn federated_stream_wakes_promptly_on_data_without_poll_sleep() {
+        use interprocess::local_socket::traits::Listener as _;
+
+        let path = std::env::temp_dir().join(format!(
+            "herdr-fed-wake-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = crate::ipc::bind_local_listener(&path).unwrap();
+        let mut writer = crate::ipc::connect_local_stream(&path).unwrap();
+        let reader = listener.accept().unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let mut stream = FederatedStream::over(ApiStream::Local(reader));
+        let running = Arc::new(AtomicBool::new(true));
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let sender = std::thread::spawn(move || {
+            for i in 0..10 {
+                ready_rx.recv().unwrap();
+                // Wait briefly so `next_frame` enters `ApiStreamRead::Pending` on EVERY frame,
+                // never coalescing frames across a single sleep.
+                std::thread::sleep(Duration::from_millis(2));
+                writeln!(writer, "{{\"seq\":{i}}}").unwrap();
+                writer.flush().unwrap();
+            }
+        });
+
+        let started = Instant::now();
+        for i in 0..10 {
+            ready_tx.send(()).unwrap();
+            let frame = stream
+                .next_frame(4096, Duration::from_secs(2), &running)
+                .unwrap()
+                .unwrap();
+            assert_eq!(frame, format!("{{\"seq\":{i}}}"));
+        }
+        let elapsed = started.elapsed();
+        sender.join().unwrap();
+
+        // A blind 20ms sleep per Pending frame takes ~200ms for 10 ping-pong frames.
+        assert!(
+            elapsed < Duration::from_millis(120),
+            "FederatedStream::next_frame took {elapsed:?} for 10 frames (expected poll(2) wakeup)"
+        );
     }
 }

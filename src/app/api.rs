@@ -212,7 +212,7 @@ impl App {
                 self.handle_api_worktree_read_finished(*result);
                 changes_workspace
             }
-            ev @ AppEvent::TerminalBell { .. } => {
+            ev @ (AppEvent::TerminalBell { .. } | AppEvent::DirectInputMeta { .. }) => {
                 self.handle_internal_event(ev);
                 false
             }
@@ -381,6 +381,39 @@ impl App {
             &ev,
             AppEvent::TerminalBell { .. } | AppEvent::ClipboardWrite { .. }
         ) {
+            return Vec::new();
+        }
+
+        if let AppEvent::DirectInputMeta { target } = ev {
+            if let Some(meta) = target.take_pending_meta() {
+                let terminal_id = target.terminal_id();
+                self.record_terminal_composer_write(
+                    terminal_id,
+                    crate::terminal::ComposerInputSource::Api,
+                    meta.composer_baseline,
+                    true,
+                    false,
+                );
+                if meta.wrote_input {
+                    if meta.saw_mine_origin {
+                        self.record_terminal_input_origin(
+                            terminal_id,
+                            crate::terminal::TurnOrigin::Mine,
+                        );
+                    }
+                    if meta.last_origin == Some(crate::terminal::TurnOrigin::Other) {
+                        self.record_terminal_input_origin(
+                            terminal_id,
+                            crate::terminal::TurnOrigin::Other,
+                        );
+                    }
+                }
+                if let Some(aborted_at) = meta.aborted_at {
+                    if let Some(terminal) = self.state.terminals.get_mut(terminal_id) {
+                        terminal.mark_turn_aborted_at(aborted_at);
+                    }
+                }
+            }
             return Vec::new();
         }
 
@@ -943,6 +976,7 @@ impl App {
         };
 
         self.terminal_runtimes.insert(terminal_id.clone(), runtime);
+        self.register_direct_input_for_terminal(&terminal_id);
         if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
             terminal.clear_agent_runtime_identity_after_respawn();
             terminal.pending_launch_env.clear();

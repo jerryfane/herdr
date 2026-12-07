@@ -1675,7 +1675,11 @@ pub struct PaneRuntime {
     /// prompt submission). Terminal query responses and resizes take other paths
     /// and do not count. Lets a caller tell whether anything reached the agent
     /// since a point in time without knowing which path wrote it.
-    user_input_seq: AtomicU64,
+    user_input_seq: Arc<AtomicU64>,
+    /// True while this runtime is live and accepting direct fast-path input.
+    /// Cleared in `Drop` (before `io.shutdown()`) so any direct-input handle
+    /// stops immediately when the runtime is removed, replaced, or dropped.
+    input_alive: Arc<AtomicBool>,
     // Task handles for deterministic shutdown
     compression: TerminalCompressionTask,
     detect_handle: Option<tokio::task::AbortHandle>,
@@ -1687,6 +1691,61 @@ static NEXT_PANE_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 fn next_pane_epoch() -> u64 {
     NEXT_PANE_EPOCH.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Clone)]
+enum DirectInputIo {
+    Actor(PtyIoActorHandle),
+    #[cfg(test)]
+    TestChannel(mpsc::Sender<Bytes>),
+}
+
+/// Thread-safe handle allowing API connection threads to push raw bytes
+/// straight to a pane's PTY actor without hopping through `HeadlessServer::run`.
+#[derive(Clone)]
+pub(crate) struct DirectInputHandle {
+    io: DirectInputIo,
+    user_input_seq: Arc<AtomicU64>,
+    detection_content_seq: Arc<AtomicU64>,
+    alive: Arc<AtomicBool>,
+}
+
+impl DirectInputHandle {
+    pub(crate) fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn detection_content_seq(&self) -> u64 {
+        self.detection_content_seq.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn try_send_bytes(
+        &self,
+        bytes: Bytes,
+    ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        if !self.is_alive() {
+            return Err(mpsc::error::TrySendError::Closed(bytes));
+        }
+        let result = match &self.io {
+            DirectInputIo::Actor(actor) => actor.try_write_user_input(bytes),
+            #[cfg(test)]
+            DirectInputIo::TestChannel(sender) => sender.try_send(bytes),
+        };
+        if result.is_ok() {
+            self.user_input_seq.fetch_add(1, Ordering::AcqRel);
+        }
+        result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_from_channel(sender: mpsc::Sender<Bytes>, alive: Arc<AtomicBool>) -> Self {
+        Self {
+            io: DirectInputIo::TestChannel(sender),
+            user_input_seq: Arc::new(AtomicU64::new(0)),
+            detection_content_seq: Arc::new(AtomicU64::new(0)),
+            alive,
+        }
+    }
 }
 
 enum PaneRuntimeIo {
@@ -1903,6 +1962,7 @@ pub enum WheelRouting {
 
 impl Drop for PaneRuntime {
     fn drop(&mut self) {
+        self.input_alive.store(false, Ordering::Release);
         // Tell any attached `pane.stream` viewers the runtime is gone so they
         // emit `exited` and close, rather than blocking until an idle timeout.
         self.terminal.mark_output_ring_closed();
@@ -2905,7 +2965,8 @@ impl PaneRuntime {
             preserve_processes_on_drop: true,
             compression,
             epoch,
-            user_input_seq: AtomicU64::new(0),
+            user_input_seq: Arc::new(AtomicU64::new(0)),
+            input_alive: Arc::new(AtomicBool::new(true)),
             detect_handle: Some(detect_handle),
         })
     }
@@ -3588,7 +3649,8 @@ impl PaneRuntime {
             preserve_processes_on_drop: false,
             compression,
             epoch,
-            user_input_seq: AtomicU64::new(0),
+            user_input_seq: Arc::new(AtomicU64::new(0)),
+            input_alive: Arc::new(AtomicBool::new(true)),
             detect_handle,
         })
     }
@@ -4045,6 +4107,20 @@ impl PaneRuntime {
         self.io.try_send_bytes(bytes)
     }
 
+    pub(crate) fn direct_input_handle(&self) -> DirectInputHandle {
+        let io = match &self.io {
+            PaneRuntimeIo::Actor(actor) => DirectInputIo::Actor(actor.clone()),
+            #[cfg(test)]
+            PaneRuntimeIo::TestChannel { sender, .. } => DirectInputIo::TestChannel(sender.clone()),
+        };
+        DirectInputHandle {
+            io,
+            user_input_seq: Arc::clone(&self.user_input_seq),
+            detection_content_seq: Arc::clone(&self.detection_content_seq),
+            alive: Arc::clone(&self.input_alive),
+        }
+    }
+
     /// How many user or API writes reached this runtime's PTY input so far.
     pub(crate) fn user_input_seq(&self) -> u64 {
         self.user_input_seq.load(Ordering::Acquire)
@@ -4466,7 +4542,8 @@ impl PaneRuntime {
                 preserve_processes_on_drop: true,
                 compression,
                 epoch: next_pane_epoch(),
-                user_input_seq: AtomicU64::new(0),
+                user_input_seq: Arc::new(AtomicU64::new(0)),
+                input_alive: Arc::new(AtomicBool::new(true)),
                 detect_handle: Some(tokio::spawn(async {}).abort_handle()),
             },
             rx,
@@ -5982,7 +6059,8 @@ mod tests {
             preserve_processes_on_drop: true,
             compression,
             epoch: next_pane_epoch(),
-            user_input_seq: AtomicU64::new(0),
+            user_input_seq: Arc::new(AtomicU64::new(0)),
+            input_alive: Arc::new(AtomicBool::new(true)),
             detect_handle: Some(tokio::spawn(async {}).abort_handle()),
         };
 
@@ -6024,7 +6102,8 @@ mod tests {
             preserve_processes_on_drop: true,
             compression,
             epoch: next_pane_epoch(),
-            user_input_seq: AtomicU64::new(0),
+            user_input_seq: Arc::new(AtomicU64::new(0)),
+            input_alive: Arc::new(AtomicBool::new(true)),
             detect_handle: Some(tokio::spawn(async {}).abort_handle()),
         };
 

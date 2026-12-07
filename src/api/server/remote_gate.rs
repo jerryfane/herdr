@@ -66,6 +66,7 @@ struct ServerContext {
     api_tx: ApiRequestSender,
     event_hub: EventHub,
     running: Arc<AtomicBool>,
+    direct_input: Arc<crate::api::input_registry::DirectInputRegistry>,
 }
 
 static CONTEXT: Mutex<Option<ServerContext>> = Mutex::new(None);
@@ -77,6 +78,14 @@ pub(super) fn context() -> Option<(ApiRequestSender, EventHub, Arc<AtomicBool>)>
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
         .map(|context| (context.api_tx, context.event_hub, context.running))
+}
+
+pub(super) fn direct_input() -> Option<Arc<crate::api::input_registry::DirectInputRegistry>> {
+    CONTEXT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .map(|context| Arc::clone(&context.direct_input))
 }
 
 /// A remote viewer's `pane.set_pty_size` within the bounds guests and owner
@@ -96,6 +105,7 @@ pub(super) fn install_context(
     api_tx: ApiRequestSender,
     event_hub: EventHub,
     running: Arc<AtomicBool>,
+    direct_input: Arc<crate::api::input_registry::DirectInputRegistry>,
 ) {
     *CONTEXT
         .lock()
@@ -103,6 +113,7 @@ pub(super) fn install_context(
         api_tx,
         event_hub,
         running,
+        direct_input,
     });
 }
 

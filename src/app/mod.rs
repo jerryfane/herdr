@@ -17,12 +17,13 @@ pub(crate) use api::test_support::exiting_test_command;
 #[cfg(unix)]
 pub(crate) use api::{gram_push_notification, registered_device};
 mod api_helpers;
-pub(crate) use api_helpers::limit_snapshot_lines;
+pub(crate) use api_helpers::{api_text_aborts_turn, limit_snapshot_lines};
 // Claude config-home layout, shared with the CLI so `herdr accounts prepare` writes the
 // same file the readiness gate reads — including the default-config-home sibling rule
 // (issue #94), which must not be re-derived anywhere.
 pub(crate) use api::agents::{claude_account_has_credentials, claude_config_file};
 mod creation;
+pub(crate) use creation::input_origin;
 mod custom_commands;
 mod git_refresh;
 mod ids;
@@ -129,6 +130,9 @@ pub struct App {
     /// no-op.
     pub(crate) federation_manager:
         Option<Arc<crate::api::federation_manager::FederationPeerManager>>,
+    /// Direct fast-path PTY input registry shared with the API server so raw
+    /// keystrokes bypass `HeadlessServer::run()`.
+    pub(crate) direct_input: Option<Arc<crate::api::input_registry::DirectInputRegistry>>,
     /// What the app loop last saw of remote agents, so each remote transition
     /// is pushed once (see `sync_remote_agent_notifications`).
     pub(crate) remote_push: api::remote_push::RemotePushTracker,
@@ -763,6 +767,7 @@ impl App {
             // Shared in on production startup via `set_federation_manager`; the
             // no-federation path and every test keep this `None`.
             federation_manager: None,
+            direct_input: None,
             remote_push: api::remote_push::RemotePushTracker::default(),
             client_endpoint_statuses: HashMap::new(),
 
@@ -893,6 +898,63 @@ impl App {
         manager: Arc<crate::api::federation_manager::FederationPeerManager>,
     ) {
         self.federation_manager = Some(manager);
+    }
+
+    pub(crate) fn set_direct_input_registry(
+        &mut self,
+        registry: Arc<crate::api::input_registry::DirectInputRegistry>,
+    ) {
+        self.direct_input = Some(registry);
+        self.sync_direct_input_registry();
+    }
+
+    pub(crate) fn sync_direct_input_registry(&self) {
+        let Some(registry) = self.direct_input.as_ref() else {
+            return;
+        };
+        for (ws_idx, ws) in self.state.workspaces.iter().enumerate() {
+            for tab in &ws.tabs {
+                for (&pane_id, pane) in &tab.panes {
+                    let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
+                        continue;
+                    };
+                    let Some(runtime) = self.terminal_runtimes.get(&pane.attached_terminal_id)
+                    else {
+                        continue;
+                    };
+                    let target = crate::api::input_registry::DirectInputTarget::new(
+                        pane.attached_terminal_id.clone(),
+                        runtime.direct_input_handle(),
+                        self.event_tx.clone(),
+                    );
+                    registry.register_pane(public_pane_id, target);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn register_direct_input_for_terminal(
+        &self,
+        terminal_id: &crate::terminal::TerminalId,
+    ) {
+        let Some(registry) = self.direct_input.as_ref() else {
+            return;
+        };
+        let Some((ws_idx, pane_id)) = self.state.pane_location_for_terminal(terminal_id) else {
+            return;
+        };
+        let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
+            return;
+        };
+        let Some(runtime) = self.terminal_runtimes.get(terminal_id) else {
+            return;
+        };
+        let target = crate::api::input_registry::DirectInputTarget::new(
+            terminal_id.clone(),
+            runtime.direct_input_handle(),
+            self.event_tx.clone(),
+        );
+        registry.register_pane(public_pane_id, target);
     }
 
     pub(crate) fn record_client_endpoint_status(

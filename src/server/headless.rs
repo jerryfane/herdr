@@ -3393,13 +3393,12 @@ impl HeadlessServer {
                 .handle_deferred_transcript_request(msg.request, msg.respond_to);
             return changed;
         }
-        if matches!(
-            &msg.request.method,
-            api::schema::Method::GramGetFile(params) if params.thumbnail.is_some()
-        ) {
-            // Read-only: the image is decoded on a worker thread.
+        if matches!(&msg.request.method, api::schema::Method::GramGetFile(_)) {
+            // Read-only: gram metadata lookup, disk read, base64 encoding, and
+            // thumbnail decoding all run on a worker thread so large
+            // attachments never stall the main loop.
             self.app
-                .handle_deferred_gram_thumbnail_request(msg.request, msg.respond_to);
+                .handle_deferred_gram_file_request(msg.request, msg.respond_to);
             return changed;
         }
         if matches!(

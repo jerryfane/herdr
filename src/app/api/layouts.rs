@@ -143,9 +143,14 @@ impl App {
             Err(err) => return encode_error(id, "layout_apply_failed", err.to_string()),
         };
         let new_root_pane = self.state.workspaces[ws_idx].tabs[new_tab_idx].root_pane;
-        self.terminal_runtimes.insert(terminal.id.clone(), runtime);
+        let new_terminal_id = terminal.id.clone();
+        self.terminal_runtimes
+            .insert(new_terminal_id.clone(), runtime);
         self.state.remove_alias_shadowed_by_new_pane(new_root_pane);
-        self.state.terminals.insert(terminal.id.clone(), terminal);
+        self.state
+            .terminals
+            .insert(new_terminal_id.clone(), terminal);
+        self.register_direct_input_for_terminal(&new_terminal_id);
         if let Some(label) = replacement_label {
             self.state.workspaces[ws_idx].tabs[new_tab_idx].set_custom_name(label);
         }

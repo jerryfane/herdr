@@ -57,6 +57,11 @@ impl App {
         let shell_pid = self
             .lookup_runtime(ws_idx, pane_id)
             .and_then(|(runtime, _)| runtime.child_pid());
+        if force {
+            if let Some(pid) = shell_pid {
+                crate::agent_transcript::agy::invalidate_negative_resolve_cache(pid);
+            }
+        }
         let Some(conv_id) =
             crate::agent_transcript::agy::resolve_conversation_id(shell_pid, None, None)
         else {
@@ -1086,6 +1091,7 @@ impl App {
             }
         };
         self.terminal_runtimes.insert(terminal_id.clone(), runtime);
+        self.register_direct_input_for_terminal(terminal_id);
         true
     }
 
@@ -1324,6 +1330,7 @@ impl App {
         };
         self.shutdown_terminal_runtime(terminal_id.clone());
         self.terminal_runtimes.insert(terminal_id.clone(), runtime);
+        self.register_direct_input_for_terminal(terminal_id);
         if let Some(terminal) = self.state.terminals.get_mut(terminal_id) {
             terminal.fence_identity = fence;
         }

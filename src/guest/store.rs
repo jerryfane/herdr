@@ -2,10 +2,14 @@
 //! invites and admission. Everything lives in `<config>/guest/`: the directory
 //! is 0700 and every file 0600, repaired on each load.
 
+use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -136,7 +140,13 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     fs::rename(&tmp, path).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
-    })
+    })?;
+    if path.file_name() == Some(OsStr::new("guests.json")) {
+        if let Some(dir) = path.parent() {
+            invalidate_store_cache(dir);
+        }
+    }
+    Ok(())
 }
 
 /// Hold the store lock for one read-modify-write.
@@ -470,7 +480,70 @@ impl InviteRecord {
     }
 }
 
+const STORE_CACHE_MAX_DIRS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StoreFileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+    mode: u32,
+}
+
+impl StoreFileStamp {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            mode: meta.permissions().mode() & 0o777,
+        }
+    }
+}
+
+struct CachedGuestStore {
+    stamp: Option<StoreFileStamp>,
+    store: Arc<GuestStore>,
+    last_used: u64,
+}
+
+static STORE_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedGuestStore>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static STORE_CACHE_TICK: AtomicU64 = AtomicU64::new(1);
+#[cfg(test)]
+static STORE_CACHE_DISK_LOADS: AtomicU64 = AtomicU64::new(0);
+
+fn store_file_stamp(path: &Path) -> io::Result<Option<StoreFileStamp>> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(Some(StoreFileStamp::from_metadata(&meta))),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn invalidate_store_cache(dir: &Path) {
+    STORE_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(dir);
+}
+
+#[cfg(test)]
+pub(crate) fn store_cache_disk_loads_for_test() -> u64 {
+    STORE_CACHE_DISK_LOADS.load(Ordering::Acquire)
+}
+
 fn load_store_unlocked(dir: &Path) -> io::Result<GuestStore> {
+    #[cfg(test)]
+    STORE_CACHE_DISK_LOADS.fetch_add(1, Ordering::Release);
     match read_private(&dir.join("guests.json"))? {
         Some(bytes) => serde_json::from_slice(&bytes)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err)),
@@ -482,13 +555,59 @@ pub(crate) fn load_store(dir: &Path) -> io::Result<GuestStore> {
     with_lock(dir, || load_store_unlocked(dir))
 }
 
+/// Cached read of `guests.json` validated against the file's metadata stamp
+/// (`dev`, `ino`, `len`, `mtime`, `ctime`, `mode`) and invalidated on every
+/// local store write. Avoids lock + open + JSON parse on hot paths such as
+/// per-frame `pane.input.stream` owner-gate checks while observing revocations,
+/// scope changes, and external file replacements immediately.
+pub(crate) fn load_store_cached(dir: &Path) -> io::Result<Arc<GuestStore>> {
+    let path = dir.join("guests.json");
+    let current_stamp = store_file_stamp(&path)?;
+    if current_stamp.is_none_or(|stamp| stamp.mode == FILE_MODE) {
+        let mut cache = STORE_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = cache.get_mut(dir) {
+            if entry.stamp == current_stamp {
+                entry.last_used = STORE_CACHE_TICK.fetch_add(1, Ordering::Relaxed);
+                return Ok(Arc::clone(&entry.store));
+            }
+        }
+    }
+
+    let (store, loaded_stamp) = with_lock(dir, || {
+        let store = load_store_unlocked(dir)?;
+        let stamp = store_file_stamp(&path)?;
+        Ok((store, stamp))
+    })?;
+
+    let store = Arc::new(store);
+    let mut cache = STORE_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if !cache.contains_key(dir) && cache.len() >= STORE_CACHE_MAX_DIRS {
+        if let Some(evict) = cache
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(key, _)| key.clone())
+        {
+            cache.remove(&evict);
+        }
+    }
+    cache.insert(
+        dir.to_path_buf(),
+        CachedGuestStore {
+            stamp: loaded_stamp,
+            store: Arc::clone(&store),
+            last_used: STORE_CACHE_TICK.fetch_add(1, Ordering::Relaxed),
+        },
+    );
+    Ok(store)
+}
+
 /// Read-modify-write the store under the lock. The store is written only
 /// when `mutate` reports a change.
 pub(crate) fn update_store<T>(
     dir: &Path,
     mutate: impl FnOnce(&mut GuestStore) -> (T, bool),
 ) -> io::Result<T> {
-    with_lock(dir, || {
+    let (value, changed) = with_lock(dir, || {
         let mut store = load_store_unlocked(dir)?;
         let (value, changed) = mutate(&mut store);
         if changed {
@@ -506,8 +625,12 @@ pub(crate) fn update_store<T>(
                 &serde_json::to_vec_pretty(&store)?,
             )?;
         }
-        Ok(value)
-    })
+        Ok((value, changed))
+    })?;
+    if changed {
+        invalidate_store_cache(dir);
+    }
+    Ok(value)
 }
 
 /// At least one non-revoked guest, one unexpired unused invite, one live

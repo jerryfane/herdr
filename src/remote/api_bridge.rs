@@ -279,6 +279,20 @@ impl Drop for TrackedConnection<'_> {
 const BRIDGE_HELLO: &str = "bridge.hello";
 const BRIDGE_CANCEL: &str = "bridge.cancel";
 
+/// Interactive terminal input RPCs get a dedicated fast-lane worker pool in
+/// `api-bridge --multi` so keystrokes never queue behind or fail `busy` when
+/// the general pool is saturated by long blocking waits (`agent.wait`,
+/// `events.wait`, `pane.wait_for_output`, waited `agent.prompt`).
+const MULTI_INTERACTIVE_INPUT_METHODS: &[&str] = &[
+    "pane.send_text",
+    "pane.send_bracketed_text",
+    "pane.send_input",
+    "pane.send_keys",
+    "agent.send_keys",
+];
+const MULTI_INTERACTIVE_WORKERS: usize = 4;
+const MULTI_INTERACTIVE_QUEUE: usize = 16;
+
 struct MultiJob {
     line: Vec<u8>,
     id: String,
@@ -304,6 +318,8 @@ fn run_multi<R: BufRead, W: Write + Send>(
     // answered `busy` at once, so `bridge.cancel` is read at any load.
     let (jobs_tx, jobs_rx) = mpsc::sync_channel::<MultiJob>(MULTI_MAX_IN_FLIGHT);
     let jobs_rx = Mutex::new(jobs_rx);
+    let (interactive_tx, interactive_rx) = mpsc::sync_channel::<MultiJob>(MULTI_INTERACTIVE_QUEUE);
+    let interactive_rx = Mutex::new(interactive_rx);
     let output_error = Mutex::new(None::<io::Error>);
 
     let (read_result, write_result) = std::thread::scope(|scope| {
@@ -332,9 +348,24 @@ fn run_multi<R: BufRead, W: Write + Send>(
                     }
                 });
             }
-            // Moving the sender in means every return path closes the job
-            // queue, so the scope's implicit join drains in-flight work.
-            read_requests(&mut input, jobs_tx, &outbox, teardown)
+            for _ in 0..MULTI_INTERACTIVE_WORKERS {
+                workers.spawn(|| loop {
+                    let job = interactive_rx
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .recv();
+                    let Ok(job) = job else { return };
+                    if let Err(err) = forward_request(socket_path, &job, &outbox, teardown) {
+                        output_error
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .get_or_insert(err);
+                    }
+                });
+            }
+            // Moving both senders in means every return path closes both job
+            // queues, so the scope's implicit join drains in-flight work.
+            read_requests(&mut input, jobs_tx, interactive_tx, &outbox, teardown)
         });
         // Every producer is done: let the writer drain and return.
         outbox.close();
@@ -380,6 +411,7 @@ enum InputLine {
 fn read_requests<R: BufRead>(
     input: &mut R,
     jobs: mpsc::SyncSender<MultiJob>,
+    interactive_jobs: mpsc::SyncSender<MultiJob>,
     outbox: &Outbox,
     teardown: &Teardown,
 ) -> io::Result<()> {
@@ -468,7 +500,12 @@ fn read_requests<R: BufRead>(
             id,
             key,
         };
-        match jobs.try_send(job) {
+        let target_queue = if MULTI_INTERACTIVE_INPUT_METHODS.contains(&method.as_str()) {
+            &interactive_jobs
+        } else {
+            &jobs
+        };
+        match target_queue.try_send(job) {
             Ok(()) => {}
             Err(mpsc::TrySendError::Full(job)) => {
                 outbox.end(job.key);
@@ -2029,6 +2066,45 @@ mod tests {
             big["result"]["pad"].as_str().unwrap().len(),
             2 * FRAME_BYTES
         );
+        bridge.finish();
+    }
+
+    #[test]
+    fn multi_interactive_input_lane_runs_when_general_pool_is_saturated_with_waits() {
+        let server = FakeApiServer::start("interactive-lane");
+        let mut bridge = LiveBridge::start(&server.path, Duration::ZERO);
+
+        // Fill all general workers and the entire general queue with slow waits.
+        for slot in 0..MULTI_MAX_IN_FLIGHT {
+            bridge.send(&request(&format!("slow{slot}"), "agent.wait", 10_000));
+        }
+        wait_for_requests(&server, MULTI_MAX_IN_FLIGHT);
+        for slot in 0..MULTI_MAX_IN_FLIGHT {
+            bridge.send(&request(&format!("queued{slot}"), "agent.wait", 10_000));
+        }
+
+        // General pool is full: an ordinary `ping` gets `busy`.
+        bridge.send(&request("general-extra", "ping", 0));
+        let busy = bridge.read_line();
+        assert_eq!(busy["id"], "general-extra");
+        assert_eq!(busy["error"]["code"], "busy", "{busy}");
+
+        // Interactive input (`pane.send_text`) uses its dedicated lane and succeeds immediately.
+        let started = Instant::now();
+        bridge.send(&request("keystroke-1", "pane.send_text", 0));
+        let reply = bridge.read_line();
+        assert_eq!(reply["id"], "keystroke-1");
+        assert_eq!(reply["result"]["method"], "pane.send_text", "{reply}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "interactive input starved behind saturated waits: {:?}",
+            started.elapsed()
+        );
+
+        for slot in 0..MULTI_MAX_IN_FLIGHT {
+            bridge.send(&cancel(&format!("cs{slot}"), &format!("slow{slot}")));
+            bridge.send(&cancel(&format!("cq{slot}"), &format!("queued{slot}")));
+        }
         bridge.finish();
     }
 }
