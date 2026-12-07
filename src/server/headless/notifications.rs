@@ -744,7 +744,7 @@ impl HeadlessServer {
             had_event = true;
             changed |= self.handle_internal_event_with_forwarding(ev);
         }
-        self.app.drain_pending_direct_input_meta();
+        self.app.flush_pending_direct_input_meta();
         (had_event, changed)
     }
 }

@@ -77,11 +77,17 @@ pub(crate) fn serve_guest_stream(
     principal: GuestPrincipal,
     stream: std::os::unix::net::UnixStream,
 ) {
-    let Some((api_tx, event_hub, running)) = super::remote_gate::context() else {
+    let Some(context) = super::remote_gate::context() else {
         tracing::warn!("guest connection before the API server started; closing");
         return;
     };
-    if let Err(err) = serve_guest_with(&api_tx, &event_hub, &running, principal, stream) {
+    if let Err(err) = serve_guest_with(
+        &context.api_tx,
+        &context.event_hub,
+        &context.running,
+        principal,
+        stream,
+    ) {
         tracing::debug!(err = %err, "guest connection ended with an error");
     }
 }

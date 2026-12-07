@@ -509,12 +509,18 @@ fn read_requests<R: BufRead>(
             id,
             key,
         };
-        let target_queue = if MULTI_INTERACTIVE_INPUT_METHODS.contains(&method.as_str()) {
-            &interactive_jobs
+        let send_result = if MULTI_INTERACTIVE_INPUT_METHODS.contains(&method.as_str()) {
+            match interactive_jobs.try_send(job) {
+                Ok(()) => Ok(()),
+                Err(mpsc::TrySendError::Full(job)) => jobs.try_send(job),
+                Err(mpsc::TrySendError::Disconnected(job)) => {
+                    Err(mpsc::TrySendError::Disconnected(job))
+                }
+            }
         } else {
-            &jobs
+            jobs.try_send(job)
         };
-        match target_queue.try_send(job) {
+        match send_result {
             Ok(()) => {}
             Err(mpsc::TrySendError::Full(job)) => {
                 outbox.end(job.key);
@@ -2114,6 +2120,45 @@ mod tests {
         for slot in 0..MULTI_MAX_IN_FLIGHT {
             bridge.send(&cancel(&format!("cs{slot}"), &format!("slow{slot}")));
             bridge.send(&cancel(&format!("cq{slot}"), &format!("queued{slot}")));
+        }
+        bridge.finish();
+    }
+
+    #[test]
+    fn multi_interactive_input_falls_back_to_idle_general_workers_when_interactive_lane_is_full() {
+        let server = FakeApiServer::start("interactive-fallback");
+        let mut bridge = LiveBridge::start(&server.path, Duration::ZERO);
+
+        // Fill all interactive workers and the entire interactive queue with slow requests.
+        for slot in 0..MULTI_INTERACTIVE_WORKERS {
+            bridge.send(&request(&format!("islow{slot}"), "pane.send_text", 10_000));
+        }
+        wait_for_requests(&server, MULTI_INTERACTIVE_WORKERS);
+        for slot in 0..MULTI_INTERACTIVE_QUEUE {
+            bridge.send(&request(
+                &format!("iqueued{slot}"),
+                "pane.send_text",
+                10_000,
+            ));
+        }
+
+        // The interactive lane is full (4 busy + 16 queued), but general workers are idle:
+        // the 21st interactive input must spill over to the general pool instead of returning busy.
+        let started = Instant::now();
+        bridge.send(&request("overflow-keystroke", "pane.send_text", 0));
+        let reply = bridge.read_line();
+        assert_eq!(reply["id"], "overflow-keystroke", "{reply}");
+        assert_eq!(
+            reply["result"]["method"], "pane.send_text",
+            "interactive input must fall back to idle general workers when interactive lane is full: {reply}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        for slot in 0..MULTI_INTERACTIVE_WORKERS {
+            bridge.send(&cancel(&format!("cis{slot}"), &format!("islow{slot}")));
+        }
+        for slot in 0..MULTI_INTERACTIVE_QUEUE {
+            bridge.send(&cancel(&format!("ciq{slot}"), &format!("iqueued{slot}")));
         }
         bridge.finish();
     }

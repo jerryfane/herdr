@@ -4121,6 +4121,10 @@ impl PaneRuntime {
         }
     }
 
+    pub(crate) fn matches_direct_input_handle(&self, handle: &DirectInputHandle) -> bool {
+        Arc::ptr_eq(&self.input_alive, &handle.alive)
+    }
+
     /// How many user or API writes reached this runtime's PTY input so far.
     pub(crate) fn user_input_seq(&self) -> u64 {
         self.user_input_seq.load(Ordering::Acquire)

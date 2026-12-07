@@ -9,8 +9,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
 use rusqlite::{Connection, OpenFlags};
@@ -168,235 +168,6 @@ pub(crate) fn resolve_db_path(
     None
 }
 
-/// How long an unchanged failed process-tree conversation-id lookup for a
-/// pane's shell PID is cached before rescanning `/proc`. Prevents `agent.list`
-/// polls from scanning every PID and `/proc/<pid>/fd` on the host every 5
-/// seconds for an idle unresolvable `agy` pane, while invalidating immediately
-/// whenever Antigravity directories or process/FD evidence change.
-const NEGATIVE_RESOLVE_TTL: Duration = Duration::from_secs(30);
-const MAX_NEGATIVE_RESOLVE_CACHE: usize = 128;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DirStamp {
-    len: u64,
-    modified: Option<SystemTime>,
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-    #[cfg(unix)]
-    ctime: i64,
-    #[cfg(unix)]
-    ctime_nsec: i64,
-}
-
-impl DirStamp {
-    fn from_path(path: &Path) -> Option<Self> {
-        let meta = std::fs::metadata(path).ok()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            Some(Self {
-                len: meta.len(),
-                modified: meta.modified().ok(),
-                dev: meta.dev(),
-                ino: meta.ino(),
-                ctime: meta.ctime(),
-                ctime_nsec: meta.ctime_nsec(),
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            Some(Self {
-                len: meta.len(),
-                modified: meta.modified().ok(),
-            })
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-struct NegativeResolveEvidence {
-    conversations_dir: Option<DirStamp>,
-    presence_dir: Option<DirStamp>,
-    brain_dir: Option<DirStamp>,
-    shell_cwd: Option<PathBuf>,
-    #[cfg(target_os = "linux")]
-    shell_starttime: Option<u64>,
-    #[cfg(target_os = "linux")]
-    foreground_pgid: Option<u32>,
-    #[cfg(target_os = "linux")]
-    foreground_starttime: Option<u64>,
-    #[cfg(target_os = "linux")]
-    foreground_cwd: Option<PathBuf>,
-    #[cfg(target_os = "linux")]
-    open_fd_fingerprint: u64,
-}
-
-#[cfg(target_os = "linux")]
-fn linux_proc_tpgid_and_starttime(pid: u32) -> Option<(Option<u32>, u64)> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after_comm = stat.rsplit_once(')')?.1;
-    let mut fields = after_comm.split_whitespace();
-    // Fields after `(comm)`: 0=state, 1=ppid, 2=pgrp, 3=session, 4=tty_nr, 5=tpgid, ..., 19=starttime.
-    let tpgid = fields
-        .nth(5)?
-        .parse::<i64>()
-        .ok()
-        .and_then(|v| u32::try_from(v).ok())
-        .filter(|&v| v > 0);
-    let starttime = fields.nth(13)?.parse::<u64>().ok()?;
-    Some((tpgid, starttime))
-}
-
-#[cfg(target_os = "linux")]
-fn linux_fd_set_fingerprint(pid: u32) -> u64 {
-    let mut fds = Vec::new();
-    for entry in std::fs::read_dir(format!("/proc/{pid}/fd"))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        if let Some(fd) = entry
-            .file_name()
-            .to_str()
-            .and_then(|s| s.parse::<u32>().ok())
-        {
-            fds.push(fd);
-        }
-    }
-    fds.sort_unstable();
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for fd in fds {
-        hash ^= u64::from(fd);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
-}
-
-fn capture_negative_resolve_evidence(shell_pid: u32) -> NegativeResolveEvidence {
-    let app_dir = antigravity_app_data_dir();
-    let conversations_dir = app_dir
-        .as_ref()
-        .and_then(|dir| DirStamp::from_path(&dir.join("conversations")));
-    let presence_dir = app_dir
-        .as_ref()
-        .and_then(|dir| DirStamp::from_path(&dir.join("presence")));
-    let brain_dir = app_dir
-        .as_ref()
-        .and_then(|dir| DirStamp::from_path(&dir.join("brain")));
-    let shell_cwd = crate::platform::process_cwd(shell_pid);
-
-    #[cfg(target_os = "linux")]
-    let (
-        shell_starttime,
-        foreground_pgid,
-        foreground_starttime,
-        foreground_cwd,
-        open_fd_fingerprint,
-    ) = {
-        let (foreground_pgid, shell_starttime) = match linux_proc_tpgid_and_starttime(shell_pid) {
-            Some((tpgid, start)) => (tpgid, Some(start)),
-            None => (None, None),
-        };
-        let (foreground_starttime, foreground_cwd) = match foreground_pgid {
-            Some(pgid) if pgid != shell_pid => (
-                linux_proc_tpgid_and_starttime(pgid).map(|(_, start)| start),
-                crate::platform::process_cwd(pgid),
-            ),
-            _ => (None, None),
-        };
-        let mut fp = linux_fd_set_fingerprint(shell_pid);
-        if let Some(pgid) = foreground_pgid.filter(|&pgid| pgid != shell_pid) {
-            fp = fp.rotate_left(17) ^ linux_fd_set_fingerprint(pgid);
-        }
-        (
-            shell_starttime,
-            foreground_pgid,
-            foreground_starttime,
-            foreground_cwd,
-            fp,
-        )
-    };
-
-    NegativeResolveEvidence {
-        conversations_dir,
-        presence_dir,
-        brain_dir,
-        shell_cwd,
-        #[cfg(target_os = "linux")]
-        shell_starttime,
-        #[cfg(target_os = "linux")]
-        foreground_pgid,
-        #[cfg(target_os = "linux")]
-        foreground_starttime,
-        #[cfg(target_os = "linux")]
-        foreground_cwd,
-        #[cfg(target_os = "linux")]
-        open_fd_fingerprint,
-    }
-}
-
-struct NegativeResolveEntry {
-    missed_at: Instant,
-    evidence: NegativeResolveEvidence,
-}
-
-static NEGATIVE_RESOLVE_CACHE: LazyLock<Mutex<HashMap<u32, NegativeResolveEntry>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-pub(crate) fn invalidate_negative_resolve_cache(shell_pid: u32) {
-    NEGATIVE_RESOLVE_CACHE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(&shell_pid);
-}
-
-fn resolve_with_negative_cache(
-    cache: &Mutex<HashMap<u32, NegativeResolveEntry>>,
-    shell_pid: u32,
-    now: Instant,
-    ttl: Duration,
-    evidence: NegativeResolveEvidence,
-    probe: impl FnOnce() -> Option<String>,
-) -> Option<String> {
-    {
-        let mut misses = cache.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = misses.get(&shell_pid) {
-            if now.saturating_duration_since(entry.missed_at) < ttl && entry.evidence == evidence {
-                return None;
-            }
-            misses.remove(&shell_pid);
-        }
-    }
-    let resolved = probe();
-    let mut misses = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    if resolved.is_some() {
-        misses.remove(&shell_pid);
-    } else {
-        if !misses.contains_key(&shell_pid) && misses.len() >= MAX_NEGATIVE_RESOLVE_CACHE {
-            misses.retain(|_, entry| now.saturating_duration_since(entry.missed_at) < ttl);
-            if misses.len() >= MAX_NEGATIVE_RESOLVE_CACHE {
-                if let Some(oldest) = misses
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.missed_at)
-                    .map(|(&pid, _)| pid)
-                {
-                    misses.remove(&oldest);
-                }
-            }
-        }
-        misses.insert(
-            shell_pid,
-            NegativeResolveEntry {
-                missed_at: now,
-                evidence,
-            },
-        );
-    }
-    resolved
-}
-
 /// Resolve the live Antigravity conversation ID for a pane from its open
 /// conversation database path (or CLI flags / reported session).
 pub(crate) fn resolve_conversation_id(
@@ -404,22 +175,6 @@ pub(crate) fn resolve_conversation_id(
     reported_session_id: Option<&str>,
     reported_session_path: Option<&Path>,
 ) -> Option<String> {
-    if reported_session_id.is_none() && reported_session_path.is_none() {
-        if let Some(pid) = shell_pid {
-            let evidence = capture_negative_resolve_evidence(pid);
-            return resolve_with_negative_cache(
-                &NEGATIVE_RESOLVE_CACHE,
-                pid,
-                Instant::now(),
-                NEGATIVE_RESOLVE_TTL,
-                evidence,
-                || {
-                    let db_path = resolve_db_path(Some(pid), None, None)?;
-                    conversation_id_from_db_path(&db_path)
-                },
-            );
-        }
-    }
     let db_path = resolve_db_path(shell_pid, reported_session_id, reported_session_path)?;
     conversation_id_from_db_path(&db_path)
 }
@@ -6969,80 +6724,15 @@ mod tests {
         assert!(settled.origin_updates.is_empty());
     }
 
-    #[test]
-    fn negative_resolve_cache_skips_repeat_probes_until_ttl_expires() {
-        let cache: Mutex<HashMap<u32, NegativeResolveEntry>> = Mutex::new(HashMap::new());
-        let t0 = Instant::now();
-        let ttl = Duration::from_secs(30);
-        let evidence = NegativeResolveEvidence::default();
-        let mut probes = 0usize;
-
-        // First miss records the negative lookup.
-        let first = resolve_with_negative_cache(&cache, 4242, t0, ttl, evidence.clone(), || {
-            probes += 1;
-            None
-        });
-        assert_eq!(first, None);
-        assert_eq!(probes, 1);
-
-        // Repeat lookup within TTL with unchanged evidence skips the expensive /proc scan.
-        let second = resolve_with_negative_cache(
-            &cache,
-            4242,
-            t0 + Duration::from_secs(5),
-            ttl,
-            evidence.clone(),
-            || {
-                probes += 1;
-                Some("unexpected".into())
-            },
-        );
-        assert_eq!(second, None);
-        assert_eq!(probes, 1);
-
-        // Changed session evidence invalidates the cached miss immediately within TTL.
-        let mut changed_evidence = evidence.clone();
-        changed_evidence.shell_cwd = Some(PathBuf::from("/tmp/new-session"));
-        let on_change = resolve_with_negative_cache(
-            &cache,
-            4242,
-            t0 + Duration::from_secs(6),
-            ttl,
-            changed_evidence,
-            || {
-                probes += 1;
-                None
-            },
-        );
-        assert_eq!(on_change, None);
-        assert_eq!(probes, 2);
-
-        // After TTL expires, probe runs again and clears the negative entry on hit.
-        let third = resolve_with_negative_cache(
-            &cache,
-            4242,
-            t0 + Duration::from_secs(37),
-            ttl,
-            evidence,
-            || {
-                probes += 1;
-                Some("conv-123".into())
-            },
-        );
-        assert_eq!(third.as_deref(), Some("conv-123"));
-        assert_eq!(probes, 3);
-        assert!(!cache.lock().unwrap().contains_key(&4242));
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
-    fn resolve_conversation_id_invalidates_negative_cache_when_descriptor_opens() {
+    fn resolve_conversation_id_detects_rebound_descriptor_immediately() {
         use std::io::{BufRead as _, BufReader, Write as _};
         use std::os::unix::process::CommandExt as _;
         use std::process::{Command, Stdio};
 
         let unique = format!(
-            "herdr-agy-neg-cache-{}-{}",
+            "herdr-agy-fd-rebind-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -7058,7 +6748,7 @@ mod tests {
 
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c")
-            .arg("echo READY; read line; exec 3< \"$1\"; echo OPENED; read line")
+            .arg("exec 3< /dev/null; echo READY; read line; exec 3< \"$1\"; echo OPENED; read line")
             .arg("sh")
             .arg(&db_path)
             .stdin(Stdio::piped())
@@ -7079,17 +6769,17 @@ mod tests {
         stdout.read_line(&mut line).unwrap();
         assert_eq!(line.trim(), "READY");
 
-        // 1) Initial lookup before the conversation DB is open records a miss.
+        // 1) Initial lookup sees fd 3 bound to /dev/null (no conversation DB).
         assert_eq!(resolve_conversation_id(Some(child_pid), None, None), None);
 
-        // 2) Child opens the conversation descriptor without spawning a new PID.
+        // 2) Child rebinds the exact same fd 3 to the pre-existing conversation DB.
         writeln!(stdin, "open").unwrap();
         stdin.flush().unwrap();
         line.clear();
         stdout.read_line(&mut line).unwrap();
         assert_eq!(line.trim(), "OPENED");
 
-        // 3) Immediate polling lookup must invalidate the cached miss and resolve.
+        // 3) Immediate lookup must resolve without any stale negative-cache hit.
         let resolved = resolve_conversation_id(Some(child_pid), None, None);
 
         let _ = writeln!(stdin, "exit");
@@ -7100,7 +6790,7 @@ mod tests {
         assert_eq!(
             resolved.as_deref(),
             Some(conv_id),
-            "polling resolve_conversation_id must invalidate cached miss when descriptor opens"
+            "resolve_conversation_id must immediately pick up fd 3 rebound to a pre-existing DB"
         );
     }
 }

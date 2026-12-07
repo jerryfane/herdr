@@ -986,6 +986,12 @@ fn dispatch_replies(reader: &mut impl BufRead, shared: &ConnectionShared) -> io:
             let Some((channel_id, id)) = channel_id(&completed.buf, true) else {
                 return garbled();
             };
+            if channel_id != header.frame {
+                return io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "federation peer channel frame id did not match response id",
+                );
+            }
             shared.deliver(
                 &channel_id,
                 Ok(Reply {
@@ -1239,6 +1245,65 @@ mod tests {
         );
         assert!(
             bridge_transport_error(br#"{"id":"x","result":{"type":"transport_error"}}"#).is_none()
+        );
+    }
+
+    #[test]
+    fn framed_reply_with_conflicting_frame_and_payload_id_is_rejected() {
+        let mut wire = Vec::new();
+        // 1) Plain bridge.hello response enables framed mode.
+        wire.extend_from_slice(
+            br#"{"id":"herdr-peer-channel:hello","result":{"type":"bridge_hello","frames":true}}"#,
+        );
+        wire.push(b'\n');
+        // 2) Framed reply whose header names "req-1" while JSON payload names "req-2".
+        let payload = br#"{"id":"req-2","result":{"type":"ok"}}"#;
+        crate::remote::bridge_frame::write_frame_header(
+            &mut wire,
+            "req-1",
+            payload.len(),
+            true,
+            false,
+            false,
+        );
+        wire.extend_from_slice(payload);
+
+        // Spawn a harmless dummy child to populate `ConnectionShared`.
+        #[cfg(unix)]
+        let child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("true")
+            .spawn()
+            .expect("spawn dummy child");
+        #[cfg(windows)]
+        let child = Command::new("cmd")
+            .args(["/C", "exit 0"])
+            .spawn()
+            .expect("spawn dummy child");
+        let shared = ConnectionShared {
+            pending: Mutex::new(Some(HashMap::new())),
+            proved: AtomicBool::new(false),
+            framed: AtomicBool::new(false),
+            hello_id: "herdr-peer-channel:hello".into(),
+            child: Mutex::new(child),
+        };
+        let hello_rx = shared.register("herdr-peer-channel:hello").unwrap();
+        let rx_1 = shared.register("req-1").unwrap();
+        let rx_2 = shared.register("req-2").unwrap();
+
+        let mut cursor = io::Cursor::new(wire);
+        let err = dispatch_replies(&mut cursor, &shared);
+        let _ = shared.child.lock().unwrap().wait();
+
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        assert!(hello_rx.try_recv().is_ok());
+        assert!(
+            rx_1.try_recv().is_err(),
+            "req-1 must not receive a payload whose id conflicts with its frame"
+        );
+        assert!(
+            rx_2.try_recv().is_err(),
+            "req-2 must not be misdelivered a reply reassembled under frame req-1"
         );
     }
 }

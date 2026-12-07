@@ -3057,10 +3057,12 @@ fn handle_request_with_input_guarded(
                         );
                     }
                     Err(crate::api::input_registry::GuardedDirectSendError::Send(
-                        crate::api::input_registry::DirectSendError::Closed
-                        | crate::api::input_registry::DirectSendError::Cancelled,
+                        err @ (crate::api::input_registry::DirectSendError::Closed
+                        | crate::api::input_registry::DirectSendError::Cancelled),
                     )) => {
-                        registry.unregister_pane(&params.pane_id);
+                        if err == crate::api::input_registry::DirectSendError::Closed {
+                            registry.unregister_pane_if_target(&params.pane_id, &target);
+                        }
                         if let Some(check) = direct_input_guard {
                             if let Some(line) = check() {
                                 return line;

@@ -23,16 +23,13 @@ impl App {
     /// Discovers and caches the live Antigravity CLI (`agy`) conversation ID as a
     /// stable `agent_session` when an `agy` pane has not reported one via hooks.
     ///
-    /// - `force`: re-inspect live process descriptors even when a session is
-    ///   already cached (e.g. `guest.invite` / guest probe).
-    /// - `bypass_negative_cache`: bypass any cached miss (e.g. explicit
-    ///   `agent.get`) so a newly opened conversation resolves immediately.
+    /// When `force` is true, re-inspects live process descriptors even when a
+    /// session is already cached (e.g. `guest.invite` / guest probe).
     pub(super) fn refresh_agy_agent_session(
         &mut self,
         ws_idx: usize,
         pane_id: crate::layout::PaneId,
         force: bool,
-        bypass_negative_cache: bool,
     ) {
         let Some(terminal_id) = self
             .state
@@ -61,11 +58,6 @@ impl App {
         let shell_pid = self
             .lookup_runtime(ws_idx, pane_id)
             .and_then(|(runtime, _)| runtime.child_pid());
-        if force || bypass_negative_cache {
-            if let Some(pid) = shell_pid {
-                crate::agent_transcript::agy::invalidate_negative_resolve_cache(pid);
-            }
-        }
         let Some(conv_id) =
             crate::agent_transcript::agy::resolve_conversation_id(shell_pid, None, None)
         else {
@@ -109,7 +101,7 @@ impl App {
             }
         }
         for (ws_idx, pane_id) in targets {
-            self.refresh_agy_agent_session(ws_idx, pane_id, false, false);
+            self.refresh_agy_agent_session(ws_idx, pane_id, false);
         }
     }
 

@@ -14,7 +14,7 @@
 
 use std::io::Write as _;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 /// Control RPCs handled directly by `api-bridge --multi`.
 pub(crate) const BRIDGE_HELLO_METHOD: &str = "bridge.hello";
@@ -26,19 +26,16 @@ pub(crate) const BRIDGE_FRAME_ENCODING_GZIP: &str = "gzip";
 pub(crate) const BRIDGE_FRAME_ABORT_FIELD: &[u8] = b",\"abort\":true";
 pub(crate) const BRIDGE_FRAME_GZIP_FIELD: &[u8] = b",\"enc\":\"gzip\"";
 
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
 /// Wire header preceding every framed `api-bridge --multi` reply chunk.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Decoded with serde; [`write_frame_header`] is the single wire encoder.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct BridgeFrameHeader {
     pub(crate) frame: String,
     pub(crate) len: usize,
     pub(crate) last: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default)]
     pub(crate) abort: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub(crate) enc: Option<String>,
 }
 

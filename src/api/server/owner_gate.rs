@@ -210,38 +210,35 @@ pub(crate) fn serve_owner_stream(
     principal: OwnerPrincipal,
     stream: std::os::unix::net::UnixStream,
 ) {
-    let Some((api_tx, event_hub, running)) = remote_gate::context() else {
+    let Some(context) = remote_gate::context() else {
         tracing::warn!("owner browser connection before the API server started; closing");
         return;
     };
-    if let Err(err) = serve_owner_with(&api_tx, &event_hub, &running, principal, stream) {
+    if let Err(err) = serve_owner_with(&context, principal, stream) {
         tracing::debug!(err = %err, "owner browser connection ended with an error");
     }
 }
 
 fn serve_owner_with(
-    api_tx: &ApiRequestSender,
-    event_hub: &EventHub,
-    running: &Arc<AtomicBool>,
+    context: &remote_gate::ServerContext,
     principal: OwnerPrincipal,
     stream: std::os::unix::net::UnixStream,
 ) -> std::io::Result<()> {
     let stream = ApiStream::Local(crate::ipc::LocalStream::from(
         interprocess::os::unix::uds_local_socket::Stream::from(stream),
     ));
-    let direct_input = remote_gate::direct_input();
     // No federation peers: nothing an owner browser asks routes outbound.
     super::handle_principal_connection_with_input(
         stream,
-        api_tx,
-        event_hub,
-        running,
+        &context.api_tx,
+        &context.event_hub,
+        &context.running,
         None,
         None,
         ConnectionPrincipal::OwnerBrowser(principal),
         &HashMap::new(),
         None,
-        direct_input.as_ref(),
+        Some(&context.direct_input),
     )
 }
 
@@ -658,7 +655,7 @@ fn serve_request(
             write_text_line_allow_disconnect(stream, &response)?;
             Ok(end_session)
         }
-        method => pass_with_input(stream, id, method, api_tx, direct_input),
+        method => pass(stream, id, method, api_tx),
     }
 }
 
@@ -733,25 +730,7 @@ fn pass(
     method: Method,
     api_tx: &ApiRequestSender,
 ) -> std::io::Result<bool> {
-    pass_with_input(stream, id, method, api_tx, None)
-}
-
-fn pass_with_input(
-    stream: &mut ApiStream,
-    id: String,
-    method: Method,
-    api_tx: &ApiRequestSender,
-    direct_input: Option<&Arc<crate::api::input_registry::DirectInputRegistry>>,
-) -> std::io::Result<bool> {
-    let response = super::handle_request_with_input(
-        Request { id, method },
-        api_tx,
-        None,
-        None,
-        None,
-        None,
-        direct_input,
-    );
+    let response = super::handle_request(Request { id, method }, api_tx, None, None, None, None);
     write_text_line_allow_disconnect(stream, &response)?;
     Ok(false)
 }

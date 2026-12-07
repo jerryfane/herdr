@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -63,7 +63,7 @@ struct PendingMetaState {
 
 struct PendingMetaQueue {
     dirty: AtomicBool,
-    targets: Mutex<Vec<Arc<DirectInputTarget>>>,
+    targets: Mutex<Vec<Weak<DirectInputTarget>>>,
     notify: Arc<Notify>,
 }
 
@@ -83,7 +83,7 @@ pub(crate) struct DirectInputTarget {
     event_tx: mpsc::Sender<AppEvent>,
     pending_meta: Mutex<PendingMetaState>,
     meta_queued: AtomicBool,
-    pending_queue: OnceLock<Arc<PendingMetaQueue>>,
+    pending_queue: Mutex<Weak<PendingMetaQueue>>,
 }
 
 impl std::fmt::Debug for DirectInputTarget {
@@ -107,12 +107,41 @@ impl DirectInputTarget {
             event_tx,
             pending_meta: Mutex::new(PendingMetaState::default()),
             meta_queued: AtomicBool::new(false),
-            pending_queue: OnceLock::new(),
+            pending_queue: Mutex::new(Weak::new()),
         })
     }
 
     fn attach_pending_queue(self: &Arc<Self>, queue: &Arc<PendingMetaQueue>) {
-        let _ = self.pending_queue.set(Arc::clone(queue));
+        {
+            let mut slot = self
+                .pending_queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *slot = Arc::downgrade(queue);
+        }
+        let needs_overflow = {
+            let pending = self
+                .pending_meta
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            pending.meta.is_some()
+                && !pending.queued_in_registry
+                && !self.meta_queued.load(Ordering::Acquire)
+        };
+        if needs_overflow {
+            self.enqueue_overflow_meta();
+        }
+    }
+
+    fn enqueue_overflow_meta(self: &Arc<Self>) {
+        let queue = self
+            .pending_queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade();
+        let Some(queue) = queue else {
+            return;
+        };
         let mut pending = self
             .pending_meta
             .lock()
@@ -120,14 +149,48 @@ impl DirectInputTarget {
         if pending.meta.is_some() && !pending.queued_in_registry {
             pending.queued_in_registry = true;
             let mut targets = queue.targets.lock().unwrap_or_else(PoisonError::into_inner);
-            targets.push(Arc::clone(self));
+            targets.push(Arc::downgrade(self));
             queue.dirty.store(true, Ordering::Release);
             queue.notify.notify_one();
         }
     }
 
+    /// Re-enqueue an overflowed `AppEvent::DirectInputMeta` notice at the back
+    /// of `event_tx` once space opens up so earlier queued internal events
+    /// (such as a `Working -> Idle` turn completion) still run first.
+    pub(crate) fn requeue_overflow_to_event_channel(self: &Arc<Self>) {
+        let has_meta = {
+            let pending = self
+                .pending_meta
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            pending.meta.is_some()
+        };
+        if !has_meta {
+            return;
+        }
+        if self
+            .meta_queued
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            && self
+                .event_tx
+                .try_send(AppEvent::DirectInputMeta {
+                    target: Arc::clone(self),
+                })
+                .is_err()
+        {
+            self.meta_queued.store(false, Ordering::Release);
+            self.enqueue_overflow_meta();
+        }
+    }
+
     pub(crate) fn terminal_id(&self) -> &TerminalId {
         &self.terminal_id
+    }
+
+    pub(crate) fn handle(&self) -> &DirectInputHandle {
+        &self.handle
     }
 
     pub(crate) fn is_alive(&self) -> bool {
@@ -289,17 +352,6 @@ impl DirectInputTarget {
                     });
                 }
             }
-            // Record the target in the registry's overflow/drain queue under the
-            // same critical section so a full `event_tx` can never drop pending
-            // metadata (e.g. a Ctrl+C abort or turn origin).
-            if let Some(queue) = self.pending_queue.get() {
-                if !pending.queued_in_registry {
-                    pending.queued_in_registry = true;
-                    let mut targets = queue.targets.lock().unwrap_or_else(PoisonError::into_inner);
-                    targets.push(Arc::clone(self));
-                    queue.dirty.store(true, Ordering::Release);
-                }
-            }
         }
         if self
             .meta_queued
@@ -313,9 +365,9 @@ impl DirectInputTarget {
                 .is_err()
         {
             self.meta_queued.store(false, Ordering::Release);
-            if let Some(queue) = self.pending_queue.get() {
-                queue.notify.notify_one();
-            }
+            // Only record in the overflow queue when `event_tx` could not
+            // accept an ordered `AppEvent::DirectInputMeta` wake.
+            self.enqueue_overflow_meta();
         }
     }
 
@@ -349,9 +401,39 @@ pub(crate) struct DirectInputRegistry {
     pending_meta: Arc<PendingMetaQueue>,
 }
 
+impl Drop for DirectInputRegistry {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
 impl DirectInputRegistry {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Clear all registered routes, attachments, and overflow metadata
+    /// references (used on registry replacement and drop).
+    pub(crate) fn retire(&self) {
+        self.panes
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.targets
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.attachments
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        let mut targets = self
+            .pending_meta
+            .targets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        targets.clear();
+        self.pending_meta.dirty.store(false, Ordering::Release);
     }
 
     pub(crate) fn meta_notify(&self) -> Arc<Notify> {
@@ -366,14 +448,45 @@ impl DirectInputRegistry {
         if !self.has_pending_meta() {
             return Vec::new();
         }
-        let mut targets = self
-            .pending_meta
-            .targets
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let drained = std::mem::take(&mut *targets);
-        self.pending_meta.dirty.store(false, Ordering::Release);
+        let raw = {
+            let mut targets = self
+                .pending_meta
+                .targets
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.pending_meta.dirty.store(false, Ordering::Release);
+            std::mem::take(&mut *targets)
+        };
+        let mut drained = Vec::with_capacity(raw.len());
+        for weak in raw {
+            let Some(target) = weak.upgrade() else {
+                continue;
+            };
+            let mut pending = target
+                .pending_meta
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if pending.queued_in_registry {
+                pending.queued_in_registry = false;
+                drop(pending);
+                drained.push(target);
+            }
+        }
         drained
+    }
+
+    /// Replace all terminal and public-pane routes in one pass (used when
+    /// seeding a fresh registry from live workspaces).
+    pub(crate) fn replace_routes(
+        &self,
+        targets: HashMap<TerminalId, Arc<DirectInputTarget>>,
+        panes: HashMap<String, Arc<DirectInputTarget>>,
+    ) {
+        for target in targets.values() {
+            target.attach_pending_queue(&self.pending_meta);
+        }
+        *self.targets.write().unwrap_or_else(PoisonError::into_inner) = targets;
+        *self.panes.write().unwrap_or_else(PoisonError::into_inner) = panes;
     }
 
     /// Reserve a pending attachment slot for an in-flight `pane.input.stream`
@@ -448,9 +561,20 @@ impl DirectInputRegistry {
         None
     }
 
-    pub(crate) fn unregister_pane(&self, public_pane_id: &str) {
+    pub(crate) fn unregister_pane_if_target(
+        &self,
+        public_pane_id: &str,
+        expected: &Arc<DirectInputTarget>,
+    ) -> bool {
         let mut panes = self.panes.write().unwrap_or_else(PoisonError::into_inner);
-        panes.remove(public_pane_id);
+        if panes
+            .get(public_pane_id)
+            .is_some_and(|existing| Arc::ptr_eq(existing, expected))
+        {
+            panes.remove(public_pane_id);
+            return true;
+        }
+        false
     }
 
     pub(crate) fn unregister_terminal(&self, terminal_id: &TerminalId) {
@@ -527,5 +651,81 @@ impl DirectInputRegistry {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_or_retiring_registry_with_pending_meta_drops_targets() {
+        let (pty_tx, mut pty_rx) = mpsc::channel::<Bytes>(4);
+        let (event_tx, _event_rx) = mpsc::channel::<AppEvent>(1);
+        // Saturate event_tx so direct input overflows into PendingMetaQueue.
+        event_tx
+            .try_send(AppEvent::UpdateReady {
+                version: "1.0.0".into(),
+                install_command: "herdr update".into(),
+            })
+            .unwrap();
+        let alive = Arc::new(AtomicBool::new(true));
+        let registry = DirectInputRegistry::new();
+        let target = DirectInputTarget::new(
+            TerminalId::from_persisted("t_cycle".into()),
+            DirectInputHandle::test_from_channel(pty_tx, alive),
+            event_tx,
+        );
+        let weak_target = Arc::downgrade(&target);
+        registry.register_pane("w1:p1".into(), Arc::clone(&target));
+        target
+            .send_text("x", Some(InputSource::App), None, None)
+            .unwrap();
+        assert_eq!(pty_rx.try_recv().unwrap(), Bytes::from_static(b"x"));
+        assert!(registry.has_pending_meta());
+
+        drop(target);
+        assert_eq!(weak_target.strong_count(), 2); // targets + panes maps only (no cycle)
+
+        // Dropping the registry without draining PendingMetaQueue must drop the target completely.
+        drop(registry);
+        assert_eq!(
+            weak_target.strong_count(),
+            0,
+            "dropping DirectInputRegistry with pending overflow metadata must not retain targets via Arc cycle"
+        );
+        assert!(weak_target.upgrade().is_none());
+    }
+
+    #[test]
+    fn unregister_pane_if_target_does_not_evict_replacement_route() {
+        let (pty_tx_old, _pty_rx_old) = mpsc::channel::<Bytes>(4);
+        let (pty_tx_new, _pty_rx_new) = mpsc::channel::<Bytes>(4);
+        let (event_tx, _event_rx) = mpsc::channel::<AppEvent>(4);
+        let terminal_id = TerminalId::from_persisted("t_replace".into());
+        let old_target = DirectInputTarget::new(
+            terminal_id.clone(),
+            DirectInputHandle::test_from_channel(pty_tx_old, Arc::new(AtomicBool::new(false))),
+            event_tx.clone(),
+        );
+        let new_target = DirectInputTarget::new(
+            terminal_id,
+            DirectInputHandle::test_from_channel(pty_tx_new, Arc::new(AtomicBool::new(true))),
+            event_tx,
+        );
+        let registry = DirectInputRegistry::new();
+        registry.publish_terminal_routes(Arc::clone(&old_target), &["w1:p1".into()]);
+        registry.publish_terminal_routes(Arc::clone(&new_target), &["w1:p1".into()]);
+
+        // Stale closed target must NEVER evict the newer replacement route.
+        assert!(!registry.unregister_pane_if_target("w1:p1", &old_target));
+        let current = registry
+            .lookup_pane("w1:p1")
+            .expect("replacement route must remain registered");
+        assert!(Arc::ptr_eq(&current, &new_target));
+
+        // Matching current target removes the route cleanly.
+        assert!(registry.unregister_pane_if_target("w1:p1", &new_target));
+        assert!(registry.lookup_pane("w1:p1").is_none());
     }
 }

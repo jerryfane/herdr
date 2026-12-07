@@ -261,13 +261,14 @@ fn open(
     request: Value,
 ) -> (BufReader<UnixStream>, JoinHandle<()>) {
     let (mut client, server) = UnixStream::pair().unwrap();
-    let (api_tx, event_hub, running) = (
-        harness.api_tx.clone(),
-        harness.event_hub.clone(),
-        Arc::clone(&harness.running),
-    );
+    let context = remote_gate::ServerContext {
+        api_tx: harness.api_tx.clone(),
+        event_hub: harness.event_hub.clone(),
+        running: Arc::clone(&harness.running),
+        direct_input: crate::api::input_registry::DirectInputRegistry::new(),
+    };
     let handle = std::thread::spawn(move || {
-        let _ = serve_owner_with(&api_tx, &event_hub, &running, owner, server);
+        let _ = serve_owner_with(&context, owner, server);
     });
     writeln!(client, "{request}").unwrap();
     client

@@ -62,30 +62,22 @@ pub(super) fn audit_due(event: GuestAuditEvent, key: &str) -> bool {
 }
 
 #[derive(Clone)]
-struct ServerContext {
-    api_tx: ApiRequestSender,
-    event_hub: EventHub,
-    running: Arc<AtomicBool>,
-    direct_input: Arc<crate::api::input_registry::DirectInputRegistry>,
+pub(super) struct ServerContext {
+    pub(super) api_tx: ApiRequestSender,
+    pub(super) event_hub: EventHub,
+    pub(super) running: Arc<AtomicBool>,
+    pub(super) direct_input: Arc<crate::api::input_registry::DirectInputRegistry>,
 }
 
 static CONTEXT: Mutex<Option<ServerContext>> = Mutex::new(None);
 
-/// The API server's channels, once it is up (see [`install_context`]).
-pub(super) fn context() -> Option<(ApiRequestSender, EventHub, Arc<AtomicBool>)> {
+/// One consistent snapshot of the API server's channels and direct-input
+/// registry, once it is up (see [`install_context`]).
+pub(super) fn context() -> Option<ServerContext> {
     CONTEXT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
-        .map(|context| (context.api_tx, context.event_hub, context.running))
-}
-
-pub(super) fn direct_input() -> Option<Arc<crate::api::input_registry::DirectInputRegistry>> {
-    CONTEXT
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_ref()
-        .map(|context| Arc::clone(&context.direct_input))
 }
 
 /// A remote viewer's `pane.set_pty_size` within the bounds guests and owner

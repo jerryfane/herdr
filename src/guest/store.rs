@@ -542,10 +542,15 @@ pub(crate) fn store_cache_disk_loads_for_test() -> u64 {
 /// `cacheable_stamp = None` so stale bytes are never cached under a new stamp.
 fn read_store_and_verified_stamp(
     path: &Path,
+    before_open: impl FnOnce(),
     after_fd_read: impl FnOnce(),
 ) -> io::Result<(GuestStore, Option<Option<StoreFileStamp>>)> {
     #[cfg(test)]
     STORE_CACHE_DISK_LOADS.fetch_add(1, Ordering::Release);
+    // Repair permissions BEFORE opening so an owner-owned file with an
+    // unreadable mode (e.g. 0000) is restored to 0600 before File::open.
+    repair_mode(path, FILE_MODE)?;
+    before_open();
     match fs::File::open(path) {
         Ok(mut file) => {
             let meta = file.metadata()?;
@@ -575,7 +580,7 @@ fn read_store_and_verified_stamp(
 }
 
 fn load_store_unlocked(dir: &Path) -> io::Result<GuestStore> {
-    let (store, _) = read_store_and_verified_stamp(&dir.join("guests.json"), || {})?;
+    let (store, _) = read_store_and_verified_stamp(&dir.join("guests.json"), || {}, || {})?;
     Ok(store)
 }
 
@@ -595,11 +600,12 @@ pub(crate) fn load_store(dir: &Path) -> io::Result<GuestStore> {
 /// per-frame `pane.input.stream` owner-gate checks while observing revocations,
 /// scope changes, and external file replacements immediately.
 pub(crate) fn load_store_cached(dir: &Path) -> io::Result<Arc<GuestStore>> {
-    load_store_cached_with_hook(dir, || {})
+    load_store_cached_with_hooks(dir, || {}, || {})
 }
 
-fn load_store_cached_with_hook(
+fn load_store_cached_with_hooks(
     dir: &Path,
+    before_open: impl FnOnce(),
     after_fd_read: impl FnOnce(),
 ) -> io::Result<Arc<GuestStore>> {
     let path = dir.join("guests.json");
@@ -614,8 +620,9 @@ fn load_store_cached_with_hook(
         }
     }
 
-    let (store, cacheable_stamp) =
-        with_lock(dir, || read_store_and_verified_stamp(&path, after_fd_read))?;
+    let (store, cacheable_stamp) = with_lock(dir, || {
+        read_store_and_verified_stamp(&path, before_open, after_fd_read)
+    })?;
 
     let store = Arc::new(store);
     let mut cache = STORE_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2325,12 +2332,16 @@ pub(crate) mod tests {
 
         // Simulate an out-of-band atomic rename replacing `guests.json` AFTER
         // the FD read completes and BEFORE post-read path metadata is checked.
-        let replaced_during_read = load_store_cached_with_hook(&dir.0, || {
-            let tmp = dir.0.join("external.tmp");
-            fs::write(&tmp, &v2_bytes).unwrap();
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(FILE_MODE)).unwrap();
-            fs::rename(&tmp, &store_path).unwrap();
-        })
+        let replaced_during_read = load_store_cached_with_hooks(
+            &dir.0,
+            || {},
+            || {
+                let tmp = dir.0.join("external.tmp");
+                fs::write(&tmp, &v2_bytes).unwrap();
+                fs::set_permissions(&tmp, fs::Permissions::from_mode(FILE_MODE)).unwrap();
+                fs::rename(&tmp, &store_path).unwrap();
+            },
+        )
         .unwrap();
         assert_eq!(
             replaced_during_read.guests.len(),
@@ -2344,6 +2355,44 @@ pub(crate) mod tests {
         assert!(
             after.guests.is_empty(),
             "stale v1 contents must not be cached under the replacement file's stamp"
+        );
+    }
+
+    #[test]
+    fn load_store_cached_repairs_unreadable_mode_0000_before_open() {
+        let dir = TempDir::new("cached-repair-0000");
+        let store_path = dir.0.join("guests.json");
+        let v1 = invite(&dir.0, at(1_000));
+        accept(&v1, &[2; 32], at(2_000), &dir.0);
+
+        // Warm the cache, then set mode 0000 on guests.json.
+        assert_eq!(load_store_cached(&dir.0).unwrap().guests.len(), 1);
+        fs::set_permissions(&store_path, fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(
+            fs::metadata(&store_path).unwrap().permissions().mode() & 0o777,
+            0o000
+        );
+
+        // Verify repair_mode restores 0600 BEFORE File::open runs (observable even as root).
+        let mut mode_before_open = None;
+        let reloaded = load_store_cached_with_hooks(
+            &dir.0,
+            || {
+                mode_before_open =
+                    Some(fs::metadata(&store_path).unwrap().permissions().mode() & 0o777);
+            },
+            || {},
+        )
+        .unwrap();
+        assert_eq!(
+            mode_before_open,
+            Some(FILE_MODE),
+            "guests.json permissions must be repaired to 0600 before File::open"
+        );
+        assert_eq!(reloaded.guests.len(), 1);
+        assert_eq!(
+            fs::metadata(&store_path).unwrap().permissions().mode() & 0o777,
+            FILE_MODE
         );
     }
 }

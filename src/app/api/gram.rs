@@ -69,16 +69,21 @@ use crate::persist::gram::{
 const MAX_CONCURRENT_FULL_GRAM_DOWNLOADS: usize = 4;
 const MAX_QUEUED_FULL_GRAM_DOWNLOADS: usize = 64;
 
-type DownloadJob = Box<dyn FnOnce() + Send + 'static>;
+struct FullDownloadJob {
+    id: String,
+    reply: Sender<String>,
+    work: Box<dyn FnOnce() -> String + Send + 'static>,
+}
 
 struct FullDownloadPoolState {
     active_workers: usize,
-    queue: VecDeque<DownloadJob>,
+    queue: VecDeque<FullDownloadJob>,
 }
 
 struct FullDownloadPool {
     max_workers: usize,
     max_queued: usize,
+    spawn_fn: fn(&Arc<Self>) -> std::io::Result<()>,
     state: Mutex<FullDownloadPoolState>,
 }
 
@@ -86,6 +91,16 @@ struct FullDownloadPool {
 enum FullDownloadSubmitError {
     Busy,
     Spawn(std::io::Error),
+}
+
+fn fail_stranded_download_jobs(jobs: VecDeque<FullDownloadJob>, err: &std::io::Error) {
+    for job in jobs {
+        let _ = job.reply.send(encode_error(
+            job.id,
+            "gram_file_error",
+            format!("could not start the file reader: {err}"),
+        ));
+    }
 }
 
 struct FullDownloadWorkerGuard {
@@ -112,22 +127,41 @@ impl Drop for FullDownloadWorkerGuard {
                 false
             }
         };
-        if should_spawn && self.pool.spawn_worker().is_err() {
-            let mut state = self
-                .pool
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            state.active_workers = state.active_workers.saturating_sub(1);
+        if should_spawn {
+            if let Err(err) = (self.pool.spawn_fn)(&self.pool) {
+                let stranded = {
+                    let mut state = self
+                        .pool
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    state.active_workers = state.active_workers.saturating_sub(1);
+                    if state.active_workers == 0 {
+                        std::mem::take(&mut state.queue)
+                    } else {
+                        VecDeque::new()
+                    }
+                };
+                fail_stranded_download_jobs(stranded, &err);
+            }
         }
     }
 }
 
 impl FullDownloadPool {
     fn new(max_workers: usize, max_queued: usize) -> Arc<Self> {
+        Self::with_spawner(max_workers, max_queued, Self::spawn_worker_thread)
+    }
+
+    fn with_spawner(
+        max_workers: usize,
+        max_queued: usize,
+        spawn_fn: fn(&Arc<Self>) -> std::io::Result<()>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             max_workers: max_workers.max(1),
             max_queued: max_queued.max(1),
+            spawn_fn,
             state: Mutex::new(FullDownloadPoolState {
                 active_workers: 0,
                 queue: VecDeque::new(),
@@ -135,7 +169,7 @@ impl FullDownloadPool {
         })
     }
 
-    fn submit(self: &Arc<Self>, job: DownloadJob) -> Result<(), FullDownloadSubmitError> {
+    fn submit(self: &Arc<Self>, job: FullDownloadJob) -> Result<(), FullDownloadSubmitError> {
         let should_spawn = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if state.queue.len() >= self.max_queued {
@@ -150,11 +184,19 @@ impl FullDownloadPool {
             }
         };
         if should_spawn {
-            if let Err(err) = self.spawn_worker() {
-                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                state.active_workers = state.active_workers.saturating_sub(1);
-                if state.active_workers == 0 {
-                    let _ = state.queue.pop_back();
+            if let Err(err) = (self.spawn_fn)(self) {
+                let (no_workers_left, stranded) = {
+                    let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    state.active_workers = state.active_workers.saturating_sub(1);
+                    if state.active_workers == 0 {
+                        let _ = state.queue.pop_back();
+                        (true, std::mem::take(&mut state.queue))
+                    } else {
+                        (false, VecDeque::new())
+                    }
+                };
+                fail_stranded_download_jobs(stranded, &err);
+                if no_workers_left {
                     return Err(FullDownloadSubmitError::Spawn(err));
                 }
             }
@@ -162,7 +204,7 @@ impl FullDownloadPool {
         Ok(())
     }
 
-    fn spawn_worker(self: &Arc<Self>) -> std::io::Result<()> {
+    fn spawn_worker_thread(self: &Arc<Self>) -> std::io::Result<()> {
         let pool = Arc::clone(self);
         crate::thread_spawn::spawn_named("herdr-gram-file", move || {
             let mut guard = FullDownloadWorkerGuard {
@@ -183,7 +225,15 @@ impl FullDownloadPool {
                 let Some(job) = next_job else {
                     break;
                 };
-                job();
+                let FullDownloadJob { id, reply, work } = job;
+                let response = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+                    Ok(response) => response,
+                    Err(_) => {
+                        tracing::warn!(request_id = %id, "gram full download worker job panicked");
+                        encode_error(id, "gram_file_error", "file reader failed unexpectedly")
+                    }
+                };
+                let _ = reply.send(response);
             }
         })
         .map(|_| ())
@@ -1064,9 +1114,12 @@ impl App {
                 ));
             }
         } else {
-            let submitted = FULL_GRAM_DOWNLOAD_POOL.submit(Box::new(move || {
-                let _ = reply.send(gram_file_response(reply_id, &params, identity.as_deref()));
-            }));
+            let work_id = reply_id.clone();
+            let submitted = FULL_GRAM_DOWNLOAD_POOL.submit(FullDownloadJob {
+                id: reply_id,
+                reply,
+                work: Box::new(move || gram_file_response(work_id, &params, identity.as_deref())),
+            });
             match submitted {
                 Ok(()) => {}
                 Err(FullDownloadSubmitError::Busy) => {
@@ -2519,26 +2572,32 @@ mod tests {
             let done_tx = done_tx.clone();
             let started_tx = started_tx.clone();
             let release_rx = Arc::clone(&release_rx);
-            pool.submit(Box::new(move || {
-                assert_ne!(
-                    std::thread::current().id(),
-                    caller_tid,
-                    "download must run off the app thread"
-                );
-                let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
-                peak.fetch_max(cur, Ordering::AcqRel);
-                let _ = started_tx.send(idx);
-                if idx < 2 {
-                    let _ = release_rx.lock().unwrap().recv();
-                }
-                if idx == 2 {
+            let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
+            pool.submit(FullDownloadJob {
+                id: format!("job-{idx}"),
+                reply: reply_tx,
+                work: Box::new(move || {
+                    assert_ne!(
+                        std::thread::current().id(),
+                        caller_tid,
+                        "download must run off the app thread"
+                    );
+                    let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
+                    peak.fetch_max(cur, Ordering::AcqRel);
+                    let _ = started_tx.send(idx);
+                    if idx < 2 {
+                        let _ = release_rx.lock().unwrap().recv();
+                    }
+                    if idx == 2 {
+                        active.fetch_sub(1, Ordering::AcqRel);
+                        panic!("simulated worker panic to verify permit release");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
                     active.fetch_sub(1, Ordering::AcqRel);
-                    panic!("simulated worker panic to verify permit release");
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                active.fetch_sub(1, Ordering::AcqRel);
-                let _ = done_tx.send(idx);
-            }))
+                    let _ = done_tx.send(idx);
+                    String::new()
+                }),
+            })
         };
 
         // Start 2 workers that block holding both concurrency permits.
@@ -2557,8 +2616,13 @@ mod tests {
         }
 
         // Queue is now full (4 queued jobs waiting behind 2 active workers): 7th must be rejected immediately.
+        let (busy_tx, _busy_rx) = std::sync::mpsc::channel();
         assert!(matches!(
-            pool.submit(Box::new(|| {})),
+            pool.submit(FullDownloadJob {
+                id: "busy".into(),
+                reply: busy_tx,
+                work: Box::new(String::new),
+            }),
             Err(FullDownloadSubmitError::Busy)
         ));
 
@@ -3786,5 +3850,85 @@ mod tests {
                 assert_eq!(listed["machine_label"], "Jerrys-Mac-Studio", "{answer}");
             }
         }
+    }
+
+    #[test]
+    fn full_download_pool_catches_job_panic_and_continues_draining_queue() {
+        let pool = FullDownloadPool::new(1, 4);
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        let (tx2, rx2) = std::sync::mpsc::channel();
+
+        pool.submit(FullDownloadJob {
+            id: "panic-job".into(),
+            reply: tx1,
+            work: Box::new(|| panic!("simulated gram reader panic")),
+        })
+        .unwrap();
+        pool.submit(FullDownloadJob {
+            id: "ok-job".into(),
+            reply: tx2,
+            work: Box::new(|| encode_success("ok-job".into(), ResponseResult::Ok {})),
+        })
+        .unwrap();
+
+        let err_reply: serde_json::Value = serde_json::from_str(
+            &rx1.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("panicking job must return error response instead of stranding caller"),
+        )
+        .unwrap();
+        assert_eq!(err_reply["error"]["code"], "gram_file_error");
+
+        let ok_reply: serde_json::Value = serde_json::from_str(
+            &rx2.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("worker must survive panicking job and complete queued job"),
+        )
+        .unwrap();
+        assert_eq!(ok_reply["result"]["type"], "ok");
+    }
+
+    #[test]
+    fn full_download_pool_fails_stranded_queued_jobs_when_spawn_fails_with_zero_workers() {
+        fn failing_spawn(_pool: &Arc<FullDownloadPool>) -> std::io::Result<()> {
+            Err(std::io::Error::other("simulated thread limit"))
+        }
+
+        let pool = FullDownloadPool::with_spawner(1, 2, failing_spawn);
+        let (tx_queued, rx_queued) = std::sync::mpsc::channel();
+        let (tx_new, _rx_new) = std::sync::mpsc::channel();
+
+        // Simulate a queued job remaining when worker recovery triggers with a failing spawner.
+        {
+            let mut state = pool.state.lock().unwrap();
+            state.active_workers = 1;
+            state.queue.push_back(FullDownloadJob {
+                id: "stranded-1".into(),
+                reply: tx_queued,
+                work: Box::new(|| unreachable!("should fail instead of running")),
+            });
+        }
+        drop(FullDownloadWorkerGuard {
+            pool: Arc::clone(&pool),
+            finished_normally: false,
+        });
+
+        let stranded_reply: serde_json::Value = serde_json::from_str(
+            &rx_queued
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("stranded queued job must fail immediately on spawn recovery error"),
+        )
+        .unwrap();
+        assert_eq!(stranded_reply["error"]["code"], "gram_file_error");
+        assert!(pool.state.lock().unwrap().queue.is_empty());
+
+        // Subsequent submission also surfaces Spawn error and leaves queue empty.
+        let err = pool
+            .submit(FullDownloadJob {
+                id: "new-1".into(),
+                reply: tx_new,
+                work: Box::new(|| unreachable!()),
+            })
+            .unwrap_err();
+        assert!(matches!(err, FullDownloadSubmitError::Spawn(_)));
+        assert!(pool.state.lock().unwrap().queue.is_empty());
     }
 }

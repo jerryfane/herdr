@@ -1193,6 +1193,9 @@ impl App {
         let Some(_runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };
+        let Some(canonical_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
+            return pane_not_found(id, &params.pane_id);
+        };
         if let Some(terminal_id) = self.state.terminal_id_for_pane(ws_idx, pane_id) {
             if let Some(target) = self.sync_direct_input_routes_for_terminal(&terminal_id) {
                 if let (Some(registry), Some(attachment_id)) =
@@ -1202,7 +1205,12 @@ impl App {
                 }
             }
         }
-        encode_success(id, ResponseResult::Ok {})
+        encode_success(
+            id,
+            ResponseResult::PaneInputStreamOpened {
+                pane_id: canonical_pane_id,
+            },
+        )
     }
 
     pub(super) fn handle_pane_swap(&mut self, id: String, params: PaneSwapParams) -> String {

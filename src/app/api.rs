@@ -1529,6 +1529,12 @@ impl App {
             return;
         };
         let terminal_id = target.terminal_id();
+        let Some(runtime) = self.terminal_runtimes.get(terminal_id) else {
+            return;
+        };
+        if !runtime.matches_direct_input_handle(target.handle()) {
+            return;
+        }
         self.record_terminal_composer_write(
             terminal_id,
             crate::terminal::ComposerInputSource::Api,
@@ -1548,6 +1554,32 @@ impl App {
             if let Some(terminal) = self.state.terminals.get_mut(terminal_id) {
                 terminal.mark_turn_aborted_at(aborted_at);
             }
+        }
+    }
+
+    /// Flush overflow direct-input metadata while preserving ordering relative
+    /// to internal events still queued in `event_rx`:
+    /// - When `event_rx` is empty, apply overflow metadata immediately.
+    /// - When earlier internal events (e.g. a `Working -> Idle` completion)
+    ///   remain queued, re-enqueue overflow `AppEvent::DirectInputMeta`
+    ///   notices at the back of `event_tx` instead of applying them early.
+    pub(crate) fn flush_pending_direct_input_meta(&mut self) {
+        if self.event_rx.is_empty() {
+            self.drain_pending_direct_input_meta();
+        } else {
+            self.requeue_overflow_direct_input_meta();
+        }
+    }
+
+    fn requeue_overflow_direct_input_meta(&self) {
+        let Some(registry) = self.direct_input.as_ref() else {
+            return;
+        };
+        if !registry.has_pending_meta() {
+            return;
+        }
+        for target in registry.drain_pending_meta() {
+            target.requeue_overflow_to_event_channel();
         }
     }
 

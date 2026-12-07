@@ -219,6 +219,13 @@ fn serve_with_open_timeout(
     }
 
     let direct_target = attachment.and_then(AttachmentReservation::take);
+    let resolved_pane_id = match serde_json::from_str::<SuccessResponse>(&open_response) {
+        Ok(SuccessResponse {
+            result: ResponseResult::PaneInputStreamOpened { pane_id },
+            ..
+        }) => pane_id,
+        _ => pane_id,
+    };
 
     if let Err(err) = write_json_line(
         stream,
@@ -237,7 +244,7 @@ fn serve_with_open_timeout(
     let result = serve_frames(
         stream,
         &request_id,
-        &pane_id,
+        &resolved_pane_id,
         input_source,
         fenced,
         api_tx,
@@ -301,6 +308,9 @@ fn serve_frames_buffered(
 ) -> std::io::Result<()> {
     let mut reader = LineReader::with_chunk_size(SMALL_LINE_READ_CHUNK_BYTES);
     let mut last_seq: Option<u64> = None;
+    let mut target_terminal_id = direct_target
+        .as_ref()
+        .map(|target| target.terminal_id().clone());
     while stream_is_running(running, stream_active) {
         let mut ended = None;
         let read = reader.read_line_guarded(
@@ -364,16 +374,13 @@ fn serve_frames_buffered(
 
         let ack = frame.ack;
         let seq = frame.seq;
-        // In full, on this thread, after the frame was read: a grant removed
-        // a moment ago never gets this frame through.
-        if let Some(line) = guard.as_mut().and_then(|guard| guard(true)) {
-            return write_text_line_allow_disconnect(stream, &line);
-        }
 
         // Direct fast path: unfenced raw text frames push straight to the pane's
         // PTY actor without waiting on the single-threaded HeadlessServer loop.
-        // Re-check any browser grant before every backpressured retry so a
-        // revoked or narrowed grant can never outlive its authorization.
+        // `send_text_guarded` runs the full grant check once before the initial
+        // enqueue attempt and again before every backpressured retry, avoiding a
+        // duplicate check on every raw frame while still ensuring a revoked or
+        // narrowed grant can never outlive its authorization.
         if frame.keys.is_empty() && fenced.is_none() {
             if let Some(target) = direct_target.as_ref().filter(|target| target.is_alive()) {
                 let mut retry_guard = || guard.as_mut().and_then(|check| check(true));
@@ -409,14 +416,18 @@ fn serve_frames_buffered(
                     }
                     Err(GuardedDirectSendError::Send(DirectSendError::Closed)) => {
                         *direct_target = None;
-                        if let Some(line) = guard.as_mut().and_then(|check| check(true)) {
-                            return write_text_line_allow_disconnect(stream, &line);
-                        }
                     }
                 }
             } else if direct_target.is_some() {
                 *direct_target = None;
             }
+        }
+
+        // In full, on this thread, before app dispatch (named-key frames,
+        // fenced streams, or fallback after a closed direct target): a grant
+        // removed a moment ago never gets this frame through.
+        if let Some(line) = guard.as_mut().and_then(|guard| guard(true)) {
+            return write_text_line_allow_disconnect(stream, &line);
         }
 
         // Raw terminal bytes (the client's keystroke stream) go through send_text
@@ -453,7 +464,17 @@ fn serve_frames_buffered(
 
         if api_response_outcome(&response) == "ok" {
             if is_raw_text && fenced.is_none() && direct_target.is_none() {
-                *direct_target = direct_input.and_then(|registry| registry.lookup_pane(pane_id));
+                *direct_target = direct_input.and_then(|registry| {
+                    target_terminal_id
+                        .as_ref()
+                        .and_then(|tid| registry.lookup_terminal(tid))
+                        .or_else(|| registry.lookup_pane(pane_id))
+                });
+                if target_terminal_id.is_none() {
+                    target_terminal_id = direct_target
+                        .as_ref()
+                        .map(|target| target.terminal_id().clone());
+                }
             }
             if ack {
                 write_json_line_allow_disconnect(stream, &InputAck { seq, ok: true })?;
@@ -1313,5 +1334,207 @@ mod tests {
             1,
             "registry must not retain a strong ref to an abandoned target"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn positional_input_stream_stays_bound_to_original_pane_after_workspace_reorder() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = rt.enter();
+
+        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let mut app = crate::app::App::new(
+            &crate::config::Config::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            mpsc::unbounded_channel().1,
+            EventHub::default(),
+        );
+        let ws1 = crate::workspace::Workspace::test_new("ws-one");
+        let ws2 = crate::workspace::Workspace::test_new("ws-two");
+        let pane1 = ws1.tabs[0].root_pane;
+        let pane2 = ws2.tabs[0].root_pane;
+        app.state.workspaces = vec![ws1, ws2];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+
+        let term1 = app.state.workspaces[0]
+            .pane_state(pane1)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        let term2 = app.state.workspaces[1]
+            .pane_state(pane2)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        let (runtime1, mut pty_rx_1) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, 16);
+        let (runtime2, mut pty_rx_2) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, 16);
+        app.terminal_runtimes.insert(term1, runtime1);
+        app.terminal_runtimes.insert(term2, runtime2);
+
+        let registry = DirectInputRegistry::new();
+        app.set_direct_input_registry(Arc::clone(&registry));
+
+        let (mut client, server, _path) = local_stream_pair();
+        client
+            .set_recv_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let running = Arc::new(AtomicBool::new(true));
+        let server_running = Arc::clone(&running);
+        let server_registry = Arc::clone(&registry);
+
+        let server_thread = std::thread::spawn(move || {
+            serve(
+                ApiStream::Local(server),
+                "in_reorder".into(),
+                PaneInputStreamParams {
+                    pane_id: "1-1".into(),
+                    input_source: Some(crate::api::schema::InputSource::App),
+                    stream_attachment_id: None,
+                },
+                None,
+                &api_tx,
+                &server_running,
+                Some(&server_registry),
+            )
+        });
+
+        // Service the initial open handshake for positional pane "1-1" (ws1 / pane1).
+        let open = api_rx.blocking_recv().unwrap();
+        let open_reply = app.handle_api_request(open.request);
+        let _ = open.respond_to.send(open_reply);
+        let open_ack: SuccessResponse =
+            serde_json::from_str(&read_response_line(&mut client)).unwrap();
+        assert_eq!(open_ack.result, ResponseResult::Ok {});
+
+        // Reorder workspaces so ws2 (pane2) now occupies positional "1-1".
+        assert!(app.state.move_workspace(1, 0));
+        assert_eq!(app.parse_pane_id("1-1"), Some((0, pane2)));
+
+        // Send a raw text frame (direct fast path) and a named-key frame (app dispatch).
+        client
+            .write_all(
+                b"{\"seq\":1,\"text\":\"raw\",\"ack\":true}\n{\"seq\":2,\"keys\":[\"Enter\"],\"ack\":true}\n",
+            )
+            .unwrap();
+        client.flush().unwrap();
+
+        // Service the named-key frame dispatched to App.
+        let key_req = api_rx.blocking_recv().unwrap();
+        let key_reply = app.handle_api_request(key_req.request);
+        let _ = key_req.respond_to.send(key_reply);
+
+        let mut client_reader = BufReader::new(client);
+        let mut ack1_line = String::new();
+        client_reader.read_line(&mut ack1_line).unwrap();
+        let mut ack2_line = String::new();
+        client_reader.read_line(&mut ack2_line).unwrap();
+        let ack1: InputAck = serde_json::from_str(&ack1_line).unwrap();
+        let ack2: InputAck = serde_json::from_str(&ack2_line).unwrap();
+        assert_eq!((ack1.seq, ack1.ok), (1, true));
+        assert_eq!((ack2.seq, ack2.ok), (2, true));
+
+        drop(client_reader);
+        running.store(false, Ordering::Relaxed);
+        assert!(server_thread.join().unwrap().is_ok());
+
+        // Both frames MUST land on the originally opened pane (pane1), never pane2.
+        assert_eq!(
+            pty_rx_1.try_recv().ok(),
+            Some(bytes::Bytes::from_static(b"raw")),
+            "raw frame must reach the originally opened pane"
+        );
+        assert_eq!(
+            pty_rx_1.try_recv().ok(),
+            Some(bytes::Bytes::from_static(b"\r")),
+            "named-key frame must stay bound to the originally opened pane after workspace reorder"
+        );
+        assert!(
+            pty_rx_2.try_recv().is_err(),
+            "reordered workspace pane now at 1-1 must not receive input from an earlier stream"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guarded_raw_frame_runs_full_grant_check_once() {
+        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let (pty_tx, mut pty_rx) = mpsc::channel::<bytes::Bytes>(4);
+        let (event_tx, _event_rx) = mpsc::channel::<crate::events::AppEvent>(4);
+        let alive = Arc::new(AtomicBool::new(true));
+        let registry = DirectInputRegistry::new();
+        let target = crate::api::input_registry::DirectInputTarget::new(
+            crate::terminal::TerminalId::from_persisted("t_single_check".into()),
+            crate::pane::DirectInputHandle::test_from_channel(pty_tx, alive),
+            event_tx,
+        );
+        registry.register_pane("w1:p1".into(), Arc::clone(&target));
+
+        let (mut client, server, _path) = local_stream_pair();
+        client
+            .set_recv_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let running = Arc::new(AtomicBool::new(true));
+        let server_running = Arc::clone(&running);
+        let server_registry = Arc::clone(&registry);
+        let full_checks = Arc::new(AtomicU64::new(0));
+        let guard_checks = Arc::clone(&full_checks);
+
+        let server_thread = std::thread::spawn(move || {
+            let mut stream = ApiStream::Local(server);
+            let mut guard = |now: bool| -> Option<String> {
+                if now {
+                    guard_checks.fetch_add(1, Ordering::AcqRel);
+                }
+                None
+            };
+            serve_guarded(
+                &mut stream,
+                "in_single_guard".into(),
+                PaneInputStreamParams {
+                    pane_id: "w1:p1".into(),
+                    input_source: Some(crate::api::schema::InputSource::App),
+                    stream_attachment_id: None,
+                },
+                &api_tx,
+                &server_running,
+                &mut guard,
+                Some(&server_registry),
+            )
+        });
+
+        let open = api_rx.blocking_recv().unwrap();
+        let attachment_id = match &open.request.method {
+            Method::PaneInputStreamOpen(params) => params.stream_attachment_id.unwrap(),
+            other => panic!("unexpected open request: {other:?}"),
+        };
+        registry.register_attachment(attachment_id, Arc::clone(&target));
+        respond_ok(open);
+        let _open_ack = read_response_line(&mut client);
+
+        client
+            .write_all(b"{\"seq\":1,\"text\":\"a\",\"ack\":true}\n")
+            .unwrap();
+        client.flush().unwrap();
+
+        let ack: InputAck = serde_json::from_str(&read_response_line(&mut client)).unwrap();
+        assert_eq!((ack.seq, ack.ok), (1, true));
+        assert_eq!(pty_rx.try_recv().unwrap(), bytes::Bytes::from_static(b"a"));
+        assert_eq!(
+            full_checks.load(Ordering::Acquire),
+            1,
+            "a non-backpressured raw frame must run the full grant check once, not twice"
+        );
+
+        drop(client);
+        running.store(false, Ordering::Relaxed);
+        assert!(server_thread.join().unwrap().is_ok());
     }
 }

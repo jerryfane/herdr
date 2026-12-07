@@ -158,7 +158,7 @@ impl App {
         let Some(pane_id) = self.public_pane_id(resolved.ws_idx, resolved.pane_id) else {
             return agent_not_found(id, &label);
         };
-        self.refresh_agy_agent_session(resolved.ws_idx, resolved.pane_id, true, true);
+        self.refresh_agy_agent_session(resolved.ws_idx, resolved.pane_id, true);
         let agent = self.agent_info(resolved.ws_idx, resolved.pane_id);
         let running =
             agent.is_some() && self.agent_pane_runs_agent(resolved.ws_idx, resolved.pane_id);
@@ -200,7 +200,7 @@ impl App {
     pub(super) fn handle_agent_get(&mut self, id: String, target: AgentTarget) -> String {
         self.reconcile_managed_agent_target(&target.target);
         if let Ok(resolved) = self.resolve_agent_target(&target.target) {
-            self.refresh_agy_agent_session(resolved.ws_idx, resolved.pane_id, false, true);
+            self.refresh_agy_agent_session(resolved.ws_idx, resolved.pane_id, false);
         }
         let agent = match self.agent_info_for_target(&target.target) {
             Ok(agent) => agent,
@@ -9777,6 +9777,169 @@ mod tests {
             fresh_list_agent["agent_session"]["value"].as_str(),
             Some(conv_list),
             "agent.list polling must invalidate cached miss when session evidence appears: {fresh_list_agent}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn agy_fd_reuse_from_dev_null_to_preexisting_db_resolves_immediately_for_get_and_list() {
+        use crate::api::schema::{Method, Request};
+
+        let unique = format!(
+            "herdr-agy-fd-reuse-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let conv_dir = root.join("conversations");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        let conv_get = "bbbbbbbb-cccc-dddd-eeee-111111111111";
+        let conv_list = "bbbbbbbb-cccc-dddd-eeee-222222222222";
+        let db_get = conv_dir.join(format!("{conv_get}.db"));
+        let db_list = conv_dir.join(format!("{conv_list}.db"));
+        // Pre-create both conversation DBs before the initial miss so directory stamps do not change.
+        std::fs::write(&db_get, b"").unwrap();
+        std::fs::write(&db_list, b"").unwrap();
+        let pre_get = root.join("pre-get");
+        let pre_list = root.join("pre-list");
+        let post_get = root.join("post-get");
+        let post_list = root.join("post-list");
+
+        let mut config = crate::config::Config::default();
+        config.terminal.default_shell = "/bin/sh".to_string();
+        let mut app = App::new(
+            &config,
+            crate::app::AppPolicy::TEST,
+            None,
+            tokio::sync::mpsc::unbounded_channel().1,
+            crate::api::EventHub::default(),
+        );
+        let ws_get = app
+            .create_workspace_with_options(root.clone(), true)
+            .expect("create workspace for agent.get");
+        let ws_list = app
+            .create_workspace_with_options(root.clone(), false)
+            .expect("create workspace for agent.list");
+
+        let pane_get_id = app.state.workspaces[ws_get].tabs[0].root_pane;
+        let pane_list_id = app.state.workspaces[ws_list].tabs[0].root_pane;
+        let term_get = app.state.workspaces[ws_get]
+            .terminal_id(pane_get_id)
+            .unwrap()
+            .clone();
+        let term_list = app.state.workspaces[ws_list]
+            .terminal_id(pane_list_id)
+            .unwrap()
+            .clone();
+        app.state
+            .terminals
+            .get_mut(&term_get)
+            .unwrap()
+            .set_detected_state(Some(Agent::Antigravity), AgentState::Idle);
+        app.state
+            .terminals
+            .get_mut(&term_list)
+            .unwrap()
+            .set_detected_state(Some(Agent::Antigravity), AgentState::Idle);
+
+        let public_get = app.public_pane_id(ws_get, pane_get_id).unwrap();
+        let public_list = app.public_pane_id(ws_list, pane_list_id).unwrap();
+
+        // 1) Open fd 3 to /dev/null in both shells BEFORE the initial lookup.
+        for (term_id, marker) in [(&term_get, &pre_get), (&term_list, &pre_list)] {
+            let cmd = format!("exec 3< /dev/null && : > '{}'\n", marker.display());
+            app.terminal_runtimes
+                .get(term_id)
+                .unwrap()
+                .try_send_bytes(bytes::Bytes::from(cmd))
+                .unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while (!pre_get.exists() || !pre_list.exists()) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(pre_get.exists() && pre_list.exists());
+
+        // 2) Initial lookups see no conversation DB yet.
+        let initial_get: serde_json::Value =
+            serde_json::from_str(&app.handle_api_request(Request {
+                id: "agy-reuse-get-1".into(),
+                method: Method::AgentGet(AgentTarget {
+                    target: public_get.clone(),
+                }),
+            }))
+            .unwrap();
+        assert!(initial_get["result"]["agent"]["agent_session"].is_null());
+
+        let initial_list: serde_json::Value =
+            serde_json::from_str(&app.handle_api_request(Request {
+                id: "agy-reuse-list-1".into(),
+                method: Method::AgentList(AgentListParams { local_only: true }),
+            }))
+            .unwrap();
+        let initial_list_agent = initial_list["result"]["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["pane_id"].as_str() == Some(public_list.as_str()))
+            .expect("agy-list pane present");
+        assert!(initial_list_agent["agent_session"].is_null());
+
+        // 3) Rebind the SAME fd 3 from /dev/null to the pre-existing conversation DB.
+        for (term_id, db, marker) in [
+            (&term_get, &db_get, &post_get),
+            (&term_list, &db_list, &post_list),
+        ] {
+            let cmd = format!("exec 3< '{}' && : > '{}'\n", db.display(), marker.display());
+            app.terminal_runtimes
+                .get(term_id)
+                .unwrap()
+                .try_send_bytes(bytes::Bytes::from(cmd))
+                .unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while (!post_get.exists() || !post_list.exists()) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(post_get.exists() && post_list.exists());
+
+        // 4) Both agent.list and agent.get MUST pick up the reopened fd 3 immediately.
+        let fresh_list: serde_json::Value =
+            serde_json::from_str(&app.handle_api_request(Request {
+                id: "agy-reuse-list-2".into(),
+                method: Method::AgentList(AgentListParams { local_only: true }),
+            }))
+            .unwrap();
+        let fresh_get: serde_json::Value = serde_json::from_str(&app.handle_api_request(Request {
+            id: "agy-reuse-get-2".into(),
+            method: Method::AgentGet(AgentTarget {
+                target: public_get.clone(),
+            }),
+        }))
+        .unwrap();
+
+        app.shutdown_terminal_runtime(term_get);
+        app.shutdown_terminal_runtime(term_list);
+        let _ = std::fs::remove_dir_all(&root);
+
+        let fresh_list_agent = fresh_list["result"]["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["pane_id"].as_str() == Some(public_list.as_str()))
+            .expect("agy-list pane present after fd reuse");
+        assert_eq!(
+            fresh_list_agent["agent_session"]["value"].as_str(),
+            Some(conv_list),
+            "agent.list must pick up fd 3 switched from /dev/null to a pre-existing DB: {fresh_list_agent}"
+        );
+        assert_eq!(
+            fresh_get["result"]["agent"]["agent_session"]["value"].as_str(),
+            Some(conv_get),
+            "agent.get must pick up fd 3 switched from /dev/null to a pre-existing DB: {fresh_get}"
         );
     }
 }
