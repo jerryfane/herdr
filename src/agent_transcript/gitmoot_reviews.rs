@@ -239,6 +239,10 @@ fn run_status(state: &str, decision: Option<&str>) -> (TranscriptReviewStatus, b
             true,
         ),
         "failed" | "killed" | "errored" => (TranscriptReviewStatus::Failed, true),
+        // Gitmoot blocks a run its preflight can't serve (a missing
+        // toolchain, a permission guard) and may resume it: blocked, not
+        // final (gitmoot internal/cli/daemon_worker.go, herdr #700).
+        "blocked" => (TranscriptReviewStatus::Blocked, false),
         "cancelled" | "superseded" => (TranscriptReviewStatus::Cancelled, true),
         _ => (TranscriptReviewStatus::Unknown, false),
     }
@@ -1287,6 +1291,8 @@ mod tests {
             ("errored", None, S::Failed, true),
             ("cancelled", None, S::Cancelled, true),
             ("superseded", None, S::Cancelled, true),
+            ("blocked", Some("blocked"), S::Blocked, false),
+            ("blocked", None, S::Blocked, false),
             ("paused", None, S::Unknown, false),
         ];
         for (state, decision, status, finished) in cases {
