@@ -1612,6 +1612,96 @@ mod tests {
         }
     }
 
+    struct Gated2 {
+        show: Value,
+        open: Arc<(Mutex<bool>, Condvar)>,
+        asked: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Runner for Gated2 {
+        fn run(&self, args: &[&str], _timeout: Duration) -> io::Result<Vec<u8>> {
+            let ["run", "show", id, ..] = args else {
+                return Ok(Vec::new());
+            };
+            lock(&self.asked).push((*id).to_owned());
+            let (open, opened) = &*self.open;
+            let mut guard = lock(open);
+            while !*guard {
+                guard = opened
+                    .wait(guard)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            Ok(self.show.to_string().into_bytes())
+        }
+    }
+
+    #[test]
+    fn every_conversation_gets_its_listed_reviews_answered_four_at_a_time() {
+        let sessions: Vec<Fixture> = (0..8)
+            .map(|s| {
+                let mut session = Fixture::new(&format!("review-line2-{s}"));
+                session.user("review them");
+                for n in 0..MAX_REVIEWS {
+                    request(&mut session, &format!("c{n}"), &format!("run-{s}-{n}"));
+                }
+                session
+            })
+            .collect();
+        let open = Arc::new((Mutex::new(false), Condvar::new()));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let runner = Gated2 {
+            show: show("running", json!({})),
+            open: Arc::clone(&open),
+            asked: Arc::clone(&asked),
+        };
+        let dir =
+            std::env::temp_dir().join(format!("herdr-gitmoot-test-{}-line2", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let gitmoot = Arc::new(Gitmoot::new(Box::new(runner), dir, None, true));
+        let mut listed = Vec::new();
+        for session in &sessions {
+            listed.extend(
+                reviews(session, &gitmoot)
+                    .into_iter()
+                    .map(|review| review.run_id),
+            );
+        }
+        *lock(&open.0) = true;
+        open.1.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while lock(&gitmoot.runs).workers > 0 {
+            assert!(Instant::now() < deadline, "gitmoot was never answered");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut asked = lock(&asked).clone();
+        asked.sort();
+        listed.sort();
+        assert_eq!(asked, listed, "every listed review is asked about");
+    }
+
+    #[test]
+    fn a_review_that_finished_earlier_gives_its_place_to_the_next() {
+        let mut session = Fixture::new("review-refill");
+        session.user("one");
+        request(&mut session, "c-old", "run-old");
+        for n in 0..MAX_REVIEWS {
+            request(&mut session, &format!("c{n}"), &format!("run-{n}"));
+        }
+        session.user("two");
+        let done = show("succeeded", json!({"result": {"decision": "approved"}}));
+        let mut shows: Vec<(String, Value)> = (0..MAX_REVIEWS)
+            .map(|n| (format!("run-{n}"), done.clone()))
+            .collect();
+        shows.push(("run-old".to_owned(), show("running", json!({}))));
+        let shows: Vec<(&str, Value)> = shows
+            .iter()
+            .map(|(id, show)| (id.as_str(), show.clone()))
+            .collect();
+        let (runner, _) = fake(&shows, "");
+        let listed = reviews(&session, &gitmoot(runner, "refill"));
+        assert_eq!(ids(&listed), vec!["run-old"]);
+    }
+
     #[test]
     fn finished_reviews_leave_the_list_after_their_turn() {
         let mut session = Fixture::new("review-policy");
