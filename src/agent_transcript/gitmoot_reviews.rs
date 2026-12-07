@@ -1494,6 +1494,111 @@ mod tests {
         );
     }
 
+    struct Asking {
+        show: Value,
+        open: Arc<(Mutex<bool>, Condvar)>,
+        asked: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Runner for Asking {
+        fn run(&self, args: &[&str], _timeout: Duration) -> io::Result<Vec<u8>> {
+            let ["run", "show", id, ..] = args else {
+                return Ok(Vec::new());
+            };
+            lock(&self.asked).push((*id).to_owned());
+            let (open, opened) = &*self.open;
+            let mut guard = lock(open);
+            while !*guard {
+                guard = opened
+                    .wait(guard)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            Ok(self.show.to_string().into_bytes())
+        }
+    }
+
+    #[allow(clippy::type_complexity)] // debug-only red proof
+    fn gated(
+        tag: &str,
+        show: Value,
+    ) -> (
+        Arc<Gitmoot>,
+        Arc<(Mutex<bool>, Condvar)>,
+        Arc<Mutex<Vec<String>>>,
+    ) {
+        let open = Arc::new((Mutex::new(false), Condvar::new()));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let runner = Asking {
+            show,
+            open: Arc::clone(&open),
+            asked: Arc::clone(&asked),
+        };
+        let dir =
+            std::env::temp_dir().join(format!("herdr-gitmoot-test-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let gitmoot = Arc::new(Gitmoot::new(Box::new(runner), dir, None, true));
+        (gitmoot, open, asked)
+    }
+
+    fn release(gitmoot: &Gitmoot, gate: &(Mutex<bool>, Condvar)) {
+        *lock(&gate.0) = true;
+        gate.1.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            {
+                let queue = lock(&gitmoot.fetches);
+                if queue.workers == 0 && queue.ids.is_empty() {
+                    return;
+                }
+            }
+            assert!(Instant::now() < deadline, "gitmoot was never answered");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_read_asks_gitmoot_only_about_the_reviews_it_lists() {
+        let mut session = Fixture::new("review-history");
+        session.user("review them all");
+        for n in 0..40 {
+            request(&mut session, &format!("c{n}"), &format!("run-{n}"));
+        }
+        let running = show("running", json!({}));
+        let (gitmoot, gate, asked) = gated("history", running);
+        let listed: Vec<String> = reviews(&session, &gitmoot)
+            .into_iter()
+            .map(|review| review.run_id)
+            .collect();
+        release(&gitmoot, &gate);
+        let mut asked = lock(&asked).clone();
+        asked.sort();
+        let mut expected = listed;
+        expected.sort();
+        assert_eq!(asked, expected, "only the listed reviews are asked about");
+    }
+
+    #[test]
+    fn the_line_for_gitmoot_stays_bounded_across_conversations() {
+        let sessions: Vec<Fixture> = (0..8)
+            .map(|s| {
+                let mut session = Fixture::new(&format!("review-line-{s}"));
+                session.user("review them");
+                for n in 0..MAX_REVIEWS {
+                    request(&mut session, &format!("c{n}"), &format!("run-{s}-{n}"));
+                }
+                session
+            })
+            .collect();
+        let running = show("running", json!({}));
+        let (gitmoot, gate, asked) = gated("line", running);
+        for session in &sessions {
+            reviews(session, &gitmoot);
+        }
+        release(&gitmoot, &gate);
+        let asked = lock(&asked).len();
+        assert!(asked <= 64 + MAX_FETCHES, "{asked} runs were let in line");
+    }
+
     #[test]
     fn finished_reviews_leave_the_list_after_their_turn() {
         let mut session = Fixture::new("review-policy");
