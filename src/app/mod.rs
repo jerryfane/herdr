@@ -17,12 +17,13 @@ pub(crate) use api::test_support::exiting_test_command;
 #[cfg(unix)]
 pub(crate) use api::{gram_push_notification, registered_device};
 mod api_helpers;
-pub(crate) use api_helpers::limit_snapshot_lines;
+pub(crate) use api_helpers::{api_text_aborts_turn, limit_snapshot_lines};
 // Claude config-home layout, shared with the CLI so `herdr accounts prepare` writes the
 // same file the readiness gate reads — including the default-config-home sibling rule
 // (issue #94), which must not be re-derived anywhere.
 pub(crate) use api::agents::{claude_account_has_credentials, claude_config_file};
 mod creation;
+pub(crate) use creation::input_origin;
 mod custom_commands;
 mod git_refresh;
 mod ids;
@@ -51,10 +52,11 @@ const PENDING_AGENT_RESUME_THEME_WAIT: Duration = Duration::from_millis(750);
 const SESSION_SAVE_DEBOUNCE: Duration = Duration::from_secs(5);
 
 use ratatui::layout::Rect;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::Notify;
 use tracing::info;
 
 use crate::config::Config;
+#[cfg(test)]
 use crate::events::AppEvent;
 
 pub use state::{AppState, Mode, ToastKind, ViewState};
@@ -129,6 +131,13 @@ pub struct App {
     /// no-op.
     pub(crate) federation_manager:
         Option<Arc<crate::api::federation_manager::FederationPeerManager>>,
+    /// Direct fast-path PTY input registry shared with the API server so raw
+    /// keystrokes bypass `HeadlessServer::run()`.
+    pub(crate) direct_input: Option<Arc<crate::api::input_registry::DirectInputRegistry>>,
+    /// App-owned causally ordered queue for direct-input metadata, shared with
+    /// every `DirectInputTarget` so replacing/retiring a `DirectInputRegistry`
+    /// never drops or strands pending metadata.
+    pub(crate) direct_input_meta_queue: Arc<crate::api::input_registry::DirectInputMetaQueue>,
     /// What the app loop last saw of remote agents, so each remote transition
     /// is pushed once (see `sync_remote_agent_notifications`).
     pub(crate) remote_push: api::remote_push::RemotePushTracker,
@@ -142,8 +151,8 @@ pub struct App {
     /// managed respawn without accepting unrelated retired-runtime exits during
     /// the no-runtime replacement window.
     pub(crate) expected_pane_exit_epochs: HashMap<crate::layout::PaneId, u64>,
-    pub event_tx: mpsc::Sender<AppEvent>,
-    pub(crate) event_rx: mpsc::Receiver<AppEvent>,
+    pub event_tx: crate::events::AppEventSender,
+    pub(crate) event_rx: crate::events::AppEventReceiver,
     pub(crate) api_rx: tokio::sync::mpsc::UnboundedReceiver<crate::api::ApiRequestMessage>,
     pub(crate) event_hub: crate::api::EventHub,
     pub(crate) last_focus: Option<(usize, crate::layout::PaneId)>,
@@ -494,7 +503,7 @@ impl App {
         // Before session restore below spawns any pane.
         crate::fence::set_startup_config(&config.fence);
         crate::api::set_topics_switch_configured(config.topics.usable_omp_binary().is_some());
-        let (event_tx, event_rx) = mpsc::channel::<AppEvent>(APP_EVENT_CHANNEL_CAPACITY);
+        let (event_tx, event_rx) = crate::events::app_event_channel(APP_EVENT_CHANNEL_CAPACITY);
         let render_notify = Arc::new(Notify::new());
         let render_dirty = Arc::new(crate::render_signal::RenderSignal::new());
 
@@ -763,6 +772,8 @@ impl App {
             // Shared in on production startup via `set_federation_manager`; the
             // no-federation path and every test keep this `None`.
             federation_manager: None,
+            direct_input: None,
+            direct_input_meta_queue: crate::api::input_registry::DirectInputMetaQueue::new(),
             remote_push: api::remote_push::RemotePushTracker::default(),
             client_endpoint_statuses: HashMap::new(),
 
@@ -893,6 +904,139 @@ impl App {
         manager: Arc<crate::api::federation_manager::FederationPeerManager>,
     ) {
         self.federation_manager = Some(manager);
+    }
+
+    pub(crate) fn set_direct_input_registry(
+        &mut self,
+        registry: Arc<crate::api::input_registry::DirectInputRegistry>,
+    ) {
+        if let Some(previous) = self.direct_input.take() {
+            previous.retire();
+        }
+        self.direct_input = Some(registry);
+        self.sync_direct_input_registry();
+    }
+
+    pub(crate) fn direct_input_meta_notify(&self) -> Arc<tokio::sync::Notify> {
+        self.direct_input_meta_queue.notify()
+    }
+
+    pub(crate) fn public_pane_ids_for_terminal(
+        &self,
+        terminal_id: &crate::terminal::TerminalId,
+    ) -> Vec<String> {
+        let Some((ws_idx, pane_id)) = self.state.pane_location_for_terminal(terminal_id) else {
+            return Vec::new();
+        };
+        let mut ids = Vec::new();
+        if let Some(canonical) = self.public_pane_id(ws_idx, pane_id) {
+            ids.push(canonical);
+        }
+        for (alias, &aliased_pane_id) in &self.state.public_pane_id_aliases {
+            if aliased_pane_id == pane_id && !ids.iter().any(|existing| existing == alias) {
+                ids.push(alias.clone());
+            }
+        }
+        ids
+    }
+
+    pub(crate) fn insert_terminal_runtime(
+        &mut self,
+        terminal_id: crate::terminal::TerminalId,
+        runtime: crate::terminal::TerminalRuntime,
+    ) {
+        self.terminal_runtimes.insert(terminal_id.clone(), runtime);
+        self.publish_direct_input_for_terminal(&terminal_id, true);
+    }
+
+    pub(crate) fn sync_direct_input_routes_for_terminal(
+        &self,
+        terminal_id: &crate::terminal::TerminalId,
+    ) -> Option<Arc<crate::api::input_registry::DirectInputTarget>> {
+        self.publish_direct_input_for_terminal(terminal_id, false)
+    }
+
+    fn publish_direct_input_for_terminal(
+        &self,
+        terminal_id: &crate::terminal::TerminalId,
+        replace_target: bool,
+    ) -> Option<Arc<crate::api::input_registry::DirectInputTarget>> {
+        let registry = self.direct_input.as_ref()?;
+        let runtime = self.terminal_runtimes.get(terminal_id)?;
+        let target = if replace_target {
+            crate::api::input_registry::DirectInputTarget::new(
+                terminal_id.clone(),
+                runtime.direct_input_handle(),
+                self.event_tx.clone(),
+                Arc::clone(&self.direct_input_meta_queue),
+            )
+        } else {
+            registry.lookup_terminal(terminal_id).unwrap_or_else(|| {
+                crate::api::input_registry::DirectInputTarget::new(
+                    terminal_id.clone(),
+                    runtime.direct_input_handle(),
+                    self.event_tx.clone(),
+                    Arc::clone(&self.direct_input_meta_queue),
+                )
+            })
+        };
+        let public_pane_ids = self.public_pane_ids_for_terminal(terminal_id);
+        registry.publish_terminal_routes(Arc::clone(&target), &public_pane_ids);
+        Some(target)
+    }
+
+    pub(crate) fn sync_direct_input_registry(&self) {
+        let Some(registry) = self.direct_input.as_ref() else {
+            return;
+        };
+        let mut aliases_by_pane: HashMap<crate::layout::PaneId, Vec<String>> = HashMap::new();
+        for (alias, &pane_id) in &self.state.public_pane_id_aliases {
+            aliases_by_pane
+                .entry(pane_id)
+                .or_default()
+                .push(alias.clone());
+        }
+
+        let mut targets = HashMap::new();
+        let mut panes = HashMap::new();
+        for (ws_idx, ws) in self.state.workspaces.iter().enumerate() {
+            for tab in &ws.tabs {
+                for (&pane_id, pane) in &tab.panes {
+                    let terminal_id = &pane.attached_terminal_id;
+                    let target = if let Some(existing) = targets.get(terminal_id) {
+                        Arc::clone(existing)
+                    } else {
+                        let Some(runtime) = self.terminal_runtimes.get(terminal_id) else {
+                            continue;
+                        };
+                        let target = registry
+                            .lookup_terminal(terminal_id)
+                            .filter(|existing| {
+                                runtime.matches_direct_input_handle(existing.handle())
+                            })
+                            .unwrap_or_else(|| {
+                                crate::api::input_registry::DirectInputTarget::new(
+                                    terminal_id.clone(),
+                                    runtime.direct_input_handle(),
+                                    self.event_tx.clone(),
+                                    Arc::clone(&self.direct_input_meta_queue),
+                                )
+                            });
+                        targets.insert(terminal_id.clone(), Arc::clone(&target));
+                        target
+                    };
+                    if let Some(canonical) = self.public_pane_id(ws_idx, pane_id) {
+                        panes.insert(canonical, Arc::clone(&target));
+                    }
+                    if let Some(aliases) = aliases_by_pane.get(&pane_id) {
+                        for alias in aliases {
+                            panes.insert(alias.clone(), Arc::clone(&target));
+                        }
+                    }
+                }
+            }
+        }
+        registry.replace_routes(targets, panes);
     }
 
     pub(crate) fn record_client_endpoint_status(
@@ -3945,6 +4089,942 @@ mod tests {
             app.state.terminals.get(&terminal_id).unwrap().state,
             AgentState::Idle,
             "Working→Idle should still apply after temporary queue pressure"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_input_ctrl_c_aborts_turn_even_when_app_event_queue_is_full() {
+        let mut app = test_app();
+        let ws = Workspace::test_new("direct-input-full-queue");
+        let pane_id = ws.tabs[0].root_pane;
+        app.state.workspaces = vec![ws];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+
+        let terminal_id = app.state.workspaces[0]
+            .pane_state(pane_id)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        let (runtime, mut pty_rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, 8);
+        app.terminal_runtimes.insert(terminal_id.clone(), runtime);
+
+        let registry = crate::api::input_registry::DirectInputRegistry::new();
+        app.set_direct_input_registry(Arc::clone(&registry));
+        let public_pane_id = app.public_pane_id(0, pane_id).unwrap();
+
+        app.handle_internal_event(AppEvent::StateChanged {
+            runtime_epoch: None,
+            pane_id,
+            agent: Some(Agent::Pi),
+            state: AgentState::Working,
+            visible_blocker: false,
+            visible_working: false,
+            process_exited: false,
+            observed_at: std::time::Instant::now(),
+        });
+        assert_eq!(
+            app.state.terminals.get(&terminal_id).unwrap().state,
+            AgentState::Working
+        );
+
+        // Saturate the app event queue so DirectInputMeta's non-blocking wake fails with Full.
+        for i in 0..APP_EVENT_CHANNEL_CAPACITY {
+            app.event_tx
+                .try_send(AppEvent::UpdateReady {
+                    version: format!("8.8.{i}"),
+                    install_command: "herdr update".into(),
+                })
+                .unwrap();
+        }
+
+        // Send Ctrl+C over the direct fast path with InputSource::App (owner).
+        let target = registry
+            .lookup_pane(&public_pane_id)
+            .expect("pane must be registered in direct input registry");
+        target
+            .send_text(
+                "\x03",
+                Some(crate::api::schema::InputSource::App),
+                None,
+                None,
+            )
+            .expect("direct PTY write must succeed even when app event queue is full");
+        assert_eq!(
+            pty_rx.try_recv().unwrap(),
+            bytes::Bytes::from_static(b"\x03")
+        );
+
+        // Drain one batch (making queue space), then deliver turn completion WITHOUT a second keystroke.
+        app.drain_internal_events();
+        app.event_tx
+            .try_send(AppEvent::StateChanged {
+                runtime_epoch: None,
+                pane_id,
+                agent: Some(Agent::Pi),
+                state: AgentState::Idle,
+                visible_blocker: false,
+                visible_working: false,
+                process_exited: false,
+                observed_at: std::time::Instant::now(),
+            })
+            .expect("completion event should enqueue after first drain batch");
+        app.drain_all_internal_events();
+
+        let terminal = app.state.terminals.get(&terminal_id).unwrap();
+        assert_eq!(terminal.state, AgentState::Idle);
+        let latest = terminal
+            .last_completed_turn()
+            .expect("Working→Idle must record a completed turn");
+        assert_eq!(
+            latest.outcome,
+            crate::terminal::TurnOutcome::Aborted,
+            "Ctrl+C sent while app_tx was full must still record outcome=aborted"
+        );
+        assert_eq!(
+            latest.turn_origin,
+            Some(crate::terminal::TurnOrigin::Mine),
+            "Ctrl+C sent while app_tx was full must still record turn_origin=mine"
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_workspace_pane_move_updates_direct_input_routing_and_reuses_target() {
+        let mut app = test_app();
+        let ws1 = Workspace::test_new("ws-move-src");
+        let ws2 = Workspace::test_new("ws-move-dst");
+        let src_pane = ws1.tabs[0].root_pane;
+        let dst_ws_id = ws2.id.clone();
+        app.state.workspaces = vec![ws1, ws2];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+
+        let src_terminal_id = app.state.workspaces[0]
+            .pane_state(src_pane)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        let (runtime, _pty_rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, 8);
+        app.terminal_runtimes
+            .insert(src_terminal_id.clone(), runtime);
+
+        let registry = crate::api::input_registry::DirectInputRegistry::new();
+        app.set_direct_input_registry(Arc::clone(&registry));
+        let old_pane_id = app.public_pane_id(0, src_pane).unwrap();
+        let before_target = registry
+            .lookup_pane(&old_pane_id)
+            .expect("source pane registered before move");
+
+        let response = app.handle_api_request(crate::api::schema::Request {
+            id: "move-cross-ws".into(),
+            method: crate::api::schema::Method::PaneMove(crate::api::schema::PaneMoveParams {
+                pane_id: old_pane_id.clone(),
+                destination: crate::api::schema::PaneMoveDestination::NewTab {
+                    workspace_id: Some(dst_ws_id),
+                    label: Some("moved".into()),
+                },
+                focus: true,
+            }),
+        });
+        let parsed: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(parsed["result"]["type"], "pane_move", "{parsed}");
+        let new_pane_id = parsed["result"]["move_result"]["pane"]["pane_id"]
+            .as_str()
+            .expect("moved pane_id")
+            .to_owned();
+        assert_ne!(new_pane_id, old_pane_id);
+
+        let moved_target = registry
+            .lookup_pane(&new_pane_id)
+            .expect("new cross-workspace public pane_id must be registered immediately");
+        assert!(
+            Arc::ptr_eq(&before_target, &moved_target),
+            "cross-workspace pane move must reuse the runtime's existing DirectInputTarget"
+        );
+        let alias_target = registry
+            .lookup_pane(&old_pane_id)
+            .expect("old public pane_id alias must remain routed to the same target");
+        assert!(Arc::ptr_eq(&before_target, &alias_target));
+    }
+
+    #[tokio::test]
+    async fn batch_drain_preserves_turn_completion_before_later_direct_ctrl_c() {
+        for saturate_queue in [false, true] {
+            let mut app = test_app();
+            let ws = Workspace::test_new("ws-batch-order");
+            let pane_id = ws.tabs[0].root_pane;
+            app.state.workspaces = vec![ws];
+            app.state.ensure_test_terminals();
+            app.state.active = Some(0);
+            app.state.selected = 0;
+            app.state.mode = Mode::Terminal;
+
+            let terminal_id = app.state.workspaces[0]
+                .pane_state(pane_id)
+                .unwrap()
+                .attached_terminal_id
+                .clone();
+            let (runtime, mut pty_rx) =
+                crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, 8);
+            app.terminal_runtimes.insert(terminal_id.clone(), runtime);
+
+            let registry = crate::api::input_registry::DirectInputRegistry::new();
+            app.set_direct_input_registry(Arc::clone(&registry));
+            let public_pane_id = app.public_pane_id(0, pane_id).unwrap();
+
+            // Put the terminal in Working (origin = Other / agent-initiated).
+            app.handle_internal_event(AppEvent::StateChanged {
+                runtime_epoch: None,
+                pane_id,
+                agent: Some(Agent::Pi),
+                state: AgentState::Working,
+                visible_blocker: false,
+                visible_working: false,
+                process_exited: false,
+                observed_at: std::time::Instant::now(),
+            });
+            assert_eq!(
+                app.state.terminals.get(&terminal_id).unwrap().state,
+                AgentState::Working
+            );
+
+            // Queue APP_EVENT_DRAIN_LIMIT (64) events BEFORE a Working->Idle
+            // completion at position #65.
+            for i in 0..APP_EVENT_DRAIN_LIMIT {
+                app.event_tx
+                    .try_send(AppEvent::UpdateReady {
+                        version: format!("9.0.{i}"),
+                        install_command: "herdr update".into(),
+                    })
+                    .unwrap();
+            }
+            app.event_tx
+                .try_send(AppEvent::StateChanged {
+                    runtime_epoch: None,
+                    pane_id,
+                    agent: Some(Agent::Pi),
+                    state: AgentState::Idle,
+                    visible_blocker: false,
+                    visible_working: false,
+                    process_exited: false,
+                    observed_at: std::time::Instant::now(),
+                })
+                .unwrap();
+            if saturate_queue {
+                let remaining = APP_EVENT_CHANNEL_CAPACITY - APP_EVENT_DRAIN_LIMIT - 1;
+                for i in 0..remaining {
+                    app.event_tx
+                        .try_send(AppEvent::UpdateReady {
+                            version: format!("9.1.{i}"),
+                            install_command: "herdr update".into(),
+                        })
+                        .unwrap();
+                }
+            }
+
+            // Ctrl+C arrives AFTER the turn completion was already queued.
+            let target = registry.lookup_pane(&public_pane_id).unwrap();
+            target
+                .send_text(
+                    "\x03",
+                    Some(crate::api::schema::InputSource::App),
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                pty_rx.try_recv().unwrap(),
+                bytes::Bytes::from_static(b"\x03")
+            );
+
+            // Drain one capped batch (64 events; completion at #65 still queued),
+            // then drain the rest.
+            app.drain_internal_events();
+            app.drain_all_internal_events();
+
+            let terminal = app.state.terminals.get(&terminal_id).unwrap();
+            assert_eq!(terminal.state, AgentState::Idle);
+            let latest = terminal
+                .last_completed_turn()
+                .expect("Working->Idle must record a completed turn");
+            assert_eq!(
+                latest.outcome,
+                crate::terminal::TurnOutcome::Completed,
+                "late Ctrl+C after queued Working->Idle must not abort earlier turn (saturate={saturate_queue})"
+            );
+            assert_ne!(
+                latest.turn_origin,
+                Some(crate::terminal::TurnOrigin::Mine),
+                "late Ctrl+C must not reattribute earlier turn to Mine (saturate={saturate_queue})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn late_direct_input_meta_from_superseded_runtime_is_ignored_after_respawn() {
+        let mut app = test_app();
+        let ws = Workspace::test_new("ws-respawn-meta");
+        let pane_id = ws.tabs[0].root_pane;
+        app.state.workspaces = vec![ws];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+
+        let terminal_id = app.state.workspaces[0]
+            .pane_state(pane_id)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        let (runtime_old, mut pty_rx_old) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, 8);
+        app.terminal_runtimes
+            .insert(terminal_id.clone(), runtime_old);
+
+        let registry = crate::api::input_registry::DirectInputRegistry::new();
+        app.set_direct_input_registry(Arc::clone(&registry));
+        let public_pane_id = app.public_pane_id(0, pane_id).unwrap();
+
+        let old_target = registry.lookup_pane(&public_pane_id).unwrap();
+        // Send Ctrl+C to old runtime (queues AppEvent::DirectInputMeta for old_target).
+        old_target
+            .send_text(
+                "\x03",
+                Some(crate::api::schema::InputSource::App),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            pty_rx_old.try_recv().unwrap(),
+            bytes::Bytes::from_static(b"\x03")
+        );
+
+        // Respawn: replace the runtime under the SAME TerminalId BEFORE old_target's metadata drains.
+        let (runtime_new, _pty_rx_new) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, 8);
+        app.insert_terminal_runtime(terminal_id.clone(), runtime_new);
+
+        // New runtime starts a Working turn.
+        app.handle_internal_event(AppEvent::StateChanged {
+            runtime_epoch: None,
+            pane_id,
+            agent: Some(Agent::Pi),
+            state: AgentState::Working,
+            visible_blocker: false,
+            visible_working: false,
+            process_exited: false,
+            observed_at: std::time::Instant::now(),
+        });
+
+        // Drain stale DirectInputMeta from old_target, then finish the new runtime's turn.
+        app.drain_all_internal_events();
+        app.handle_internal_event(AppEvent::StateChanged {
+            runtime_epoch: None,
+            pane_id,
+            agent: Some(Agent::Pi),
+            state: AgentState::Idle,
+            visible_blocker: false,
+            visible_working: false,
+            process_exited: false,
+            observed_at: std::time::Instant::now(),
+        });
+
+        let terminal = app.state.terminals.get(&terminal_id).unwrap();
+        let latest = terminal
+            .last_completed_turn()
+            .expect("new runtime Working->Idle must record a completed turn");
+        assert_eq!(
+            latest.outcome,
+            crate::terminal::TurnOutcome::Completed,
+            "stale DirectInputMeta from pre-respawn target must not abort replacement runtime's turn"
+        );
+        assert_ne!(
+            latest.turn_origin,
+            Some(crate::terminal::TurnOrigin::Mine),
+            "stale DirectInputMeta from pre-respawn target must not taint replacement runtime's turn origin"
+        );
+    }
+
+    #[tokio::test]
+    async fn overflowed_direct_ctrl_c_still_applies_before_later_completion_taking_freed_slot() {
+        let mut app = test_app();
+        let ws = Workspace::test_new("ws-overflow-freed-slot");
+        let pane_id = ws.tabs[0].root_pane;
+        app.state.workspaces = vec![ws];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+
+        let terminal_id = app.state.workspaces[0]
+            .pane_state(pane_id)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        let (runtime, mut pty_rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, 8);
+        app.terminal_runtimes.insert(terminal_id.clone(), runtime);
+
+        let registry = crate::api::input_registry::DirectInputRegistry::new();
+        app.set_direct_input_registry(Arc::clone(&registry));
+        let public_pane_id = app.public_pane_id(0, pane_id).unwrap();
+
+        app.handle_internal_event(AppEvent::StateChanged {
+            runtime_epoch: None,
+            pane_id,
+            agent: Some(Agent::Pi),
+            state: AgentState::Working,
+            visible_blocker: false,
+            visible_working: false,
+            process_exited: false,
+            observed_at: std::time::Instant::now(),
+        });
+
+        // Saturate event_tx completely.
+        for i in 0..APP_EVENT_CHANNEL_CAPACITY {
+            app.event_tx
+                .try_send(AppEvent::UpdateReady {
+                    version: format!("1.0.{i}"),
+                    install_command: "herdr update".into(),
+                })
+                .unwrap();
+        }
+
+        // Ctrl+C is accepted while event_tx is full (wake cannot enter event_tx).
+        let target = registry.lookup_pane(&public_pane_id).unwrap();
+        target
+            .send_text(
+                "\x03",
+                Some(crate::api::schema::InputSource::App),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            pty_rx.try_recv().unwrap(),
+            bytes::Bytes::from_static(b"\x03")
+        );
+
+        // Pop ONE single event (NOT batch end!) so a slot opens, and immediately
+        // enqueue a LATER-observed Working->Idle completion into that freed slot.
+        let one = app.event_rx.try_recv_sequenced().unwrap();
+        app.handle_sequenced_internal_event_with_render_impact(one);
+        app.event_tx
+            .try_send(AppEvent::StateChanged {
+                runtime_epoch: None,
+                pane_id,
+                agent: Some(Agent::Pi),
+                state: AgentState::Idle,
+                visible_blocker: false,
+                visible_working: false,
+                process_exited: false,
+                observed_at: std::time::Instant::now(),
+            })
+            .expect("later Working->Idle takes the single newly freed slot");
+
+        app.drain_all_internal_events();
+
+        let terminal = app.state.terminals.get(&terminal_id).unwrap();
+        assert_eq!(terminal.state, AgentState::Idle);
+        let latest = terminal
+            .last_completed_turn()
+            .expect("Working->Idle must record a completed turn");
+        assert_eq!(
+            latest.outcome,
+            crate::terminal::TurnOutcome::Aborted,
+            "overflowed Ctrl+C must still apply before later-observed Working->Idle that took a freed slot"
+        );
+        assert_eq!(
+            latest.turn_origin,
+            Some(crate::terminal::TurnOrigin::Mine),
+            "overflowed Ctrl+C must still attribute turn_origin=mine before later completion"
+        );
+    }
+
+    #[tokio::test]
+    async fn earlier_direct_text_wake_does_not_deliver_later_ctrl_c_before_intervening_completion()
+    {
+        let mut app = test_app();
+        let ws = Workspace::test_new("ws-no-coalesce-across-completion");
+        let pane_id = ws.tabs[0].root_pane;
+        app.state.workspaces = vec![ws];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+
+        let terminal_id = app.state.workspaces[0]
+            .pane_state(pane_id)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        let (runtime, mut pty_rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, 8);
+        app.terminal_runtimes.insert(terminal_id.clone(), runtime);
+
+        let registry = crate::api::input_registry::DirectInputRegistry::new();
+        app.set_direct_input_registry(Arc::clone(&registry));
+        let public_pane_id = app.public_pane_id(0, pane_id).unwrap();
+
+        app.handle_internal_event(AppEvent::StateChanged {
+            runtime_epoch: None,
+            pane_id,
+            agent: Some(Agent::Pi),
+            state: AgentState::Working,
+            visible_blocker: false,
+            visible_working: false,
+            process_exited: false,
+            observed_at: std::time::Instant::now(),
+        });
+
+        let target = registry.lookup_pane(&public_pane_id).unwrap();
+        // 1) Ordinary non-aborting text queues the first DirectInputMeta wake (no overflow).
+        target.send_text("a", None, None, None).unwrap();
+        assert_eq!(pty_rx.try_recv().unwrap(), bytes::Bytes::from_static(b"a"));
+
+        // 2) Working->Idle completion is observed and queued AFTER the first wake.
+        app.event_tx
+            .try_send(AppEvent::StateChanged {
+                runtime_epoch: None,
+                pane_id,
+                agent: Some(Agent::Pi),
+                state: AgentState::Idle,
+                visible_blocker: false,
+                visible_working: false,
+                process_exited: false,
+                observed_at: std::time::Instant::now(),
+            })
+            .unwrap();
+
+        // 3) Owner Ctrl+C arrives AFTER Working->Idle was observed/queued, BEFORE the first wake drains.
+        target
+            .send_text(
+                "\x03",
+                Some(crate::api::schema::InputSource::App),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            pty_rx.try_recv().unwrap(),
+            bytes::Bytes::from_static(b"\x03")
+        );
+
+        app.drain_all_internal_events();
+
+        let terminal = app.state.terminals.get(&terminal_id).unwrap();
+        assert_eq!(terminal.state, AgentState::Idle);
+        let latest = terminal
+            .last_completed_turn()
+            .expect("Working->Idle must record a completed turn");
+        assert_eq!(
+            latest.outcome,
+            crate::terminal::TurnOutcome::Completed,
+            "later Ctrl+C must not coalesce into earlier text wake and abort an already-completed turn"
+        );
+        assert_ne!(
+            latest.turn_origin,
+            Some(crate::terminal::TurnOrigin::Mine),
+            "later owner Ctrl+C must not reattribute an already-completed turn to Mine"
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_replacement_under_full_event_channel_preserves_pending_direct_input_meta() {
+        let mut app = test_app();
+        let ws = Workspace::test_new("ws-registry-replace-full");
+        let pane_id = ws.tabs[0].root_pane;
+        app.state.workspaces = vec![ws];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+
+        let terminal_id = app.state.workspaces[0]
+            .pane_state(pane_id)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        let (runtime, mut pty_rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, 8);
+        app.terminal_runtimes.insert(terminal_id.clone(), runtime);
+
+        let old_registry = crate::api::input_registry::DirectInputRegistry::new();
+        app.set_direct_input_registry(Arc::clone(&old_registry));
+        let public_pane_id = app.public_pane_id(0, pane_id).unwrap();
+
+        app.handle_internal_event(AppEvent::StateChanged {
+            runtime_epoch: None,
+            pane_id,
+            agent: Some(Agent::Pi),
+            state: AgentState::Working,
+            visible_blocker: false,
+            visible_working: false,
+            process_exited: false,
+            observed_at: std::time::Instant::now(),
+        });
+
+        // Saturate event_tx completely.
+        for i in 0..APP_EVENT_CHANNEL_CAPACITY {
+            app.event_tx
+                .try_send(AppEvent::UpdateReady {
+                    version: format!("2.0.{i}"),
+                    install_command: "herdr update".into(),
+                })
+                .unwrap();
+        }
+
+        // Send Ctrl+C while event_tx is full, then replace DirectInputRegistry
+        // (simulating failed-handoff API server recovery) while event_tx is STILL full.
+        let target = old_registry.lookup_pane(&public_pane_id).unwrap();
+        target
+            .send_text(
+                "\x03",
+                Some(crate::api::schema::InputSource::App),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            pty_rx.try_recv().unwrap(),
+            bytes::Bytes::from_static(b"\x03")
+        );
+
+        let new_registry = crate::api::input_registry::DirectInputRegistry::new();
+        app.set_direct_input_registry(Arc::clone(&new_registry));
+        drop(target);
+        drop(old_registry);
+
+        // Drain space, then deliver Working->Idle completion.
+        app.drain_internal_events();
+        app.event_tx
+            .try_send(AppEvent::StateChanged {
+                runtime_epoch: None,
+                pane_id,
+                agent: Some(Agent::Pi),
+                state: AgentState::Idle,
+                visible_blocker: false,
+                visible_working: false,
+                process_exited: false,
+                observed_at: std::time::Instant::now(),
+            })
+            .unwrap();
+        app.drain_all_internal_events();
+
+        let terminal = app.state.terminals.get(&terminal_id).unwrap();
+        let latest = terminal
+            .last_completed_turn()
+            .expect("Working->Idle must record a completed turn");
+        assert_eq!(
+            latest.outcome,
+            crate::terminal::TurnOutcome::Aborted,
+            "pending direct-input metadata must survive registry replacement even when event_tx is full"
+        );
+        assert_eq!(
+            latest.turn_origin,
+            Some(crate::terminal::TurnOrigin::Mine),
+            "pending turn origin must survive registry replacement under full event_tx"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_ctrl_c_stamps_seq_and_publishes_atomically_before_idle_caused_by_bytes() {
+        let mut app = test_app();
+        let ws = Workspace::test_new("ws-atomic-ctrl-c-idle");
+        let pane_id = ws.tabs[0].root_pane;
+        app.state.workspaces = vec![ws];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+
+        let terminal_id = app.state.workspaces[0]
+            .pane_state(pane_id)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        let (runtime, mut pty_rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, 8);
+        app.terminal_runtimes.insert(terminal_id.clone(), runtime);
+
+        let registry = crate::api::input_registry::DirectInputRegistry::new();
+        app.set_direct_input_registry(Arc::clone(&registry));
+        let public_pane_id = app.public_pane_id(0, pane_id).unwrap();
+
+        app.handle_internal_event(AppEvent::StateChanged {
+            runtime_epoch: None,
+            pane_id,
+            agent: Some(Agent::Pi),
+            state: AgentState::Working,
+            visible_blocker: false,
+            visible_working: false,
+            process_exited: false,
+            observed_at: std::time::Instant::now(),
+        });
+
+        let target = registry.lookup_pane(&public_pane_id).unwrap();
+        let (idle_sent_tx, idle_sent_rx) = std::sync::mpsc::channel::<()>();
+        // Pause sender right after `try_send_bytes` delivers Ctrl+C to the PTY,
+        // until the PTY/detector thread observes those bytes and enqueues Idle.
+        target.set_after_try_send_hook(move || {
+            idle_sent_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("PTY thread should enqueue Idle after receiving Ctrl+C");
+        });
+
+        let event_tx = app.event_tx.clone();
+        let pty_thread = std::thread::spawn(move || {
+            let received = pty_rx.blocking_recv().expect("PTY receives Ctrl+C");
+            assert_eq!(received, bytes::Bytes::from_static(b"\x03"));
+            event_tx
+                .try_send(AppEvent::StateChanged {
+                    runtime_epoch: None,
+                    pane_id,
+                    agent: Some(Agent::Pi),
+                    state: AgentState::Idle,
+                    visible_blocker: false,
+                    visible_working: false,
+                    process_exited: false,
+                    observed_at: std::time::Instant::now(),
+                })
+                .expect("Idle enqueues cleanly");
+            idle_sent_tx.send(()).unwrap();
+        });
+
+        target
+            .send_text(
+                "\x03",
+                Some(crate::api::schema::InputSource::App),
+                None,
+                None,
+            )
+            .unwrap();
+        pty_thread.join().unwrap();
+
+        app.drain_all_internal_events();
+
+        let terminal = app.state.terminals.get(&terminal_id).unwrap();
+        assert_eq!(terminal.state, AgentState::Idle);
+        let latest = terminal
+            .last_completed_turn()
+            .expect("Working->Idle must record a completed turn");
+        assert_eq!(
+            latest.outcome,
+            crate::terminal::TurnOutcome::Aborted,
+            "Ctrl+C must stamp seq before try_send_bytes so Idle caused by Ctrl+C always gets a higher seq"
+        );
+        assert_eq!(
+            latest.turn_origin,
+            Some(crate::terminal::TurnOrigin::Mine),
+            "Ctrl+C metadata must apply before Idle caused by Ctrl+C"
+        );
+    }
+
+    #[tokio::test]
+    async fn out_of_order_direct_input_meta_wake_never_drains_ahead_of_earlier_state_changed() {
+        let mut app = test_app();
+        let ws = Workspace::test_new("ws-causal-out-of-order");
+        let pane_id = ws.tabs[0].root_pane;
+        app.state.workspaces = vec![ws];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+
+        let terminal_id = app.state.workspaces[0]
+            .pane_state(pane_id)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        let (runtime, mut pty_rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, 8);
+        app.terminal_runtimes.insert(terminal_id.clone(), runtime);
+
+        let registry = crate::api::input_registry::DirectInputRegistry::new();
+        app.set_direct_input_registry(Arc::clone(&registry));
+        let public_pane_id = app.public_pane_id(0, pane_id).unwrap();
+
+        app.handle_internal_event(AppEvent::StateChanged {
+            runtime_epoch: None,
+            pane_id,
+            agent: Some(Agent::Pi),
+            state: AgentState::Working,
+            visible_blocker: false,
+            visible_working: false,
+            process_exited: false,
+            observed_at: std::time::Instant::now(),
+        });
+
+        // Reserve an earlier order_seq (simulating a backpressured StateChanged
+        // that stamped order_seq=N before awaiting channel capacity), then send
+        // Ctrl+C (order_seq=N+1) so DirectInputMeta(N+1) enters event_rx AHEAD
+        // of StateChanged(N), then enqueue StateChanged(N) behind it.
+        let earlier_idle_seq = crate::events::next_app_event_order_seq();
+        let target = registry.lookup_pane(&public_pane_id).unwrap();
+        target
+            .send_text(
+                "\x03",
+                Some(crate::api::schema::InputSource::App),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            pty_rx.try_recv().unwrap(),
+            bytes::Bytes::from_static(b"\x03")
+        );
+
+        app.event_tx
+            .try_send_with_seq(
+                earlier_idle_seq,
+                AppEvent::StateChanged {
+                    runtime_epoch: None,
+                    pane_id,
+                    agent: Some(Agent::Pi),
+                    state: AgentState::Idle,
+                    visible_blocker: false,
+                    visible_working: false,
+                    process_exited: false,
+                    observed_at: std::time::Instant::now(),
+                },
+            )
+            .unwrap();
+
+        app.drain_all_internal_events();
+
+        let terminal = app.state.terminals.get(&terminal_id).unwrap();
+        assert_eq!(terminal.state, AgentState::Idle);
+        let latest = terminal
+            .last_completed_turn()
+            .expect("Working->Idle must record a completed turn");
+        assert_eq!(
+            latest.outcome,
+            crate::terminal::TurnOutcome::Completed,
+            "DirectInputMeta(N+1) queued ahead of StateChanged(N) must not abort the earlier turn"
+        );
+        assert_ne!(
+            latest.turn_origin,
+            Some(crate::terminal::TurnOrigin::Mine),
+            "later owner Ctrl+C must not reattribute earlier StateChanged(N)"
+        );
+    }
+
+    #[tokio::test]
+    async fn backpressured_state_changed_dispatches_before_later_direct_ctrl_c_taking_freed_slot() {
+        let mut app = test_app();
+        let ws = Workspace::test_new("ws-backpressured-causal");
+        let pane_id = ws.tabs[0].root_pane;
+        app.state.workspaces = vec![ws];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+
+        let terminal_id = app.state.workspaces[0]
+            .pane_state(pane_id)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        let (runtime, mut pty_rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, 8);
+        app.terminal_runtimes.insert(terminal_id.clone(), runtime);
+
+        let registry = crate::api::input_registry::DirectInputRegistry::new();
+        app.set_direct_input_registry(Arc::clone(&registry));
+        let public_pane_id = app.public_pane_id(0, pane_id).unwrap();
+
+        app.handle_internal_event(AppEvent::StateChanged {
+            runtime_epoch: None,
+            pane_id,
+            agent: Some(Agent::Pi),
+            state: AgentState::Working,
+            visible_blocker: false,
+            visible_working: false,
+            process_exited: false,
+            observed_at: std::time::Instant::now(),
+        });
+
+        // Saturate event_tx completely.
+        for i in 0..APP_EVENT_CHANNEL_CAPACITY {
+            app.event_tx
+                .try_send(AppEvent::UpdateReady {
+                    version: format!("8.0.{i}"),
+                    install_command: "herdr update".into(),
+                })
+                .unwrap();
+        }
+
+        // Start a backpressured async `send` of StateChanged(Idle): it stamps
+        // its order_seq and registers in `pending_sends` before awaiting space.
+        let event_tx = app.event_tx.clone();
+        let idle_task = tokio::spawn(async move {
+            event_tx
+                .send(AppEvent::StateChanged {
+                    runtime_epoch: None,
+                    pane_id,
+                    agent: Some(Agent::Pi),
+                    state: AgentState::Idle,
+                    visible_blocker: false,
+                    visible_working: false,
+                    process_exited: false,
+                    observed_at: std::time::Instant::now(),
+                })
+                .await
+                .unwrap();
+        });
+
+        // Wait until the backpressured StateChanged has stamped & registered its seq.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while app.event_rx.min_pending_send_seq().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for backpressured StateChanged to register pending seq"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        // Free channel space and immediately send a LATER Ctrl+C whose
+        // DirectInputMeta wake races into the freed slot ahead of idle_task.
+        app.drain_internal_events();
+        let target = registry.lookup_pane(&public_pane_id).unwrap();
+        target
+            .send_text(
+                "\x03",
+                Some(crate::api::schema::InputSource::App),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            pty_rx.try_recv().unwrap(),
+            bytes::Bytes::from_static(b"\x03")
+        );
+
+        // Even if we drain synchronously before idle_task completes, the later
+        // Ctrl+C must be held back until StateChanged(Idle) lands and runs.
+        app.drain_all_internal_events();
+        idle_task.await.unwrap();
+        app.drain_all_internal_events();
+
+        let terminal = app.state.terminals.get(&terminal_id).unwrap();
+        assert_eq!(terminal.state, AgentState::Idle);
+        let latest = terminal
+            .last_completed_turn()
+            .expect("Working->Idle must record a completed turn");
+        assert_eq!(
+            latest.outcome,
+            crate::terminal::TurnOutcome::Completed,
+            "later Ctrl+C winning a freed slot must not abort an earlier backpressured StateChanged"
+        );
+        assert_ne!(
+            latest.turn_origin,
+            Some(crate::terminal::TurnOrigin::Mine),
+            "later owner Ctrl+C must not taint earlier backpressured StateChanged"
         );
     }
 }

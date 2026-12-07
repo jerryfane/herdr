@@ -761,3 +761,64 @@ fn live_updated_peer_gets_a_bridge_on_its_new_build() {
     );
     assert_eq!(peer.builds(), ["a", "b"]);
 }
+
+#[test]
+fn peer_channel_negotiates_frames_on_live_bridge_and_falls_back_cleanly() {
+    let mut live = LivePeer::start();
+    let running = Arc::new(AtomicBool::new(true));
+    live.poll(&running);
+    live.poll(&running);
+    assert_eq!(
+        proxy(&live.route, "framed-1", "w1:p1", &running),
+        echo("framed-1", "w1:p1")
+    );
+    assert!(
+        live.route
+            .peer_channel()
+            .is_some_and(|channel| channel.is_framed_for_test()),
+        "PeerChannel must negotiate bridge.hello {{frames: true}} when peer advertises api_bridge_frames"
+    );
+
+    // A peer that does not advertise `api_bridge_frames` stays unframed and works normally.
+    let legacy = FakePeer::start("0", true);
+    legacy.route.observe_api_bridge_multi(true);
+    assert_eq!(
+        legacy.proxy("legacy-1", "w1:p1", &running),
+        echo("legacy-1", "w1:p1")
+    );
+    assert!(!legacy.channel.is_framed_for_test());
+}
+
+#[test]
+fn peer_channel_does_not_hold_state_lock_across_slow_open() {
+    let peer = FakePeer::start("2", true);
+    peer.route.observe_api_bridge_multi(true);
+    let ping = Method::Ping(crate::api::schema::PingParams::default());
+
+    let channel_for_open = Arc::clone(&peer.channel);
+    let opener = std::thread::spawn(move || {
+        let _ = channel_for_open.lease(
+            &Method::Ping(crate::api::schema::PingParams::default()),
+            None,
+        );
+    });
+
+    // Wait briefly so the opener enters `Connection::open()` (which sleeps 2s).
+    std::thread::sleep(Duration::from_millis(100));
+
+    // Concurrent `lease()` and `recycle()` must NOT block on the 2s open.
+    let started = Instant::now();
+    assert!(
+        peer.channel.lease(&ping, None).is_none(),
+        "concurrent caller while open is in flight must return None immediately instead of blocking"
+    );
+    peer.channel.recycle();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "PeerChannel held state.lock() across slow Connection::open(): {elapsed:?}"
+    );
+
+    peer.channel.close();
+    opener.join().unwrap();
+}

@@ -310,7 +310,7 @@ fn active_pending_release(
 }
 
 async fn publish_state_changed_event(
-    state_events: mpsc::Sender<AppEvent>,
+    state_events: crate::events::AppEventSender,
     pane_id: PaneId,
     runtime_epoch: u64,
     agent: Option<Agent>,
@@ -345,7 +345,7 @@ async fn publish_state_changed_event(
 }
 
 async fn publish_input_state_changed_event(
-    state_events: mpsc::Sender<AppEvent>,
+    state_events: crate::events::AppEventSender,
     pane_id: PaneId,
     runtime_epoch: u64,
     kind: Option<crate::detect::InputPromptKind>,
@@ -366,7 +366,7 @@ async fn publish_input_state_changed_event(
     }
 }
 async fn publish_agent_process_detected_event(
-    state_events: mpsc::Sender<AppEvent>,
+    state_events: crate::events::AppEventSender,
     pane_id: PaneId,
     runtime_epoch: u64,
     agent: Agent,
@@ -390,7 +390,7 @@ async fn publish_agent_process_detected_event(
 }
 
 async fn publish_codex_prompt_observation(
-    state_events: &mpsc::Sender<AppEvent>,
+    state_events: &crate::events::AppEventSender,
     pane_id: PaneId,
     agent: Option<Agent>,
     content: &str,
@@ -425,7 +425,7 @@ struct AgentDetectionPublishUpdate {
 }
 
 async fn apply_agent_detection_publish_update(
-    state_events: mpsc::Sender<AppEvent>,
+    state_events: crate::events::AppEventSender,
     pane_id: PaneId,
     agent: Option<Agent>,
     update: AgentDetectionPublishUpdate,
@@ -473,7 +473,7 @@ async fn report_self_reported_agent_shell_return(
     pid: u32,
     now: std::time::Instant,
     last_check: &mut Option<std::time::Instant>,
-    state_events: &mpsc::Sender<AppEvent>,
+    state_events: &crate::events::AppEventSender,
     pane_id: PaneId,
 ) {
     if pid == 0 || !active.load(Ordering::Acquire) {
@@ -1030,7 +1030,7 @@ fn spawn_basic_detection_task(
     detection_content_seq: Arc<AtomicU64>,
     full_lifecycle_authority_active: Arc<AtomicBool>,
     self_reported_agent_active: Arc<AtomicBool>,
-    state_events: mpsc::Sender<AppEvent>,
+    state_events: crate::events::AppEventSender,
 ) -> (
     tokio::task::AbortHandle,
     Arc<Notify>,
@@ -1675,7 +1675,11 @@ pub struct PaneRuntime {
     /// prompt submission). Terminal query responses and resizes take other paths
     /// and do not count. Lets a caller tell whether anything reached the agent
     /// since a point in time without knowing which path wrote it.
-    user_input_seq: AtomicU64,
+    user_input_seq: Arc<AtomicU64>,
+    /// True while this runtime is live and accepting direct fast-path input.
+    /// Cleared in `Drop` (before `io.shutdown()`) so any direct-input handle
+    /// stops immediately when the runtime is removed, replaced, or dropped.
+    input_alive: Arc<AtomicBool>,
     // Task handles for deterministic shutdown
     compression: TerminalCompressionTask,
     detect_handle: Option<tokio::task::AbortHandle>,
@@ -1687,6 +1691,82 @@ static NEXT_PANE_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 fn next_pane_epoch() -> u64 {
     NEXT_PANE_EPOCH.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Clone)]
+enum DirectInputIo {
+    Actor(PtyIoActorHandle),
+    #[cfg(test)]
+    TestChannel(mpsc::Sender<Bytes>),
+}
+
+/// Thread-safe handle allowing API connection threads to push raw bytes
+/// straight to a pane's PTY actor without hopping through `HeadlessServer::run`.
+#[derive(Clone)]
+pub(crate) struct DirectInputHandle {
+    io: DirectInputIo,
+    user_input_seq: Arc<AtomicU64>,
+    detection_content_seq: Arc<AtomicU64>,
+    alive: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for DirectInputHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectInputHandle")
+            .field("alive", &self.is_alive())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DirectInputHandle {
+    pub(crate) fn same_runtime(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.alive, &other.alive)
+    }
+
+    pub(crate) fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn detection_content_seq(&self) -> u64 {
+        self.detection_content_seq.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn try_send_bytes(
+        &self,
+        bytes: Bytes,
+    ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        if !self.is_alive() {
+            return Err(mpsc::error::TrySendError::Closed(bytes));
+        }
+        let result = match &self.io {
+            DirectInputIo::Actor(actor) => actor.try_write_user_input(bytes),
+            #[cfg(test)]
+            DirectInputIo::TestChannel(sender) => sender.try_send(bytes),
+        };
+        if result.is_ok() {
+            self.user_input_seq.fetch_add(1, Ordering::AcqRel);
+        }
+        result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_from_channel(sender: mpsc::Sender<Bytes>, alive: Arc<AtomicBool>) -> Self {
+        Self::test_from_channel_with_content_seq(sender, alive, Arc::new(AtomicU64::new(0)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_from_channel_with_content_seq(
+        sender: mpsc::Sender<Bytes>,
+        alive: Arc<AtomicBool>,
+        detection_content_seq: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            io: DirectInputIo::TestChannel(sender),
+            user_input_seq: Arc::new(AtomicU64::new(0)),
+            detection_content_seq,
+            alive,
+        }
+    }
 }
 
 enum PaneRuntimeIo {
@@ -1903,6 +1983,7 @@ pub enum WheelRouting {
 
 impl Drop for PaneRuntime {
     fn drop(&mut self) {
+        self.input_alive.store(false, Ordering::Release);
         // Tell any attached `pane.stream` viewers the runtime is gone so they
         // emit `exited` and close, rather than blocking until an idle timeout.
         self.terminal.mark_output_ring_closed();
@@ -2401,7 +2482,7 @@ fn usable_reported_cwd(cwd: std::path::PathBuf) -> Option<std::path::PathBuf> {
     (cwd.is_absolute() && cwd.is_dir()).then_some(cwd)
 }
 
-fn publish_terminal_bells(pane_id: PaneId, count: u16, events: &mpsc::Sender<AppEvent>) {
+fn publish_terminal_bells(pane_id: PaneId, count: u16, events: &crate::events::AppEventSender) {
     if count == 0 {
         return;
     }
@@ -2419,7 +2500,7 @@ fn publish_reported_cwd(
     pane_id: PaneId,
     cwd: std::path::PathBuf,
     reported_cwd: &Arc<Mutex<Option<std::path::PathBuf>>>,
-    events: &mpsc::Sender<AppEvent>,
+    events: &crate::events::AppEventSender,
 ) {
     let Some(cwd) = usable_reported_cwd(cwd) else {
         return;
@@ -2557,7 +2638,7 @@ impl PaneRuntime {
         host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
         shell_config: PaneShellConfig<'_>,
         launch_env: &PaneLaunchEnv,
-        events: mpsc::Sender<AppEvent>,
+        events: crate::events::AppEventSender,
         render_notify: Arc<Notify>,
         render_dirty: Arc<RenderSignal>,
     ) -> std::io::Result<Self> {
@@ -2591,7 +2672,7 @@ impl PaneRuntime {
         shell_config: PaneShellConfig<'_>,
         launch_env: &PaneLaunchEnv,
         initial_history_ansi: Option<&str>,
-        events: mpsc::Sender<AppEvent>,
+        events: crate::events::AppEventSender,
         render_notify: Arc<Notify>,
         render_dirty: Arc<RenderSignal>,
     ) -> std::io::Result<Self> {
@@ -2636,7 +2717,7 @@ impl PaneRuntime {
         scrollback_limit_bytes: usize,
         host_terminal_theme: crate::terminal_theme::TerminalTheme,
         host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
-        events: mpsc::Sender<AppEvent>,
+        events: crate::events::AppEventSender,
         render_notify: Arc<Notify>,
         render_dirty: Arc<RenderSignal>,
     ) -> std::io::Result<Self> {
@@ -2679,7 +2760,7 @@ impl PaneRuntime {
         scrollback_limit_bytes: usize,
         host_terminal_theme: crate::terminal_theme::TerminalTheme,
         host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
-        events: mpsc::Sender<AppEvent>,
+        events: crate::events::AppEventSender,
         render_notify: Arc<Notify>,
         render_dirty: Arc<RenderSignal>,
     ) -> std::io::Result<Self> {
@@ -2724,7 +2805,7 @@ impl PaneRuntime {
         scrollback_limit_bytes: usize,
         host_terminal_theme: crate::terminal_theme::TerminalTheme,
         host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
-        events: mpsc::Sender<AppEvent>,
+        events: crate::events::AppEventSender,
         render_notify: Arc<Notify>,
         render_dirty: Arc<RenderSignal>,
     ) -> std::io::Result<Self> {
@@ -2905,7 +2986,8 @@ impl PaneRuntime {
             preserve_processes_on_drop: true,
             compression,
             epoch,
-            user_input_seq: AtomicU64::new(0),
+            user_input_seq: Arc::new(AtomicU64::new(0)),
+            input_alive: Arc::new(AtomicBool::new(true)),
             detect_handle: Some(detect_handle),
         })
     }
@@ -2919,7 +3001,7 @@ impl PaneRuntime {
         scrollback_limit_bytes: usize,
         host_terminal_theme: crate::terminal_theme::TerminalTheme,
         host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
-        events: mpsc::Sender<AppEvent>,
+        events: crate::events::AppEventSender,
         render_notify: Arc<Notify>,
         render_dirty: Arc<RenderSignal>,
         mut cmd: CommandBuilder,
@@ -3588,7 +3670,8 @@ impl PaneRuntime {
             preserve_processes_on_drop: false,
             compression,
             epoch,
-            user_input_seq: AtomicU64::new(0),
+            user_input_seq: Arc::new(AtomicU64::new(0)),
+            input_alive: Arc::new(AtomicBool::new(true)),
             detect_handle,
         })
     }
@@ -4045,6 +4128,24 @@ impl PaneRuntime {
         self.io.try_send_bytes(bytes)
     }
 
+    pub(crate) fn direct_input_handle(&self) -> DirectInputHandle {
+        let io = match &self.io {
+            PaneRuntimeIo::Actor(actor) => DirectInputIo::Actor(actor.clone()),
+            #[cfg(test)]
+            PaneRuntimeIo::TestChannel { sender, .. } => DirectInputIo::TestChannel(sender.clone()),
+        };
+        DirectInputHandle {
+            io,
+            user_input_seq: Arc::clone(&self.user_input_seq),
+            detection_content_seq: Arc::clone(&self.detection_content_seq),
+            alive: Arc::clone(&self.input_alive),
+        }
+    }
+
+    pub(crate) fn matches_direct_input_handle(&self, handle: &DirectInputHandle) -> bool {
+        Arc::ptr_eq(&self.input_alive, &handle.alive)
+    }
+
     /// How many user or API writes reached this runtime's PTY input so far.
     pub(crate) fn user_input_seq(&self) -> u64 {
         self.user_input_seq.load(Ordering::Acquire)
@@ -4298,11 +4399,11 @@ impl PaneRuntime {
     }
 
     #[cfg(unix)]
-    pub(crate) fn test_start_basic_detection(&mut self) -> mpsc::Receiver<AppEvent> {
+    pub(crate) fn test_start_basic_detection(&mut self) -> crate::events::AppEventReceiver {
         if let Some(handle) = self.detect_handle.take() {
             handle.abort();
         }
-        let (events, receiver) = mpsc::channel(8);
+        let (events, receiver) = crate::events::app_event_channel(8);
         let (handle, reset, release) = spawn_basic_detection_task(
             self.pane_id,
             self.epoch,
@@ -4466,7 +4567,8 @@ impl PaneRuntime {
                 preserve_processes_on_drop: true,
                 compression,
                 epoch: next_pane_epoch(),
-                user_input_seq: AtomicU64::new(0),
+                user_input_seq: Arc::new(AtomicU64::new(0)),
+                input_alive: Arc::new(AtomicBool::new(true)),
                 detect_handle: Some(tokio::spawn(async {}).abort_handle()),
             },
             rx,
@@ -4570,7 +4672,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn unidentified_text_cache_resets_in_spawned_runtime_without_output() {
-        let (events, _event_rx) = mpsc::channel(8);
+        let (events, _event_rx) = crate::events::app_event_channel(8);
         let runtime = PaneRuntime::spawn_shell_command(
             PaneId::from_raw(42),
             4,
@@ -5000,7 +5102,7 @@ mod tests {
         std::fs::create_dir(&cwd).expect("create reported cwd");
 
         let (runtime, _rx) = PaneRuntime::test_with_channel(80, 24);
-        let (events, _event_rx) = mpsc::channel(1);
+        let (events, _event_rx) = crate::events::app_event_channel(1);
         publish_reported_cwd(runtime.pane_id, cwd.clone(), &runtime.reported_cwd, &events);
         assert_eq!(
             runtime.reported_cwd.lock().unwrap().as_ref(),
@@ -5982,7 +6084,8 @@ mod tests {
             preserve_processes_on_drop: true,
             compression,
             epoch: next_pane_epoch(),
-            user_input_seq: AtomicU64::new(0),
+            user_input_seq: Arc::new(AtomicU64::new(0)),
+            input_alive: Arc::new(AtomicBool::new(true)),
             detect_handle: Some(tokio::spawn(async {}).abort_handle()),
         };
 
@@ -6024,7 +6127,8 @@ mod tests {
             preserve_processes_on_drop: true,
             compression,
             epoch: next_pane_epoch(),
-            user_input_seq: AtomicU64::new(0),
+            user_input_seq: Arc::new(AtomicU64::new(0)),
+            input_alive: Arc::new(AtomicBool::new(true)),
             detect_handle: Some(tokio::spawn(async {}).abort_handle()),
         };
 
@@ -7150,7 +7254,7 @@ mod tests {
         ));
         std::fs::create_dir(&output_dir).unwrap();
         let output_path = output_dir.join("out.txt");
-        let (events, _event_rx) = mpsc::channel(8);
+        let (events, _event_rx) = crate::events::app_event_channel(8);
         // The cwd keeps the temp path out of the shell command line.
         let runtime = PaneRuntime::spawn_shell_command(
             PaneId::from_raw(42),
@@ -7191,7 +7295,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn spawned_pty_reader_aggregates_terminal_bells() {
-        let (events, mut event_rx) = mpsc::channel(8);
+        let (events, mut event_rx) = crate::events::app_event_channel(8);
         let pane_id = PaneId::from_raw(42);
         let runtime = PaneRuntime::spawn_shell_command(
             pane_id,
@@ -7230,7 +7334,7 @@ mod tests {
 
     #[tokio::test]
     async fn state_changed_event_waits_for_queue_space_instead_of_dropping() {
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, mut rx) = crate::events::app_event_channel(1);
         let pane_id = PaneId::from_raw(42);
 
         tx.try_send(AppEvent::UpdateReady {
@@ -7294,7 +7398,7 @@ mod tests {
 
     #[tokio::test]
     async fn codex_prompt_observation_revokes_on_working_or_skipped_screen() {
-        let (tx, mut rx) = mpsc::channel(4);
+        let (tx, mut rx) = crate::events::app_event_channel(4);
         let pane_id = PaneId::from_raw(42);
         let detection = crate::detect::AgentDetection {
             state: AgentState::Unknown,

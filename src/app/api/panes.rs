@@ -124,13 +124,13 @@ impl App {
                 .record_pane_focus_change(previous_focus, ws_idx, new_pane.pane_id);
             self.state.mode = crate::app::Mode::Terminal;
         }
-        self.terminal_runtimes
-            .insert(new_pane.terminal.id.clone(), new_pane.runtime);
+        let new_terminal_id = new_pane.terminal.id.clone();
         self.state
             .remove_alias_shadowed_by_new_pane(new_pane.pane_id);
         self.state
             .terminals
-            .insert(new_pane.terminal.id.clone(), new_pane.terminal);
+            .insert(new_terminal_id.clone(), new_pane.terminal);
+        self.insert_terminal_runtime(new_terminal_id, new_pane.runtime);
         self.schedule_session_save();
         let pane = self.pane_info(ws_idx, new_pane.pane_id).unwrap();
         self.emit_event(EventEnvelope {
@@ -1190,10 +1190,27 @@ impl App {
         let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };
-        if self.lookup_runtime_sender(ws_idx, pane_id).is_none() {
+        let Some(_runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
             return pane_not_found(id, &params.pane_id);
+        };
+        let Some(canonical_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
+            return pane_not_found(id, &params.pane_id);
+        };
+        if let Some(terminal_id) = self.state.terminal_id_for_pane(ws_idx, pane_id) {
+            if let Some(target) = self.sync_direct_input_routes_for_terminal(&terminal_id) {
+                if let (Some(registry), Some(attachment_id)) =
+                    (self.direct_input.as_ref(), params.stream_attachment_id)
+                {
+                    registry.register_attachment(attachment_id, target);
+                }
+            }
         }
-        encode_success(id, ResponseResult::Ok {})
+        encode_success(
+            id,
+            ResponseResult::PaneInputStreamOpened {
+                pane_id: canonical_pane_id,
+            },
+        )
     }
 
     pub(super) fn handle_pane_swap(&mut self, id: String, params: PaneSwapParams) -> String {
@@ -1708,6 +1725,7 @@ impl App {
         };
 
         self.state.remove_alias_shadowed_by_new_pane(moved_pane_id);
+        self.sync_direct_input_routes_for_terminal(&source_terminal_id);
         self.state.mark_session_dirty();
         self.schedule_session_save();
         let Some(pane) = self.pane_info(target_ws_idx, moved_pane_id) else {
@@ -1796,6 +1814,7 @@ impl App {
         context: PaneMoveRecoveryContext,
         moved: crate::workspace::MovedPane,
     ) {
+        let terminal_id = moved.pane_state.attached_terminal_id.clone();
         if let Some(ws_idx) = self.parse_workspace_id(&context.previous_workspace_id) {
             self.state.workspaces[ws_idx].create_tab_from_existing_pane(
                 moved,
@@ -1827,6 +1846,7 @@ impl App {
             }
             self.state.workspaces.insert(insert_idx, workspace);
         }
+        self.sync_direct_input_routes_for_terminal(&terminal_id);
         self.state.mark_session_dirty();
         self.schedule_session_save();
     }

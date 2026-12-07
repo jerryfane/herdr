@@ -261,13 +261,14 @@ fn open(
     request: Value,
 ) -> (BufReader<UnixStream>, JoinHandle<()>) {
     let (mut client, server) = UnixStream::pair().unwrap();
-    let (api_tx, event_hub, running) = (
-        harness.api_tx.clone(),
-        harness.event_hub.clone(),
-        Arc::clone(&harness.running),
-    );
+    let context = remote_gate::ServerContext {
+        api_tx: harness.api_tx.clone(),
+        event_hub: harness.event_hub.clone(),
+        running: Arc::clone(&harness.running),
+        direct_input: crate::api::input_registry::DirectInputRegistry::new(),
+    };
     let handle = std::thread::spawn(move || {
-        let _ = serve_owner_with(&api_tx, &event_hub, &running, owner, server);
+        let _ = serve_owner_with(&context, owner, server);
     });
     writeln!(client, "{request}").unwrap();
     client
@@ -1105,4 +1106,115 @@ fn ping_advertises_the_menu_flags_the_scope_allows_and_the_host_has() {
         "{terminal}"
     );
     crate::api::set_topics_switch_configured(false);
+}
+
+#[test]
+fn owner_send_text_rejects_backpressured_write_when_grant_revoked_or_narrowed() {
+    for narrow_only in [false, true] {
+        let harness = start(if narrow_only {
+            "owner-send-text-bp-narrow"
+        } else {
+            "owner-send-text-bp-revoke"
+        });
+        let pane_id = harness.pane_ids[0].clone();
+        let (pty_tx, mut pty_rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(1);
+        pty_tx
+            .try_send(bytes::Bytes::from_static(b"prefill"))
+            .unwrap();
+        let alive = Arc::new(AtomicBool::new(true));
+        let (event_tx, _event_rx) = crate::events::app_event_channel(4);
+        let meta_queue = crate::api::input_registry::DirectInputMetaQueue::new();
+        let direct_input = crate::api::input_registry::DirectInputRegistry::new();
+        let direct_target = crate::api::input_registry::DirectInputTarget::new(
+            crate::terminal::TerminalId::from_persisted("t_owner_bp".into()),
+            crate::pane::DirectInputHandle::test_from_channel(pty_tx, Arc::clone(&alive)),
+            event_tx,
+            meta_queue,
+        );
+        direct_input.register_pane(pane_id.clone(), Arc::clone(&direct_target));
+
+        let principal = owner(&harness, OwnerScope::Terminal);
+        let grant_id = principal.grant_id.clone();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (api_tx, event_hub, running) = (
+            harness.api_tx.clone(),
+            harness.event_hub.clone(),
+            Arc::clone(&harness.running),
+        );
+        let server_direct = Arc::clone(&direct_input);
+        let handle = std::thread::spawn(move || {
+            let stream = ApiStream::Local(crate::ipc::LocalStream::from(
+                interprocess::os::unix::uds_local_socket::Stream::from(server),
+            ));
+            let _ = crate::api::server::handle_principal_connection_with_input(
+                stream,
+                &api_tx,
+                &event_hub,
+                &running,
+                None,
+                None,
+                ConnectionPrincipal::OwnerBrowser(principal),
+                &HashMap::new(),
+                None,
+                Some(&server_direct),
+            );
+        });
+
+        let req = json!({
+            "id": "st_bp",
+            "method": "pane.send_text",
+            "params": {"pane_id": pane_id, "text": "secret"}
+        });
+        writeln!(client, "{req}").unwrap();
+        client.flush().unwrap();
+
+        // Synchronize deterministically on the first backpressure retry attempt
+        // (proving initial admission passed, the guard ran, and try_send_bytes hit Full).
+        assert!(
+            direct_target.wait_for_backpressure_attempt(1, Duration::from_secs(5)),
+            "narrow_only={narrow_only}: pane.send_text never entered backpressure retry"
+        );
+
+        if narrow_only {
+            renew_in(
+                &harness.dir.0,
+                &grant_id,
+                3600,
+                Some(OwnerScope::Chat),
+                now_ms(),
+            )
+            .unwrap();
+        } else {
+            remove_in(&harness.dir.0, RemoveTarget::Grant(&grant_id), now_ms()).unwrap();
+        }
+
+        // Wait for the server to reject on the next guard recheck while the PTY
+        // slot is still held, then confirm only the prefilled item was ever queued.
+        let mut reader = BufReader::new(client);
+        let reply = read_reply(&mut reader).unwrap();
+        let expected_code = if narrow_only {
+            "owner_forbidden"
+        } else {
+            "owner_not_granted"
+        };
+        assert_eq!(
+            code(&reply),
+            expected_code,
+            "narrow_only={narrow_only}: {reply}"
+        );
+        assert_eq!(
+            pty_rx.try_recv().unwrap(),
+            bytes::Bytes::from_static(b"prefill")
+        );
+        assert!(
+            pty_rx.try_recv().is_err(),
+            "narrow_only={narrow_only}: revoked/narrowed pane.send_text must never enqueue"
+        );
+
+        hang_up_after_reply(reader.get_ref());
+        handle.join().unwrap();
+    }
 }

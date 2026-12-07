@@ -451,6 +451,8 @@ impl HeadlessServer {
 
         self.app
             .set_federation_manager(api_server.federation_manager());
+        self.app
+            .set_direct_input_registry(api_server.direct_input_registry());
         self.api_server = Some(api_server);
         self.client_listener = listener;
         self.client_socket_path = client_path;

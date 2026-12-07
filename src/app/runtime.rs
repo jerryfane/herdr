@@ -31,6 +31,9 @@ impl App {
         // The agent process goes with its terminal, and its control socket too.
         #[cfg(unix)]
         self.agent_controls.remove(terminal_id.as_str());
+        if let Some(registry) = self.direct_input.as_ref() {
+            registry.unregister_terminal(&terminal_id);
+        }
         if let Some(runtime) = self.terminal_runtimes.remove(&terminal_id) {
             if let Some(pane_id) = self.state.workspaces.iter().find_map(|workspace| {
                 workspace.tabs.iter().find_map(|tab| {
@@ -377,12 +380,13 @@ impl App {
         let mut had_event = false;
         let mut changed = false;
         for _ in 0..limit {
-            let Ok(ev) = self.event_rx.try_recv() else {
+            let Ok(ev) = self.event_rx.try_recv_sequenced() else {
                 break;
             };
             had_event = true;
-            changed |= self.handle_internal_event_with_render_impact(ev);
+            changed |= self.handle_sequenced_internal_event_with_render_impact(ev);
         }
+        self.flush_pending_direct_input_meta();
         (had_event, changed)
     }
 }

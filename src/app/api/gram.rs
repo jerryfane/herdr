@@ -42,7 +42,9 @@
 //! capability-bound identity that would make it a real boundary is the
 //! durable-identity follow-up (issue #49).
 
+use std::collections::VecDeque;
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use base64::Engine as _;
 
@@ -60,6 +62,219 @@ use crate::persist::gram::{
     new_id, GramDirection as StoredDirection, GramFile, GramItem, MAX_LABEL_BYTES, MAX_MIME_BYTES,
     MAX_TEXT_BYTES,
 };
+
+/// Bounds concurrent full-attachment `gram.get_file` materializations so
+/// simultaneous large downloads (up to 100 MiB each) do not spike memory
+/// while still keeping disk/base64 work off the single-threaded app loop.
+const MAX_CONCURRENT_FULL_GRAM_DOWNLOADS: usize = 4;
+const MAX_QUEUED_FULL_GRAM_DOWNLOADS: usize = 64;
+
+/// Bounds concurrent thumbnail reader threads so a held `.gram.lock` cannot
+/// accumulate unbounded OS threads before requests reach
+/// `gram_thumbnail::RENDERER` admission.
+const MAX_CONCURRENT_GRAM_THUMBNAILS: usize = 4;
+const MAX_QUEUED_GRAM_THUMBNAILS: usize = crate::gram_thumbnail::MAX_WAITING;
+
+struct FullDownloadJob {
+    id: String,
+    reply: Sender<String>,
+    work: Box<dyn FnOnce() -> String + Send + 'static>,
+}
+
+struct FullDownloadPoolState {
+    active_workers: usize,
+    queue: VecDeque<FullDownloadJob>,
+}
+
+struct FullDownloadPool {
+    thread_name: &'static str,
+    max_workers: usize,
+    max_queued: usize,
+    spawn_fn: fn(&Arc<Self>) -> std::io::Result<()>,
+    state: Mutex<FullDownloadPoolState>,
+}
+
+#[derive(Debug)]
+enum FullDownloadSubmitError {
+    Busy,
+    Spawn(std::io::Error),
+}
+
+fn fail_stranded_download_jobs(jobs: VecDeque<FullDownloadJob>, err: &std::io::Error) {
+    for job in jobs {
+        let _ = job.reply.send(encode_error(
+            job.id,
+            "gram_file_error",
+            format!("could not start the file reader: {err}"),
+        ));
+    }
+}
+
+struct FullDownloadWorkerGuard {
+    pool: Arc<FullDownloadPool>,
+    finished_normally: bool,
+}
+
+impl Drop for FullDownloadWorkerGuard {
+    fn drop(&mut self) {
+        if self.finished_normally {
+            return;
+        }
+        let should_spawn = {
+            let mut state = self
+                .pool
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.active_workers = state.active_workers.saturating_sub(1);
+            if !state.queue.is_empty() && state.active_workers < self.pool.max_workers {
+                state.active_workers += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if should_spawn {
+            if let Err(err) = (self.pool.spawn_fn)(&self.pool) {
+                let stranded = {
+                    let mut state = self
+                        .pool
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    state.active_workers = state.active_workers.saturating_sub(1);
+                    if state.active_workers == 0 {
+                        std::mem::take(&mut state.queue)
+                    } else {
+                        VecDeque::new()
+                    }
+                };
+                fail_stranded_download_jobs(stranded, &err);
+            }
+        }
+    }
+}
+
+impl FullDownloadPool {
+    fn new(thread_name: &'static str, max_workers: usize, max_queued: usize) -> Arc<Self> {
+        Self::with_spawner(
+            thread_name,
+            max_workers,
+            max_queued,
+            Self::spawn_worker_thread,
+        )
+    }
+
+    fn with_spawner(
+        thread_name: &'static str,
+        max_workers: usize,
+        max_queued: usize,
+        spawn_fn: fn(&Arc<Self>) -> std::io::Result<()>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            thread_name,
+            max_workers: max_workers.max(1),
+            max_queued: max_queued.max(1),
+            spawn_fn,
+            state: Mutex::new(FullDownloadPoolState {
+                active_workers: 0,
+                queue: VecDeque::new(),
+            }),
+        })
+    }
+
+    #[cfg(test)]
+    fn stats_for_test(&self) -> (usize, usize) {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        (state.active_workers, state.queue.len())
+    }
+
+    fn submit(self: &Arc<Self>, job: FullDownloadJob) -> Result<(), FullDownloadSubmitError> {
+        let should_spawn = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.queue.len() >= self.max_queued {
+                return Err(FullDownloadSubmitError::Busy);
+            }
+            state.queue.push_back(job);
+            if state.active_workers < self.max_workers {
+                state.active_workers += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if should_spawn {
+            if let Err(err) = (self.spawn_fn)(self) {
+                let (no_workers_left, stranded) = {
+                    let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    state.active_workers = state.active_workers.saturating_sub(1);
+                    if state.active_workers == 0 {
+                        let _ = state.queue.pop_back();
+                        (true, std::mem::take(&mut state.queue))
+                    } else {
+                        (false, VecDeque::new())
+                    }
+                };
+                fail_stranded_download_jobs(stranded, &err);
+                if no_workers_left {
+                    return Err(FullDownloadSubmitError::Spawn(err));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn spawn_worker_thread(self: &Arc<Self>) -> std::io::Result<()> {
+        let pool = Arc::clone(self);
+        crate::thread_spawn::spawn_named(self.thread_name, move || {
+            let mut guard = FullDownloadWorkerGuard {
+                pool: Arc::clone(&pool),
+                finished_normally: false,
+            };
+            loop {
+                let next_job = {
+                    let mut state = pool.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(job) = state.queue.pop_front() {
+                        Some(job)
+                    } else {
+                        state.active_workers = state.active_workers.saturating_sub(1);
+                        guard.finished_normally = true;
+                        None
+                    }
+                };
+                let Some(job) = next_job else {
+                    break;
+                };
+                let FullDownloadJob { id, reply, work } = job;
+                let response = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+                    Ok(response) => response,
+                    Err(_) => {
+                        tracing::warn!(request_id = %id, "gram full download worker job panicked");
+                        encode_error(id, "gram_file_error", "file reader failed unexpectedly")
+                    }
+                };
+                let _ = reply.send(response);
+            }
+        })
+        .map(|_| ())
+    }
+}
+
+static FULL_GRAM_DOWNLOAD_POOL: LazyLock<Arc<FullDownloadPool>> = LazyLock::new(|| {
+    FullDownloadPool::new(
+        "herdr-gram-file",
+        MAX_CONCURRENT_FULL_GRAM_DOWNLOADS,
+        MAX_QUEUED_FULL_GRAM_DOWNLOADS,
+    )
+});
+
+static GRAM_THUMBNAIL_POOL: LazyLock<Arc<FullDownloadPool>> = LazyLock::new(|| {
+    FullDownloadPool::new(
+        "herdr-gram-thumbnail",
+        MAX_CONCURRENT_GRAM_THUMBNAILS,
+        MAX_QUEUED_GRAM_THUMBNAILS,
+    )
+});
 
 /// Ceiling on a `gram.list` page. A page is meant to be one screenful plus the
 /// scroll ahead of it; 500 is far past that and still an order of magnitude under
@@ -885,34 +1100,19 @@ impl App {
     }
 
     pub(super) fn handle_gram_get_file(&mut self, id: String, params: GramGetFileParams) -> String {
-        let (message_id, file) = match self.gram_file_for_download(&params) {
-            Ok(found) => found,
+        let identity = match self.gram_download_caller_identity(&params) {
+            Ok(identity) => identity,
             Err(error) => return encode_error_body(id, error),
         };
-        if let Some(thumbnail) = params.thumbnail {
-            return gram_thumbnail_response(id, message_id, file, thumbnail.max_px);
-        }
-        match crate::persist::gram_files::read_message_file(&message_id, &file.name) {
-            Ok(bytes) => {
-                let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                encode_success(
-                    id,
-                    ResponseResult::GramFileContent {
-                        name: file.name,
-                        mime: file.mime,
-                        size: file.size,
-                        data_base64,
-                    },
-                )
-            }
-            Err(err) => encode_error(id, "gram_file_error", format!("failed to read file: {err}")),
-        }
+        gram_file_response(id, &params, identity.as_deref())
     }
 
-    /// Answers `gram.get_file` with `thumbnail` through `respond_to`: the
-    /// caller is checked here, the image decoded on a worker thread. Returns
-    /// false for any other request.
-    pub(crate) fn handle_deferred_gram_thumbnail_request(
+    /// Answers `gram.get_file` (both full attachments and thumbnails) through
+    /// `respond_to`: `no_session` and `caller_pane_id` are resolved here, while
+    /// `gram::load()`, disk read, base64 encoding, and thumbnail rendering run
+    /// on a worker thread so the main loop never stalls on disk or `.gram.lock`.
+    /// Returns false for any other request.
+    pub(crate) fn handle_deferred_gram_file_request(
         &self,
         request: Request,
         respond_to: Sender<String>,
@@ -920,45 +1120,59 @@ impl App {
         let Method::GramGetFile(params) = request.method else {
             return false;
         };
-        let Some(thumbnail) = params.thumbnail else {
-            return false;
-        };
         let id = request.id;
-        let (message_id, file) = match self.gram_file_for_download(&params) {
-            Ok(found) => found,
+        let identity = match self.gram_download_caller_identity(&params) {
+            Ok(identity) => identity,
             Err(error) => {
                 let _ = respond_to.send(encode_error_body(id, error));
                 return true;
             }
         };
+        let (pool, busy_code, busy_message, reader_label) = if params.thumbnail.is_some() {
+            (
+                &*GRAM_THUMBNAIL_POOL,
+                "busy",
+                "too many thumbnail requests in progress; retry shortly",
+                "gram thumbnail reader",
+            )
+        } else {
+            (
+                &*FULL_GRAM_DOWNLOAD_POOL,
+                "gram_file_busy",
+                "too many full gram attachment downloads in progress; retry shortly",
+                "gram file reader",
+            )
+        };
         let reply = respond_to.clone();
         let reply_id = id.clone();
-        let spawned = crate::thread_spawn::spawn_named("herdr-gram-thumbnail", move || {
-            let _ = reply.send(gram_thumbnail_response(
-                reply_id,
-                message_id,
-                file,
-                thumbnail.max_px,
-            ));
-        });
-        if let Err(err) = spawned {
-            tracing::warn!(err = %err, "failed to spawn gram thumbnail renderer");
-            let _ = respond_to.send(encode_error(
-                id,
-                "gram_file_error",
-                format!("could not start the thumbnail renderer: {err}"),
-            ));
+        let work_id = reply_id.clone();
+        match pool.submit(FullDownloadJob {
+            id: reply_id,
+            reply,
+            work: Box::new(move || gram_file_response(work_id, &params, identity.as_deref())),
+        }) {
+            Ok(()) => {}
+            Err(FullDownloadSubmitError::Busy) => {
+                let _ = respond_to.send(encode_error(id, busy_code, busy_message));
+            }
+            Err(FullDownloadSubmitError::Spawn(err)) => {
+                tracing::warn!(err = %err, reader = reader_label, "failed to spawn gram reader");
+                let _ = respond_to.send(encode_error(
+                    id,
+                    "gram_file_error",
+                    format!("could not start the file reader: {err}"),
+                ));
+            }
         }
         true
     }
 
-    /// The message id and attachment `gram.get_file` reads, once the caller
-    /// may: the owner (no caller pane) may download any file; an agent may
-    /// download only a file on a message it can see.
-    fn gram_file_for_download(
+    /// Resolve `no_session` and `caller_pane_id` on the app thread before
+    /// handing the disk/base64/thumbnail work to a worker thread.
+    fn gram_download_caller_identity(
         &self,
         params: &GramGetFileParams,
-    ) -> Result<(String, GramFile), ErrorBody> {
+    ) -> Result<Option<String>, ErrorBody> {
         let error = |code: &str, message: &str| ErrorBody {
             code: code.into(),
             message: message.into(),
@@ -966,32 +1180,15 @@ impl App {
         if self.no_session {
             return Err(error("gram_unavailable", GRAM_UNAVAILABLE));
         }
-        let identity = match params.caller_pane_id.as_deref() {
-            Some(pane) => Some(self.caller_identity(pane).ok_or_else(|| {
+        match params.caller_pane_id.as_deref() {
+            Some(pane) => Ok(Some(self.caller_identity(pane).ok_or_else(|| {
                 error(
                     "unknown_caller",
                     "caller_pane_id is not a known pane; omit it to read as the owner",
                 )
-            })?),
-            None => None,
-        };
-        let item = crate::persist::gram::load()
-            .into_iter()
-            .find(|item| item.id == params.id)
-            .ok_or_else(|| error("not_found", "no gram message with that id"))?;
-        if identity
-            .as_deref()
-            .is_some_and(|identity| !agent_can_see(&item, identity))
-        {
-            return Err(error(
-                "forbidden",
-                "you can only download a file on a message you can see",
-            ));
+            })?)),
+            None => Ok(None),
         }
-        let file = item
-            .file
-            .ok_or_else(|| error("no_file", "that message has no attached file"))?;
-        Ok((item.id, file))
     }
     pub(super) fn handle_gram_get_file_chunk(
         &mut self,
@@ -1399,6 +1596,46 @@ fn gram_unavailable(id: String) -> String {
 }
 
 const GRAM_UNAVAILABLE: &str = "gram requires the shared herdr server";
+
+/// The reply to `gram.get_file` (full attachment or thumbnail). Loads the gram
+/// store, checks agent visibility, and reads/encodes the attachment off the app
+/// thread.
+fn gram_file_response(id: String, params: &GramGetFileParams, identity: Option<&str>) -> String {
+    let Some(item) = crate::persist::gram::load()
+        .into_iter()
+        .find(|item| item.id == params.id)
+    else {
+        return encode_error(id, "not_found", "no gram message with that id");
+    };
+    if identity.is_some_and(|identity| !agent_can_see(&item, identity)) {
+        return encode_error(
+            id,
+            "forbidden",
+            "you can only download a file on a message you can see",
+        );
+    }
+    let Some(file) = item.file else {
+        return encode_error(id, "no_file", "that message has no attached file");
+    };
+    if let Some(thumbnail) = params.thumbnail {
+        return gram_thumbnail_response(id, item.id, file, thumbnail.max_px);
+    }
+    match crate::persist::gram_files::read_message_file(&item.id, &file.name) {
+        Ok(bytes) => {
+            let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            encode_success(
+                id,
+                ResponseResult::GramFileContent {
+                    name: file.name,
+                    mime: file.mime,
+                    size: file.size,
+                    data_base64,
+                },
+            )
+        }
+        Err(err) => encode_error(id, "gram_file_error", format!("failed to read file: {err}")),
+    }
+}
 
 /// The reply to `gram.get_file {thumbnail}` for the attachment `file` of
 /// `message_id`. Decodes the image on a miss, so it runs off the app thread
@@ -2308,6 +2545,218 @@ mod tests {
             list_digest("store-1", &messages),
             list_digest("store-1", &messages)
         );
+    }
+
+    #[test]
+    fn deferred_gram_get_file_answers_full_attachment_on_worker_thread() {
+        with_gram_dirs("deferred-full-file", |app| {
+            let payload = b"full gram attachment payload for worker thread";
+            let (message_id, _file) = post_image(app, "up-full", payload);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let handled = app.handle_deferred_gram_file_request(
+                Request {
+                    id: "gf-1".into(),
+                    method: Method::GramGetFile(GramGetFileParams {
+                        id: message_id,
+                        caller_pane_id: None,
+                        thumbnail: None,
+                    }),
+                },
+                tx,
+            );
+            assert!(
+                handled,
+                "full gram.get_file (thumbnail: None) must be deferred to a worker thread"
+            );
+            let raw = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(parsed["result"]["type"], "gram_file_content", "{parsed}");
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(parsed["result"]["data_base64"].as_str().unwrap())
+                .unwrap();
+            assert_eq!(decoded, payload);
+        });
+    }
+
+    #[test]
+    fn full_gram_download_pool_bounds_concurrency_off_calling_thread() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let pool = FullDownloadPool::new("herdr-gram-file-test", 2, 4);
+        let caller_tid = std::thread::current().id();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+
+        let submit_job = |idx: usize| {
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            let done_tx = done_tx.clone();
+            let started_tx = started_tx.clone();
+            let release_rx = Arc::clone(&release_rx);
+            let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
+            pool.submit(FullDownloadJob {
+                id: format!("job-{idx}"),
+                reply: reply_tx,
+                work: Box::new(move || {
+                    assert_ne!(
+                        std::thread::current().id(),
+                        caller_tid,
+                        "download must run off the app thread"
+                    );
+                    let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
+                    peak.fetch_max(cur, Ordering::AcqRel);
+                    let _ = started_tx.send(idx);
+                    if idx < 2 {
+                        let _ = release_rx.lock().unwrap().recv();
+                    }
+                    if idx == 2 {
+                        active.fetch_sub(1, Ordering::AcqRel);
+                        panic!("simulated worker panic to verify permit release");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    active.fetch_sub(1, Ordering::AcqRel);
+                    let _ = done_tx.send(idx);
+                    String::new()
+                }),
+            })
+        };
+
+        // Start 2 workers that block holding both concurrency permits.
+        submit_job(0).unwrap();
+        submit_job(1).unwrap();
+        let _ = started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        let _ = started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+
+        // Fill all 4 queued slots while both workers remain busy.
+        for idx in 2..6 {
+            submit_job(idx).unwrap();
+        }
+
+        // Queue is now full (4 queued jobs waiting behind 2 active workers): 7th must be rejected immediately.
+        let (busy_tx, _busy_rx) = std::sync::mpsc::channel();
+        assert!(matches!(
+            pool.submit(FullDownloadJob {
+                id: "busy".into(),
+                reply: busy_tx,
+                work: Box::new(String::new),
+            }),
+            Err(FullDownloadSubmitError::Busy)
+        ));
+
+        // Release both blocked workers and confirm all 5 non-panicking jobs finish.
+        release_tx.send(()).unwrap();
+        release_tx.send(()).unwrap();
+        let mut completed = Vec::new();
+        for _ in 0..5 {
+            completed.push(
+                done_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap(),
+            );
+        }
+        completed.sort_unstable();
+        assert_eq!(completed, vec![0, 1, 3, 4, 5]);
+        assert!(
+            peak.load(Ordering::Acquire) <= 2,
+            "peak concurrent full downloads must stay bounded at 2, got {}",
+            peak.load(Ordering::Acquire)
+        );
+    }
+
+    #[test]
+    fn deferred_gram_thumbnail_bounds_reader_threads_when_gram_lock_is_held() {
+        with_gram_dirs("deferred-thumb-lock", |app| {
+            let photo = crate::gram_thumbnail::tests::jpeg_of(640, 480);
+            let (message_id, _file) = post_image(app, "up-thumb-lock", &photo);
+
+            let lock_path = crate::config::config_dir().join(".gram.lock");
+            let lock_file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .unwrap();
+            lock_file.lock().unwrap();
+
+            let make_req = |req_id: String| Request {
+                id: req_id,
+                method: Method::GramGetFile(GramGetFileParams {
+                    id: message_id.clone(),
+                    caller_pane_id: None,
+                    thumbnail: Some(crate::api::schema::GramThumbnailParams { max_px: 128 }),
+                }),
+            };
+
+            let mut admitted_rxs = Vec::new();
+            for i in 0..MAX_CONCURRENT_GRAM_THUMBNAILS {
+                let (tx, rx) = std::sync::mpsc::channel();
+                assert!(app.handle_deferred_gram_file_request(make_req(format!("w-{i}")), tx));
+                admitted_rxs.push(rx);
+            }
+
+            // Wait until all worker threads have dequeued their job and are blocked on `.gram.lock`.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                let (active, queued) = GRAM_THUMBNAIL_POOL.stats_for_test();
+                if active == MAX_CONCURRENT_GRAM_THUMBNAILS && queued == 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(
+                GRAM_THUMBNAIL_POOL.stats_for_test(),
+                (MAX_CONCURRENT_GRAM_THUMBNAILS, 0)
+            );
+
+            // Fill all queued admission slots without spawning additional reader threads.
+            for i in 0..MAX_QUEUED_GRAM_THUMBNAILS {
+                let (tx, rx) = std::sync::mpsc::channel();
+                assert!(app.handle_deferred_gram_file_request(make_req(format!("q-{i}")), tx));
+                admitted_rxs.push(rx);
+            }
+            assert_eq!(
+                GRAM_THUMBNAIL_POOL.stats_for_test(),
+                (MAX_CONCURRENT_GRAM_THUMBNAILS, MAX_QUEUED_GRAM_THUMBNAILS)
+            );
+
+            // Excess requests must reject immediately with `busy` while `.gram.lock` is still held,
+            // never spawning extra reader threads.
+            for i in 0..5 {
+                let (tx, rx) = std::sync::mpsc::channel();
+                assert!(app.handle_deferred_gram_file_request(make_req(format!("b-{i}")), tx));
+                let raw = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+                let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(
+                    parsed["error"]["code"], "busy",
+                    "excess thumbnail request must be rejected before spawning a reader thread: {parsed}"
+                );
+            }
+            assert_eq!(
+                GRAM_THUMBNAIL_POOL.stats_for_test().0,
+                MAX_CONCURRENT_GRAM_THUMBNAILS,
+                "active thumbnail reader threads must remain bounded"
+            );
+
+            // Release `.gram.lock` and verify every admitted request finishes cleanly.
+            drop(lock_file);
+            for rx in admitted_rxs {
+                let raw = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+                let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(
+                    parsed["result"]["type"], "gram_file_thumbnail",
+                    "admitted thumbnail request must succeed after lock release: {parsed}"
+                );
+            }
+        });
     }
 
     /// ...and a function of the CONTENT, so any change the client would render also
@@ -3514,5 +3963,85 @@ mod tests {
                 assert_eq!(listed["machine_label"], "Jerrys-Mac-Studio", "{answer}");
             }
         }
+    }
+
+    #[test]
+    fn full_download_pool_catches_job_panic_and_continues_draining_queue() {
+        let pool = FullDownloadPool::new("herdr-gram-file-test", 1, 4);
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        let (tx2, rx2) = std::sync::mpsc::channel();
+
+        pool.submit(FullDownloadJob {
+            id: "panic-job".into(),
+            reply: tx1,
+            work: Box::new(|| panic!("simulated gram reader panic")),
+        })
+        .unwrap();
+        pool.submit(FullDownloadJob {
+            id: "ok-job".into(),
+            reply: tx2,
+            work: Box::new(|| encode_success("ok-job".into(), ResponseResult::Ok {})),
+        })
+        .unwrap();
+
+        let err_reply: serde_json::Value = serde_json::from_str(
+            &rx1.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("panicking job must return error response instead of stranding caller"),
+        )
+        .unwrap();
+        assert_eq!(err_reply["error"]["code"], "gram_file_error");
+
+        let ok_reply: serde_json::Value = serde_json::from_str(
+            &rx2.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("worker must survive panicking job and complete queued job"),
+        )
+        .unwrap();
+        assert_eq!(ok_reply["result"]["type"], "ok");
+    }
+
+    #[test]
+    fn full_download_pool_fails_stranded_queued_jobs_when_spawn_fails_with_zero_workers() {
+        fn failing_spawn(_pool: &Arc<FullDownloadPool>) -> std::io::Result<()> {
+            Err(std::io::Error::other("simulated thread limit"))
+        }
+
+        let pool = FullDownloadPool::with_spawner("herdr-gram-file-test", 1, 2, failing_spawn);
+        let (tx_queued, rx_queued) = std::sync::mpsc::channel();
+        let (tx_new, _rx_new) = std::sync::mpsc::channel();
+
+        // Simulate a queued job remaining when worker recovery triggers with a failing spawner.
+        {
+            let mut state = pool.state.lock().unwrap();
+            state.active_workers = 1;
+            state.queue.push_back(FullDownloadJob {
+                id: "stranded-1".into(),
+                reply: tx_queued,
+                work: Box::new(|| unreachable!("should fail instead of running")),
+            });
+        }
+        drop(FullDownloadWorkerGuard {
+            pool: Arc::clone(&pool),
+            finished_normally: false,
+        });
+
+        let stranded_reply: serde_json::Value = serde_json::from_str(
+            &rx_queued
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("stranded queued job must fail immediately on spawn recovery error"),
+        )
+        .unwrap();
+        assert_eq!(stranded_reply["error"]["code"], "gram_file_error");
+        assert!(pool.state.lock().unwrap().queue.is_empty());
+
+        // Subsequent submission also surfaces Spawn error and leaves queue empty.
+        let err = pool
+            .submit(FullDownloadJob {
+                id: "new-1".into(),
+                reply: tx_new,
+                work: Box::new(|| unreachable!()),
+            })
+            .unwrap_err();
+        assert!(matches!(err, FullDownloadSubmitError::Spawn(_)));
+        assert!(pool.state.lock().unwrap().queue.is_empty());
     }
 }

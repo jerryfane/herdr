@@ -341,26 +341,25 @@ pub(crate) fn extract_db_from_open_files(
     db_candidates.into_iter().next().map(|(_, path)| path)
 }
 
-fn default_conversation_db_path(id: &str) -> Option<PathBuf> {
-    if !is_valid_conversation_id(id) {
-        return None;
-    }
+fn antigravity_app_data_dir() -> Option<PathBuf> {
     if let Ok(app_dir) = std::env::var("ANTIGRAVITY_APP_DATA_DIR") {
         let trimmed = app_dir.trim();
         if !trimmed.is_empty() {
-            return Some(
-                PathBuf::from(trimmed)
-                    .join("conversations")
-                    .join(format!("{id}.db")),
-            );
+            return Some(PathBuf::from(trimmed));
         }
     }
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)?;
+    Some(home.join(".gemini").join("antigravity-cli"))
+}
+
+fn default_conversation_db_path(id: &str) -> Option<PathBuf> {
+    if !is_valid_conversation_id(id) {
+        return None;
+    }
     Some(
-        home.join(".gemini")
-            .join("antigravity-cli")
+        antigravity_app_data_dir()?
             .join("conversations")
             .join(format!("{id}.db")),
     )
@@ -6723,5 +6722,75 @@ mod tests {
         )
         .unwrap();
         assert!(settled.origin_updates.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resolve_conversation_id_detects_rebound_descriptor_immediately() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        let unique = format!(
+            "herdr-agy-fd-rebind-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let conv_dir = root.join("conversations");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        let conv_id = "11111111-2222-3333-4444-555555555555";
+        let db_path = conv_dir.join(format!("{conv_id}.db"));
+        std::fs::write(&db_path, b"").unwrap();
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg("exec 3< /dev/null; echo READY; read line; exec 3< \"$1\"; echo OPENED; read line")
+            .arg("sh")
+            .arg(&db_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().expect("spawn sh child");
+        let child_pid = child.id();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "READY");
+
+        // 1) Initial lookup sees fd 3 bound to /dev/null (no conversation DB).
+        assert_eq!(resolve_conversation_id(Some(child_pid), None, None), None);
+
+        // 2) Child rebinds the exact same fd 3 to the pre-existing conversation DB.
+        writeln!(stdin, "open").unwrap();
+        stdin.flush().unwrap();
+        line.clear();
+        stdout.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "OPENED");
+
+        // 3) Immediate lookup must resolve without any stale negative-cache hit.
+        let resolved = resolve_conversation_id(Some(child_pid), None, None);
+
+        let _ = writeln!(stdin, "exit");
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(
+            resolved.as_deref(),
+            Some(conv_id),
+            "resolve_conversation_id must immediately pick up fd 3 rebound to a pre-existing DB"
+        );
     }
 }

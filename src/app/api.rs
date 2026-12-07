@@ -212,7 +212,7 @@ impl App {
                 self.handle_api_worktree_read_finished(*result);
                 changes_workspace
             }
-            ev @ AppEvent::TerminalBell { .. } => {
+            ev @ (AppEvent::TerminalBell { .. } | AppEvent::DirectInputMeta { .. }) => {
                 self.handle_internal_event(ev);
                 false
             }
@@ -381,6 +381,11 @@ impl App {
             &ev,
             AppEvent::TerminalBell { .. } | AppEvent::ClipboardWrite { .. }
         ) {
+            return Vec::new();
+        }
+
+        if let AppEvent::DirectInputMeta { up_to_seq } = ev {
+            self.drain_direct_input_meta_up_to(up_to_seq);
             return Vec::new();
         }
 
@@ -942,7 +947,7 @@ impl App {
             }
         };
 
-        self.terminal_runtimes.insert(terminal_id.clone(), runtime);
+        self.insert_terminal_runtime(terminal_id.clone(), runtime);
         if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
             terminal.clear_agent_runtime_identity_after_respawn();
             terminal.pending_launch_env.clear();
@@ -1516,10 +1521,111 @@ impl App {
         self.handle_api_request_after_internal_events_drained(request)
     }
 
+    /// Prepare one causally sequenced internal event for dispatch by applying
+    /// any direct-input metadata causally ordered at or before it. Returns
+    /// `None` for `DirectInputMeta` wake events (already handled), or
+    /// `Some(event)` for the caller to dispatch.
+    ///
+    /// Shared by `HeadlessServer` (which forwards client notifications) and
+    /// `App` tests so causal sequencing lives in a single production helper.
+    pub(crate) fn take_sequenced_internal_event_for_dispatch(
+        &mut self,
+        sequenced: crate::events::SequencedAppEvent,
+    ) -> Option<AppEvent> {
+        if let AppEvent::DirectInputMeta { up_to_seq } = sequenced.event {
+            let mut cutoff = up_to_seq;
+            if let Some(min_pending) = self.event_rx.min_pending_send_seq() {
+                cutoff = cutoff.min(min_pending.saturating_sub(1));
+            }
+            if let Some(min_queued) = self.event_rx.min_queued_seq() {
+                cutoff = cutoff.min(min_queued.saturating_sub(1));
+            }
+            self.drain_direct_input_meta_up_to(cutoff);
+            if cutoff < up_to_seq {
+                self.direct_input_meta_queue.notify_overflow();
+            }
+            return None;
+        }
+        self.drain_direct_input_meta_up_to(sequenced.order_seq);
+        Some(sequenced.event)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn handle_sequenced_internal_event_with_render_impact(
+        &mut self,
+        sequenced: crate::events::SequencedAppEvent,
+    ) -> bool {
+        let Some(event) = self.take_sequenced_internal_event_for_dispatch(sequenced) else {
+            return false;
+        };
+        self.handle_internal_event_with_render_impact(event)
+    }
+
+    pub(crate) fn apply_direct_input_meta(
+        &mut self,
+        meta: crate::api::input_registry::SequencedDirectInputMeta,
+    ) {
+        let terminal_id = &meta.terminal_id;
+        let Some(runtime) = self.terminal_runtimes.get(terminal_id) else {
+            return;
+        };
+        if !runtime.matches_direct_input_handle(&meta.handle) {
+            return;
+        }
+        self.record_terminal_composer_write(
+            terminal_id,
+            crate::terminal::ComposerInputSource::Api,
+            meta.composer_baseline,
+            true,
+            false,
+        );
+        if meta.wrote_input {
+            if meta.saw_mine_origin {
+                self.record_terminal_input_origin(terminal_id, crate::terminal::TurnOrigin::Mine);
+            }
+            if meta.last_origin == Some(crate::terminal::TurnOrigin::Other) {
+                self.record_terminal_input_origin(terminal_id, crate::terminal::TurnOrigin::Other);
+            }
+        }
+        if let Some(aborted_at) = meta.aborted_at {
+            if let Some(terminal) = self.state.terminals.get_mut(terminal_id) {
+                terminal.mark_turn_aborted_at(aborted_at);
+            }
+        }
+    }
+
+    /// Apply every queued direct-input metadata entry causally at or before
+    /// `up_to_seq`, leaving any later entries intact for subsequent events.
+    pub(crate) fn drain_direct_input_meta_up_to(&mut self, up_to_seq: u64) {
+        if !self.direct_input_meta_queue.has_entries() {
+            return;
+        }
+        for meta in self.direct_input_meta_queue.drain_up_to(up_to_seq) {
+            self.apply_direct_input_meta(meta);
+        }
+    }
+
+    /// Flush remaining direct-input metadata once `event_rx` is empty, bounded
+    /// by any in-flight `AppEventSender::send().await` whose `order_seq` was
+    /// already stamped before waiting on channel space.
+    pub(crate) fn flush_pending_direct_input_meta(&mut self) {
+        if !self.direct_input_meta_queue.has_entries() {
+            return;
+        }
+        let mut cutoff = crate::events::current_app_event_order_seq();
+        if let Some(min_pending) = self.event_rx.min_pending_send_seq() {
+            cutoff = cutoff.min(min_pending.saturating_sub(1));
+        }
+        if self.event_rx.is_empty() {
+            self.drain_direct_input_meta_up_to(cutoff);
+        }
+    }
+
     pub(crate) fn handle_api_request_after_internal_events_drained(
         &mut self,
         request: crate::api::schema::Request,
     ) -> String {
+        self.flush_pending_direct_input_meta();
         self.sync_pending_terminal_titles();
         use crate::api::schema::{
             ErrorBody, ErrorResponse, Method, ResponseResult, SuccessResponse,
@@ -4387,7 +4493,7 @@ mod tests {
         app.state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
         app.state.toast_config.delay_seconds = 0;
 
-        let (events, _) = tokio::sync::mpsc::channel(4);
+        let (events, _) = crate::events::app_event_channel(4);
         let runtime = crate::terminal::TerminalRuntime::spawn(
             root,
             24,
@@ -4482,7 +4588,7 @@ mod tests {
         app.state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
         app.state.toast_config.delay_seconds = 1;
 
-        let (events, _) = tokio::sync::mpsc::channel(4);
+        let (events, _) = crate::events::app_event_channel(4);
         let runtime = crate::terminal::TerminalRuntime::spawn(
             root,
             24,

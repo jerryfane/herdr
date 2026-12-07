@@ -31,6 +31,9 @@ pub(super) const FALLBACK_FAST_POLLS: u8 = 32;
 /// Read-buffer size for a length-prefixed frame body. An internal buffering
 /// choice, not a protocol cap — the body length is bounded by the caller.
 const BODY_READ_CHUNK_BYTES: usize = 64 * 1024;
+/// Smaller chunk buffer for low-volume interactive frame channels like
+/// `pane.input.stream`, so many concurrent panes do not pin 64 KiB each.
+pub(super) const SMALL_LINE_READ_CHUNK_BYTES: usize = 8 * 1024;
 
 /// A streaming channel keeps reading only while the server is up AND this
 /// channel has not been retired (the app side flips `stream_active` when the
@@ -39,126 +42,12 @@ pub(super) fn stream_is_running(running: &AtomicBool, stream_active: &AtomicBool
     running.load(Ordering::Relaxed) && stream_active.load(Ordering::Acquire)
 }
 
-/// Read one newline-terminated frame ONE BYTE AT A TIME, or `None` when the peer
-/// closed or the channel was stopped. `label` names the frame in the timeout and
-/// oversize errors (e.g. `"input frame"` -> `"timed out reading input frame"`).
-///
-/// Byte-at-a-time is deliberate here and matches the daemon's own
-/// `read_initial_request_line`: a reader that over-reads past the newline would
-/// swallow bytes that belong to whatever reads the connection next. A channel
-/// whose frames are all text should use [`LineReader`] instead — one syscall per
-/// byte costs ~1 MB/s, which is fine for keystrokes and ruinous for a 700 KB
-/// upload frame.
-///
-/// `keep_reading` is asked on every wake of the loop (each byte, and each
-/// read timeout while idle); returning false stops the read with `None`, as a
-/// stopped channel does.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn read_line(
-    stream: &mut ApiStream,
-    running: &Arc<AtomicBool>,
-    stream_active: &Arc<AtomicBool>,
-    max_bytes: usize,
-    idle_timeout: Duration,
-    total_timeout: Duration,
-    label: &str,
-    keep_reading: &mut dyn FnMut() -> bool,
-) -> std::io::Result<Option<String>> {
-    // Built ONCE: this loop reads a single byte per iteration, so formatting inside
-    // it would cost a heap allocation per byte on the keystroke path.
-    let timeout_message = format!("timed out reading {label}");
-    with_timed_reads(stream, |stream, wait| {
-        read_line_polling(
-            stream,
-            wait,
-            running,
-            stream_active,
-            max_bytes,
-            idle_timeout,
-            total_timeout,
-            &timeout_message,
-            keep_reading,
-        )
-    })
-}
-
-/// The `read_line` loop, with its wait mode supplied rather than negotiated.
-///
-/// Split out so the POLL path is testable on a platform whose sockets accept a
-/// recv timeout and would therefore never choose it.
-#[allow(clippy::too_many_arguments)]
-fn read_line_polling(
-    stream: &mut ApiStream,
-    mut wait: ReadWait,
-    running: &Arc<AtomicBool>,
-    stream_active: &Arc<AtomicBool>,
-    max_bytes: usize,
-    idle_timeout: Duration,
-    total_timeout: Duration,
-    timeout_message: &str,
-    keep_reading: &mut dyn FnMut() -> bool,
-) -> std::io::Result<Option<String>> {
-    {
-        let mut bytes = Vec::new();
-        let mut byte = [0_u8; 1];
-        let mut total_deadline = None;
-        let mut idle_deadline = None;
-
-        loop {
-            if !stream_is_running(running, stream_active) || !keep_reading() {
-                return Ok(None);
-            }
-            ensure_before_deadlines(idle_deadline, total_deadline, timeout_message)?;
-            match stream.read(&mut byte) {
-                Ok(0) if !wait.zero_read_needs_a_close_probe() || stream.peer_closed()? => {
-                    return Ok(None)
-                }
-                // Non-blocking named pipe with nothing buffered: retry under the
-                // same deadlines rather than calling it a hangup.
-                Ok(0) => {
-                    wait.after_retry(idle_deadline, total_deadline);
-                    continue;
-                }
-                Ok(_) => {
-                    wait.on_progress();
-                    let now = Instant::now();
-                    let total_deadline_at =
-                        *total_deadline.get_or_insert_with(|| now + total_timeout);
-                    idle_deadline = Some(now + idle_timeout);
-                    if now >= total_deadline_at {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            timeout_message.to_string(),
-                        ));
-                    }
-                    bytes.push(byte[0]);
-                    if byte[0] == b'\n' {
-                        return String::from_utf8(bytes)
-                            .map(Some)
-                            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err));
-                    }
-                    if bytes.len() > max_bytes {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("{timeout_message} exceeded its size limit"),
-                        ));
-                    }
-                }
-                Err(err) if read_should_retry(&err) => {
-                    wait.after_retry(idle_deadline, total_deadline);
-                }
-                Err(err) if is_connection_closed_error(&err) => return Ok(None),
-                Err(err) => return Err(err),
-            }
-        }
-    }
-}
-
 /// Buffered line framing for a channel whose frames are ALL newline-delimited
 /// text, so over-reading past a newline is safe (nothing else shares the
 /// connection). One `read` syscall serves many frames instead of one syscall per
 /// byte; on the upload channel that is the difference between ~1 MB/s and
-/// transport speed.
+/// transport speed, and on `pane.input.stream` it removes per-byte `read(2)` and
+/// per-frame `setsockopt(SO_RCVTIMEO)` overhead.
 ///
 /// One reader per channel — the leftover bytes of a partially received frame
 /// live in it between calls, so a per-call reader would drop them.
@@ -167,24 +56,65 @@ pub(super) struct LineReader {
     scratch: Vec<u8>,
 }
 
+/// Persistent receive-timeout configuration for a channel loop.
+///
+/// On transports that support socket receive timeouts (Unix sockets and TCP),
+/// setting `SO_RCVTIMEO` once for the channel's frame loop avoids two
+/// `setsockopt` syscalls per frame while leaving blocking writes unaffected.
+/// On transports where receive timeouts are unsupported (Windows named pipes),
+/// each read that misses the buffer falls back to per-call non-blocking polling
+/// so writes between frames remain blocking.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ChannelReadMode {
+    /// `SO_RCVTIMEO` is already armed to `CONNECTION_POLL_INTERVAL` on the
+    /// stream and must be cleared once when the channel ends.
+    PersistentSocketTimeout,
+    /// Transport does not support `SO_RCVTIMEO`; fall back per-call.
+    PerCallPoll,
+    /// Peer already disconnected before `setsockopt` (macOS `EINVAL` race).
+    PeerClosed,
+}
+
+pub(super) fn begin_channel_reads(stream: &mut ApiStream) -> std::io::Result<ChannelReadMode> {
+    match stream.set_recv_timeout(Some(CONNECTION_POLL_INTERVAL)) {
+        Ok(()) => Ok(ChannelReadMode::PersistentSocketTimeout),
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => Ok(ChannelReadMode::PerCallPoll),
+        // A peer can disconnect after the caller's running check but before
+        // setsockopt; macOS reports that closed-socket race as EINVAL.
+        Err(err) if err.kind() == io::ErrorKind::InvalidInput => Ok(ChannelReadMode::PeerClosed),
+        Err(err) => Err(err),
+    }
+}
+
+pub(super) fn end_channel_reads(stream: &mut ApiStream, mode: ChannelReadMode) {
+    if mode == ChannelReadMode::PersistentSocketTimeout {
+        let _ = stream.set_recv_timeout(None);
+    }
+}
+
 impl LineReader {
     pub(super) fn new() -> Self {
+        Self::with_chunk_size(BODY_READ_CHUNK_BYTES)
+    }
+
+    pub(super) fn with_chunk_size(chunk_bytes: usize) -> Self {
         Self {
             pending: Vec::new(),
-            scratch: vec![0_u8; BODY_READ_CHUNK_BYTES],
+            scratch: vec![0_u8; chunk_bytes.max(1)],
         }
     }
 
     /// Next complete line, or `None` on peer close / channel stop.
     ///
-    /// `idle_timeout`/`total_timeout` cover a frame that has STARTED arriving, as in
-    /// [`read_line`]. `between_frames_timeout` covers the wait BEFORE a frame starts:
-    /// `None` leaves it unbounded (right for a channel held open for a human's whole
-    /// session), `Some` bounds it (right for a transfer, where a channel that has
-    /// gone silent is dead and is holding resources — for gram uploads, the
+    /// `idle_timeout`/`total_timeout` cover a frame that has STARTED arriving.
+    /// `between_frames_timeout` covers the wait BEFORE a frame starts: `None`
+    /// leaves it unbounded (right for a channel held open for a human's whole
+    /// session), `Some` bounds it (right for a transfer, where a channel that
+    /// has gone silent is dead and is holding resources — for gram uploads, the
     /// process-wide single-writer claim on its `upload_id`).
     ///
     /// A partial line at EOF is discarded with the close.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn read_line(
         &mut self,
         stream: &mut ApiStream,
@@ -196,71 +126,146 @@ impl LineReader {
         between_frames_timeout: Option<Duration>,
         label: &str,
     ) -> std::io::Result<Option<String>> {
+        self.read_line_guarded(
+            stream,
+            ChannelReadMode::PerCallPoll,
+            running,
+            stream_active,
+            max_bytes,
+            idle_timeout,
+            total_timeout,
+            between_frames_timeout,
+            label,
+            &mut || true,
+        )
+    }
+
+    /// Buffered equivalent of the old byte-at-a-time reader, with an optional
+    /// persistent socket recv-timeout mode and a `keep_reading` wake callback
+    /// (used by the owner gate to stop idle or active input streams promptly).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn read_line_guarded(
+        &mut self,
+        stream: &mut ApiStream,
+        mode: ChannelReadMode,
+        running: &Arc<AtomicBool>,
+        stream_active: &Arc<AtomicBool>,
+        max_bytes: usize,
+        idle_timeout: Duration,
+        total_timeout: Duration,
+        between_frames_timeout: Option<Duration>,
+        label: &str,
+        keep_reading: &mut dyn FnMut() -> bool,
+    ) -> std::io::Result<Option<String>> {
+        if !stream_is_running(running, stream_active) || !keep_reading() {
+            return Ok(None);
+        }
         // A line already buffered from a previous over-read goes through the same cap
-        // check as one just read. With today's only caller it cannot actually trip:
-        // `pending` only accumulates while it holds no newline, so the remainder
-        // `take_line` leaves is a strict suffix of ONE read — at most
-        // `BODY_READ_CHUNK_BYTES` (64 KiB), well under the 1 MiB upload frame cap.
-        // It is here so a future caller with a cap below the read chunk size does not
-        // silently get an unchecked line; the same-read overflow case is caught by
-        // the in-loop check.
+        // check as one just read, without touching the socket or setsockopt.
         if let Some(line) = take_line(&mut self.pending)? {
             return oversize_or_line(line, max_bytes, label);
         }
 
+        match mode {
+            ChannelReadMode::PeerClosed => Ok(None),
+            ChannelReadMode::PersistentSocketTimeout => self.read_line_with_wait(
+                stream,
+                ReadWait::SocketTimeout,
+                running,
+                stream_active,
+                max_bytes,
+                idle_timeout,
+                total_timeout,
+                between_frames_timeout,
+                label,
+                keep_reading,
+            ),
+            ChannelReadMode::PerCallPoll => with_timed_reads(stream, |stream, wait| {
+                self.read_line_with_wait(
+                    stream,
+                    wait,
+                    running,
+                    stream_active,
+                    max_bytes,
+                    idle_timeout,
+                    total_timeout,
+                    between_frames_timeout,
+                    label,
+                    keep_reading,
+                )
+            }),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_line_with_wait(
+        &mut self,
+        stream: &mut ApiStream,
+        mut wait: ReadWait,
+        running: &Arc<AtomicBool>,
+        stream_active: &Arc<AtomicBool>,
+        max_bytes: usize,
+        idle_timeout: Duration,
+        total_timeout: Duration,
+        between_frames_timeout: Option<Duration>,
+        label: &str,
+        keep_reading: &mut dyn FnMut() -> bool,
+    ) -> std::io::Result<Option<String>> {
         let timeout_message = format!("timed out reading {label}");
         let pending = &mut self.pending;
         let scratch = &mut self.scratch;
-        with_timed_reads(stream, |stream, mut wait| {
-            // A frame already half-received is on the clock from the first read; an
-            // idle channel is on the between-frames clock from now.
-            let mut total_deadline = (!pending.is_empty()).then(|| Instant::now() + total_timeout);
-            let mut idle_deadline = between_frames_timeout.map(|gap| Instant::now() + gap);
+        // A frame already half-received is on the clock from the first read; an
+        // idle channel is on the between-frames clock from now.
+        let mut total_deadline = (!pending.is_empty()).then(|| Instant::now() + total_timeout);
+        let mut idle_deadline = if !pending.is_empty() {
+            Some(Instant::now() + idle_timeout)
+        } else {
+            between_frames_timeout.map(|gap| Instant::now() + gap)
+        };
 
-            loop {
-                if !stream_is_running(running, stream_active) {
-                    return Ok(None);
-                }
-                ensure_before_deadlines(idle_deadline, total_deadline, &timeout_message)?;
-                match stream.read(scratch) {
-                    Ok(0) if !wait.zero_read_needs_a_close_probe() || stream.peer_closed()? => {
-                        return Ok(None)
-                    }
-                    Ok(0) => {
-                        wait.after_retry(idle_deadline, total_deadline);
-                        continue;
-                    }
-                    Ok(read) => {
-                        wait.on_progress();
-                        let now = Instant::now();
-                        let total_deadline_at =
-                            *total_deadline.get_or_insert_with(|| now + total_timeout);
-                        idle_deadline = Some(now + idle_timeout);
-                        if now >= total_deadline_at {
-                            return Err(io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                timeout_message.clone(),
-                            ));
-                        }
-                        pending.extend_from_slice(&scratch[..read]);
-                        if let Some(line) = take_line(pending)? {
-                            return oversize_or_line(line, max_bytes, label);
-                        }
-                        if pending.len() > max_bytes {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("{label} is too large"),
-                            ));
-                        }
-                    }
-                    Err(err) if read_should_retry(&err) => {
-                        wait.after_retry(idle_deadline, total_deadline);
-                    }
-                    Err(err) if is_connection_closed_error(&err) => return Ok(None),
-                    Err(err) => return Err(err),
-                }
+        loop {
+            if !stream_is_running(running, stream_active) || !keep_reading() {
+                return Ok(None);
             }
-        })
+            ensure_before_deadlines(idle_deadline, total_deadline, &timeout_message)?;
+            match stream.read(scratch) {
+                Ok(0) if !wait.zero_read_needs_a_close_probe() || stream.peer_closed()? => {
+                    return Ok(None)
+                }
+                Ok(0) => {
+                    wait.after_retry(idle_deadline, total_deadline);
+                    continue;
+                }
+                Ok(read) => {
+                    wait.on_progress();
+                    let now = Instant::now();
+                    let total_deadline_at =
+                        *total_deadline.get_or_insert_with(|| now + total_timeout);
+                    idle_deadline = Some(now + idle_timeout);
+                    if now >= total_deadline_at {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            timeout_message.clone(),
+                        ));
+                    }
+                    pending.extend_from_slice(&scratch[..read]);
+                    if let Some(line) = take_line(pending)? {
+                        return oversize_or_line(line, max_bytes, label);
+                    }
+                    if pending.len() > max_bytes {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("{label} is too large"),
+                        ));
+                    }
+                }
+                Err(err) if read_should_retry(&err) => {
+                    wait.after_retry(idle_deadline, total_deadline);
+                }
+                Err(err) if is_connection_closed_error(&err) => return Ok(None),
+                Err(err) => return Err(err),
+            }
+        }
     }
 }
 
@@ -502,7 +507,8 @@ mod zero_read_tests {
         let running = Arc::new(AtomicBool::new(true));
         let active = Arc::new(AtomicBool::new(true));
         let started = Instant::now();
-        let result = read_line_polling(
+        let mut reader = LineReader::with_chunk_size(SMALL_LINE_READ_CHUNK_BYTES);
+        let result = reader.read_line_with_wait(
             server,
             ReadWait::Poll(PollBackoff::new()),
             &running,
@@ -510,6 +516,7 @@ mod zero_read_tests {
             4096,
             Duration::from_millis(40),
             Duration::from_millis(200),
+            None,
             "test frame",
             &mut || true,
         );

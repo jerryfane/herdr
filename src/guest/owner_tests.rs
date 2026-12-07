@@ -959,4 +959,49 @@ mod admission {
             _ => panic!("a returning guest hello still selects the share"),
         }
     }
+
+    #[test]
+    fn owner_principal_current_caches_store_and_invalidates_on_update() {
+        let host = Host::new("owner-store-cache");
+        let now = store::now_ms();
+        let principal = owner::test_principal(&host.dir.0, BROWSER, OwnerScope::Terminal);
+
+        // Prime cache on first read.
+        assert_eq!(principal.current(now), Ok(OwnerScope::Terminal));
+        let loads_after_first = store::store_cache_disk_loads_for_test(&host.dir.0);
+
+        // Repeated per-frame checks hit the in-memory cache with zero extra disk loads.
+        for _ in 0..50 {
+            assert_eq!(principal.current(now), Ok(OwnerScope::Terminal));
+        }
+        assert_eq!(
+            store::store_cache_disk_loads_for_test(&host.dir.0),
+            loads_after_first,
+            "unchanged guests.json must not be re-parsed on every frame"
+        );
+
+        // A store update (scope narrowed via renew) invalidates the cache immediately.
+        owner::renew_in(
+            &host.dir.0,
+            &principal.grant_id,
+            3600,
+            Some(OwnerScope::Chat),
+            now,
+        )
+        .unwrap();
+        assert_eq!(principal.current(now), Ok(OwnerScope::Chat));
+
+        // An out-of-band external file replacement (without calling update_store)
+        // is also observed immediately via metadata stamp validation.
+        let path = host.dir.0.join("guests.json");
+        let tmp = host.dir.0.join("guests.external.tmp");
+        std::fs::write(&tmp, br#"{"guests":[],"invites":[],"owners":[]}"#).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::rename(&tmp, &path).unwrap();
+        assert_eq!(principal.current(now), Err(refusals::NOT_GRANTED));
+    }
 }

@@ -41,6 +41,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 
+use crate::remote::bridge_frame::write_frame_header;
 use crate::remote::API_BRIDGE_COMPRESS_MIN_BYTES as COMPRESS_MIN_BYTES;
 use crate::remote::API_BRIDGE_FRAME_BYTES as FRAME_BYTES;
 use crate::remote::API_BRIDGE_MULTI_MAX_IN_FLIGHT as MULTI_MAX_IN_FLIGHT;
@@ -434,7 +435,7 @@ impl Outbox {
                 let ticket = reply.ticket;
                 if reply.cancelled {
                     // Started and framed: tell the client to drop it.
-                    push_header(&mut buf, &reply.id, 0, true, ABORT);
+                    write_frame_header(&mut buf, &reply.id, 0, true, true, false);
                     let reply = state.queue.remove(index);
                     state.finish(&reply, Delivery::Cancelled);
                     self.changed.notify_all();
@@ -447,8 +448,7 @@ impl Outbox {
                 let written = if framed {
                     let len = (reply.bytes.len() - reply.sent).min(FRAME_BYTES);
                     let last = reply.sent + len == reply.bytes.len();
-                    let mark = if reply.gzip { GZIP } else { b"" };
-                    push_header(&mut buf, &reply.id, len, last, mark);
+                    write_frame_header(&mut buf, &reply.id, len, last, false, reply.gzip);
                     buf.extend_from_slice(&reply.bytes[reply.sent..reply.sent + len]);
                     len
                 } else {
@@ -561,19 +561,6 @@ impl State {
                 .any(|other| other.id == reply.id && other.ticket < reply.ticket)
         })
     }
-}
-
-/// Header fields after `last`: an aborted reply, or a gzipped one.
-const ABORT: &[u8] = b",\"abort\":true";
-const GZIP: &[u8] = b",\"enc\":\"gzip\"";
-
-fn push_header(buf: &mut Vec<u8>, id: &str, len: usize, last: bool, mark: &[u8]) {
-    buf.extend_from_slice(b"{\"frame\":");
-    // Serializing a `&str` cannot fail.
-    serde_json::to_writer(&mut *buf, id).expect("frame id serializes");
-    let _ = write!(buf, ",\"len\":{len},\"last\":{last}");
-    buf.extend_from_slice(mark);
-    buf.extend_from_slice(b"}\n");
 }
 
 /// One gzip member of `line`: a fixed 10-byte header (no name, comment or

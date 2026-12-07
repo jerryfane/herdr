@@ -2,10 +2,13 @@
 //! invites and admission. Everything lives in `<config>/guest/`: the directory
 //! is 0700 and every file 0600, repaired on each load.
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write as _};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -136,7 +139,8 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     fs::rename(&tmp, path).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
-    })
+    })?;
+    Ok(())
 }
 
 /// Hold the store lock for one read-modify-write.
@@ -470,16 +474,206 @@ impl InviteRecord {
     }
 }
 
-fn load_store_unlocked(dir: &Path) -> io::Result<GuestStore> {
-    match read_private(&dir.join("guests.json"))? {
-        Some(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err)),
-        None => Ok(GuestStore::default()),
+const STORE_CACHE_MAX_DIRS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StoreFileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+    mode: u32,
+}
+
+impl StoreFileStamp {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            mode: meta.permissions().mode() & 0o777,
+        }
     }
+}
+
+struct CachedGuestStore {
+    stamp: Option<StoreFileStamp>,
+    store: Arc<GuestStore>,
+    last_used: u64,
+}
+
+static STORE_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedGuestStore>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static STORE_CACHE_TICK: AtomicU64 = AtomicU64::new(1);
+#[cfg(test)]
+static STORE_CACHE_DISK_LOADS: LazyLock<Mutex<HashMap<PathBuf, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn store_file_stamp(path: &Path) -> io::Result<Option<StoreFileStamp>> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(Some(StoreFileStamp::from_metadata(&meta))),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn invalidate_store_cache(dir: &Path) {
+    STORE_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(dir);
+}
+
+#[cfg(test)]
+fn store_cache_count_key(dir: &Path) -> PathBuf {
+    fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
+
+#[cfg(test)]
+fn record_store_cache_disk_load_for_test(dir: &Path) {
+    let mut counts = STORE_CACHE_DISK_LOADS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    *counts.entry(store_cache_count_key(dir)).or_insert(0) += 1;
+}
+
+#[cfg(test)]
+pub(crate) fn store_cache_disk_loads_for_test(dir: &Path) -> u64 {
+    STORE_CACHE_DISK_LOADS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&store_cache_count_key(dir))
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Read `guests.json` from a single open file descriptor, verify its stamp
+/// against the same open descriptor and post-read path metadata, and return
+/// `Some(stamp)` only when the path still points to the exact file we read.
+/// An out-of-band replacement between open and post-read stat returns
+/// `cacheable_stamp = None` so stale bytes are never cached under a new stamp.
+fn read_store_and_verified_stamp(
+    _dir: &Path,
+    path: &Path,
+    before_open: impl FnOnce(),
+    after_fd_read: impl FnOnce(),
+) -> io::Result<(GuestStore, Option<Option<StoreFileStamp>>)> {
+    #[cfg(test)]
+    record_store_cache_disk_load_for_test(_dir);
+    // Repair permissions BEFORE opening so an owner-owned file with an
+    // unreadable mode (e.g. 0000) is restored to 0600 before File::open.
+    repair_mode(path, FILE_MODE)?;
+    before_open();
+    match fs::File::open(path) {
+        Ok(mut file) => {
+            let meta = file.metadata()?;
+            if meta.permissions().mode() & 0o777 != FILE_MODE {
+                file.set_permissions(fs::Permissions::from_mode(FILE_MODE))?;
+            }
+            let stamp_before = StoreFileStamp::from_metadata(&file.metadata()?);
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            let stamp_after = StoreFileStamp::from_metadata(&file.metadata()?);
+            after_fd_read();
+            let store = serde_json::from_slice(&bytes)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            let path_stamp = store_file_stamp(path)?;
+            let cacheable_stamp = (stamp_before == stamp_after && path_stamp == Some(stamp_after))
+                .then_some(Some(stamp_after));
+            Ok((store, cacheable_stamp))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            after_fd_read();
+            let path_stamp = store_file_stamp(path)?;
+            let cacheable_stamp = path_stamp.is_none().then_some(None);
+            Ok((GuestStore::default(), cacheable_stamp))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn load_store_unlocked(dir: &Path) -> io::Result<GuestStore> {
+    let Some(bytes) = read_private(&dir.join("guests.json"))? else {
+        return Ok(GuestStore::default());
+    };
+    serde_json::from_slice(&bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+fn write_store_unlocked(dir: &Path, store: &GuestStore) -> io::Result<()> {
+    write_private(&dir.join("guests.json"), &serde_json::to_vec_pretty(store)?)?;
+    invalidate_store_cache(dir);
+    Ok(())
 }
 
 pub(crate) fn load_store(dir: &Path) -> io::Result<GuestStore> {
     with_lock(dir, || load_store_unlocked(dir))
+}
+
+/// Cached read of `guests.json` validated against the file's metadata stamp
+/// (`dev`, `ino`, `len`, `mtime`, `ctime`, `mode`) and invalidated on every
+/// local store write. Avoids lock + open + JSON parse on hot paths such as
+/// per-frame `pane.input.stream` owner-gate checks while observing revocations,
+/// scope changes, and external file replacements immediately.
+pub(crate) fn load_store_cached(dir: &Path) -> io::Result<Arc<GuestStore>> {
+    load_store_cached_with_hooks(dir, || {}, || {})
+}
+
+fn load_store_cached_with_hooks(
+    dir: &Path,
+    before_open: impl FnOnce(),
+    after_fd_read: impl FnOnce(),
+) -> io::Result<Arc<GuestStore>> {
+    // Preserve `load_store`'s directory creation/permission repair contract
+    // before statting `guests.json` or serving a warm cache hit (handles both
+    // missing search bit `0000` and widened modes like `0755`).
+    ensure_dir(dir)?;
+    let path = dir.join("guests.json");
+    let current_stamp = store_file_stamp(&path)?;
+    if current_stamp.is_none_or(|stamp| stamp.mode == FILE_MODE) {
+        let mut cache = STORE_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = cache.get_mut(dir) {
+            if entry.stamp == current_stamp {
+                entry.last_used = STORE_CACHE_TICK.fetch_add(1, Ordering::Relaxed);
+                return Ok(Arc::clone(&entry.store));
+            }
+        }
+    }
+
+    let (store, cacheable_stamp) = with_lock(dir, || {
+        read_store_and_verified_stamp(dir, &path, before_open, after_fd_read)
+    })?;
+
+    let store = Arc::new(store);
+    let mut cache = STORE_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(loaded_stamp) = cacheable_stamp {
+        if !cache.contains_key(dir) && cache.len() >= STORE_CACHE_MAX_DIRS {
+            if let Some(evict) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+            {
+                cache.remove(&evict);
+            }
+        }
+        cache.insert(
+            dir.to_path_buf(),
+            CachedGuestStore {
+                stamp: loaded_stamp,
+                store: Arc::clone(&store),
+                last_used: STORE_CACHE_TICK.fetch_add(1, Ordering::Relaxed),
+            },
+        );
+    } else {
+        cache.remove(dir);
+    }
+    Ok(store)
 }
 
 /// Read-modify-write the store under the lock. The store is written only
@@ -501,10 +695,7 @@ pub(crate) fn update_store<T>(
                         > now
             });
             super::owner::prune(&mut store.owners, now);
-            write_private(
-                &dir.join("guests.json"),
-                &serde_json::to_vec_pretty(&store)?,
-            )?;
+            write_store_unlocked(dir, &store)?;
         }
         Ok(value)
     })
@@ -2149,5 +2340,138 @@ pub(crate) mod tests {
         assert!(!text.contains("former_names"), "{text}");
         let store = load_store(&dir.0).unwrap();
         assert!(store.guests[0].former_names.is_empty());
+    }
+
+    #[test]
+    fn load_store_cached_does_not_cache_stale_contents_after_out_of_band_replacement() {
+        let dir = TempDir::new("cached-replace-race");
+        let store_path = dir.0.join("guests.json");
+        let v1 = invite(&dir.0, at(1_000));
+        accept(&v1, &[1; 32], at(2_000), &dir.0);
+        let v1_store = load_store(&dir.0).unwrap();
+        assert_eq!(v1_store.guests.len(), 1);
+        let first_guest_id = v1_store.guests[0].guest_id.clone();
+
+        // Prepare a second serialized store (with zero guests, e.g. external replacement).
+        let v2_bytes = serde_json::to_vec_pretty(&GuestStore::default()).unwrap();
+        invalidate_store_cache(&dir.0);
+
+        // Simulate an out-of-band atomic rename replacing `guests.json` AFTER
+        // the FD read completes and BEFORE post-read path metadata is checked.
+        let replaced_during_read = load_store_cached_with_hooks(
+            &dir.0,
+            || {},
+            || {
+                let tmp = dir.0.join("external.tmp");
+                fs::write(&tmp, &v2_bytes).unwrap();
+                fs::set_permissions(&tmp, fs::Permissions::from_mode(FILE_MODE)).unwrap();
+                fs::rename(&tmp, &store_path).unwrap();
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            replaced_during_read.guests.len(),
+            1,
+            "the in-flight read returns the consistent FD snapshot it read"
+        );
+        assert_eq!(replaced_during_read.guests[0].guest_id, first_guest_id);
+
+        // The next cached lookup MUST NOT serve v1 under v2's stamp; it must read v2.
+        let after = load_store_cached(&dir.0).unwrap();
+        assert!(
+            after.guests.is_empty(),
+            "stale v1 contents must not be cached under the replacement file's stamp"
+        );
+    }
+
+    #[test]
+    fn load_store_cached_repairs_unreadable_mode_0000_before_open() {
+        let dir = TempDir::new("cached-repair-0000");
+        let store_path = dir.0.join("guests.json");
+        let v1 = invite(&dir.0, at(1_000));
+        accept(&v1, &[2; 32], at(2_000), &dir.0);
+
+        // Warm the cache, then set mode 0000 on guests.json.
+        assert_eq!(load_store_cached(&dir.0).unwrap().guests.len(), 1);
+        fs::set_permissions(&store_path, fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(
+            fs::metadata(&store_path).unwrap().permissions().mode() & 0o777,
+            0o000
+        );
+
+        // Verify repair_mode restores 0600 BEFORE File::open runs (observable even as root).
+        let mut mode_before_open = None;
+        let reloaded = load_store_cached_with_hooks(
+            &dir.0,
+            || {
+                mode_before_open =
+                    Some(fs::metadata(&store_path).unwrap().permissions().mode() & 0o777);
+            },
+            || {},
+        )
+        .unwrap();
+        assert_eq!(
+            mode_before_open,
+            Some(FILE_MODE),
+            "guests.json permissions must be repaired to 0600 before File::open"
+        );
+        assert_eq!(reloaded.guests.len(), 1);
+        assert_eq!(
+            fs::metadata(&store_path).unwrap().permissions().mode() & 0o777,
+            FILE_MODE
+        );
+    }
+
+    #[test]
+    fn load_store_cached_repairs_guest_directory_mode_on_warm_and_cold_cache() {
+        let dir = TempDir::new("cached-repair-dir-mode");
+        let v1 = invite(&dir.0, at(1_000));
+        accept(&v1, &[3; 32], at(2_000), &dir.0);
+
+        // Warm the cache.
+        assert_eq!(load_store_cached(&dir.0).unwrap().guests.len(), 1);
+
+        // 1) Widened mode 0755 on a warm cache hit must still be repaired to 0700.
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        let warm = load_store_cached(&dir.0).unwrap();
+        assert_eq!(warm.guests.len(), 1);
+        assert_eq!(
+            fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777,
+            DIR_MODE,
+            "warm cache hit must repair guest directory mode from 0755 to 0700"
+        );
+
+        // 2) Missing search bit 0000 must be repaired to 0700 before statting guests.json.
+        invalidate_store_cache(&dir.0);
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(
+            fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777,
+            0o000
+        );
+        let mut dir_mode_before_open = None;
+        let cold = load_store_cached_with_hooks(
+            &dir.0,
+            || {
+                dir_mode_before_open =
+                    Some(fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777);
+            },
+            || {},
+        )
+        .unwrap();
+        assert_eq!(
+            dir_mode_before_open,
+            Some(DIR_MODE),
+            "guest directory permissions must be repaired to 0700 before opening guests.json"
+        );
+        assert_eq!(cold.guests.len(), 1);
+        assert_eq!(
+            fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777,
+            DIR_MODE,
+            "guest directory mode 0000 must be repaired to 0700"
+        );
     }
 }

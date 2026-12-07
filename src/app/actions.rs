@@ -1754,6 +1754,7 @@ impl AppState {
             AppEvent::WorktreeAddFinished(_) => Vec::new(),
             AppEvent::WorktreeRemoveFinished(_) => Vec::new(),
             AppEvent::WorktreeReadFinished(_) => Vec::new(),
+            AppEvent::DirectInputMeta { .. } => Vec::new(),
             AppEvent::TabBarCommandFinished { .. } => Vec::new(),
             #[cfg(unix)]
             AppEvent::AgentTopicsChanged { .. } => Vec::new(),

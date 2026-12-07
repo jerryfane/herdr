@@ -210,19 +210,17 @@ pub(crate) fn serve_owner_stream(
     principal: OwnerPrincipal,
     stream: std::os::unix::net::UnixStream,
 ) {
-    let Some((api_tx, event_hub, running)) = remote_gate::context() else {
+    let Some(context) = remote_gate::context() else {
         tracing::warn!("owner browser connection before the API server started; closing");
         return;
     };
-    if let Err(err) = serve_owner_with(&api_tx, &event_hub, &running, principal, stream) {
+    if let Err(err) = serve_owner_with(&context, principal, stream) {
         tracing::debug!(err = %err, "owner browser connection ended with an error");
     }
 }
 
 fn serve_owner_with(
-    api_tx: &ApiRequestSender,
-    event_hub: &EventHub,
-    running: &Arc<AtomicBool>,
+    context: &remote_gate::ServerContext,
     principal: OwnerPrincipal,
     stream: std::os::unix::net::UnixStream,
 ) -> std::io::Result<()> {
@@ -230,16 +228,17 @@ fn serve_owner_with(
         interprocess::os::unix::uds_local_socket::Stream::from(stream),
     ));
     // No federation peers: nothing an owner browser asks routes outbound.
-    super::handle_principal_connection(
+    super::handle_principal_connection_with_input(
         stream,
-        api_tx,
-        event_hub,
-        running,
+        &context.api_tx,
+        &context.event_hub,
+        &context.running,
         None,
         None,
         ConnectionPrincipal::OwnerBrowser(principal),
         &HashMap::new(),
         None,
+        Some(&context.direct_input),
     )
 }
 
@@ -248,6 +247,7 @@ fn serve_owner_with(
 /// (`owner_not_granted`, `owner_expired`), a line is not a request, the
 /// browser leaves, or [`SESSION_IDLE_TIMEOUT`] passes without a request. An
 /// `owner_forbidden` reply leaves the session open.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn serve_session(
     mut stream: ApiStream,
     mut request: Request,
@@ -255,9 +255,18 @@ pub(super) fn serve_session(
     api_tx: &ApiRequestSender,
     event_hub: &EventHub,
     running: &Arc<AtomicBool>,
+    direct_input: Option<&Arc<crate::api::input_registry::DirectInputRegistry>>,
 ) -> std::io::Result<()> {
     loop {
-        if serve_request(&mut stream, request, owner, api_tx, event_hub, running)? {
+        if serve_request(
+            &mut stream,
+            request,
+            owner,
+            api_tx,
+            event_hub,
+            running,
+            direct_input,
+        )? {
             return Ok(());
         }
         let Some(next) =
@@ -357,6 +366,7 @@ fn needs_running_agent(method: &Method) -> bool {
 /// Answers one request. `Ok(true)` when the session must not read another
 /// request after it: it took the connection over (a stream) or the grant
 /// ended.
+#[allow(clippy::too_many_arguments)]
 fn serve_request(
     stream: &mut ApiStream,
     mut request: Request,
@@ -364,6 +374,7 @@ fn serve_request(
     api_tx: &ApiRequestSender,
     event_hub: &EventHub,
     running: &Arc<AtomicBool>,
+    direct_input: Option<&Arc<crate::api::input_registry::DirectInputRegistry>>,
 ) -> std::io::Result<bool> {
     let id = request.id.clone();
     let method = crate::api::api_method_name(&request.method);
@@ -556,9 +567,15 @@ fn serve_request(
         Method::PaneInputStream(params) => {
             // Checked in full before each frame is typed, and throttled on
             // the read's idle wakes.
-            pane_input_stream::serve_guarded(stream, id, params, api_tx, running, &mut |now| {
-                guard.check(now)
-            })?;
+            pane_input_stream::serve_guarded(
+                stream,
+                id,
+                params,
+                api_tx,
+                running,
+                &mut |now| guard.check(now),
+                direct_input,
+            )?;
             Ok(true)
         }
         // The owner's Gram. Remote Gram goes to the coordinator's restricted
@@ -603,6 +620,40 @@ fn serve_request(
                 return forbidden(stream);
             }
             pass(stream, id, method, api_tx)
+        }
+        Method::PaneSendText(params) => {
+            let mut end_session = false;
+            let mut retry_guard = || {
+                if owner.live().revoked() {
+                    end_session = true;
+                    return Some(owner_error(&id, "owner_not_granted"));
+                }
+                match owner.current(now_ms()) {
+                    Err(code) => {
+                        end_session = true;
+                        Some(owner_error(&id, code))
+                    }
+                    Ok(current_scope) if !allowed("pane.send_text", current_scope) => {
+                        Some(owner_error(&id, "owner_forbidden"))
+                    }
+                    Ok(_) => None,
+                }
+            };
+            let response = super::handle_request_with_input_guarded(
+                Request {
+                    id: id.clone(),
+                    method: Method::PaneSendText(params),
+                },
+                api_tx,
+                None,
+                None,
+                None,
+                None,
+                direct_input,
+                Some(&mut retry_guard),
+            );
+            write_text_line_allow_disconnect(stream, &response)?;
+            Ok(end_session)
         }
         method => pass(stream, id, method, api_tx),
     }
@@ -679,7 +730,7 @@ fn pass(
     method: Method,
     api_tx: &ApiRequestSender,
 ) -> std::io::Result<bool> {
-    let response = handle_request(Request { id, method }, api_tx, None, None, None, None);
+    let response = super::handle_request(Request { id, method }, api_tx, None, None, None, None);
     write_text_line_allow_disconnect(stream, &response)?;
     Ok(false)
 }

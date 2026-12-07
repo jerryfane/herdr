@@ -509,7 +509,7 @@ impl OwnerPrincipal {
         if self.live.revoked() {
             return Err(refusals::NOT_GRANTED);
         }
-        let store = store::load_store(&self.dir).map_err(|_| refusals::NOT_GRANTED)?;
+        let store = store::load_store_cached(&self.dir).map_err(|_| refusals::NOT_GRANTED)?;
         let grant = store
             .owners
             .iter()

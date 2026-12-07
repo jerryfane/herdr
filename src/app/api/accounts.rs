@@ -350,7 +350,7 @@ impl AccountResolveError {
 /// (`git_refresh`, `push`). The app loop is never blocked: it only clones the
 /// ids and returns.
 fn spawn_usage_fetch(
-    event_tx: tokio::sync::mpsc::Sender<crate::events::AppEvent>,
+    event_tx: crate::events::AppEventSender,
     account_id: String,
     kind: String,
     config_dir: String,

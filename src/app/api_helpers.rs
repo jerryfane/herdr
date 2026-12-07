@@ -26,7 +26,7 @@ pub(super) fn api_keys_abort_turn(keys: &[String]) -> bool {
     })
 }
 
-pub(super) fn api_text_aborts_turn(text: &str) -> bool {
+pub(crate) fn api_text_aborts_turn(text: &str) -> bool {
     text.as_bytes()
         .iter()
         .any(|byte| matches!(byte, 0x1b | 0x03))

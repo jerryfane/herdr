@@ -474,6 +474,12 @@ pub struct PaneInputStreamParams {
     pub pane_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_source: Option<super::InputSource>,
+    /// Internal only: per-open attachment id minted by the stream server before
+    /// dispatching `pane.input.stream.open` so the app can bind a direct PTY
+    /// input target to this exact stream without relying on mutable pane names.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(crate) stream_attachment_id: Option<u64>,
 }
 
 fn default_include_history() -> bool {

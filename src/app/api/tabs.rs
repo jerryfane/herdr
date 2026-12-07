@@ -93,11 +93,14 @@ impl App {
             });
         match result {
             Ok((tab_idx, terminal, runtime)) => {
-                self.terminal_runtimes.insert(terminal.id.clone(), runtime);
-                self.state.terminals.insert(terminal.id.clone(), terminal);
+                let new_terminal_id = terminal.id.clone();
+                self.state
+                    .terminals
+                    .insert(new_terminal_id.clone(), terminal);
                 self.state.remove_alias_shadowed_by_new_pane(
                     self.state.workspaces[ws_idx].tabs[tab_idx].root_pane,
                 );
+                self.insert_terminal_runtime(new_terminal_id, runtime);
                 if let Some(label) = label {
                     let workspace_id = self.state.workspaces[ws_idx].id.clone();
                     let tab_id = self.public_tab_id(ws_idx, tab_idx).unwrap_or_else(|| {

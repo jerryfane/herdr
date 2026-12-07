@@ -22,8 +22,9 @@ fn valid_agent_name(name: &str) -> bool {
 impl App {
     /// Discovers and caches the live Antigravity CLI (`agy`) conversation ID as a
     /// stable `agent_session` when an `agy` pane has not reported one via hooks.
-    /// When `force` is true (e.g. `guest.invite` / guest probe), re-inspects the
-    /// live process descriptors so switching conversations updates the session ID.
+    ///
+    /// When `force` is true, re-inspects live process descriptors even when a
+    /// session is already cached (e.g. `guest.invite` / guest probe).
     pub(super) fn refresh_agy_agent_session(
         &mut self,
         ws_idx: usize,
@@ -1085,7 +1086,7 @@ impl App {
                 return false;
             }
         };
-        self.terminal_runtimes.insert(terminal_id.clone(), runtime);
+        self.insert_terminal_runtime(terminal_id.clone(), runtime);
         true
     }
 
@@ -1323,7 +1324,7 @@ impl App {
             }
         };
         self.shutdown_terminal_runtime(terminal_id.clone());
-        self.terminal_runtimes.insert(terminal_id.clone(), runtime);
+        self.insert_terminal_runtime(terminal_id.clone(), runtime);
         if let Some(terminal) = self.state.terminals.get_mut(terminal_id) {
             terminal.fence_identity = fence;
         }
