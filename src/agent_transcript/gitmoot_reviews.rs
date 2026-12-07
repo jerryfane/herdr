@@ -318,7 +318,12 @@ fn parse_run_show(out: &[u8]) -> Option<RunInfo> {
 
 struct RunSlot {
     answer: Answer,
-    fetched: Option<Instant>,
+    /// When gitmoot was last asked about the run, answered or not: when it
+    /// is due again.
+    attempted: Option<Instant>,
+    /// When gitmoot last answered: how current `answer` is. A failed ask
+    /// does not move it.
+    observed: Option<Instant>,
     fetching: bool,
     used: Instant,
     /// When a page last listed the run: its status is kept fresh until
@@ -330,54 +335,58 @@ impl RunSlot {
     fn new(now: Instant) -> Self {
         Self {
             answer: Answer::Pending,
-            fetched: None,
+            attempted: None,
+            observed: None,
             fetching: false,
             used: now,
             wanted: now,
         }
     }
 
-    /// Due a `gitmoot run show`: listed lately, unfinished, not being asked,
-    /// and its answer old enough.
+    /// Due a `gitmoot run show`: unfinished, not being asked, and either
+    /// never asked (a listed run is asked at least once, however long the
+    /// workers take to reach it) or listed lately with an old enough ask.
     fn due(&self, now: Instant) -> bool {
         !self.fetching
             && !self.answer.finished()
-            && now.duration_since(self.wanted) < WANTED_FOR
-            && self
-                .fetched
-                .is_none_or(|at| now.duration_since(at) >= STATUS_REFRESH)
+            && self.attempted.is_none_or(|at| {
+                now.duration_since(self.wanted) < WANTED_FOR
+                    && now.duration_since(at) >= STATUS_REFRESH
+            })
     }
 
     /// The answer is current: final, or given by gitmoot within
-    /// `STALE_ANSWER`. A run the pages stopped listing is not refreshed, so
-    /// its old answer may no longer hold.
+    /// `STALE_ANSWER`. A run the pages stopped listing is not refreshed, and
+    /// a failing gitmoot answers nothing new, so an old answer may no longer
+    /// hold.
     fn current(&self, now: Instant) -> bool {
         self.answer.finished()
             || self
-                .fetched
+                .observed
                 .is_some_and(|at| now.duration_since(at) < STALE_ANSWER)
     }
 
-    /// Whether the answer to show is final, without copying it.
-    fn shows_finished(&self, now: Instant) -> bool {
-        self.current(now) && self.answer.finished()
-    }
-
-    /// The answer to show: one that is no longer current shows as not yet
-    /// answered (the command line fills in what it can).
+    /// The answer to show: one that is no longer current keeps what gitmoot
+    /// said about the run (repo, PR, reviewer, where it runs) with its
+    /// status unknown until gitmoot answers again.
     fn shown(&self, now: Instant) -> Answer {
         match &self.answer {
-            Answer::Run(_) if !self.current(now) => Answer::Pending,
+            Answer::Run(info) if !self.current(now) => Answer::Run(RunInfo {
+                status: TranscriptReviewStatus::Unknown,
+                ..info.clone()
+            }),
             answer => answer.clone(),
         }
     }
 
-    /// Ends a fetch at `now`; `None` keeps the previous answer.
+    /// Ends an ask at `now`; `None` (gitmoot failed) keeps the previous
+    /// answer and how current it is.
     fn settle(&mut self, answer: Option<Answer>, now: Instant) {
         self.fetching = false;
-        self.fetched = Some(now);
+        self.attempted = Some(now);
         if let Some(answer) = answer {
             self.answer = answer;
+            self.observed = Some(now);
         }
     }
 }
@@ -498,34 +507,40 @@ impl Gitmoot {
     }
 
     /// The first `MAX_REVIEWS` of `candidates` (newest first) that `keep`
-    /// accepts, given whether each shows a final answer, with the answers
-    /// to show: one snapshot under one lock. Marks each listed run wanted.
+    /// accepts, given whether each has a final answer, under one lock. Marks
+    /// each listed run wanted, and every answer consulted as used. With
+    /// `snapshot`, returns the listed ones in order with the answers to show.
     fn list(
         &self,
         candidates: &[Request],
         keep: impl Fn(&Request, bool) -> bool,
+        snapshot: bool,
     ) -> Vec<(usize, Answer)> {
         let now = Instant::now();
         let mut runs = lock(&self.runs);
+        let mut kept = 0;
         let mut listed = Vec::new();
         for (index, request) in candidates.iter().enumerate() {
-            if listed.len() == MAX_REVIEWS {
+            if kept == MAX_REVIEWS {
                 break;
             }
-            let finished = runs
-                .slots
-                .get(&request.run_id)
-                .is_some_and(|slot| slot.shows_finished(now));
+            let finished = runs.slots.get_mut(&request.run_id).is_some_and(|slot| {
+                slot.used = now;
+                slot.answer.finished()
+            });
             if !keep(request, finished) {
                 continue;
             }
+            kept += 1;
             let slot = runs
                 .slots
                 .entry(request.run_id.clone())
                 .or_insert_with(|| RunSlot::new(now));
             slot.used = now;
             slot.wanted = now;
-            listed.push((index, slot.shown(now)));
+            if snapshot {
+                listed.push((index, slot.shown(now)));
+            }
         }
         evict(&mut runs.slots, CACHED_RUNS, "", |slot| {
             (!slot.fetching).then_some(slot.used)
@@ -596,7 +611,7 @@ impl Gitmoot {
                     .slots
                     .iter_mut()
                     .filter(|(_, slot)| slot.due(now))
-                    .min_by_key(|(_, slot)| slot.fetched)
+                    .min_by_key(|(_, slot)| slot.attempted)
                     .map(|(id, slot)| {
                         slot.fetching = true;
                         id.clone()
@@ -1243,22 +1258,25 @@ impl View<'_> {
         let in_newest_turn =
             |request: &Request| newest_prompt.is_none_or(|prompt| request.position > prompt);
         let keep = |request: &Request, finished: bool| !finished || in_newest_turn(request);
-        let mut candidates: Vec<Request> = requests.into_iter().rev().collect();
-        candidates.sort_by_key(|request| std::cmp::Reverse(request.requested_ms));
+        let candidates: Vec<Request> = {
+            let mut candidates: Vec<Request> = requests.into_iter().rev().collect();
+            candidates.sort_by_key(|request| std::cmp::Reverse(request.requested_ms));
+            candidates
+        };
         // The answers known so far pick what the page lists: only those are
         // asked about, not the history behind them. The list is then picked
         // again, from one snapshot, with what gitmoot has answered since: a
         // review that just finished in an earlier turn leaves, and the next
-        // candidate takes its place (asked about on the next page).
-        gitmoot.list(&candidates, keep);
+        // candidate takes its place, asked about behind the page.
+        gitmoot.list(&candidates, keep, false);
         gitmoot.refresh();
-        let listed = gitmoot.list(&candidates, keep);
-        let mut answers: HashMap<usize, Answer> = listed.into_iter().collect();
-        let reviews: Vec<TranscriptReview> = candidates
+        let listed = gitmoot.list(&candidates, keep, true);
+        gitmoot.refresh();
+        let mut candidates: Vec<Option<Request>> = candidates.into_iter().map(Some).collect();
+        let reviews: Vec<TranscriptReview> = listed
             .into_iter()
-            .enumerate()
-            .filter_map(|(index, request)| {
-                let answer = answers.remove(&index)?;
+            .filter_map(|(index, answer)| {
+                let request = candidates.get_mut(index)?.take()?;
                 if answer.finished() {
                     gitmoot.probe(&request.run_id);
                 }
@@ -1718,17 +1736,40 @@ mod tests {
         assert_eq!(ids(&listed), vec!["run-old"]);
     }
 
+    /// A running answer as gitmoot reports it for PR 7 of o/r.
+    fn running_info() -> RunInfo {
+        parse_run_show(
+            show("running", json!({"repo": "o/r", "pull_request": 7}))
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap()
+    }
+
+    fn status(answer: &Answer) -> Option<(TranscriptReviewStatus, Option<&str>)> {
+        match answer {
+            Answer::Run(info) => Some((info.status, info.repo.as_deref())),
+            _ => None,
+        }
+    }
+
     #[test]
-    fn an_old_unfinished_answer_is_not_shown_as_current() {
+    fn an_old_unfinished_answer_shows_unknown_and_keeps_the_run() {
         let now = Instant::now();
-        let running = parse_run_show(show("running", json!({})).to_string().as_bytes()).unwrap();
         let mut slot = RunSlot::new(now);
-        slot.settle(Some(Answer::Run(running)), now);
-        assert!(matches!(slot.shown(now), Answer::Run(_)));
+        slot.settle(Some(Answer::Run(running_info())), now);
+        assert_eq!(
+            status(&slot.shown(now)),
+            Some((TranscriptReviewStatus::Running, Some("o/r")))
+        );
         // A review the pages stopped listing: its running answer is a
-        // minute old and may no longer hold.
+        // minute old and may no longer hold. What gitmoot said about the run
+        // itself stays.
         let later = now + STALE_ANSWER;
-        assert_eq!(slot.shown(later), Answer::Pending);
+        assert_eq!(
+            status(&slot.shown(later)),
+            Some((TranscriptReviewStatus::Unknown, Some("o/r")))
+        );
         assert!(!slot.due(later), "not listed lately: not asked again");
         // A final answer stays.
         let approved = parse_run_show(
@@ -1738,7 +1779,35 @@ mod tests {
         )
         .unwrap();
         slot.settle(Some(Answer::Run(approved)), now);
-        assert!(slot.shows_finished(later));
+        assert_eq!(
+            status(&slot.shown(later)).map(|(status, _)| status),
+            Some(TranscriptReviewStatus::Approved)
+        );
+    }
+
+    #[test]
+    fn a_failed_ask_does_not_make_an_old_answer_current() {
+        let now = Instant::now();
+        let mut slot = RunSlot::new(now);
+        slot.settle(Some(Answer::Run(running_info())), now);
+        let later = now + STALE_ANSWER;
+        // gitmoot timed out or failed: no new evidence.
+        slot.settle(None, later);
+        assert_eq!(
+            status(&slot.shown(later)).map(|(status, _)| status),
+            Some(TranscriptReviewStatus::Unknown)
+        );
+        // The failed ask still counts for when to ask again.
+        slot.wanted = later;
+        assert!(!slot.due(later));
+        assert!(slot.due(later + STATUS_REFRESH));
+    }
+
+    #[test]
+    fn a_listed_run_is_asked_once_however_long_the_workers_take() {
+        let now = Instant::now();
+        let slot = RunSlot::new(now);
+        assert!(slot.due(now + WANTED_FOR * 2), "never asked: still due");
     }
 
     #[test]
