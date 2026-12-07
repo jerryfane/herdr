@@ -158,7 +158,7 @@ impl App {
         let Some(pane_id) = self.public_pane_id(resolved.ws_idx, resolved.pane_id) else {
             return agent_not_found(id, &label);
         };
-        self.refresh_agy_agent_session(resolved.ws_idx, resolved.pane_id, true);
+        self.refresh_agy_agent_session(resolved.ws_idx, resolved.pane_id, true, true);
         let agent = self.agent_info(resolved.ws_idx, resolved.pane_id);
         let running =
             agent.is_some() && self.agent_pane_runs_agent(resolved.ws_idx, resolved.pane_id);
@@ -200,7 +200,7 @@ impl App {
     pub(super) fn handle_agent_get(&mut self, id: String, target: AgentTarget) -> String {
         self.reconcile_managed_agent_target(&target.target);
         if let Ok(resolved) = self.resolve_agent_target(&target.target) {
-            self.refresh_agy_agent_session(resolved.ws_idx, resolved.pane_id, false);
+            self.refresh_agy_agent_session(resolved.ws_idx, resolved.pane_id, false, true);
         }
         let agent = match self.agent_info_for_target(&target.target) {
             Ok(agent) => agent,
@@ -9612,5 +9612,171 @@ mod tests {
             };
             assert_eq!(delivered(&died), (true, true));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn agent_get_and_list_resolve_newly_opened_agy_conversation_after_initial_miss() {
+        use crate::api::schema::{Method, Request};
+
+        let unique = format!(
+            "herdr-agy-agent-get-list-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let conv_dir = root.join("conversations");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        let conv_get = "aaaaaaaa-bbbb-cccc-dddd-111111111111";
+        let conv_list = "aaaaaaaa-bbbb-cccc-dddd-222222222222";
+        let db_get = conv_dir.join(format!("{conv_get}.db"));
+        let db_list = conv_dir.join(format!("{conv_list}.db"));
+        let marker_get = root.join("opened-get");
+        let marker_list = root.join("opened-list");
+        std::fs::write(&db_get, b"").unwrap();
+        std::fs::write(&db_list, b"").unwrap();
+
+        let mut config = crate::config::Config::default();
+        config.terminal.default_shell = "/bin/sh".to_string();
+        let mut app = App::new(
+            &config,
+            crate::app::AppPolicy::TEST,
+            None,
+            tokio::sync::mpsc::unbounded_channel().1,
+            crate::api::EventHub::default(),
+        );
+        let ws_get = app
+            .create_workspace_with_options(root.clone(), true)
+            .expect("create workspace for agent.get");
+        let ws_list = app
+            .create_workspace_with_options(root.clone(), false)
+            .expect("create workspace for agent.list");
+
+        let pane_get_id = app.state.workspaces[ws_get].tabs[0].root_pane;
+        let pane_list_id = app.state.workspaces[ws_list].tabs[0].root_pane;
+        let term_get = app.state.workspaces[ws_get]
+            .terminal_id(pane_get_id)
+            .unwrap()
+            .clone();
+        let term_list = app.state.workspaces[ws_list]
+            .terminal_id(pane_list_id)
+            .unwrap()
+            .clone();
+        app.state
+            .terminals
+            .get_mut(&term_get)
+            .unwrap()
+            .set_detected_state(Some(Agent::Antigravity), AgentState::Idle);
+        app.state
+            .terminals
+            .get_mut(&term_list)
+            .unwrap()
+            .set_detected_state(Some(Agent::Antigravity), AgentState::Idle);
+
+        let public_get = app.public_pane_id(ws_get, pane_get_id).unwrap();
+        let public_list = app.public_pane_id(ws_list, pane_list_id).unwrap();
+
+        // 1) Initial startup misses populate the negative cache for both panes.
+        let initial_get: serde_json::Value =
+            serde_json::from_str(&app.handle_api_request(Request {
+                id: "agy-get-1".into(),
+                method: Method::AgentGet(AgentTarget {
+                    target: public_get.clone(),
+                }),
+            }))
+            .unwrap();
+        assert!(
+            initial_get["result"]["agent"]["agent_session"].is_null(),
+            "expected startup miss before descriptor opens: {initial_get}"
+        );
+
+        let initial_list: serde_json::Value =
+            serde_json::from_str(&app.handle_api_request(Request {
+                id: "agy-list-1".into(),
+                method: Method::AgentList(AgentListParams { local_only: true }),
+            }))
+            .unwrap();
+        let initial_list_agent = initial_list["result"]["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["pane_id"].as_str() == Some(public_list.as_str()))
+            .expect("agy-list pane present");
+        assert!(
+            initial_list_agent["agent_session"].is_null(),
+            "expected startup miss on list pane: {initial_list_agent}"
+        );
+
+        // 2) Open conversation descriptors in both live pane shells.
+        let open_cmd_get = format!(
+            "exec 3< '{}' && : > '{}'\n",
+            db_get.display(),
+            marker_get.display()
+        );
+        let open_cmd_list = format!(
+            "exec 3< '{}' && : > '{}'\n",
+            db_list.display(),
+            marker_list.display()
+        );
+        app.terminal_runtimes
+            .get(&term_get)
+            .unwrap()
+            .try_send_bytes(bytes::Bytes::from(open_cmd_get))
+            .unwrap();
+        app.terminal_runtimes
+            .get(&term_list)
+            .unwrap()
+            .try_send_bytes(bytes::Bytes::from(open_cmd_list))
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while (!marker_get.exists() || !marker_list.exists())
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(marker_get.exists(), "shell failed to open db_get");
+        assert!(marker_list.exists(), "shell failed to open db_list");
+
+        // 3a) Explicit agent.get resolves immediately without waiting 30s.
+        let fresh_get: serde_json::Value = serde_json::from_str(&app.handle_api_request(Request {
+            id: "agy-get-2".into(),
+            method: Method::AgentGet(AgentTarget {
+                target: public_get.clone(),
+            }),
+        }))
+        .unwrap();
+
+        // 3b) Polling agent.list also invalidates the cached miss immediately.
+        let fresh_list: serde_json::Value =
+            serde_json::from_str(&app.handle_api_request(Request {
+                id: "agy-list-2".into(),
+                method: Method::AgentList(AgentListParams { local_only: true }),
+            }))
+            .unwrap();
+
+        app.shutdown_terminal_runtime(term_get);
+        app.shutdown_terminal_runtime(term_list);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(
+            fresh_get["result"]["agent"]["agent_session"]["value"].as_str(),
+            Some(conv_get),
+            "explicit agent.get must bypass negative cache and resolve immediately: {fresh_get}"
+        );
+        let fresh_list_agent = fresh_list["result"]["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["pane_id"].as_str() == Some(public_list.as_str()))
+            .expect("agy-list pane present after open");
+        assert_eq!(
+            fresh_list_agent["agent_session"]["value"].as_str(),
+            Some(conv_list),
+            "agent.list polling must invalidate cached miss when session evidence appears: {fresh_list_agent}"
+        );
     }
 }

@@ -42,7 +42,9 @@
 //! capability-bound identity that would make it a real boundary is the
 //! durable-identity follow-up (issue #49).
 
+use std::collections::VecDeque;
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use base64::Engine as _;
 
@@ -60,6 +62,140 @@ use crate::persist::gram::{
     new_id, GramDirection as StoredDirection, GramFile, GramItem, MAX_LABEL_BYTES, MAX_MIME_BYTES,
     MAX_TEXT_BYTES,
 };
+
+/// Bounds concurrent full-attachment `gram.get_file` materializations so
+/// simultaneous large downloads (up to 100 MiB each) do not spike memory
+/// while still keeping disk/base64 work off the single-threaded app loop.
+const MAX_CONCURRENT_FULL_GRAM_DOWNLOADS: usize = 4;
+const MAX_QUEUED_FULL_GRAM_DOWNLOADS: usize = 64;
+
+type DownloadJob = Box<dyn FnOnce() + Send + 'static>;
+
+struct FullDownloadPoolState {
+    active_workers: usize,
+    queue: VecDeque<DownloadJob>,
+}
+
+struct FullDownloadPool {
+    max_workers: usize,
+    max_queued: usize,
+    state: Mutex<FullDownloadPoolState>,
+}
+
+#[derive(Debug)]
+enum FullDownloadSubmitError {
+    Busy,
+    Spawn(std::io::Error),
+}
+
+struct FullDownloadWorkerGuard {
+    pool: Arc<FullDownloadPool>,
+    finished_normally: bool,
+}
+
+impl Drop for FullDownloadWorkerGuard {
+    fn drop(&mut self) {
+        if self.finished_normally {
+            return;
+        }
+        let should_spawn = {
+            let mut state = self
+                .pool
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.active_workers = state.active_workers.saturating_sub(1);
+            if !state.queue.is_empty() && state.active_workers < self.pool.max_workers {
+                state.active_workers += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if should_spawn && self.pool.spawn_worker().is_err() {
+            let mut state = self
+                .pool
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.active_workers = state.active_workers.saturating_sub(1);
+        }
+    }
+}
+
+impl FullDownloadPool {
+    fn new(max_workers: usize, max_queued: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max_workers: max_workers.max(1),
+            max_queued: max_queued.max(1),
+            state: Mutex::new(FullDownloadPoolState {
+                active_workers: 0,
+                queue: VecDeque::new(),
+            }),
+        })
+    }
+
+    fn submit(self: &Arc<Self>, job: DownloadJob) -> Result<(), FullDownloadSubmitError> {
+        let should_spawn = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.queue.len() >= self.max_queued {
+                return Err(FullDownloadSubmitError::Busy);
+            }
+            state.queue.push_back(job);
+            if state.active_workers < self.max_workers {
+                state.active_workers += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if should_spawn {
+            if let Err(err) = self.spawn_worker() {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.active_workers = state.active_workers.saturating_sub(1);
+                if state.active_workers == 0 {
+                    let _ = state.queue.pop_back();
+                    return Err(FullDownloadSubmitError::Spawn(err));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn spawn_worker(self: &Arc<Self>) -> std::io::Result<()> {
+        let pool = Arc::clone(self);
+        crate::thread_spawn::spawn_named("herdr-gram-file", move || {
+            let mut guard = FullDownloadWorkerGuard {
+                pool: Arc::clone(&pool),
+                finished_normally: false,
+            };
+            loop {
+                let next_job = {
+                    let mut state = pool.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(job) = state.queue.pop_front() {
+                        Some(job)
+                    } else {
+                        state.active_workers = state.active_workers.saturating_sub(1);
+                        guard.finished_normally = true;
+                        None
+                    }
+                };
+                let Some(job) = next_job else {
+                    break;
+                };
+                job();
+            }
+        })
+        .map(|_| ())
+    }
+}
+
+static FULL_GRAM_DOWNLOAD_POOL: LazyLock<Arc<FullDownloadPool>> = LazyLock::new(|| {
+    FullDownloadPool::new(
+        MAX_CONCURRENT_FULL_GRAM_DOWNLOADS,
+        MAX_QUEUED_FULL_GRAM_DOWNLOADS,
+    )
+});
 
 /// Ceiling on a `gram.list` page. A page is meant to be one screenful plus the
 /// scroll ahead of it; 500 is far past that and still an order of magnitude under
@@ -915,21 +1051,40 @@ impl App {
         };
         let reply = respond_to.clone();
         let reply_id = id.clone();
-        let thread_name = if params.thumbnail.is_some() {
-            "herdr-gram-thumbnail"
+        if params.thumbnail.is_some() {
+            let spawned = crate::thread_spawn::spawn_named("herdr-gram-thumbnail", move || {
+                let _ = reply.send(gram_file_response(reply_id, &params, identity.as_deref()));
+            });
+            if let Err(err) = spawned {
+                tracing::warn!(err = %err, "failed to spawn gram thumbnail reader");
+                let _ = respond_to.send(encode_error(
+                    id,
+                    "gram_file_error",
+                    format!("could not start the file reader: {err}"),
+                ));
+            }
         } else {
-            "herdr-gram-file"
-        };
-        let spawned = crate::thread_spawn::spawn_named(thread_name, move || {
-            let _ = reply.send(gram_file_response(reply_id, &params, identity.as_deref()));
-        });
-        if let Err(err) = spawned {
-            tracing::warn!(err = %err, "failed to spawn gram file reader");
-            let _ = respond_to.send(encode_error(
-                id,
-                "gram_file_error",
-                format!("could not start the file reader: {err}"),
-            ));
+            let submitted = FULL_GRAM_DOWNLOAD_POOL.submit(Box::new(move || {
+                let _ = reply.send(gram_file_response(reply_id, &params, identity.as_deref()));
+            }));
+            match submitted {
+                Ok(()) => {}
+                Err(FullDownloadSubmitError::Busy) => {
+                    let _ = respond_to.send(encode_error(
+                        id,
+                        "gram_file_busy",
+                        "too many full gram attachment downloads in progress; retry shortly",
+                    ));
+                }
+                Err(FullDownloadSubmitError::Spawn(err)) => {
+                    tracing::warn!(err = %err, "failed to spawn gram file reader");
+                    let _ = respond_to.send(encode_error(
+                        id,
+                        "gram_file_error",
+                        format!("could not start the file reader: {err}"),
+                    ));
+                }
+            }
         }
         true
     }
@@ -2343,6 +2498,88 @@ mod tests {
                 .unwrap();
             assert_eq!(decoded, payload);
         });
+    }
+
+    #[test]
+    fn full_gram_download_pool_bounds_concurrency_off_calling_thread() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let pool = FullDownloadPool::new(2, 4);
+        let caller_tid = std::thread::current().id();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+
+        let submit_job = |idx: usize| {
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            let done_tx = done_tx.clone();
+            let started_tx = started_tx.clone();
+            let release_rx = Arc::clone(&release_rx);
+            pool.submit(Box::new(move || {
+                assert_ne!(
+                    std::thread::current().id(),
+                    caller_tid,
+                    "download must run off the app thread"
+                );
+                let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
+                peak.fetch_max(cur, Ordering::AcqRel);
+                let _ = started_tx.send(idx);
+                if idx < 2 {
+                    let _ = release_rx.lock().unwrap().recv();
+                }
+                if idx == 2 {
+                    active.fetch_sub(1, Ordering::AcqRel);
+                    panic!("simulated worker panic to verify permit release");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                active.fetch_sub(1, Ordering::AcqRel);
+                let _ = done_tx.send(idx);
+            }))
+        };
+
+        // Start 2 workers that block holding both concurrency permits.
+        submit_job(0).unwrap();
+        submit_job(1).unwrap();
+        let _ = started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        let _ = started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+
+        // Fill all 4 queued slots while both workers remain busy.
+        for idx in 2..6 {
+            submit_job(idx).unwrap();
+        }
+
+        // Queue is now full (4 queued jobs waiting behind 2 active workers): 7th must be rejected immediately.
+        assert!(matches!(
+            pool.submit(Box::new(|| {})),
+            Err(FullDownloadSubmitError::Busy)
+        ));
+
+        // Release both blocked workers and confirm all 5 non-panicking jobs finish.
+        release_tx.send(()).unwrap();
+        release_tx.send(()).unwrap();
+        let mut completed = Vec::new();
+        for _ in 0..5 {
+            completed.push(
+                done_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap(),
+            );
+        }
+        completed.sort_unstable();
+        assert_eq!(completed, vec![0, 1, 3, 4, 5]);
+        assert!(
+            peak.load(Ordering::Acquire) <= 2,
+            "peak concurrent full downloads must stay bounded at 2, got {}",
+            peak.load(Ordering::Acquire)
+        );
     }
 
     /// ...and a function of the CONTENT, so any change the client would render also

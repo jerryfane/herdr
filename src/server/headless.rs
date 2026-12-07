@@ -690,7 +690,10 @@ impl HeadlessServer {
                 continue;
             }
 
-            // 8. Wait for next event.
+            // 8. Wait for next event. Flush any pending direct-input metadata
+            // before sleeping so an overflowed `event_tx` wake is never stranded.
+            self.app.drain_pending_direct_input_meta();
+            let direct_input_meta_notify = self.app.direct_input_meta_notify();
             let next_deadline = self
                 .app
                 .next_headless_loop_deadline_with_git_refresh(
@@ -723,6 +726,12 @@ impl HeadlessServer {
                     },
                     _ = sleep_until_or_pending(next_deadline) => LoopEvent::Timer,
                     _ = federation_changed.notified() => LoopEvent::Timer,
+                    _ = async {
+                        match direct_input_meta_notify.as_deref() {
+                            Some(notify) => notify.notified().await,
+                            None => std::future::pending().await,
+                        }
+                    } => LoopEvent::Timer,
                     _ = self.app.render_notify.notified() => LoopEvent::RenderRequested,
                 }
             };
@@ -764,6 +773,7 @@ impl HeadlessServer {
                         needs_full_render = true;
                         needs_graphics_render = false;
                     }
+                    self.app.drain_pending_direct_input_meta();
                 }
                 LoopEvent::Api(msg) => {
                     if self.handle_api_request_with_shutdown_check(*msg) {

@@ -6,6 +6,7 @@ mod api_bridge_unix;
 mod api_bridge_windows;
 mod args;
 mod attach;
+pub(crate) mod bridge_frame;
 mod host;
 mod process;
 mod restart_policy;

@@ -23,6 +23,10 @@ use super::api_bridge_windows as transport;
 use transport::{Connection, ConnectionShutdown};
 
 use super::api_bridge_outbox::{Delivery, Outbox, RequestKey};
+use crate::remote::bridge_frame::{
+    BRIDGE_CANCEL_METHOD as BRIDGE_CANCEL, BRIDGE_FRAME_ENCODING_GZIP,
+    BRIDGE_HELLO_METHOD as BRIDGE_HELLO, BRIDGE_HELLO_RESULT_TYPE,
+};
 use crate::remote::{
     API_BRIDGE_FRAME_BYTES as FRAME_BYTES, API_BRIDGE_MULTI_MAX_IN_FLIGHT as MULTI_MAX_IN_FLIGHT,
     API_BRIDGE_MULTI_MAX_REQUEST_LINE_BYTES as MULTI_MAX_REQUEST_LINE_BYTES,
@@ -273,12 +277,6 @@ impl Drop for TrackedConnection<'_> {
     }
 }
 
-/// Request methods the `--multi` bridge answers itself instead of forwarding.
-/// An older bridge forwards them, and the server answers `invalid_request`,
-/// which tells the client the bridge lacks them.
-const BRIDGE_HELLO: &str = "bridge.hello";
-const BRIDGE_CANCEL: &str = "bridge.cancel";
-
 /// Interactive terminal input RPCs get a dedicated fast-lane worker pool in
 /// `api-bridge --multi` so keystrokes never queue behind or fail `busy` when
 /// the general pool is saturated by long blocking waits (`agent.wait`,
@@ -333,36 +331,24 @@ fn run_multi<R: BufRead, W: Write + Send>(
             result
         });
         let read_result = std::thread::scope(|workers| {
-            for _ in 0..MULTI_MAX_IN_FLIGHT {
-                workers.spawn(|| loop {
-                    let job = jobs_rx
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .recv();
-                    let Ok(job) = job else { return };
-                    if let Err(err) = forward_request(socket_path, &job, &outbox, teardown) {
-                        output_error
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .get_or_insert(err);
-                    }
-                });
-            }
-            for _ in 0..MULTI_INTERACTIVE_WORKERS {
-                workers.spawn(|| loop {
-                    let job = interactive_rx
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .recv();
-                    let Ok(job) = job else { return };
-                    if let Err(err) = forward_request(socket_path, &job, &outbox, teardown) {
-                        output_error
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .get_or_insert(err);
-                    }
-                });
-            }
+            spawn_multi_workers(
+                workers,
+                MULTI_MAX_IN_FLIGHT,
+                &jobs_rx,
+                socket_path,
+                &outbox,
+                teardown,
+                &output_error,
+            );
+            spawn_multi_workers(
+                workers,
+                MULTI_INTERACTIVE_WORKERS,
+                &interactive_rx,
+                socket_path,
+                &outbox,
+                teardown,
+                &output_error,
+            );
             // Moving both senders in means every return path closes both job
             // queues, so the scope's implicit join drains in-flight work.
             read_requests(&mut input, jobs_tx, interactive_tx, &outbox, teardown)
@@ -381,6 +367,29 @@ fn run_multi<R: BufRead, W: Write + Send>(
     read_result
         .and(write_result)
         .and(output_error.map_or(Ok(()), Err))
+}
+
+fn spawn_multi_workers<'scope, 'env>(
+    workers: &'scope std::thread::Scope<'scope, 'env>,
+    count: usize,
+    rx: &'env Mutex<mpsc::Receiver<MultiJob>>,
+    socket_path: &'env Path,
+    outbox: &'env Outbox,
+    teardown: &'env Teardown,
+    output_error: &'env Mutex<Option<io::Error>>,
+) {
+    for _ in 0..count {
+        workers.spawn(move || loop {
+            let job = rx.lock().unwrap_or_else(PoisonError::into_inner).recv();
+            let Ok(job) = job else { return };
+            if let Err(err) = forward_request(socket_path, &job, outbox, teardown) {
+                output_error
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get_or_insert(err);
+            }
+        });
+    }
 }
 
 /// An error reply from the request reader to work it refused: posted, so the
@@ -536,16 +545,17 @@ fn request_params(line: &[u8]) -> serde_json::Value {
 fn answer_hello(line: &[u8], id: &str, outbox: &Outbox) -> io::Result<()> {
     let params = request_params(line);
     let frames = params.get("frames").and_then(serde_json::Value::as_bool) == Some(true);
-    let gzip = params.get("compress").and_then(serde_json::Value::as_str) == Some("gzip");
+    let gzip = params.get("compress").and_then(serde_json::Value::as_str)
+        == Some(BRIDGE_FRAME_ENCODING_GZIP);
     outbox.post_hello(id, frames, gzip, |session| {
         serde_json::json!({
             "id": id,
             "result": {
-                "type": "bridge_hello",
+                "type": BRIDGE_HELLO_RESULT_TYPE,
                 "frames": session.frames,
                 "frame_bytes": FRAME_BYTES,
                 "cancel": true,
-                "compress": session.gzip.then_some("gzip"),
+                "compress": session.gzip.then_some(BRIDGE_FRAME_ENCODING_GZIP),
             }
         })
         .to_string()

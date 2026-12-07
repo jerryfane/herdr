@@ -385,35 +385,7 @@ impl App {
         }
 
         if let AppEvent::DirectInputMeta { target } = ev {
-            if let Some(meta) = target.take_pending_meta() {
-                let terminal_id = target.terminal_id();
-                self.record_terminal_composer_write(
-                    terminal_id,
-                    crate::terminal::ComposerInputSource::Api,
-                    meta.composer_baseline,
-                    true,
-                    false,
-                );
-                if meta.wrote_input {
-                    if meta.saw_mine_origin {
-                        self.record_terminal_input_origin(
-                            terminal_id,
-                            crate::terminal::TurnOrigin::Mine,
-                        );
-                    }
-                    if meta.last_origin == Some(crate::terminal::TurnOrigin::Other) {
-                        self.record_terminal_input_origin(
-                            terminal_id,
-                            crate::terminal::TurnOrigin::Other,
-                        );
-                    }
-                }
-                if let Some(aborted_at) = meta.aborted_at {
-                    if let Some(terminal) = self.state.terminals.get_mut(terminal_id) {
-                        terminal.mark_turn_aborted_at(aborted_at);
-                    }
-                }
-            }
+            self.apply_direct_input_meta(&target);
             return Vec::new();
         }
 
@@ -975,8 +947,7 @@ impl App {
             }
         };
 
-        self.terminal_runtimes.insert(terminal_id.clone(), runtime);
-        self.register_direct_input_for_terminal(&terminal_id);
+        self.insert_terminal_runtime(terminal_id.clone(), runtime);
         if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
             terminal.clear_agent_runtime_identity_after_respawn();
             terminal.pending_launch_env.clear();
@@ -1550,10 +1521,57 @@ impl App {
         self.handle_api_request_after_internal_events_drained(request)
     }
 
+    pub(crate) fn apply_direct_input_meta(
+        &mut self,
+        target: &crate::api::input_registry::DirectInputTarget,
+    ) {
+        let Some(meta) = target.take_pending_meta() else {
+            return;
+        };
+        let terminal_id = target.terminal_id();
+        self.record_terminal_composer_write(
+            terminal_id,
+            crate::terminal::ComposerInputSource::Api,
+            meta.composer_baseline,
+            true,
+            false,
+        );
+        if meta.wrote_input {
+            if meta.saw_mine_origin {
+                self.record_terminal_input_origin(terminal_id, crate::terminal::TurnOrigin::Mine);
+            }
+            if meta.last_origin == Some(crate::terminal::TurnOrigin::Other) {
+                self.record_terminal_input_origin(terminal_id, crate::terminal::TurnOrigin::Other);
+            }
+        }
+        if let Some(aborted_at) = meta.aborted_at {
+            if let Some(terminal) = self.state.terminals.get_mut(terminal_id) {
+                terminal.mark_turn_aborted_at(aborted_at);
+            }
+        }
+    }
+
+    /// Drain any direct-input metadata queued in `DirectInputRegistry`,
+    /// including updates whose `AppEvent::DirectInputMeta` wake could not be
+    /// enqueued because `event_tx` was full.
+    pub(crate) fn drain_pending_direct_input_meta(&mut self) {
+        let Some(registry) = self.direct_input.as_ref() else {
+            return;
+        };
+        if !registry.has_pending_meta() {
+            return;
+        }
+        let targets = registry.drain_pending_meta();
+        for target in targets {
+            self.apply_direct_input_meta(&target);
+        }
+    }
+
     pub(crate) fn handle_api_request_after_internal_events_drained(
         &mut self,
         request: crate::api::schema::Request,
     ) -> String {
+        self.drain_pending_direct_input_meta();
         self.sync_pending_terminal_titles();
         use crate::api::schema::{
             ErrorBody, ErrorResponse, Method, ResponseResult, SuccessResponse,

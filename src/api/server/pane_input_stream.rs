@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::api::input_registry::{DirectInputRegistry, DirectSendError};
+use crate::api::input_registry::{DirectInputRegistry, DirectSendError, GuardedDirectSendError};
 use crate::api::schema::{
     ErrorBody, ErrorResponse, Method, PaneInputStreamParams, PaneSendInputParams,
     PaneSendTextParams, Request, ResponseResult, SuccessResponse,
@@ -149,6 +149,35 @@ fn scoped(method: Method, fenced: Option<u64>) -> Method {
     }
 }
 
+struct AttachmentReservation<'a> {
+    registry: &'a DirectInputRegistry,
+    id: u64,
+    active: bool,
+}
+
+impl<'a> AttachmentReservation<'a> {
+    fn new(registry: &'a DirectInputRegistry) -> Self {
+        Self {
+            registry,
+            id: registry.reserve_attachment(),
+            active: true,
+        }
+    }
+
+    fn take(mut self) -> Option<Arc<crate::api::input_registry::DirectInputTarget>> {
+        self.active = false;
+        self.registry.take_attachment(self.id)
+    }
+}
+
+impl Drop for AttachmentReservation<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.registry.remove_attachment(self.id);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn serve_with_open_timeout(
     stream: &mut ApiStream,
@@ -164,12 +193,12 @@ fn serve_with_open_timeout(
     let pane_id = params.pane_id.clone();
     let input_source = params.input_source;
     let stream_active = Arc::new(AtomicBool::new(true));
-    let attachment_id = if fenced.is_none() {
-        direct_input.map(|registry| registry.next_attachment_id())
+    let attachment = if fenced.is_none() {
+        direct_input.map(|registry| AttachmentReservation::new(registry))
     } else {
         None
     };
-    params.stream_attachment_id = attachment_id;
+    params.stream_attachment_id = attachment.as_ref().map(|reservation| reservation.id);
 
     // Open handshake: validate the pane exists (and reject an unknown pane) before
     // upgrading the connection into a held-open frame loop.
@@ -184,15 +213,12 @@ fn serve_with_open_timeout(
         Some(open_timeout),
     );
     if api_response_outcome(&open_response) != "ok" {
-        if let (Some(registry), Some(attachment_id)) = (direct_input, attachment_id) {
-            registry.remove_attachment(attachment_id);
-        }
+        drop(attachment);
         stream_active.store(false, Ordering::Release);
         return write_text_line_allow_disconnect(stream, &open_response);
     }
 
-    let direct_target =
-        attachment_id.and_then(|id| direct_input.and_then(|registry| registry.take_attachment(id)));
+    let direct_target = attachment.and_then(AttachmentReservation::take);
 
     if let Err(err) = write_json_line(
         stream,
@@ -346,13 +372,17 @@ fn serve_frames_buffered(
 
         // Direct fast path: unfenced raw text frames push straight to the pane's
         // PTY actor without waiting on the single-threaded HeadlessServer loop.
+        // Re-check any browser grant before every backpressured retry so a
+        // revoked or narrowed grant can never outlive its authorization.
         if frame.keys.is_empty() && fenced.is_none() {
             if let Some(target) = direct_target.as_ref().filter(|target| target.is_alive()) {
-                match target.send_text(
+                let mut retry_guard = || guard.as_mut().and_then(|check| check(true));
+                match target.send_text_guarded(
                     &frame.text,
                     input_source,
                     Some(running),
                     Some(stream_active),
+                    Some(&mut retry_guard),
                 ) {
                     Ok(()) => {
                         if ack {
@@ -360,8 +390,11 @@ fn serve_frames_buffered(
                         }
                         continue;
                     }
-                    Err(DirectSendError::Cancelled) => return Ok(()),
-                    Err(DirectSendError::Full) => {
+                    Err(GuardedDirectSendError::Guard(line)) => {
+                        return write_text_line_allow_disconnect(stream, &line);
+                    }
+                    Err(GuardedDirectSendError::Send(DirectSendError::Cancelled)) => return Ok(()),
+                    Err(GuardedDirectSendError::Send(DirectSendError::Full)) => {
                         write_json_line_allow_disconnect(
                             stream,
                             &InputFrameError {
@@ -374,8 +407,11 @@ fn serve_frames_buffered(
                         )?;
                         return Ok(());
                     }
-                    Err(DirectSendError::Closed) => {
+                    Err(GuardedDirectSendError::Send(DirectSendError::Closed)) => {
                         *direct_target = None;
+                        if let Some(line) = guard.as_mut().and_then(|check| check(true)) {
+                            return write_text_line_allow_disconnect(stream, &line);
+                        }
                     }
                 }
             } else if direct_target.is_some() {
@@ -1101,5 +1137,181 @@ mod tests {
         drop(client);
         running.store(false, Ordering::Relaxed);
         assert!(server_thread.join().unwrap().is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guarded_direct_input_stream_rejects_backpressured_frame_when_grant_revoked() {
+        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let (pty_tx, mut pty_rx) = mpsc::channel::<bytes::Bytes>(1);
+        let (event_tx, _event_rx) = mpsc::channel::<crate::events::AppEvent>(4);
+        pty_tx
+            .try_send(bytes::Bytes::from_static(b"prefill"))
+            .unwrap();
+
+        let alive = Arc::new(AtomicBool::new(true));
+        let registry = DirectInputRegistry::new();
+        let target = crate::api::input_registry::DirectInputTarget::new(
+            crate::terminal::TerminalId::from_persisted("t_guarded".into()),
+            crate::pane::DirectInputHandle::test_from_channel(pty_tx, Arc::clone(&alive)),
+            event_tx,
+        );
+
+        let (mut client, server, _path) = local_stream_pair();
+        client
+            .set_recv_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let running = Arc::new(AtomicBool::new(true));
+        let server_running = Arc::clone(&running);
+        let server_registry = Arc::clone(&registry);
+        let revoked = Arc::new(AtomicBool::new(false));
+        let guard_revoked = Arc::clone(&revoked);
+        let full_checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let guard_checks = Arc::clone(&full_checks);
+
+        let server_thread = std::thread::spawn(move || {
+            let mut stream = ApiStream::Local(server);
+            let mut guard = |now: bool| {
+                if now {
+                    guard_checks.fetch_add(1, Ordering::AcqRel);
+                }
+                guard_revoked.load(Ordering::Acquire).then(|| {
+                    r#"{"id":"in_guard","error":{"code":"owner_not_granted","message":"revoked"}}"#
+                        .to_string()
+                })
+            };
+            serve_guarded(
+                &mut stream,
+                "in_guard".into(),
+                PaneInputStreamParams {
+                    pane_id: "w1:p1".into(),
+                    input_source: Some(crate::api::schema::InputSource::App),
+                    stream_attachment_id: None,
+                },
+                &api_tx,
+                &server_running,
+                &mut guard,
+                Some(&server_registry),
+            )
+        });
+
+        let open = api_rx.blocking_recv().unwrap();
+        let attachment_id = match &open.request.method {
+            Method::PaneInputStreamOpen(params) => params.stream_attachment_id.unwrap(),
+            other => panic!("unexpected open request: {other:?}"),
+        };
+        registry.register_attachment(attachment_id, Arc::clone(&target));
+        respond_ok(open);
+        let _open_ack = read_response_line(&mut client);
+
+        client
+            .write_all(b"{\"seq\":1,\"text\":\"secret\",\"ack\":true}\n")
+            .unwrap();
+        client.flush().unwrap();
+
+        // Wait until the frame passed the initial check and entered the backpressure retry loop.
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while full_checks.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(full_checks.load(Ordering::Acquire) >= 1);
+        std::thread::sleep(Duration::from_millis(20));
+
+        // Revoke the grant BEFORE freeing a slot in the PTY channel.
+        revoked.store(true, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(25));
+        assert_eq!(
+            pty_rx.try_recv().unwrap(),
+            bytes::Bytes::from_static(b"prefill")
+        );
+
+        let reply_line = read_response_line(&mut client);
+        let reply: serde_json::Value = serde_json::from_str(&reply_line).unwrap();
+        assert_eq!(
+            reply["error"]["code"], "owner_not_granted",
+            "revoked grant during backpressure retry must abort the stream: {reply}"
+        );
+        assert!(
+            pty_rx.try_recv().is_err(),
+            "revoked frame must never be enqueued when PTY queue space opens"
+        );
+
+        drop(client);
+        running.store(false, Ordering::Relaxed);
+        assert!(server_thread.join().unwrap().is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timed_out_open_does_not_leak_abandoned_attachment() {
+        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let (pty_tx, _pty_rx) = mpsc::channel::<bytes::Bytes>(4);
+        let (event_tx, _event_rx) = mpsc::channel::<crate::events::AppEvent>(4);
+        let alive = Arc::new(AtomicBool::new(true));
+        let registry = DirectInputRegistry::new();
+        let target = crate::api::input_registry::DirectInputTarget::new(
+            crate::terminal::TerminalId::from_persisted("t_leak".into()),
+            crate::pane::DirectInputHandle::test_from_channel(pty_tx, Arc::clone(&alive)),
+            event_tx,
+        );
+
+        let (mut client, server, _path) = local_stream_pair();
+        client
+            .set_recv_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let running = Arc::new(AtomicBool::new(true));
+        let server_running = Arc::clone(&running);
+        let server_registry = Arc::clone(&registry);
+
+        let server_thread = std::thread::spawn(move || {
+            let mut stream = ApiStream::Local(server);
+            serve_with_open_timeout(
+                &mut stream,
+                "in_timeout".into(),
+                PaneInputStreamParams {
+                    pane_id: "w1:p1".into(),
+                    input_source: None,
+                    stream_attachment_id: None,
+                },
+                None,
+                &api_tx,
+                &server_running,
+                Duration::from_millis(30),
+                None,
+                Some(&server_registry),
+            )
+        });
+
+        // Do not answer `open` until after the client receives the timeout error.
+        let open = api_rx.blocking_recv().unwrap();
+        let attachment_id = match &open.request.method {
+            Method::PaneInputStreamOpen(params) => params.stream_attachment_id.unwrap(),
+            other => panic!("unexpected open request: {other:?}"),
+        };
+        let timeout_reply: ErrorResponse =
+            serde_json::from_str(&read_response_line(&mut client)).unwrap();
+        assert_eq!(timeout_reply.error.code, "server_unavailable");
+        assert!(server_thread.join().unwrap().is_ok());
+
+        // Simulate the app processing the queued open request AFTER timeout cleanup ran.
+        assert!(
+            !registry.register_attachment(attachment_id, Arc::clone(&target)),
+            "late open after timeout must not publish into an abandoned reservation"
+        );
+        let _ = open.respond_to.send(
+            serde_json::to_string(&SuccessResponse {
+                id: open.request.id,
+                result: ResponseResult::Ok {},
+            })
+            .unwrap(),
+        );
+
+        assert_eq!(registry.attachment_count_for_test(), 0);
+        assert!(registry.take_attachment(attachment_id).is_none());
+        assert_eq!(
+            Arc::strong_count(&target),
+            1,
+            "registry must not retain a strong ref to an abandoned target"
+        );
     }
 }

@@ -42,6 +42,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::client::ProxyError;
 use crate::api::schema::{Method, PingParams, Request};
+use crate::remote::bridge_frame::{
+    BridgeFrameHeader, BRIDGE_HELLO_METHOD, BRIDGE_HELLO_RESULT_TYPE,
+};
 use crate::remote::{API_BRIDGE_MULTI_MAX_IN_FLIGHT, API_BRIDGE_MULTI_STREAMING_METHODS};
 
 /// Largest response line the channel buffers. It covers the largest one-shot
@@ -695,7 +698,7 @@ impl Connection {
         if supports_frames {
             let mut hello_line = serde_json::to_vec(&serde_json::json!({
                 "id": hello_id,
-                "method": "bridge.hello",
+                "method": BRIDGE_HELLO_METHOD,
                 "params": { "frames": true },
             }))
             .map_err(io::Error::other)?;
@@ -706,7 +709,7 @@ impl Connection {
                     ProxyError::Connect(error) | ProxyError::Read(error) => error,
                 })?;
             let hello_reply =
-                self.wait_handshake_reply(&hello_replies, deadline, abort, "bridge.hello")?;
+                self.wait_handshake_reply(&hello_replies, deadline, abort, BRIDGE_HELLO_METHOD)?;
             if !bridge_hello_enabled_frames(&hello_reply.line) {
                 tracing::debug!(
                     "federation peer bridge did not enable frames on bridge.hello; staying unframed"
@@ -815,20 +818,11 @@ fn bridge_hello_enabled_frames(line: &[u8]) -> bool {
     value
         .pointer("/result/type")
         .and_then(serde_json::Value::as_str)
-        == Some("bridge_hello")
+        == Some(BRIDGE_HELLO_RESULT_TYPE)
         && value
             .pointer("/result/frames")
             .and_then(serde_json::Value::as_bool)
             == Some(true)
-}
-
-#[derive(Deserialize)]
-struct FrameHeader {
-    frame: String,
-    len: usize,
-    last: bool,
-    #[serde(default)]
-    abort: bool,
 }
 
 #[derive(Default)]
@@ -926,7 +920,7 @@ fn dispatch_replies(reader: &mut impl BufRead, shared: &ConnectionShared) -> io:
             );
         }
         line.pop();
-        let header: FrameHeader = match serde_json::from_slice(&line) {
+        let header = match BridgeFrameHeader::parse(&line) {
             Ok(header) => header,
             Err(_) => {
                 return io::Error::new(

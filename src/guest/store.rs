@@ -3,9 +3,8 @@
 //! is 0700 and every file 0600, repaired on each load.
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -141,11 +140,6 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::rename(&tmp, path).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })?;
-    if path.file_name() == Some(OsStr::new("guests.json")) {
-        if let Some(dir) = path.parent() {
-            invalidate_store_cache(dir);
-        }
-    }
     Ok(())
 }
 
@@ -541,14 +535,54 @@ pub(crate) fn store_cache_disk_loads_for_test() -> u64 {
     STORE_CACHE_DISK_LOADS.load(Ordering::Acquire)
 }
 
-fn load_store_unlocked(dir: &Path) -> io::Result<GuestStore> {
+/// Read `guests.json` from a single open file descriptor, verify its stamp
+/// against the same open descriptor and post-read path metadata, and return
+/// `Some(stamp)` only when the path still points to the exact file we read.
+/// An out-of-band replacement between open and post-read stat returns
+/// `cacheable_stamp = None` so stale bytes are never cached under a new stamp.
+fn read_store_and_verified_stamp(
+    path: &Path,
+    after_fd_read: impl FnOnce(),
+) -> io::Result<(GuestStore, Option<Option<StoreFileStamp>>)> {
     #[cfg(test)]
     STORE_CACHE_DISK_LOADS.fetch_add(1, Ordering::Release);
-    match read_private(&dir.join("guests.json"))? {
-        Some(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err)),
-        None => Ok(GuestStore::default()),
+    match fs::File::open(path) {
+        Ok(mut file) => {
+            let meta = file.metadata()?;
+            if meta.permissions().mode() & 0o777 != FILE_MODE {
+                file.set_permissions(fs::Permissions::from_mode(FILE_MODE))?;
+            }
+            let stamp_before = StoreFileStamp::from_metadata(&file.metadata()?);
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            let stamp_after = StoreFileStamp::from_metadata(&file.metadata()?);
+            after_fd_read();
+            let store = serde_json::from_slice(&bytes)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            let path_stamp = store_file_stamp(path)?;
+            let cacheable_stamp = (stamp_before == stamp_after && path_stamp == Some(stamp_after))
+                .then_some(Some(stamp_after));
+            Ok((store, cacheable_stamp))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            after_fd_read();
+            let path_stamp = store_file_stamp(path)?;
+            let cacheable_stamp = path_stamp.is_none().then_some(None);
+            Ok((GuestStore::default(), cacheable_stamp))
+        }
+        Err(err) => Err(err),
     }
+}
+
+fn load_store_unlocked(dir: &Path) -> io::Result<GuestStore> {
+    let (store, _) = read_store_and_verified_stamp(&dir.join("guests.json"), || {})?;
+    Ok(store)
+}
+
+fn write_store_unlocked(dir: &Path, store: &GuestStore) -> io::Result<()> {
+    write_private(&dir.join("guests.json"), &serde_json::to_vec_pretty(store)?)?;
+    invalidate_store_cache(dir);
+    Ok(())
 }
 
 pub(crate) fn load_store(dir: &Path) -> io::Result<GuestStore> {
@@ -561,6 +595,13 @@ pub(crate) fn load_store(dir: &Path) -> io::Result<GuestStore> {
 /// per-frame `pane.input.stream` owner-gate checks while observing revocations,
 /// scope changes, and external file replacements immediately.
 pub(crate) fn load_store_cached(dir: &Path) -> io::Result<Arc<GuestStore>> {
+    load_store_cached_with_hook(dir, || {})
+}
+
+fn load_store_cached_with_hook(
+    dir: &Path,
+    after_fd_read: impl FnOnce(),
+) -> io::Result<Arc<GuestStore>> {
     let path = dir.join("guests.json");
     let current_stamp = store_file_stamp(&path)?;
     if current_stamp.is_none_or(|stamp| stamp.mode == FILE_MODE) {
@@ -573,31 +614,32 @@ pub(crate) fn load_store_cached(dir: &Path) -> io::Result<Arc<GuestStore>> {
         }
     }
 
-    let (store, loaded_stamp) = with_lock(dir, || {
-        let store = load_store_unlocked(dir)?;
-        let stamp = store_file_stamp(&path)?;
-        Ok((store, stamp))
-    })?;
+    let (store, cacheable_stamp) =
+        with_lock(dir, || read_store_and_verified_stamp(&path, after_fd_read))?;
 
     let store = Arc::new(store);
     let mut cache = STORE_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    if !cache.contains_key(dir) && cache.len() >= STORE_CACHE_MAX_DIRS {
-        if let Some(evict) = cache
-            .iter()
-            .min_by_key(|(_, entry)| entry.last_used)
-            .map(|(key, _)| key.clone())
-        {
-            cache.remove(&evict);
+    if let Some(loaded_stamp) = cacheable_stamp {
+        if !cache.contains_key(dir) && cache.len() >= STORE_CACHE_MAX_DIRS {
+            if let Some(evict) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+            {
+                cache.remove(&evict);
+            }
         }
+        cache.insert(
+            dir.to_path_buf(),
+            CachedGuestStore {
+                stamp: loaded_stamp,
+                store: Arc::clone(&store),
+                last_used: STORE_CACHE_TICK.fetch_add(1, Ordering::Relaxed),
+            },
+        );
+    } else {
+        cache.remove(dir);
     }
-    cache.insert(
-        dir.to_path_buf(),
-        CachedGuestStore {
-            stamp: loaded_stamp,
-            store: Arc::clone(&store),
-            last_used: STORE_CACHE_TICK.fetch_add(1, Ordering::Relaxed),
-        },
-    );
     Ok(store)
 }
 
@@ -607,7 +649,7 @@ pub(crate) fn update_store<T>(
     dir: &Path,
     mutate: impl FnOnce(&mut GuestStore) -> (T, bool),
 ) -> io::Result<T> {
-    let (value, changed) = with_lock(dir, || {
+    with_lock(dir, || {
         let mut store = load_store_unlocked(dir)?;
         let (value, changed) = mutate(&mut store);
         if changed {
@@ -620,17 +662,10 @@ pub(crate) fn update_store<T>(
                         > now
             });
             super::owner::prune(&mut store.owners, now);
-            write_private(
-                &dir.join("guests.json"),
-                &serde_json::to_vec_pretty(&store)?,
-            )?;
+            write_store_unlocked(dir, &store)?;
         }
-        Ok((value, changed))
-    })?;
-    if changed {
-        invalidate_store_cache(dir);
-    }
-    Ok(value)
+        Ok(value)
+    })
 }
 
 /// At least one non-revoked guest, one unexpired unused invite, one live
@@ -2272,5 +2307,43 @@ pub(crate) mod tests {
         assert!(!text.contains("former_names"), "{text}");
         let store = load_store(&dir.0).unwrap();
         assert!(store.guests[0].former_names.is_empty());
+    }
+
+    #[test]
+    fn load_store_cached_does_not_cache_stale_contents_after_out_of_band_replacement() {
+        let dir = TempDir::new("cached-replace-race");
+        let store_path = dir.0.join("guests.json");
+        let v1 = invite(&dir.0, at(1_000));
+        accept(&v1, &[1; 32], at(2_000), &dir.0);
+        let v1_store = load_store(&dir.0).unwrap();
+        assert_eq!(v1_store.guests.len(), 1);
+        let first_guest_id = v1_store.guests[0].guest_id.clone();
+
+        // Prepare a second serialized store (with zero guests, e.g. external replacement).
+        let v2_bytes = serde_json::to_vec_pretty(&GuestStore::default()).unwrap();
+        invalidate_store_cache(&dir.0);
+
+        // Simulate an out-of-band atomic rename replacing `guests.json` AFTER
+        // the FD read completes and BEFORE post-read path metadata is checked.
+        let replaced_during_read = load_store_cached_with_hook(&dir.0, || {
+            let tmp = dir.0.join("external.tmp");
+            fs::write(&tmp, &v2_bytes).unwrap();
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(FILE_MODE)).unwrap();
+            fs::rename(&tmp, &store_path).unwrap();
+        })
+        .unwrap();
+        assert_eq!(
+            replaced_during_read.guests.len(),
+            1,
+            "the in-flight read returns the consistent FD snapshot it read"
+        );
+        assert_eq!(replaced_during_read.guests[0].guest_id, first_guest_id);
+
+        // The next cached lookup MUST NOT serve v1 under v2's stamp; it must read v2.
+        let after = load_store_cached(&dir.0).unwrap();
+        assert!(
+            after.guests.is_empty(),
+            "stale v1 contents must not be cached under the replacement file's stamp"
+        );
     }
 }

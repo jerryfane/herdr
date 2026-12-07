@@ -372,13 +372,12 @@ impl App {
             extra_env,
         )?;
         let terminal_id = terminal.id.clone();
-        self.terminal_runtimes.insert(terminal_id.clone(), runtime);
         self.state.terminals.insert(terminal_id.clone(), terminal);
         self.state.workspaces.push(ws);
-        self.register_direct_input_for_terminal(&terminal_id);
         let idx = self.state.workspaces.len() - 1;
         self.state
             .remove_alias_shadowed_by_new_pane(self.state.workspaces[idx].tabs[0].root_pane);
+        self.insert_terminal_runtime(terminal_id, runtime);
         let workspace_id = self.state.workspaces[idx].id.clone();
         let root_pane = self.state.workspaces[idx].tabs[0].root_pane.raw();
         crate::logging::workspace_created(&workspace_id, root_pane);

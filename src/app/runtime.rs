@@ -386,6 +386,7 @@ impl App {
             had_event = true;
             changed |= self.handle_internal_event_with_render_impact(ev);
         }
+        self.drain_pending_direct_input_meta();
         (had_event, changed)
     }
 }

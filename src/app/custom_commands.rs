@@ -342,11 +342,12 @@ impl App {
             }
         };
         let terminal_id = new_pane.terminal.id.clone();
-        self.terminal_runtimes
-            .insert(terminal_id.clone(), new_pane.runtime);
         self.state
             .remove_alias_shadowed_by_new_pane(new_pane.pane_id);
-        self.state.terminals.insert(terminal_id, new_pane.terminal);
+        self.state
+            .terminals
+            .insert(terminal_id.clone(), new_pane.terminal);
+        self.insert_terminal_runtime(terminal_id, new_pane.runtime);
 
         if let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) {
             self.state.toast = Some(crate::app::state::ToastNotification {
@@ -404,11 +405,10 @@ impl App {
             host_terminal_appearance,
         )?;
         let new_pane_id = new_pane.pane_id;
-        self.terminal_runtimes
-            .insert(new_pane.terminal.id.clone(), new_pane.runtime);
+        let new_terminal_id = new_pane.terminal.id.clone();
         self.state
             .terminals
-            .insert(new_pane.terminal.id.clone(), new_pane.terminal);
+            .insert(new_terminal_id.clone(), new_pane.terminal);
         let new_focus_target = crate::app::state::PaneFocusTarget {
             workspace_id: ws.id.clone(),
             pane_id: new_pane_id,
@@ -434,6 +434,7 @@ impl App {
             },
         );
         self.state.remove_alias_shadowed_by_new_pane(new_pane_id);
+        self.insert_terminal_runtime(new_terminal_id, new_pane.runtime);
         self.state.mode = Mode::Terminal;
         Ok(())
     }

@@ -1106,3 +1106,109 @@ fn ping_advertises_the_menu_flags_the_scope_allows_and_the_host_has() {
     );
     crate::api::set_topics_switch_configured(false);
 }
+
+#[test]
+fn owner_send_text_rejects_backpressured_write_when_grant_revoked_or_narrowed() {
+    for narrow_only in [false, true] {
+        let harness = start(if narrow_only {
+            "owner-send-text-bp-narrow"
+        } else {
+            "owner-send-text-bp-revoke"
+        });
+        let pane_id = harness.pane_ids[0].clone();
+        let (pty_tx, mut pty_rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(1);
+        pty_tx
+            .try_send(bytes::Bytes::from_static(b"prefill"))
+            .unwrap();
+        let alive = Arc::new(AtomicBool::new(true));
+        let (event_tx, _event_rx) = tokio::sync::mpsc::channel::<crate::events::AppEvent>(4);
+        let direct_input = crate::api::input_registry::DirectInputRegistry::new();
+        direct_input.register_pane(
+            pane_id.clone(),
+            crate::api::input_registry::DirectInputTarget::new(
+                crate::terminal::TerminalId::from_persisted("t_owner_bp".into()),
+                crate::pane::DirectInputHandle::test_from_channel(pty_tx, Arc::clone(&alive)),
+                event_tx,
+            ),
+        );
+
+        let principal = owner(&harness, OwnerScope::Terminal);
+        let grant_id = principal.grant_id.clone();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (api_tx, event_hub, running) = (
+            harness.api_tx.clone(),
+            harness.event_hub.clone(),
+            Arc::clone(&harness.running),
+        );
+        let server_direct = Arc::clone(&direct_input);
+        let handle = std::thread::spawn(move || {
+            let stream = ApiStream::Local(crate::ipc::LocalStream::from(
+                interprocess::os::unix::uds_local_socket::Stream::from(server),
+            ));
+            let _ = crate::api::server::handle_principal_connection_with_input(
+                stream,
+                &api_tx,
+                &event_hub,
+                &running,
+                None,
+                None,
+                ConnectionPrincipal::OwnerBrowser(principal),
+                &HashMap::new(),
+                None,
+                Some(&server_direct),
+            );
+        });
+
+        let req = json!({
+            "id": "st_bp",
+            "method": "pane.send_text",
+            "params": {"pane_id": pane_id, "text": "secret"}
+        });
+        writeln!(client, "{req}").unwrap();
+        client.flush().unwrap();
+
+        // Give `pane.send_text` time to pass initial admission and enter backpressure retry.
+        std::thread::sleep(Duration::from_millis(40));
+
+        if narrow_only {
+            renew_in(
+                &harness.dir.0,
+                &grant_id,
+                3600,
+                Some(OwnerScope::Chat),
+                now_ms(),
+            )
+            .unwrap();
+        } else {
+            remove_in(&harness.dir.0, RemoveTarget::Grant(&grant_id), now_ms()).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(
+            pty_rx.try_recv().unwrap(),
+            bytes::Bytes::from_static(b"prefill")
+        );
+
+        let mut reader = BufReader::new(client);
+        let reply = read_reply(&mut reader).unwrap();
+        let expected_code = if narrow_only {
+            "owner_forbidden"
+        } else {
+            "owner_not_granted"
+        };
+        assert_eq!(
+            code(&reply),
+            expected_code,
+            "narrow_only={narrow_only}: {reply}"
+        );
+        assert!(
+            pty_rx.try_recv().is_err(),
+            "narrow_only={narrow_only}: revoked/narrowed pane.send_text must never enqueue after space opens"
+        );
+
+        hang_up_after_reply(reader.get_ref());
+        handle.join().unwrap();
+    }
+}

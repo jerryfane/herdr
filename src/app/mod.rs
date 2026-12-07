@@ -908,53 +908,85 @@ impl App {
         self.sync_direct_input_registry();
     }
 
-    pub(crate) fn sync_direct_input_registry(&self) {
-        let Some(registry) = self.direct_input.as_ref() else {
-            return;
+    pub(crate) fn direct_input_meta_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+        self.direct_input
+            .as_ref()
+            .map(|registry| registry.meta_notify())
+    }
+
+    pub(crate) fn public_pane_ids_for_terminal(
+        &self,
+        terminal_id: &crate::terminal::TerminalId,
+    ) -> Vec<String> {
+        let Some((ws_idx, pane_id)) = self.state.pane_location_for_terminal(terminal_id) else {
+            return Vec::new();
         };
-        for (ws_idx, ws) in self.state.workspaces.iter().enumerate() {
+        let mut ids = Vec::new();
+        if let Some(canonical) = self.public_pane_id(ws_idx, pane_id) {
+            ids.push(canonical);
+        }
+        for (alias, &aliased_pane_id) in &self.state.public_pane_id_aliases {
+            if aliased_pane_id == pane_id && !ids.iter().any(|existing| existing == alias) {
+                ids.push(alias.clone());
+            }
+        }
+        ids
+    }
+
+    pub(crate) fn insert_terminal_runtime(
+        &mut self,
+        terminal_id: crate::terminal::TerminalId,
+        runtime: crate::terminal::TerminalRuntime,
+    ) {
+        self.terminal_runtimes.insert(terminal_id.clone(), runtime);
+        self.publish_direct_input_for_terminal(&terminal_id, true);
+    }
+
+    pub(crate) fn sync_direct_input_routes_for_terminal(
+        &self,
+        terminal_id: &crate::terminal::TerminalId,
+    ) -> Option<Arc<crate::api::input_registry::DirectInputTarget>> {
+        self.publish_direct_input_for_terminal(terminal_id, false)
+    }
+
+    fn publish_direct_input_for_terminal(
+        &self,
+        terminal_id: &crate::terminal::TerminalId,
+        replace_target: bool,
+    ) -> Option<Arc<crate::api::input_registry::DirectInputTarget>> {
+        let registry = self.direct_input.as_ref()?;
+        let runtime = self.terminal_runtimes.get(terminal_id)?;
+        let target = if replace_target {
+            crate::api::input_registry::DirectInputTarget::new(
+                terminal_id.clone(),
+                runtime.direct_input_handle(),
+                self.event_tx.clone(),
+            )
+        } else {
+            registry.lookup_terminal(terminal_id).unwrap_or_else(|| {
+                crate::api::input_registry::DirectInputTarget::new(
+                    terminal_id.clone(),
+                    runtime.direct_input_handle(),
+                    self.event_tx.clone(),
+                )
+            })
+        };
+        let public_pane_ids = self.public_pane_ids_for_terminal(terminal_id);
+        registry.publish_terminal_routes(Arc::clone(&target), &public_pane_ids);
+        Some(target)
+    }
+
+    pub(crate) fn sync_direct_input_registry(&self) {
+        if self.direct_input.is_none() {
+            return;
+        }
+        for ws in &self.state.workspaces {
             for tab in &ws.tabs {
-                for (&pane_id, pane) in &tab.panes {
-                    let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
-                        continue;
-                    };
-                    let Some(runtime) = self.terminal_runtimes.get(&pane.attached_terminal_id)
-                    else {
-                        continue;
-                    };
-                    let target = crate::api::input_registry::DirectInputTarget::new(
-                        pane.attached_terminal_id.clone(),
-                        runtime.direct_input_handle(),
-                        self.event_tx.clone(),
-                    );
-                    registry.register_pane(public_pane_id, target);
+                for pane in tab.panes.values() {
+                    self.publish_direct_input_for_terminal(&pane.attached_terminal_id, false);
                 }
             }
         }
-    }
-
-    pub(crate) fn register_direct_input_for_terminal(
-        &self,
-        terminal_id: &crate::terminal::TerminalId,
-    ) {
-        let Some(registry) = self.direct_input.as_ref() else {
-            return;
-        };
-        let Some((ws_idx, pane_id)) = self.state.pane_location_for_terminal(terminal_id) else {
-            return;
-        };
-        let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
-            return;
-        };
-        let Some(runtime) = self.terminal_runtimes.get(terminal_id) else {
-            return;
-        };
-        let target = crate::api::input_registry::DirectInputTarget::new(
-            terminal_id.clone(),
-            runtime.direct_input_handle(),
-            self.event_tx.clone(),
-        );
-        registry.register_pane(public_pane_id, target);
     }
 
     pub(crate) fn record_client_endpoint_status(
@@ -4008,5 +4040,165 @@ mod tests {
             AgentState::Idle,
             "Working→Idle should still apply after temporary queue pressure"
         );
+    }
+
+    #[tokio::test]
+    async fn direct_input_ctrl_c_aborts_turn_even_when_app_event_queue_is_full() {
+        let mut app = test_app();
+        let ws = Workspace::test_new("direct-input-full-queue");
+        let pane_id = ws.tabs[0].root_pane;
+        app.state.workspaces = vec![ws];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+
+        let terminal_id = app.state.workspaces[0]
+            .pane_state(pane_id)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        let (runtime, mut pty_rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, 8);
+        app.terminal_runtimes.insert(terminal_id.clone(), runtime);
+
+        let registry = crate::api::input_registry::DirectInputRegistry::new();
+        app.set_direct_input_registry(Arc::clone(&registry));
+        let public_pane_id = app.public_pane_id(0, pane_id).unwrap();
+
+        app.handle_internal_event(AppEvent::StateChanged {
+            runtime_epoch: None,
+            pane_id,
+            agent: Some(Agent::Pi),
+            state: AgentState::Working,
+            visible_blocker: false,
+            visible_working: false,
+            process_exited: false,
+            observed_at: std::time::Instant::now(),
+        });
+        assert_eq!(
+            app.state.terminals.get(&terminal_id).unwrap().state,
+            AgentState::Working
+        );
+
+        // Saturate the app event queue so DirectInputMeta's non-blocking wake fails with Full.
+        for i in 0..APP_EVENT_CHANNEL_CAPACITY {
+            app.event_tx
+                .try_send(AppEvent::UpdateReady {
+                    version: format!("8.8.{i}"),
+                    install_command: "herdr update".into(),
+                })
+                .unwrap();
+        }
+
+        // Send Ctrl+C over the direct fast path with InputSource::App (owner).
+        let target = registry
+            .lookup_pane(&public_pane_id)
+            .expect("pane must be registered in direct input registry");
+        target
+            .send_text(
+                "\x03",
+                Some(crate::api::schema::InputSource::App),
+                None,
+                None,
+            )
+            .expect("direct PTY write must succeed even when app event queue is full");
+        assert_eq!(
+            pty_rx.try_recv().unwrap(),
+            bytes::Bytes::from_static(b"\x03")
+        );
+
+        // Drain one batch (making queue space), then deliver turn completion WITHOUT a second keystroke.
+        app.drain_internal_events();
+        app.event_tx
+            .try_send(AppEvent::StateChanged {
+                runtime_epoch: None,
+                pane_id,
+                agent: Some(Agent::Pi),
+                state: AgentState::Idle,
+                visible_blocker: false,
+                visible_working: false,
+                process_exited: false,
+                observed_at: std::time::Instant::now(),
+            })
+            .expect("completion event should enqueue after first drain batch");
+        app.drain_all_internal_events();
+
+        let terminal = app.state.terminals.get(&terminal_id).unwrap();
+        assert_eq!(terminal.state, AgentState::Idle);
+        let latest = terminal
+            .last_completed_turn()
+            .expect("Working→Idle must record a completed turn");
+        assert_eq!(
+            latest.outcome,
+            crate::terminal::TurnOutcome::Aborted,
+            "Ctrl+C sent while app_tx was full must still record outcome=aborted"
+        );
+        assert_eq!(
+            latest.turn_origin,
+            Some(crate::terminal::TurnOrigin::Mine),
+            "Ctrl+C sent while app_tx was full must still record turn_origin=mine"
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_workspace_pane_move_updates_direct_input_routing_and_reuses_target() {
+        let mut app = test_app();
+        let ws1 = Workspace::test_new("ws-move-src");
+        let ws2 = Workspace::test_new("ws-move-dst");
+        let src_pane = ws1.tabs[0].root_pane;
+        let dst_ws_id = ws2.id.clone();
+        app.state.workspaces = vec![ws1, ws2];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+
+        let src_terminal_id = app.state.workspaces[0]
+            .pane_state(src_pane)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        let (runtime, _pty_rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, 8);
+        app.terminal_runtimes
+            .insert(src_terminal_id.clone(), runtime);
+
+        let registry = crate::api::input_registry::DirectInputRegistry::new();
+        app.set_direct_input_registry(Arc::clone(&registry));
+        let old_pane_id = app.public_pane_id(0, src_pane).unwrap();
+        let before_target = registry
+            .lookup_pane(&old_pane_id)
+            .expect("source pane registered before move");
+
+        let response = app.handle_api_request(crate::api::schema::Request {
+            id: "move-cross-ws".into(),
+            method: crate::api::schema::Method::PaneMove(crate::api::schema::PaneMoveParams {
+                pane_id: old_pane_id.clone(),
+                destination: crate::api::schema::PaneMoveDestination::NewTab {
+                    workspace_id: Some(dst_ws_id),
+                    label: Some("moved".into()),
+                },
+                focus: true,
+            }),
+        });
+        let parsed: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(parsed["result"]["type"], "pane_move", "{parsed}");
+        let new_pane_id = parsed["result"]["move_result"]["pane"]["pane_id"]
+            .as_str()
+            .expect("moved pane_id")
+            .to_owned();
+        assert_ne!(new_pane_id, old_pane_id);
+
+        let moved_target = registry
+            .lookup_pane(&new_pane_id)
+            .expect("new cross-workspace public pane_id must be registered immediately");
+        assert!(
+            Arc::ptr_eq(&before_target, &moved_target),
+            "cross-workspace pane move must reuse the runtime's existing DirectInputTarget"
+        );
+        let alias_target = registry
+            .lookup_pane(&old_pane_id)
+            .expect("old public pane_id alias must remain routed to the same target");
+        assert!(Arc::ptr_eq(&before_target, &alias_target));
     }
 }

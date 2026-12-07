@@ -2909,6 +2909,29 @@ fn handle_request_with_input(
     response_write_complete: Option<std::sync::mpsc::Receiver<()>>,
     direct_input: Option<&Arc<crate::api::input_registry::DirectInputRegistry>>,
 ) -> String {
+    handle_request_with_input_guarded(
+        request,
+        api_tx,
+        capabilities,
+        server_stop,
+        stop_caller,
+        response_write_complete,
+        direct_input,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_request_with_input_guarded(
+    request: Request,
+    api_tx: &ApiRequestSender,
+    capabilities: Option<ServerCapabilities>,
+    server_stop: Option<&ServerStop>,
+    stop_caller: Option<String>,
+    response_write_complete: Option<std::sync::mpsc::Receiver<()>>,
+    direct_input: Option<&Arc<crate::api::input_registry::DirectInputRegistry>>,
+    mut direct_input_guard: Option<&mut (dyn FnMut() -> Option<String> + '_)>,
+) -> String {
     if matches!(&request.method, Method::Ping(_)) {
         let capabilities = advertise_topics_switch(capabilities, topics_switch_configured());
         return serde_json::to_string(&SuccessResponse {
@@ -3007,7 +3030,13 @@ fn handle_request_with_input(
     if let (Some(registry), Method::PaneSendText(params)) = (direct_input, &request.method) {
         if !params.bracketed {
             if let Some(target) = registry.lookup_pane(&params.pane_id) {
-                match target.send_text(&params.text, params.input_source, None, None) {
+                match target.send_text_guarded(
+                    &params.text,
+                    params.input_source,
+                    None,
+                    None,
+                    direct_input_guard.as_deref_mut(),
+                ) {
                     Ok(()) => {
                         return serde_json::to_string(&SuccessResponse {
                             id: request.id,
@@ -3015,18 +3044,28 @@ fn handle_request_with_input(
                         })
                         .unwrap_or_else(|_| "{}".to_string());
                     }
-                    Err(crate::api::input_registry::DirectSendError::Full) => {
+                    Err(crate::api::input_registry::GuardedDirectSendError::Guard(line)) => {
+                        return line;
+                    }
+                    Err(crate::api::input_registry::GuardedDirectSendError::Send(
+                        crate::api::input_registry::DirectSendError::Full,
+                    )) => {
                         return error_response_json(
                             request.id,
                             "pane_send_failed",
                             "pty input queue is full".into(),
                         );
                     }
-                    Err(
+                    Err(crate::api::input_registry::GuardedDirectSendError::Send(
                         crate::api::input_registry::DirectSendError::Closed
                         | crate::api::input_registry::DirectSendError::Cancelled,
-                    ) => {
+                    )) => {
                         registry.unregister_pane(&params.pane_id);
+                        if let Some(check) = direct_input_guard {
+                            if let Some(line) = check() {
+                                return line;
+                            }
+                        }
                     }
                 }
             }

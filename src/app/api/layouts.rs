@@ -144,13 +144,11 @@ impl App {
         };
         let new_root_pane = self.state.workspaces[ws_idx].tabs[new_tab_idx].root_pane;
         let new_terminal_id = terminal.id.clone();
-        self.terminal_runtimes
-            .insert(new_terminal_id.clone(), runtime);
         self.state.remove_alias_shadowed_by_new_pane(new_root_pane);
         self.state
             .terminals
             .insert(new_terminal_id.clone(), terminal);
-        self.register_direct_input_for_terminal(&new_terminal_id);
+        self.insert_terminal_runtime(new_terminal_id, runtime);
         if let Some(label) = replacement_label {
             self.state.workspaces[ws_idx].tabs[new_tab_idx].set_custom_name(label);
         }
@@ -475,13 +473,13 @@ impl App {
     }
 
     fn attach_new_layout_pane(&mut self, new_pane: NewPane) {
-        self.terminal_runtimes
-            .insert(new_pane.terminal.id.clone(), new_pane.runtime);
+        let terminal_id = new_pane.terminal.id.clone();
         self.state
             .remove_alias_shadowed_by_new_pane(new_pane.pane_id);
         self.state
             .terminals
-            .insert(new_pane.terminal.id.clone(), new_pane.terminal);
+            .insert(terminal_id.clone(), new_pane.terminal);
+        self.insert_terminal_runtime(terminal_id, new_pane.runtime);
     }
 
     fn apply_layout_pane_label(&mut self, ws_idx: usize, pane_id: PaneId, pane: &LayoutPane) {

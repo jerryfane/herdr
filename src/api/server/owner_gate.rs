@@ -624,6 +624,40 @@ fn serve_request(
             }
             pass(stream, id, method, api_tx)
         }
+        Method::PaneSendText(params) => {
+            let mut end_session = false;
+            let mut retry_guard = || {
+                if owner.live().revoked() {
+                    end_session = true;
+                    return Some(owner_error(&id, "owner_not_granted"));
+                }
+                match owner.current(now_ms()) {
+                    Err(code) => {
+                        end_session = true;
+                        Some(owner_error(&id, code))
+                    }
+                    Ok(current_scope) if !allowed("pane.send_text", current_scope) => {
+                        Some(owner_error(&id, "owner_forbidden"))
+                    }
+                    Ok(_) => None,
+                }
+            };
+            let response = super::handle_request_with_input_guarded(
+                Request {
+                    id: id.clone(),
+                    method: Method::PaneSendText(params),
+                },
+                api_tx,
+                None,
+                None,
+                None,
+                None,
+                direct_input,
+                Some(&mut retry_guard),
+            );
+            write_text_line_allow_disconnect(stream, &response)?;
+            Ok(end_session)
+        }
         method => pass_with_input(stream, id, method, api_tx, direct_input),
     }
 }
