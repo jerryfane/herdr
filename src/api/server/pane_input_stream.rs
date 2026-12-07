@@ -190,7 +190,6 @@ fn serve_with_open_timeout(
     guard: Option<StreamGuard<'_>>,
     direct_input: Option<&Arc<DirectInputRegistry>>,
 ) -> std::io::Result<()> {
-    let pane_id = params.pane_id.clone();
     let input_source = params.input_source;
     let stream_active = Arc::new(AtomicBool::new(true));
     let attachment = if fenced.is_none() {
@@ -218,14 +217,29 @@ fn serve_with_open_timeout(
         return write_text_line_allow_disconnect(stream, &open_response);
     }
 
-    let direct_target = attachment.and_then(AttachmentReservation::take);
     let resolved_pane_id = match serde_json::from_str::<SuccessResponse>(&open_response) {
         Ok(SuccessResponse {
             result: ResponseResult::PaneInputStreamOpened { pane_id },
             ..
         }) => pane_id,
-        _ => pane_id,
+        _ => {
+            drop(attachment);
+            stream_active.store(false, Ordering::Release);
+            return write_json_line_allow_disconnect(
+                stream,
+                &ErrorResponse {
+                    id: request_id,
+                    error: ErrorBody {
+                        code: "internal_error".into(),
+                        message:
+                            "pane.input.stream open handshake did not return a resolved pane_id"
+                                .into(),
+                    },
+                },
+            );
+        }
     };
+    let direct_target = attachment.and_then(AttachmentReservation::take);
 
     if let Err(err) = write_json_line(
         stream,
@@ -558,6 +572,18 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn respond_opened(message: ApiRequestMessage, pane_id: &str) {
+        let response = serde_json::to_string(&SuccessResponse {
+            id: message.request.id,
+            result: ResponseResult::PaneInputStreamOpened {
+                pane_id: pane_id.into(),
+            },
+        })
+        .unwrap();
+        message.respond_to.send(response).unwrap();
+    }
+
+    #[cfg(unix)]
     fn respond_error(message: ApiRequestMessage, code: &str, msg: &str) {
         let response = serde_json::to_string(&ErrorResponse {
             id: message.request.id,
@@ -594,7 +620,7 @@ mod tests {
             Method::PaneInputStreamOpen(params) => assert_eq!(params.pane_id, pane_id),
             other => panic!("unexpected open request: {other:?}"),
         }
-        respond_ok(open);
+        respond_opened(open, pane_id);
 
         let ack: SuccessResponse = serde_json::from_str(&read_response_line(client)).unwrap();
         assert_eq!(ack.id, "in_1");
@@ -808,7 +834,7 @@ mod tests {
             }
             other => panic!("expected a scoped open, got {other:?}"),
         }
-        respond_ok(open);
+        respond_opened(open, "w1:p2");
         let _ack = read_response_line(&mut client);
 
         // Every frame is scoped too.
@@ -849,13 +875,15 @@ mod tests {
     fn direct_fast_path_delivers_pipelined_frames_while_app_loop_is_blocked() {
         let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
         let (pty_tx, mut pty_rx) = mpsc::channel::<bytes::Bytes>(32);
-        let (event_tx, mut event_rx) = mpsc::channel::<crate::events::AppEvent>(8);
+        let (event_tx, mut event_rx) = crate::events::app_event_channel(8);
+        let meta_queue = crate::api::input_registry::DirectInputMetaQueue::new();
         let alive = Arc::new(AtomicBool::new(true));
         let registry = DirectInputRegistry::new();
         let target = crate::api::input_registry::DirectInputTarget::new(
             crate::terminal::TerminalId::from_persisted("t1".into()),
             crate::pane::DirectInputHandle::test_from_channel(pty_tx, Arc::clone(&alive)),
             event_tx,
+            meta_queue,
         );
 
         let (mut client, server, _path) = local_stream_pair();
@@ -891,7 +919,7 @@ mod tests {
             other => panic!("unexpected open request: {other:?}"),
         };
         registry.register_attachment(attachment_id, Arc::clone(&target));
-        respond_ok(open);
+        respond_opened(open, "w1:p1");
         let ack: SuccessResponse = serde_json::from_str(&read_response_line(&mut client)).unwrap();
         assert_eq!(ack.id, "in_direct");
 
@@ -943,7 +971,8 @@ mod tests {
     fn direct_fast_path_waits_on_full_pty_channel_instead_of_dropping_stream() {
         let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
         let (pty_tx, mut pty_rx) = mpsc::channel::<bytes::Bytes>(1);
-        let (event_tx, _event_rx) = mpsc::channel::<crate::events::AppEvent>(4);
+        let (event_tx, _event_rx) = crate::events::app_event_channel(4);
+        let meta_queue = crate::api::input_registry::DirectInputMetaQueue::new();
         // Pre-fill the single slot so the first direct write hits Full.
         pty_tx
             .try_send(bytes::Bytes::from_static(b"prefill"))
@@ -955,6 +984,7 @@ mod tests {
             crate::terminal::TerminalId::from_persisted("t1".into()),
             crate::pane::DirectInputHandle::test_from_channel(pty_tx, Arc::clone(&alive)),
             event_tx,
+            meta_queue,
         );
 
         let (mut client, server, _path) = local_stream_pair();
@@ -986,7 +1016,7 @@ mod tests {
             other => panic!("unexpected open request: {other:?}"),
         };
         registry.register_attachment(attachment_id, Arc::clone(&target));
-        respond_ok(open);
+        respond_opened(open, "w1:p1");
         let _open_ack = read_response_line(&mut client);
 
         let drainer = std::thread::spawn(move || {
@@ -1018,7 +1048,8 @@ mod tests {
     fn direct_fast_path_send_text_bypasses_blocked_app_loop_for_raw_text_only() {
         let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
         let (pty_tx, mut pty_rx) = mpsc::channel::<bytes::Bytes>(8);
-        let (event_tx, _event_rx) = mpsc::channel::<crate::events::AppEvent>(8);
+        let (event_tx, _event_rx) = crate::events::app_event_channel(8);
+        let meta_queue = crate::api::input_registry::DirectInputMetaQueue::new();
         let alive = Arc::new(AtomicBool::new(true));
         let registry = DirectInputRegistry::new();
         registry.register_pane(
@@ -1027,6 +1058,7 @@ mod tests {
                 crate::terminal::TerminalId::from_persisted("t1".into()),
                 crate::pane::DirectInputHandle::test_from_channel(pty_tx, Arc::clone(&alive)),
                 event_tx,
+                meta_queue,
             ),
         );
 
@@ -1165,7 +1197,8 @@ mod tests {
     fn guarded_direct_input_stream_rejects_backpressured_frame_when_grant_revoked() {
         let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
         let (pty_tx, mut pty_rx) = mpsc::channel::<bytes::Bytes>(1);
-        let (event_tx, _event_rx) = mpsc::channel::<crate::events::AppEvent>(4);
+        let (event_tx, _event_rx) = crate::events::app_event_channel(4);
+        let meta_queue = crate::api::input_registry::DirectInputMetaQueue::new();
         pty_tx
             .try_send(bytes::Bytes::from_static(b"prefill"))
             .unwrap();
@@ -1176,6 +1209,7 @@ mod tests {
             crate::terminal::TerminalId::from_persisted("t_guarded".into()),
             crate::pane::DirectInputHandle::test_from_channel(pty_tx, Arc::clone(&alive)),
             event_tx,
+            meta_queue,
         );
 
         let (mut client, server, _path) = local_stream_pair();
@@ -1222,7 +1256,7 @@ mod tests {
             other => panic!("unexpected open request: {other:?}"),
         };
         registry.register_attachment(attachment_id, Arc::clone(&target));
-        respond_ok(open);
+        respond_opened(open, "w1:p1");
         let _open_ack = read_response_line(&mut client);
 
         client
@@ -1267,13 +1301,15 @@ mod tests {
     fn timed_out_open_does_not_leak_abandoned_attachment() {
         let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
         let (pty_tx, _pty_rx) = mpsc::channel::<bytes::Bytes>(4);
-        let (event_tx, _event_rx) = mpsc::channel::<crate::events::AppEvent>(4);
+        let (event_tx, _event_rx) = crate::events::app_event_channel(4);
+        let meta_queue = crate::api::input_registry::DirectInputMetaQueue::new();
         let alive = Arc::new(AtomicBool::new(true));
         let registry = DirectInputRegistry::new();
         let target = crate::api::input_registry::DirectInputTarget::new(
             crate::terminal::TerminalId::from_persisted("t_leak".into()),
             crate::pane::DirectInputHandle::test_from_channel(pty_tx, Arc::clone(&alive)),
             event_tx,
+            meta_queue,
         );
 
         let (mut client, server, _path) = local_stream_pair();
@@ -1467,13 +1503,15 @@ mod tests {
     fn guarded_raw_frame_runs_full_grant_check_once() {
         let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
         let (pty_tx, mut pty_rx) = mpsc::channel::<bytes::Bytes>(4);
-        let (event_tx, _event_rx) = mpsc::channel::<crate::events::AppEvent>(4);
+        let (event_tx, _event_rx) = crate::events::app_event_channel(4);
+        let meta_queue = crate::api::input_registry::DirectInputMetaQueue::new();
         let alive = Arc::new(AtomicBool::new(true));
         let registry = DirectInputRegistry::new();
         let target = crate::api::input_registry::DirectInputTarget::new(
             crate::terminal::TerminalId::from_persisted("t_single_check".into()),
             crate::pane::DirectInputHandle::test_from_channel(pty_tx, alive),
             event_tx,
+            meta_queue,
         );
         registry.register_pane("w1:p1".into(), Arc::clone(&target));
 
@@ -1516,7 +1554,7 @@ mod tests {
             other => panic!("unexpected open request: {other:?}"),
         };
         registry.register_attachment(attachment_id, Arc::clone(&target));
-        respond_ok(open);
+        respond_opened(open, "w1:p1");
         let _open_ack = read_response_line(&mut client);
 
         client
@@ -1532,6 +1570,48 @@ mod tests {
             1,
             "a non-backpressured raw frame must run the full grant check once, not twice"
         );
+
+        drop(client);
+        running.store(false, Ordering::Relaxed);
+        assert!(server_thread.join().unwrap().is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_handshake_rejects_plain_ok_without_resolved_pane_id() {
+        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let registry = DirectInputRegistry::new();
+        let (mut client, server, _path) = local_stream_pair();
+        client
+            .set_recv_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let running = Arc::new(AtomicBool::new(true));
+        let server_running = Arc::clone(&running);
+        let server_registry = Arc::clone(&registry);
+
+        let server_thread = std::thread::spawn(move || {
+            serve(
+                ApiStream::Local(server),
+                "in_bad_open".into(),
+                PaneInputStreamParams {
+                    pane_id: "1-1".into(),
+                    input_source: None,
+                    stream_attachment_id: None,
+                },
+                None,
+                &api_tx,
+                &server_running,
+                Some(&server_registry),
+            )
+        });
+
+        let open = api_rx.blocking_recv().unwrap();
+        respond_ok(open);
+
+        let reply: ErrorResponse = serde_json::from_str(&read_response_line(&mut client)).unwrap();
+        assert_eq!(reply.id, "in_bad_open");
+        assert_eq!(reply.error.code, "internal_error");
+        assert_eq!(registry.attachment_count_for_test(), 0);
 
         drop(client);
         running.store(false, Ordering::Relaxed);

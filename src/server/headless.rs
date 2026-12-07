@@ -133,7 +133,7 @@ fn non_empty_body(value: &str) -> Option<String> {
 /// Events that the headless server event loop can process.
 enum LoopEvent {
     Timer,
-    Internal(AppEvent),
+    Internal(crate::events::SequencedAppEvent),
     Api(Box<api::ApiRequestMessage>),
     ServerEvent(ServerEvent),
     RenderRequested,
@@ -716,7 +716,7 @@ impl HeadlessServer {
                         Some(msg) => LoopEvent::Api(Box::new(msg)),
                         None => LoopEvent::Timer,
                     },
-                    maybe_ev = self.app.event_rx.recv() => match maybe_ev {
+                    maybe_ev = self.app.event_rx.recv_sequenced() => match maybe_ev {
                         Some(ev) => LoopEvent::Internal(ev),
                         None => LoopEvent::Timer,
                     },
@@ -726,12 +726,7 @@ impl HeadlessServer {
                     },
                     _ = sleep_until_or_pending(next_deadline) => LoopEvent::Timer,
                     _ = federation_changed.notified() => LoopEvent::Timer,
-                    _ = async {
-                        match direct_input_meta_notify.as_deref() {
-                            Some(notify) => notify.notified().await,
-                            None => std::future::pending().await,
-                        }
-                    } => LoopEvent::Timer,
+                    _ = direct_input_meta_notify.notified() => LoopEvent::Timer,
                     _ = self.app.render_notify.notified() => LoopEvent::RenderRequested,
                 }
             };
@@ -746,7 +741,7 @@ impl HeadlessServer {
             if self.should_quit.load(Ordering::Acquire) || self.host_shutdown_requested() {
                 match event {
                     LoopEvent::Internal(ev) => {
-                        self.handle_internal_event_with_forwarding(ev);
+                        self.handle_sequenced_internal_event_with_forwarding(ev);
                     }
                     LoopEvent::ServerEvent(
                         ServerEvent::ClientConnected { writer, .. }
@@ -768,7 +763,7 @@ impl HeadlessServer {
             match event {
                 LoopEvent::Timer => {}
                 LoopEvent::Internal(ev) => {
-                    if self.handle_internal_event_with_forwarding(ev) {
+                    if self.handle_sequenced_internal_event_with_forwarding(ev) {
                         needs_render = true;
                         needs_full_render = true;
                         needs_graphics_render = false;

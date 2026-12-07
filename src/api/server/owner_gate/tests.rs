@@ -1122,16 +1122,16 @@ fn owner_send_text_rejects_backpressured_write_when_grant_revoked_or_narrowed() 
             .try_send(bytes::Bytes::from_static(b"prefill"))
             .unwrap();
         let alive = Arc::new(AtomicBool::new(true));
-        let (event_tx, _event_rx) = tokio::sync::mpsc::channel::<crate::events::AppEvent>(4);
+        let (event_tx, _event_rx) = crate::events::app_event_channel(4);
+        let meta_queue = crate::api::input_registry::DirectInputMetaQueue::new();
         let direct_input = crate::api::input_registry::DirectInputRegistry::new();
-        direct_input.register_pane(
-            pane_id.clone(),
-            crate::api::input_registry::DirectInputTarget::new(
-                crate::terminal::TerminalId::from_persisted("t_owner_bp".into()),
-                crate::pane::DirectInputHandle::test_from_channel(pty_tx, Arc::clone(&alive)),
-                event_tx,
-            ),
+        let direct_target = crate::api::input_registry::DirectInputTarget::new(
+            crate::terminal::TerminalId::from_persisted("t_owner_bp".into()),
+            crate::pane::DirectInputHandle::test_from_channel(pty_tx, Arc::clone(&alive)),
+            event_tx,
+            meta_queue,
         );
+        direct_input.register_pane(pane_id.clone(), Arc::clone(&direct_target));
 
         let principal = owner(&harness, OwnerScope::Terminal);
         let grant_id = principal.grant_id.clone();
@@ -1171,8 +1171,12 @@ fn owner_send_text_rejects_backpressured_write_when_grant_revoked_or_narrowed() 
         writeln!(client, "{req}").unwrap();
         client.flush().unwrap();
 
-        // Give `pane.send_text` time to pass initial admission and enter backpressure retry.
-        std::thread::sleep(Duration::from_millis(40));
+        // Synchronize deterministically on the first backpressure retry attempt
+        // (proving initial admission passed, the guard ran, and try_send_bytes hit Full).
+        assert!(
+            direct_target.wait_for_backpressure_attempt(1, Duration::from_secs(5)),
+            "narrow_only={narrow_only}: pane.send_text never entered backpressure retry"
+        );
 
         if narrow_only {
             renew_in(
@@ -1186,12 +1190,9 @@ fn owner_send_text_rejects_backpressured_write_when_grant_revoked_or_narrowed() 
         } else {
             remove_in(&harness.dir.0, RemoveTarget::Grant(&grant_id), now_ms()).unwrap();
         }
-        std::thread::sleep(Duration::from_millis(40));
-        assert_eq!(
-            pty_rx.try_recv().unwrap(),
-            bytes::Bytes::from_static(b"prefill")
-        );
 
+        // Wait for the server to reject on the next guard recheck while the PTY
+        // slot is still held, then confirm only the prefilled item was ever queued.
         let mut reader = BufReader::new(client);
         let reply = read_reply(&mut reader).unwrap();
         let expected_code = if narrow_only {
@@ -1204,9 +1205,13 @@ fn owner_send_text_rejects_backpressured_write_when_grant_revoked_or_narrowed() 
             expected_code,
             "narrow_only={narrow_only}: {reply}"
         );
+        assert_eq!(
+            pty_rx.try_recv().unwrap(),
+            bytes::Bytes::from_static(b"prefill")
+        );
         assert!(
             pty_rx.try_recv().is_err(),
-            "narrow_only={narrow_only}: revoked/narrowed pane.send_text must never enqueue after space opens"
+            "narrow_only={narrow_only}: revoked/narrowed pane.send_text must never enqueue"
         );
 
         hang_up_after_reply(reader.get_ref());

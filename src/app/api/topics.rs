@@ -502,7 +502,7 @@ mod control {
     fn read_topic_changes(
         terminal_id: &str,
         control: &ControlHandle,
-        event_tx: &tokio::sync::mpsc::Sender<AppEvent>,
+        event_tx: &crate::events::AppEventSender,
     ) {
         let connection = match ControlConnection::open(&control.endpoint) {
             Ok(connection) => connection,
@@ -605,7 +605,7 @@ mod control {
     fn first_topic_list(
         id: String,
         target: &TopicsTarget,
-        event_tx: &tokio::sync::mpsc::Sender<AppEvent>,
+        event_tx: &crate::events::AppEventSender,
     ) -> String {
         let seen = target.control.list.rounds();
         start_topic_list_refresh(&target.terminal_id, &target.control, event_tx);
@@ -620,7 +620,7 @@ mod control {
     fn start_topic_list_refresh(
         terminal_id: &str,
         control: &ControlHandle,
-        event_tx: &tokio::sync::mpsc::Sender<AppEvent>,
+        event_tx: &crate::events::AppEventSender,
     ) {
         if !control.list.begin_refresh() {
             return;
@@ -645,7 +645,7 @@ mod control {
     fn refresh_topic_list(
         terminal_id: &str,
         control: &ControlHandle,
-        event_tx: &tokio::sync::mpsc::Sender<AppEvent>,
+        event_tx: &crate::events::AppEventSender,
     ) {
         loop {
             let mut retries = TOPIC_LIST_RETRIES.iter();
@@ -693,7 +693,7 @@ mod control {
     fn announce_listed(
         terminal_id: &str,
         control: &ControlHandle,
-        event_tx: &tokio::sync::mpsc::Sender<AppEvent>,
+        event_tx: &crate::events::AppEventSender,
     ) -> bool {
         let event = AppEvent::AgentTopicsChanged {
             terminal_id: terminal_id.to_owned(),

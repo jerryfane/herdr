@@ -3,11 +3,217 @@
 //! Background tasks (PTY child watchers, future hook listeners, etc.) send
 //! events to the main loop through this channel. No polling needed.
 
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
+
+use tokio::sync::mpsc;
 
 use crate::detect::{Agent, AgentState};
 use crate::layout::PaneId;
 use crate::workspace::{GitStatusCacheEntry, WorkspaceGitStatus};
+
+/// Global monotonic sequence clock shared between internal `AppEvent`s and
+/// off-loop direct PTY input metadata so causal ordering (e.g. direct Ctrl+C
+/// vs. `Working -> Idle` turn completion) is preserved even across channel
+/// saturation, batching, and registry replacement.
+static APP_EVENT_ORDER_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_app_event_order_seq() -> u64 {
+    APP_EVENT_ORDER_SEQ.fetch_add(1, Ordering::AcqRel)
+}
+
+pub(crate) fn current_app_event_order_seq() -> u64 {
+    APP_EVENT_ORDER_SEQ
+        .load(Ordering::Acquire)
+        .saturating_sub(1)
+}
+
+/// An [`AppEvent`] paired with its monotonic causal sequence number stamped
+/// when the observation or request entered the event stream.
+#[derive(Debug)]
+pub struct SequencedAppEvent {
+    pub(crate) order_seq: u64,
+    pub(crate) event: AppEvent,
+}
+
+#[derive(Debug, Default)]
+struct PendingEventSends {
+    count: AtomicUsize,
+    seqs: Mutex<BTreeSet<u64>>,
+}
+
+impl PendingEventSends {
+    fn insert(&self, seq: u64) {
+        self.seqs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(seq);
+        self.count.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn remove(&self, seq: u64) {
+        let removed = self
+            .seqs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&seq);
+        if removed {
+            self.count.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    fn min_seq(&self) -> Option<u64> {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.seqs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .first()
+            .copied()
+    }
+}
+
+struct PendingSendGuard<'a> {
+    pending: &'a PendingEventSends,
+    seq: u64,
+}
+
+impl<'a> PendingSendGuard<'a> {
+    fn register(pending: &'a PendingEventSends, seq: u64) -> Self {
+        pending.insert(seq);
+        Self { pending, seq }
+    }
+}
+
+impl Drop for PendingSendGuard<'_> {
+    fn drop(&mut self) {
+        self.pending.remove(self.seq);
+    }
+}
+
+/// Sender half of the internal app event channel. Stamps every event with a
+/// monotonic causal sequence number before enqueueing (and before awaiting
+/// channel space on backpressure).
+#[derive(Debug, Clone)]
+pub struct AppEventSender {
+    inner: mpsc::Sender<SequencedAppEvent>,
+    pending_sends: Arc<PendingEventSends>,
+}
+
+impl AppEventSender {
+    pub async fn send(&self, event: AppEvent) -> Result<(), mpsc::error::SendError<AppEvent>> {
+        let order_seq = next_app_event_order_seq();
+        match self.inner.try_send(SequencedAppEvent { order_seq, event }) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(item)) => Err(mpsc::error::SendError(item.event)),
+            Err(mpsc::error::TrySendError::Full(item)) => {
+                let _guard = PendingSendGuard::register(&self.pending_sends, order_seq);
+                self.inner
+                    .send(item)
+                    .await
+                    .map_err(|err| mpsc::error::SendError(err.0.event))
+            }
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub fn try_send(&self, event: AppEvent) -> Result<(), mpsc::error::TrySendError<AppEvent>> {
+        let order_seq = next_app_event_order_seq();
+        self.try_send_with_seq(order_seq, event)
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn try_send_with_seq(
+        &self,
+        order_seq: u64,
+        event: AppEvent,
+    ) -> Result<(), mpsc::error::TrySendError<AppEvent>> {
+        self.inner
+            .try_send(SequencedAppEvent { order_seq, event })
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(item) => {
+                    mpsc::error::TrySendError::Full(item.event)
+                }
+                mpsc::error::TrySendError::Closed(item) => {
+                    mpsc::error::TrySendError::Closed(item.event)
+                }
+            })
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub fn blocking_send(&self, event: AppEvent) -> Result<(), mpsc::error::SendError<AppEvent>> {
+        let order_seq = next_app_event_order_seq();
+        match self.inner.try_send(SequencedAppEvent { order_seq, event }) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(item)) => Err(mpsc::error::SendError(item.event)),
+            Err(mpsc::error::TrySendError::Full(item)) => {
+                let _guard = PendingSendGuard::register(&self.pending_sends, order_seq);
+                self.inner
+                    .blocking_send(item)
+                    .map_err(|err| mpsc::error::SendError(err.0.event))
+            }
+        }
+    }
+}
+
+/// Receiver half of the internal app event channel.
+#[derive(Debug)]
+pub struct AppEventReceiver {
+    inner: mpsc::Receiver<SequencedAppEvent>,
+    pending_sends: Arc<PendingEventSends>,
+}
+
+impl AppEventReceiver {
+    pub(crate) async fn recv_sequenced(&mut self) -> Option<SequencedAppEvent> {
+        self.inner.recv().await
+    }
+
+    pub(crate) fn try_recv_sequenced(
+        &mut self,
+    ) -> Result<SequencedAppEvent, mpsc::error::TryRecvError> {
+        self.inner.try_recv()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn recv(&mut self) -> Option<AppEvent> {
+        self.inner.recv().await.map(|item| item.event)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_recv(&mut self) -> Result<AppEvent, mpsc::error::TryRecvError> {
+        self.inner.try_recv().map(|item| item.event)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    pub(crate) fn min_pending_send_seq(&self) -> Option<u64> {
+        self.pending_sends.min_seq()
+    }
+}
+
+pub fn app_event_channel(buffer: usize) -> (AppEventSender, AppEventReceiver) {
+    let (tx, rx) = mpsc::channel(buffer);
+    let pending_sends = Arc::new(PendingEventSends::default());
+    (
+        AppEventSender {
+            inner: tx,
+            pending_sends: Arc::clone(&pending_sends),
+        },
+        AppEventReceiver {
+            inner: rx,
+            pending_sends,
+        },
+    )
+}
 
 #[derive(Debug)]
 pub struct ApiWorktreeAddRequest {
@@ -306,11 +512,9 @@ pub enum AppEvent {
     WorktreeRemoveFinished(Box<WorktreeRemoveResult>),
     /// Background worktree discovery completed for an API list/open request.
     WorktreeReadFinished(Box<WorktreeReadResult>),
-    /// Direct fast-path PTY input was written off the app loop; drain its
-    /// coalesced composer/origin/turn-abort metadata onto `AppState`.
-    DirectInputMeta {
-        target: std::sync::Arc<crate::api::input_registry::DirectInputTarget>,
-    },
+    /// Direct fast-path PTY input was written off the app loop; drain
+    /// ordered composer/origin/turn-abort metadata up to `up_to_seq` onto `AppState`.
+    DirectInputMeta { up_to_seq: u64 },
 }
 
 impl AppEvent {

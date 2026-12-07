@@ -384,8 +384,8 @@ impl App {
             return Vec::new();
         }
 
-        if let AppEvent::DirectInputMeta { target } = ev {
-            self.apply_direct_input_meta(&target);
+        if let AppEvent::DirectInputMeta { up_to_seq } = ev {
+            self.drain_direct_input_meta_up_to(up_to_seq);
             return Vec::new();
         }
 
@@ -1521,18 +1521,28 @@ impl App {
         self.handle_api_request_after_internal_events_drained(request)
     }
 
+    #[cfg(test)]
+    pub(crate) fn handle_sequenced_internal_event_with_render_impact(
+        &mut self,
+        sequenced: crate::events::SequencedAppEvent,
+    ) -> bool {
+        if let AppEvent::DirectInputMeta { up_to_seq } = sequenced.event {
+            self.drain_direct_input_meta_up_to(up_to_seq);
+            return false;
+        }
+        self.drain_direct_input_meta_up_to(sequenced.order_seq);
+        self.handle_internal_event_with_render_impact(sequenced.event)
+    }
+
     pub(crate) fn apply_direct_input_meta(
         &mut self,
-        target: &crate::api::input_registry::DirectInputTarget,
+        meta: crate::api::input_registry::SequencedDirectInputMeta,
     ) {
-        let Some(meta) = target.take_pending_meta() else {
-            return;
-        };
-        let terminal_id = target.terminal_id();
+        let terminal_id = &meta.terminal_id;
         let Some(runtime) = self.terminal_runtimes.get(terminal_id) else {
             return;
         };
-        if !runtime.matches_direct_input_handle(target.handle()) {
+        if !runtime.matches_direct_input_handle(&meta.handle) {
             return;
         }
         self.record_terminal_composer_write(
@@ -1557,45 +1567,30 @@ impl App {
         }
     }
 
-    /// Flush overflow direct-input metadata while preserving ordering relative
-    /// to internal events still queued in `event_rx`:
-    /// - When `event_rx` is empty, apply overflow metadata immediately.
-    /// - When earlier internal events (e.g. a `Working -> Idle` completion)
-    ///   remain queued, re-enqueue overflow `AppEvent::DirectInputMeta`
-    ///   notices at the back of `event_tx` instead of applying them early.
+    /// Apply every queued direct-input metadata entry causally at or before
+    /// `up_to_seq`, leaving any later entries intact for subsequent events.
+    pub(crate) fn drain_direct_input_meta_up_to(&mut self, up_to_seq: u64) {
+        if !self.direct_input_meta_queue.has_entries() {
+            return;
+        }
+        for meta in self.direct_input_meta_queue.drain_up_to(up_to_seq) {
+            self.apply_direct_input_meta(meta);
+        }
+    }
+
+    /// Flush remaining direct-input metadata once `event_rx` is empty, bounded
+    /// by any in-flight `AppEventSender::send().await` whose `order_seq` was
+    /// already stamped before waiting on channel space.
     pub(crate) fn flush_pending_direct_input_meta(&mut self) {
+        if !self.direct_input_meta_queue.has_entries() {
+            return;
+        }
+        let mut cutoff = crate::events::current_app_event_order_seq();
+        if let Some(min_pending) = self.event_rx.min_pending_send_seq() {
+            cutoff = cutoff.min(min_pending.saturating_sub(1));
+        }
         if self.event_rx.is_empty() {
-            self.drain_pending_direct_input_meta();
-        } else {
-            self.requeue_overflow_direct_input_meta();
-        }
-    }
-
-    fn requeue_overflow_direct_input_meta(&self) {
-        let Some(registry) = self.direct_input.as_ref() else {
-            return;
-        };
-        if !registry.has_pending_meta() {
-            return;
-        }
-        for target in registry.drain_pending_meta() {
-            target.requeue_overflow_to_event_channel();
-        }
-    }
-
-    /// Drain any direct-input metadata queued in `DirectInputRegistry`,
-    /// including updates whose `AppEvent::DirectInputMeta` wake could not be
-    /// enqueued because `event_tx` was full.
-    pub(crate) fn drain_pending_direct_input_meta(&mut self) {
-        let Some(registry) = self.direct_input.as_ref() else {
-            return;
-        };
-        if !registry.has_pending_meta() {
-            return;
-        }
-        let targets = registry.drain_pending_meta();
-        for target in targets {
-            self.apply_direct_input_meta(&target);
+            self.drain_direct_input_meta_up_to(cutoff);
         }
     }
 
@@ -1603,7 +1598,7 @@ impl App {
         &mut self,
         request: crate::api::schema::Request,
     ) -> String {
-        self.drain_pending_direct_input_meta();
+        self.flush_pending_direct_input_meta();
         self.sync_pending_terminal_titles();
         use crate::api::schema::{
             ErrorBody, ErrorResponse, Method, ResponseResult, SuccessResponse,
@@ -4471,7 +4466,7 @@ mod tests {
         app.state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
         app.state.toast_config.delay_seconds = 0;
 
-        let (events, _) = tokio::sync::mpsc::channel(4);
+        let (events, _) = crate::events::app_event_channel(4);
         let runtime = crate::terminal::TerminalRuntime::spawn(
             root,
             24,
@@ -4566,7 +4561,7 @@ mod tests {
         app.state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
         app.state.toast_config.delay_seconds = 1;
 
-        let (events, _) = tokio::sync::mpsc::channel(4);
+        let (events, _) = crate::events::app_event_channel(4);
         let runtime = crate::terminal::TerminalRuntime::spawn(
             root,
             24,

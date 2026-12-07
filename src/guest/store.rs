@@ -608,6 +608,10 @@ fn load_store_cached_with_hooks(
     before_open: impl FnOnce(),
     after_fd_read: impl FnOnce(),
 ) -> io::Result<Arc<GuestStore>> {
+    // Preserve `load_store`'s directory creation/permission repair contract
+    // before statting `guests.json` or serving a warm cache hit (handles both
+    // missing search bit `0000` and widened modes like `0755`).
+    ensure_dir(dir)?;
     let path = dir.join("guests.json");
     let current_stamp = store_file_stamp(&path)?;
     if current_stamp.is_none_or(|stamp| stamp.mode == FILE_MODE) {
@@ -2393,6 +2397,59 @@ pub(crate) mod tests {
         assert_eq!(
             fs::metadata(&store_path).unwrap().permissions().mode() & 0o777,
             FILE_MODE
+        );
+    }
+
+    #[test]
+    fn load_store_cached_repairs_guest_directory_mode_on_warm_and_cold_cache() {
+        let dir = TempDir::new("cached-repair-dir-mode");
+        let v1 = invite(&dir.0, at(1_000));
+        accept(&v1, &[3; 32], at(2_000), &dir.0);
+
+        // Warm the cache.
+        assert_eq!(load_store_cached(&dir.0).unwrap().guests.len(), 1);
+
+        // 1) Widened mode 0755 on a warm cache hit must still be repaired to 0700.
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        let warm = load_store_cached(&dir.0).unwrap();
+        assert_eq!(warm.guests.len(), 1);
+        assert_eq!(
+            fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777,
+            DIR_MODE,
+            "warm cache hit must repair guest directory mode from 0755 to 0700"
+        );
+
+        // 2) Missing search bit 0000 must be repaired to 0700 before statting guests.json.
+        invalidate_store_cache(&dir.0);
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(
+            fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777,
+            0o000
+        );
+        let mut dir_mode_before_open = None;
+        let cold = load_store_cached_with_hooks(
+            &dir.0,
+            || {
+                dir_mode_before_open =
+                    Some(fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777);
+            },
+            || {},
+        )
+        .unwrap();
+        assert_eq!(
+            dir_mode_before_open,
+            Some(DIR_MODE),
+            "guest directory permissions must be repaired to 0700 before opening guests.json"
+        );
+        assert_eq!(cold.guests.len(), 1);
+        assert_eq!(
+            fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777,
+            DIR_MODE,
+            "guest directory mode 0000 must be repaired to 0700"
         );
     }
 }

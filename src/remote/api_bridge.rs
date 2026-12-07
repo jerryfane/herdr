@@ -11,10 +11,12 @@
 //! a [`ConnectionShutdown`] that ends a connection's reads from another
 //! thread, and the wait for stdout's peer (the SSH channel) to go away.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, Read as _, Write};
 use std::path::Path;
-use std::sync::{mpsc, Mutex, MutexGuard, PoisonError};
+#[cfg(test)]
+use std::sync::mpsc;
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 #[cfg(unix)]
 use super::api_bridge_unix as transport;
@@ -299,6 +301,160 @@ struct MultiJob {
     key: RequestKey,
 }
 
+enum QueuePushError {
+    Full(MultiJob),
+    Disconnected(MultiJob),
+}
+
+struct BridgeJobQueueState {
+    interactive: VecDeque<MultiJob>,
+    general: VecDeque<MultiJob>,
+    closed: bool,
+    live_interactive_workers: usize,
+    live_general_workers: usize,
+    idle_interactive_workers: usize,
+}
+
+/// Shared work queue for `api-bridge --multi`:
+/// - Dedicated interactive workers pop ONLY from `interactive`, so general
+///   traffic can never starve interactive input.
+/// - General workers pop from `interactive` FIRST and then `general`, so a
+///   burst of 5+ interactive inputs immediately uses idle general workers
+///   instead of queuing behind held interactive jobs.
+struct BridgeJobQueue {
+    state: Mutex<BridgeJobQueueState>,
+    interactive_ready: Condvar,
+    any_ready: Condvar,
+}
+
+impl BridgeJobQueue {
+    fn new(interactive_workers: usize, general_workers: usize) -> Self {
+        Self {
+            state: Mutex::new(BridgeJobQueueState {
+                interactive: VecDeque::new(),
+                general: VecDeque::new(),
+                closed: false,
+                live_interactive_workers: interactive_workers,
+                live_general_workers: general_workers,
+                idle_interactive_workers: 0,
+            }),
+            interactive_ready: Condvar::new(),
+            any_ready: Condvar::new(),
+        }
+    }
+
+    fn try_push_interactive(&self, job: MultiJob) -> Result<(), QueuePushError> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.live_interactive_workers == 0 && state.live_general_workers == 0 {
+            return Err(QueuePushError::Disconnected(job));
+        }
+        if state.interactive.len() < MULTI_INTERACTIVE_QUEUE {
+            state.interactive.push_back(job);
+            if state.interactive.len() <= state.idle_interactive_workers {
+                self.interactive_ready.notify_one();
+            } else {
+                if state.idle_interactive_workers > 0 {
+                    self.interactive_ready.notify_one();
+                }
+                self.any_ready.notify_one();
+            }
+            Ok(())
+        } else if state.live_general_workers > 0 && state.general.len() < MULTI_MAX_IN_FLIGHT {
+            state.general.push_back(job);
+            self.any_ready.notify_one();
+            Ok(())
+        } else {
+            Err(QueuePushError::Full(job))
+        }
+    }
+
+    fn try_push_general(&self, job: MultiJob) -> Result<(), QueuePushError> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.live_general_workers == 0 {
+            return Err(QueuePushError::Disconnected(job));
+        }
+        if state.general.len() < MULTI_MAX_IN_FLIGHT {
+            state.general.push_back(job);
+            self.any_ready.notify_one();
+            Ok(())
+        } else {
+            Err(QueuePushError::Full(job))
+        }
+    }
+
+    fn pop_interactive(&self) -> Option<MultiJob> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(job) = state.interactive.pop_front() {
+                return Some(job);
+            }
+            if state.closed {
+                return None;
+            }
+            state.idle_interactive_workers += 1;
+            state = self
+                .interactive_ready
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+            state.idle_interactive_workers -= 1;
+        }
+    }
+
+    fn pop_general(&self) -> Option<MultiJob> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(job) = state.interactive.pop_front() {
+                return Some(job);
+            }
+            if let Some(job) = state.general.pop_front() {
+                return Some(job);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self
+                .any_ready
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.closed = true;
+        self.interactive_ready.notify_all();
+        self.any_ready.notify_all();
+    }
+
+    fn worker_exited(&self, interactive: bool) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if interactive {
+            state.live_interactive_workers = state.live_interactive_workers.saturating_sub(1);
+        } else {
+            state.live_general_workers = state.live_general_workers.saturating_sub(1);
+        }
+    }
+}
+
+struct BridgeQueueCloseGuard<'a>(&'a BridgeJobQueue);
+
+impl Drop for BridgeQueueCloseGuard<'_> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+struct BridgeWorkerExitGuard<'a> {
+    queue: &'a BridgeJobQueue,
+    interactive: bool,
+}
+
+impl Drop for BridgeWorkerExitGuard<'_> {
+    fn drop(&mut self) {
+        self.queue.worker_exited(self.interactive);
+    }
+}
+
 /// Forwards newline-delimited requests from `input` to the API socket at
 /// `socket_path`, one connection per request, up to [`MULTI_MAX_IN_FLIGHT`] at
 /// once, writing every response to `output` as it arrives (whole lines, or
@@ -311,13 +467,11 @@ fn run_multi<R: BufRead, W: Write + Send>(
     teardown: &Teardown,
 ) -> io::Result<()> {
     let outbox = Outbox::default();
-    // Up to MULTI_MAX_IN_FLIGHT more requests wait here for a worker. The
-    // reader never blocks on it: a request arriving with the queue full is
-    // answered `busy` at once, so `bridge.cancel` is read at any load.
-    let (jobs_tx, jobs_rx) = mpsc::sync_channel::<MultiJob>(MULTI_MAX_IN_FLIGHT);
-    let jobs_rx = Mutex::new(jobs_rx);
-    let (interactive_tx, interactive_rx) = mpsc::sync_channel::<MultiJob>(MULTI_INTERACTIVE_QUEUE);
-    let interactive_rx = Mutex::new(interactive_rx);
+    // Up to MULTI_MAX_IN_FLIGHT general and MULTI_INTERACTIVE_QUEUE interactive
+    // requests wait here for a worker. The reader never blocks on it: a request
+    // arriving with the queue full is answered `busy` at once, so
+    // `bridge.cancel` is read at any load.
+    let queue = BridgeJobQueue::new(MULTI_INTERACTIVE_WORKERS, MULTI_MAX_IN_FLIGHT);
     let output_error = Mutex::new(None::<io::Error>);
 
     let (read_result, write_result) = std::thread::scope(|scope| {
@@ -334,7 +488,8 @@ fn run_multi<R: BufRead, W: Write + Send>(
             spawn_multi_workers(
                 workers,
                 MULTI_MAX_IN_FLIGHT,
-                &jobs_rx,
+                &queue,
+                false,
                 socket_path,
                 &outbox,
                 teardown,
@@ -343,15 +498,17 @@ fn run_multi<R: BufRead, W: Write + Send>(
             spawn_multi_workers(
                 workers,
                 MULTI_INTERACTIVE_WORKERS,
-                &interactive_rx,
+                &queue,
+                true,
                 socket_path,
                 &outbox,
                 teardown,
                 &output_error,
             );
-            // Moving both senders in means every return path closes both job
-            // queues, so the scope's implicit join drains in-flight work.
-            read_requests(&mut input, jobs_tx, interactive_tx, &outbox, teardown)
+            // Closing the queue on every return path lets the scope's implicit
+            // join drain in-flight work.
+            let _close_on_exit = BridgeQueueCloseGuard(&queue);
+            read_requests(&mut input, &queue, &outbox, teardown)
         });
         // Every producer is done: let the writer drain and return.
         outbox.close();
@@ -369,24 +526,36 @@ fn run_multi<R: BufRead, W: Write + Send>(
         .and(output_error.map_or(Ok(()), Err))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_multi_workers<'scope, 'env>(
     workers: &'scope std::thread::Scope<'scope, 'env>,
     count: usize,
-    rx: &'env Mutex<mpsc::Receiver<MultiJob>>,
+    queue: &'env BridgeJobQueue,
+    interactive_only: bool,
     socket_path: &'env Path,
     outbox: &'env Outbox,
     teardown: &'env Teardown,
     output_error: &'env Mutex<Option<io::Error>>,
 ) {
     for _ in 0..count {
-        workers.spawn(move || loop {
-            let job = rx.lock().unwrap_or_else(PoisonError::into_inner).recv();
-            let Ok(job) = job else { return };
-            if let Err(err) = forward_request(socket_path, &job, outbox, teardown) {
-                output_error
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get_or_insert(err);
+        workers.spawn(move || {
+            let _exit_guard = BridgeWorkerExitGuard {
+                queue,
+                interactive: interactive_only,
+            };
+            loop {
+                let job = if interactive_only {
+                    queue.pop_interactive()
+                } else {
+                    queue.pop_general()
+                };
+                let Some(job) = job else { return };
+                if let Err(err) = forward_request(socket_path, &job, outbox, teardown) {
+                    output_error
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .get_or_insert(err);
+                }
             }
         });
     }
@@ -419,8 +588,7 @@ enum InputLine {
 
 fn read_requests<R: BufRead>(
     input: &mut R,
-    jobs: mpsc::SyncSender<MultiJob>,
-    interactive_jobs: mpsc::SyncSender<MultiJob>,
+    queue: &BridgeJobQueue,
     outbox: &Outbox,
     teardown: &Teardown,
 ) -> io::Result<()> {
@@ -510,23 +678,17 @@ fn read_requests<R: BufRead>(
             key,
         };
         let send_result = if MULTI_INTERACTIVE_INPUT_METHODS.contains(&method.as_str()) {
-            match interactive_jobs.try_send(job) {
-                Ok(()) => Ok(()),
-                Err(mpsc::TrySendError::Full(job)) => jobs.try_send(job),
-                Err(mpsc::TrySendError::Disconnected(job)) => {
-                    Err(mpsc::TrySendError::Disconnected(job))
-                }
-            }
+            queue.try_push_interactive(job)
         } else {
-            jobs.try_send(job)
+            queue.try_push_general(job)
         };
         match send_result {
             Ok(()) => {}
-            Err(mpsc::TrySendError::Full(job)) => {
+            Err(QueuePushError::Full(job)) => {
                 outbox.end(job.key);
                 post_busy(outbox, &job.id)?;
             }
-            Err(mpsc::TrySendError::Disconnected(job)) => {
+            Err(QueuePushError::Disconnected(job)) => {
                 outbox.end(job.key);
                 // Every worker is gone (only possible if they all panicked).
                 return Err(io::Error::other("api-bridge: request workers stopped"));
@@ -2125,40 +2287,36 @@ mod tests {
     }
 
     #[test]
-    fn multi_interactive_input_falls_back_to_idle_general_workers_when_interactive_lane_is_full() {
-        let server = FakeApiServer::start("interactive-fallback");
+    fn multi_interactive_input_runs_immediately_on_idle_general_worker_when_interactive_workers_busy(
+    ) {
+        let server = FakeApiServer::start("interactive-5th-general");
         let mut bridge = LiveBridge::start(&server.path, Duration::ZERO);
 
-        // Fill all interactive workers and the entire interactive queue with slow requests.
+        // Hold all 4 dedicated interactive workers with slow interactive jobs, leaving
+        // the interactive queue empty and all general workers idle.
         for slot in 0..MULTI_INTERACTIVE_WORKERS {
             bridge.send(&request(&format!("islow{slot}"), "pane.send_text", 10_000));
         }
         wait_for_requests(&server, MULTI_INTERACTIVE_WORKERS);
-        for slot in 0..MULTI_INTERACTIVE_QUEUE {
-            bridge.send(&request(
-                &format!("iqueued{slot}"),
-                "pane.send_text",
-                10_000,
-            ));
-        }
 
-        // The interactive lane is full (4 busy + 16 queued), but general workers are idle:
-        // the 21st interactive input must spill over to the general pool instead of returning busy.
+        // A 5th `pane.send_text` must be picked up immediately by an idle general
+        // worker rather than waiting for any of the 4 held interactive workers.
         let started = Instant::now();
-        bridge.send(&request("overflow-keystroke", "pane.send_text", 0));
+        bridge.send(&request("fifth-keystroke", "pane.send_text", 0));
         let reply = bridge.read_line();
-        assert_eq!(reply["id"], "overflow-keystroke", "{reply}");
+        assert_eq!(reply["id"], "fifth-keystroke", "{reply}");
         assert_eq!(
             reply["result"]["method"], "pane.send_text",
-            "interactive input must fall back to idle general workers when interactive lane is full: {reply}"
+            "5th interactive input must run immediately on an idle general worker: {reply}"
         );
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "5th interactive input waited behind held interactive workers: {:?}",
+            started.elapsed()
+        );
 
         for slot in 0..MULTI_INTERACTIVE_WORKERS {
             bridge.send(&cancel(&format!("cis{slot}"), &format!("islow{slot}")));
-        }
-        for slot in 0..MULTI_INTERACTIVE_QUEUE {
-            bridge.send(&cancel(&format!("ciq{slot}"), &format!("iqueued{slot}")));
         }
         bridge.finish();
     }

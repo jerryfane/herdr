@@ -758,6 +758,7 @@ pub enum ResponseResult {
     /// Internal `pane.input.stream.open` handshake result carrying the stable
     /// canonical pane ID so every subsequent frame stays bound to the opened
     /// pane even if workspaces are reordered.
+    #[schemars(skip)]
     PaneInputStreamOpened {
         pane_id: String,
     },

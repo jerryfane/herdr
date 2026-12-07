@@ -708,9 +708,9 @@ impl Connection {
                 .map_err(|error| match error {
                     ProxyError::Connect(error) | ProxyError::Read(error) => error,
                 })?;
-            let hello_reply =
+            let _hello_reply =
                 self.wait_handshake_reply(&hello_replies, deadline, abort, BRIDGE_HELLO_METHOD)?;
-            if !bridge_hello_enabled_frames(&hello_reply.line) {
+            if !self.shared.framed.load(Ordering::Acquire) {
                 tracing::debug!(
                     "federation peer bridge did not enable frames on bridge.hello; staying unframed"
                 );

@@ -3963,7 +3963,7 @@ mod tests {
     fn restart(
         app: &App,
         resume_agents_on_restore: bool,
-    ) -> (App, tokio::sync::mpsc::Receiver<crate::events::AppEvent>) {
+    ) -> (App, crate::events::AppEventReceiver) {
         let snapshot = crate::persist::capture(
             &app.state.workspaces,
             &app.state.terminals,
@@ -3974,7 +3974,7 @@ mod tests {
         );
         let json = serde_json::to_string(&snapshot).unwrap();
         let reloaded: crate::persist::SessionSnapshot = serde_json::from_str(&json).unwrap();
-        let (events, event_rx) = tokio::sync::mpsc::channel(4);
+        let (events, event_rx) = crate::events::app_event_channel(4);
         let (workspaces, terminals, runtimes) = crate::persist::restore(
             &reloaded,
             None,
@@ -9679,7 +9679,7 @@ mod tests {
         let public_get = app.public_pane_id(ws_get, pane_get_id).unwrap();
         let public_list = app.public_pane_id(ws_list, pane_list_id).unwrap();
 
-        // 1) Initial startup misses populate the negative cache for both panes.
+        // 1) Initial startup lookups see no conversation descriptor yet.
         let initial_get: serde_json::Value =
             serde_json::from_str(&app.handle_api_request(Request {
                 id: "agy-get-1".into(),
@@ -9741,7 +9741,7 @@ mod tests {
         assert!(marker_get.exists(), "shell failed to open db_get");
         assert!(marker_list.exists(), "shell failed to open db_list");
 
-        // 3a) Explicit agent.get resolves immediately without waiting 30s.
+        // 3a) Explicit agent.get performs a fresh lookup and resolves immediately.
         let fresh_get: serde_json::Value = serde_json::from_str(&app.handle_api_request(Request {
             id: "agy-get-2".into(),
             method: Method::AgentGet(AgentTarget {
@@ -9750,7 +9750,7 @@ mod tests {
         }))
         .unwrap();
 
-        // 3b) Polling agent.list also invalidates the cached miss immediately.
+        // 3b) Polling agent.list also performs a fresh lookup and resolves immediately.
         let fresh_list: serde_json::Value =
             serde_json::from_str(&app.handle_api_request(Request {
                 id: "agy-list-2".into(),
@@ -9765,7 +9765,7 @@ mod tests {
         assert_eq!(
             fresh_get["result"]["agent"]["agent_session"]["value"].as_str(),
             Some(conv_get),
-            "explicit agent.get must bypass negative cache and resolve immediately: {fresh_get}"
+            "explicit agent.get must resolve newly opened conversation on fresh lookup: {fresh_get}"
         );
         let fresh_list_agent = fresh_list["result"]["agents"]
             .as_array()
@@ -9776,7 +9776,7 @@ mod tests {
         assert_eq!(
             fresh_list_agent["agent_session"]["value"].as_str(),
             Some(conv_list),
-            "agent.list polling must invalidate cached miss when session evidence appears: {fresh_list_agent}"
+            "agent.list must resolve newly opened conversation on fresh lookup: {fresh_list_agent}"
         );
     }
 

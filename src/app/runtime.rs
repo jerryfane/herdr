@@ -380,11 +380,11 @@ impl App {
         let mut had_event = false;
         let mut changed = false;
         for _ in 0..limit {
-            let Ok(ev) = self.event_rx.try_recv() else {
+            let Ok(ev) = self.event_rx.try_recv_sequenced() else {
                 break;
             };
             had_event = true;
-            changed |= self.handle_internal_event_with_render_impact(ev);
+            changed |= self.handle_sequenced_internal_event_with_render_impact(ev);
         }
         self.flush_pending_direct_input_meta();
         (had_event, changed)

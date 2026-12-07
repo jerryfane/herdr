@@ -727,6 +727,18 @@ impl HeadlessServer {
         changed
     }
 
+    pub(super) fn handle_sequenced_internal_event_with_forwarding(
+        &mut self,
+        sequenced: crate::events::SequencedAppEvent,
+    ) -> bool {
+        if let AppEvent::DirectInputMeta { up_to_seq } = sequenced.event {
+            self.app.drain_direct_input_meta_up_to(up_to_seq);
+            return false;
+        }
+        self.app.drain_direct_input_meta_up_to(sequenced.order_seq);
+        self.handle_internal_event_with_forwarding(sequenced.event)
+    }
+
     pub(super) fn drain_internal_events_with_forwarding_up_to(
         &mut self,
         limit: usize,
@@ -737,12 +749,12 @@ impl HeadlessServer {
             if self.host_shutdown_requested() {
                 break;
             }
-            let Ok(ev) = self.app.event_rx.try_recv() else {
+            let Ok(ev) = self.app.event_rx.try_recv_sequenced() else {
                 break;
             };
             self.topics_switch_fences.note_internal_read();
             had_event = true;
-            changed |= self.handle_internal_event_with_forwarding(ev);
+            changed |= self.handle_sequenced_internal_event_with_forwarding(ev);
         }
         self.app.flush_pending_direct_input_meta();
         (had_event, changed)
