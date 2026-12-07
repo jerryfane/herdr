@@ -1381,6 +1381,66 @@ mod tests {
         assert!(reviews(&session, &gitmoot(runner, "clear")).is_empty());
     }
 
+    /// gitmoot answering every `run show` with `show` once `open` is set, and
+    /// each export with nothing.
+    struct Gated {
+        show: Value,
+        open: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl Runner for Gated {
+        fn run(&self, args: &[&str], _timeout: Duration) -> io::Result<Vec<u8>> {
+            if !matches!(args, ["run", "show", ..]) {
+                return Ok(Vec::new());
+            }
+            let (open, opened) = &*self.open;
+            let mut guard = lock(open);
+            while !*guard {
+                guard = opened
+                    .wait(guard)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            Ok(self.show.to_string().into_bytes())
+        }
+    }
+
+    #[test]
+    fn one_read_gets_every_listed_review_answered() {
+        let mut session = Fixture::new("review-queue");
+        session.user("review them");
+        for n in 0..MAX_REVIEWS {
+            request(&mut session, &format!("c{n}"), &format!("run-{n}"));
+        }
+        let open = Arc::new((Mutex::new(false), Condvar::new()));
+        let runner = Gated {
+            show: show("succeeded", json!({"result": {"decision": "approved"}})),
+            open: Arc::clone(&open),
+        };
+        let dir =
+            std::env::temp_dir().join(format!("herdr-gitmoot-test-{}-queue", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let gitmoot = Arc::new(Gitmoot::new(Box::new(runner), dir, None, true));
+        // One read while gitmoot is slow asks about more runs than run at
+        // once; nobody reads the session again until gitmoot has answered.
+        reviews(&session, &gitmoot);
+        *lock(&open.0) = true;
+        open.1.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while lock(&gitmoot.runs).values().any(|slot| slot.fetching) {
+            assert!(Instant::now() < deadline, "gitmoot was never answered");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let statuses: Vec<_> = reviews(&session, &gitmoot)
+            .into_iter()
+            .map(|review| review.status)
+            .collect();
+        assert_eq!(
+            statuses,
+            vec![TranscriptReviewStatus::Approved; MAX_REVIEWS],
+            "every listed review is answered"
+        );
+    }
+
     #[test]
     fn finished_reviews_leave_the_list_after_their_turn() {
         let mut session = Fixture::new("review-policy");
