@@ -163,7 +163,7 @@ impl Runner for Cli {
         };
         // gitmoot is done and what it wrote stays in the pipes; ending its
         // group now closes any helper's copy, so the drain sees the end at once.
-        group.terminate();
+        let _ = &mut group;
         let left = || deadline.saturating_duration_since(Instant::now());
         if !status.success() {
             let stderr = errors
