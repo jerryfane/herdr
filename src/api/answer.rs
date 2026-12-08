@@ -20,8 +20,8 @@ use crate::agent_resume::AgentSessionRefKind;
 use crate::api::schema::{
     AgentAnswerFormParams, AgentAnswerParams, AgentAnswerStatus, AgentDismissAskParams, AgentInfo,
     AskFormAnswer, AskQuestion, ErrorBody, ErrorResponse, Method, PaneReadParams, PaneReadResult,
-    PaneSendInputParams, PaneSendKeysParams, PendingAsk, ReadFormat, ReadIntent, ReadSource,
-    Request, ResponseResult, SuccessResponse,
+    PaneSendInputParams, PaneSendKeysParams, PaneSetPtySizeParams, PaneTarget, PendingAsk,
+    ReadFormat, ReadIntent, ReadSource, Request, ResponseResult, SuccessResponse,
 };
 use crate::api::server::{dispatch_to_app_with_timeout, APP_RESPONSE_TIMEOUT};
 use crate::api::ApiRequestSender;
@@ -30,11 +30,23 @@ use crate::api::ApiRequestSender;
 /// is still writing its tool result cannot press Enter a second time.
 const CLAIM_TTL: Duration = Duration::from_secs(60);
 
+/// Minimum visible PTY height before `agent.answer*` / `agent.dismiss_ask`
+/// acquires a temporary viewport lease so the agent's Ask UI is not clipped.
+const MIN_ASK_ROWS: u16 = 32;
+/// Temporary PTY dimensions requested while driving an Ask UI on a short pane.
+const TARGET_ASK_ROWS: u16 = 40;
+const TARGET_ASK_COLS: u16 = 100;
+/// Backstop TTL on the temporary ask lease if the process exits before `Drop`.
+const ASK_VIEWPORT_LEASE_TTL_MS: u64 = 30_000;
+
 /// Waits used while driving and confirming; tests shrink them.
 #[derive(Debug, Clone, Copy)]
 struct Timing {
     /// Between selector screen reads.
     selector_pause: Duration,
+    /// Wait after expanding a short pane's PTY so the agent can process
+    /// SIGWINCH and redraw its Ask UI before the first screen read.
+    resize_settle: Duration,
     /// Between session file looks for the answer.
     confirm_poll: Duration,
     /// How long to look for the answer after Enter.
@@ -48,6 +60,7 @@ struct Timing {
 
 const LIVE: Timing = Timing {
     selector_pause: Duration::from_millis(50),
+    resize_settle: Duration::from_millis(250),
     confirm_poll: Duration::from_millis(100),
     confirm_timeout: Duration::from_secs(5),
     dismiss_timeout: Duration::from_secs(20),
@@ -166,9 +179,11 @@ fn dismiss_omp(
         api_tx,
         pause: timing.selector_pause,
     };
+    let viewport_lease = AskViewportLease::acquire(&pane, timing.resize_settle);
     selector::SelectorPane::send_keys(&mut pane, &["escape"])?;
     // Esc is out: a retry must not press it again into whatever comes next.
     claim.keep();
+    drop(viewport_lease);
     let deadline = Instant::now() + timing.dismiss_timeout;
     loop {
         match crate::agent_transcript::ask_cancelled(session_path, &params.ask_id) {
@@ -225,8 +240,10 @@ fn dismiss_agy(
         api_tx,
         pause: timing.selector_pause,
     };
+    let viewport_lease = AskViewportLease::acquire(&pane, timing.resize_settle);
     agy::drive_dismiss(&mut pane, &pending.questions, || claim.keep())?;
     claim.keep();
+    drop(viewport_lease);
     let deadline = Instant::now() + timing.dismiss_timeout;
     loop {
         match crate::agent_transcript::agy::ask_cancelled(db_path, &params.ask_id) {
@@ -337,6 +354,9 @@ fn answer_form_omp(
         api_tx,
         pause: timing.selector_pause,
     };
+    // Keep the temporary lease across both `drive` and `confirm_form`, because
+    // `confirm_form` also reads the visible screen to detect validation errors.
+    let _viewport_lease = AskViewportLease::acquire(&pane, timing.resize_settle);
     form::drive(&mut pane, &parsed, &plan).map_err(|error| {
         if let Some(reason) = &error.moved {
             crate::logging::ask_form_moved(
@@ -404,8 +424,10 @@ fn answer_form_agy(
         api_tx,
         pause: timing.selector_pause,
     };
+    let viewport_lease = AskViewportLease::acquire(&pane, timing.resize_settle);
     agy::drive_form(&mut pane, &pending.questions, &plan, || claim.keep())?;
     claim.keep();
+    drop(viewport_lease);
     Ok(confirm_agy_form(db_path, &params.ask_id, &plan, timing))
 }
 
@@ -578,9 +600,11 @@ fn answer_omp(
         api_tx,
         pause: timing.selector_pause,
     };
+    let viewport_lease = AskViewportLease::acquire(&pane, timing.resize_settle);
     selector::select_and_submit(&mut pane, &rows, target)?;
     // Enter is out: from here on a retry must not press it again.
     claim.keep();
+    drop(viewport_lease);
     Ok(confirm(
         session_path,
         &params.ask_id,
@@ -644,8 +668,10 @@ fn answer_agy(
         api_tx,
         pause: timing.selector_pause,
     };
+    let viewport_lease = AskViewportLease::acquire(&pane, timing.resize_settle);
     agy::drive_form(&mut pane, &pending.questions, &plan, || claim.keep())?;
     claim.keep();
+    drop(viewport_lease);
     let (status, _) = confirm_agy_form(db_path, &params.ask_id, &plan, timing);
     Ok(status)
 }
@@ -780,6 +806,84 @@ impl Drop for Claim {
     }
 }
 
+/// Scoped temporary PTY size lease held while driving an Ask UI on a short
+/// pane (`viewport_rows < MIN_ASK_ROWS`).
+///
+/// Always best-effort: query or resize failures never fail the ask itself.
+/// Always released on `Drop` (including early error returns) via `lock: false`
+/// with the exact same `viewer_id`, letting any remaining viewer or the layout
+/// TUI reclaim the pane's geometry cleanly.
+struct AskViewportLease<'a> {
+    request_id: &'a str,
+    pane_id: &'a str,
+    api_tx: &'a ApiRequestSender,
+    viewer_id: String,
+    cols: u16,
+    rows: u16,
+}
+
+impl<'a> AskViewportLease<'a> {
+    fn acquire(pane: &AppPane<'a>, resize_settle: Duration) -> Option<Self> {
+        let current_rows = pane.viewport_rows()?;
+        if current_rows >= MIN_ASK_ROWS {
+            return None;
+        }
+        let viewer_id = format!("herdr:ask:{}", pane.request_id);
+        let req_cols = TARGET_ASK_COLS;
+        let req_rows = current_rows.max(TARGET_ASK_ROWS);
+        let (mut applied_cols, mut applied_rows) = pane.set_pty_size(
+            req_cols,
+            req_rows,
+            true,
+            &viewer_id,
+            Some(ASK_VIEWPORT_LEASE_TTL_MS),
+        )?;
+
+        // `AppState::effective_pty_size` picks the widest (`max(cols)`) lease
+        // wholesale, breaking ties on `max(rows)`. If another viewer holds a
+        // wider-but-short lease (e.g. 200x8), our 100x40 lease loses on cols
+        // and the response reports `(200, 8)`. Re-requesting at `applied_cols`
+        // ties on cols and wins on rows immediately.
+        if applied_rows < req_rows && applied_cols > req_cols {
+            if let Some((cols, rows)) = pane.set_pty_size(
+                applied_cols,
+                req_rows,
+                true,
+                &viewer_id,
+                Some(ASK_VIEWPORT_LEASE_TTL_MS),
+            ) {
+                applied_cols = cols;
+                applied_rows = rows;
+            }
+        }
+
+        if applied_rows > current_rows && !resize_settle.is_zero() {
+            std::thread::sleep(resize_settle);
+        }
+
+        Some(Self {
+            request_id: pane.request_id,
+            pane_id: pane.pane_id,
+            api_tx: pane.api_tx,
+            viewer_id,
+            cols: applied_cols,
+            rows: applied_rows,
+        })
+    }
+}
+
+impl Drop for AskViewportLease<'_> {
+    fn drop(&mut self) {
+        let pane = AppPane {
+            request_id: self.request_id,
+            pane_id: self.pane_id,
+            api_tx: self.api_tx,
+            pause: Duration::ZERO,
+        };
+        let _ = pane.set_pty_size(self.cols, self.rows, false, &self.viewer_id, None);
+    }
+}
+
 /// The agent's pane, read and typed into through the app.
 struct AppPane<'a> {
     request_id: &'a str,
@@ -805,6 +909,55 @@ impl AppPane<'_> {
                 .unwrap_or_else(|_| error("internal_error", "failed to decode app error")));
         }
         Ok(value)
+    }
+
+    fn viewport_rows(&self) -> Option<u16> {
+        let value = self
+            .call(
+                "pane_get",
+                Method::PaneGet(PaneTarget {
+                    pane_id: self.pane_id.to_owned(),
+                }),
+            )
+            .ok()?;
+        let rows = value["result"]["pane"]["scroll"]["viewport_rows"].as_u64()?;
+        Some(rows.min(u16::MAX as u64) as u16)
+    }
+
+    fn set_pty_size(
+        &self,
+        cols: u16,
+        rows: u16,
+        lock: bool,
+        viewer_id: &str,
+        ttl_ms: Option<u64>,
+    ) -> Option<(u16, u16)> {
+        let suffix = if lock { "pty_lease" } else { "pty_release" };
+        let value = self
+            .call(
+                suffix,
+                Method::PaneSetPtySize(PaneSetPtySizeParams {
+                    pane_id: Some(self.pane_id.to_owned()),
+                    cols,
+                    rows,
+                    cell_width_px: None,
+                    cell_height_px: None,
+                    lock,
+                    viewer_id: Some(viewer_id.to_owned()),
+                    ttl_ms,
+                    require_stream: false,
+                }),
+            )
+            .ok()?;
+        let applied_cols = value["result"]["cols"]
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .unwrap_or(cols);
+        let applied_rows = value["result"]["rows"]
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .unwrap_or(rows);
+        Some((applied_cols, applied_rows))
     }
 }
 
