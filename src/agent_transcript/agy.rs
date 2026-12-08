@@ -635,6 +635,25 @@ fn decode_step_row(
     error_blob: Option<&[u8]>,
     payload_blob: Option<&[u8]>,
 ) -> DecodedStep {
+    decode_step_row_with_ci(
+        idx,
+        step_type,
+        status,
+        metadata_blob,
+        error_blob,
+        payload_blob,
+    )
+    .0
+}
+
+fn decode_step_row_with_ci(
+    idx: u32,
+    step_type: i64,
+    status: i64,
+    metadata_blob: Option<&[u8]>,
+    error_blob: Option<&[u8]>,
+    payload_blob: Option<&[u8]>,
+) -> (DecodedStep, Vec<super::ci_checks::MentionSeed>) {
     let payload_fields = payload_blob.and_then(decode_pb).unwrap_or_default();
     let meta = metadata_blob
         .or_else(|| pb_bytes(&payload_fields, 5))
@@ -648,6 +667,7 @@ fn decode_step_row(
             tool_args_json: None,
         });
     let step_id = meta.step_id.unwrap_or_else(|| format!("agy-{idx}"));
+    let mut ci_output_mentions = Vec::new();
 
     let payload = match step_type {
         STEP_TYPE_USER_INPUT => {
@@ -700,6 +720,10 @@ fn decode_step_row(
             let mut spawned_subagent_id = None;
             let is_ask = meta.tool_name.as_deref() == Some("ask_question");
             let is_invoke_subagent = meta.tool_name.as_deref() == Some("invoke_subagent");
+            let is_shell = meta
+                .tool_name
+                .as_deref()
+                .is_some_and(super::ci_checks::is_shell_tool);
             if let Some(g_fields) = pb_bytes(&payload_fields, 140).and_then(decode_pb) {
                 for field in &g_fields {
                     if field.num == 1 {
@@ -720,6 +744,11 @@ fn decode_step_row(
                                 } else if is_invoke_subagent {
                                     if let Some(text) = pb_str(&res, 1) {
                                         spawned_subagent_id = extract_spawned_subagent_id(text);
+                                    }
+                                } else if is_shell {
+                                    if let Some(text) = pb_str(&res, 1) {
+                                        ci_output_mentions
+                                            .extend(super::ci_checks::extract_from_output(text));
                                     }
                                 }
                                 if let Some(ui) = pb_bytes(&res, 3).and_then(decode_pb) {
@@ -760,14 +789,17 @@ fn decode_step_row(
         _ => StepPayload::Ignored,
     };
 
-    DecodedStep {
-        idx,
-        status,
-        step_id,
-        created_ms: meta.created_ms,
-        completed_ms: meta.completed_ms,
-        payload,
-    }
+    (
+        DecodedStep {
+            idx,
+            status,
+            step_id,
+            created_ms: meta.created_ms,
+            completed_ms: meta.completed_ms,
+            payload,
+        },
+        ci_output_mentions,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -871,7 +903,7 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
         if !is_valid_subagent_id(sub_id) || !path.exists() {
             return Err(TranscriptError::SubagentNotFound);
         }
-        let (parent_session_id, parent_steps, _) = load_conversation(path)?;
+        let (parent_session_id, parent_steps, _, _) = load_conversation(path)?;
         if sub_id == parent_session_id || !has_spawned_subagent(&parent_steps, sub_id) {
             return Err(TranscriptError::SubagentNotFound);
         }
@@ -881,7 +913,7 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
             brokered_prompts: Vec::new(),
             ..request.clone()
         };
-        let (child_session_id, child_steps, child_model) = load_conversation(&child_path)?;
+        let (child_session_id, child_steps, child_model, _) = load_conversation(&child_path)?;
         return page_steps_with_db(
             &child_session_id,
             &child_steps,
@@ -889,6 +921,8 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
             limit,
             Some(&child_path),
             child_model,
+            &[],
+            false,
         );
     }
 
@@ -902,15 +936,24 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
         )));
     }
 
-    let (session_id, steps, model) = load_conversation(path)?;
+    let (session_id, steps, model, ci_output_mentions) = load_conversation(path)?;
     // The model goes in before the page admits origin updates, so the reply
     // it measures is the reply sent.
-    page_steps_with_db(&session_id, &steps, request, limit, Some(path), model)
+    page_steps_with_db(
+        &session_id,
+        &steps,
+        request,
+        limit,
+        Some(path),
+        model,
+        &ci_output_mentions,
+        !request.guest,
+    )
 }
 
 /// The newest pending `ask_question` in an `agy` conversation `.db`.
 pub(crate) fn pending_ask(db_path: &Path) -> std::io::Result<Option<PendingAsk>> {
-    let (_, steps, _) = load_conversation(db_path).map_err(|err| match err {
+    let (_, steps, _, _) = load_conversation(db_path).map_err(|err| match err {
         TranscriptError::Unavailable(io) => io,
         other => std::io::Error::other(other.message()),
     })?;
@@ -930,7 +973,7 @@ pub(crate) enum AgyAskOutcome {
 /// The settled outcome of `ask_id` in an `agy` conversation `.db`; `None` while
 /// the step is still pending/running or not present.
 pub(crate) fn ask_outcome(db_path: &Path, ask_id: &str) -> std::io::Result<Option<AgyAskOutcome>> {
-    let (_, steps, _) = load_conversation(db_path).map_err(|err| match err {
+    let (_, steps, _, _) = load_conversation(db_path).map_err(|err| match err {
         TranscriptError::Unavailable(io) => io,
         other => std::io::Error::other(other.message()),
     })?;
@@ -987,15 +1030,21 @@ fn empty_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptErro
         recap: None,
         subagents: None,
         reviews: None,
+        ci_checks: Vec::new(),
         resent: request.after.as_ref().map(|_| Vec::new()),
         origin_updates: Vec::new(),
         relay_entries: false,
     })
 }
 
-fn load_conversation(
-    path: &Path,
-) -> Result<(String, Vec<DecodedStep>, Option<TranscriptModel>), TranscriptError> {
+type LoadedConversation = (
+    String,
+    Vec<DecodedStep>,
+    Option<TranscriptModel>,
+    Vec<super::ci_checks::Mention>,
+);
+
+fn load_conversation(path: &Path) -> Result<LoadedConversation, TranscriptError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags)
         .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
@@ -1043,23 +1092,35 @@ fn load_conversation(
         .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
 
     let mut steps = Vec::new();
+    let mut ci_output_mentions = Vec::new();
     for row in rows {
         let (idx_i64, step_type, status, metadata, error_details, step_payload) = row
             .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
         let Ok(idx) = u32::try_from(idx_i64) else {
             continue;
         };
-        steps.push(decode_step_row(
+        let (step, seeds) = decode_step_row_with_ci(
             idx,
             step_type,
             status,
             metadata.as_deref(),
             error_details.as_deref(),
             step_payload.as_deref(),
-        ));
+        );
+        let pos = steps.len();
+        let ts_ms = step.completed_ms.unwrap_or(step.created_ms);
+        for seed in seeds {
+            ci_output_mentions.push(super::ci_checks::Mention {
+                key: seed.key,
+                head_sha: seed.head_sha,
+                updated_ms: ts_ms,
+                position: pos,
+            });
+        }
+        steps.push(step);
     }
     let model = load_conversation_model(&conn);
-    Ok((session_id, steps, model))
+    Ok((session_id, steps, model, ci_output_mentions))
 }
 
 /// Extract the active model from the conversation's `gen_metadata` table:
@@ -1169,9 +1230,10 @@ fn page_steps(
     request: &PageRequest,
     limit: usize,
 ) -> Result<Page, TranscriptError> {
-    page_steps_with_db(session_id, steps, request, limit, None, None)
+    page_steps_with_db(session_id, steps, request, limit, None, None, &[], false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn page_steps_with_db(
     session_id: &str,
     steps: &[DecodedStep],
@@ -1179,6 +1241,8 @@ fn page_steps_with_db(
     limit: usize,
     db_path: Option<&Path>,
     model: Option<TranscriptModel>,
+    ci_output_mentions: &[super::ci_checks::Mention],
+    include_ci_checks: bool,
 ) -> Result<Page, TranscriptError> {
     let brokered_prompts = request.brokered_prompts.as_slice();
     let origins = request.fingerprint(brokered_prompts);
@@ -1547,6 +1611,17 @@ fn page_steps_with_db(
             None,
         ),
     };
+    let ci_checks = if include_ci_checks
+        && !request.guest
+        && request.subagent.is_none()
+        && request.review.is_none()
+    {
+        let (mentions, newest_prompt, newest_record_ms) =
+            collect_agy_ci_mentions(steps, ci_output_mentions);
+        super::ci_checks::current_agy_checks(mentions, newest_prompt, newest_record_ms)
+    } else {
+        Vec::new()
+    };
     let mut page = Page {
         session_id: session_id.to_owned(),
         entries,
@@ -1559,6 +1634,7 @@ fn page_steps_with_db(
         recap: None,
         subagents: current_subagents(session_id, steps, db_path),
         reviews: None,
+        ci_checks,
         resent,
         origin_updates: Vec::new(),
         relay_entries: false,
@@ -1580,6 +1656,58 @@ fn page_steps_with_db(
         .encode(session_id)
     });
     Ok(page)
+}
+
+fn collect_agy_ci_mentions(
+    steps: &[DecodedStep],
+    output_mentions: &[super::ci_checks::Mention],
+) -> (Vec<super::ci_checks::Mention>, Option<usize>, u64) {
+    let mut mentions = output_mentions.to_vec();
+    let mut newest_prompt = None;
+    let mut newest_record_ms = 0u64;
+    for (pos, step) in steps.iter().enumerate() {
+        let ts_ms = step.completed_ms.unwrap_or(step.created_ms);
+        newest_record_ms = newest_record_ms.max(ts_ms);
+        if step.is_user() {
+            newest_prompt = Some(pos);
+            continue;
+        }
+        if let StepPayload::Tool {
+            tool,
+            args_json,
+            kv_args,
+            ..
+        } = &step.payload
+        {
+            if !super::ci_checks::is_shell_tool(tool) {
+                continue;
+            }
+            let cmd = args_json
+                .as_ref()
+                .and_then(|v| {
+                    v.get("CommandLine")
+                        .or_else(|| v.get("command"))
+                        .and_then(Value::as_str)
+                })
+                .or_else(|| {
+                    kv_args
+                        .iter()
+                        .find(|(k, _)| k == "CommandLine" || k == "command")
+                        .map(|(_, v)| v.as_str())
+                });
+            if let Some(cmd) = cmd {
+                for seed in super::ci_checks::extract_from_command(cmd) {
+                    mentions.push(super::ci_checks::Mention {
+                        key: seed.key,
+                        head_sha: seed.head_sha,
+                        updated_ms: ts_ms,
+                        position: pos,
+                    });
+                }
+            }
+        }
+    }
+    (mentions, newest_prompt, newest_record_ms)
 }
 
 /// The steps as origin updates walk them.
@@ -6590,7 +6718,8 @@ mod tests {
         let model: TranscriptModel =
             serde_json::from_value(serde_json::json!({"provider": "google", "id": "gemini-3-pro"}))
                 .unwrap();
-        let page = page_steps_with_db("s1", &steps, &request, 20, None, Some(model)).unwrap();
+        let page =
+            page_steps_with_db("s1", &steps, &request, 20, None, Some(model), &[], false).unwrap();
         assert!(page.model.is_some());
         assert_eq!(page.origin_updates.len(), 1, "{:?}", page.origin_updates);
         assert!((limit.measure)(&page) <= limit.max_bytes);

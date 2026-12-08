@@ -294,6 +294,7 @@ fn transcript_result(agent: String, pane_id: String, page: Page) -> ResponseResu
         recap: page.recap,
         subagents: page.subagents,
         reviews: page.reviews,
+        ci_checks: page.ci_checks,
         resent: page.resent,
         origin_updates: page.origin_updates,
         relay_entries: page.relay_entries,
@@ -331,6 +332,8 @@ struct MeasuredResult<'a> {
     subagents: Option<&'a [crate::api::schema::TranscriptSubagent]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reviews: Option<&'a [crate::api::schema::TranscriptReview]>,
+    #[serde(skip_serializing_if = "no_ci_checks")]
+    ci_checks: &'a [crate::api::schema::TranscriptCiCheck],
     #[serde(skip_serializing_if = "Option::is_none")]
     resent: Option<&'a [String]>,
     #[serde(skip_serializing_if = "no_updates")]
@@ -358,6 +361,7 @@ impl<'a> MeasuredReply<'a> {
                 recap: page.recap.as_ref(),
                 subagents: page.subagents.as_deref(),
                 reviews: page.reviews.as_deref(),
+                ci_checks: &page.ci_checks,
                 resent: page.resent.as_deref(),
                 origin_updates: &page.origin_updates,
                 relay_entries: page.relay_entries,
@@ -368,6 +372,10 @@ impl<'a> MeasuredReply<'a> {
 
 fn no_updates(updates: &&[crate::api::schema::TranscriptOriginUpdate]) -> bool {
     updates.is_empty()
+}
+
+fn no_ci_checks(checks: &&[crate::api::schema::TranscriptCiCheck]) -> bool {
+    checks.is_empty()
 }
 
 #[cfg(test)]
@@ -421,6 +429,13 @@ mod tests {
             "has_transcript": true,
         }))
         .unwrap()]);
+        full.ci_checks = vec![serde_json::from_value(json!({
+            "id": "pr:o/r#1", "kind": "pull_request", "repo": "o/r", "pull_request": 1,
+            "status": "running", "passed": 1, "failed": 0, "running": 1, "skipped": 0,
+            "total": 2, "updated_ms": 10,
+            "jobs": [{"name": "test", "status": "running", "detail": "Archive"}]
+        }))
+        .unwrap()];
         full.resent = Some(vec!["e".into()]);
         full.origin_updates =
             vec![serde_json::from_value(json!({"id": "e", "origin": "mine"})).unwrap()];

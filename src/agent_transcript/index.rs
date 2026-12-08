@@ -100,6 +100,8 @@ pub(super) struct Record {
     pub(super) kind: Kind,
     /// A tool result that reported an error.
     pub(super) failed: bool,
+    /// Fast pre-filter: line may contain a shell CI command or GitHub PR/run URL.
+    pub(super) has_ci_hint: bool,
     pub(super) id: Box<str>,
 }
 
@@ -445,6 +447,27 @@ impl SessionIndex {
             .as_ref()
             .and_then(|message| message.is_error)
             .unwrap_or(false);
+        let is_shell_result = kind_name == "message"
+            && head.message.as_ref().is_some_and(|message| {
+                message.role.as_deref() == Some("toolResult")
+                    && message
+                        .tool_name
+                        .as_deref()
+                        .is_some_and(super::ci_checks::is_shell_tool)
+            });
+        let has_ci_hint = match kind {
+            Kind::Assistant => {
+                contains(body, b"\"toolCall\"")
+                    && (contains(body, b"gh ")
+                        || contains(body, b"gitmoot ")
+                        || contains(body, b"github.com/")
+                        || contains(body, b"github.com\\/"))
+            }
+            Kind::ToolResult | Kind::ReviewResult if is_shell_result => {
+                contains(body, b"github.com/") || contains(body, b"github.com\\/")
+            }
+            _ => false,
+        };
         let parent = head
             .parent_id
             .as_deref()
@@ -458,6 +481,7 @@ impl SessionIndex {
             parent,
             kind,
             failed,
+            has_ci_hint,
             id,
         });
     }

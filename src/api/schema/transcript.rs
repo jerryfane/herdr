@@ -213,6 +213,92 @@ pub struct TranscriptReview {
     pub has_transcript: bool,
 }
 
+/// Whether a CI check card tracks a pull request's commit check-runs or a
+/// standalone GitHub Actions workflow run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptCiCheckKind {
+    PullRequest,
+    WorkflowRun,
+}
+
+/// Rolled-up or per-job CI check status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptCiCheckStatus {
+    Queued,
+    Running,
+    Passed,
+    Failed,
+    Cancelled,
+    /// GitHub has not answered yet, polling is unavailable/paused, or the
+    /// cached answer went stale.
+    Unknown,
+}
+
+/// One individual check-run on a PR head commit or one job in a GitHub Actions
+/// workflow run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TranscriptCiJob {
+    pub name: String,
+    pub status: TranscriptCiCheckStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conclusion: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Active or failed step name, or check-run output title, at most 160 chars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// CI / check summary for a PR or GitHub Actions workflow run referenced in the
+/// agent's tool calls (owner only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TranscriptCiCheck {
+    /// Canonical key: `"pr:owner/repo#N"` or `"run:owner/repo/ID"`.
+    pub id: String,
+    pub kind: TranscriptCiCheckKind,
+    /// `"owner/repo"`.
+    pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    /// `"open"`, `"merged"`, `"closed"`, or `"draft"` (pull requests only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub status: TranscriptCiCheckStatus,
+    pub passed: u32,
+    pub failed: u32,
+    pub running: u32,
+    pub skipped: u32,
+    pub total: u32,
+    /// Last transcript mention or check update time (epoch ms).
+    pub updated_ms: u64,
+    /// Last time GitHub confirmed this snapshot (epoch ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched_ms: Option<u64>,
+    /// True when polling is paused due to the GitHub rate-limit reserve floor.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub rate_limited: bool,
+    /// Individual check-runs or workflow jobs, sorted failed -> running ->
+    /// queued -> passed -> skipped, capped at 40 entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<TranscriptCiJob>,
+}
+
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
 )]

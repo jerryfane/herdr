@@ -2697,6 +2697,7 @@ mod tests {
                 transcript_owner_origin: false,
                 transcript_origin_updates: false,
                 agent_transcript_review: false,
+                agent_transcript_ci: false,
             }),
         };
         let missing_baseline = crate::api::RuntimeStatus {
@@ -2812,6 +2813,7 @@ mod tests {
                     transcript_owner_origin: false,
                     transcript_origin_updates: false,
                     agent_transcript_review: false,
+                    agent_transcript_ci: false,
                 }),
             },
         };
@@ -3114,6 +3116,7 @@ mod tests {
                     transcript_owner_origin: false,
                     transcript_origin_updates: false,
                     agent_transcript_review: false,
+                    agent_transcript_ci: false,
                 }),
             },
         };

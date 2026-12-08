@@ -584,6 +584,7 @@ mod tests {
                 recap: None,
                 subagents: None,
                 reviews: None,
+                ci_checks: Vec::new(),
                 resent: None,
                 origin_updates: Vec::new(),
                 relay_entries: false,

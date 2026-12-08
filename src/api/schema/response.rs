@@ -21,8 +21,9 @@ use super::session::SessionSnapshot;
 use super::tabs::TabInfo;
 use super::topics::{AgentTopicInfo, AgentTopicSendMode, AgentTopicSuggestionInfo};
 use super::transcript::{
-    AskFormAnswer, PendingAsk, TranscriptEntry, TranscriptModel, TranscriptOriginUpdate,
-    TranscriptPlanItem, TranscriptRecap, TranscriptReview, TranscriptSubagent, TranscriptWorking,
+    AskFormAnswer, PendingAsk, TranscriptCiCheck, TranscriptEntry, TranscriptModel,
+    TranscriptOriginUpdate, TranscriptPlanItem, TranscriptRecap, TranscriptReview,
+    TranscriptSubagent, TranscriptWorking,
 };
 use super::update::{
     UpdateAttempt, UpdateLatestBuild, UpdateMode, UpdateModeReason, UpdateRunningBuild,
@@ -272,6 +273,11 @@ pub enum ResponseResult {
         /// none (and on `subagent` and `review` pages).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reviews: Option<Vec<TranscriptReview>>,
+        /// CI / check status for PRs and workflow runs referenced in the
+        /// agent's tool calls (owner only; newest first, at most 5). Omitted
+        /// when empty and on `subagent`, `review`, and guest pages.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ci_checks: Vec<TranscriptCiCheck>,
         /// On an `after` page: the ids of the entries re-sent from before the
         /// cursor (changed steps, plans and replies), in page order. Every
         /// other entry was appended since. Absent on newest and `before` pages.

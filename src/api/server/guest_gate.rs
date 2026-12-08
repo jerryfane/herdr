@@ -492,6 +492,7 @@ fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
         recap: _,
         subagents,
         reviews,
+        ci_checks: _,
         resent,
         origin_updates,
         relay_entries,
@@ -3419,6 +3420,7 @@ pub(super) mod tests {
             recap: None,
             subagents: None,
             reviews: None,
+            ci_checks: Vec::new(),
             resent: Some(vec!["sg_1".into()]),
             origin_updates: Vec::new(),
             relay_entries: true,
@@ -3458,6 +3460,7 @@ pub(super) mod tests {
             recap: None,
             subagents: None,
             reviews: None,
+            ci_checks: Vec::new(),
             resent: None,
             origin_updates: Vec::new(),
             relay_entries: true,
@@ -3502,6 +3505,7 @@ pub(super) mod tests {
             recap: None,
             subagents: None,
             reviews: Some(vec![review]),
+            ci_checks: Vec::new(),
             resent: None,
             origin_updates: Vec::new(),
             relay_entries: false,
@@ -3514,6 +3518,66 @@ pub(super) mod tests {
         assert!(review["summary"].is_null());
         assert_eq!(review["has_transcript"], false);
         assert!(!projected.to_string().contains("private-verdict-text"));
+    }
+
+    #[test]
+    fn a_guest_never_receives_ci_checks() {
+        use crate::api::schema::{
+            TranscriptCiCheck, TranscriptCiCheckKind, TranscriptCiCheckStatus, TranscriptCiJob,
+        };
+        let check = TranscriptCiCheck {
+            id: "pr:private-org/secret-repo#42".into(),
+            kind: TranscriptCiCheckKind::PullRequest,
+            repo: "private-org/secret-repo".into(),
+            pull_request: Some(42),
+            run_id: None,
+            title: Some("Secret PR title".into()),
+            branch: Some("feat/secret".into()),
+            head_sha: Some("deadbeef1234".into()),
+            pr_state: Some("open".into()),
+            url: Some("https://github.com/private-org/secret-repo/pull/42".into()),
+            status: TranscriptCiCheckStatus::Running,
+            passed: 1,
+            failed: 0,
+            running: 1,
+            skipped: 0,
+            total: 2,
+            updated_ms: 100,
+            fetched_ms: Some(100),
+            rate_limited: false,
+            jobs: vec![TranscriptCiJob {
+                name: "secret-ci-job".into(),
+                status: TranscriptCiCheckStatus::Running,
+                conclusion: None,
+                started_ms: Some(90),
+                completed_ms: None,
+                url: None,
+                detail: Some("Archive".into()),
+            }],
+        };
+        let projected = project_transcript(ResponseResult::AgentTranscript {
+            agent: "a".into(),
+            pane_id: "p".into(),
+            session_id: "s".into(),
+            entries: Vec::new(),
+            before: None,
+            after: "cursor".into(),
+            pending_ask: None,
+            working: None,
+            model: None,
+            plan: None,
+            recap: None,
+            subagents: None,
+            reviews: None,
+            ci_checks: vec![check],
+            resent: None,
+            origin_updates: Vec::new(),
+            relay_entries: false,
+        })
+        .unwrap();
+        assert!(projected.get("ci_checks").is_none(), "{projected}");
+        assert!(!projected.to_string().contains("secret-repo"));
+        assert!(!projected.to_string().contains("Secret PR title"));
     }
 
     /// Open the granted stream and read up to its `stream_started` ack.
@@ -4137,6 +4201,7 @@ pub(super) mod tests {
             recap: None,
             subagents: None,
             reviews: None,
+            ci_checks: Vec::new(),
             resent,
             origin_updates: Vec::new(),
             relay_entries: false,
@@ -4187,6 +4252,7 @@ pub(super) mod tests {
             recap: None,
             subagents: None,
             reviews: None,
+            ci_checks: Vec::new(),
             resent: None,
             origin_updates: vec![
                 TranscriptOriginUpdate {
