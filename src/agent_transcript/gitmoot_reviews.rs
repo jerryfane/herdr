@@ -37,12 +37,20 @@ const REQUEST_COMMAND: &str = "gitmoot review request";
 /// Reviews one page lists at most.
 const MAX_REVIEWS: usize = 10;
 /// How long before the conversation's newest record a review from an
-/// earlier turn may have been requested and still be listed while its status
+/// earlier turn may have been requested and still be shown while its status
 /// is not in hand. Reviews finish within hours; an older one whose answer the
 /// cache let go, or that gitmoot never answered, would otherwise show as
-/// pending for good. A review gitmoot currently confirms as not finished
-/// (blocked, queued, running) stays listed however old.
+/// pending for good. An older one is asked about instead (`ASKED_BEHIND`)
+/// and shows once gitmoot confirms it is not finished (blocked, queued,
+/// running), however old.
 const UNHELD_LISTED_FOR_MS: u64 = 24 * 60 * 60 * 1000;
+/// Earlier reviews whose status is not in hand that one pass asks gitmoot
+/// about without showing them: a review still blocked since days ago comes
+/// back once its answer does, and the work stays bounded.
+const ASKED_BEHIND: usize = MAX_REVIEWS;
+/// Runs remembered as finished apart from the answer cache, so a final
+/// answer the cache lets go is not asked again (nor shown as pending).
+const KNOWN_FINISHED: usize = 4096;
 /// How old an unfinished run's answer may get before it is asked again.
 const STATUS_REFRESH: Duration = Duration::from_secs(15);
 /// How old a running review's exported conversation may get before it is
@@ -193,6 +201,42 @@ enum Held {
     /// Not asked yet, never answered, gitmoot missing, or the answer went
     /// stale; or the cache let the run go.
     Unknown,
+}
+
+/// What a page does with a candidate review, given what is held of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pick {
+    /// List it (and keep its status fresh).
+    Show,
+    /// Ask gitmoot about it, within `ASKED_BEHIND` a pass, without listing it.
+    Ask,
+    Skip,
+}
+
+/// Run ids gitmoot answered as finished, the oldest forgotten past
+/// `KNOWN_FINISHED`.
+#[derive(Default)]
+struct KnownFinished {
+    ids: std::collections::HashSet<String>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl KnownFinished {
+    fn contains(&self, id: &str) -> bool {
+        self.ids.contains(id)
+    }
+
+    fn insert(&mut self, id: &str) {
+        if !self.ids.insert(id.to_owned()) {
+            return;
+        }
+        self.order.push_back(id.to_owned());
+        if self.order.len() > KNOWN_FINISHED {
+            if let Some(oldest) = self.order.pop_front() {
+                self.ids.remove(&oldest);
+            }
+        }
+    }
 }
 
 /// Any record's clocks: its message's, else its entry's.
@@ -519,6 +563,8 @@ pub(super) struct Gitmoot {
 #[derive(Default)]
 struct Runs {
     slots: HashMap<String, RunSlot>,
+    /// Runs gitmoot answered as finished, kept past their slots.
+    finished: KnownFinished,
     /// Workers asking gitmoot about due runs (`RunSlot::due`).
     workers: usize,
 }
@@ -560,21 +606,22 @@ impl Gitmoot {
     }
 
     /// The page's reviews, each with its snapshot: the first `MAX_REVIEWS`
-    /// of `candidates` (newest first) that `keep` accepts, given what the
-    /// cache holds of each one's status. The answers known so far pick the
-    /// runs to ask about (only those, not the history behind them); the list
-    /// is then picked again, from one snapshot, with what gitmoot has answered
-    /// since: a review that just finished in an earlier turn leaves, and the
-    /// next candidate takes its place. That replacement is asked about
-    /// behind the page.
+    /// of `candidates` (newest first) that `pick` shows, given what the
+    /// cache holds of each one's status; the ones it asks about are asked
+    /// behind the page. The answers known so far pick the runs to ask about
+    /// (only those, not the history behind them); the list is then picked
+    /// again, from one snapshot, with what gitmoot has answered since: a
+    /// review that just finished in an earlier turn leaves, and the next
+    /// candidate takes its place. That replacement is asked about behind
+    /// the page.
     fn select(
         self: &Arc<Self>,
         candidates: Vec<Request>,
-        keep: impl Fn(&Request, Held) -> bool,
+        pick: impl Fn(&Request, Held) -> Pick,
     ) -> Vec<(Request, Listed)> {
-        self.list(&candidates, &keep, false);
+        self.list(&candidates, &pick, false);
         self.refresh();
-        let listed = self.list(&candidates, &keep, true);
+        let listed = self.list(&candidates, &pick, true);
         self.refresh();
         // `list` walks the candidates in order: its snapshot's indices rise.
         let count = listed.len();
@@ -591,40 +638,49 @@ impl Gitmoot {
             .collect()
     }
 
-    /// One pass of `select` under one lock: marks each listed run wanted,
-    /// and every answer consulted as used. With `snapshot`, returns the
-    /// listed ones in order.
+    /// One pass of `select` under one lock: marks each listed run, and up to
+    /// `ASKED_BEHIND` asked ones, wanted, and every answer consulted as
+    /// used. With `snapshot`, returns the listed ones in order.
     fn list(
         &self,
         candidates: &[Request],
-        keep: impl Fn(&Request, Held) -> bool,
+        pick: impl Fn(&Request, Held) -> Pick,
         snapshot: bool,
     ) -> Vec<Listed> {
         let now = Instant::now();
         let mut runs = lock(&self.runs);
         let mut kept = 0;
+        let mut asked = 0;
         let mut listed = Vec::new();
         for (index, request) in candidates.iter().enumerate() {
             if kept == MAX_REVIEWS {
                 break;
             }
-            let held = runs
-                .slots
-                .get_mut(&request.run_id)
-                .map_or(Held::Unknown, |slot| {
-                    slot.used = now;
-                    slot.held(now)
-                });
-            if !keep(request, held) {
-                continue;
-            }
-            kept += 1;
+            let slot_held = runs.slots.get_mut(&request.run_id).map(|slot| {
+                slot.used = now;
+                slot.held(now)
+            });
+            let held = if runs.finished.contains(&request.run_id) {
+                Held::Finished
+            } else {
+                slot_held.unwrap_or(Held::Unknown)
+            };
+            let show = match pick(request, held) {
+                Pick::Show => true,
+                Pick::Ask if asked < ASKED_BEHIND => false,
+                Pick::Ask | Pick::Skip => continue,
+            };
             let slot = runs
                 .slots
                 .entry(request.run_id.clone())
                 .or_insert_with(|| RunSlot::new(now));
             slot.used = now;
             slot.wanted = now;
+            if !show {
+                asked += 1;
+                continue;
+            }
+            kept += 1;
             if snapshot {
                 listed.push(Listed {
                     index,
@@ -735,6 +791,9 @@ impl Gitmoot {
         let mut runs = lock(&self.runs);
         if let Some(slot) = runs.slots.get_mut(id) {
             slot.settle(answer, Instant::now());
+            if slot.answer.finished() {
+                runs.finished.insert(id);
+            }
         }
         // Runs kept over the bound while they waited for their first ask
         // can go now.
@@ -1379,20 +1438,32 @@ impl View<'_> {
         // from an earlier turn while gitmoot currently confirms it is not
         // finished; and, while its status is not in hand, only if it was
         // requested within a day of the conversation's newest record (later
-        // turns age it even when they request no review).
-        let newest_ms = self
-            .newest_ms()?
-            .max(candidates.first().map_or(0, |request| request.requested_ms));
+        // turns age it even when they request no review). An older one whose
+        // status is not in hand is asked about, not shown: it shows once
+        // gitmoot confirms it unfinished, and leaves for good once finished.
+        let any_earlier = candidates.iter().any(|request| !in_newest_turn(request));
+        let newest_ms = if any_earlier {
+            self.newest_ms()?
+                .max(candidates.first().map_or(0, |request| request.requested_ms))
+        } else {
+            0
+        };
         let recent = |request: &Request| {
             newest_ms.saturating_sub(request.requested_ms) < UNHELD_LISTED_FOR_MS
         };
-        let keep = |request: &Request, held: Held| {
-            in_newest_turn(request)
-                || held == Held::Current
-                || (held == Held::Unknown && recent(request))
+        let pick = |request: &Request, held: Held| {
+            if in_newest_turn(request) {
+                return Pick::Show;
+            }
+            match held {
+                Held::Finished => Pick::Skip,
+                Held::Current => Pick::Show,
+                Held::Unknown if recent(request) => Pick::Show,
+                Held::Unknown => Pick::Ask,
+            }
         };
         let reviews: Vec<TranscriptReview> = gitmoot
-            .select(candidates, keep)
+            .select(candidates, pick)
             .into_iter()
             .map(|(request, Listed { answer, stale, .. })| {
                 if answer.finished() {
@@ -1618,6 +1689,81 @@ mod tests {
             ids(&reviews(&session, &gitmoot)),
             vec!["run-monday", "run-blocked"]
         );
+        let _ = std::fs::remove_dir_all(&gitmoot.dir);
+    }
+
+    /// Ages what the cache holds of run `id` past `STALE_ANSWER`, as a page
+    /// reopened minutes later finds it.
+    fn age_answer(gitmoot: &Arc<Gitmoot>, id: &str) {
+        let past = Instant::now()
+            .checked_sub(STALE_ANSWER + Duration::from_secs(1))
+            .unwrap();
+        let mut runs = lock(&gitmoot.runs);
+        let slot = runs.slots.get_mut(id).unwrap();
+        slot.observed = Some(past);
+        slot.attempted = Some(past);
+    }
+
+    #[test]
+    fn an_old_blocked_review_is_asked_again_and_shown_once_its_answer_goes_stale() {
+        let mut session = Fixture::new("review-age-stale");
+        let hour = 60 * 60 * 1000;
+        let t0 = session.ms(99);
+        session.user("friday");
+        request_at(&mut session, "c1", "run-blocked", t0);
+        let blocked = show("blocked", json!({}));
+        let (runner, _) = fake(&[("run-blocked", blocked)], "");
+        let gitmoot = gitmoot(runner, "age-stale");
+        assert_eq!(ids(&reviews(&session, &gitmoot)), vec!["run-blocked"]);
+        // Monday's turn requests no review; the page is reopened later.
+        user_at(&mut session, "monday", t0 + 72 * hour);
+        age_answer(&gitmoot, "run-blocked");
+        assert_eq!(ids(&reviews(&session, &gitmoot)), vec!["run-blocked"]);
+        let _ = std::fs::remove_dir_all(&gitmoot.dir);
+    }
+
+    #[test]
+    fn a_cold_cache_asks_about_an_old_review_and_shows_it_while_blocked() {
+        let mut session = Fixture::new("review-age-cold");
+        let hour = 60 * 60 * 1000;
+        let t0 = session.ms(99);
+        session.user("friday");
+        request_at(&mut session, "c1", "run-blocked", t0);
+        user_at(&mut session, "monday", t0 + 72 * hour);
+        let blocked = show("blocked", json!({}));
+        let (runner, _) = fake(&[("run-blocked", blocked)], "");
+        let gitmoot = gitmoot(runner, "age-cold");
+        assert_eq!(ids(&reviews(&session, &gitmoot)), vec!["run-blocked"]);
+        let _ = std::fs::remove_dir_all(&gitmoot.dir);
+    }
+
+    #[test]
+    fn old_finished_history_past_the_cache_is_asked_about_once_and_never_shown() {
+        let mut session = Fixture::new("review-age-history");
+        let hour = 60 * 60 * 1000;
+        let t0 = session.ms(99);
+        session.user("friday");
+        let total = CACHED_RUNS + 20;
+        let runs: Vec<String> = (0..total).map(|n| format!("run-{n:03}")).collect();
+        for (n, run) in runs.iter().enumerate() {
+            request_at(&mut session, &format!("c{n}"), run, t0 + n as u64);
+        }
+        user_at(&mut session, "monday", t0 + 72 * hour);
+        let succeeded = show("succeeded", json!({}));
+        let shows: Vec<(&str, Value)> = runs
+            .iter()
+            .map(|run| (run.as_str(), succeeded.clone()))
+            .collect();
+        let (runner, calls) = fake(&shows, "");
+        let gitmoot = gitmoot(runner, "age-history");
+        // Each page asks about a bounded batch and shows none of it.
+        for _ in 0..total / ASKED_BEHIND + 2 {
+            assert_eq!(ids(&reviews(&session, &gitmoot)), Vec::<&str>::new());
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), total);
+        // The cache let most answers go; none is asked about again.
+        assert_eq!(ids(&reviews(&session, &gitmoot)), Vec::<&str>::new());
+        assert_eq!(calls.load(Ordering::Relaxed), total);
         let _ = std::fs::remove_dir_all(&gitmoot.dir);
     }
 
@@ -2026,7 +2172,7 @@ mod tests {
             .collect();
         // Pages listed more runs than the cache holds; none asked yet.
         for page in candidates.chunks(MAX_REVIEWS) {
-            gitmoot.list(page, |_, _| true, false);
+            gitmoot.list(page, |_, _| Pick::Show, false);
         }
         assert_eq!(lock(&gitmoot.runs).slots.len(), CACHED_RUNS + 44);
         gitmoot.drain(false);
@@ -2091,9 +2237,15 @@ mod tests {
         // the new one is listed, and kept until it has been asked about.
         // (Room for it costs a finished run, which the next pass no longer
         // knows as finished: it is listed after it until asked again.)
-        let keep = |_: &Request, held: Held| held != Held::Finished;
-        gitmoot.list(&candidates, keep, false);
-        let listed = gitmoot.list(&candidates, keep, true);
+        let pick = |_: &Request, held: Held| {
+            if held == Held::Finished {
+                Pick::Skip
+            } else {
+                Pick::Show
+            }
+        };
+        gitmoot.list(&candidates, pick, false);
+        let listed = gitmoot.list(&candidates, pick, true);
         assert_eq!(listed.first().map(|listed| listed.index), Some(0));
         let runs = lock(&gitmoot.runs);
         assert!(runs.slots.get("new").is_some_and(|slot| slot.due(now)));
