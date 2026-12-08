@@ -1459,36 +1459,40 @@ mod tests {
 
     /// An agent's `bash` call running `command`, answered with `output`.
     fn bash(session: &mut Fixture, call_id: &str, command: &str, output: &str) {
-        let ms = session.ms(99);
-        bash_at(session, call_id, command, output, ms);
-    }
-
-    /// `bash`, its result stamped `ms`.
-    fn bash_at(session: &mut Fixture, call_id: &str, command: &str, output: &str, ms: u64) {
         session.assistant(
             vec![call(call_id, "bash", None, json!({"command": command}))],
             "toolUse",
         );
+        let ms = session.ms(99);
         session.push(json!({"type": "message", "message": {
             "role": "toolResult", "toolCallId": call_id, "toolName": "bash", "isError": false,
             "content": [text(output)], "timestamp": ms,
         }}));
     }
 
-    fn request(session: &mut Fixture, call_id: &str, run: &str) {
-        let ms = session.ms(99);
-        request_at(session, call_id, run, ms);
+    const REQUEST_COMMAND_LINE: &str =
+        "cd /w && gitmoot review request --repo o/r --pr 7 --head-sha $H --reviewer x";
+
+    fn request_output(run: &str) -> String {
+        format!("requested\nrun: {run} (queued)\nwatch: gitmoot run watch {run}\n")
     }
 
-    /// `request`, requested at `ms`.
+    fn request(session: &mut Fixture, call_id: &str, run: &str) {
+        bash(session, call_id, REQUEST_COMMAND_LINE, &request_output(run));
+    }
+
+    /// `request`, its call made at `ms` (a request's time is its call's).
     fn request_at(session: &mut Fixture, call_id: &str, run: &str, ms: u64) {
-        bash_at(
-            session,
-            call_id,
-            "cd /w && gitmoot review request --repo o/r --pr 7 --head-sha $H --reviewer x",
-            &format!("requested\nrun: {run} (queued)\nwatch: gitmoot run watch {run}\n"),
-            ms,
-        );
+        let command = json!({"command": REQUEST_COMMAND_LINE});
+        session.push(json!({"type": "message", "message": {
+            "role": "assistant", "content": [call(call_id, "bash", None, command)],
+            "stopReason": "toolUse", "timestamp": ms, "completedAt": ms + 500,
+            "api": "x", "provider": "x", "model": "x", "usage": {"input": 1, "output": 1},
+        }}));
+        session.push(json!({"type": "message", "message": {
+            "role": "toolResult", "toolCallId": call_id, "toolName": "bash", "isError": false,
+            "content": [text(&request_output(run))], "timestamp": ms + 1000,
+        }}));
     }
 
     #[test]
