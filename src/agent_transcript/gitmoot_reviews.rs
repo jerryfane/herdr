@@ -800,7 +800,7 @@ impl Gitmoot {
                     .slots
                     .iter_mut()
                     .filter(|(_, slot)| slot.due(now) && (history_room || slot.visible(now)))
-                    .min_by_key(|(_, slot)| (slot.visible(now), slot.attempted))
+                    .min_by_key(|(_, slot)| (!slot.visible(now), slot.attempted))
                     .map(|(id, slot)| {
                         slot.fetching = true;
                         (id.clone(), !slot.visible(now))
