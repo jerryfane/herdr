@@ -886,6 +886,8 @@ struct FakeAgy {
     current: usize,
     write_in_focused: bool,
     write_in_buf: String,
+    survey_covering: bool,
+    survey_dismisses: bool,
     submitted: bool,
     keys: Vec<String>,
 }
@@ -925,6 +927,8 @@ impl FakeAgy {
             current: 0,
             write_in_focused: false,
             write_in_buf: String::new(),
+            survey_covering: false,
+            survey_dismisses: true,
             submitted: false,
             keys: Vec::new(),
         }
@@ -933,6 +937,13 @@ impl FakeAgy {
     fn screen(&self) -> String {
         if self.submitted {
             return "Thinking...\n".into();
+        }
+        if self.survey_covering {
+            let q = &self.questions[self.current];
+            return format!(
+                "? {}\n\n How's the CLI experience so far? Help us improve:\n [1] Good  [2] Fine  [3] Bad  [0] Skip\n\nesc to cancel                                  accept-edits · Gemini\n",
+                q.question
+            );
         }
         let q = &self.questions[self.current];
         let mut out = String::from("────────────────────────────────────────────\n");
@@ -1028,6 +1039,12 @@ impl FakeAgy {
     fn press(&mut self, key: &str) {
         self.keys.push(key.to_owned());
         if self.submitted {
+            return;
+        }
+        if self.survey_covering {
+            if key == "0" && self.survey_dismisses {
+                self.survey_covering = false;
+            }
             return;
         }
         if self.write_in_focused {
@@ -1769,4 +1786,67 @@ fn agy_answer_form_single_select_waiting_status_listed_option_other_and_dismiss(
             ..
         }) if id == &h_dismiss.ask_id && fa.is_empty()
     ));
+}
+
+#[test]
+fn agy_answer_form_and_dismiss_auto_dismiss_proactive_feedback_survey_and_release_claim_if_stuck() {
+    // 1) Stuck survey fails safely after one `0`, does NOT keep claim, so once
+    //    the survey clears a retry submits cleanly and confirms in SQLite.
+    let h = agy_harness(json!([{
+        "question": "All 4 PRs are green on test/fast. How to proceed?",
+        "is_multi_select": false,
+        "options": [
+            "(Recommended) Wait for all 4 L3 reviews before merging",
+            "Merge the two already-reviewed PRs immediately",
+            "Pause until the nightly batch window"
+        ]
+    }]));
+    {
+        let mut fake = h.fake.lock().unwrap();
+        fake.survey_covering = true;
+        fake.survey_dismisses = false;
+    }
+    let params = AgentAnswerFormParams {
+        target: h.pane_id.clone(),
+        ask_id: h.ask_id.clone(),
+        values: serde_json::from_value(json!({
+            "q1": { "options": ["Merge the two already-reviewed PRs immediately"] }
+        }))
+        .unwrap(),
+    };
+    let stuck = run_agy_app(&h, |tx| {
+        answer_form_response("surv1".into(), &params, tx, FAST)
+    });
+    assert_eq!(error_code(&stuck), "ask_ui_not_found", "{stuck}");
+    assert_eq!(h.fake.lock().unwrap().keys, ["0"]);
+
+    // Now allow survey dismiss and retry the exact same ask_id -> claim was
+    // released so retry sends 0, reveals the dialog, moves down, submits!
+    h.fake.lock().unwrap().survey_dismisses = true;
+    let recovered = run_agy_app(&h, |tx| {
+        answer_form_response("surv2".into(), &params, tx, FAST)
+    });
+    assert_eq!(recovered["result"]["status"], "answered", "{recovered}");
+    assert_eq!(
+        recovered["result"]["answers"][0]["answer"],
+        "Merge the two already-reviewed PRs immediately"
+    );
+    assert_eq!(h.fake.lock().unwrap().keys, ["0", "0", "down", "enter"]);
+
+    // 2) Dismiss with active feedback survey sends 0 once, then escape.
+    let h_dis = agy_harness(json!([{
+        "question": "Proceed?",
+        "is_multi_select": false,
+        "options": ["Yes", "No"]
+    }]));
+    h_dis.fake.lock().unwrap().survey_covering = true;
+    let d_params = AgentDismissAskParams {
+        target: h_dis.pane_id.clone(),
+        ask_id: h_dis.ask_id.clone(),
+    };
+    let d_res = run_agy_app(&h_dis, |tx| {
+        dismiss_response("surv3".into(), &d_params, tx, FAST)
+    });
+    assert_eq!(d_res["result"]["dismissed"], true, "{d_res}");
+    assert_eq!(h_dis.fake.lock().unwrap().keys, ["0", "escape"]);
 }
