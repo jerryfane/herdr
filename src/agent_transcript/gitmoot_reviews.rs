@@ -36,6 +36,12 @@ use super::{with_index, Page, PageRequest, TranscriptError, View};
 const REQUEST_COMMAND: &str = "gitmoot review request";
 /// Reviews one page lists at most.
 const MAX_REVIEWS: usize = 10;
+/// How long before the conversation's newest review request one from an
+/// earlier turn may be and still be listed while not known to be finished.
+/// Reviews finish within hours; an older one whose answer is not in hand
+/// (the cache let it go, or gitmoot never answered) would otherwise show as
+/// pending for good.
+const UNFINISHED_LISTED_FOR_MS: u64 = 24 * 60 * 60 * 1000;
 /// How old an unfinished run's answer may get before it is asked again.
 const STATUS_REFRESH: Duration = Duration::from_secs(15);
 /// How old a running review's exported conversation may get before it is
@@ -1309,11 +1315,20 @@ impl View<'_> {
             .rposition(|&record| self.index.record(record).kind == Kind::User);
         let in_newest_turn =
             |request: &Request| newest_prompt.is_none_or(|prompt| request.position > prompt);
-        let keep = |request: &Request, finished: bool| !finished || in_newest_turn(request);
         let candidates: Vec<Request> = {
             let mut candidates: Vec<Request> = requests.into_iter().rev().collect();
             candidates.sort_by_key(|request| std::cmp::Reverse(request.requested_ms));
             candidates
+        };
+        // A review from the newest turn is listed whatever its status. One
+        // from an earlier turn only while it is not known to be finished,
+        // and only if it was requested within a day of the newest request.
+        let newest_ms = candidates.first().map_or(0, |request| request.requested_ms);
+        let recent = |request: &Request| {
+            newest_ms.saturating_sub(request.requested_ms) < UNFINISHED_LISTED_FOR_MS
+        };
+        let keep = |request: &Request, finished: bool| {
+            in_newest_turn(request) || (!finished && recent(request))
         };
         let reviews: Vec<TranscriptReview> = gitmoot
             .select(candidates, keep)
@@ -1444,11 +1459,16 @@ mod tests {
 
     /// An agent's `bash` call running `command`, answered with `output`.
     fn bash(session: &mut Fixture, call_id: &str, command: &str, output: &str) {
+        let ms = session.ms(99);
+        bash_at(session, call_id, command, output, ms);
+    }
+
+    /// `bash`, its result stamped `ms`.
+    fn bash_at(session: &mut Fixture, call_id: &str, command: &str, output: &str, ms: u64) {
         session.assistant(
             vec![call(call_id, "bash", None, json!({"command": command}))],
             "toolUse",
         );
-        let ms = session.ms(99);
         session.push(json!({"type": "message", "message": {
             "role": "toolResult", "toolCallId": call_id, "toolName": "bash", "isError": false,
             "content": [text(output)], "timestamp": ms,
@@ -1456,12 +1476,39 @@ mod tests {
     }
 
     fn request(session: &mut Fixture, call_id: &str, run: &str) {
-        bash(
+        let ms = session.ms(99);
+        request_at(session, call_id, run, ms);
+    }
+
+    /// `request`, requested at `ms`.
+    fn request_at(session: &mut Fixture, call_id: &str, run: &str, ms: u64) {
+        bash_at(
             session,
             call_id,
             "cd /w && gitmoot review request --repo o/r --pr 7 --head-sha $H --reviewer x",
             &format!("requested\nrun: {run} (queued)\nwatch: gitmoot run watch {run}\n"),
+            ms,
         );
+    }
+
+    #[test]
+    fn an_old_unanswered_review_from_an_earlier_turn_is_not_listed() {
+        let mut session = Fixture::new("review-age");
+        let hour = 60 * 60 * 1000;
+        let t0 = session.ms(99);
+        session.user("one");
+        request_at(&mut session, "c1", "run-old", t0);
+        request_at(&mut session, "c2", "run-recent", t0 + 23 * hour);
+        session.user("two");
+        request_at(&mut session, "c3", "run-new", t0 + 25 * hour);
+        // gitmoot answers none of them: none is known to be finished.
+        let (runner, _) = fake(&[], "");
+        let gitmoot = gitmoot(runner, "age");
+        let listed = reviews(&session, &gitmoot);
+        // The newest turn's review and one from a day before it are listed;
+        // one from more than a day before is not shown as pending for good.
+        assert_eq!(ids(&listed), vec!["run-new", "run-recent"]);
+        let _ = std::fs::remove_dir_all(&gitmoot.dir);
     }
 
     fn reviews(session: &Fixture, gitmoot: &Arc<Gitmoot>) -> Vec<TranscriptReview> {
