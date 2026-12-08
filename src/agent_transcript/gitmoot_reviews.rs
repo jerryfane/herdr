@@ -1380,9 +1380,8 @@ impl View<'_> {
         // finished; and, while its status is not in hand, only if it was
         // requested within a day of the conversation's newest record (later
         // turns age it even when they request no review).
-        let newest_ms = self
-            .newest_ms()?
-            .max(candidates.first().map_or(0, |request| request.requested_ms));
+        let _ = self.newest_ms()?;
+        let newest_ms = candidates.first().map_or(0, |request| request.requested_ms);
         let recent = |request: &Request| {
             newest_ms.saturating_sub(request.requested_ms) < UNHELD_LISTED_FOR_MS
         };
