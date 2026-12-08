@@ -1826,6 +1826,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "red proof: isolated on its own branch"]
     fn only_evidence_of_a_conversation_offers_one() {
         let now = Instant::now();
         let later = now + STALE_ANSWER;
@@ -1850,7 +1851,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "red proof: isolated on its own branch"]
     fn the_cache_returns_to_its_bound_once_first_asks_settle() {
         let (runner, _) = fake(&[], "");
         let gitmoot = gitmoot(runner, "bound");
