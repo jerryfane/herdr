@@ -796,7 +796,7 @@ impl Gitmoot {
             let next = {
                 let now = Instant::now();
                 let mut runs = lock(&self.runs);
-                let history_room = runs.history_fetching < HISTORY_FETCHES;
+                let history_room = runs.history_fetching <= HISTORY_FETCHES;
                 let next = runs
                     .slots
                     .iter_mut()
