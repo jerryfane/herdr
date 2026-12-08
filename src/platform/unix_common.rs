@@ -635,6 +635,15 @@ impl StatusCommandGuard {
         let process_id = child
             .id()
             .ok_or_else(|| std::io::Error::other("status command has no process id"))?;
+        Self::leading(process_id)
+    }
+
+    /// The same guard for a child spawned with `std::process::Command`.
+    pub(crate) fn from_std(child: &std::process::Child) -> std::io::Result<Self> {
+        Self::leading(child.id())
+    }
+
+    fn leading(process_id: u32) -> std::io::Result<Self> {
         let process_group_id = i32::try_from(process_id)
             .map_err(|_| std::io::Error::other("status command process id exceeds i32"))?;
         Ok(Self {

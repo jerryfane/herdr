@@ -165,6 +165,10 @@ impl StatusCommandGuard {
         Ok(Self)
     }
 
+    pub(crate) fn from_std(_child: &std::process::Child) -> std::io::Result<Self> {
+        Ok(Self)
+    }
+
     pub(crate) fn terminate(&mut self) {}
 }
 

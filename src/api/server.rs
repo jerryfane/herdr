@@ -2402,37 +2402,34 @@ fn maybe_route_to_peer(
     // topic suggestions their methods; one that does not honour `topic` on
     // `agent.transcript` would page the agent's own conversation instead, as
     // a success.
+    const TOPICS: (&str, &str) = ("topics_unsupported", "topics");
+    const REVIEWS: (&str, &str) = ("reviews_unsupported", "gitmoot review conversations");
     let unsupported = if request.method.is_agent_topics() && !peer_target.agent_topics() {
-        Some("agent_topics")
+        Some(("agent_topics", TOPICS))
     } else if matches!(&request.method, Method::AgentTopicsSetEnabled(_))
         && !peer_target.agent_topics_switch()
     {
-        Some("agent_topics_switch")
+        Some(("agent_topics_switch", TOPICS))
     } else if matches!(&request.method, Method::AgentTopicsSetEnabled(params) if params.when_idle)
         && !peer_target.agent_topics_switch_when_idle()
     {
         // An older peer ignores `when_idle` and would cut the running turn.
-        Some("agent_topics_switch_when_idle")
+        Some(("agent_topics_switch_when_idle", TOPICS))
     } else if request.method.is_agent_topic_suggestions() && !peer_target.agent_topic_suggestions()
     {
-        Some("agent_topic_suggestions")
+        Some(("agent_topic_suggestions", TOPICS))
     } else if matches!(&request.method, Method::AgentTranscript(params) if params.topic.is_some())
         && !peer_target.agent_transcript_topic()
     {
-        Some("agent_transcript_topic")
+        Some(("agent_transcript_topic", TOPICS))
     } else if matches!(&request.method, Method::AgentTranscript(params) if params.review.is_some())
         && !peer_target.agent_transcript_review()
     {
-        Some("agent_transcript_review")
+        Some(("agent_transcript_review", REVIEWS))
     } else {
         None
     };
-    if let Some(capability) = unsupported {
-        let (code, feature) = if capability == "agent_transcript_review" {
-            ("reviews_unsupported", "gitmoot review conversations")
-        } else {
-            ("topics_unsupported", "topics")
-        };
+    if let Some((capability, (code, feature))) = unsupported {
         let response = ErrorResponse {
             id: request_id.to_owned(),
             error: ErrorBody {
