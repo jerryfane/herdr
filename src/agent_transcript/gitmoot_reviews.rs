@@ -89,7 +89,7 @@ const STALE_EXPORT: Duration = Duration::from_secs(24 * 60 * 60);
 
 static GITMOOT: LazyLock<Arc<Gitmoot>> = LazyLock::new(|| {
     Arc::new(Gitmoot::new(
-        Box::new(Cli),
+        Box::new(Cli(PathBuf::from("gitmoot"))),
         crate::config::state_dir().join("gitmoot-reviews"),
         crate::platform::hostname(),
         true,
@@ -103,17 +103,30 @@ pub(super) trait Runner: Send + Sync {
     fn run(&self, args: &[&str], timeout: Duration) -> io::Result<Vec<u8>>;
 }
 
-/// The `gitmoot` on `PATH`.
-struct Cli;
+/// The `gitmoot` it names (on `PATH` unless a path).
+struct Cli(PathBuf);
 
 impl Runner for Cli {
     fn run(&self, args: &[&str], timeout: Duration) -> io::Result<Vec<u8>> {
-        let mut child = Command::new("gitmoot")
+        let mut command = Command::new(&self.0);
+        command
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .stderr(Stdio::piped());
+        // Its own process group (a kill-on-close job on Windows), ended when
+        // this call returns: a helper gitmoot started that still holds a pipe
+        // open is killed with it, so no reader thread stays blocked behind it.
+        crate::platform::configure_status_command(&mut command);
+        let mut child = command.spawn()?;
+        let mut group = match crate::platform::StatusCommandGuard::from_std(&child) {
+            Ok(group) => group,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
         let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
             let _ = child.kill();
             let _ = child.wait();
@@ -127,8 +140,9 @@ impl Runner for Cli {
                 return Err(error);
             }
         };
-        // The deadline bounds the drain too: a helper the child started can
-        // hold the pipe open after it exits.
+        // The deadline bounds the drain too, on platforms without process
+        // groups: a helper the child started can hold the pipe open after it
+        // exits.
         let deadline = Instant::now() + timeout;
         let timed_out = || {
             io::Error::new(
@@ -147,6 +161,9 @@ impl Runner for Cli {
             }
             std::thread::sleep(Duration::from_millis(25));
         };
+        // gitmoot is done and what it wrote stays in the pipes; ending its
+        // group now closes any helper's copy, so the drain sees the end at once.
+        group.terminate();
         let left = || deadline.saturating_duration_since(Instant::now());
         if !status.success() {
             let stderr = errors
@@ -645,7 +662,7 @@ impl Gitmoot {
         self: &Arc<Self>,
         candidates: Vec<Request>,
         pick: impl Fn(&Request, Held) -> Pick,
-    ) -> Vec<(Request, Listed)> {
+    ) -> impl Iterator<Item = (Request, Listed)> {
         self.list(&candidates, &pick, false);
         self.refresh();
         let listed = self.list(&candidates, &pick, true);
@@ -656,13 +673,12 @@ impl Gitmoot {
         candidates
             .into_iter()
             .enumerate()
-            .filter_map(|(index, request)| {
+            .filter_map(move |(index, request)| {
                 listed
                     .next_if(|listed| listed.index == index)
                     .map(|listed| (request, listed))
             })
             .take(count)
-            .collect()
     }
 
     /// One pass of `select` under one lock: marks each listed run, and up to
@@ -1327,6 +1343,11 @@ fn review(
     };
     let location = info.map_or(TranscriptReviewLocation::Unknown, |info| info.location);
     let finished = info.filter(|info| info.finished);
+    // An answer no longer current says nothing about where the run stands.
+    let status = match info {
+        Some(info) if !stale => info.status,
+        _ => TranscriptReviewStatus::Unknown,
+    };
     TranscriptReview {
         run_id: request.run_id,
         repo: info
@@ -1340,11 +1361,7 @@ fn review(
             .or(request.args.head_sha),
         reviewer: info.and_then(|info| info.reviewer.clone()),
         model: info.and_then(|info| info.model.clone()),
-        status: match info {
-            Some(_) if stale => TranscriptReviewStatus::Unknown,
-            Some(info) => info.status,
-            None => TranscriptReviewStatus::Unknown,
-        },
+        status,
         location,
         machine: (location == TranscriptReviewLocation::Local)
             .then(|| host.map(str::to_owned))
@@ -1363,11 +1380,7 @@ fn review(
         // reviewer ever started, so nothing is offered until an export does.
         has_transcript: *answer != Answer::Missing
             && (conversation == Some(true)
-                || info.is_some_and(|info| {
-                    !stale
-                        && info.status == TranscriptReviewStatus::Running
-                        && conversation != Some(false)
-                })),
+                || (status == TranscriptReviewStatus::Running && conversation != Some(false))),
     }
 }
 
@@ -1516,7 +1529,6 @@ impl View<'_> {
         };
         let reviews: Vec<TranscriptReview> = gitmoot
             .select(candidates, pick)
-            .into_iter()
             .map(|(request, Listed { answer, stale, .. })| {
                 if answer.finished() {
                     gitmoot.probe(&request.run_id);
@@ -1613,6 +1625,29 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_holding_gitmoots_output_open_does_not_hold_the_answer() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir =
+            std::env::temp_dir().join(format!("herdr-gitmoot-cli-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("gitmoot");
+        // Exits at once, leaving a helper with its stdout still open.
+        std::fs::write(&script, "#!/bin/sh\necho answer\nsleep 30 &\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = Instant::now();
+        let out = Cli(script).run(&["run", "show"], Duration::from_secs(10));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out.unwrap(), b"answer\n");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
     fn show(state: &str, payload: Value) -> Value {
         json!({"run": {
             "ID": "x", "Type": "review", "State": state, "Payload": payload.to_string(),
@@ -1648,6 +1683,11 @@ mod tests {
             "toolUse",
         );
         let ms = session.ms(99);
+        bash_result(session, call_id, output, ms);
+    }
+
+    /// The `bash` result of call `call_id`, stamped `ms`.
+    fn bash_result(session: &mut Fixture, call_id: &str, output: &str, ms: u64) {
         session.push(json!({"type": "message", "message": {
             "role": "toolResult", "toolCallId": call_id, "toolName": "bash", "isError": false,
             "content": [text(output)], "timestamp": ms,
@@ -1668,15 +1708,8 @@ mod tests {
     /// `request`, its call made at `ms` (a request's time is its call's).
     fn request_at(session: &mut Fixture, call_id: &str, run: &str, ms: u64) {
         let command = json!({"command": REQUEST_COMMAND_LINE});
-        session.push(json!({"type": "message", "message": {
-            "role": "assistant", "content": [call(call_id, "bash", None, command)],
-            "stopReason": "toolUse", "timestamp": ms, "completedAt": ms + 500,
-            "api": "x", "provider": "x", "model": "x", "usage": {"input": 1, "output": 1},
-        }}));
-        session.push(json!({"type": "message", "message": {
-            "role": "toolResult", "toolCallId": call_id, "toolName": "bash", "isError": false,
-            "content": [text(&request_output(run))], "timestamp": ms + 1000,
-        }}));
+        session.assistant_at(vec![call(call_id, "bash", None, command)], "toolUse", ms);
+        bash_result(session, call_id, &request_output(run), ms + 1000);
     }
 
     #[test]
@@ -1885,7 +1918,7 @@ mod tests {
     }
 
     #[test]
-    fn waiting_history_takes_the_next_free_worker_ahead_of_refreshes() {
+    fn waiting_history_is_asked_before_first_lookups_of_shown_runs() {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let gitmoot = gitmoot(Box::new(Asked(Arc::clone(&asked))), "history-turn");
         let seen = [request_for("seen-1"), request_for("seen-2")];

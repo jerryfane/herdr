@@ -141,6 +141,11 @@ impl Fixture {
 
     pub(crate) fn assistant(&mut self, content: Vec<Value>, stop: &str) -> String {
         let ms = self.ms(self.next + 1);
+        self.assistant_at(content, stop, ms)
+    }
+
+    /// `assistant`, stamped `ms`.
+    pub(crate) fn assistant_at(&mut self, content: Vec<Value>, stop: &str, ms: u64) -> String {
         self.push(json!({"type": "message", "message": {
             "role": "assistant", "content": content, "stopReason": stop,
             "timestamp": ms, "completedAt": ms + 500, "api": "x", "provider": "x", "model": "x",

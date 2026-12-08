@@ -1387,6 +1387,19 @@ pub(crate) struct StatusCommandGuard {
 
 impl StatusCommandGuard {
     pub(crate) fn new(child: &tokio::process::Child) -> std::io::Result<Self> {
+        let process = child
+            .raw_handle()
+            .ok_or_else(|| std::io::Error::other("status command has no process handle"))?;
+        Self::assign(process.cast(), child.id())
+    }
+
+    /// The same guard for a child spawned with `std::process::Command`.
+    pub(crate) fn from_std(child: &std::process::Child) -> std::io::Result<Self> {
+        Self::assign(child.as_raw_handle().cast(), Some(child.id()))
+    }
+
+    /// Puts the suspended `process` in a kill-on-close job, then resumes it.
+    fn assign(process: HANDLE, process_id: Option<u32>) -> std::io::Result<Self> {
         let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if job.is_null() {
             return Err(std::io::Error::last_os_error());
@@ -1419,22 +1432,14 @@ impl StatusCommandGuard {
             return Err(error);
         }
 
-        let Some(process) = child.raw_handle() else {
-            unsafe {
-                CloseHandle(job);
-            }
-            return Err(std::io::Error::other(
-                "status command has no process handle",
-            ));
-        };
-        if unsafe { AssignProcessToJobObject(job, process.cast()) } == 0 {
+        if unsafe { AssignProcessToJobObject(job, process) } == 0 {
             let error = std::io::Error::last_os_error();
             unsafe {
                 CloseHandle(job);
             }
             return Err(error);
         }
-        if let Err(error) = resume_suspended_process(child.id()) {
+        if let Err(error) = resume_suspended_process(process_id) {
             unsafe {
                 CloseHandle(job);
             }
