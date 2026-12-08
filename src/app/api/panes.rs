@@ -3566,6 +3566,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pty_size_lease_ask_cols_matched_upgrade_grows_rows_and_restores_viewer() {
+        let (mut app, public_pane_id, _rx) = app_with_send_key_runtime(64);
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.terminal_id_for_pane(0, pane_id).unwrap();
+
+        // Another viewer holds a wide-but-short lease (200x8).
+        let mut wide_short = set_pty_params(&public_pane_id, 200, 8, true, Some("viewer-wide"));
+        wide_short.cell_width_px = Some(9);
+        wide_short.cell_height_px = Some(18);
+        app.handle_pane_set_pty_size("wide".into(), wide_short);
+        assert_eq!(pty_size(&app, pane_id), (8, 200));
+
+        // Initial 100x40 ask lease loses on cols and reports the wider viewer's (200, 8).
+        let first = app.handle_pane_set_pty_size(
+            "ask-1".into(),
+            set_pty_params(&public_pane_id, 100, 40, true, Some("herdr:ask:req")),
+        );
+        let first: SuccessResponse = serde_json::from_str(&first).unwrap();
+        let ResponseResult::PanePtySize { cols, rows, .. } = first.result else {
+            panic!("expected pane pty size response");
+        };
+        assert_eq!((cols, rows), (200, 8));
+
+        // Matching applied cols (200x40) ties on cols and wins on rows immediately.
+        let second = app.handle_pane_set_pty_size(
+            "ask-2".into(),
+            set_pty_params(&public_pane_id, cols, 40, true, Some("herdr:ask:req")),
+        );
+        let second: SuccessResponse = serde_json::from_str(&second).unwrap();
+        let ResponseResult::PanePtySize { cols, rows, .. } = second.result else {
+            panic!("expected pane pty size response");
+        };
+        assert_eq!((cols, rows), (200, 40));
+        assert_eq!(pty_size(&app, pane_id), (40, 200));
+
+        // Releasing the ask lease immediately restores the wide viewer's geometry wholesale.
+        app.handle_pane_set_pty_size(
+            "ask-release".into(),
+            set_pty_params(&public_pane_id, 200, 40, false, Some("herdr:ask:req")),
+        );
+        assert_eq!(pty_size(&app, pane_id), (8, 200));
+        assert_eq!(
+            app.state.effective_pty_size(&terminal_id),
+            Some((8, 200, 9, 18))
+        );
+        assert_eq!(
+            app.state
+                .pty_width_leases
+                .get(&terminal_id)
+                .map(|m| m.len()),
+            Some(1)
+        );
+    }
+
+    #[tokio::test]
     async fn pty_size_lease_dropped_when_viewer_stream_closes() {
         let (mut app, public_pane_id, _rx) = app_with_send_key_runtime(64);
         let pane_id = app.state.workspaces[0].tabs[0].root_pane;
