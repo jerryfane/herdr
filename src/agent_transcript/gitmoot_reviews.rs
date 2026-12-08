@@ -1328,7 +1328,7 @@ impl View<'_> {
             newest_ms.saturating_sub(request.requested_ms) < UNFINISHED_LISTED_FOR_MS
         };
         let keep = |request: &Request, finished: bool| {
-            in_newest_turn(request) || (!finished && recent(request))
+            !finished || in_newest_turn(request) || recent(request)
         };
         let reviews: Vec<TranscriptReview> = gitmoot
             .select(candidates, keep)
