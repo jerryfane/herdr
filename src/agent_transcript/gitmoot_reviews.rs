@@ -667,7 +667,7 @@ impl Gitmoot {
             };
             let show = match pick(request, held) {
                 Pick::Show => true,
-                Pick::Ask if asked < ASKED_BEHIND => false,
+                Pick::Ask if asked > ASKED_BEHIND => false,
                 Pick::Ask | Pick::Skip => continue,
             };
             let slot = runs
