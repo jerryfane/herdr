@@ -46,10 +46,13 @@ const MAX_REVIEWS: usize = 10;
 const UNHELD_LISTED_FOR_MS: u64 = 24 * 60 * 60 * 1000;
 /// Earlier reviews whose status is not in hand that one pass asks gitmoot
 /// about without showing them: a review still blocked since days ago comes
-/// back once its answer does, and the work stays bounded.
-const ASKED_BEHIND: usize = MAX_REVIEWS;
-/// Runs remembered as finished apart from the answer cache, so a final
-/// answer the cache lets go is not asked again (nor shown as pending).
+/// back once its answer does, and the work stays bounded. Its own budget:
+/// how many cards a page shows does not change this load.
+const ASKED_BEHIND: usize = 10;
+/// Earlier-turn runs remembered as finished apart from the answer cache, so
+/// looking through older history does not ask about (nor show as pending) a
+/// run whose final answer the cache let go. A review the page shows, or one
+/// opened directly, is still asked about when its slot is gone.
 const KNOWN_FINISHED: usize = 4096;
 /// How old an unfinished run's answer may get before it is asked again.
 const STATUS_REFRESH: Duration = Duration::from_secs(15);
@@ -63,6 +66,9 @@ const CACHED_RUNS: usize = 256;
 /// `gitmoot run show` calls in flight at most; the other due runs wait for
 /// a worker, so one page gets every run it lists answered.
 const MAX_FETCHES: usize = 4;
+/// Of those, lookups for history no page shows (`Pick::Ask`): the rest of
+/// the workers stay free for the reviews pages show and open.
+const HISTORY_FETCHES: usize = 1;
 /// How long after a page lists a run its status is kept fresh: longer than
 /// the slowest client poll (30 s), so a listed review never goes stale.
 const WANTED_FOR: Duration = Duration::from_secs(60);
@@ -407,6 +413,9 @@ struct RunSlot {
     /// When a page last listed the run: its status is kept fresh until
     /// `WANTED_FOR` after.
     wanted: Instant,
+    /// When a page last showed the run, or it was opened directly; a run
+    /// only asked about behind the page has none.
+    shown: Option<Instant>,
 }
 
 /// A review the page lists: its place among the candidates, what gitmoot
@@ -426,6 +435,7 @@ impl RunSlot {
             fetching: false,
             used: now,
             wanted: now,
+            shown: None,
         }
     }
 
@@ -439,6 +449,22 @@ impl RunSlot {
                 now.duration_since(self.wanted) < WANTED_FOR
                     && now.duration_since(at) >= STATUS_REFRESH
             })
+    }
+
+    /// A page shows the run, or opened it, lately: asked about before
+    /// history (`HISTORY_FETCHES`).
+    fn visible(&self, now: Instant) -> bool {
+        self.shown
+            .is_some_and(|at| now.duration_since(at) < WANTED_FOR)
+    }
+
+    /// Asking about it again would start a lookup: not being asked, and not
+    /// asked within `STATUS_REFRESH`.
+    fn askable(&self, now: Instant) -> bool {
+        !self.fetching
+            && self
+                .attempted
+                .is_none_or(|at| now.duration_since(at) >= STATUS_REFRESH)
     }
 
     /// The answer is current: final, or given by gitmoot within
@@ -567,6 +593,8 @@ struct Runs {
     finished: KnownFinished,
     /// Workers asking gitmoot about due runs (`RunSlot::due`).
     workers: usize,
+    /// Of those, the ones asking about runs no page shows.
+    history_fetching: usize,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -658,16 +686,19 @@ impl Gitmoot {
             }
             let slot_held = runs.slots.get_mut(&request.run_id).map(|slot| {
                 slot.used = now;
-                slot.held(now)
+                (slot.held(now), slot.askable(now))
             });
             let held = if runs.finished.contains(&request.run_id) {
                 Held::Finished
             } else {
-                slot_held.unwrap_or(Held::Unknown)
+                slot_held.map_or(Held::Unknown, |(held, _)| held)
             };
+            // One still cooling down from its last ask, or being asked, takes
+            // no room: the batch moves on to older history.
+            let askable = slot_held.is_none_or(|(_, askable)| askable);
             let show = match pick(request, held) {
                 Pick::Show => true,
-                Pick::Ask if asked < ASKED_BEHIND => false,
+                Pick::Ask if asked < ASKED_BEHIND && askable => false,
                 Pick::Ask | Pick::Skip => continue,
             };
             let slot = runs
@@ -680,6 +711,7 @@ impl Gitmoot {
                 asked += 1;
                 continue;
             }
+            slot.shown = Some(now);
             kept += 1;
             if snapshot {
                 listed.push(Listed {
@@ -705,6 +737,7 @@ impl Gitmoot {
                 .or_insert_with(|| RunSlot::new(now));
             slot.used = now;
             slot.wanted = now;
+            slot.shown = Some(now);
             evict(&mut runs.slots, CACHED_RUNS, id, RunSlot::evictable);
         }
         self.refresh();
@@ -715,7 +748,8 @@ impl Gitmoot {
     }
 
     /// Asks gitmoot about every due run: before returning when not in the
-    /// background, else by up to `MAX_FETCHES` workers, oldest answer first.
+    /// background, else by up to `MAX_FETCHES` workers, the runs pages show
+    /// first, then oldest answer first.
     fn refresh(self: &Arc<Self>) {
         if !self.background {
             self.drain(false);
@@ -724,7 +758,18 @@ impl Gitmoot {
         let start = {
             let now = Instant::now();
             let mut runs = lock(&self.runs);
-            let due = runs.slots.values().filter(|slot| slot.due(now)).count();
+            let (visible, history) = runs.slots.values().filter(|slot| slot.due(now)).fold(
+                (0, 0),
+                |(visible, history), slot| {
+                    if slot.visible(now) {
+                        (visible + 1, history)
+                    } else {
+                        (visible, history + 1)
+                    }
+                },
+            );
+            let room = HISTORY_FETCHES.saturating_sub(runs.history_fetching);
+            let due = visible + history.min(room);
             let start = due.min(MAX_FETCHES.saturating_sub(runs.workers));
             runs.workers += start;
             start
@@ -741,32 +786,40 @@ impl Gitmoot {
         }
     }
 
-    /// Asks gitmoot about due runs until none is left. A `worker` leaves the
-    /// count in the same step that finds nothing due, so a page that saw it
-    /// counted cannot leave a due run without one.
+    /// Asks gitmoot about due runs until none is left: the ones pages show
+    /// first, history only within `HISTORY_FETCHES`. A `worker` leaves the
+    /// count in the same step that finds nothing it may take, so a page that
+    /// saw it counted cannot leave a due run without one (history over the
+    /// limit waits for the worker asking about history, which takes it next).
     fn drain(&self, worker: bool) {
         loop {
-            let id = {
+            let next = {
                 let now = Instant::now();
                 let mut runs = lock(&self.runs);
+                let history_room = runs.history_fetching < HISTORY_FETCHES;
                 let next = runs
                     .slots
                     .iter_mut()
-                    .filter(|(_, slot)| slot.due(now))
-                    .min_by_key(|(_, slot)| slot.attempted)
+                    .filter(|(_, slot)| slot.due(now) && (history_room || slot.visible(now)))
+                    .min_by_key(|(_, slot)| (!slot.visible(now), slot.attempted))
                     .map(|(id, slot)| {
                         slot.fetching = true;
-                        id.clone()
+                        (id.clone(), !slot.visible(now))
                     });
-                if next.is_none() && worker {
-                    runs.workers -= 1;
+                match next {
+                    Some((_, true)) => runs.history_fetching += 1,
+                    None if worker => runs.workers -= 1,
+                    _ => {}
                 }
                 next
             };
-            let Some(id) = id else {
+            let Some((id, history)) = next else {
                 return;
             };
             self.fetch(&id);
+            if history {
+                lock(&self.runs).history_fetching -= 1;
+            }
         }
     }
 
@@ -1764,6 +1817,58 @@ mod tests {
         // The cache let most answers go; none is asked about again.
         assert_eq!(ids(&reviews(&session, &gitmoot)), Vec::<&str>::new());
         assert_eq!(calls.load(Ordering::Relaxed), total);
+        let _ = std::fs::remove_dir_all(&gitmoot.dir);
+    }
+
+    #[test]
+    fn history_lookups_cooling_down_leave_room_for_older_ones() {
+        let mut session = Fixture::new("review-age-cooling");
+        let hour = 60 * 60 * 1000;
+        let t0 = session.ms(99);
+        session.user("friday");
+        request_at(&mut session, "c0", "run-blocked", t0);
+        for n in 0..ASKED_BEHIND {
+            let run = format!("run-gone-{n}");
+            request_at(
+                &mut session,
+                &format!("c{}", n + 1),
+                &run,
+                t0 + 1 + n as u64,
+            );
+        }
+        user_at(&mut session, "monday", t0 + 72 * hour);
+        let blocked = show("blocked", json!({}));
+        let (runner, _) = fake(&[("run-blocked", blocked)], "");
+        let gitmoot = gitmoot(runner, "age-cooling");
+        // Newer history gitmoot cannot answer takes the first batch; while it
+        // cools down, the review behind it is asked about, and then shows.
+        assert_eq!(ids(&reviews(&session, &gitmoot)), Vec::<&str>::new());
+        assert_eq!(ids(&reviews(&session, &gitmoot)), vec!["run-blocked"]);
+        let _ = std::fs::remove_dir_all(&gitmoot.dir);
+    }
+
+    #[test]
+    fn a_shown_review_is_asked_about_while_history_holds_its_share() {
+        let running = show("running", json!({}));
+        let (runner, _) = fake(&[("seen", running.clone()), ("history", running)], "");
+        let gitmoot = gitmoot(runner, "history-share");
+        gitmoot.list(&[request_for("history")], |_, _| Pick::Ask, false);
+        gitmoot.list(&[request_for("seen")], |_, _| Pick::Show, false);
+        // Other history lookups hold every worker history may take.
+        lock(&gitmoot.runs).history_fetching = HISTORY_FETCHES;
+        gitmoot.drain(false);
+        {
+            let runs = lock(&gitmoot.runs);
+            assert!(matches!(runs.slots["seen"].answer, Answer::Run(_)));
+            assert!(matches!(runs.slots["history"].answer, Answer::Pending));
+        }
+        // Once they end, the history lookup is next.
+        lock(&gitmoot.runs).history_fetching = 0;
+        gitmoot.drain(false);
+        assert!(matches!(
+            lock(&gitmoot.runs).slots["history"].answer,
+            Answer::Run(_)
+        ));
         let _ = std::fs::remove_dir_all(&gitmoot.dir);
     }
 
