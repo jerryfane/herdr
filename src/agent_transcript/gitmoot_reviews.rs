@@ -1781,15 +1781,21 @@ mod tests {
         }
     }
 
-    /// The review the page shows for `slot` at `now`, no export seen yet.
-    fn shown(slot: &RunSlot, now: Instant) -> TranscriptReview {
+    /// The review the page shows for `slot` at `now`, with what exports
+    /// showed of its conversation.
+    fn shown_with(slot: &RunSlot, now: Instant, conversation: Option<bool>) -> TranscriptReview {
         review(
             request_for("run"),
             &slot.answer,
             slot.stale(now),
             None,
-            None,
+            conversation,
         )
+    }
+
+    /// The review the page shows for `slot` at `now`, no export seen yet.
+    fn shown(slot: &RunSlot, now: Instant) -> TranscriptReview {
+        shown_with(slot, now, None)
     }
 
     #[test]
@@ -1799,6 +1805,7 @@ mod tests {
         let running = info("running", json!({"repo": "o/r", "pull_request": 7}));
         slot.settle(Some(Answer::Run(running)), now);
         assert_eq!(shown(&slot, now).status, TranscriptReviewStatus::Running);
+        assert!(shown(&slot, now).has_transcript, "running now: offered");
         // A review the pages stopped listing: its running answer is a
         // minute old and may no longer hold. What gitmoot said about the run
         // itself stays.
@@ -1807,15 +1814,54 @@ mod tests {
         assert_eq!(stale.status, TranscriptReviewStatus::Unknown);
         assert_eq!(stale.repo.as_deref(), Some("o/r"));
         assert_eq!(stale.pull_request, Some(7));
-        assert!(
-            stale.has_transcript,
-            "it was running: its conversation exists"
-        );
+        // Not current evidence of a conversation; an export is.
+        assert!(!stale.has_transcript);
+        assert!(shown_with(&slot, later, Some(true)).has_transcript);
         assert!(!slot.due(later), "not listed lately: not asked again");
         // A final answer stays.
         let approved = info("succeeded", json!({"result": {"decision": "approved"}}));
         slot.settle(Some(Answer::Run(approved)), now);
         assert_eq!(shown(&slot, later).status, TranscriptReviewStatus::Approved);
+    }
+
+    #[test]
+    fn only_evidence_of_a_conversation_offers_one() {
+        let now = Instant::now();
+        let later = now + STALE_ANSWER;
+        for state in ["queued", "blocked", "paused"] {
+            let mut slot = RunSlot::new(now);
+            slot.settle(Some(Answer::Run(info(state, json!({})))), now);
+            // Queued, blocked by preflight, or a state herdr doesn't know:
+            // nothing shows the reviewer started, current or not.
+            assert!(!shown(&slot, now).has_transcript, "{state}");
+            assert!(!shown(&slot, later).has_transcript, "{state} stale");
+            // An export that showed its conversation does, whatever the
+            // last status says.
+            assert!(
+                shown_with(&slot, later, Some(true)).has_transcript,
+                "{state} exported"
+            );
+        }
+        // Without gitmoot there is nothing to open.
+        let mut slot = RunSlot::new(now);
+        slot.settle(Some(Answer::Missing), now);
+        assert!(!shown_with(&slot, now, Some(true)).has_transcript);
+    }
+
+    #[test]
+    fn the_cache_returns_to_its_bound_once_first_asks_settle() {
+        let (runner, _) = fake(&[], "");
+        let gitmoot = gitmoot(runner, "bound");
+        let candidates: Vec<Request> = (0..CACHED_RUNS + 44)
+            .map(|n| request_for(&format!("run-{n:03}")))
+            .collect();
+        // Pages listed more runs than the cache holds; none asked yet.
+        for page in candidates.chunks(MAX_REVIEWS) {
+            gitmoot.list(page, |_, _| true, false);
+        }
+        assert_eq!(lock(&gitmoot.runs).slots.len(), CACHED_RUNS + 44);
+        gitmoot.drain(false);
+        assert_eq!(lock(&gitmoot.runs).slots.len(), CACHED_RUNS);
     }
 
     #[test]
