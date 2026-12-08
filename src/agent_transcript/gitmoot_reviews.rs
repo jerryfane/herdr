@@ -660,11 +660,12 @@ impl Gitmoot {
                 slot.used = now;
                 slot.held(now)
             });
-            let held = if runs.finished.contains(&request.run_id) {
-                Held::Finished
-            } else {
-                slot_held.unwrap_or(Held::Unknown)
-            };
+            let held =
+                if runs.finished.contains(&request.run_id) && slot_held == Some(Held::Finished) {
+                    Held::Finished
+                } else {
+                    slot_held.unwrap_or(Held::Unknown)
+                };
             let show = match pick(request, held) {
                 Pick::Show => true,
                 Pick::Ask if asked < ASKED_BEHIND => false,
