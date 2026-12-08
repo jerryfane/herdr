@@ -1,0 +1,4354 @@
+//! Rate-limit-safe GitHub CI / checks watcher for `agent.transcript`.
+//!
+//! Scans shell tool calls (`bash`, `shell`, `run_command`, `exec_command`) and
+//! their outputs on the active conversation branch for pull requests and
+//! GitHub Actions workflow runs, then refreshes their status via GitHub's REST
+//! API behind the page.
+//!
+//! Efficiency & quota safety invariants:
+//! - Every GitHub GET sends `If-None-Match` when an `ETag` is cached (`304 Not
+//!   Modified` costs 0 API quota and positively refreshes `confirmed`).
+//! - Every response updates a process-wide rate-limit guard: if
+//!   `X-RateLimit-Remaining < 500` or status is `403`/`429` with a rate-limit
+//!   header, all polling pauses until `X-RateLimit-Reset` (or backoff up to
+//!   5 min) while serving cached snapshots.
+//! - Polling is demand-only (`WANTED_FOR = 60s`), deduplicated process-wide by
+//!   canonical key (`pr:owner/repo#N` / `run:owner/repo/ID`), bounded to
+//!   `MAX_FETCHES = 2` concurrent workers, and stops permanently once a PR is
+//!   merged/closed, all commit check-runs complete, or a workflow run completes.
+//! - Cache slots are classified into `Held::{Finished, Current, Unknown}` using
+//!   the transcript record clock (not wall clock) so evicted ancient PRs never
+//!   resurrect as pending, confirmed active runs stay listed, and unconfirmed
+//!   stale answers degrade to `Unknown`.
+
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Read as _, Write as _};
+use std::process::Stdio;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::Deserialize;
+
+use crate::api::schema::{
+    TranscriptCiCheck, TranscriptCiCheckKind, TranscriptCiCheckStatus, TranscriptCiJob,
+};
+
+use super::index::Kind;
+use super::normalize::{self, AssistantLine, ResultLine};
+use super::{TranscriptError, View};
+
+/// CI check cards one transcript page lists at most.
+const MAX_CI_CHECKS: usize = 5;
+/// Individual check-runs or workflow jobs serialized per card.
+const MAX_JOBS_PER_CHECK: usize = 40;
+/// Maximum character length of a job's `detail` text.
+const DETAIL_MAX_CHARS: usize = 160;
+/// Concurrent GitHub HTTP workers at most.
+const MAX_FETCHES: usize = 2;
+/// Process-wide deduplicated CI check entries kept in memory.
+const CACHED_CHECKS: usize = 64;
+/// Earlier-turn finished check keys remembered past `CACHED_CHECKS` eviction
+/// so a busy 24h session never thrashes evicted finished PRs/runs back into
+/// GitHub polling.
+const KNOWN_FINISHED: usize = 512;
+/// Minimum remaining GitHub core quota before pausing all polling.
+const RATE_LIMIT_RESERVE: u32 = 500;
+/// How long after a page lists an entry its status is kept fresh.
+const WANTED_FOR: Duration = Duration::from_secs(60);
+/// Minimum interval between polls for an unfinished check.
+const STATUS_REFRESH: Duration = Duration::from_secs(25);
+/// How often an open PR with active checks re-checks `/pulls/{n}` for a new
+/// `head_sha` (unless a newer transcript mention supplies one sooner).
+const PR_META_REFRESH: Duration = Duration::from_secs(60);
+/// How old an unfinished check's last positive confirmation (`200`/`304`) may
+/// get before its status degrades to `Unknown`.
+const STALE_ANSWER: Duration = Duration::from_secs(90);
+/// Timeout for each GitHub REST request.
+const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Timeout for `gh auth token`.
+const GH_TOKEN_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long an in-memory GitHub token (or missing-auth result) is cached.
+const TOKEN_TTL: Duration = Duration::from_secs(15 * 60);
+/// How long before the conversation's newest record an earlier-turn `Unknown`
+/// check may be and still be listed (record clock, not wall clock).
+const UNFINISHED_LISTED_FOR_MS: u64 = 24 * 60 * 60 * 1000;
+/// Upper bound on pause computed from `X-RateLimit-Reset` (guards clock skew).
+const MAX_RESET_PAUSE_SECS: u64 = 3600;
+/// Upper bound on fallback rate-limit pause when no reset header is present.
+const MAX_FALLBACK_PAUSE_SECS: u64 = 5 * 60;
+/// Safety cap on HTTP response bytes read from curl stdout.
+const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// Transient error backoff steps (`30s -> 60s -> 120s`).
+const ERROR_BACKOFF_SECS: &[u64] = &[30, 60, 120];
+/// Fallback rate-limit backoff steps when GitHub omits reset/retry-after.
+const RATE_LIMIT_BACKOFF_SECS: &[u64] = &[30, 60, 120, 300];
+
+static CI_POLLER: LazyLock<Arc<CiPoller>> = LazyLock::new(|| {
+    Arc::new(CiPoller::new(
+        Box::new(CurlGitHubClient::new()),
+        Arc::new(SystemClock),
+        true,
+    ))
+});
+
+/// Canonical deduplication key for a tracked GitHub CI subject.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum CheckKey {
+    PullRequest { repo: String, number: u64 },
+    WorkflowRun { repo: String, run_id: u64 },
+}
+
+impl CheckKey {
+    pub(super) fn id(&self) -> String {
+        match self {
+            Self::PullRequest { repo, number } => format!("pr:{repo}#{number}"),
+            Self::WorkflowRun { repo, run_id } => format!("run:{repo}/{run_id}"),
+        }
+    }
+
+    fn repo(&self) -> &str {
+        match self {
+            Self::PullRequest { repo, .. } | Self::WorkflowRun { repo, .. } => repo,
+        }
+    }
+
+    fn default_url(&self) -> String {
+        match self {
+            Self::PullRequest { repo, number } => {
+                format!("https://github.com/{repo}/pull/{number}")
+            }
+            Self::WorkflowRun { repo, run_id } => {
+                format!("https://github.com/{repo}/actions/runs/{run_id}")
+            }
+        }
+    }
+}
+
+/// A PR or workflow run reference parsed from a shell command or its output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct MentionSeed {
+    pub(super) key: CheckKey,
+    pub(super) head_sha: Option<String>,
+}
+
+/// A deduplicated CI mention found on the active conversation branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Mention {
+    pub(super) key: CheckKey,
+    pub(super) head_sha: Option<String>,
+    pub(super) updated_ms: u64,
+    pub(super) position: usize,
+}
+
+/// Monotonic + wall clock abstraction so all timing tests are deterministic.
+trait Clock: Send + Sync {
+    fn now(&self) -> Instant;
+    fn unix_ms(&self) -> u64;
+}
+
+struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn unix_ms(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX)
+    }
+}
+
+/// Parsed response from a GitHub REST API GET.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HttpResponse {
+    status: u16,
+    etag: Option<String>,
+    rate_limit_remaining: Option<u32>,
+    rate_limit_reset_secs: Option<u64>,
+    retry_after_secs: Option<u64>,
+    body: Vec<u8>,
+}
+
+#[derive(Debug)]
+enum HttpError {
+    /// `gh` is unavailable or not authenticated.
+    NoAuth,
+    /// Network, timeout, or parse failure.
+    Transient(String),
+}
+
+/// Abstraction over GitHub REST API GET requests for deterministic unit tests.
+trait GitHubClient: Send + Sync {
+    fn get(&self, path: &str, if_none_match: Option<&str>) -> Result<HttpResponse, HttpError>;
+}
+
+struct CachedToken {
+    token: Option<String>,
+    fetched_at: Instant,
+}
+
+/// Production GitHub REST client using `gh auth token` + `curl -K -` via stdin.
+struct CurlGitHubClient {
+    token_cache: Mutex<Option<CachedToken>>,
+}
+
+impl CurlGitHubClient {
+    fn new() -> Self {
+        Self {
+            token_cache: Mutex::new(None),
+        }
+    }
+
+    fn token(&self) -> Option<String> {
+        let now = Instant::now();
+        {
+            let guard = lock(&self.token_cache);
+            if let Some(cached) = guard.as_ref() {
+                if now.duration_since(cached.fetched_at) < TOKEN_TTL {
+                    return cached.token.clone();
+                }
+            }
+        }
+        let fetched = fetch_gh_auth_token();
+        let mut guard = lock(&self.token_cache);
+        *guard = Some(CachedToken {
+            token: fetched.clone(),
+            fetched_at: Instant::now(),
+        });
+        fetched
+    }
+
+    fn invalidate_token(&self) {
+        let mut guard = lock(&self.token_cache);
+        *guard = None;
+    }
+}
+
+impl GitHubClient for CurlGitHubClient {
+    fn get(&self, path: &str, if_none_match: Option<&str>) -> Result<HttpResponse, HttpError> {
+        if !is_safe_api_path(path) {
+            return Err(HttpError::Transient(
+                "rejected unsafe GitHub API path".into(),
+            ));
+        }
+        let Some(token) = self.token() else {
+            return Err(HttpError::NoAuth);
+        };
+        if !config_safe(&token) {
+            return Err(HttpError::NoAuth);
+        }
+        let config = build_curl_config(&token, if_none_match);
+        let url = format!("https://api.github.com{path}");
+        let raw = run_curl_get(&url, &config)?;
+        let response = parse_http_response(&raw)?;
+        if response.status == 401 {
+            self.invalidate_token();
+        }
+        Ok(response)
+    }
+}
+
+fn build_curl_config(token: &str, if_none_match: Option<&str>) -> String {
+    let mut config = format!(
+        "header = \"Authorization: Bearer {token}\"\n\
+         header = \"Accept: application/vnd.github+json\"\n\
+         header = \"X-GitHub-Api-Version: 2022-11-28\"\n\
+         header = \"User-Agent: herdr-ci-checks\"\n"
+    );
+    if let Some(etag) = if_none_match.filter(|tag| etag_safe(tag)) {
+        let escaped = etag.replace('"', "\\\"");
+        config.push_str(&format!("header = \"If-None-Match: {escaped}\"\n"));
+    }
+    config
+}
+
+fn config_safe(value: &str) -> bool {
+    !value.is_empty()
+        && !value
+            .chars()
+            .any(|ch| ch == '"' || ch == '\\' || ch == '\n' || ch == '\r' || ch.is_control())
+}
+
+/// Validates an HTTP `ETag` value (allows RFC 9110 double quotes like `W/"abc"`
+/// while rejecting CR/LF, control bytes, non-ASCII, and backslashes).
+fn etag_safe(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value
+            .bytes()
+            .all(|b| (0x20..=0x7e).contains(&b) && b != b'\\')
+}
+
+fn is_safe_api_path(path: &str) -> bool {
+    path.starts_with("/repos/")
+        && path.len() <= 512
+        && !path.contains("..")
+        && path.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'?' | b'=' | b'&')
+        })
+}
+
+fn fetch_gh_auth_token() -> Option<String> {
+    let mut command = crate::noninteractive_process::command("gh");
+    command
+        .args(["auth", "token"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    crate::platform::configure_status_command(&mut command);
+    let mut child = command.spawn().ok()?;
+    let mut group = match crate::platform::StatusCommandGuard::from_std(&child) {
+        Ok(group) => group,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+    };
+    let stdout = child.stdout.take()?;
+    let drained = match drain_limited(stdout, 16 * 1024) {
+        Ok(drained) => drained,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+    };
+    let deadline = Instant::now() + GH_TOKEN_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    // End the process group now so any helper holding stdout open releases EOF.
+    group.terminate();
+    if !status.success() {
+        return None;
+    }
+    let left = deadline.saturating_duration_since(Instant::now());
+    let bytes = drained.recv_timeout(left).ok()?.ok()?;
+    let token = String::from_utf8(bytes).ok()?;
+    let token = token.trim();
+    (!token.is_empty() && config_safe(token)).then(|| token.to_owned())
+}
+
+fn run_curl_get(url: &str, config_stdin: &str) -> Result<Vec<u8>, HttpError> {
+    let mut command = crate::noninteractive_process::curl_command();
+    command
+        .args([
+            "-sS",
+            "-i",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            &HTTP_TIMEOUT.as_secs().to_string(),
+            "-K",
+            "-",
+        ])
+        .arg(url)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::platform::configure_status_command(&mut command);
+    let mut child = command
+        .spawn()
+        .map_err(|err| HttpError::Transient(format!("failed to spawn curl: {err}")))?;
+    let mut group = match crate::platform::StatusCommandGuard::from_std(&child) {
+        Ok(group) => group,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(HttpError::Transient(err.to_string()));
+        }
+    };
+
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(HttpError::Transient("curl output not captured".into()));
+    };
+    let (drained, errors) = match drain_limited(stdout, MAX_HTTP_RESPONSE_BYTES)
+        .and_then(|out| Ok((out, drain_limited(stderr, 64 * 1024)?)))
+    {
+        Ok(pipes) => pipes,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(HttpError::Transient(err.to_string()));
+        }
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(err) = stdin.write_all(config_stdin.as_bytes()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(HttpError::Transient(format!(
+                "failed to write curl config: {err}"
+            )));
+        }
+        // Explicitly drop stdin so curl sees EOF and starts the request.
+    }
+
+    let deadline = Instant::now() + HTTP_TIMEOUT + Duration::from_secs(2);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(HttpError::Transient("curl timed out".into()));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(HttpError::Transient(err.to_string()));
+            }
+        }
+    };
+    // End the process group now so no helper holding stdout/stderr open blocks drain.
+    group.terminate();
+    let left = || deadline.saturating_duration_since(Instant::now());
+    if !status.success() {
+        let err_bytes = errors
+            .recv_timeout(left())
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        let detail = String::from_utf8_lossy(&err_bytes);
+        return Err(HttpError::Transient(format!(
+            "curl exited with {status}: {}",
+            detail.trim()
+        )));
+    }
+    match drained.recv_timeout(left()) {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(err)) => Err(HttpError::Transient(err.to_string())),
+        Err(_) => Err(HttpError::Transient("curl stdout read timed out".into())),
+    }
+}
+
+fn drain_limited(
+    pipe: impl io::Read + Send + 'static,
+    max_bytes: usize,
+) -> io::Result<std::sync::mpsc::Receiver<io::Result<Vec<u8>>>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::thread_spawn::spawn_named("herdr-ci-http-read", move || {
+        let mut out = Vec::new();
+        let mut limited = pipe.take((max_bytes + 1) as u64);
+        let res = limited.read_to_end(&mut out).and_then(|_| {
+            if out.len() > max_bytes {
+                Err(io::Error::other("HTTP response exceeded size limit"))
+            } else {
+                Ok(out)
+            }
+        });
+        let _ = tx.send(res);
+    })?;
+    Ok(rx)
+}
+
+/// Parses `curl -i` output (headers + body), skipping any `1xx` interim blocks.
+fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, HttpError> {
+    let mut cursor = raw;
+    loop {
+        let Some((header_bytes, rest)) = split_http_headers(cursor) else {
+            return Err(HttpError::Transient(
+                "missing HTTP header terminator".into(),
+            ));
+        };
+        let header_text = String::from_utf8_lossy(header_bytes);
+        let mut lines = header_text.lines();
+        let Some(status_line) = lines.next() else {
+            return Err(HttpError::Transient("empty HTTP status line".into()));
+        };
+        let status = parse_status_code(status_line)
+            .ok_or_else(|| HttpError::Transient(format!("invalid HTTP status: {status_line}")))?;
+        if (100..200).contains(&status) {
+            cursor = rest;
+            continue;
+        }
+        let mut etag = None;
+        let mut rate_limit_remaining = None;
+        let mut rate_limit_reset_secs = None;
+        let mut retry_after_secs = None;
+        for line in lines {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("etag") && etag_safe(value) {
+                etag = Some(value.to_owned());
+            } else if name.eq_ignore_ascii_case("x-ratelimit-remaining") {
+                rate_limit_remaining = value.parse::<u32>().ok();
+            } else if name.eq_ignore_ascii_case("x-ratelimit-reset") {
+                rate_limit_reset_secs = value.parse::<u64>().ok();
+            } else if name.eq_ignore_ascii_case("retry-after") {
+                retry_after_secs = value.parse::<u64>().ok();
+            }
+        }
+        return Ok(HttpResponse {
+            status,
+            etag,
+            rate_limit_remaining,
+            rate_limit_reset_secs,
+            retry_after_secs,
+            body: rest.to_vec(),
+        });
+    }
+}
+
+fn split_http_headers(raw: &[u8]) -> Option<(&[u8], &[u8])> {
+    for (idx, window) in raw.windows(4).enumerate() {
+        if window == b"\r\n\r\n" {
+            return Some((&raw[..idx], &raw[idx + 4..]));
+        }
+    }
+    for (idx, window) in raw.windows(2).enumerate() {
+        if window == b"\n\n" {
+            return Some((&raw[..idx], &raw[idx + 2..]));
+        }
+    }
+    None
+}
+
+fn parse_status_code(status_line: &str) -> Option<u16> {
+    let mut parts = status_line.split_whitespace();
+    let proto = parts.next()?;
+    if !proto.starts_with("HTTP/") {
+        return None;
+    }
+    parts.next()?.parse::<u16>().ok()
+}
+
+// ---------------------------------------------------------------------------
+// GitHub REST API JSON payloads
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct PrMeta {
+    title: Option<String>,
+    pr_state: String,
+    closed_or_merged: bool,
+    branch: Option<String>,
+    head_sha: Option<String>,
+    html_url: Option<String>,
+    updated_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+struct JobsSnapshot {
+    status: TranscriptCiCheckStatus,
+    passed: u32,
+    failed: u32,
+    running: u32,
+    skipped: u32,
+    total: u32,
+    all_completed: bool,
+    updated_ms: Option<u64>,
+    jobs: Vec<TranscriptCiJob>,
+}
+
+#[derive(Debug, Clone)]
+struct RunMeta {
+    title: Option<String>,
+    branch: Option<String>,
+    head_sha: Option<String>,
+    status: TranscriptCiCheckStatus,
+    completed: bool,
+    event: Option<String>,
+    pull_requests: Vec<u64>,
+    html_url: Option<String>,
+    updated_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ApiPullRequest {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    merged: bool,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(default)]
+    head: Option<ApiPullHead>,
+}
+
+#[derive(Deserialize)]
+struct ApiPullHead {
+    #[serde(default)]
+    sha: Option<String>,
+    #[serde(rename = "ref", default)]
+    git_ref: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ApiCheckRunsResponse {
+    #[serde(default)]
+    check_runs: Vec<ApiCheckRun>,
+}
+
+#[derive(Deserialize)]
+struct ApiCheckRun {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
+    started_at: Option<String>,
+    #[serde(default)]
+    completed_at: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    output: Option<ApiCheckRunOutput>,
+}
+
+#[derive(Deserialize)]
+struct ApiCheckRunOutput {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ApiWorkflowRun {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    display_title: Option<String>,
+    #[serde(default)]
+    head_branch: Option<String>,
+    #[serde(default)]
+    head_sha: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
+    event: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(default)]
+    pull_requests: Vec<ApiRunPullRef>,
+}
+
+#[derive(Deserialize)]
+struct ApiRunPullRef {
+    #[serde(default)]
+    number: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ApiWorkflowJobsResponse {
+    #[serde(default)]
+    jobs: Vec<ApiWorkflowJob>,
+}
+
+#[derive(Deserialize)]
+struct ApiWorkflowJob {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
+    started_at: Option<String>,
+    #[serde(default)]
+    completed_at: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    steps: Vec<ApiWorkflowStep>,
+}
+
+#[derive(Deserialize)]
+struct ApiWorkflowStep {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    conclusion: Option<String>,
+}
+
+fn non_empty_trimmed(text: Option<String>) -> Option<String> {
+    text.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+fn truncate_detail(text: &str) -> Option<String> {
+    let first = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    Some(normalize::truncate_chars(first, DETAIL_MAX_CHARS))
+}
+
+fn parse_pr_meta(body: &[u8]) -> Option<PrMeta> {
+    let pr: ApiPullRequest = serde_json::from_slice(body).ok()?;
+    let state_raw = pr.state.as_deref().unwrap_or("open");
+    let (pr_state, closed_or_merged) = if pr.merged {
+        ("merged".to_owned(), true)
+    } else if state_raw.eq_ignore_ascii_case("closed") {
+        ("closed".to_owned(), true)
+    } else if pr.draft {
+        ("draft".to_owned(), false)
+    } else {
+        ("open".to_owned(), false)
+    };
+    let head_sha = pr
+        .head
+        .as_ref()
+        .and_then(|head| non_empty_trimmed(head.sha.clone()))
+        .filter(|sha| is_valid_sha(sha));
+    let branch = pr
+        .head
+        .as_ref()
+        .and_then(|head| non_empty_trimmed(head.git_ref.clone()));
+    Some(PrMeta {
+        title: non_empty_trimmed(pr.title),
+        pr_state,
+        closed_or_merged,
+        branch,
+        head_sha,
+        html_url: non_empty_trimmed(pr.html_url),
+        updated_ms: pr
+            .updated_at
+            .as_deref()
+            .and_then(normalize::parse_iso8601_ms),
+    })
+}
+
+fn map_github_status(status: Option<&str>, conclusion: Option<&str>) -> TranscriptCiCheckStatus {
+    match status.unwrap_or_default() {
+        "queued" | "waiting" | "pending" | "requested" => TranscriptCiCheckStatus::Queued,
+        "in_progress" => TranscriptCiCheckStatus::Running,
+        "completed" => match conclusion.unwrap_or_default() {
+            "success" | "neutral" | "skipped" => TranscriptCiCheckStatus::Passed,
+            "failure" | "timed_out" | "action_required" | "startup_failure" => {
+                TranscriptCiCheckStatus::Failed
+            }
+            "cancelled" | "stale" => TranscriptCiCheckStatus::Cancelled,
+            _ => TranscriptCiCheckStatus::Unknown,
+        },
+        _ => TranscriptCiCheckStatus::Unknown,
+    }
+}
+
+fn is_skipped_conclusion(conclusion: Option<&str>) -> bool {
+    matches!(conclusion, Some("skipped" | "neutral"))
+}
+
+fn job_sort_rank(job: &TranscriptCiJob) -> u8 {
+    match job.status {
+        TranscriptCiCheckStatus::Failed => 0,
+        TranscriptCiCheckStatus::Running => 1,
+        TranscriptCiCheckStatus::Queued => 2,
+        TranscriptCiCheckStatus::Cancelled => 3,
+        TranscriptCiCheckStatus::Unknown => 4,
+        TranscriptCiCheckStatus::Passed if is_skipped_conclusion(job.conclusion.as_deref()) => 6,
+        TranscriptCiCheckStatus::Passed => 5,
+    }
+}
+
+fn rollup_jobs(
+    mut jobs: Vec<TranscriptCiJob>,
+    fallback_status: TranscriptCiCheckStatus,
+) -> JobsSnapshot {
+    let mut passed = 0u32;
+    let mut failed = 0u32;
+    let mut running = 0u32;
+    let mut skipped = 0u32;
+    let mut any_in_progress = false;
+    let mut any_queued = false;
+    let mut any_cancelled = false;
+    let mut any_unknown = false;
+    let mut newest_ms: Option<u64> = None;
+
+    for job in &jobs {
+        if let Some(ts) = job.completed_ms.or(job.started_ms) {
+            newest_ms = Some(newest_ms.map_or(ts, |prev| prev.max(ts)));
+        }
+        match job.status {
+            TranscriptCiCheckStatus::Failed => failed += 1,
+            TranscriptCiCheckStatus::Running => {
+                running += 1;
+                any_in_progress = true;
+            }
+            TranscriptCiCheckStatus::Queued => {
+                running += 1;
+                any_queued = true;
+            }
+            TranscriptCiCheckStatus::Passed => {
+                if is_skipped_conclusion(job.conclusion.as_deref()) {
+                    skipped += 1;
+                } else {
+                    passed += 1;
+                }
+            }
+            TranscriptCiCheckStatus::Cancelled => {
+                any_cancelled = true;
+                skipped += 1;
+            }
+            TranscriptCiCheckStatus::Unknown => {
+                any_unknown = true;
+            }
+        }
+    }
+
+    let total = u32::try_from(jobs.len()).unwrap_or(u32::MAX);
+    let all_completed = total > 0 && running == 0 && !any_unknown;
+    let status = if failed > 0 {
+        TranscriptCiCheckStatus::Failed
+    } else if any_in_progress || (any_queued && (passed > 0 || skipped > 0)) {
+        TranscriptCiCheckStatus::Running
+    } else if any_queued {
+        TranscriptCiCheckStatus::Queued
+    } else if total > 0 && passed > 0 {
+        TranscriptCiCheckStatus::Passed
+    } else if total > 0 && any_cancelled {
+        TranscriptCiCheckStatus::Cancelled
+    } else if total > 0 && skipped == total {
+        TranscriptCiCheckStatus::Passed
+    } else {
+        fallback_status
+    };
+
+    jobs.sort_by(|a, b| {
+        job_sort_rank(a)
+            .cmp(&job_sort_rank(b))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    jobs.truncate(MAX_JOBS_PER_CHECK);
+
+    JobsSnapshot {
+        status,
+        passed,
+        failed,
+        running,
+        skipped,
+        total,
+        all_completed,
+        updated_ms: newest_ms,
+        jobs,
+    }
+}
+
+fn parse_check_runs(body: &[u8]) -> Option<JobsSnapshot> {
+    let parsed: ApiCheckRunsResponse = serde_json::from_slice(body).ok()?;
+    let jobs = parsed
+        .check_runs
+        .into_iter()
+        .filter(|run| !run.name.trim().is_empty())
+        .map(|run| {
+            let status = map_github_status(run.status.as_deref(), run.conclusion.as_deref());
+            let detail = run.output.as_ref().and_then(|output| {
+                output
+                    .title
+                    .as_deref()
+                    .and_then(truncate_detail)
+                    .or_else(|| {
+                        (status == TranscriptCiCheckStatus::Failed)
+                            .then(|| output.summary.as_deref().and_then(truncate_detail))
+                            .flatten()
+                    })
+            });
+            TranscriptCiJob {
+                name: run.name.trim().to_owned(),
+                status,
+                conclusion: non_empty_trimmed(run.conclusion),
+                started_ms: run
+                    .started_at
+                    .as_deref()
+                    .and_then(normalize::parse_iso8601_ms),
+                completed_ms: run
+                    .completed_at
+                    .as_deref()
+                    .and_then(normalize::parse_iso8601_ms),
+                url: non_empty_trimmed(run.html_url),
+                detail,
+            }
+        })
+        .collect();
+    Some(rollup_jobs(jobs, TranscriptCiCheckStatus::Unknown))
+}
+
+fn parse_workflow_run(body: &[u8]) -> Option<RunMeta> {
+    let run: ApiWorkflowRun = serde_json::from_slice(body).ok()?;
+    let status = map_github_status(run.status.as_deref(), run.conclusion.as_deref());
+    let completed = run.status.as_deref() == Some("completed");
+    let title = non_empty_trimmed(run.display_title).or_else(|| non_empty_trimmed(run.name));
+    let pull_requests = run
+        .pull_requests
+        .into_iter()
+        .filter_map(|pr| pr.number)
+        .collect();
+    let updated_ms = run
+        .updated_at
+        .as_deref()
+        .and_then(normalize::parse_iso8601_ms)
+        .or_else(|| {
+            run.created_at
+                .as_deref()
+                .and_then(normalize::parse_iso8601_ms)
+        });
+    Some(RunMeta {
+        title,
+        branch: non_empty_trimmed(run.head_branch),
+        head_sha: non_empty_trimmed(run.head_sha).filter(|sha| is_valid_sha(sha)),
+        status,
+        completed,
+        event: non_empty_trimmed(run.event),
+        pull_requests,
+        html_url: non_empty_trimmed(run.html_url),
+        updated_ms,
+    })
+}
+
+fn workflow_job_step_detail(
+    job: &ApiWorkflowJob,
+    status: TranscriptCiCheckStatus,
+) -> Option<String> {
+    match status {
+        TranscriptCiCheckStatus::Running => job
+            .steps
+            .iter()
+            .find(|step| step.status.as_deref() == Some("in_progress"))
+            .and_then(|step| step.name.as_deref())
+            .and_then(truncate_detail),
+        TranscriptCiCheckStatus::Failed => job
+            .steps
+            .iter()
+            .find(|step| {
+                matches!(
+                    step.conclusion.as_deref(),
+                    Some("failure" | "timed_out" | "action_required")
+                )
+            })
+            .and_then(|step| step.name.as_deref())
+            .and_then(truncate_detail),
+        _ => None,
+    }
+}
+
+fn parse_workflow_jobs(
+    body: &[u8],
+    fallback_status: TranscriptCiCheckStatus,
+) -> Option<JobsSnapshot> {
+    let parsed: ApiWorkflowJobsResponse = serde_json::from_slice(body).ok()?;
+    let jobs = parsed
+        .jobs
+        .into_iter()
+        .filter(|job| !job.name.trim().is_empty())
+        .map(|job| {
+            let status = map_github_status(job.status.as_deref(), job.conclusion.as_deref());
+            let detail = workflow_job_step_detail(&job, status);
+            TranscriptCiJob {
+                name: job.name.trim().to_owned(),
+                status,
+                conclusion: non_empty_trimmed(job.conclusion),
+                started_ms: job
+                    .started_at
+                    .as_deref()
+                    .and_then(normalize::parse_iso8601_ms),
+                completed_ms: job
+                    .completed_at
+                    .as_deref()
+                    .and_then(normalize::parse_iso8601_ms),
+                url: non_empty_trimmed(job.html_url),
+                detail,
+            }
+        })
+        .collect();
+    Some(rollup_jobs(jobs, fallback_status))
+}
+
+// ---------------------------------------------------------------------------
+// Cache & Poller State Machine
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct CachedEndpoint<T> {
+    etag: Option<String>,
+    data: Option<T>,
+    fetched_at: Option<Instant>,
+}
+
+impl<T> Default for CachedEndpoint<T> {
+    fn default() -> Self {
+        Self {
+            etag: None,
+            data: None,
+            fetched_at: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum SlotKind {
+    PullRequest {
+        pr_meta: CachedEndpoint<PrMeta>,
+        checks_sha: Option<String>,
+        check_runs: CachedEndpoint<JobsSnapshot>,
+        hint_sha: Option<String>,
+    },
+    WorkflowRun {
+        run_meta: CachedEndpoint<RunMeta>,
+        run_jobs: CachedEndpoint<JobsSnapshot>,
+    },
+}
+
+/// Cache slot lifecycle state for bounded-cache thrash prevention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// Confirmed terminal (merged/closed PR, all check-runs completed,
+    /// completed workflow run, or 404).
+    Finished,
+    /// Positively confirmed non-final within `STALE_ANSWER` (via `200`/`304`).
+    Current,
+    /// Evicted, never-asked, or unconfirmed for >= `STALE_ANSWER`.
+    Unknown,
+}
+
+#[derive(Debug, Clone)]
+struct CheckSlot {
+    kind: SlotKind,
+    finished: bool,
+    attempted: Option<Instant>,
+    confirmed: Option<Instant>,
+    fetched_ms: Option<u64>,
+    fetching: bool,
+    used: Instant,
+    wanted: Instant,
+    consecutive_errors: u32,
+    latest_mention_ms: u64,
+    mention_generation: u64,
+    force_meta_refresh: bool,
+}
+
+impl CheckSlot {
+    fn new(key: &CheckKey, mention: &Mention, now: Instant) -> Self {
+        let kind = match key {
+            CheckKey::PullRequest { .. } => SlotKind::PullRequest {
+                pr_meta: CachedEndpoint::default(),
+                checks_sha: None,
+                check_runs: CachedEndpoint::default(),
+                hint_sha: mention.head_sha.clone(),
+            },
+            CheckKey::WorkflowRun { .. } => SlotKind::WorkflowRun {
+                run_meta: CachedEndpoint::default(),
+                run_jobs: CachedEndpoint::default(),
+            },
+        };
+        Self {
+            kind,
+            finished: false,
+            attempted: None,
+            confirmed: None,
+            fetched_ms: None,
+            fetching: false,
+            used: now,
+            wanted: now,
+            consecutive_errors: 0,
+            latest_mention_ms: mention.updated_ms,
+            mention_generation: 0,
+            force_meta_refresh: false,
+        }
+    }
+
+    fn raw_status(&self) -> TranscriptCiCheckStatus {
+        match &self.kind {
+            SlotKind::PullRequest { check_runs, .. } => check_runs
+                .data
+                .as_ref()
+                .map_or(TranscriptCiCheckStatus::Unknown, |r| r.status),
+            SlotKind::WorkflowRun { run_meta, run_jobs } => run_jobs
+                .data
+                .as_ref()
+                .map(|j| j.status)
+                .or_else(|| run_meta.data.as_ref().map(|m| m.status))
+                .unwrap_or(TranscriptCiCheckStatus::Unknown),
+        }
+    }
+
+    fn is_permanently_closed(&self) -> bool {
+        match &self.kind {
+            SlotKind::PullRequest { pr_meta, .. } => pr_meta
+                .data
+                .as_ref()
+                .map_or(self.finished, |meta| meta.closed_or_merged),
+            SlotKind::WorkflowRun { .. } => self.finished,
+        }
+    }
+
+    fn refresh_interval(&self) -> Duration {
+        if self.consecutive_errors == 0 {
+            STATUS_REFRESH
+        } else {
+            let idx = (self.consecutive_errors as usize - 1).min(ERROR_BACKOFF_SECS.len() - 1);
+            Duration::from_secs(ERROR_BACKOFF_SECS[idx])
+        }
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        !self.fetching
+            && !self.finished
+            && self.attempted.is_none_or(|at| {
+                now.duration_since(self.wanted) < WANTED_FOR
+                    && now.duration_since(at) >= self.refresh_interval()
+            })
+    }
+
+    fn held(&self, now: Instant) -> Held {
+        if self.finished {
+            Held::Finished
+        } else if self
+            .confirmed
+            .is_some_and(|at| now.duration_since(at) < STALE_ANSWER)
+            && matches!(
+                self.raw_status(),
+                TranscriptCiCheckStatus::Queued | TranscriptCiCheckStatus::Running
+            )
+        {
+            Held::Current
+        } else {
+            Held::Unknown
+        }
+    }
+
+    /// Never evict an in-flight or never-asked slot.
+    fn evictable(&self) -> Option<Instant> {
+        (!self.fetching && self.attempted.is_some()).then_some(self.used)
+    }
+
+    /// Incorporates a newer transcript mention for an already-cached slot.
+    /// If an open PR had settled checks and a later turn pushed/re-mentioned
+    /// it (or named a new SHA), re-open polling once without reopening merged
+    /// or closed PRs.
+    fn note_mention(&mut self, mention: &Mention) {
+        let newer_mention = mention.updated_ms > self.latest_mention_ms;
+        if newer_mention {
+            self.latest_mention_ms = mention.updated_ms;
+        }
+        if let SlotKind::PullRequest {
+            pr_meta,
+            checks_sha,
+            hint_sha,
+            ..
+        } = &mut self.kind
+        {
+            let new_sha = mention.head_sha.as_ref().is_some_and(|sha| {
+                checks_sha.as_ref() != Some(sha) && hint_sha.as_ref() != Some(sha)
+            });
+            if let Some(sha) = &mention.head_sha {
+                *hint_sha = Some(sha.clone());
+            }
+            let closed_or_merged = pr_meta
+                .data
+                .as_ref()
+                .is_some_and(|meta| meta.closed_or_merged);
+            if !closed_or_merged && (new_sha || (newer_mention && (self.finished || self.fetching)))
+            {
+                self.finished = false;
+                self.force_meta_refresh = true;
+                self.mention_generation = self.mention_generation.wrapping_add(1);
+            }
+        }
+    }
+
+    fn run_duplicates_pr(
+        &self,
+        repo: &str,
+        prs: &HashSet<(String, u64)>,
+        shas: &HashSet<(String, String)>,
+    ) -> bool {
+        let SlotKind::WorkflowRun { run_meta, .. } = &self.kind else {
+            return false;
+        };
+        let Some(meta) = run_meta.data.as_ref() else {
+            return false;
+        };
+        if meta
+            .pull_requests
+            .iter()
+            .any(|&pr| prs.contains(&(repo.to_owned(), pr)))
+        {
+            return true;
+        }
+        if meta.event.as_deref() == Some("pull_request") {
+            if let Some(sha) = meta.head_sha.as_ref() {
+                if shas.contains(&(repo.to_owned(), sha.clone())) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn pr_head_sha(&self) -> Option<&str> {
+        match &self.kind {
+            SlotKind::PullRequest {
+                pr_meta,
+                checks_sha,
+                hint_sha,
+                ..
+            } => pr_meta
+                .data
+                .as_ref()
+                .and_then(|meta| meta.head_sha.as_deref())
+                .or(checks_sha.as_deref())
+                .or(hint_sha.as_deref()),
+            SlotKind::WorkflowRun { .. } => None,
+        }
+    }
+
+    fn to_wire(
+        &self,
+        key: &CheckKey,
+        mention: &Mention,
+        now: Instant,
+        rate_limited: bool,
+    ) -> TranscriptCiCheck {
+        let stale = !self.finished
+            && self
+                .confirmed
+                .is_none_or(|at| now.duration_since(at) >= STALE_ANSWER);
+        let show_rate_limited = rate_limited && !self.finished;
+
+        match (key, &self.kind) {
+            (
+                CheckKey::PullRequest { repo, number },
+                SlotKind::PullRequest {
+                    pr_meta,
+                    checks_sha,
+                    check_runs,
+                    hint_sha,
+                },
+            ) => {
+                let meta = pr_meta.data.as_ref();
+                let runs = check_runs.data.as_ref();
+                let raw_status = runs.map_or(TranscriptCiCheckStatus::Unknown, |r| r.status);
+                let status = if stale {
+                    TranscriptCiCheckStatus::Unknown
+                } else {
+                    raw_status
+                };
+                let updated_ms = [
+                    Some(mention.updated_ms),
+                    meta.and_then(|m| m.updated_ms),
+                    runs.and_then(|r| r.updated_ms),
+                ]
+                .into_iter()
+                .flatten()
+                .max()
+                .unwrap_or(mention.updated_ms);
+                TranscriptCiCheck {
+                    id: key.id(),
+                    kind: TranscriptCiCheckKind::PullRequest,
+                    repo: repo.clone(),
+                    pull_request: Some(*number),
+                    run_id: None,
+                    title: meta.and_then(|m| m.title.clone()),
+                    branch: meta.and_then(|m| m.branch.clone()),
+                    head_sha: meta
+                        .and_then(|m| m.head_sha.clone())
+                        .or_else(|| checks_sha.clone())
+                        .or_else(|| hint_sha.clone())
+                        .or_else(|| mention.head_sha.clone()),
+                    pr_state: meta.map(|m| m.pr_state.clone()),
+                    url: meta
+                        .and_then(|m| m.html_url.clone())
+                        .or_else(|| Some(key.default_url())),
+                    status,
+                    passed: runs.map_or(0, |r| r.passed),
+                    failed: runs.map_or(0, |r| r.failed),
+                    running: runs.map_or(0, |r| r.running),
+                    skipped: runs.map_or(0, |r| r.skipped),
+                    total: runs.map_or(0, |r| r.total),
+                    updated_ms,
+                    fetched_ms: self.fetched_ms,
+                    rate_limited: show_rate_limited,
+                    jobs: runs.map_or_else(Vec::new, |r| r.jobs.clone()),
+                }
+            }
+            (
+                CheckKey::WorkflowRun { repo, run_id },
+                SlotKind::WorkflowRun { run_meta, run_jobs },
+            ) => {
+                let meta = run_meta.data.as_ref();
+                let jobs_snap = run_jobs.data.as_ref();
+                let raw_status = jobs_snap
+                    .map(|j| j.status)
+                    .or_else(|| meta.map(|m| m.status))
+                    .unwrap_or(TranscriptCiCheckStatus::Unknown);
+                let status = if stale {
+                    TranscriptCiCheckStatus::Unknown
+                } else {
+                    raw_status
+                };
+                let updated_ms = [
+                    Some(mention.updated_ms),
+                    meta.and_then(|m| m.updated_ms),
+                    jobs_snap.and_then(|j| j.updated_ms),
+                ]
+                .into_iter()
+                .flatten()
+                .max()
+                .unwrap_or(mention.updated_ms);
+                TranscriptCiCheck {
+                    id: key.id(),
+                    kind: TranscriptCiCheckKind::WorkflowRun,
+                    repo: repo.clone(),
+                    pull_request: None,
+                    run_id: Some(*run_id),
+                    title: meta.and_then(|m| m.title.clone()),
+                    branch: meta.and_then(|m| m.branch.clone()),
+                    head_sha: meta
+                        .and_then(|m| m.head_sha.clone())
+                        .or_else(|| mention.head_sha.clone()),
+                    pr_state: None,
+                    url: meta
+                        .and_then(|m| m.html_url.clone())
+                        .or_else(|| Some(key.default_url())),
+                    status,
+                    passed: jobs_snap.map_or(0, |j| j.passed),
+                    failed: jobs_snap.map_or(0, |j| j.failed),
+                    running: jobs_snap.map_or(0, |j| j.running),
+                    skipped: jobs_snap.map_or(0, |j| j.skipped),
+                    total: jobs_snap.map_or(0, |j| j.total),
+                    updated_ms,
+                    fetched_ms: self.fetched_ms,
+                    rate_limited: show_rate_limited,
+                    jobs: jobs_snap.map_or_else(Vec::new, |j| j.jobs.clone()),
+                }
+            }
+            _ => unreachable!("slot kind always matches check key"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FinishedMark {
+    mention_ms: u64,
+    permanent: bool,
+}
+
+/// Finished check keys remembered past `CACHED_CHECKS` eviction (FIFO bounded).
+#[derive(Default)]
+struct KnownFinished {
+    entries: HashMap<CheckKey, FinishedMark>,
+    order: std::collections::VecDeque<CheckKey>,
+}
+
+impl KnownFinished {
+    fn is_finished_for(&self, mention: &Mention) -> bool {
+        self.entries
+            .get(&mention.key)
+            .is_some_and(|mark| mark.permanent || mention.updated_ms <= mark.mention_ms)
+    }
+
+    fn record(&mut self, key: CheckKey, mention_ms: u64, permanent: bool) {
+        if let Some(existing) = self.entries.get_mut(&key) {
+            existing.mention_ms = existing.mention_ms.max(mention_ms);
+            existing.permanent |= permanent;
+            return;
+        }
+        self.entries.insert(
+            key.clone(),
+            FinishedMark {
+                mention_ms,
+                permanent,
+            },
+        );
+        self.order.push_back(key);
+        if self.order.len() > KNOWN_FINISHED {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct CiState {
+    slots: HashMap<CheckKey, CheckSlot>,
+    known_finished: KnownFinished,
+    workers: usize,
+    rate_limited_until: Option<Instant>,
+    rate_limit_streak: u32,
+    auth_disabled_until: Option<Instant>,
+}
+
+impl CiState {
+    fn held_for(&self, mention: &Mention, now: Instant) -> Held {
+        if let Some(slot) = self.slots.get(&mention.key) {
+            slot.held(now)
+        } else if self.known_finished.is_finished_for(mention) {
+            Held::Finished
+        } else {
+            Held::Unknown
+        }
+    }
+
+    fn is_rate_limited(&self, now: Instant) -> bool {
+        self.rate_limited_until.is_some_and(|until| now < until)
+    }
+
+    fn is_auth_disabled(&self, now: Instant) -> bool {
+        self.auth_disabled_until.is_some_and(|until| now < until)
+    }
+
+    fn record_rate_limit_headers(
+        &mut self,
+        response: &HttpResponse,
+        now: Instant,
+        now_unix_ms: u64,
+    ) -> bool {
+        let low_remaining = response
+            .rate_limit_remaining
+            .is_some_and(|rem| rem < RATE_LIMIT_RESERVE);
+        let throttled_status = matches!(response.status, 403 | 429)
+            && (response.rate_limit_remaining == Some(0) || response.retry_after_secs.is_some());
+
+        if !low_remaining && !throttled_status {
+            if matches!(response.status, 200 | 304) {
+                self.rate_limit_streak = 0;
+            }
+            return false;
+        }
+
+        let now_unix_secs = now_unix_ms / 1000;
+        let pause_secs = if let Some(retry_after) = response.retry_after_secs {
+            retry_after.clamp(1, MAX_FALLBACK_PAUSE_SECS)
+        } else if let Some(reset_secs) = response.rate_limit_reset_secs {
+            if reset_secs > now_unix_secs {
+                (reset_secs - now_unix_secs).clamp(1, MAX_RESET_PAUSE_SECS)
+            } else {
+                let idx = (self.rate_limit_streak as usize).min(RATE_LIMIT_BACKOFF_SECS.len() - 1);
+                RATE_LIMIT_BACKOFF_SECS[idx]
+            }
+        } else {
+            let idx = (self.rate_limit_streak as usize).min(RATE_LIMIT_BACKOFF_SECS.len() - 1);
+            RATE_LIMIT_BACKOFF_SECS[idx]
+        };
+        self.rate_limit_streak = self.rate_limit_streak.saturating_add(1);
+        let until = now + Duration::from_secs(pause_secs);
+        self.rate_limited_until = Some(match self.rate_limited_until {
+            Some(existing) if existing > until => existing,
+            _ => until,
+        });
+        true
+    }
+}
+
+struct CiPoller {
+    client: Box<dyn GitHubClient>,
+    clock: Arc<dyn Clock>,
+    background: bool,
+    state: Mutex<CiState>,
+}
+
+struct ListedCheck {
+    index: usize,
+    slot: CheckSlot,
+    rate_limited: bool,
+}
+
+impl CiPoller {
+    fn new(client: Box<dyn GitHubClient>, clock: Arc<dyn Clock>, background: bool) -> Self {
+        Self {
+            client,
+            clock,
+            background,
+            state: Mutex::new(CiState::default()),
+        }
+    }
+
+    fn select_and_build(
+        self: &Arc<Self>,
+        mentions: Vec<Mention>,
+        newest_prompt: Option<usize>,
+        newest_record_ms: u64,
+    ) -> Vec<TranscriptCiCheck> {
+        if mentions.is_empty() {
+            return Vec::new();
+        }
+        let mut candidates = mentions;
+        candidates.sort_by_key(|m| {
+            (
+                std::cmp::Reverse(m.updated_ms),
+                std::cmp::Reverse(m.position),
+            )
+        });
+
+        let in_newest_turn = |m: &Mention| newest_prompt.is_none_or(|prompt| m.position > prompt);
+        let recent =
+            |m: &Mention| newest_record_ms.saturating_sub(m.updated_ms) < UNFINISHED_LISTED_FOR_MS;
+        let keep = |m: &Mention, held: Held| match held {
+            _ if in_newest_turn(m) => true,
+            Held::Finished => false,
+            Held::Current => true,
+            Held::Unknown => recent(m),
+        };
+
+        self.list(&candidates, &keep, false);
+        self.refresh();
+        let listed = self.list(&candidates, &keep, true);
+        self.refresh();
+
+        let now = self.clock.now();
+        let mut selected: Vec<(&Mention, ListedCheck)> = Vec::with_capacity(listed.len());
+        for item in listed {
+            selected.push((&candidates[item.index], item));
+        }
+
+        // Final dedup pass in case a standalone WorkflowRun's metadata just arrived
+        // and revealed it belongs to an already-listed PR on this page.
+        let mut listed_prs: HashSet<(String, u64)> = HashSet::new();
+        let mut listed_shas: HashSet<(String, String)> = HashSet::new();
+        for (mention, item) in &selected {
+            if let CheckKey::PullRequest { repo, number } = &mention.key {
+                listed_prs.insert((repo.clone(), *number));
+                if let Some(sha) = item.slot.pr_head_sha() {
+                    listed_shas.insert((repo.clone(), sha.to_owned()));
+                }
+            }
+        }
+
+        selected
+            .into_iter()
+            .filter(|(mention, item)| {
+                !item
+                    .slot
+                    .run_duplicates_pr(mention.key.repo(), &listed_prs, &listed_shas)
+            })
+            .map(|(mention, item)| {
+                item.slot
+                    .to_wire(&mention.key, mention, now, item.rate_limited)
+            })
+            .collect()
+    }
+
+    fn list(
+        &self,
+        candidates: &[Mention],
+        keep: &impl Fn(&Mention, Held) -> bool,
+        snapshot: bool,
+    ) -> Vec<ListedCheck> {
+        let now = self.clock.now();
+        let mut state = lock(&self.state);
+        let rate_limited = state.is_rate_limited(now);
+
+        // First collect PRs that will be kept so any known-duplicate workflow
+        // runs can be skipped without consuming a `MAX_CI_CHECKS` slot.
+        let mut kept_prs: HashSet<(String, u64)> = HashSet::new();
+        let mut kept_shas: HashSet<(String, String)> = HashSet::new();
+        for mention in candidates {
+            if let CheckKey::PullRequest { repo, number } = &mention.key {
+                let held = state.held_for(mention, now);
+                if keep(mention, held) {
+                    kept_prs.insert((repo.clone(), *number));
+                    if let Some(sha) = state
+                        .slots
+                        .get(&mention.key)
+                        .and_then(CheckSlot::pr_head_sha)
+                        .or(mention.head_sha.as_deref())
+                    {
+                        kept_shas.insert((repo.clone(), sha.to_owned()));
+                    }
+                }
+            }
+        }
+
+        let mut kept = 0usize;
+        let mut listed = Vec::new();
+        for (index, mention) in candidates.iter().enumerate() {
+            if kept == MAX_CI_CHECKS {
+                break;
+            }
+            if let Some(slot) = state.slots.get_mut(&mention.key) {
+                slot.used = now;
+                slot.note_mention(mention);
+                if slot.run_duplicates_pr(mention.key.repo(), &kept_prs, &kept_shas) {
+                    continue;
+                }
+            }
+            let held = state.held_for(mention, now);
+            if !keep(mention, held) {
+                continue;
+            }
+            kept += 1;
+            let slot = state
+                .slots
+                .entry(mention.key.clone())
+                .or_insert_with(|| CheckSlot::new(&mention.key, mention, now));
+            slot.used = now;
+            slot.wanted = now;
+            if snapshot {
+                listed.push(ListedCheck {
+                    index,
+                    slot: slot.clone(),
+                    rate_limited,
+                });
+            }
+        }
+        // Eviction runs only when a fetch settles so newly registered
+        // never-asked slots and in-flight slots are never dropped.
+        listed
+    }
+
+    fn refresh(self: &Arc<Self>) {
+        if !self.background {
+            self.drain(false);
+            return;
+        }
+        let start = {
+            let now = self.clock.now();
+            let mut state = lock(&self.state);
+            if state.is_rate_limited(now) || state.is_auth_disabled(now) {
+                return;
+            }
+            let due = state.slots.values().filter(|slot| slot.due(now)).count();
+            let start = due.min(MAX_FETCHES.saturating_sub(state.workers));
+            state.workers += start;
+            start
+        };
+        for _ in 0..start {
+            let this = Arc::clone(self);
+            if let Err(error) =
+                crate::thread_spawn::spawn_named("herdr-ci-checks", move || this.drain(true))
+            {
+                tracing::debug!(%error, "ci checks: could not start worker thread");
+                lock(&self.state).workers -= 1;
+            }
+        }
+    }
+
+    fn drain(&self, worker: bool) {
+        loop {
+            let next = {
+                let now = self.clock.now();
+                let mut state = lock(&self.state);
+                if state.is_rate_limited(now) || state.is_auth_disabled(now) {
+                    if worker {
+                        state.workers -= 1;
+                    }
+                    return;
+                }
+                let picked = state
+                    .slots
+                    .iter_mut()
+                    .filter(|(_, slot)| slot.due(now))
+                    .min_by_key(|(_, slot)| slot.attempted)
+                    .map(|(key, slot)| {
+                        slot.fetching = true;
+                        (key.clone(), slot.clone())
+                    });
+                if picked.is_none() && worker {
+                    state.workers -= 1;
+                }
+                picked
+            };
+            let Some((key, snapshot)) = next else {
+                return;
+            };
+            self.fetch(&key, snapshot);
+        }
+    }
+
+    fn fetch(&self, key: &CheckKey, mut snapshot: CheckSlot) {
+        let now = self.clock.now();
+        let now_unix_ms = self.clock.unix_ms();
+
+        match key {
+            CheckKey::PullRequest { repo, number } => {
+                self.fetch_pull_request(key, repo, *number, &mut snapshot, now, now_unix_ms);
+            }
+            CheckKey::WorkflowRun { repo, run_id } => {
+                self.fetch_workflow_run(key, repo, *run_id, &mut snapshot, now, now_unix_ms);
+            }
+        }
+
+        let settled_now = self.clock.now();
+        let mut state = lock(&self.state);
+        let mut record_finished: Option<(u64, bool)> = None;
+        if let Some(slot) = state.slots.get_mut(key) {
+            let mention_moved = slot.mention_generation != snapshot.mention_generation;
+            let live_hint_sha = match &slot.kind {
+                SlotKind::PullRequest { hint_sha, .. } => hint_sha.clone(),
+                SlotKind::WorkflowRun { .. } => None,
+            };
+            let snapshot_permanently_closed = snapshot.is_permanently_closed();
+            slot.kind = snapshot.kind;
+            if mention_moved {
+                if let SlotKind::PullRequest { hint_sha, .. } = &mut slot.kind {
+                    if live_hint_sha.is_some() {
+                        *hint_sha = live_hint_sha;
+                    }
+                }
+                if snapshot_permanently_closed {
+                    slot.finished = true;
+                    slot.force_meta_refresh = false;
+                } else {
+                    slot.finished = false;
+                    slot.force_meta_refresh = true;
+                }
+            } else {
+                slot.finished = snapshot.finished;
+                slot.force_meta_refresh = snapshot.force_meta_refresh;
+            }
+            slot.attempted = Some(settled_now);
+            slot.confirmed = snapshot.confirmed;
+            slot.fetched_ms = snapshot.fetched_ms;
+            slot.consecutive_errors = snapshot.consecutive_errors;
+            slot.fetching = false;
+            if slot.finished {
+                record_finished = Some((slot.latest_mention_ms, slot.is_permanently_closed()));
+            }
+        }
+        if let Some((mention_ms, permanent)) = record_finished {
+            state
+                .known_finished
+                .record(key.clone(), mention_ms, permanent);
+        }
+        evict_slots(&mut state.slots, CACHED_CHECKS);
+    }
+
+    fn fetch_pull_request(
+        &self,
+        _key: &CheckKey,
+        repo: &str,
+        number: u64,
+        slot: &mut CheckSlot,
+        now: Instant,
+        now_unix_ms: u64,
+    ) {
+        let SlotKind::PullRequest {
+            pr_meta,
+            checks_sha,
+            check_runs,
+            hint_sha,
+        } = &mut slot.kind
+        else {
+            return;
+        };
+
+        let need_pr_meta = pr_meta.data.is_none()
+            || slot.force_meta_refresh
+            || pr_meta
+                .fetched_at
+                .is_none_or(|at| now.duration_since(at) >= PR_META_REFRESH);
+
+        let mut any_error = false;
+        let mut confirmed_any = false;
+
+        if need_pr_meta {
+            let path = format!("/repos/{repo}/pulls/{number}");
+            match self.client.get(&path, pr_meta.etag.as_deref()) {
+                Ok(resp) => {
+                    let paused =
+                        lock(&self.state).record_rate_limit_headers(&resp, now, now_unix_ms);
+                    match resp.status {
+                        200 => {
+                            if let Some(meta) = parse_pr_meta(&resp.body) {
+                                if meta.head_sha.is_some() && meta.head_sha != *checks_sha {
+                                    // Commit SHA moved: drop old check-runs ETag.
+                                    check_runs.etag = None;
+                                }
+                                pr_meta.etag = resp.etag;
+                                pr_meta.data = Some(meta);
+                                pr_meta.fetched_at = Some(now);
+                                slot.force_meta_refresh = false;
+                                confirmed_any = true;
+                            } else {
+                                any_error = true;
+                            }
+                        }
+                        304 => {
+                            if resp.etag.is_some() {
+                                pr_meta.etag = resp.etag;
+                            }
+                            pr_meta.fetched_at = Some(now);
+                            slot.force_meta_refresh = false;
+                            confirmed_any = true;
+                        }
+                        404 => {
+                            slot.finished = true;
+                            slot.consecutive_errors = 0;
+                            return;
+                        }
+                        _ => {
+                            any_error = true;
+                        }
+                    }
+                    if paused || any_error {
+                        if confirmed_any && !any_error {
+                            slot.confirmed = Some(now);
+                            slot.fetched_ms = Some(now_unix_ms);
+                        }
+                        if paused
+                            && !any_error
+                            && pr_meta.data.as_ref().is_some_and(|m| m.closed_or_merged)
+                            && check_runs.data.is_some()
+                        {
+                            slot.finished = true;
+                        }
+                        slot.consecutive_errors = if any_error {
+                            slot.consecutive_errors.saturating_add(1)
+                        } else {
+                            0
+                        };
+                        return;
+                    }
+                }
+                Err(HttpError::NoAuth) => {
+                    lock(&self.state).auth_disabled_until = Some(now + TOKEN_TTL);
+                    return;
+                }
+                Err(HttpError::Transient(err)) => {
+                    tracing::debug!(error = %err, "ci checks: transient GitHub fetch error");
+                    slot.consecutive_errors = slot.consecutive_errors.saturating_add(1);
+                    return;
+                }
+            }
+        }
+
+        let head_sha = pr_meta
+            .data
+            .as_ref()
+            .and_then(|meta| meta.head_sha.clone())
+            .or_else(|| hint_sha.clone());
+
+        if let Some(sha) = head_sha {
+            let etag = (checks_sha.as_deref() == Some(sha.as_str()))
+                .then_some(check_runs.etag.as_deref())
+                .flatten();
+            let path = format!("/repos/{repo}/commits/{sha}/check-runs?per_page=100");
+            match self.client.get(&path, etag) {
+                Ok(resp) => {
+                    let _ = lock(&self.state).record_rate_limit_headers(&resp, now, now_unix_ms);
+                    match resp.status {
+                        200 => {
+                            if let Some(parsed) = parse_check_runs(&resp.body) {
+                                check_runs.etag = resp.etag;
+                                check_runs.data = Some(parsed);
+                                check_runs.fetched_at = Some(now);
+                                *checks_sha = Some(sha);
+                                confirmed_any = true;
+                            } else {
+                                any_error = true;
+                            }
+                        }
+                        304 => {
+                            if resp.etag.is_some() {
+                                check_runs.etag = resp.etag;
+                            }
+                            check_runs.fetched_at = Some(now);
+                            *checks_sha = Some(sha);
+                            confirmed_any = true;
+                        }
+                        404 => {
+                            any_error = true;
+                        }
+                        _ => {
+                            any_error = true;
+                        }
+                    }
+                }
+                Err(HttpError::NoAuth) => {
+                    lock(&self.state).auth_disabled_until = Some(now + TOKEN_TTL);
+                    return;
+                }
+                Err(HttpError::Transient(err)) => {
+                    tracing::debug!(error = %err, "ci checks: transient GitHub jobs/checks fetch error");
+                    any_error = true;
+                }
+            }
+        }
+
+        if confirmed_any && !any_error {
+            slot.confirmed = Some(now);
+            slot.fetched_ms = Some(now_unix_ms);
+            slot.consecutive_errors = 0;
+        } else if any_error {
+            slot.consecutive_errors = slot.consecutive_errors.saturating_add(1);
+        }
+
+        let pr_closed = pr_meta
+            .data
+            .as_ref()
+            .is_some_and(|meta| meta.closed_or_merged);
+        let checks_done = pr_meta.data.is_some()
+            && check_runs
+                .data
+                .as_ref()
+                .is_some_and(|runs| runs.all_completed);
+        slot.finished = !any_error && !slot.force_meta_refresh && (pr_closed || checks_done);
+    }
+
+    fn fetch_workflow_run(
+        &self,
+        _key: &CheckKey,
+        repo: &str,
+        run_id: u64,
+        slot: &mut CheckSlot,
+        now: Instant,
+        now_unix_ms: u64,
+    ) {
+        let SlotKind::WorkflowRun { run_meta, run_jobs } = &mut slot.kind else {
+            return;
+        };
+
+        let mut any_error = false;
+        let mut confirmed_any = false;
+
+        let meta_path = format!("/repos/{repo}/actions/runs/{run_id}");
+        match self.client.get(&meta_path, run_meta.etag.as_deref()) {
+            Ok(resp) => {
+                let paused = lock(&self.state).record_rate_limit_headers(&resp, now, now_unix_ms);
+                match resp.status {
+                    200 => {
+                        if let Some(meta) = parse_workflow_run(&resp.body) {
+                            run_meta.etag = resp.etag;
+                            run_meta.data = Some(meta);
+                            run_meta.fetched_at = Some(now);
+                            confirmed_any = true;
+                        } else {
+                            any_error = true;
+                        }
+                    }
+                    304 => {
+                        if resp.etag.is_some() {
+                            run_meta.etag = resp.etag;
+                        }
+                        run_meta.fetched_at = Some(now);
+                        confirmed_any = true;
+                    }
+                    404 => {
+                        slot.finished = true;
+                        slot.consecutive_errors = 0;
+                        return;
+                    }
+                    _ => {
+                        any_error = true;
+                    }
+                }
+                if paused || any_error {
+                    if confirmed_any && !any_error {
+                        slot.confirmed = Some(now);
+                        slot.fetched_ms = Some(now_unix_ms);
+                    }
+                    slot.consecutive_errors = if any_error {
+                        slot.consecutive_errors.saturating_add(1)
+                    } else {
+                        0
+                    };
+                    return;
+                }
+            }
+            Err(HttpError::NoAuth) => {
+                lock(&self.state).auth_disabled_until = Some(now + TOKEN_TTL);
+                return;
+            }
+            Err(HttpError::Transient(_)) => {
+                slot.consecutive_errors = slot.consecutive_errors.saturating_add(1);
+                return;
+            }
+        }
+
+        let fallback_status = run_meta
+            .data
+            .as_ref()
+            .map_or(TranscriptCiCheckStatus::Unknown, |meta| meta.status);
+        let jobs_path = format!("/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100");
+        match self.client.get(&jobs_path, run_jobs.etag.as_deref()) {
+            Ok(resp) => {
+                let _ = lock(&self.state).record_rate_limit_headers(&resp, now, now_unix_ms);
+                match resp.status {
+                    200 => {
+                        if let Some(jobs) = parse_workflow_jobs(&resp.body, fallback_status) {
+                            run_jobs.etag = resp.etag;
+                            run_jobs.data = Some(jobs);
+                            run_jobs.fetched_at = Some(now);
+                            confirmed_any = true;
+                        } else {
+                            any_error = true;
+                        }
+                    }
+                    304 => {
+                        if resp.etag.is_some() {
+                            run_jobs.etag = resp.etag;
+                        }
+                        run_jobs.fetched_at = Some(now);
+                        confirmed_any = true;
+                    }
+                    404 => {
+                        any_error = true;
+                    }
+                    _ => {
+                        any_error = true;
+                    }
+                }
+            }
+            Err(HttpError::NoAuth) => {
+                lock(&self.state).auth_disabled_until = Some(now + TOKEN_TTL);
+                return;
+            }
+            Err(HttpError::Transient(_)) => {
+                any_error = true;
+            }
+        }
+
+        if confirmed_any && !any_error {
+            slot.confirmed = Some(now);
+            slot.fetched_ms = Some(now_unix_ms);
+            slot.consecutive_errors = 0;
+        } else if any_error {
+            slot.consecutive_errors = slot.consecutive_errors.saturating_add(1);
+        }
+
+        let meta_completed = run_meta.data.as_ref().is_some_and(|meta| meta.completed);
+        slot.finished = !any_error && meta_completed && run_jobs.data.is_some();
+    }
+}
+
+/// LRU eviction of settled slots only; never drops in-flight or never-asked slots.
+fn evict_slots(map: &mut HashMap<CheckKey, CheckSlot>, bound: usize) {
+    while map.len() > bound {
+        let Some(oldest) = map
+            .iter()
+            .filter_map(|(key, slot)| slot.evictable().map(|used| (used, key)))
+            .min_by_key(|(used, _)| *used)
+            .map(|(_, key)| key.clone())
+        else {
+            break;
+        };
+        map.remove(&oldest);
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+// ---------------------------------------------------------------------------
+// Transcript Discovery (Shell Tool Calls & Tool Outputs Only)
+// ---------------------------------------------------------------------------
+
+pub(super) fn is_shell_tool(name: &str) -> bool {
+    matches!(name, "bash" | "shell" | "run_command" | "exec_command")
+}
+
+fn is_valid_owner(owner: &str) -> bool {
+    !owner.is_empty()
+        && owner.len() <= 39
+        && owner.as_bytes()[0].is_ascii_alphanumeric()
+        && !owner.contains("..")
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn is_valid_repo_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 100
+        && name != "."
+        && name != ".."
+        && !name.contains("..")
+        && !name.ends_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn parse_repo_slug(slug: &str) -> Option<String> {
+    let trimmed = slug.trim();
+    let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let (owner, repo) = trimmed.split_once('/')?;
+    if repo.contains('/') {
+        return None;
+    }
+    if !is_valid_owner(owner) || !is_valid_repo_name(repo) {
+        return None;
+    }
+    Some(format!(
+        "{}/{}",
+        owner.to_ascii_lowercase(),
+        repo.to_ascii_lowercase()
+    ))
+}
+
+fn parse_positive_u64(raw: &str) -> Option<u64> {
+    if raw.is_empty() || raw.len() > 19 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u64>().ok().filter(|&n| n > 0)
+}
+
+fn is_valid_sha(sha: &str) -> bool {
+    (7..=40).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Replaces ANSI CSI / OSC control sequences with spaces so colored output and
+/// OSC-8 hyperlinks preserve clean URL boundaries.
+fn strip_ansi(text: &str) -> Cow<'_, str> {
+    if !text.as_bytes().contains(&0x1b) {
+        return Cow::Borrowed(text);
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                b'[' => {
+                    i += 1;
+                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                    out.push(' ');
+                }
+                b']' => {
+                    // OSC sequence (e.g. OSC 8 hyperlink: `]8;params;URL\x07`).
+                    i += 1;
+                    if bytes[i..].starts_with(b"8;") {
+                        i += 2;
+                        while i < bytes.len()
+                            && bytes[i] != b';'
+                            && bytes[i] != 0x07
+                            && bytes[i] != 0x1b
+                        {
+                            i += 1;
+                        }
+                        if i < bytes.len() && bytes[i] == b';' {
+                            i += 1;
+                        }
+                        out.push(' ');
+                        // Let the hyperlink URL bytes pass through until BEL or ST.
+                        while i < bytes.len() {
+                            if bytes[i] == 0x07 {
+                                i += 1;
+                                out.push(' ');
+                                break;
+                            }
+                            if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                                i += 2;
+                                out.push(' ');
+                                break;
+                            }
+                            if let Some(ch) = text[i..].chars().next() {
+                                out.push(ch);
+                                i += ch.len_utf8();
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    } else {
+                        while i < bytes.len() {
+                            if bytes[i] == 0x07 {
+                                i += 1;
+                                break;
+                            }
+                            if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                                i += 2;
+                                break;
+                            }
+                            i += 1;
+                        }
+                        out.push(' ');
+                    }
+                }
+                _ => {
+                    let step = text[i..].chars().next().map_or(1, char::len_utf8);
+                    i += step;
+                    out.push(' ');
+                }
+            }
+            continue;
+        }
+        if let Some(ch) = text[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            i += 1;
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Extracts GitHub PR and Actions run URLs from tool output (or command text).
+pub(super) fn extract_from_output(text: &str) -> Vec<MentionSeed> {
+    if !text.contains("github.com/") {
+        return Vec::new();
+    }
+    let clean = strip_ansi(text);
+    let mut seeds = Vec::new();
+    for prefix in ["https://github.com/", "http://github.com/"] {
+        let mut search_from = 0;
+        while let Some(rel) = clean[search_from..].find(prefix) {
+            let start = search_from + rel;
+            let after_prefix = start + prefix.len();
+            search_from = after_prefix;
+            if start > 0 {
+                let prev = clean[..start].chars().next_back().unwrap_or(' ');
+                if prev.is_ascii_alphanumeric() {
+                    continue;
+                }
+            }
+            let rest = &clean[after_prefix..];
+            let end = rest
+                .find(|ch: char| {
+                    ch.is_whitespace()
+                        || ch.is_control()
+                        || matches!(
+                            ch,
+                            '"' | '\''
+                                | '`'
+                                | ')'
+                                | ']'
+                                | '>'
+                                | '<'
+                                | ','
+                                | ';'
+                                | '?'
+                                | '#'
+                                | '|'
+                                | '\\'
+                        )
+                })
+                .unwrap_or(rest.len());
+            let path = rest[..end].trim_end_matches(['.', ':']);
+            if let Some(key) = parse_github_url_path(path) {
+                push_seed(
+                    &mut seeds,
+                    MentionSeed {
+                        key,
+                        head_sha: None,
+                    },
+                );
+            }
+        }
+    }
+    seeds
+}
+
+fn parse_github_url_path(path: &str) -> Option<CheckKey> {
+    let mut parts = path.split('/');
+    let owner = parts.next()?;
+    let repo_name = parts.next()?;
+    if !is_valid_owner(owner) || !is_valid_repo_name(repo_name) {
+        return None;
+    }
+    let repo = format!(
+        "{}/{}",
+        owner.to_ascii_lowercase(),
+        repo_name.to_ascii_lowercase()
+    );
+    match parts.next()? {
+        "pull" => {
+            let number = parse_positive_u64(parts.next()?)?;
+            Some(CheckKey::PullRequest { repo, number })
+        }
+        "actions" => {
+            if parts.next()? != "runs" {
+                return None;
+            }
+            let run_id = parse_positive_u64(parts.next()?)?;
+            Some(CheckKey::WorkflowRun { repo, run_id })
+        }
+        _ => None,
+    }
+}
+
+/// Extracts PR and workflow run mentions from a shell command string.
+pub(super) fn extract_from_command(command: &str) -> Vec<MentionSeed> {
+    let mut seeds = extract_from_output(command);
+    for segment in split_shell_segments(command) {
+        let words = tokenize_shell_words(segment);
+        let Some(cmd_idx) = first_command_word(&words) else {
+            continue;
+        };
+        let cmd = words[cmd_idx].as_str();
+        let bin = cmd.rsplit('/').next().unwrap_or(cmd);
+        let rest = &words[cmd_idx + 1..];
+        match bin {
+            "gh" => {
+                if let Some(seed) = parse_gh_invocation(rest) {
+                    push_seed(&mut seeds, seed);
+                }
+            }
+            "gitmoot" => {
+                if let Some(seed) = parse_gitmoot_invocation(rest) {
+                    push_seed(&mut seeds, seed);
+                }
+            }
+            _ => {}
+        }
+    }
+    seeds
+}
+
+fn push_seed(seeds: &mut Vec<MentionSeed>, seed: MentionSeed) {
+    if let Some(existing) = seeds.iter_mut().find(|existing| existing.key == seed.key) {
+        if seed.head_sha.is_some() {
+            existing.head_sha = seed.head_sha;
+        }
+    } else {
+        seeds.push(seed);
+    }
+}
+
+/// Splits a shell command into pipeline/list segments while respecting quotes.
+fn split_shell_segments(command: &str) -> Vec<&str> {
+    let bytes = command.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !in_single && b == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if !in_double && b == b'\'' {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if matches!(b, b';' | b'\n' | b'|') {
+                let seg = command[start..i].trim();
+                if !seg.is_empty() {
+                    segments.push(seg);
+                }
+                if b == b'|' && i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                start = i;
+                continue;
+            }
+            if b == b'&' && i + 1 < bytes.len() && bytes[i + 1] == b'&' {
+                let seg = command[start..i].trim();
+                if !seg.is_empty() {
+                    segments.push(seg);
+                }
+                i += 2;
+                start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if start < command.len() {
+        let seg = command[start..].trim();
+        if !seg.is_empty() {
+            segments.push(seg);
+        }
+    }
+    segments
+}
+
+fn tokenize_shell_words(segment: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = segment.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if !in_single && ch == '\\' {
+            if let Some(next) = chars.next() {
+                current.push(next);
+            }
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            continue;
+        }
+        if !in_single && !in_double && ch.is_whitespace() {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        current.push(ch);
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+fn first_command_word(words: &[String]) -> Option<usize> {
+    for (idx, word) in words.iter().enumerate() {
+        if word == "env" {
+            continue;
+        }
+        if let Some((name, _)) = word.split_once('=') {
+            if !name.is_empty()
+                && !name.starts_with('-')
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                continue;
+            }
+        }
+        return Some(idx);
+    }
+    None
+}
+
+fn is_shell_expansion(value: &str) -> bool {
+    value.contains('$') || value.contains('`')
+}
+
+fn parse_gh_invocation(args: &[String]) -> Option<MentionSeed> {
+    let group = args.first()?.as_str();
+    let subcmd = args.get(1)?.as_str();
+    match group {
+        "pr" if matches!(
+            subcmd,
+            "create" | "checks" | "view" | "merge" | "edit" | "ready" | "status"
+        ) =>
+        {
+            parse_gh_pr(&args[2..])
+        }
+        "run" if matches!(subcmd, "view" | "watch") => parse_gh_run(&args[2..]),
+        _ => None,
+    }
+}
+
+fn parse_gh_pr(args: &[String]) -> Option<MentionSeed> {
+    let mut repo: Option<String> = None;
+    let mut pr_number: Option<u64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some((flag, inline)) = arg.split_once('=') {
+            if matches!(flag, "-R" | "--repo") && !is_shell_expansion(inline) {
+                repo = parse_repo_slug(inline);
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(arg, "-R" | "--repo") {
+            if let Some(val) = args.get(i + 1) {
+                if !is_shell_expansion(val) {
+                    repo = parse_repo_slug(val);
+                }
+                i += 2;
+            } else {
+                break;
+            }
+            continue;
+        }
+        if matches!(
+            arg,
+            "-b" | "--body"
+                | "-F"
+                | "--body-file"
+                | "-t"
+                | "--title"
+                | "-B"
+                | "--base"
+                | "-H"
+                | "--head"
+                | "-a"
+                | "--assignee"
+                | "-l"
+                | "--label"
+                | "-m"
+                | "--milestone"
+                | "-p"
+                | "--project"
+                | "-r"
+                | "--reviewer"
+                | "-q"
+                | "--jq"
+                | "--json"
+                | "--template"
+                | "-i"
+                | "--interval"
+                | "--match-head-commit"
+                | "--author-email"
+                | "--subject"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if pr_number.is_none() && !is_shell_expansion(arg) {
+            let trimmed = arg.strip_prefix('#').unwrap_or(arg);
+            if let Some(num) = parse_positive_u64(trimmed) {
+                pr_number = Some(num);
+            }
+        }
+        i += 1;
+    }
+    Some(MentionSeed {
+        key: CheckKey::PullRequest {
+            repo: repo?,
+            number: pr_number?,
+        },
+        head_sha: None,
+    })
+}
+
+fn parse_gh_run(args: &[String]) -> Option<MentionSeed> {
+    let mut repo: Option<String> = None;
+    let mut run_id: Option<u64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some((flag, inline)) = arg.split_once('=') {
+            if matches!(flag, "-R" | "--repo") && !is_shell_expansion(inline) {
+                repo = parse_repo_slug(inline);
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(arg, "-R" | "--repo") {
+            if let Some(val) = args.get(i + 1) {
+                if !is_shell_expansion(val) {
+                    repo = parse_repo_slug(val);
+                }
+                i += 2;
+            } else {
+                break;
+            }
+            continue;
+        }
+        if matches!(
+            arg,
+            "-i" | "--interval"
+                | "-j"
+                | "--job"
+                | "-q"
+                | "--jq"
+                | "--json"
+                | "-t"
+                | "--template"
+                | "-a"
+                | "--attempt"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if run_id.is_none() && !is_shell_expansion(arg) {
+            if let Some(id) = parse_positive_u64(arg) {
+                run_id = Some(id);
+            }
+        }
+        i += 1;
+    }
+    Some(MentionSeed {
+        key: CheckKey::WorkflowRun {
+            repo: repo?,
+            run_id: run_id?,
+        },
+        head_sha: None,
+    })
+}
+
+fn parse_gitmoot_invocation(args: &[String]) -> Option<MentionSeed> {
+    if args.first()?.as_str() != "review" {
+        return None;
+    }
+    let subcmd = args.get(1)?.as_str();
+    if !matches!(subcmd, "request" | "level" | "status") {
+        return None;
+    }
+    let mut repo: Option<String> = None;
+    let mut pr_number: Option<u64> = None;
+    let mut head_sha: Option<String> = None;
+    let mut i = 2;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let (flag, value, step) = if let Some((f, v)) = arg.split_once('=') {
+            (f, Some(v), 1)
+        } else if matches!(arg, "--repo" | "--pr" | "--head-sha") {
+            (arg, args.get(i + 1).map(String::as_str), 2)
+        } else if matches!(
+            arg,
+            "--message" | "-m" | "--reviewer" | "--org-role" | "--model"
+        ) {
+            i += 2;
+            continue;
+        } else {
+            i += 1;
+            continue;
+        };
+        if let Some(val) = value {
+            if !val.is_empty() && !is_shell_expansion(val) {
+                match flag {
+                    "--repo" => repo = parse_repo_slug(val),
+                    "--pr" => pr_number = parse_positive_u64(val),
+                    "--head-sha" if is_valid_sha(val) => head_sha = Some(val.to_owned()),
+                    _ => {}
+                }
+            }
+        }
+        i += step;
+    }
+    Some(MentionSeed {
+        key: CheckKey::PullRequest {
+            repo: repo?,
+            number: pr_number?,
+        },
+        head_sha,
+    })
+}
+
+/// Deduplicates raw mentions by canonical key, keeping the latest mention time
+/// and position (and preserving any `head_sha` hint).
+pub(super) fn dedup_mentions(raw: Vec<Mention>) -> Vec<Mention> {
+    let mut map: HashMap<CheckKey, Mention> = HashMap::new();
+    for mention in raw {
+        match map.get_mut(&mention.key) {
+            Some(existing) => {
+                if (mention.updated_ms, mention.position)
+                    >= (existing.updated_ms, existing.position)
+                {
+                    let prev_sha = existing.head_sha.take();
+                    *existing = mention;
+                    if existing.head_sha.is_none() {
+                        existing.head_sha = prev_sha;
+                    }
+                } else if existing.head_sha.is_none() {
+                    existing.head_sha = mention.head_sha;
+                }
+            }
+            None => {
+                map.insert(mention.key.clone(), mention);
+            }
+        }
+    }
+    map.into_values().collect()
+}
+
+// ---------------------------------------------------------------------------
+// Integration with OMP (`View`) and AGY (`agy::read_page`)
+// ---------------------------------------------------------------------------
+
+/// Any record's clocks: its message's epoch ms, else its entry's ISO8601 stamp.
+#[derive(Deserialize)]
+struct CiStampLine {
+    #[serde(default)]
+    timestamp: Option<String>,
+    #[serde(default)]
+    message: Option<CiStampMessage>,
+}
+
+#[derive(Deserialize)]
+struct CiStampMessage {
+    #[serde(default)]
+    timestamp: Option<u64>,
+}
+
+impl View<'_> {
+    /// Owner-only CI checks referenced in shell tool calls/outputs on the
+    /// visible active branch.
+    pub(super) fn current_ci_checks(&self) -> Result<Vec<TranscriptCiCheck>, TranscriptError> {
+        self.ci_checks_with(&CI_POLLER)
+    }
+
+    fn ci_checks_with(
+        &self,
+        poller: &Arc<CiPoller>,
+    ) -> Result<Vec<TranscriptCiCheck>, TranscriptError> {
+        let (mentions, newest_prompt, newest_record_ms) = self.ci_mentions()?;
+        if mentions.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(poller.select_and_build(mentions, newest_prompt, newest_record_ms))
+    }
+
+    fn ci_mentions(&self) -> Result<(Vec<Mention>, Option<usize>, u64), TranscriptError> {
+        let mut raw = Vec::new();
+        let mut newest_prompt = None;
+        let mut max_mention_ms = 0u64;
+
+        for (position, &record) in self.branch.iter().enumerate() {
+            let meta = self.index.record(record);
+            if meta.kind == Kind::User {
+                newest_prompt = Some(position);
+                continue;
+            }
+            if !meta.has_ci_hint {
+                continue;
+            }
+            match meta.kind {
+                Kind::Assistant => {
+                    let Some(line) = self.parse::<AssistantLine>(record)? else {
+                        continue;
+                    };
+                    let ts_ms = normalize::ts_ms(line.message.timestamp, line.timestamp.as_deref());
+                    for part in &line.message.content {
+                        if part.kind != "toolCall" {
+                            continue;
+                        }
+                        if !part.name.as_deref().is_some_and(is_shell_tool) {
+                            continue;
+                        }
+                        let Some(command) = part.arguments.as_ref().and_then(|args| {
+                            args.get("command")
+                                .or_else(|| args.get("CommandLine"))
+                                .and_then(serde_json::Value::as_str)
+                        }) else {
+                            continue;
+                        };
+                        for seed in extract_from_command(command) {
+                            max_mention_ms = max_mention_ms.max(ts_ms);
+                            raw.push(Mention {
+                                key: seed.key,
+                                head_sha: seed.head_sha,
+                                updated_ms: ts_ms,
+                                position,
+                            });
+                        }
+                    }
+                }
+                Kind::ToolResult | Kind::ReviewResult => {
+                    let Some(line) = self.parse::<ResultLine>(record)? else {
+                        continue;
+                    };
+                    let ts_ms = normalize::ts_ms(line.message.timestamp, line.timestamp.as_deref());
+                    let text = normalize::content_text(&line.message.content);
+                    for seed in extract_from_output(&text) {
+                        max_mention_ms = max_mention_ms.max(ts_ms);
+                        raw.push(Mention {
+                            key: seed.key,
+                            head_sha: seed.head_sha,
+                            updated_ms: ts_ms,
+                            position,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if raw.is_empty() {
+            return Ok((Vec::new(), newest_prompt, 0));
+        }
+
+        // Conversation newest record timestamp (record clock, not wall clock).
+        let mut newest_record_ms = max_mention_ms;
+        for &record in self.branch.iter().rev() {
+            let ts = self.parse::<CiStampLine>(record)?.map(|line| {
+                normalize::ts_ms(
+                    line.message.and_then(|message| message.timestamp),
+                    line.timestamp.as_deref(),
+                )
+            });
+            if let Some(ms) = ts.filter(|&ms| ms > 0) {
+                newest_record_ms = newest_record_ms.max(ms);
+                break;
+            }
+        }
+
+        Ok((dedup_mentions(raw), newest_prompt, newest_record_ms))
+    }
+}
+
+/// Evaluates CI checks for an `agy` conversation's pre-extracted mentions.
+pub(super) fn current_agy_checks(
+    mentions: Vec<Mention>,
+    newest_prompt: Option<usize>,
+    newest_record_ms: u64,
+) -> Vec<TranscriptCiCheck> {
+    if mentions.is_empty() {
+        return Vec::new();
+    }
+    CI_POLLER.select_and_build(dedup_mentions(mentions), newest_prompt, newest_record_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    use serde_json::json;
+
+    use super::super::tests::{call, text, Fixture};
+    use super::super::with_index;
+    use super::*;
+
+    struct FakeClock {
+        base: Instant,
+        offset_ms: AtomicU64,
+        epoch_base_ms: u64,
+    }
+
+    impl FakeClock {
+        fn new(epoch_base_ms: u64) -> Arc<Self> {
+            Arc::new(Self {
+                base: Instant::now(),
+                offset_ms: AtomicU64::new(0),
+                epoch_base_ms,
+            })
+        }
+
+        fn advance(&self, duration: Duration) {
+            self.offset_ms
+                .fetch_add(duration.as_millis() as u64, Ordering::SeqCst);
+        }
+    }
+
+    impl Clock for FakeClock {
+        fn now(&self) -> Instant {
+            self.base + Duration::from_millis(self.offset_ms.load(Ordering::SeqCst))
+        }
+
+        fn unix_ms(&self) -> u64 {
+            self.epoch_base_ms + self.offset_ms.load(Ordering::SeqCst)
+        }
+    }
+
+    type Responder =
+        Box<dyn Fn(&str, Option<&str>, usize) -> Result<HttpResponse, HttpError> + Send + Sync>;
+    type RecordedPaths = Arc<Mutex<Vec<(String, Option<String>)>>>;
+    type MockHarness = (
+        Box<dyn GitHubClient>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        RecordedPaths,
+    );
+
+    struct MockGitHub {
+        responder: Responder,
+        calls: Arc<AtomicUsize>,
+        etags_sent: Arc<AtomicUsize>,
+        paths: RecordedPaths,
+    }
+
+    impl MockGitHub {
+        fn build(
+            responder: impl Fn(&str, Option<&str>, usize) -> Result<HttpResponse, HttpError>
+                + Send
+                + Sync
+                + 'static,
+        ) -> MockHarness {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let etags_sent = Arc::new(AtomicUsize::new(0));
+            let paths = Arc::new(Mutex::new(Vec::new()));
+            let client = Self {
+                responder: Box::new(responder),
+                calls: Arc::clone(&calls),
+                etags_sent: Arc::clone(&etags_sent),
+                paths: Arc::clone(&paths),
+            };
+            (Box::new(client), calls, etags_sent, paths)
+        }
+    }
+
+    impl GitHubClient for MockGitHub {
+        fn get(&self, path: &str, if_none_match: Option<&str>) -> Result<HttpResponse, HttpError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if if_none_match.is_some() {
+                self.etags_sent.fetch_add(1, Ordering::SeqCst);
+            }
+            lock(&self.paths).push((path.to_owned(), if_none_match.map(str::to_owned)));
+            (self.responder)(path, if_none_match, n)
+        }
+    }
+
+    fn ok_json(
+        etag: &str,
+        remaining: u32,
+        body: serde_json::Value,
+    ) -> Result<HttpResponse, HttpError> {
+        Ok(HttpResponse {
+            status: 200,
+            etag: Some(etag.to_owned()),
+            rate_limit_remaining: Some(remaining),
+            rate_limit_reset_secs: Some(2_000_000_000),
+            retry_after_secs: None,
+            body: body.to_string().into_bytes(),
+        })
+    }
+
+    fn not_modified(etag: &str, remaining: u32) -> Result<HttpResponse, HttpError> {
+        Ok(HttpResponse {
+            status: 304,
+            etag: Some(etag.to_owned()),
+            rate_limit_remaining: Some(remaining),
+            rate_limit_reset_secs: Some(2_000_000_000),
+            retry_after_secs: None,
+            body: Vec::new(),
+        })
+    }
+
+    fn bash_at(session: &mut Fixture, call_id: &str, command: &str, output: &str, ms: u64) {
+        session.push(json!({
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "content": [call(call_id, "bash", None, json!({"command": command}))],
+                "stopReason": "toolUse",
+                "timestamp": ms,
+                "completedAt": ms + 200,
+                "api": "x",
+                "provider": "x",
+                "model": "x",
+                "usage": {"input": 1, "output": 1}
+            }
+        }));
+        session.push(json!({
+            "type": "message",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": call_id,
+                "toolName": "bash",
+                "isError": false,
+                "content": [text(output)],
+                "timestamp": ms + 500
+            }
+        }));
+    }
+
+    fn pr_body(title: &str, state: &str, merged: bool, sha: &str) -> serde_json::Value {
+        json!({
+            "title": title,
+            "state": state,
+            "merged": merged,
+            "draft": false,
+            "html_url": "https://github.com/jerryfane/herdr/pull/1158",
+            "updated_at": "2026-12-08T05:00:00Z",
+            "head": { "sha": sha, "ref": "feat/ci-panel" }
+        })
+    }
+
+    #[test]
+    fn extracts_from_shell_commands_and_outputs_and_ignores_plain_prose() {
+        let mut session = Fixture::new("ci-extract");
+        let t0 = 1_765_000_000_000u64;
+        session.user("check https://github.com/ignore/user-prose/pull/999");
+        session.assistant(
+            vec![text(
+                "Look at https://github.com/ignore/assistant-prose/pull/888 and https://github.com/ignore/prose/actions/runs/77777",
+            )],
+            "stop",
+        );
+        bash_at(
+            &mut session,
+            "c1",
+            "gh pr create --title 'feat' --body 'x'",
+            "\x1b[32mhttps://github.com/jerryfane/herdr/pull/101\x1b[0m\n",
+            t0 + 1_000,
+        );
+        bash_at(
+            &mut session,
+            "c2",
+            "gh pr checks 102 -R jerryfane/herdr --interval 10",
+            "All checks were successful",
+            t0 + 2_000,
+        );
+        bash_at(
+            &mut session,
+            "c3",
+            "gh run view 47936685090 --repo=jerryfane/herdrup --job 999",
+            "in_progress",
+            t0 + 3_000,
+        );
+        bash_at(
+            &mut session,
+            "c4",
+            "gitmoot review request --repo jerryfane/herdr --pr 103 --head-sha deadbeef1234",
+            "run: rv-1 (queued)\n",
+            t0 + 4_000,
+        );
+        bash_at(
+            &mut session,
+            "c5",
+            "git push origin feat",
+            "remote: Create a pull request:\nremote:   https://github.com/jerryfane/herdr/pull/new/feat\nSee https://github.com/jerryfane/herdrup/actions/runs/987654321/job/111222\n",
+            t0 + 5_000,
+        );
+
+        let (mentions, _, _) = with_index(&session.path, |view| view.ci_mentions()).unwrap();
+        let mut ids: Vec<String> = mentions.iter().map(|m| m.key.id()).collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec![
+                "pr:jerryfane/herdr#101",
+                "pr:jerryfane/herdr#102",
+                "pr:jerryfane/herdr#103",
+                "run:jerryfane/herdrup/47936685090",
+                "run:jerryfane/herdrup/987654321",
+            ]
+        );
+        let pr103 = mentions
+            .iter()
+            .find(|m| m.key.id() == "pr:jerryfane/herdr#103")
+            .unwrap();
+        assert_eq!(pr103.head_sha.as_deref(), Some("deadbeef1234"));
+    }
+
+    #[test]
+    fn etag_304_preserves_cached_jobs_and_refreshes_confirmation_at_zero_quota() {
+        let clock = FakeClock::new(1_765_000_000_000);
+        let (client, calls, etags_sent, _) = MockGitHub::build(|path, inm, _| {
+            if path == "/repos/jerryfane/herdr/pulls/1158" {
+                if inm == Some("W/\"pr-1\"") {
+                    return not_modified("W/\"pr-1\"", 4900);
+                }
+                return ok_json(
+                    "W/\"pr-1\"",
+                    4900,
+                    pr_body("CI panel", "open", false, "aaaa1111"),
+                );
+            }
+            if path.starts_with("/repos/jerryfane/herdr/commits/aaaa1111/check-runs") {
+                if inm == Some("W/\"cr-1\"") {
+                    return not_modified("W/\"cr-1\"", 4900);
+                }
+                return ok_json(
+                    "W/\"cr-1\"",
+                    4900,
+                    json!({
+                        "check_runs": [
+                            {
+                                "name": "cargo-test",
+                                "status": "in_progress",
+                                "conclusion": null,
+                                "started_at": "2026-12-08T05:00:10Z",
+                                "html_url": "https://github.com/jerryfane/herdr/runs/1"
+                            },
+                            {
+                                "name": "clippy",
+                                "status": "completed",
+                                "conclusion": "success",
+                                "started_at": "2026-12-08T05:00:05Z",
+                                "completed_at": "2026-12-08T05:00:20Z"
+                            }
+                        ]
+                    }),
+                );
+            }
+            panic!("unexpected path: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        let mention = Mention {
+            key: CheckKey::PullRequest {
+                repo: "jerryfane/herdr".into(),
+                number: 1158,
+            },
+            head_sha: None,
+            updated_ms: 1_765_000_000_000,
+            position: 1,
+        };
+
+        // Initial fetch: pulls/1158 + commits/aaaa1111/check-runs (2 calls).
+        let first = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_000);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].status, TranscriptCiCheckStatus::Running);
+        assert_eq!(first[0].passed, 1);
+        assert_eq!(first[0].running, 1);
+        assert_eq!(first[0].jobs.len(), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(etags_sent.load(Ordering::SeqCst), 0);
+
+        // Advance 30s (> STATUS_REFRESH 25s, < PR_META_REFRESH 60s):
+        // ONLY check-runs is polled with If-None-Match (1 call, 304!).
+        clock.advance(Duration::from_secs(30));
+        let second = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_000);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(etags_sent.load(Ordering::SeqCst), 1);
+        assert_eq!(second[0].status, TranscriptCiCheckStatus::Running);
+        assert_eq!(second[0].jobs.len(), 2);
+
+        // Advance another 40s (total 70s from start, 40s since last 304) and again 40s
+        // (total 110s > STALE_ANSWER 90s from initial 200!): because 304 positively
+        // refreshed `confirmed`, status MUST stay Running (NOT degrade to Unknown).
+        clock.advance(Duration::from_secs(40));
+        let third = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_000);
+        assert_eq!(third[0].status, TranscriptCiCheckStatus::Running);
+        assert!(etags_sent.load(Ordering::SeqCst) >= 3);
+
+        clock.advance(Duration::from_secs(40));
+        let fourth = poller.select_and_build(vec![mention], Some(0), 1_765_000_000_000);
+        assert_eq!(fourth[0].status, TranscriptCiCheckStatus::Running);
+        assert_eq!(fourth[0].jobs.len(), 2);
+    }
+
+    #[test]
+    fn rate_limit_floor_and_429_pause_fetches_and_serve_cached_data() {
+        let clock = FakeClock::new(1_765_000_000_000);
+        let reset_secs = 1_765_000_000 + 180; // 3 min from start
+        let (client, calls, _, _) = MockGitHub::build(move |path, _, call_num| {
+            if path == "/repos/o/r/pulls/1" {
+                return Ok(HttpResponse {
+                    status: 200,
+                    etag: Some("\"e1\"".into()),
+                    // Below RATE_LIMIT_RESERVE (500): triggers immediate pause!
+                    rate_limit_remaining: Some(420),
+                    rate_limit_reset_secs: Some(reset_secs),
+                    retry_after_secs: None,
+                    body: pr_body("Low quota", "open", false, "bbbb2222")
+                        .to_string()
+                        .into_bytes(),
+                });
+            }
+            if call_num > 1 {
+                return Ok(HttpResponse {
+                    status: 429,
+                    etag: None,
+                    rate_limit_remaining: Some(0),
+                    rate_limit_reset_secs: Some(reset_secs + 60),
+                    retry_after_secs: Some(60),
+                    body: b"{}".to_vec(),
+                });
+            }
+            panic!("unexpected path {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        let mention = Mention {
+            key: CheckKey::PullRequest {
+                repo: "o/r".into(),
+                number: 1,
+            },
+            head_sha: None,
+            updated_ms: 1_765_000_000_000,
+            position: 1,
+        };
+
+        let first = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_000);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].rate_limited);
+        assert_eq!(first[0].title.as_deref(), Some("Low quota"));
+        // Paused right after pulls/1 returned remaining=420 -> did NOT even call check-runs!
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Even after 60s (< 180s reset), still paused: zero additional calls.
+        clock.advance(Duration::from_secs(60));
+        let second = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_000);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(second[0].rate_limited);
+
+        // After 185s (> 180s reset), pause expires and next request fires (hits 429 -> re-pauses).
+        clock.advance(Duration::from_secs(125));
+        let third = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_000);
+        assert!(calls.load(Ordering::SeqCst) >= 2);
+        assert!(third[0].rate_limited);
+        let calls_after_429 = calls.load(Ordering::SeqCst);
+
+        // 30s later (< 60s Retry-After): still paused with cached title preserved.
+        clock.advance(Duration::from_secs(30));
+        let fourth = poller.select_and_build(vec![mention], Some(0), 1_765_000_000_000);
+        assert_eq!(calls.load(Ordering::SeqCst), calls_after_429);
+        assert_eq!(fourth[0].title.as_deref(), Some("Low quota"));
+        assert!(fourth[0].rate_limited);
+    }
+
+    #[test]
+    fn pr_head_sha_advance_switches_check_runs_to_new_commit() {
+        let clock = FakeClock::new(1_765_000_000_000);
+        let pr_call = Arc::new(AtomicUsize::new(0));
+        let pr_call_c = Arc::clone(&pr_call);
+        let (client, _, _, paths) = MockGitHub::build(move |path, _, _| {
+            if path == "/repos/o/r/pulls/5" {
+                let n = pr_call_c.fetch_add(1, Ordering::SeqCst);
+                let sha = if n == 0 { "1111111a" } else { "2222222b" };
+                let etag = if n == 0 { "\"p1\"" } else { "\"p2\"" };
+                return ok_json(etag, 4800, pr_body("Head moves", "open", false, sha));
+            }
+            if path.starts_with("/repos/o/r/commits/1111111a/check-runs") {
+                return ok_json(
+                    "\"c1\"",
+                    4800,
+                    json!({"check_runs": [{"name": "build", "status": "in_progress"}]}),
+                );
+            }
+            if path.starts_with("/repos/o/r/commits/2222222b/check-runs") {
+                return ok_json(
+                    "\"c2\"",
+                    4800,
+                    json!({"check_runs": [{"name": "build", "status": "completed", "conclusion": "success"}]}),
+                );
+            }
+            panic!("unexpected path: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        let mention = Mention {
+            key: CheckKey::PullRequest {
+                repo: "o/r".into(),
+                number: 5,
+            },
+            head_sha: None,
+            updated_ms: 1_765_000_000_000,
+            position: 1,
+        };
+
+        let first = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_000);
+        assert_eq!(first[0].head_sha.as_deref(), Some("1111111a"));
+        assert_eq!(first[0].status, TranscriptCiCheckStatus::Running);
+
+        // Advance past PR_META_REFRESH (60s): pulls/5 returns new SHA -> fetches new check-runs without stale ETag!
+        clock.advance(Duration::from_secs(65));
+        let second = poller.select_and_build(vec![mention], Some(0), 1_765_000_000_000);
+        assert_eq!(second[0].head_sha.as_deref(), Some("2222222b"));
+        assert_eq!(second[0].status, TranscriptCiCheckStatus::Passed);
+        let recorded = lock(&paths);
+        assert!(recorded
+            .iter()
+            .any(|(p, inm)| p.contains("/commits/2222222b/check-runs") && inm.is_none()));
+    }
+
+    #[test]
+    fn terminal_stop_halts_polling_once_pr_merges_or_all_checks_complete() {
+        let clock = FakeClock::new(1_765_000_000_000);
+        let (client, calls, _, _) = MockGitHub::build(|path, _, _| {
+            if path == "/repos/o/r/pulls/10" {
+                return ok_json(
+                    "\"m\"",
+                    4900,
+                    pr_body("Merged PR", "closed", true, "cccc3333"),
+                );
+            }
+            if path == "/repos/o/r/pulls/11" {
+                return ok_json("\"o\"", 4900, pr_body("Done PR", "open", false, "dddd4444"));
+            }
+            if path.starts_with("/repos/o/r/commits/cccc3333/check-runs")
+                || path.starts_with("/repos/o/r/commits/dddd4444/check-runs")
+            {
+                return ok_json(
+                    "\"ok\"",
+                    4900,
+                    json!({"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}),
+                );
+            }
+            panic!("unexpected path: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        let mentions = vec![
+            Mention {
+                key: CheckKey::PullRequest {
+                    repo: "o/r".into(),
+                    number: 10,
+                },
+                head_sha: None,
+                updated_ms: 1_765_000_000_000,
+                position: 1,
+            },
+            Mention {
+                key: CheckKey::PullRequest {
+                    repo: "o/r".into(),
+                    number: 11,
+                },
+                head_sha: None,
+                updated_ms: 1_765_000_001_000,
+                position: 2,
+            },
+        ];
+
+        let first = poller.select_and_build(mentions.clone(), Some(0), 1_765_000_001_000);
+        assert_eq!(first.len(), 2);
+        let initial_calls = calls.load(Ordering::SeqCst);
+        assert_eq!(initial_calls, 4);
+
+        // Even 10 minutes later, zero new GitHub calls are made!
+        clock.advance(Duration::from_secs(600));
+        let second = poller.select_and_build(mentions, Some(0), 1_765_000_001_000);
+        assert_eq!(second.len(), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), initial_calls);
+    }
+
+    #[test]
+    fn workflow_run_extracts_active_and_failed_steps_and_dedups_against_listed_pr() {
+        let clock = FakeClock::new(1_765_000_000_000);
+        let (client, _, _, _) = MockGitHub::build(|path, _, _| {
+            if path == "/repos/o/r/pulls/50" {
+                return ok_json("\"pr\"", 4900, pr_body("PR 50", "open", false, "eeee5555"));
+            }
+            if path.starts_with("/repos/o/r/commits/eeee5555/check-runs") {
+                return ok_json(
+                    "\"cr\"",
+                    4900,
+                    json!({"check_runs": [{"name": "test", "status": "completed", "conclusion": "success"}]}),
+                );
+            }
+            // Duplicate run triggered by PR 50.
+            if path == "/repos/o/r/actions/runs/1001" {
+                return ok_json(
+                    "\"r1\"",
+                    4900,
+                    json!({
+                        "name": "CI",
+                        "display_title": "PR 50 CI",
+                        "head_branch": "feat",
+                        "head_sha": "eeee5555",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "event": "pull_request",
+                        "pull_requests": [{"number": 50}]
+                    }),
+                );
+            }
+            if path == "/repos/o/r/actions/runs/1001/jobs?per_page=100" {
+                return ok_json("\"j1\"", 4900, json!({"jobs": []}));
+            }
+            // Standalone TestFlight workflow run (non-PR).
+            if path == "/repos/o/r/actions/runs/2002" {
+                return ok_json(
+                    "\"r2\"",
+                    4900,
+                    json!({
+                        "name": "TestFlight",
+                        "display_title": "Release v1.3.38",
+                        "head_branch": "v1.3.38",
+                        "head_sha": "ffff6666",
+                        "status": "in_progress",
+                        "conclusion": null,
+                        "event": "workflow_dispatch",
+                        "pull_requests": []
+                    }),
+                );
+            }
+            if path == "/repos/o/r/actions/runs/2002/jobs?per_page=100" {
+                return ok_json(
+                    "\"j2\"",
+                    4900,
+                    json!({
+                        "jobs": [
+                            {
+                                "name": "ios-release",
+                                "status": "in_progress",
+                                "steps": [
+                                    {"name": "Checkout", "status": "completed", "conclusion": "success"},
+                                    {"name": "Archive", "status": "in_progress", "conclusion": null}
+                                ]
+                            },
+                            {
+                                "name": "lint",
+                                "status": "completed",
+                                "conclusion": "failure",
+                                "steps": [
+                                    {"name": "Run swiftlint", "status": "completed", "conclusion": "failure"}
+                                ]
+                            }
+                        ]
+                    }),
+                );
+            }
+            panic!("unexpected path: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock, false));
+        let mentions = vec![
+            Mention {
+                key: CheckKey::PullRequest {
+                    repo: "o/r".into(),
+                    number: 50,
+                },
+                head_sha: None,
+                updated_ms: 1_765_000_001_000,
+                position: 1,
+            },
+            Mention {
+                key: CheckKey::WorkflowRun {
+                    repo: "o/r".into(),
+                    run_id: 1001,
+                },
+                head_sha: None,
+                updated_ms: 1_765_000_002_000,
+                position: 2,
+            },
+            Mention {
+                key: CheckKey::WorkflowRun {
+                    repo: "o/r".into(),
+                    run_id: 2002,
+                },
+                head_sha: None,
+                updated_ms: 1_765_000_003_000,
+                position: 3,
+            },
+        ];
+
+        let cards = poller.select_and_build(mentions, Some(0), 1_765_000_003_000);
+        let ids: Vec<&str> = cards.iter().map(|c| c.id.as_str()).collect();
+        // Duplicate PR run 1001 is omitted; PR 50 and standalone run 2002 remain!
+        assert_eq!(ids, vec!["run:o/r/2002", "pr:o/r#50"]);
+        let tf = &cards[0];
+        assert_eq!(tf.status, TranscriptCiCheckStatus::Failed);
+        // Sorted failed first, then running.
+        assert_eq!(tf.jobs[0].name, "lint");
+        assert_eq!(tf.jobs[0].detail.as_deref(), Some("Run swiftlint"));
+        assert_eq!(tf.jobs[1].name, "ios-release");
+        assert_eq!(tf.jobs[1].detail.as_deref(), Some("Archive"));
+    }
+
+    #[test]
+    fn cache_eviction_thrash_never_resurrects_old_evicted_prs_as_pending() {
+        let clock = FakeClock::new(1_765_000_000_000);
+        let (client, calls, _, _) = MockGitHub::build(|path, _, _| {
+            if path.contains("/pulls/") {
+                return ok_json("\"p\"", 4900, pr_body("Old PR", "closed", true, "aaaa1111"));
+            }
+            if path.contains("/check-runs") {
+                return ok_json(
+                    "\"c\"",
+                    4900,
+                    json!({"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}),
+                );
+            }
+            panic!("unexpected path: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+
+        // Fill cache beyond CACHED_CHECKS (64) with 75 PRs spread over 75 hours
+        // in earlier turns, plus 1 brand-new turn at hour 100.
+        let hour = 60 * 60 * 1000u64;
+        let t0 = 1_700_000_000_000u64;
+        let mut mentions = Vec::new();
+        for i in 1..=75u64 {
+            let m = Mention {
+                key: CheckKey::PullRequest {
+                    repo: "o/r".into(),
+                    number: i,
+                },
+                head_sha: None,
+                updated_ms: t0 + i * hour,
+                position: i as usize,
+            };
+            // Poll each as it arrives so it enters and settles in cache,
+            // eventually evicting the oldest ones once len > 64.
+            let _ = poller.select_and_build(vec![m.clone()], Some(0), m.updated_ms);
+            mentions.push(m);
+            clock.advance(Duration::from_millis(10));
+        }
+
+        // Confirm oldest PR #1 was evicted from the 64-slot cache.
+        assert!(
+            !lock(&poller.state)
+                .slots
+                .contains_key(&CheckKey::PullRequest {
+                    repo: "o/r".into(),
+                    number: 1,
+                }),
+            "oldest PR should have been evicted once cache exceeded CACHED_CHECKS"
+        );
+
+        let calls_before = calls.load(Ordering::SeqCst);
+        // Conversation advances to turn at position 200, timestamp t0 + 120h
+        // (45+ hours newer than even PR #75, and 119h newer than evicted PR #1).
+        let newest_record_ms = t0 + 120 * hour;
+        let cards = poller.select_and_build(mentions, Some(200), newest_record_ms);
+        assert!(
+            cards.is_empty(),
+            "evicted >24h old PRs must NOT resurrect as pending; got {cards:?}"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            calls_before,
+            "zero GitHub calls should fire for >24h old evicted PRs"
+        );
+    }
+
+    #[test]
+    fn stale_unfinished_answer_degrades_to_unknown_rather_than_claiming_running() {
+        let clock = FakeClock::new(1_765_000_000_000);
+        let fail_after_first = Arc::new(AtomicUsize::new(0));
+        let flag = Arc::clone(&fail_after_first);
+        let (client, _, _, _) = MockGitHub::build(move |path, _, _| {
+            if flag.load(Ordering::SeqCst) > 0 {
+                return Err(HttpError::Transient("upstream 502".into()));
+            }
+            if path == "/repos/o/r/pulls/7" {
+                return ok_json("\"p\"", 4900, pr_body("PR 7", "open", false, "abcd1234"));
+            }
+            if path.starts_with("/repos/o/r/commits/abcd1234/check-runs") {
+                return ok_json(
+                    "\"c\"",
+                    4900,
+                    json!({"check_runs": [{"name": "ci", "status": "in_progress"}]}),
+                );
+            }
+            panic!("unexpected path: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        let mention = Mention {
+            key: CheckKey::PullRequest {
+                repo: "o/r".into(),
+                number: 7,
+            },
+            head_sha: None,
+            updated_ms: 1_765_000_000_000,
+            position: 1,
+        };
+
+        let first = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_000);
+        assert_eq!(first[0].status, TranscriptCiCheckStatus::Running);
+
+        // GitHub starts failing and STALE_ANSWER (90s) elapses.
+        fail_after_first.store(1, Ordering::SeqCst);
+        clock.advance(STALE_ANSWER + Duration::from_secs(5));
+        let stale = poller.select_and_build(vec![mention], Some(0), 1_765_000_000_000);
+        assert_eq!(stale[0].status, TranscriptCiCheckStatus::Unknown);
+        assert_eq!(stale[0].title.as_deref(), Some("PR 7"));
+    }
+
+    #[test]
+    fn confirmed_running_item_older_than_24h_stays_listed_until_it_finishes() {
+        let clock = FakeClock::new(1_765_000_000_000);
+        let (client, _, _, _) = MockGitHub::build(|path, inm, _| {
+            if path == "/repos/o/r/pulls/88" {
+                if inm.is_some() {
+                    return not_modified("\"p\"", 4900);
+                }
+                return ok_json(
+                    "\"p\"",
+                    4900,
+                    pr_body("Long build", "open", false, "beef1234"),
+                );
+            }
+            if path.starts_with("/repos/o/r/commits/beef1234/check-runs") {
+                if inm.is_some() {
+                    return not_modified("\"c\"", 4900);
+                }
+                return ok_json(
+                    "\"c\"",
+                    4900,
+                    json!({"check_runs": [{"name": "long-job", "status": "in_progress"}]}),
+                );
+            }
+            panic!("unexpected path: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        let hour = 60 * 60 * 1000u64;
+        let t0 = 1_700_000_000_000u64;
+        let mention = Mention {
+            key: CheckKey::PullRequest {
+                repo: "o/r".into(),
+                number: 88,
+            },
+            head_sha: None,
+            updated_ms: t0,
+            position: 1,
+        };
+
+        // Confirmed active on initial poll.
+        let first = poller.select_and_build(vec![mention.clone()], Some(0), t0);
+        assert_eq!(first[0].status, TranscriptCiCheckStatus::Running);
+
+        // Even when the conversation has moved to an earlier turn >30h later in
+        // record time, the positively confirmed active PR stays listed!
+        clock.advance(Duration::from_secs(30));
+        let later = poller.select_and_build(vec![mention], Some(10), t0 + 30 * hour);
+        assert_eq!(later.len(), 1);
+        assert_eq!(later[0].id, "pr:o/r#88");
+        assert_eq!(later[0].status, TranscriptCiCheckStatus::Running);
+    }
+
+    #[test]
+    fn eviction_never_drops_in_flight_or_never_asked_slots() {
+        let now = Instant::now();
+        let mut slots = HashMap::new();
+        for i in 1..=64u64 {
+            let key = CheckKey::PullRequest {
+                repo: "o/r".into(),
+                number: i,
+            };
+            let mention = Mention {
+                key: key.clone(),
+                head_sha: None,
+                updated_ms: i,
+                position: i as usize,
+            };
+            let mut slot = CheckSlot::new(&key, &mention, now + Duration::from_secs(i));
+            slot.attempted = Some(now + Duration::from_secs(i));
+            slots.insert(key, slot);
+        }
+        // Add an in-flight slot (oldest `used`) and a never-asked slot (second oldest `used`).
+        let inflight_key = CheckKey::PullRequest {
+            repo: "o/r".into(),
+            number: 901,
+        };
+        let mut inflight = CheckSlot::new(
+            &inflight_key,
+            &Mention {
+                key: inflight_key.clone(),
+                head_sha: None,
+                updated_ms: 1,
+                position: 1,
+            },
+            now,
+        );
+        inflight.fetching = true;
+        inflight.attempted = Some(now);
+        slots.insert(inflight_key.clone(), inflight);
+
+        let never_asked_key = CheckKey::PullRequest {
+            repo: "o/r".into(),
+            number: 902,
+        };
+        let never_asked = CheckSlot::new(
+            &never_asked_key,
+            &Mention {
+                key: never_asked_key.clone(),
+                head_sha: None,
+                updated_ms: 2,
+                position: 2,
+            },
+            now,
+        );
+        slots.insert(never_asked_key.clone(), never_asked);
+
+        evict_slots(&mut slots, CACHED_CHECKS);
+        assert_eq!(slots.len(), CACHED_CHECKS);
+        assert!(
+            slots.contains_key(&inflight_key),
+            "in-flight slot must stay"
+        );
+        assert!(
+            slots.contains_key(&never_asked_key),
+            "never-asked slot must stay"
+        );
+        // The two oldest settled slots (#1 and #2) were evicted instead.
+        assert!(!slots.contains_key(&CheckKey::PullRequest {
+            repo: "o/r".into(),
+            number: 1
+        }));
+        assert!(!slots.contains_key(&CheckKey::PullRequest {
+            repo: "o/r".into(),
+            number: 2
+        }));
+    }
+
+    #[test]
+    fn http_response_parser_handles_100_continue_mixed_case_and_304() {
+        let raw = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/2 200 \r\nETag: W/\"abc\"\r\nX-RateLimit-Remaining: 4512\r\nX-RateLimit-Reset: 1800000000\r\n\r\n{\"ok\":true}";
+        let parsed = parse_http_response(raw).unwrap();
+        assert_eq!(parsed.status, 200);
+        assert_eq!(parsed.etag.as_deref(), Some("W/\"abc\""));
+        assert_eq!(parsed.rate_limit_remaining, Some(4512));
+        assert_eq!(parsed.rate_limit_reset_secs, Some(1_800_000_000));
+        assert_eq!(parsed.body, b"{\"ok\":true}");
+
+        let raw_304 = b"HTTP/2 304\r\netag: \"xyz\"\r\nx-ratelimit-remaining: 4512\r\nretry-after: 30\r\n\r\n";
+        let parsed_304 = parse_http_response(raw_304).unwrap();
+        assert_eq!(parsed_304.status, 304);
+        assert_eq!(parsed_304.etag.as_deref(), Some("\"xyz\""));
+        assert_eq!(parsed_304.retry_after_secs, Some(30));
+        assert!(parsed_304.body.is_empty());
+
+        let cfg = build_curl_config("ghp_tok", parsed.etag.as_deref());
+        assert!(cfg.contains("header = \"Authorization: Bearer ghp_tok\"\n"));
+        assert!(cfg.contains("header = \"If-None-Match: W/\\\"abc\\\"\"\n"));
+        let bad_cfg = build_curl_config("ghp_tok", Some("\"bad\nheader\""));
+        assert!(!bad_cfg.contains("If-None-Match"));
+    }
+
+    #[test]
+    fn guest_page_request_never_populates_ci_checks() {
+        let mut session = Fixture::new("ci-guest-gate");
+        let t0 = 1_765_000_000_000u64;
+        session.user("open pr");
+        bash_at(
+            &mut session,
+            "c1",
+            "gh pr create --title 'secret'",
+            "https://github.com/private/repo/pull/99\n",
+            t0 + 1_000,
+        );
+        let page = super::super::read_page(
+            &session.path,
+            &super::super::PageRequest {
+                guest: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(page.ci_checks.is_empty());
+    }
+
+    #[test]
+    fn later_user_turn_with_message_timestamp_ages_old_unanswered_pr() {
+        let mut session = Fixture::new("ci-user-turn-ages");
+        let hour = 60 * 60 * 1000u64;
+        let t0 = 1_765_000_000_000u64;
+        session.user("friday");
+        bash_at(
+            &mut session,
+            "c1",
+            "gh pr create --title 'friday'",
+            "https://github.com/o/r/pull/77\n",
+            t0,
+        );
+        // Monday user turn stamped only via `message.timestamp` (no entry ISO8601).
+        session.push(json!({
+            "type": "message",
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": "monday"}],
+                "attribution": "user",
+                "timestamp": t0 + 72 * hour,
+            }
+        }));
+        let clock = FakeClock::new(t0 + 72 * hour);
+        let (client, calls, _, _) = MockGitHub::build(|path, _, _| {
+            panic!("should not poll >24h old unanswered PR: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock, false));
+        let cards = with_index(&session.path, |view| view.ci_checks_with(&poller)).unwrap();
+        assert!(
+            cards.is_empty(),
+            "expected aged-out PR to drop, got {cards:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn concurrent_newer_mention_during_inflight_fetch_is_not_clobbered() {
+        let clock = FakeClock::new(1_765_000_000_000);
+        let key = CheckKey::PullRequest {
+            repo: "o/r".into(),
+            number: 42,
+        };
+        let (client, _, _, _) = MockGitHub::build(|path, _, _| {
+            if path == "/repos/o/r/pulls/42" {
+                return ok_json("\"p1\"", 4900, pr_body("PR 42", "open", false, "1111aaaa"));
+            }
+            if path.starts_with("/repos/o/r/commits/1111aaaa/check-runs") {
+                return ok_json(
+                    "\"c1\"",
+                    4900,
+                    json!({"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}),
+                );
+            }
+            panic!("unexpected path: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        let old_mention = Mention {
+            key: key.clone(),
+            head_sha: Some("1111aaaa".into()),
+            updated_ms: 1_765_000_000_000,
+            position: 1,
+        };
+        let now = clock.now();
+        let mut initial_slot = CheckSlot::new(&key, &old_mention, now);
+        initial_slot.fetching = true;
+        let snapshot = initial_slot.clone();
+        lock(&poller.state).slots.insert(key.clone(), initial_slot);
+
+        // While the old fetch is in flight, a newer turn pushes a new commit SHA.
+        let newer_mention = Mention {
+            key: key.clone(),
+            head_sha: Some("2222bbbb".into()),
+            updated_ms: 1_765_000_060_000,
+            position: 5,
+        };
+        lock(&poller.state)
+            .slots
+            .get_mut(&key)
+            .unwrap()
+            .note_mention(&newer_mention);
+
+        // Now the stale in-flight fetch settles.
+        poller.fetch(&key, snapshot);
+
+        let state = lock(&poller.state);
+        let settled = state.slots.get(&key).unwrap();
+        assert!(
+            !settled.finished,
+            "newer commit mention must keep PR polling open"
+        );
+        assert!(settled.force_meta_refresh, "must force PR metadata refresh");
+        assert_eq!(settled.pr_head_sha(), Some("1111aaaa"));
+        let SlotKind::PullRequest { hint_sha, .. } = &settled.kind else {
+            panic!("expected PR slot");
+        };
+        assert_eq!(hint_sha.as_deref(), Some("2222bbbb"));
+    }
+
+    #[test]
+    fn within_24h_evicted_finished_prs_do_not_thrash_github_polling() {
+        let clock = FakeClock::new(1_765_000_000_000);
+        let (client, calls, _, _) = MockGitHub::build(|path, _, _| {
+            if path.contains("/pulls/") {
+                return ok_json("\"p\"", 4900, pr_body("Done PR", "open", false, "aaaa1111"));
+            }
+            if path.contains("/check-runs") {
+                return ok_json(
+                    "\"c\"",
+                    4900,
+                    json!({"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}),
+                );
+            }
+            panic!("unexpected path: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+
+        let t0 = 1_765_000_000_000u64;
+        let mut mentions = Vec::new();
+        // 70 finished PRs all within the SAME hour (< 24h), exceeding CACHED_CHECKS (64).
+        for i in 1..=70u64 {
+            let m = Mention {
+                key: CheckKey::PullRequest {
+                    repo: "o/r".into(),
+                    number: i,
+                },
+                head_sha: None,
+                updated_ms: t0 + i * 1_000,
+                position: i as usize,
+            };
+            let _ = poller.select_and_build(vec![m.clone()], Some(0), m.updated_ms);
+            mentions.push(m);
+            clock.advance(Duration::from_millis(5));
+        }
+
+        // PR #1 was evicted from `slots` (len 64), but remembered in `known_finished`.
+        assert!(!lock(&poller.state)
+            .slots
+            .contains_key(&CheckKey::PullRequest {
+                repo: "o/r".into(),
+                number: 1,
+            }));
+
+        let calls_before = calls.load(Ordering::SeqCst);
+        // Conversation moves to a new turn still within the same hour (< 24h!).
+        let cards = poller.select_and_build(mentions, Some(100), t0 + 120_000);
+        assert!(
+            cards.is_empty(),
+            "evicted finished earlier-turn PRs must not resurrect within 24h: {cards:?}"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            calls_before,
+            "zero GitHub calls should fire for evicted finished PRs remembered in known_finished"
+        );
+    }
+
+    #[test]
+    fn seeded_fuzz_extraction_never_panics_and_only_emits_valid_keys() {
+        // Deterministic xorshift64 PRNG over 300 randomized shell commands & tool outputs,
+        // including multi-byte UTF-8 after ESC (`\x1b✓`, `\x1bé`) and malformed ANSI/OSC-8.
+        let mut seed: u64 = 0x5eed_cafe_beef_1234;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let fragments = [
+            "gh pr checks ",
+            "gh pr create ",
+            "gh pr view ",
+            "gh run watch ",
+            "gitmoot review request ",
+            "--repo ",
+            "-R ",
+            "--pr ",
+            "--head-sha ",
+            "--message \"--pr 999\" ",
+            "https://github.com/",
+            "http://github.com/",
+            "owner/repo",
+            "jerryfane/herdr",
+            "a/.github",
+            "../evil/repo",
+            "bad..owner/repo",
+            "owner/bad..repo",
+            "owner/repo.",
+            "/pull/123",
+            "/pull/0",
+            "/pull/new/branch",
+            "/pull/999999999999999999999999",
+            "/actions/runs/47936685090/job/555",
+            "/actions/runs/abc",
+            "$PR_NUM",
+            "`whoami`",
+            "\x1b[31m",
+            "\x1b[0m",
+            "\x1b✓",
+            "\x1bé",
+            "\x1b[éA",
+            "\x1b]8;;https://github.com/org/app/pull/42\x07link\x1b]8;;\x07",
+            "\x1b]8;id=1;https://github.com/org/app/pull/43\x1b\\🚀\x1b]8;;\x1b\\",
+            "\x1b]0;title✓\x07",
+            "\"unclosed quote",
+            "'single quote",
+            " && ",
+            " | ",
+            "; ",
+            "\n",
+            " --interval 15 ",
+            " #42 ",
+            "deadbeef",
+            "zzzzzzzz",
+            "\\\"",
+        ];
+
+        for _ in 0..300 {
+            let count = (next_u64() % 14 + 1) as usize;
+            let mut input = String::new();
+            for _ in 0..count {
+                let frag = fragments[(next_u64() as usize) % fragments.len()];
+                input.push_str(frag);
+            }
+            let _ = strip_ansi(&input);
+            for seed_item in extract_from_command(&input)
+                .into_iter()
+                .chain(extract_from_output(&input))
+            {
+                let (repo, num) = match &seed_item.key {
+                    CheckKey::PullRequest { repo, number } => (repo.as_str(), *number),
+                    CheckKey::WorkflowRun { repo, run_id } => (repo.as_str(), *run_id),
+                };
+                assert!(num > 0, "extracted zero id from {input:?}");
+                let (owner, name) = repo.split_once('/').expect("repo has slash");
+                assert!(
+                    is_valid_owner(owner),
+                    "invalid owner {owner:?} from {input:?}"
+                );
+                assert!(
+                    is_valid_repo_name(name),
+                    "invalid repo {name:?} from {input:?}"
+                );
+                assert!(!repo.contains(".."), "path traversal leaked: {repo:?}");
+                if let Some(sha) = &seed_item.head_sha {
+                    assert!(is_valid_sha(sha), "invalid sha {sha:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn seeded_fuzz_http_and_github_json_payloads_stay_safe_and_bounded() {
+        let mut seed: u64 = 0x1234_5678_9abc_def0;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let statuses = [
+            None,
+            Some("queued"),
+            Some("waiting"),
+            Some("pending"),
+            Some("requested"),
+            Some("in_progress"),
+            Some("completed"),
+            Some("unexpected_state"),
+            Some(""),
+        ];
+        let conclusions = [
+            None,
+            Some("success"),
+            Some("failure"),
+            Some("neutral"),
+            Some("skipped"),
+            Some("cancelled"),
+            Some("timed_out"),
+            Some("action_required"),
+            Some("stale"),
+            Some("weird"),
+        ];
+        let http_headers = [
+            "HTTP/1.1 100 Continue\r\n\r\n",
+            "HTTP/2 200\r\nETag: W/\"abc\"\r\nX-RateLimit-Remaining: 450\r\nX-RateLimit-Reset: 1900000000\r\n\r\n",
+            "HTTP/1.1 304 Not Modified\r\nETag: \"bad\ninjection\"\r\nRetry-After: 45\r\n\r\n",
+            "HTTP/2 429\r\nx-ratelimit-remaining: 0\r\n\r\n",
+            "NOT_HTTP 999\r\n\r\n",
+            "HTTP/1.1 200\n\n",
+            "",
+        ];
+
+        for iter in 0..300u64 {
+            // 1. Fuzz HTTP header parser with valid, truncated, and header-injected frames.
+            let hdr = http_headers[(next_u64() as usize) % http_headers.len()];
+            let mut raw = hdr.as_bytes().to_vec();
+            if iter % 5 == 0 {
+                raw.extend_from_slice(&[0xff, 0x00, b'{', b'}']);
+            }
+            if let Ok(resp) = parse_http_response(&raw) {
+                if let Some(etag) = &resp.etag {
+                    assert!(etag_safe(etag), "unsafe etag leaked: {etag:?}");
+                }
+            }
+
+            // 2. Fuzz check-runs and workflow-jobs JSON payloads with 0..65 jobs & long unicode details.
+            let job_count = (next_u64() % 65) as usize;
+            let mut check_runs = Vec::with_capacity(job_count);
+            let mut wf_jobs = Vec::with_capacity(job_count);
+            for j in 0..job_count {
+                let st = statuses[(next_u64() as usize) % statuses.len()];
+                let conc = conclusions[(next_u64() as usize) % conclusions.len()];
+                let long_detail = if j % 7 == 0 {
+                    Some(format!("\n  {}\nsecond line", "🚀".repeat(200)))
+                } else if j % 3 == 0 {
+                    Some(format!("step-{j}"))
+                } else {
+                    None
+                };
+                let name = if j % 19 == 0 {
+                    "   ".to_owned()
+                } else {
+                    format!("job-{j}")
+                };
+                check_runs.push(json!({
+                    "name": name,
+                    "status": st,
+                    "conclusion": conc,
+                    "started_at": if j % 2 == 0 { Some("2026-12-08T05:00:00Z") } else { Some("not-a-date") },
+                    "completed_at": if j % 3 == 0 { Some("2026-12-08T05:01:00Z") } else { None },
+                    "output": { "title": long_detail, "summary": long_detail },
+                }));
+                wf_jobs.push(json!({
+                    "name": name,
+                    "status": st,
+                    "conclusion": conc,
+                    "steps": [
+                        { "name": long_detail, "status": st, "conclusion": conc }
+                    ]
+                }));
+            }
+
+            let cr_body = json!({ "check_runs": check_runs }).to_string();
+            let snap = parse_check_runs(cr_body.as_bytes()).expect("valid JSON");
+            assert!(snap.jobs.len() <= MAX_JOBS_PER_CHECK);
+            assert!(snap.passed + snap.failed + snap.running + snap.skipped <= snap.total);
+            for job in &snap.jobs {
+                assert!(!job.name.is_empty());
+                if let Some(detail) = &job.detail {
+                    assert!(detail.chars().count() <= DETAIL_MAX_CHARS);
+                    assert!(!detail.contains('\n'));
+                }
+            }
+            if snap.all_completed {
+                assert!(snap.total > 0);
+                assert_eq!(snap.running, 0);
+                assert!(snap.jobs.iter().all(|j| !matches!(
+                    j.status,
+                    TranscriptCiCheckStatus::Queued
+                        | TranscriptCiCheckStatus::Running
+                        | TranscriptCiCheckStatus::Unknown
+                )));
+            }
+
+            let wf_body = json!({ "jobs": wf_jobs }).to_string();
+            let wsnap = parse_workflow_jobs(wf_body.as_bytes(), TranscriptCiCheckStatus::Unknown)
+                .expect("valid JSON");
+            assert!(wsnap.jobs.len() <= MAX_JOBS_PER_CHECK);
+            assert!(wsnap.passed + wsnap.failed + wsnap.running + wsnap.skipped <= wsnap.total);
+
+            // 3. Fuzz PR & workflow run metadata parsing (including malformed JSON).
+            let pr_json = if iter % 11 == 0 {
+                b"{not json".to_vec()
+            } else {
+                json!({
+                    "title": if iter % 2 == 0 { Some("PR") } else { Some("   ") },
+                    "state": if iter % 3 == 0 { "closed" } else { "open" },
+                    "merged": iter % 4 == 0,
+                    "draft": iter % 5 == 0,
+                    "head": {
+                        "sha": if iter % 6 == 0 { "not-a-sha!!!" } else { "deadbeef1234" },
+                        "ref": "feat/x"
+                    }
+                })
+                .to_string()
+                .into_bytes()
+            };
+            if let Some(meta) = parse_pr_meta(&pr_json) {
+                if let Some(sha) = &meta.head_sha {
+                    assert!(is_valid_sha(sha));
+                }
+            }
+
+            let run_json = json!({
+                "name": "CI",
+                "display_title": "Run",
+                "status": st_pick(iter, &statuses),
+                "conclusion": conc_pick(iter, &conclusions),
+                "head_sha": if iter % 5 == 0 { "../bad" } else { "abcdef12" },
+                "pull_requests": [{"number": 1}, {}]
+            })
+            .to_string();
+            if let Some(run_meta) = parse_workflow_run(run_json.as_bytes()) {
+                if let Some(sha) = &run_meta.head_sha {
+                    assert!(is_valid_sha(sha));
+                }
+            }
+        }
+    }
+
+    fn st_pick<'a>(iter: u64, statuses: &[Option<&'a str>]) -> Option<&'a str> {
+        statuses[(iter as usize) % statuses.len()]
+    }
+
+    fn conc_pick<'a>(iter: u64, conclusions: &[Option<&'a str>]) -> Option<&'a str> {
+        conclusions[(iter as usize) % conclusions.len()]
+    }
+
+    #[test]
+    fn seeded_fuzz_poller_state_transitions_preserve_invariants() {
+        let mut seed: u64 = 0xfeed_face_cafe_0001;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let clock = FakeClock::new(1_765_000_000_000);
+        let mode = Arc::new(AtomicU64::new(0));
+        let mode_c = Arc::clone(&mode);
+        let clock_c = Arc::clone(&clock);
+        let (client, calls, _, _) = MockGitHub::build(move |path, inm, _| {
+            let m = mode_c.load(Ordering::SeqCst) % 7;
+            let now_secs = clock_c.unix_ms() / 1000;
+            match m {
+                0 => {
+                    if inm.is_some() {
+                        return not_modified("\"e\"", 4500);
+                    }
+                    if path.contains("/pulls/") {
+                        ok_json("\"e\"", 4500, pr_body("Open", "open", false, "aaaa1111"))
+                    } else if path.contains("/check-runs") {
+                        ok_json(
+                            "\"e\"",
+                            4500,
+                            json!({"check_runs": [{"name": "ci", "status": "in_progress"}]}),
+                        )
+                    } else if path.contains("/jobs") {
+                        ok_json(
+                            "\"e\"",
+                            4500,
+                            json!({"jobs": [{"name": "build", "status": "in_progress"}]}),
+                        )
+                    } else {
+                        ok_json(
+                            "\"e\"",
+                            4500,
+                            json!({"name": "WF", "status": "in_progress", "pull_requests": []}),
+                        )
+                    }
+                }
+                1 => {
+                    if path.contains("/pulls/") {
+                        ok_json("\"f\"", 4500, pr_body("Merged", "closed", true, "bbbb2222"))
+                    } else if path.contains("/check-runs") {
+                        ok_json(
+                            "\"f\"",
+                            4500,
+                            json!({"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}),
+                        )
+                    } else if path.contains("/jobs") {
+                        ok_json(
+                            "\"f\"",
+                            4500,
+                            json!({"jobs": [{"name": "build", "status": "completed", "conclusion": "success"}]}),
+                        )
+                    } else {
+                        ok_json(
+                            "\"f\"",
+                            4500,
+                            json!({"name": "WF", "status": "completed", "conclusion": "success", "pull_requests": []}),
+                        )
+                    }
+                }
+                2 => Ok(HttpResponse {
+                    status: 404,
+                    etag: None,
+                    rate_limit_remaining: Some(4500),
+                    rate_limit_reset_secs: Some(now_secs + 60),
+                    retry_after_secs: None,
+                    body: b"{}".to_vec(),
+                }),
+                3 => Ok(HttpResponse {
+                    status: 429,
+                    etag: None,
+                    rate_limit_remaining: Some(0),
+                    rate_limit_reset_secs: Some(now_secs + 30),
+                    retry_after_secs: Some(30),
+                    body: b"{}".to_vec(),
+                }),
+                4 => Ok(HttpResponse {
+                    status: 200,
+                    etag: Some("\"low\"".into()),
+                    rate_limit_remaining: Some(300),
+                    rate_limit_reset_secs: Some(now_secs + 40),
+                    retry_after_secs: None,
+                    body: pr_body("Low", "open", false, "cccc3333")
+                        .to_string()
+                        .into_bytes(),
+                }),
+                5 => Err(HttpError::Transient("502".into())),
+                _ => Ok(HttpResponse {
+                    status: 500,
+                    etag: None,
+                    rate_limit_remaining: Some(4500),
+                    rate_limit_reset_secs: Some(now_secs + 60),
+                    retry_after_secs: None,
+                    body: b"{}".to_vec(),
+                }),
+            }
+        });
+
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        let mut record_ms = 1_765_000_000_000u64;
+        let mut mentions = Vec::new();
+        let mut newest_prompt = 0usize;
+
+        for step in 0..300usize {
+            let r = next_u64();
+            mode.store(r, Ordering::SeqCst);
+
+            // Advance wall clock by 0..120s.
+            let dt = Duration::from_secs(r % 121);
+            clock.advance(dt);
+            record_ms += (r % 5) * 60 * 60 * 1000;
+
+            // Occasionally add a new PR or workflow run mention (up to 90 distinct keys -> exercises eviction).
+            let key_id = (r % 90) + 1;
+            let key = if r & 1 == 0 {
+                CheckKey::PullRequest {
+                    repo: "o/r".into(),
+                    number: key_id,
+                }
+            } else {
+                CheckKey::WorkflowRun {
+                    repo: "o/r".into(),
+                    run_id: key_id,
+                }
+            };
+            mentions.push(Mention {
+                key,
+                head_sha: if r % 3 == 0 {
+                    Some(format!("{:08x}", (r as u32) | 0x1000_0000))
+                } else {
+                    None
+                },
+                updated_ms: record_ms,
+                position: step + 1,
+            });
+            if mentions.len() > 25 {
+                mentions.remove(0);
+            }
+            if r % 4 == 0 {
+                newest_prompt = step;
+            }
+
+            let was_rate_limited = lock(&poller.state).is_rate_limited(clock.now());
+            let calls_before = calls.load(Ordering::SeqCst);
+            let cards = poller.select_and_build(
+                dedup_mentions(mentions.clone()),
+                Some(newest_prompt),
+                record_ms,
+            );
+            if was_rate_limited {
+                assert_eq!(
+                    calls.load(Ordering::SeqCst),
+                    calls_before,
+                    "step {step}: fired GitHub call while rate-limited"
+                );
+            }
+            assert!(
+                cards.len() <= MAX_CI_CHECKS,
+                "step {step}: returned {} cards > {MAX_CI_CHECKS}",
+                cards.len()
+            );
+            let state = lock(&poller.state);
+            let now = clock.now();
+            let settled_slots = state
+                .slots
+                .values()
+                .filter(|s| s.evictable().is_some())
+                .count();
+            assert!(
+                settled_slots <= CACHED_CHECKS,
+                "step {step}: settled cache grew to {settled_slots} > {CACHED_CHECKS}",
+            );
+            if !state.is_rate_limited(now) {
+                assert!(
+                    state.slots.len() <= CACHED_CHECKS,
+                    "step {step}: cache grew to {} > {CACHED_CHECKS} when not rate-limited",
+                    state.slots.len()
+                );
+            }
+            for card in &cards {
+                assert!(card.jobs.len() <= MAX_JOBS_PER_CHECK);
+                if matches!(
+                    card.status,
+                    TranscriptCiCheckStatus::Queued | TranscriptCiCheckStatus::Running
+                ) {
+                    // Must be positively confirmed within STALE_ANSWER!
+                    let matching_slot = state.slots.iter().find(|(k, _)| k.id() == card.id);
+                    if let Some((_, slot)) = matching_slot {
+                        assert!(
+                            slot.finished
+                                || slot
+                                    .confirmed
+                                    .is_some_and(|at| now.duration_since(at) < STALE_ANSWER),
+                            "step {step}: card {} claimed {:?} without fresh confirmation",
+                            card.id,
+                            card.status
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

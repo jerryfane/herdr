@@ -295,6 +295,8 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         transcript_origin_updates: true,
         // Review pages are read from gitmoot exports on disk, on every platform.
         agent_transcript_review: true,
+        // Owner-only CI checks summary polled via GitHub REST API.
+        agent_transcript_ci: true,
     })
 }
 
@@ -4287,6 +4289,7 @@ mod tests {
                 transcript_owner_origin: false,
                 transcript_origin_updates: false,
                 agent_transcript_review: false,
+                agent_transcript_ci: false,
             }),
             None,
             None,

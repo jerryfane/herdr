@@ -253,4 +253,8 @@ pub struct ServerCapabilities {
     /// agent's own conversation, so clients must not send `review` to it.
     #[serde(default)]
     pub agent_transcript_review: bool,
+    /// `agent.transcript` carries owner-only `ci_checks` summaries for PRs and
+    /// GitHub Actions workflow runs referenced by the agent's tool calls.
+    #[serde(default)]
+    pub agent_transcript_ci: bool,
 }

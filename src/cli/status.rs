@@ -467,6 +467,7 @@ mod tests {
                 transcript_owner_origin: false,
                 transcript_origin_updates: false,
                 agent_transcript_review: false,
+                agent_transcript_ci: false,
             }),
         }
     }

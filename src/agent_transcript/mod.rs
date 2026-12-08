@@ -8,6 +8,7 @@
 
 pub(crate) mod agy;
 pub(crate) mod ask_form;
+mod ci_checks;
 mod gitmoot_reviews;
 mod history;
 mod index;
@@ -28,9 +29,10 @@ use base64::Engine as _;
 
 use crate::api::schema::{AskFormAnswer, PendingAsk};
 use crate::api::schema::{
-    TopicSuggestionState, TranscriptEntry, TranscriptModel, TranscriptOriginUpdate,
-    TranscriptPlanItem, TranscriptRecap, TranscriptRelayDirection, TranscriptReview,
-    TranscriptStepStatus, TranscriptSubagent, TranscriptTurnStatus, TranscriptWorking,
+    TopicSuggestionState, TranscriptCiCheck, TranscriptEntry, TranscriptModel,
+    TranscriptOriginUpdate, TranscriptPlanItem, TranscriptRecap, TranscriptRelayDirection,
+    TranscriptReview, TranscriptStepStatus, TranscriptSubagent, TranscriptTurnStatus,
+    TranscriptWorking,
 };
 use index::{read_line, Kind, SessionIndex};
 use normalize::{
@@ -167,6 +169,10 @@ pub(crate) struct Page {
     /// The gitmoot reviews the agent requested (see [`gitmoot_reviews`]);
     /// `None` when there are none, and on subagent and review pages.
     pub(crate) reviews: Option<Vec<TranscriptReview>>,
+    /// Owner-only CI / check summaries for PRs and workflow runs referenced in
+    /// the agent's shell tool calls (see [`ci_checks`]); empty on guest,
+    /// subagent, and review pages.
+    pub(crate) ci_checks: Vec<TranscriptCiCheck>,
     /// On an `after` page, the ids of the entries re-sent from before the
     /// cursor, in page order; `None` on newest and `before` pages.
     pub(crate) resent: Option<Vec<String>>,
@@ -492,6 +498,7 @@ fn unwritten_page(path: &Path, request: &PageRequest) -> Result<Page, Transcript
         recap: None,
         subagents: None,
         reviews: None,
+        ci_checks: Vec::new(),
         resent: request.after.as_ref().map(|_| Vec::new()),
         origin_updates: Vec::new(),
         relay_entries: false,
@@ -1087,6 +1094,12 @@ impl View<'_> {
                 self.current_reviews()?
             } else {
                 None
+            },
+            // Owner only; omitted on guest, subagent, and review pages.
+            ci_checks: if !request.guest && request.subagent.is_none() && request.review.is_none() {
+                self.current_ci_checks()?
+            } else {
+                Vec::new()
             },
             resent,
             origin_updates: Vec::new(),

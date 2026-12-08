@@ -19525,6 +19525,13 @@
                     "null"
                   ]
                 },
+                "ci_checks": {
+                  "description": "CI / check status for PRs and workflow runs referenced in the\nagent's tool calls (owner only; newest first, at most 5). Omitted\nwhen empty and on `subagent`, `review`, and guest pages.",
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/TranscriptCiCheck"
+                  },
+                  "type": "array"
+                },
                 "entries": {
                   "items": {
                     "$ref": "#/schemas/success_response/$defs/TranscriptEntry"
@@ -21538,6 +21545,11 @@
               "description": "Serves `agent.transcript`: an omp agent's conversation as chat entries.",
               "type": "boolean"
             },
+            "agent_transcript_ci": {
+              "default": false,
+              "description": "`agent.transcript` carries owner-only `ci_checks` summaries for PRs and\nGitHub Actions workflow runs referenced by the agent's tool calls.",
+              "type": "boolean"
+            },
             "agent_transcript_review": {
               "default": false,
               "description": "`agent.transcript` honours `review` (pages a gitmoot review run's own\nconversation). A server without it ignores the field and pages the\nagent's own conversation, so clients must not send `review` to it.",
@@ -21920,6 +21932,215 @@
             "guest"
           ],
           "type": "string"
+        },
+        "TranscriptCiCheck": {
+          "description": "CI / check summary for a PR or GitHub Actions workflow run referenced in the\nagent's tool calls (owner only).",
+          "properties": {
+            "branch": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "failed": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "fetched_ms": {
+              "description": "Last time GitHub confirmed this snapshot (epoch ms).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "head_sha": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "description": "Canonical key: `\"pr:owner/repo#N\"` or `\"run:owner/repo/ID\"`.",
+              "type": "string"
+            },
+            "jobs": {
+              "description": "Individual check-runs or workflow jobs, sorted failed -> running ->\nqueued -> passed -> skipped, capped at 40 entries.",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/TranscriptCiJob"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "$ref": "#/schemas/success_response/$defs/TranscriptCiCheckKind"
+            },
+            "passed": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pr_state": {
+              "description": "`\"open\"`, `\"merged\"`, `\"closed\"`, or `\"draft\"` (pull requests only).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pull_request": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "rate_limited": {
+              "description": "True when polling is paused due to the GitHub rate-limit reserve floor.",
+              "type": "boolean"
+            },
+            "repo": {
+              "description": "`\"owner/repo\"`.",
+              "type": "string"
+            },
+            "run_id": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "running": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "skipped": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "status": {
+              "$ref": "#/schemas/success_response/$defs/TranscriptCiCheckStatus"
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "total": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "updated_ms": {
+              "description": "Last transcript mention or check update time (epoch ms).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "url": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "repo",
+            "status",
+            "passed",
+            "failed",
+            "running",
+            "skipped",
+            "total",
+            "updated_ms"
+          ],
+          "type": "object"
+        },
+        "TranscriptCiCheckKind": {
+          "description": "Whether a CI check card tracks a pull request's commit check-runs or a\nstandalone GitHub Actions workflow run.",
+          "enum": [
+            "pull_request",
+            "workflow_run"
+          ],
+          "type": "string"
+        },
+        "TranscriptCiCheckStatus": {
+          "description": "Rolled-up or per-job CI check status.",
+          "oneOf": [
+            {
+              "enum": [
+                "queued",
+                "running",
+                "passed",
+                "failed",
+                "cancelled"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "GitHub has not answered yet, polling is unavailable/paused, or the\ncached answer went stale.",
+              "type": "string"
+            }
+          ]
+        },
+        "TranscriptCiJob": {
+          "description": "One individual check-run on a PR head commit or one job in a GitHub Actions\nworkflow run.",
+          "properties": {
+            "completed_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "conclusion": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "detail": {
+              "description": "Active or failed step name, or check-run output title, at most 160 chars.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "started_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "status": {
+              "$ref": "#/schemas/success_response/$defs/TranscriptCiCheckStatus"
+            },
+            "url": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "name",
+            "status"
+          ],
+          "type": "object"
         },
         "TranscriptEntry": {
           "description": "One chat entry. Every entry has a stable, unique `id` and a `ts_ms`\n(milliseconds since the Unix epoch); clients ignore kinds they do not know.",
