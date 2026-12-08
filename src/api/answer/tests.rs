@@ -9,10 +9,31 @@ use crate::api::schema::AgentSessionInfo;
 
 const FAST: Timing = Timing {
     selector_pause: Duration::ZERO,
+    resize_settle: Duration::ZERO,
     confirm_poll: Duration::from_millis(5),
     confirm_timeout: Duration::from_millis(150),
     dismiss_timeout: Duration::from_millis(2_000),
 };
+
+fn pane_info_json(pane_id: &str, viewport_rows: u64) -> Value {
+    json!({
+        "type": "pane_info",
+        "pane": {
+            "pane_id": pane_id,
+            "terminal_id": "term_1",
+            "workspace_id": "w1",
+            "tab_id": "w1:t1",
+            "focused": true,
+            "agent_status": "blocked",
+            "scroll": {
+                "offset_from_bottom": 0,
+                "max_offset_from_bottom": 0,
+                "viewport_rows": viewport_rows,
+            },
+            "revision": 1,
+        }
+    })
+}
 
 /// An omp pane behind the app: a boxed ask dialog that arrows move through
 /// (clamped at the ends, like omp 18.10.4) and Enter submits by appending the
@@ -274,6 +295,7 @@ impl Harness {
                 let id = message.request.id;
                 let result = match message.request.method {
                     Method::AgentGet(_) => json!({"type": "agent_info", "agent": agent}),
+                    Method::PaneGet(target) => pane_info_json(&target.pane_id, 40),
                     Method::PaneRead(read) => {
                         let text = omp.lock().unwrap().screen();
                         json!({"type": "pane_read", "read": {
@@ -693,6 +715,7 @@ fn answer_form_via_app(harness: &Harness, form: &Arc<Mutex<FakeForm>>, values: V
             let id = message.request.id;
             let result = match message.request.method {
                 Method::AgentGet(_) => json!({"type": "agent_info", "agent": agent}),
+                Method::PaneGet(target) => pane_info_json(&target.pane_id, 40),
                 Method::PaneRead(read) => {
                     let mut fake = fake.lock().unwrap();
                     if fake.touched {
@@ -1175,6 +1198,7 @@ fn run_agy_app<F: FnOnce(&ApiRequestSender) -> String>(harness: &AgyHarness, cal
             let id = msg.request.id;
             let result = match msg.request.method {
                 Method::AgentGet(_) => json!({"type": "agent_info", "agent": agent}),
+                Method::PaneGet(target) => pane_info_json(&target.pane_id, 40),
                 Method::PaneRead(read) => json!({"type": "pane_read", "read": {
                     "pane_id": read.pane_id,
                     "workspace_id": "w9",
@@ -1769,4 +1793,645 @@ fn agy_answer_form_single_select_waiting_status_listed_option_other_and_dismiss(
             ..
         }) if id == &h_dismiss.ask_id && fa.is_empty()
     ));
+}
+
+fn clip_screen_to_rows(full: &str, viewport_rows: u16) -> String {
+    // Mimic an 8-row pane where omp/agy's composer + status bar consume ~4 rows,
+    // leaving only `viewport_rows.saturating_sub(4)` visible lines for the Ask UI
+    // (on an 8-row pane only the header + question appear, clipping options/footer).
+    if viewport_rows >= MIN_ASK_ROWS {
+        return full.to_owned();
+    }
+    let ask_rows = usize::from(viewport_rows.saturating_sub(6).max(2));
+    full.lines().take(ask_rows).collect::<Vec<_>>().join("\n") + "\n"
+}
+
+#[test]
+fn short_pane_omp_answer_acquires_viewport_lease_answers_and_releases() {
+    let harness = harness(deploy_question());
+    let omp = Arc::clone(&harness.omp);
+    let agent = harness.agent.clone();
+    let pty_calls = Arc::new(Mutex::new(Vec::<PaneSetPtySizeParams>::new()));
+    let pty_calls_app = Arc::clone(&pty_calls);
+
+    let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+    let app = std::thread::spawn(move || {
+        let mut current_rows: u16 = 8;
+        let mut current_cols: u16 = 120;
+        while let Some(message) = api_rx.blocking_recv() {
+            let id = message.request.id;
+            let result = match message.request.method {
+                Method::AgentGet(_) => json!({"type": "agent_info", "agent": agent}),
+                Method::PaneGet(target) => pane_info_json(&target.pane_id, u64::from(current_rows)),
+                Method::PaneSetPtySize(params) => {
+                    pty_calls_app.lock().unwrap().push(params.clone());
+                    if params.lock {
+                        current_cols = params.cols;
+                        current_rows = params.rows;
+                    }
+                    json!({
+                        "type": "pane_pty_size",
+                        "pane_id": params.pane_id.unwrap_or_default(),
+                        "cols": current_cols,
+                        "rows": current_rows,
+                        "locked": params.lock,
+                    })
+                }
+                Method::PaneRead(read) => {
+                    let full = omp.lock().unwrap().screen();
+                    let text = clip_screen_to_rows(&full, current_rows);
+                    json!({"type": "pane_read", "read": {
+                        "pane_id": read.pane_id, "workspace_id": "w1", "tab_id": "w1:t1",
+                        "source": "visible", "format": "text", "text": text,
+                        "revision": 1, "truncated": false,
+                    }})
+                }
+                Method::PaneSendKeys(keys) => {
+                    let mut omp = omp.lock().unwrap();
+                    for key in &keys.keys {
+                        omp.press(key);
+                    }
+                    json!({"type": "ok"})
+                }
+                other => panic!("unexpected app request: {other:?}"),
+            };
+            let _ = message
+                .respond_to
+                .send(json!({"id": id, "result": result}).to_string());
+        }
+    });
+
+    let params = harness.params("Ship it now");
+    let response: Value =
+        serde_json::from_str(&answer_response("req-short".into(), &params, &api_tx, FAST)).unwrap();
+    drop(api_tx);
+    app.join().unwrap();
+
+    assert_eq!(response["result"]["status"], "answered", "{response}");
+    let calls = pty_calls.lock().unwrap();
+    assert_eq!(calls.len(), 2, "expected acquire + release: {calls:?}");
+    assert!(calls[0].lock);
+    assert!(calls[0].rows >= TARGET_ASK_ROWS);
+    assert!(calls[0].cols >= TARGET_ASK_COLS);
+    assert_eq!(calls[0].viewer_id.as_deref(), Some("herdr:ask:req-short"));
+    assert_eq!(calls[0].ttl_ms, Some(ASK_VIEWPORT_LEASE_TTL_MS));
+    assert!(!calls[1].lock);
+    assert_eq!(calls[1].viewer_id, calls[0].viewer_id);
+}
+
+#[test]
+fn short_pane_omp_form_acquires_viewport_lease_answers_and_releases() {
+    let (harness, form) = form_harness();
+    let fake = Arc::clone(&form);
+    let agent = harness.agent.clone();
+    let pty_calls = Arc::new(Mutex::new(Vec::<PaneSetPtySizeParams>::new()));
+    let pty_calls_app = Arc::clone(&pty_calls);
+
+    let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+    let app = std::thread::spawn(move || {
+        let mut current_rows: u16 = 8;
+        let mut current_cols: u16 = 120;
+        while let Some(message) = api_rx.blocking_recv() {
+            let id = message.request.id;
+            let result = match message.request.method {
+                Method::AgentGet(_) => json!({"type": "agent_info", "agent": agent}),
+                Method::PaneGet(target) => pane_info_json(&target.pane_id, u64::from(current_rows)),
+                Method::PaneSetPtySize(params) => {
+                    pty_calls_app.lock().unwrap().push(params.clone());
+                    if params.lock {
+                        current_cols = params.cols;
+                        current_rows = params.rows;
+                    }
+                    json!({
+                        "type": "pane_pty_size",
+                        "pane_id": params.pane_id.unwrap_or_default(),
+                        "cols": current_cols,
+                        "rows": current_rows,
+                        "locked": params.lock,
+                    })
+                }
+                Method::PaneRead(read) => {
+                    let full = fake.lock().unwrap().screen();
+                    let text = clip_screen_to_rows(&full, current_rows);
+                    json!({"type": "pane_read", "read": {
+                        "pane_id": read.pane_id, "workspace_id": "w1", "tab_id": "w1:t1",
+                        "source": "visible", "format": "text", "text": text,
+                        "revision": 1, "truncated": false,
+                    }})
+                }
+                Method::PaneSendKeys(keys) => {
+                    let mut fake = fake.lock().unwrap();
+                    for key in &keys.keys {
+                        fake.press(key);
+                    }
+                    json!({"type": "ok"})
+                }
+                Method::PaneSendInput(input) => {
+                    fake.lock().unwrap().type_text(&input.text);
+                    json!({"type": "ok"})
+                }
+                other => panic!("unexpected app request: {other:?}"),
+            };
+            let _ = message
+                .respond_to
+                .send(json!({"id": id, "result": result}).to_string());
+        }
+    });
+
+    let params: AgentAnswerFormParams = serde_json::from_value(json!({
+        "target": harness.pane_id,
+        "ask_id": harness.ask_id(),
+        "values": {"db": {"options": ["my"]}, "tools": {"options": ["tf"]}},
+    }))
+    .unwrap();
+    let response: Value = serde_json::from_str(&answer_form_response(
+        "req-form-short".into(),
+        &params,
+        &api_tx,
+        FAST,
+    ))
+    .unwrap();
+    drop(api_tx);
+    app.join().unwrap();
+
+    assert_eq!(response["result"]["status"], "answered", "{response}");
+    let calls = pty_calls.lock().unwrap();
+    assert_eq!(calls.len(), 2, "expected acquire + release: {calls:?}");
+    assert!(calls[0].lock);
+    assert!(calls[0].rows >= TARGET_ASK_ROWS);
+    assert_eq!(
+        calls[0].viewer_id.as_deref(),
+        Some("herdr:ask:req-form-short")
+    );
+    assert!(!calls[1].lock);
+    assert_eq!(calls[1].viewer_id, calls[0].viewer_id);
+}
+
+#[test]
+fn short_pane_releases_viewport_lease_on_drive_failure() {
+    let (harness, form) = form_harness();
+    form.lock().unwrap().touched = true;
+    let fake = Arc::clone(&form);
+    let agent = harness.agent.clone();
+    let pty_calls = Arc::new(Mutex::new(Vec::<PaneSetPtySizeParams>::new()));
+    let pty_calls_app = Arc::clone(&pty_calls);
+
+    let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+    let app = std::thread::spawn(move || {
+        let mut current_rows: u16 = 8;
+        let mut current_cols: u16 = 120;
+        while let Some(message) = api_rx.blocking_recv() {
+            let id = message.request.id;
+            let result = match message.request.method {
+                Method::AgentGet(_) => json!({"type": "agent_info", "agent": agent}),
+                Method::PaneGet(target) => pane_info_json(&target.pane_id, u64::from(current_rows)),
+                Method::PaneSetPtySize(params) => {
+                    pty_calls_app.lock().unwrap().push(params.clone());
+                    if params.lock {
+                        current_cols = params.cols;
+                        current_rows = params.rows;
+                    }
+                    json!({
+                        "type": "pane_pty_size",
+                        "pane_id": params.pane_id.unwrap_or_default(),
+                        "cols": current_cols,
+                        "rows": current_rows,
+                        "locked": params.lock,
+                    })
+                }
+                Method::PaneRead(read) => {
+                    let mut fake = fake.lock().unwrap();
+                    if fake.touched {
+                        fake.focus = 1;
+                    }
+                    let text = clip_screen_to_rows(&fake.screen(), current_rows);
+                    json!({"type": "pane_read", "read": {
+                        "pane_id": read.pane_id, "workspace_id": "w1", "tab_id": "w1:t1",
+                        "source": "visible", "format": "text", "text": text,
+                        "revision": 1, "truncated": false,
+                    }})
+                }
+                other => panic!("unexpected app request: {other:?}"),
+            };
+            let _ = message
+                .respond_to
+                .send(json!({"id": id, "result": result}).to_string());
+        }
+    });
+
+    let params: AgentAnswerFormParams = serde_json::from_value(json!({
+        "target": harness.pane_id,
+        "ask_id": harness.ask_id(),
+        "values": {"db": {"options": ["my"]}, "tools": {"options": ["tf"]}},
+    }))
+    .unwrap();
+    let response: Value = serde_json::from_str(&answer_form_response(
+        "req-err".into(),
+        &params,
+        &api_tx,
+        FAST,
+    ))
+    .unwrap();
+    drop(api_tx);
+    app.join().unwrap();
+
+    assert_eq!(error_code(&response), "ask_form_moved", "{response}");
+    let calls = pty_calls.lock().unwrap();
+    assert_eq!(
+        calls.len(),
+        2,
+        "lease must still be released on error return: {calls:?}"
+    );
+    assert!(calls[0].lock);
+    assert!(!calls[1].lock);
+    assert_eq!(calls[0].viewer_id.as_deref(), Some("herdr:ask:req-err"));
+    assert_eq!(calls[1].viewer_id, calls[0].viewer_id);
+}
+
+#[test]
+fn tall_pane_at_threshold_does_not_acquire_viewport_lease() {
+    let harness = harness(deploy_question());
+    let omp = Arc::clone(&harness.omp);
+    let agent = harness.agent.clone();
+    let pty_calls = Arc::new(Mutex::new(Vec::<PaneSetPtySizeParams>::new()));
+    let pty_calls_app = Arc::clone(&pty_calls);
+
+    let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+    let app = std::thread::spawn(move || {
+        while let Some(message) = api_rx.blocking_recv() {
+            let id = message.request.id;
+            let result = match message.request.method {
+                Method::AgentGet(_) => json!({"type": "agent_info", "agent": agent}),
+                Method::PaneGet(target) => pane_info_json(&target.pane_id, u64::from(MIN_ASK_ROWS)),
+                Method::PaneSetPtySize(params) => {
+                    pty_calls_app.lock().unwrap().push(params);
+                    panic!("tall pane at MIN_ASK_ROWS must not acquire a PTY size lease");
+                }
+                Method::PaneRead(read) => json!({"type": "pane_read", "read": {
+                    "pane_id": read.pane_id, "workspace_id": "w1", "tab_id": "w1:t1",
+                    "source": "visible", "format": "text", "text": omp.lock().unwrap().screen(),
+                    "revision": 1, "truncated": false,
+                }}),
+                Method::PaneSendKeys(keys) => {
+                    let mut omp = omp.lock().unwrap();
+                    for key in &keys.keys {
+                        omp.press(key);
+                    }
+                    json!({"type": "ok"})
+                }
+                other => panic!("unexpected app request: {other:?}"),
+            };
+            let _ = message
+                .respond_to
+                .send(json!({"id": id, "result": result}).to_string());
+        }
+    });
+
+    let params = harness.params("Ship it now");
+    let response: Value =
+        serde_json::from_str(&answer_response("req-tall".into(), &params, &api_tx, FAST)).unwrap();
+    drop(api_tx);
+    app.join().unwrap();
+
+    assert_eq!(response["result"]["status"], "answered", "{response}");
+    assert!(pty_calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn short_pane_upgrades_cols_when_wider_viewer_holds_short_lease() {
+    let harness = harness(deploy_question());
+    let omp = Arc::clone(&harness.omp);
+    let agent = harness.agent.clone();
+    let pty_calls = Arc::new(Mutex::new(Vec::<PaneSetPtySizeParams>::new()));
+    let pty_calls_app = Arc::clone(&pty_calls);
+
+    let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+    let app = std::thread::spawn(move || {
+        // Mirror `AppState::effective_pty_size`: another viewer holds `(200, 8)`.
+        // Widest `cols` wins wholesale, breaking ties on `max(rows)`.
+        let mut leases: HashMap<String, (u16, u16)> =
+            HashMap::from([("other-viewer".to_owned(), (200, 8))]);
+        let effective = |leases: &HashMap<String, (u16, u16)>| {
+            leases.values().copied().max().unwrap_or((120, 8))
+        };
+        while let Some(message) = api_rx.blocking_recv() {
+            let id = message.request.id;
+            let result = match message.request.method {
+                Method::AgentGet(_) => json!({"type": "agent_info", "agent": agent}),
+                Method::PaneGet(target) => {
+                    pane_info_json(&target.pane_id, u64::from(effective(&leases).1))
+                }
+                Method::PaneSetPtySize(params) => {
+                    pty_calls_app.lock().unwrap().push(params.clone());
+                    let viewer = params.viewer_id.clone().unwrap_or_default();
+                    if params.lock {
+                        leases.insert(viewer, (params.cols, params.rows));
+                    } else {
+                        leases.remove(&viewer);
+                    }
+                    let (cols, rows) = effective(&leases);
+                    json!({
+                        "type": "pane_pty_size",
+                        "pane_id": params.pane_id.unwrap_or_default(),
+                        "cols": cols,
+                        "rows": rows,
+                        "locked": params.lock,
+                    })
+                }
+                Method::PaneRead(read) => {
+                    let full = omp.lock().unwrap().screen();
+                    let text = clip_screen_to_rows(&full, effective(&leases).1);
+                    json!({"type": "pane_read", "read": {
+                        "pane_id": read.pane_id, "workspace_id": "w1", "tab_id": "w1:t1",
+                        "source": "visible", "format": "text", "text": text,
+                        "revision": 1, "truncated": false,
+                    }})
+                }
+                Method::PaneSendKeys(keys) => {
+                    let mut omp = omp.lock().unwrap();
+                    for key in &keys.keys {
+                        omp.press(key);
+                    }
+                    json!({"type": "ok"})
+                }
+                other => panic!("unexpected app request: {other:?}"),
+            };
+            let _ = message
+                .respond_to
+                .send(json!({"id": id, "result": result}).to_string());
+        }
+        assert_eq!(
+            leases.len(),
+            1,
+            "ask lease must be cleaned up, leaving only other-viewer: {leases:?}"
+        );
+        assert_eq!(leases.get("other-viewer"), Some(&(200, 8)));
+    });
+
+    let params = harness.params("Ship it now");
+    let response: Value =
+        serde_json::from_str(&answer_response("req-wide".into(), &params, &api_tx, FAST)).unwrap();
+    drop(api_tx);
+    app.join().unwrap();
+
+    assert_eq!(response["result"]["status"], "answered", "{response}");
+    let calls = pty_calls.lock().unwrap();
+    assert_eq!(
+        calls.len(),
+        3,
+        "expected initial acquire, cols-matched upgrade, and release: {calls:?}"
+    );
+    assert_eq!(
+        (calls[0].cols, calls[0].rows, calls[0].lock),
+        (TARGET_ASK_COLS, TARGET_ASK_ROWS, true)
+    );
+    assert_eq!(
+        (calls[1].cols, calls[1].rows, calls[1].lock),
+        (200, TARGET_ASK_ROWS, true)
+    );
+    assert!(!calls[2].lock);
+    assert_eq!(calls[0].viewer_id.as_deref(), Some("herdr:ask:req-wide"));
+    assert_eq!(calls[1].viewer_id, calls[0].viewer_id);
+    assert_eq!(calls[2].viewer_id, calls[0].viewer_id);
+}
+
+#[test]
+fn short_pane_best_effort_continues_when_set_pty_size_fails() {
+    let harness = harness(deploy_question());
+    let omp = Arc::clone(&harness.omp);
+    let agent = harness.agent.clone();
+    let pty_calls = Arc::new(Mutex::new(Vec::<PaneSetPtySizeParams>::new()));
+    let pty_calls_app = Arc::clone(&pty_calls);
+
+    let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+    let app = std::thread::spawn(move || {
+        while let Some(message) = api_rx.blocking_recv() {
+            let id = message.request.id;
+            match message.request.method {
+                Method::AgentGet(_) => {
+                    let _ = message.respond_to.send(
+                        json!({"id": id, "result": {"type": "agent_info", "agent": agent}})
+                            .to_string(),
+                    );
+                }
+                Method::PaneGet(target) => {
+                    let _ = message.respond_to.send(
+                        json!({"id": id, "result": pane_info_json(&target.pane_id, 8)}).to_string(),
+                    );
+                }
+                Method::PaneSetPtySize(params) => {
+                    pty_calls_app.lock().unwrap().push(params);
+                    let _ = message.respond_to.send(
+                        json!({"id": id, "error": {"code": "pane_unavailable", "message": "resize denied"}})
+                            .to_string(),
+                    );
+                }
+                Method::PaneRead(read) => {
+                    let _ = message.respond_to.send(
+                        json!({"id": id, "result": {"type": "pane_read", "read": {
+                            "pane_id": read.pane_id, "workspace_id": "w1", "tab_id": "w1:t1",
+                            "source": "visible", "format": "text", "text": omp.lock().unwrap().screen(),
+                            "revision": 1, "truncated": false,
+                        }}})
+                        .to_string(),
+                    );
+                }
+                Method::PaneSendKeys(keys) => {
+                    let mut omp = omp.lock().unwrap();
+                    for key in &keys.keys {
+                        omp.press(key);
+                    }
+                    let _ = message
+                        .respond_to
+                        .send(json!({"id": id, "result": {"type": "ok"}}).to_string());
+                }
+                other => panic!("unexpected app request: {other:?}"),
+            }
+        }
+    });
+
+    let params = harness.params("Ship it now");
+    let response: Value =
+        serde_json::from_str(&answer_response("req-best".into(), &params, &api_tx, FAST)).unwrap();
+    drop(api_tx);
+    app.join().unwrap();
+
+    assert_eq!(response["result"]["status"], "answered", "{response}");
+    let calls = pty_calls.lock().unwrap();
+    assert_eq!(
+        calls.len(),
+        1,
+        "failed acquire must not send a stray release: {calls:?}"
+    );
+    assert!(calls[0].lock);
+}
+
+#[test]
+fn short_pane_agy_form_and_dismiss_acquire_and_release_lease() {
+    // 1) agy answer_form on an 8-row clipped pane.
+    let h_form = agy_harness(json!([{
+        "question": "Preferred port?",
+        "is_multi_select": false,
+        "options": ["8080", "9090"]
+    }]));
+    let pty_calls_form = Arc::new(Mutex::new(Vec::<PaneSetPtySizeParams>::new()));
+    let pty_calls_form_app = Arc::clone(&pty_calls_form);
+    let agent = h_form.agent.clone();
+    let fake = h_form.fake.clone();
+    let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+    let app = std::thread::spawn(move || {
+        let mut current_rows: u16 = 8;
+        let mut current_cols: u16 = 120;
+        while let Some(msg) = api_rx.blocking_recv() {
+            let id = msg.request.id;
+            let result = match msg.request.method {
+                Method::AgentGet(_) => json!({"type": "agent_info", "agent": agent}),
+                Method::PaneGet(target) => pane_info_json(&target.pane_id, u64::from(current_rows)),
+                Method::PaneSetPtySize(params) => {
+                    pty_calls_form_app.lock().unwrap().push(params.clone());
+                    if params.lock {
+                        current_cols = params.cols;
+                        current_rows = params.rows;
+                    }
+                    json!({
+                        "type": "pane_pty_size",
+                        "pane_id": params.pane_id.unwrap_or_default(),
+                        "cols": current_cols,
+                        "rows": current_rows,
+                        "locked": params.lock,
+                    })
+                }
+                Method::PaneRead(read) => {
+                    let full = fake.lock().unwrap().screen();
+                    let text = clip_screen_to_rows(&full, current_rows);
+                    json!({"type": "pane_read", "read": {
+                        "pane_id": read.pane_id, "workspace_id": "w9", "tab_id": "w9:t1",
+                        "source": "visible", "format": "text", "text": text,
+                        "revision": 1, "truncated": false,
+                    }})
+                }
+                Method::PaneSendKeys(params) => {
+                    let mut guard = fake.lock().unwrap();
+                    for key in &params.keys {
+                        guard.press(key);
+                    }
+                    json!({"type": "ok"})
+                }
+                Method::PaneSendInput(params) => {
+                    fake.lock().unwrap().type_text(&params.text);
+                    json!({"type": "ok"})
+                }
+                other => panic!("unexpected app method in short agy test: {other:?}"),
+            };
+            let _ = msg
+                .respond_to
+                .send(json!({"id": id, "result": result}).to_string());
+        }
+    });
+    let form_params = AgentAnswerFormParams {
+        target: h_form.pane_id.clone(),
+        ask_id: h_form.ask_id.clone(),
+        values: serde_json::from_value(json!({ "q1": { "options": ["9090"] } })).unwrap(),
+    };
+    let r_form: Value = serde_json::from_str(&answer_form_response(
+        "agy-short-form".into(),
+        &form_params,
+        &api_tx,
+        FAST,
+    ))
+    .unwrap();
+    drop(api_tx);
+    app.join().unwrap();
+
+    assert_eq!(r_form["result"]["status"], "answered", "{r_form}");
+    let calls = pty_calls_form.lock().unwrap();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls[0].lock);
+    assert!(!calls[1].lock);
+    assert_eq!(
+        calls[0].viewer_id.as_deref(),
+        Some("herdr:ask:agy-short-form")
+    );
+    assert_eq!(calls[1].viewer_id, calls[0].viewer_id);
+
+    // 2) agy dismiss_ask on an 8-row clipped pane.
+    let h_dis = agy_harness(json!([{
+        "question": "Proceed?",
+        "is_multi_select": false,
+        "options": ["Yes", "No"]
+    }]));
+    let pty_calls_dis = Arc::new(Mutex::new(Vec::<PaneSetPtySizeParams>::new()));
+    let pty_calls_dis_app = Arc::clone(&pty_calls_dis);
+    let agent = h_dis.agent.clone();
+    let fake = h_dis.fake.clone();
+    let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+    let app = std::thread::spawn(move || {
+        let mut current_rows: u16 = 8;
+        let mut current_cols: u16 = 120;
+        while let Some(msg) = api_rx.blocking_recv() {
+            let id = msg.request.id;
+            let result = match msg.request.method {
+                Method::AgentGet(_) => json!({"type": "agent_info", "agent": agent}),
+                Method::PaneGet(target) => pane_info_json(&target.pane_id, u64::from(current_rows)),
+                Method::PaneSetPtySize(params) => {
+                    pty_calls_dis_app.lock().unwrap().push(params.clone());
+                    if params.lock {
+                        current_cols = params.cols;
+                        current_rows = params.rows;
+                    }
+                    json!({
+                        "type": "pane_pty_size",
+                        "pane_id": params.pane_id.unwrap_or_default(),
+                        "cols": current_cols,
+                        "rows": current_rows,
+                        "locked": params.lock,
+                    })
+                }
+                Method::PaneRead(read) => {
+                    let full = fake.lock().unwrap().screen();
+                    let text = clip_screen_to_rows(&full, current_rows);
+                    json!({"type": "pane_read", "read": {
+                        "pane_id": read.pane_id, "workspace_id": "w9", "tab_id": "w9:t1",
+                        "source": "visible", "format": "text", "text": text,
+                        "revision": 1, "truncated": false,
+                    }})
+                }
+                Method::PaneSendKeys(params) => {
+                    let mut guard = fake.lock().unwrap();
+                    for key in &params.keys {
+                        guard.press(key);
+                    }
+                    json!({"type": "ok"})
+                }
+                other => panic!("unexpected app method in short agy dismiss test: {other:?}"),
+            };
+            let _ = msg
+                .respond_to
+                .send(json!({"id": id, "result": result}).to_string());
+        }
+    });
+    let dis_params = AgentDismissAskParams {
+        target: h_dis.pane_id.clone(),
+        ask_id: h_dis.ask_id.clone(),
+    };
+    let r_dis: Value = serde_json::from_str(&dismiss_response(
+        "agy-short-dis".into(),
+        &dis_params,
+        &api_tx,
+        FAST,
+    ))
+    .unwrap();
+    drop(api_tx);
+    app.join().unwrap();
+
+    assert_eq!(r_dis["result"]["dismissed"], true, "{r_dis}");
+    let calls = pty_calls_dis.lock().unwrap();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls[0].lock);
+    assert!(!calls[1].lock);
+    assert_eq!(
+        calls[0].viewer_id.as_deref(),
+        Some("herdr:ask:agy-short-dis")
+    );
+    assert_eq!(calls[1].viewer_id, calls[0].viewer_id);
 }
