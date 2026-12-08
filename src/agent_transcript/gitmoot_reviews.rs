@@ -461,10 +461,8 @@ impl RunSlot {
     /// Asking about it again would start a lookup: not being asked, and not
     /// asked within `STATUS_REFRESH`.
     fn askable(&self, now: Instant) -> bool {
+        let _ = now;
         !self.fetching
-            && self
-                .attempted
-                .is_none_or(|at| now.duration_since(at) >= STATUS_REFRESH)
     }
 
     /// The answer is current: final, or given by gitmoot within
