@@ -1870,7 +1870,7 @@ fn clip_screen_to_rows(full: &str, viewport_rows: u16) -> String {
     // Mimic an 8-row pane where omp/agy's composer + status bar consume ~4 rows,
     // leaving only `viewport_rows.saturating_sub(4)` visible lines for the Ask UI
     // (on an 8-row pane only the header + question appear, clipping options/footer).
-    if viewport_rows >= MIN_ASK_ROWS {
+    if viewport_rows >= crate::app::state::ASK_VIEWPORT_MIN_ROWS {
         return full.to_owned();
     }
     let ask_rows = usize::from(viewport_rows.saturating_sub(6).max(2));
@@ -1913,86 +1913,162 @@ fn real_app_with_headless_pane(
     (app, public_pane_id, pane_id, terminal_id, key_rx)
 }
 
+fn pane_geometry(app: &crate::app::App, pane_id: crate::layout::PaneId) -> (u16, u16, u32, u32) {
+    app.state
+        .runtime_for_pane_in_workspace(&app.terminal_runtimes, 0, pane_id)
+        .unwrap()
+        .current_geometry()
+}
+
+fn pane_size(app: &crate::app::App, pane_id: crate::layout::PaneId) -> (u16, u16) {
+    let (rows, cols, _, _) = pane_geometry(app, pane_id);
+    (rows, cols)
+}
+
+fn pane_read_response(id: &str, pane_id: &str, text: String) -> String {
+    json!({"id": id, "result": {"type": "pane_read", "read": {
+        "pane_id": pane_id, "workspace_id": "w1", "tab_id": "w1:t1",
+        "source": "visible", "format": "text", "text": text,
+        "revision": 1, "truncated": false,
+    }}})
+    .to_string()
+}
+
+struct ShortPaneWorker {
+    api_tx: ApiRequestSender,
+    public_pane_id: String,
+    pane_id: crate::layout::PaneId,
+    terminal_id: crate::terminal::TerminalId,
+    events: Arc<Mutex<Vec<LeaseEvent>>>,
+    _key_rx: mpsc::Receiver<bytes::Bytes>,
+    thread: std::thread::JoinHandle<crate::app::App>,
+}
+
+impl ShortPaneWorker {
+    fn spawn<F>(
+        cols: u16,
+        rows: u16,
+        mut agent: crate::api::schema::AgentInfo,
+        setup_app: impl FnOnce(&mut crate::app::App, &str, crate::layout::PaneId),
+        acquire_delay: Duration,
+        forbid_lease_ops: bool,
+        mut on_pane_io: F,
+    ) -> Self
+    where
+        F: FnMut(&mut crate::app::App, crate::layout::PaneId, String, Method) -> String
+            + Send
+            + 'static,
+    {
+        let (mut real_app, public_pane_id, pane_id, terminal_id, key_rx) =
+            real_app_with_headless_pane(cols, rows);
+        setup_app(&mut real_app, &public_pane_id, pane_id);
+        agent.pane_id = public_pane_id.clone();
+
+        let events = Arc::new(Mutex::new(Vec::<LeaseEvent>::new()));
+        let events_app = Arc::clone(&events);
+        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+        let thread = std::thread::spawn(move || {
+            while let Some(message) = api_rx.blocking_recv() {
+                let id = message.request.id.clone();
+                let reply = match message.request.method {
+                    Method::AgentGet(_) => {
+                        json!({"id": id, "result": {"type": "agent_info", "agent": agent}})
+                            .to_string()
+                    }
+                    Method::PaneAskLeaseAcquire(ref params) => {
+                        assert!(
+                            !forbid_lease_ops,
+                            "unexpected PaneAskLeaseAcquire in this scenario"
+                        );
+                        if !acquire_delay.is_zero() {
+                            std::thread::sleep(acquire_delay);
+                        }
+                        events_app
+                            .lock()
+                            .unwrap()
+                            .push(LeaseEvent::Acquire(params.clone()));
+                        real_app.handle_api_request(message.request)
+                    }
+                    Method::PaneAskLeaseRelease(ref params) => {
+                        assert!(
+                            !forbid_lease_ops,
+                            "unexpected PaneAskLeaseRelease in this scenario"
+                        );
+                        events_app
+                            .lock()
+                            .unwrap()
+                            .push(LeaseEvent::Release(params.clone()));
+                        real_app.handle_api_request(message.request)
+                    }
+                    other => on_pane_io(&mut real_app, pane_id, id, other),
+                };
+                let _ = message.respond_to.send(reply);
+            }
+            real_app
+        });
+        Self {
+            api_tx,
+            public_pane_id,
+            pane_id,
+            terminal_id,
+            events,
+            _key_rx: key_rx,
+            thread,
+        }
+    }
+
+    fn finish(self) -> (crate::app::App, Vec<LeaseEvent>) {
+        drop(self.api_tx);
+        let app = self.thread.join().unwrap();
+        let events = self.events.lock().unwrap().clone();
+        (app, events)
+    }
+}
+
 #[tokio::test]
 async fn short_pane_omp_answer_acquires_viewport_lease_answers_and_restores_headless_geometry() {
     let harness = harness(deploy_question());
     let omp = Arc::clone(&harness.omp);
-    let (mut real_app, public_pane_id, pane_id, terminal_id, _key_rx) =
-        real_app_with_headless_pane(160, 8);
-    let mut agent = harness.agent.clone();
-    agent.pane_id = public_pane_id.clone();
-
-    let events = Arc::new(Mutex::new(Vec::<LeaseEvent>::new()));
-    let events_app = Arc::clone(&events);
     let read_sizes = Arc::new(Mutex::new(Vec::<(u16, u16)>::new()));
     let read_sizes_app = Arc::clone(&read_sizes);
 
-    let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
-    let app_thread = std::thread::spawn(move || {
-        while let Some(message) = api_rx.blocking_recv() {
-            let id = message.request.id.clone();
-            match message.request.method {
-                Method::AgentGet(_) => {
-                    let _ = message.respond_to.send(
-                        json!({"id": id, "result": {"type": "agent_info", "agent": agent}})
-                            .to_string(),
-                    );
-                }
-                Method::PaneAskLeaseAcquire(ref params) => {
-                    events_app
-                        .lock()
-                        .unwrap()
-                        .push(LeaseEvent::Acquire(params.clone()));
-                    let raw = real_app.handle_api_request(message.request);
-                    let _ = message.respond_to.send(raw);
-                }
-                Method::PaneAskLeaseRelease(ref params) => {
-                    events_app
-                        .lock()
-                        .unwrap()
-                        .push(LeaseEvent::Release(params.clone()));
-                    let raw = real_app.handle_api_request(message.request);
-                    let _ = message.respond_to.send(raw);
-                }
-                Method::PaneRead(read) => {
-                    let (rows, cols) = real_app
-                        .state
-                        .runtime_for_pane_in_workspace(&real_app.terminal_runtimes, 0, pane_id)
-                        .unwrap()
-                        .current_size();
-                    read_sizes_app.lock().unwrap().push((rows, cols));
-                    let full = omp.lock().unwrap().screen();
-                    let text = clip_screen_to_rows(&full, rows);
-                    let _ = message.respond_to.send(
-                        json!({"id": id, "result": {"type": "pane_read", "read": {
-                            "pane_id": read.pane_id, "workspace_id": "w1", "tab_id": "w1:t1",
-                            "source": "visible", "format": "text", "text": text,
-                            "revision": 1, "truncated": false,
-                        }}})
-                        .to_string(),
-                    );
-                }
-                Method::PaneSendKeys(keys) => {
-                    let mut omp = omp.lock().unwrap();
-                    for key in &keys.keys {
-                        omp.press(key);
-                    }
-                    let _ = message
-                        .respond_to
-                        .send(json!({"id": id, "result": {"type": "ok"}}).to_string());
-                }
-                other => panic!("unexpected app request: {other:?}"),
+    let worker = ShortPaneWorker::spawn(
+        160,
+        8,
+        harness.agent.clone(),
+        |_, _, _| {},
+        Duration::ZERO,
+        false,
+        move |app, pane_id, id, method| match method {
+            Method::PaneRead(read) => {
+                let (rows, cols) = pane_size(app, pane_id);
+                read_sizes_app.lock().unwrap().push((rows, cols));
+                let full = omp.lock().unwrap().screen();
+                pane_read_response(&id, &read.pane_id, clip_screen_to_rows(&full, rows))
             }
-        }
-        real_app
-    });
+            Method::PaneSendKeys(keys) => {
+                let mut omp = omp.lock().unwrap();
+                for key in &keys.keys {
+                    omp.press(key);
+                }
+                json!({"id": id, "result": {"type": "ok"}}).to_string()
+            }
+            other => panic!("unexpected app request: {other:?}"),
+        },
+    );
 
     let mut params = harness.params("Ship it now");
-    params.target = public_pane_id.clone();
-    let response: Value =
-        serde_json::from_str(&answer_response("req-short".into(), &params, &api_tx, FAST)).unwrap();
-    drop(api_tx);
-    let real_app = app_thread.join().unwrap();
+    params.target = worker.public_pane_id.clone();
+    let pane_id = worker.pane_id;
+    let terminal_id = worker.terminal_id.clone();
+    let response: Value = serde_json::from_str(&answer_response(
+        "req-short".into(),
+        &params,
+        &worker.api_tx,
+        FAST,
+    ))
+    .unwrap();
+    let (real_app, events) = worker.finish();
 
     assert_eq!(response["result"]["status"], "answered", "{response}");
     let read_sizes = read_sizes.lock().unwrap();
@@ -2000,16 +2076,11 @@ async fn short_pane_omp_answer_acquires_viewport_lease_answers_and_restores_head
     assert!(
         read_sizes
             .iter()
-            .all(|&(r, c)| r == TARGET_ASK_ROWS && c == 160),
+            .all(|&(r, c)| r == crate::app::state::ASK_VIEWPORT_TARGET_ROWS && c == 160),
         "screen reads during ask must see expanded 160x40 pane: {read_sizes:?}"
     );
-    let final_size = real_app
-        .state
-        .runtime_for_pane_in_workspace(&real_app.terminal_runtimes, 0, pane_id)
-        .unwrap()
-        .current_size();
     assert_eq!(
-        final_size,
+        pane_size(&real_app, pane_id),
         (8, 160),
         "headless pane must restore exact pre-lease 160x8 geometry on Drop"
     );
@@ -2017,86 +2088,131 @@ async fn short_pane_omp_answer_acquires_viewport_lease_answers_and_restores_head
     assert_eq!(real_app.state.effective_pty_size(&terminal_id), None);
     real_app.state.assert_invariants_for_test();
 
-    let events = events.lock().unwrap();
     assert_eq!(events.len(), 2, "expected acquire + release: {events:?}");
-    let LeaseEvent::Acquire(acq) = &events[0] else {
-        panic!("expected acquire first: {events:?}");
+    let (LeaseEvent::Acquire(acq), LeaseEvent::Release(rel)) = (&events[0], &events[1]) else {
+        panic!("expected acquire + release: {events:?}");
     };
-    let LeaseEvent::Release(rel) = &events[1] else {
-        panic!("expected release second: {events:?}");
-    };
-    assert_eq!(acq.min_rows, MIN_ASK_ROWS);
-    assert_eq!(acq.target_cols, TARGET_ASK_COLS);
-    assert_eq!(acq.target_rows, TARGET_ASK_ROWS);
-    assert_eq!(acq.ttl_ms, ASK_VIEWPORT_LEASE_TTL_MS);
-    assert!(
-        acq.ttl_ms >= 300_000,
-        "backstop TTL must be at least 5 minutes for multi-field forms"
-    );
     assert_eq!(rel.lease_id, acq.lease_id);
+}
+
+#[tokio::test]
+async fn short_pane_successor_ask_survives_prior_ask_release_mid_drive() {
+    let harness = harness(deploy_question());
+    let omp = Arc::clone(&harness.omp);
+    let released_prior = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let released_prior_app = Arc::clone(&released_prior);
+
+    let worker = ShortPaneWorker::spawn(
+        160,
+        8,
+        harness.agent.clone(),
+        |app, public_pane_id, pane_id| {
+            // Prior headless pane had 9x18 cell metrics, and Ask #1 expanded it to 40 rows.
+            app.state
+                .runtime_for_pane_in_workspace(&app.terminal_runtimes, 0, pane_id)
+                .unwrap()
+                .resize(8, 160, 9, 18);
+            app.handle_api_request(Request {
+                id: "prior-ask-acq".into(),
+                method: Method::PaneAskLeaseAcquire(PaneAskLeaseAcquireParams {
+                    pane_id: public_pane_id.to_owned(),
+                    lease_id: 9001,
+                }),
+            });
+            assert_eq!(pane_size(app, pane_id), (40, 160));
+        },
+        Duration::ZERO,
+        false,
+        move |app, pane_id, id, method| match method {
+            Method::PaneRead(read) => {
+                // Release prior Ask #1 right as successor Ask #2 reads the selector.
+                if !released_prior_app.swap(true, Ordering::AcqRel) {
+                    app.handle_api_request(Request {
+                        id: "prior-ask-rel".into(),
+                        method: Method::PaneAskLeaseRelease(PaneAskLeaseReleaseParams {
+                            pane_id: read.pane_id.clone(),
+                            lease_id: 9001,
+                        }),
+                    });
+                }
+                let (rows, _) = pane_size(app, pane_id);
+                let full = omp.lock().unwrap().screen();
+                pane_read_response(&id, &read.pane_id, clip_screen_to_rows(&full, rows))
+            }
+            Method::PaneSendKeys(keys) => {
+                let mut omp = omp.lock().unwrap();
+                for key in &keys.keys {
+                    omp.press(key);
+                }
+                json!({"id": id, "result": {"type": "ok"}}).to_string()
+            }
+            other => panic!("unexpected app request: {other:?}"),
+        },
+    );
+
+    let mut params = harness.params("Ship it now");
+    params.target = worker.public_pane_id.clone();
+    let pane_id = worker.pane_id;
+    let terminal_id = worker.terminal_id.clone();
+    let response: Value = serde_json::from_str(&answer_response(
+        "req-successor".into(),
+        &params,
+        &worker.api_tx,
+        FAST,
+    ))
+    .unwrap();
+    let (real_app, events) = worker.finish();
+
+    assert!(released_prior.load(Ordering::Acquire));
+    assert_eq!(response["result"]["status"], "answered", "{response}");
+    assert_eq!(
+        pane_geometry(&real_app, pane_id),
+        (8, 160, 9, 18),
+        "successor Ask release must restore original 160x8 geometry with pixel metrics"
+    );
+    assert!(!real_app.state.pty_geometry_externally_owned(&terminal_id));
+    assert_eq!(
+        events.len(),
+        2,
+        "successor must acquire + release its own lease: {events:?}"
+    );
+    real_app.state.assert_invariants_for_test();
 }
 
 #[tokio::test]
 async fn short_pane_early_ask_ui_not_found_restores_headless_geometry() {
     let harness = harness(deploy_question());
-    let (mut real_app, public_pane_id, pane_id, terminal_id, _key_rx) =
-        real_app_with_headless_pane(160, 8);
-    let mut agent = harness.agent.clone();
-    agent.pane_id = public_pane_id.clone();
-
-    let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
-    let app_thread = std::thread::spawn(move || {
-        while let Some(message) = api_rx.blocking_recv() {
-            let id = message.request.id.clone();
-            match message.request.method {
-                Method::AgentGet(_) => {
-                    let _ = message.respond_to.send(
-                        json!({"id": id, "result": {"type": "agent_info", "agent": agent}})
-                            .to_string(),
-                    );
-                }
-                Method::PaneAskLeaseAcquire(_) | Method::PaneAskLeaseRelease(_) => {
-                    let raw = real_app.handle_api_request(message.request);
-                    let _ = message.respond_to.send(raw);
-                }
-                Method::PaneRead(read) => {
-                    // Return a screen without any Ask UI so `select_and_submit`
-                    // exits early with `ask_ui_not_found`.
-                    let _ = message.respond_to.send(
-                        json!({"id": id, "result": {"type": "pane_read", "read": {
-                            "pane_id": read.pane_id, "workspace_id": "w1", "tab_id": "w1:t1",
-                            "source": "visible", "format": "text", "text": "plain shell prompt $ ",
-                            "revision": 1, "truncated": false,
-                        }}})
-                        .to_string(),
-                    );
-                }
-                other => panic!("unexpected app request: {other:?}"),
+    let worker = ShortPaneWorker::spawn(
+        160,
+        8,
+        harness.agent.clone(),
+        |_, _, _| {},
+        Duration::ZERO,
+        false,
+        |_app, _pane_id, id, method| match method {
+            Method::PaneRead(read) => {
+                pane_read_response(&id, &read.pane_id, "plain shell prompt $ ".to_owned())
             }
-        }
-        real_app
-    });
+            other => panic!("unexpected app request: {other:?}"),
+        },
+    );
 
     let mut params = harness.params("Ship it now");
-    params.target = public_pane_id.clone();
+    params.target = worker.public_pane_id.clone();
+    let pane_id = worker.pane_id;
+    let terminal_id = worker.terminal_id.clone();
     let response: Value = serde_json::from_str(&answer_response(
         "req-not-found".into(),
         &params,
-        &api_tx,
+        &worker.api_tx,
         FAST,
     ))
     .unwrap();
-    drop(api_tx);
-    let real_app = app_thread.join().unwrap();
+    let (real_app, _events) = worker.finish();
 
     assert_eq!(error_code(&response), "ask_ui_not_found", "{response}");
-    let final_size = real_app
-        .state
-        .runtime_for_pane_in_workspace(&real_app.terminal_runtimes, 0, pane_id)
-        .unwrap()
-        .current_size();
     assert_eq!(
-        final_size,
+        pane_size(&real_app, pane_id),
         (8, 160),
         "headless pane must restore exact 160x8 geometry after ask_ui_not_found"
     );
@@ -2109,104 +2225,54 @@ async fn short_pane_early_ask_ui_not_found_restores_headless_geometry() {
 async fn short_pane_omp_form_acquires_viewport_lease_answers_and_releases() {
     let (harness, form) = form_harness();
     let fake = Arc::clone(&form);
-    let (mut real_app, public_pane_id, pane_id, terminal_id, _key_rx) =
-        real_app_with_headless_pane(160, 8);
-    let mut agent = harness.agent.clone();
-    agent.pane_id = public_pane_id.clone();
-
-    let events = Arc::new(Mutex::new(Vec::<LeaseEvent>::new()));
-    let events_app = Arc::clone(&events);
-
-    let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
-    let app_thread = std::thread::spawn(move || {
-        while let Some(message) = api_rx.blocking_recv() {
-            let id = message.request.id.clone();
-            match message.request.method {
-                Method::AgentGet(_) => {
-                    let _ = message.respond_to.send(
-                        json!({"id": id, "result": {"type": "agent_info", "agent": agent}})
-                            .to_string(),
-                    );
-                }
-                Method::PaneAskLeaseAcquire(ref params) => {
-                    events_app
-                        .lock()
-                        .unwrap()
-                        .push(LeaseEvent::Acquire(params.clone()));
-                    let raw = real_app.handle_api_request(message.request);
-                    let _ = message.respond_to.send(raw);
-                }
-                Method::PaneAskLeaseRelease(ref params) => {
-                    events_app
-                        .lock()
-                        .unwrap()
-                        .push(LeaseEvent::Release(params.clone()));
-                    let raw = real_app.handle_api_request(message.request);
-                    let _ = message.respond_to.send(raw);
-                }
-                Method::PaneRead(read) => {
-                    let (rows, _) = real_app
-                        .state
-                        .runtime_for_pane_in_workspace(&real_app.terminal_runtimes, 0, pane_id)
-                        .unwrap()
-                        .current_size();
-                    let full = fake.lock().unwrap().screen();
-                    let text = clip_screen_to_rows(&full, rows);
-                    let _ = message.respond_to.send(
-                        json!({"id": id, "result": {"type": "pane_read", "read": {
-                            "pane_id": read.pane_id, "workspace_id": "w1", "tab_id": "w1:t1",
-                            "source": "visible", "format": "text", "text": text,
-                            "revision": 1, "truncated": false,
-                        }}})
-                        .to_string(),
-                    );
-                }
-                Method::PaneSendKeys(keys) => {
-                    let mut fake = fake.lock().unwrap();
-                    for key in &keys.keys {
-                        fake.press(key);
-                    }
-                    let _ = message
-                        .respond_to
-                        .send(json!({"id": id, "result": {"type": "ok"}}).to_string());
-                }
-                Method::PaneSendInput(input) => {
-                    fake.lock().unwrap().type_text(&input.text);
-                    let _ = message
-                        .respond_to
-                        .send(json!({"id": id, "result": {"type": "ok"}}).to_string());
-                }
-                other => panic!("unexpected app request: {other:?}"),
+    let worker = ShortPaneWorker::spawn(
+        160,
+        8,
+        harness.agent.clone(),
+        |_, _, _| {},
+        Duration::ZERO,
+        false,
+        move |app, pane_id, id, method| match method {
+            Method::PaneRead(read) => {
+                let (rows, _) = pane_size(app, pane_id);
+                let full = fake.lock().unwrap().screen();
+                pane_read_response(&id, &read.pane_id, clip_screen_to_rows(&full, rows))
             }
-        }
-        real_app
-    });
+            Method::PaneSendKeys(keys) => {
+                let mut fake = fake.lock().unwrap();
+                for key in &keys.keys {
+                    fake.press(key);
+                }
+                json!({"id": id, "result": {"type": "ok"}}).to_string()
+            }
+            Method::PaneSendInput(input) => {
+                fake.lock().unwrap().type_text(&input.text);
+                json!({"id": id, "result": {"type": "ok"}}).to_string()
+            }
+            other => panic!("unexpected app request: {other:?}"),
+        },
+    );
 
     let params: AgentAnswerFormParams = serde_json::from_value(json!({
-        "target": public_pane_id,
+        "target": worker.public_pane_id,
         "ask_id": harness.ask_id(),
         "values": {"db": {"options": ["my"]}, "tools": {"options": ["tf"]}},
     }))
     .unwrap();
+    let pane_id = worker.pane_id;
+    let terminal_id = worker.terminal_id.clone();
     let response: Value = serde_json::from_str(&answer_form_response(
         "req-form-short".into(),
         &params,
-        &api_tx,
+        &worker.api_tx,
         FAST,
     ))
     .unwrap();
-    drop(api_tx);
-    let real_app = app_thread.join().unwrap();
+    let (real_app, events) = worker.finish();
 
     assert_eq!(response["result"]["status"], "answered", "{response}");
-    let final_size = real_app
-        .state
-        .runtime_for_pane_in_workspace(&real_app.terminal_runtimes, 0, pane_id)
-        .unwrap()
-        .current_size();
-    assert_eq!(final_size, (8, 160));
+    assert_eq!(pane_size(&real_app, pane_id), (8, 160));
     assert!(!real_app.state.pty_geometry_externally_owned(&terminal_id));
-    let events = events.lock().unwrap();
     assert_eq!(events.len(), 2, "expected acquire + release: {events:?}");
 }
 
@@ -2215,92 +2281,50 @@ async fn short_pane_releases_viewport_lease_on_drive_failure() {
     let (harness, form) = form_harness();
     form.lock().unwrap().touched = true;
     let fake = Arc::clone(&form);
-    let (mut real_app, public_pane_id, pane_id, terminal_id, _key_rx) =
-        real_app_with_headless_pane(160, 8);
-    let mut agent = harness.agent.clone();
-    agent.pane_id = public_pane_id.clone();
-
-    let events = Arc::new(Mutex::new(Vec::<LeaseEvent>::new()));
-    let events_app = Arc::clone(&events);
-
-    let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
-    let app_thread = std::thread::spawn(move || {
-        while let Some(message) = api_rx.blocking_recv() {
-            let id = message.request.id.clone();
-            match message.request.method {
-                Method::AgentGet(_) => {
-                    let _ = message.respond_to.send(
-                        json!({"id": id, "result": {"type": "agent_info", "agent": agent}})
-                            .to_string(),
-                    );
+    let worker = ShortPaneWorker::spawn(
+        160,
+        8,
+        harness.agent.clone(),
+        |_, _, _| {},
+        Duration::ZERO,
+        false,
+        move |app, pane_id, id, method| match method {
+            Method::PaneRead(read) => {
+                let (rows, _) = pane_size(app, pane_id);
+                let mut fake = fake.lock().unwrap();
+                if fake.touched {
+                    fake.focus = 1;
                 }
-                Method::PaneAskLeaseAcquire(ref params) => {
-                    events_app
-                        .lock()
-                        .unwrap()
-                        .push(LeaseEvent::Acquire(params.clone()));
-                    let raw = real_app.handle_api_request(message.request);
-                    let _ = message.respond_to.send(raw);
-                }
-                Method::PaneAskLeaseRelease(ref params) => {
-                    events_app
-                        .lock()
-                        .unwrap()
-                        .push(LeaseEvent::Release(params.clone()));
-                    let raw = real_app.handle_api_request(message.request);
-                    let _ = message.respond_to.send(raw);
-                }
-                Method::PaneRead(read) => {
-                    let (rows, _) = real_app
-                        .state
-                        .runtime_for_pane_in_workspace(&real_app.terminal_runtimes, 0, pane_id)
-                        .unwrap()
-                        .current_size();
-                    let mut fake = fake.lock().unwrap();
-                    if fake.touched {
-                        fake.focus = 1;
-                    }
-                    let text = clip_screen_to_rows(&fake.screen(), rows);
-                    let _ = message.respond_to.send(
-                        json!({"id": id, "result": {"type": "pane_read", "read": {
-                            "pane_id": read.pane_id, "workspace_id": "w1", "tab_id": "w1:t1",
-                            "source": "visible", "format": "text", "text": text,
-                            "revision": 1, "truncated": false,
-                        }}})
-                        .to_string(),
-                    );
-                }
-                other => panic!("unexpected app request: {other:?}"),
+                pane_read_response(
+                    &id,
+                    &read.pane_id,
+                    clip_screen_to_rows(&fake.screen(), rows),
+                )
             }
-        }
-        real_app
-    });
+            other => panic!("unexpected app request: {other:?}"),
+        },
+    );
 
     let params: AgentAnswerFormParams = serde_json::from_value(json!({
-        "target": public_pane_id,
+        "target": worker.public_pane_id,
         "ask_id": harness.ask_id(),
         "values": {"db": {"options": ["my"]}, "tools": {"options": ["tf"]}},
     }))
     .unwrap();
+    let pane_id = worker.pane_id;
+    let terminal_id = worker.terminal_id.clone();
     let response: Value = serde_json::from_str(&answer_form_response(
         "req-err".into(),
         &params,
-        &api_tx,
+        &worker.api_tx,
         FAST,
     ))
     .unwrap();
-    drop(api_tx);
-    let real_app = app_thread.join().unwrap();
+    let (real_app, events) = worker.finish();
 
     assert_eq!(error_code(&response), "ask_form_moved", "{response}");
-    let final_size = real_app
-        .state
-        .runtime_for_pane_in_workspace(&real_app.terminal_runtimes, 0, pane_id)
-        .unwrap()
-        .current_size();
-    assert_eq!(final_size, (8, 160));
+    assert_eq!(pane_size(&real_app, pane_id), (8, 160));
     assert!(!real_app.state.pty_geometry_externally_owned(&terminal_id));
-    let events = events.lock().unwrap();
     assert_eq!(
         events.len(),
         2,
@@ -2312,77 +2336,45 @@ async fn short_pane_releases_viewport_lease_on_drive_failure() {
 async fn tall_pane_at_threshold_does_not_acquire_viewport_lease() {
     let harness = harness(deploy_question());
     let omp = Arc::clone(&harness.omp);
-    let (mut real_app, public_pane_id, pane_id, terminal_id, _key_rx) =
-        real_app_with_headless_pane(120, MIN_ASK_ROWS);
-    let mut agent = harness.agent.clone();
-    agent.pane_id = public_pane_id.clone();
-
-    let events = Arc::new(Mutex::new(Vec::<LeaseEvent>::new()));
-    let events_app = Arc::clone(&events);
-
-    let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
-    let app_thread = std::thread::spawn(move || {
-        while let Some(message) = api_rx.blocking_recv() {
-            let id = message.request.id.clone();
-            match message.request.method {
-                Method::AgentGet(_) => {
-                    let _ = message.respond_to.send(
-                        json!({"id": id, "result": {"type": "agent_info", "agent": agent}})
-                            .to_string(),
-                    );
-                }
-                Method::PaneAskLeaseAcquire(ref params) => {
-                    events_app
-                        .lock()
-                        .unwrap()
-                        .push(LeaseEvent::Acquire(params.clone()));
-                    let raw = real_app.handle_api_request(message.request);
-                    let _ = message.respond_to.send(raw);
-                }
-                Method::PaneAskLeaseRelease(_) => {
-                    panic!("tall pane at MIN_ASK_ROWS must not send a release");
-                }
-                Method::PaneRead(read) => {
-                    let _ = message.respond_to.send(
-                        json!({"id": id, "result": {"type": "pane_read", "read": {
-                            "pane_id": read.pane_id, "workspace_id": "w1", "tab_id": "w1:t1",
-                            "source": "visible", "format": "text", "text": omp.lock().unwrap().screen(),
-                            "revision": 1, "truncated": false,
-                        }}})
-                        .to_string(),
-                    );
-                }
-                Method::PaneSendKeys(keys) => {
-                    let mut omp = omp.lock().unwrap();
-                    for key in &keys.keys {
-                        omp.press(key);
-                    }
-                    let _ = message
-                        .respond_to
-                        .send(json!({"id": id, "result": {"type": "ok"}}).to_string());
-                }
-                other => panic!("unexpected app request: {other:?}"),
+    let min_rows = crate::app::state::ASK_VIEWPORT_MIN_ROWS;
+    let worker = ShortPaneWorker::spawn(
+        120,
+        min_rows,
+        harness.agent.clone(),
+        |_, _, _| {},
+        Duration::ZERO,
+        false,
+        move |_app, _pane_id, id, method| match method {
+            Method::PaneRead(read) => {
+                pane_read_response(&id, &read.pane_id, omp.lock().unwrap().screen())
             }
-        }
-        real_app
-    });
+            Method::PaneSendKeys(keys) => {
+                let mut omp = omp.lock().unwrap();
+                for key in &keys.keys {
+                    omp.press(key);
+                }
+                json!({"id": id, "result": {"type": "ok"}}).to_string()
+            }
+            other => panic!("unexpected app request: {other:?}"),
+        },
+    );
 
     let mut params = harness.params("Ship it now");
-    params.target = public_pane_id.clone();
-    let response: Value =
-        serde_json::from_str(&answer_response("req-tall".into(), &params, &api_tx, FAST)).unwrap();
-    drop(api_tx);
-    let real_app = app_thread.join().unwrap();
+    params.target = worker.public_pane_id.clone();
+    let pane_id = worker.pane_id;
+    let terminal_id = worker.terminal_id.clone();
+    let response: Value = serde_json::from_str(&answer_response(
+        "req-tall".into(),
+        &params,
+        &worker.api_tx,
+        FAST,
+    ))
+    .unwrap();
+    let (real_app, events) = worker.finish();
 
     assert_eq!(response["result"]["status"], "answered", "{response}");
-    let final_size = real_app
-        .state
-        .runtime_for_pane_in_workspace(&real_app.terminal_runtimes, 0, pane_id)
-        .unwrap()
-        .current_size();
-    assert_eq!(final_size, (MIN_ASK_ROWS, 120));
+    assert_eq!(pane_size(&real_app, pane_id), (min_rows, 120));
     assert!(!real_app.state.pty_geometry_externally_owned(&terminal_id));
-    let events = events.lock().unwrap();
     assert_eq!(
         events.len(),
         1,
@@ -2394,114 +2386,70 @@ async fn tall_pane_at_threshold_does_not_acquire_viewport_lease() {
 async fn short_pane_does_not_collide_with_external_herdr_ask_viewer_id() {
     let harness = harness(deploy_question());
     let omp = Arc::clone(&harness.omp);
-    let (mut real_app, public_pane_id, pane_id, terminal_id, _key_rx) =
-        real_app_with_headless_pane(120, 8);
-    let mut agent = harness.agent.clone();
-    agent.pane_id = public_pane_id.clone();
-
-    // External viewer deliberately uses the colliding `viewer_id` `"herdr:ask:probe"` at 200x8.
-    real_app.handle_api_request(Request {
-        id: "ext-viewer".into(),
-        method: Method::PaneSetPtySize(crate::api::schema::PaneSetPtySizeParams {
-            pane_id: Some(public_pane_id.clone()),
-            cols: 200,
-            rows: 8,
-            cell_width_px: Some(9),
-            cell_height_px: Some(18),
-            lock: true,
-            viewer_id: Some("herdr:ask:probe".into()),
-            ttl_ms: Some(60_000),
-            require_stream: false,
-        }),
-    });
-    assert_eq!(
-        real_app
-            .state
-            .runtime_for_pane_in_workspace(&real_app.terminal_runtimes, 0, pane_id)
-            .unwrap()
-            .current_size(),
-        (8, 200)
-    );
-
-    let events = Arc::new(Mutex::new(Vec::<LeaseEvent>::new()));
-    let events_app = Arc::clone(&events);
-    let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
-    let app_thread = std::thread::spawn(move || {
-        while let Some(message) = api_rx.blocking_recv() {
-            let id = message.request.id.clone();
-            match message.request.method {
-                Method::AgentGet(_) => {
-                    let _ = message.respond_to.send(
-                        json!({"id": id, "result": {"type": "agent_info", "agent": agent}})
-                            .to_string(),
-                    );
-                }
-                Method::PaneAskLeaseAcquire(ref params) => {
-                    events_app
-                        .lock()
-                        .unwrap()
-                        .push(LeaseEvent::Acquire(params.clone()));
-                    let raw = real_app.handle_api_request(message.request);
-                    let _ = message.respond_to.send(raw);
-                }
-                Method::PaneAskLeaseRelease(ref params) => {
-                    events_app
-                        .lock()
-                        .unwrap()
-                        .push(LeaseEvent::Release(params.clone()));
-                    let raw = real_app.handle_api_request(message.request);
-                    let _ = message.respond_to.send(raw);
-                }
-                Method::PaneRead(read) => {
-                    let (rows, cols) = real_app
-                        .state
-                        .runtime_for_pane_in_workspace(&real_app.terminal_runtimes, 0, pane_id)
-                        .unwrap()
-                        .current_size();
-                    assert_eq!((rows, cols), (TARGET_ASK_ROWS, 200));
-                    let full = omp.lock().unwrap().screen();
-                    let text = clip_screen_to_rows(&full, rows);
-                    let _ = message.respond_to.send(
-                        json!({"id": id, "result": {"type": "pane_read", "read": {
-                            "pane_id": read.pane_id, "workspace_id": "w1", "tab_id": "w1:t1",
-                            "source": "visible", "format": "text", "text": text,
-                            "revision": 1, "truncated": false,
-                        }}})
-                        .to_string(),
-                    );
-                }
-                Method::PaneSendKeys(keys) => {
-                    let mut omp = omp.lock().unwrap();
-                    for key in &keys.keys {
-                        omp.press(key);
-                    }
-                    let _ = message
-                        .respond_to
-                        .send(json!({"id": id, "result": {"type": "ok"}}).to_string());
-                }
-                other => panic!("unexpected app request: {other:?}"),
+    let worker = ShortPaneWorker::spawn(
+        120,
+        8,
+        harness.agent.clone(),
+        |real_app, public_pane_id, pane_id| {
+            // External viewer deliberately uses the colliding `viewer_id` `"herdr:ask:probe"` at 200x8.
+            real_app.handle_api_request(Request {
+                id: "ext-viewer".into(),
+                method: Method::PaneSetPtySize(crate::api::schema::PaneSetPtySizeParams {
+                    pane_id: Some(public_pane_id.to_owned()),
+                    cols: 200,
+                    rows: 8,
+                    cell_width_px: Some(9),
+                    cell_height_px: Some(18),
+                    lock: true,
+                    viewer_id: Some("herdr:ask:probe".into()),
+                    ttl_ms: Some(60_000),
+                    require_stream: false,
+                }),
+            });
+            assert_eq!(pane_size(real_app, pane_id), (8, 200));
+        },
+        Duration::ZERO,
+        false,
+        move |app, pane_id, id, method| match method {
+            Method::PaneRead(read) => {
+                let (rows, cols) = pane_size(app, pane_id);
+                assert_eq!(
+                    (rows, cols),
+                    (crate::app::state::ASK_VIEWPORT_TARGET_ROWS, 200)
+                );
+                let full = omp.lock().unwrap().screen();
+                pane_read_response(&id, &read.pane_id, clip_screen_to_rows(&full, rows))
             }
-        }
-        real_app
-    });
+            Method::PaneSendKeys(keys) => {
+                let mut omp = omp.lock().unwrap();
+                for key in &keys.keys {
+                    omp.press(key);
+                }
+                json!({"id": id, "result": {"type": "ok"}}).to_string()
+            }
+            other => panic!("unexpected app request: {other:?}"),
+        },
+    );
 
     // Caller supplies `request_id = "probe"` (which previously produced `"herdr:ask:probe"`).
     let mut params = harness.params("Ship it now");
-    params.target = public_pane_id.clone();
-    let response: Value =
-        serde_json::from_str(&answer_response("probe".into(), &params, &api_tx, FAST)).unwrap();
-    drop(api_tx);
-    let real_app = app_thread.join().unwrap();
+    params.target = worker.public_pane_id.clone();
+    let pane_id = worker.pane_id;
+    let terminal_id = worker.terminal_id.clone();
+    let response: Value = serde_json::from_str(&answer_response(
+        "probe".into(),
+        &params,
+        &worker.api_tx,
+        FAST,
+    ))
+    .unwrap();
+    let (real_app, events) = worker.finish();
 
     assert_eq!(response["result"]["status"], "answered", "{response}");
     assert_eq!(
-        real_app
-            .state
-            .runtime_for_pane_in_workspace(&real_app.terminal_runtimes, 0, pane_id)
-            .unwrap()
-            .current_size(),
-        (8, 200),
-        "external viewer's 200x8 geometry must be restored intact"
+        pane_geometry(&real_app, pane_id),
+        (8, 200, 9, 18),
+        "external viewer's 200x8 geometry and pixel metrics must be restored intact"
     );
     assert_eq!(
         real_app.state.effective_pty_size(&terminal_id),
@@ -2514,100 +2462,53 @@ async fn short_pane_does_not_collide_with_external_herdr_ask_viewer_id() {
         .get(&terminal_id)
         .is_some_and(|viewers| viewers.contains_key("herdr:ask:probe")));
     assert!(real_app.state.pty_ask_leases.is_empty());
-    // Single atomic acquire + single release (no 2-step cols upgrade race).
-    assert_eq!(events.lock().unwrap().len(), 2);
+    assert_eq!(events.len(), 2);
 }
 
 #[tokio::test]
 async fn short_pane_acquire_timeout_still_releases_late_lease_on_drop() {
     let harness = harness(deploy_question());
     let omp = Arc::clone(&harness.omp);
-    let (mut real_app, public_pane_id, pane_id, terminal_id, _key_rx) =
-        real_app_with_headless_pane(160, 8);
-    let mut agent = harness.agent.clone();
-    agent.pane_id = public_pane_id.clone();
-
-    let events = Arc::new(Mutex::new(Vec::<LeaseEvent>::new()));
-    let events_app = Arc::clone(&events);
-    let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
-    let app_thread = std::thread::spawn(move || {
-        while let Some(message) = api_rx.blocking_recv() {
-            let id = message.request.id.clone();
-            match message.request.method {
-                Method::AgentGet(_) => {
-                    let _ = message.respond_to.send(
-                        json!({"id": id, "result": {"type": "agent_info", "agent": agent}})
-                            .to_string(),
-                    );
-                }
-                Method::PaneAskLeaseAcquire(ref params) => {
-                    // Delay longer than `lease_timeout` so the caller times out,
-                    // then STILL process the acquire on the app loop (simulating
-                    // a late-processed queued acquire).
-                    std::thread::sleep(Duration::from_millis(80));
-                    events_app
-                        .lock()
-                        .unwrap()
-                        .push(LeaseEvent::Acquire(params.clone()));
-                    let raw = real_app.handle_api_request(message.request);
-                    let _ = message.respond_to.send(raw);
-                }
-                Method::PaneAskLeaseRelease(ref params) => {
-                    events_app
-                        .lock()
-                        .unwrap()
-                        .push(LeaseEvent::Release(params.clone()));
-                    let raw = real_app.handle_api_request(message.request);
-                    let _ = message.respond_to.send(raw);
-                }
-                Method::PaneRead(read) => {
-                    let (rows, _) = real_app
-                        .state
-                        .runtime_for_pane_in_workspace(&real_app.terminal_runtimes, 0, pane_id)
-                        .unwrap()
-                        .current_size();
-                    let full = omp.lock().unwrap().screen();
-                    let text = clip_screen_to_rows(&full, rows);
-                    let _ = message.respond_to.send(
-                        json!({"id": id, "result": {"type": "pane_read", "read": {
-                            "pane_id": read.pane_id, "workspace_id": "w1", "tab_id": "w1:t1",
-                            "source": "visible", "format": "text", "text": text,
-                            "revision": 1, "truncated": false,
-                        }}})
-                        .to_string(),
-                    );
-                }
-                Method::PaneSendKeys(keys) => {
-                    let mut omp = omp.lock().unwrap();
-                    for key in &keys.keys {
-                        omp.press(key);
-                    }
-                    let _ = message
-                        .respond_to
-                        .send(json!({"id": id, "result": {"type": "ok"}}).to_string());
-                }
-                other => panic!("unexpected app request: {other:?}"),
+    let worker = ShortPaneWorker::spawn(
+        160,
+        8,
+        harness.agent.clone(),
+        |_, _, _| {},
+        Duration::from_millis(80),
+        false,
+        move |app, pane_id, id, method| match method {
+            Method::PaneRead(read) => {
+                let (rows, _) = pane_size(app, pane_id);
+                let full = omp.lock().unwrap().screen();
+                pane_read_response(&id, &read.pane_id, clip_screen_to_rows(&full, rows))
             }
-        }
-        real_app
-    });
+            Method::PaneSendKeys(keys) => {
+                let mut omp = omp.lock().unwrap();
+                for key in &keys.keys {
+                    omp.press(key);
+                }
+                json!({"id": id, "result": {"type": "ok"}}).to_string()
+            }
+            other => panic!("unexpected app request: {other:?}"),
+        },
+    );
 
     let mut timing = FAST;
     timing.lease_timeout = Duration::from_millis(25);
     let mut params = harness.params("Ship it now");
-    params.target = public_pane_id.clone();
+    params.target = worker.public_pane_id.clone();
+    let pane_id = worker.pane_id;
+    let terminal_id = worker.terminal_id.clone();
     let response: Value = serde_json::from_str(&answer_response(
         "req-timeout".into(),
         &params,
-        &api_tx,
+        &worker.api_tx,
         timing,
     ))
     .unwrap();
-    drop(api_tx);
-    let real_app = app_thread.join().unwrap();
+    let (real_app, events) = worker.finish();
 
     assert_eq!(response["result"]["status"], "answered", "{response}");
-    let events = events.lock().unwrap();
     assert_eq!(
         events.len(),
         2,
@@ -2618,11 +2519,7 @@ async fn short_pane_acquire_timeout_still_releases_late_lease_on_drop() {
     };
     assert_eq!(rel.lease_id, acq.lease_id);
     assert_eq!(
-        real_app
-            .state
-            .runtime_for_pane_in_workspace(&real_app.terminal_runtimes, 0, pane_id)
-            .unwrap()
-            .current_size(),
+        pane_size(&real_app, pane_id),
         (8, 160),
         "late-processed acquire must be cleaned up and headless 160x8 restored"
     );
@@ -2660,14 +2557,11 @@ fn short_pane_best_effort_continues_when_acquire_fails_explicitly() {
                     panic!("explicit pane_not_found rejection must not emit a stray release");
                 }
                 Method::PaneRead(read) => {
-                    let _ = message.respond_to.send(
-                        json!({"id": id, "result": {"type": "pane_read", "read": {
-                            "pane_id": read.pane_id, "workspace_id": "w1", "tab_id": "w1:t1",
-                            "source": "visible", "format": "text", "text": omp.lock().unwrap().screen(),
-                            "revision": 1, "truncated": false,
-                        }}})
-                        .to_string(),
-                    );
+                    let _ = message.respond_to.send(pane_read_response(
+                        &id,
+                        &read.pane_id,
+                        omp.lock().unwrap().screen(),
+                    ));
                 }
                 Method::PaneSendKeys(keys) => {
                     let mut omp = omp.lock().unwrap();
@@ -2702,63 +2596,42 @@ fn short_pane_best_effort_continues_when_acquire_fails_explicitly() {
 async fn short_pane_omp_dismiss_does_not_acquire_viewport_lease() {
     let harness = harness(deploy_question());
     let omp = Arc::clone(&harness.omp);
-    let (real_app, public_pane_id, pane_id, terminal_id, _key_rx) =
-        real_app_with_headless_pane(160, 8);
-    let mut agent = harness.agent.clone();
-    agent.pane_id = public_pane_id.clone();
-
-    let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
-    let app_thread = std::thread::spawn(move || {
-        while let Some(message) = api_rx.blocking_recv() {
-            let id = message.request.id.clone();
-            match message.request.method {
-                Method::AgentGet(_) => {
-                    let _ = message.respond_to.send(
-                        json!({"id": id, "result": {"type": "agent_info", "agent": agent}})
-                            .to_string(),
-                    );
+    let worker = ShortPaneWorker::spawn(
+        160,
+        8,
+        harness.agent.clone(),
+        |_, _, _| {},
+        Duration::ZERO,
+        true,
+        move |_app, _pane_id, id, method| match method {
+            Method::PaneSendKeys(keys) => {
+                let mut omp = omp.lock().unwrap();
+                for key in &keys.keys {
+                    omp.press(key);
                 }
-                Method::PaneAskLeaseAcquire(_) | Method::PaneAskLeaseRelease(_) => {
-                    panic!("dismiss_omp must not acquire or release a viewport lease");
-                }
-                Method::PaneSendKeys(keys) => {
-                    let mut omp = omp.lock().unwrap();
-                    for key in &keys.keys {
-                        omp.press(key);
-                    }
-                    let _ = message
-                        .respond_to
-                        .send(json!({"id": id, "result": {"type": "ok"}}).to_string());
-                }
-                other => panic!("unexpected app request: {other:?}"),
+                json!({"id": id, "result": {"type": "ok"}}).to_string()
             }
-        }
-        real_app
-    });
+            other => panic!("unexpected app request: {other:?}"),
+        },
+    );
 
     let params = AgentDismissAskParams {
-        target: public_pane_id.clone(),
+        target: worker.public_pane_id.clone(),
         ask_id: harness.ask_id(),
     };
+    let pane_id = worker.pane_id;
+    let terminal_id = worker.terminal_id.clone();
     let response: Value = serde_json::from_str(&dismiss_response(
         "req-dismiss-omp".into(),
         &params,
-        &api_tx,
+        &worker.api_tx,
         FAST,
     ))
     .unwrap();
-    drop(api_tx);
-    let real_app = app_thread.join().unwrap();
+    let (real_app, _events) = worker.finish();
 
     assert_eq!(response["result"]["dismissed"], true, "{response}");
-    assert_eq!(
-        real_app
-            .state
-            .runtime_for_pane_in_workspace(&real_app.terminal_runtimes, 0, pane_id)
-            .unwrap()
-            .current_size(),
-        (8, 160)
-    );
+    assert_eq!(pane_size(&real_app, pane_id), (8, 160));
     assert!(!real_app.state.pty_geometry_externally_owned(&terminal_id));
 }
 
@@ -2770,103 +2643,53 @@ async fn short_pane_agy_form_and_dismiss_acquire_and_release_lease() {
         "is_multi_select": false,
         "options": ["8080", "9090"]
     }]));
-    let (mut real_app, public_pane_id, pane_id, terminal_id, _key_rx) =
-        real_app_with_headless_pane(160, 8);
-    let mut agent = h_form.agent.clone();
-    agent.pane_id = public_pane_id.clone();
-    let fake = h_form.fake.clone();
-    let events_form = Arc::new(Mutex::new(Vec::<LeaseEvent>::new()));
-    let events_form_app = Arc::clone(&events_form);
-    let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
-    let app_thread = std::thread::spawn(move || {
-        while let Some(msg) = api_rx.blocking_recv() {
-            let id = msg.request.id.clone();
-            match msg.request.method {
-                Method::AgentGet(_) => {
-                    let _ = msg.respond_to.send(
-                        json!({"id": id, "result": {"type": "agent_info", "agent": agent}})
-                            .to_string(),
-                    );
-                }
-                Method::PaneAskLeaseAcquire(ref params) => {
-                    events_form_app
-                        .lock()
-                        .unwrap()
-                        .push(LeaseEvent::Acquire(params.clone()));
-                    let raw = real_app.handle_api_request(msg.request);
-                    let _ = msg.respond_to.send(raw);
-                }
-                Method::PaneAskLeaseRelease(ref params) => {
-                    events_form_app
-                        .lock()
-                        .unwrap()
-                        .push(LeaseEvent::Release(params.clone()));
-                    let raw = real_app.handle_api_request(msg.request);
-                    let _ = msg.respond_to.send(raw);
-                }
-                Method::PaneRead(read) => {
-                    let (rows, _) = real_app
-                        .state
-                        .runtime_for_pane_in_workspace(&real_app.terminal_runtimes, 0, pane_id)
-                        .unwrap()
-                        .current_size();
-                    let full = fake.lock().unwrap().screen();
-                    let text = clip_screen_to_rows(&full, rows);
-                    let _ = msg.respond_to.send(
-                        json!({"id": id, "result": {"type": "pane_read", "read": {
-                            "pane_id": read.pane_id, "workspace_id": "w9", "tab_id": "w9:t1",
-                            "source": "visible", "format": "text", "text": text,
-                            "revision": 1, "truncated": false,
-                        }}})
-                        .to_string(),
-                    );
-                }
-                Method::PaneSendKeys(params) => {
-                    let mut guard = fake.lock().unwrap();
-                    for key in &params.keys {
-                        guard.press(key);
-                    }
-                    let _ = msg
-                        .respond_to
-                        .send(json!({"id": id, "result": {"type": "ok"}}).to_string());
-                }
-                Method::PaneSendInput(params) => {
-                    fake.lock().unwrap().type_text(&params.text);
-                    let _ = msg
-                        .respond_to
-                        .send(json!({"id": id, "result": {"type": "ok"}}).to_string());
-                }
-                other => panic!("unexpected app method in short agy test: {other:?}"),
+    let fake_form = h_form.fake.clone();
+    let worker_form = ShortPaneWorker::spawn(
+        160,
+        8,
+        h_form.agent.clone(),
+        |_, _, _| {},
+        Duration::ZERO,
+        false,
+        move |app, pane_id, id, method| match method {
+            Method::PaneRead(read) => {
+                let (rows, _) = pane_size(app, pane_id);
+                let full = fake_form.lock().unwrap().screen();
+                pane_read_response(&id, &read.pane_id, clip_screen_to_rows(&full, rows))
             }
-        }
-        real_app
-    });
+            Method::PaneSendKeys(params) => {
+                let mut guard = fake_form.lock().unwrap();
+                for key in &params.keys {
+                    guard.press(key);
+                }
+                json!({"id": id, "result": {"type": "ok"}}).to_string()
+            }
+            Method::PaneSendInput(params) => {
+                fake_form.lock().unwrap().type_text(&params.text);
+                json!({"id": id, "result": {"type": "ok"}}).to_string()
+            }
+            other => panic!("unexpected app method in short agy test: {other:?}"),
+        },
+    );
     let form_params = AgentAnswerFormParams {
-        target: public_pane_id.clone(),
+        target: worker_form.public_pane_id.clone(),
         ask_id: h_form.ask_id.clone(),
         values: serde_json::from_value(json!({ "q1": { "options": ["9090"] } })).unwrap(),
     };
+    let pane_id = worker_form.pane_id;
+    let terminal_id = worker_form.terminal_id.clone();
     let r_form: Value = serde_json::from_str(&answer_form_response(
         "agy-short-form".into(),
         &form_params,
-        &api_tx,
+        &worker_form.api_tx,
         FAST,
     ))
     .unwrap();
-    drop(api_tx);
-    let real_app = app_thread.join().unwrap();
+    let (real_app, form_events) = worker_form.finish();
 
     assert_eq!(r_form["result"]["status"], "answered", "{r_form}");
-    assert_eq!(
-        real_app
-            .state
-            .runtime_for_pane_in_workspace(&real_app.terminal_runtimes, 0, pane_id)
-            .unwrap()
-            .current_size(),
-        (8, 160)
-    );
+    assert_eq!(pane_size(&real_app, pane_id), (8, 160));
     assert!(!real_app.state.pty_geometry_externally_owned(&terminal_id));
-    let form_events = events_form.lock().unwrap();
     assert_eq!(form_events.len(), 2, "{form_events:?}");
     let (LeaseEvent::Acquire(acq_form), LeaseEvent::Release(rel_form)) =
         (&form_events[0], &form_events[1])
@@ -2881,96 +2704,48 @@ async fn short_pane_agy_form_and_dismiss_acquire_and_release_lease() {
         "is_multi_select": false,
         "options": ["Yes", "No"]
     }]));
-    let (mut real_app, public_pane_id, pane_id, terminal_id, _key_rx) =
-        real_app_with_headless_pane(160, 8);
-    let mut agent = h_dis.agent.clone();
-    agent.pane_id = public_pane_id.clone();
-    let fake = h_dis.fake.clone();
-    let events_dis = Arc::new(Mutex::new(Vec::<LeaseEvent>::new()));
-    let events_dis_app = Arc::clone(&events_dis);
-    let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
-    let app_thread = std::thread::spawn(move || {
-        while let Some(msg) = api_rx.blocking_recv() {
-            let id = msg.request.id.clone();
-            match msg.request.method {
-                Method::AgentGet(_) => {
-                    let _ = msg.respond_to.send(
-                        json!({"id": id, "result": {"type": "agent_info", "agent": agent}})
-                            .to_string(),
-                    );
-                }
-                Method::PaneAskLeaseAcquire(ref params) => {
-                    events_dis_app
-                        .lock()
-                        .unwrap()
-                        .push(LeaseEvent::Acquire(params.clone()));
-                    let raw = real_app.handle_api_request(msg.request);
-                    let _ = msg.respond_to.send(raw);
-                }
-                Method::PaneAskLeaseRelease(ref params) => {
-                    events_dis_app
-                        .lock()
-                        .unwrap()
-                        .push(LeaseEvent::Release(params.clone()));
-                    let raw = real_app.handle_api_request(msg.request);
-                    let _ = msg.respond_to.send(raw);
-                }
-                Method::PaneRead(read) => {
-                    let (rows, _) = real_app
-                        .state
-                        .runtime_for_pane_in_workspace(&real_app.terminal_runtimes, 0, pane_id)
-                        .unwrap()
-                        .current_size();
-                    let full = fake.lock().unwrap().screen();
-                    let text = clip_screen_to_rows(&full, rows);
-                    let _ = msg.respond_to.send(
-                        json!({"id": id, "result": {"type": "pane_read", "read": {
-                            "pane_id": read.pane_id, "workspace_id": "w9", "tab_id": "w9:t1",
-                            "source": "visible", "format": "text", "text": text,
-                            "revision": 1, "truncated": false,
-                        }}})
-                        .to_string(),
-                    );
-                }
-                Method::PaneSendKeys(params) => {
-                    let mut guard = fake.lock().unwrap();
-                    for key in &params.keys {
-                        guard.press(key);
-                    }
-                    let _ = msg
-                        .respond_to
-                        .send(json!({"id": id, "result": {"type": "ok"}}).to_string());
-                }
-                other => panic!("unexpected app method in short agy dismiss test: {other:?}"),
+    let fake_dis = h_dis.fake.clone();
+    let worker_dis = ShortPaneWorker::spawn(
+        160,
+        8,
+        h_dis.agent.clone(),
+        |_, _, _| {},
+        Duration::ZERO,
+        false,
+        move |app, pane_id, id, method| match method {
+            Method::PaneRead(read) => {
+                let (rows, _) = pane_size(app, pane_id);
+                let full = fake_dis.lock().unwrap().screen();
+                pane_read_response(&id, &read.pane_id, clip_screen_to_rows(&full, rows))
             }
-        }
-        real_app
-    });
+            Method::PaneSendKeys(params) => {
+                let mut guard = fake_dis.lock().unwrap();
+                for key in &params.keys {
+                    guard.press(key);
+                }
+                json!({"id": id, "result": {"type": "ok"}}).to_string()
+            }
+            other => panic!("unexpected app method in short agy dismiss test: {other:?}"),
+        },
+    );
     let dis_params = AgentDismissAskParams {
-        target: public_pane_id.clone(),
+        target: worker_dis.public_pane_id.clone(),
         ask_id: h_dis.ask_id.clone(),
     };
+    let pane_id = worker_dis.pane_id;
+    let terminal_id = worker_dis.terminal_id.clone();
     let r_dis: Value = serde_json::from_str(&dismiss_response(
         "agy-short-dis".into(),
         &dis_params,
-        &api_tx,
+        &worker_dis.api_tx,
         FAST,
     ))
     .unwrap();
-    drop(api_tx);
-    let real_app = app_thread.join().unwrap();
+    let (real_app, dis_events) = worker_dis.finish();
 
     assert_eq!(r_dis["result"]["dismissed"], true, "{r_dis}");
-    assert_eq!(
-        real_app
-            .state
-            .runtime_for_pane_in_workspace(&real_app.terminal_runtimes, 0, pane_id)
-            .unwrap()
-            .current_size(),
-        (8, 160)
-    );
+    assert_eq!(pane_size(&real_app, pane_id), (8, 160));
     assert!(!real_app.state.pty_geometry_externally_owned(&terminal_id));
-    let dis_events = events_dis.lock().unwrap();
     assert_eq!(dis_events.len(), 2, "{dis_events:?}");
     let (LeaseEvent::Acquire(acq_dis), LeaseEvent::Release(rel_dis)) =
         (&dis_events[0], &dis_events[1])

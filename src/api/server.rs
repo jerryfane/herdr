@@ -3589,10 +3589,38 @@ pub(super) enum DispatchOutcome {
     /// App loop processed the request and returned a JSON response.
     Response(String),
     /// Request could not be enqueued on `api_tx` (app never saw it).
-    NotSent,
-    /// Request was enqueued on `api_tx`, then waiting for the reply timed out
-    /// or the reply channel disconnected before a reply arrived.
-    Uncertain,
+    NotSent(String),
+    /// Request was enqueued on `api_tx`, then waiting for the reply timed out.
+    TimedOut(Duration),
+    /// Request was enqueued on `api_tx`, then the reply channel disconnected.
+    Disconnected,
+}
+
+fn dispatch_to_app_raw(
+    request: Request,
+    api_tx: &ApiRequestSender,
+    timeout: Option<Duration>,
+    response_write_complete: Option<std::sync::mpsc::Receiver<()>>,
+) -> DispatchOutcome {
+    let (respond_to, response_rx) = std::sync::mpsc::channel();
+    if let Err(err) = api_tx.send(ApiRequestMessage {
+        request,
+        respond_to,
+        response_write_complete,
+    }) {
+        return DispatchOutcome::NotSent(err.to_string());
+    }
+    match timeout {
+        Some(timeout) => match response_rx.recv_timeout(timeout) {
+            Ok(response) => DispatchOutcome::Response(response),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => DispatchOutcome::TimedOut(timeout),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => DispatchOutcome::Disconnected,
+        },
+        None => match response_rx.recv() {
+            Ok(response) => DispatchOutcome::Response(response),
+            Err(_) => DispatchOutcome::Disconnected,
+        },
+    }
 }
 
 pub(super) fn dispatch_to_app_outcome(
@@ -3600,25 +3628,7 @@ pub(super) fn dispatch_to_app_outcome(
     api_tx: &ApiRequestSender,
     timeout: Option<Duration>,
 ) -> DispatchOutcome {
-    let (respond_to, response_rx) = std::sync::mpsc::channel();
-    if api_tx
-        .send(ApiRequestMessage {
-            request,
-            respond_to,
-            response_write_complete: None,
-        })
-        .is_err()
-    {
-        return DispatchOutcome::NotSent;
-    }
-    let received = match timeout {
-        Some(timeout) => response_rx.recv_timeout(timeout).ok(),
-        None => response_rx.recv().ok(),
-    };
-    match received {
-        Some(response) => DispatchOutcome::Response(response),
-        None => DispatchOutcome::Uncertain,
-    }
+    dispatch_to_app_raw(request, api_tx, timeout, None)
 }
 
 pub(super) fn dispatch_to_app_with_timeout(
@@ -3651,52 +3661,31 @@ fn dispatch_to_app(
     timeout_response: Option<(&str, &str)>,
 ) -> String {
     let request_id = request.id.clone();
-    let (respond_to, response_rx) = std::sync::mpsc::channel();
-    if let Err(err) = api_tx.send(ApiRequestMessage {
-        request,
-        respond_to,
-        response_write_complete,
-    }) {
-        return error_response_json(
+    match dispatch_to_app_raw(request, api_tx, timeout, response_write_complete) {
+        DispatchOutcome::Response(response) => response,
+        DispatchOutcome::NotSent(err) => error_response_json(
             request_id,
             "server_unavailable",
             format!("failed to dispatch request: {err}"),
-        );
-    }
-
-    let response = match timeout {
-        Some(timeout) => response_rx.recv_timeout(timeout).map_err(|err| match err {
-            std::sync::mpsc::RecvTimeoutError::Timeout => std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!(
-                    "timed out waiting for app response after {} ms",
-                    timeout.as_millis()
-                ),
-            ),
-            std::sync::mpsc::RecvTimeoutError::Disconnected => std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "app response channel closed",
-            ),
-        }),
-        None => response_rx
-            .recv()
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::BrokenPipe, err)),
-    };
-
-    match response {
-        Ok(response) => response,
-        Err(err) => {
-            if err.kind() == std::io::ErrorKind::TimedOut {
-                if let Some((code, message)) = timeout_response {
-                    return error_response_json(request_id, code, message.into());
-                }
+        ),
+        DispatchOutcome::TimedOut(elapsed) => {
+            if let Some((code, message)) = timeout_response {
+                return error_response_json(request_id, code, message.into());
             }
             error_response_json(
                 request_id,
                 "server_unavailable",
-                format!("request handling failed: {err}"),
+                format!(
+                    "request handling failed: timed out waiting for app response after {} ms",
+                    elapsed.as_millis()
+                ),
             )
         }
+        DispatchOutcome::Disconnected => error_response_json(
+            request_id,
+            "server_unavailable",
+            "request handling failed: app response channel closed".into(),
+        ),
     }
 }
 

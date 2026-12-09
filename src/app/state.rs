@@ -809,6 +809,17 @@ pub struct WidthLease {
     pub expires_at: std::time::Instant,
 }
 
+/// Minimum visible PTY rows before an internal Ask viewport lease expands a
+/// short pane so the agent's Ask UI is not clipped.
+pub(crate) const ASK_VIEWPORT_MIN_ROWS: u16 = 32;
+/// Target temporary PTY dimensions while driving an Ask UI on a short pane.
+pub(crate) const ASK_VIEWPORT_TARGET_ROWS: u16 = 40;
+pub(crate) const ASK_VIEWPORT_TARGET_COLS: u16 = 100;
+/// Independent abandonment backstop TTL for temporary Ask viewport leases
+/// (decoupled from external viewer `DEFAULT_PTY_LEASE_TTL`). Long enough for
+/// multi-field interactive forms while ensuring cleanup if release is lost.
+pub(crate) const ASK_VIEWPORT_LEASE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// One internal temporary viewport lease held while driving an Ask UI on a
 /// short pane. Kept separate from external [`AppState::pty_width_leases`] so no
 /// caller-supplied `viewer_id` can ever collide with, overwrite, or release an
@@ -821,12 +832,13 @@ pub(crate) struct AskViewportLeaseEntry {
 }
 
 /// Active internal Ask viewport leases for one terminal, together with the
-/// exact pre-Ask `(rows, cols)` captured before the first Ask lease expanded
-/// the pane so releasing (or expiring) the last Ask lease restores that exact
-/// geometry on headless panes when no external viewer lease remains.
+/// complete pre-Ask `(rows, cols, cell_width_px, cell_height_px)` geometry
+/// captured before the first Ask lease expanded the pane (or updated by a
+/// parting viewer handoff while Ask is active) so releasing or expiring the
+/// last Ask lease restores that exact geometry on headless panes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TerminalAskLeases {
-    pub restore_size: (u16, u16),
+    pub restore_geometry: (u16, u16, u32, u32),
     pub leases: std::collections::HashMap<u64, AskViewportLeaseEntry>,
 }
 
@@ -838,8 +850,11 @@ pub(crate) enum AskLeaseRemoval {
     /// Removed `lease_id`, and at least one other Ask lease remains active.
     RemovedStillActive,
     /// Removed the last Ask lease on the terminal; carries the pre-Ask
-    /// `(rows, cols)` to restore when no external viewer lease remains.
-    RemovedLast { restore_size: (u16, u16) },
+    /// `(rows, cols, cell_width_px, cell_height_px)` to restore when no
+    /// external viewer lease remains.
+    RemovedLast {
+        restore_geometry: (u16, u16, u32, u32),
+    },
 }
 
 /// A per-terminal shrink waiting out the debounce window before it is applied, so
@@ -1128,18 +1143,18 @@ impl AppState {
     }
 
     /// Insert one internal Ask viewport lease for a terminal, recording
-    /// `restore_size` when this is the first active Ask lease on `terminal_id`.
+    /// `restore_geometry` when this is the first active Ask lease on `terminal_id`.
     pub(crate) fn insert_pty_ask_lease(
         &mut self,
         terminal_id: &crate::terminal::TerminalId,
         lease_id: u64,
-        restore_size: (u16, u16),
+        restore_geometry: (u16, u16, u32, u32),
         lease: AskViewportLeaseEntry,
     ) {
         self.pty_ask_leases
             .entry(terminal_id.clone())
             .or_insert_with(|| TerminalAskLeases {
-                restore_size,
+                restore_geometry,
                 leases: std::collections::HashMap::new(),
             })
             .leases
@@ -1161,12 +1176,23 @@ impl AppState {
             return AskLeaseRemoval::NotFound;
         }
         if ask.leases.is_empty() {
-            let restore_size = ask.restore_size;
+            let restore_geometry = ask.restore_geometry;
             self.pty_ask_leases.remove(terminal_id);
-            AskLeaseRemoval::RemovedLast { restore_size }
+            AskLeaseRemoval::RemovedLast { restore_geometry }
         } else {
             AskLeaseRemoval::RemovedStillActive
         }
+    }
+
+    /// Whether `terminal_id` has any non-expired external viewer width lease at `now`.
+    pub(crate) fn has_live_viewer_pty_lease(
+        &self,
+        terminal_id: &crate::terminal::TerminalId,
+        now: std::time::Instant,
+    ) -> bool {
+        self.pty_width_leases
+            .get(terminal_id)
+            .is_some_and(|viewers| viewers.values().any(|lease| lease.expires_at > now))
     }
 
     /// Locate the terminal currently holding an internal Ask lease `lease_id`.
@@ -1298,7 +1324,17 @@ impl AppState {
         &self,
         terminal_id: &crate::terminal::TerminalId,
     ) -> Option<(u16, u16, u32, u32)> {
-        let now = std::time::Instant::now();
+        self.effective_pty_size_at(terminal_id, std::time::Instant::now())
+    }
+
+    /// Same as [`AppState::effective_pty_size`], evaluated at a caller-provided
+    /// `now` snapshot so expiry sweeps, releases, and acquires agree on live
+    /// leases at one instant.
+    pub(crate) fn effective_pty_size_at(
+        &self,
+        terminal_id: &crate::terminal::TerminalId,
+        now: std::time::Instant,
+    ) -> Option<(u16, u16, u32, u32)> {
         let viewer_eff = self.pty_width_leases.get(terminal_id).and_then(|viewers| {
             viewers
                 .values()
@@ -1319,13 +1355,14 @@ impl AppState {
                 .filter(|lease| lease.expires_at > now)
                 .map(|lease| (lease.cols, lease.rows))
                 .reduce(|(c1, r1), (c2, r2)| (c1.max(c2), r1.max(r2)))
+                .map(|(cols, rows)| (cols, rows, ask.restore_geometry.2, ask.restore_geometry.3))
         });
         match (viewer_eff, ask_eff) {
-            (Some((v_cols, v_rows, cw, ch)), Some((a_cols, a_rows))) => {
+            (Some((v_cols, v_rows, cw, ch)), Some((a_cols, a_rows, _, _))) => {
                 Some((v_rows.max(a_rows), v_cols.max(a_cols), cw, ch))
             }
             (Some((v_cols, v_rows, cw, ch)), None) => Some((v_rows, v_cols, cw, ch)),
-            (None, Some((a_cols, a_rows))) => Some((a_rows, a_cols, 0, 0)),
+            (None, Some((a_cols, a_rows, cw, ch))) => Some((a_rows, a_cols, cw, ch)),
             (None, None) => None,
         }
     }

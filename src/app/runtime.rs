@@ -115,8 +115,10 @@ impl App {
             }
             !viewers.is_empty()
         });
-        let mut ask_restores: std::collections::HashMap<crate::terminal::TerminalId, (u16, u16)> =
-            std::collections::HashMap::new();
+        let mut ask_restores: std::collections::HashMap<
+            crate::terminal::TerminalId,
+            (u16, u16, u32, u32),
+        > = std::collections::HashMap::new();
         self.state.pty_ask_leases.retain(|terminal_id, ask| {
             let before = ask.leases.len();
             ask.leases.retain(|_, lease| lease.expires_at > now);
@@ -124,7 +126,7 @@ impl App {
                 evicted_any = true;
                 dirty.insert(terminal_id.clone());
                 if ask.leases.is_empty() {
-                    ask_restores.insert(terminal_id.clone(), ask.restore_size);
+                    ask_restores.insert(terminal_id.clone(), ask.restore_geometry);
                 }
             }
             !ask.leases.is_empty()
@@ -142,23 +144,14 @@ impl App {
         let mut applied = false;
         if !dirty.is_empty() {
             for (ws_idx, pane_id, terminal_id) in self.state.pane_locations_for_terminals(&dirty) {
-                if !self.state.has_any_pty_lease(&terminal_id) {
-                    if let Some((restore_rows, restore_cols)) =
-                        ask_restores.get(&terminal_id).copied()
-                    {
-                        // The last Ask lease expired on a headless pane with no
-                        // remaining viewer lease: restore the pre-Ask geometry.
-                        self.state.pty_pending_shrinks.remove(&terminal_id);
-                        let prev = self
-                            .state
-                            .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
-                            .map(|runtime| runtime.current_size());
-                        self.resize_pane_runtime(ws_idx, pane_id, restore_rows, restore_cols, 0, 0);
-                        if prev != Some((restore_rows, restore_cols)) {
-                            applied = true;
-                        }
-                        continue;
-                    }
+                if let Some(restore_geometry) = ask_restores.get(&terminal_id).copied() {
+                    applied |= self.reconcile_after_last_ask_lease_removed(
+                        &terminal_id,
+                        restore_geometry,
+                        now,
+                        false,
+                    );
+                    continue;
                 }
                 // The sweep only ever applies debounced shrinks (or grows that
                 // race in), never an immediate shrink.
@@ -184,6 +177,47 @@ impl App {
         applied || evicted_any
     }
 
+    /// Reconcile a terminal's PTY geometry after its last Ask viewport lease
+    /// was removed (either by explicit release or by TTL expiry) using the same
+    /// `now` snapshot. If any live external viewer lease remains at `now`,
+    /// reconcile to that viewer (`immediate_viewer_shrink` controls whether a
+    /// shrink applies immediately or debounced); otherwise restore the captured
+    /// full `restore_geometry` (including cell pixel metrics) immediately and
+    /// leave no persisted lock behind.
+    pub(crate) fn reconcile_after_last_ask_lease_removed(
+        &mut self,
+        terminal_id: &crate::terminal::TerminalId,
+        restore_geometry: (u16, u16, u32, u32),
+        now: Instant,
+        immediate_viewer_shrink: bool,
+    ) -> bool {
+        let Some((ws_idx, pane_id)) = self.state.pane_location_for_terminal(terminal_id) else {
+            self.state.pty_pending_shrinks.remove(terminal_id);
+            return false;
+        };
+        if self.state.effective_pty_size_at(terminal_id, now).is_some() {
+            return self.reconcile_pty_lease_size(
+                ws_idx,
+                pane_id,
+                terminal_id,
+                now,
+                immediate_viewer_shrink,
+            );
+        }
+        self.state.pty_pending_shrinks.remove(terminal_id);
+        let prev = self
+            .state
+            .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
+            .map(|runtime| runtime.current_geometry());
+        let (rows, cols, cell_width_px, cell_height_px) = restore_geometry;
+        self.resize_pane_runtime(ws_idx, pane_id, rows, cols, cell_width_px, cell_height_px);
+        let next = self
+            .state
+            .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
+            .map(|runtime| runtime.current_geometry());
+        prev != next
+    }
+
     /// Reconcile a terminal's real PTY winsize toward the width arbiter's
     /// effective size (#137). Grows (or an unchanged size) always apply
     /// immediately. Shrinks apply immediately when `immediate` is set — used for
@@ -204,14 +238,14 @@ impl App {
         now: Instant,
         immediate: bool,
     ) -> bool {
-        let effective = self.state.effective_pty_size(terminal_id);
+        let effective = self.state.effective_pty_size_at(terminal_id, now);
 
         // Read the current winsize under a scoped immutable borrow so the lease /
         // pending-shrink maps can be mutated afterwards without a borrow conflict.
-        let Some((cur_rows, cur_cols)) = self
+        let Some(cur_geometry @ (cur_rows, cur_cols, _, _)) = self
             .state
             .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
-            .map(|runtime| runtime.current_size())
+            .map(|runtime| runtime.current_geometry())
         else {
             // Pane/runtime is gone: nothing to resize. Drop any stale pending
             // shrink so it cannot leak.
@@ -231,7 +265,11 @@ impl App {
         if immediate || (rows >= cur_rows && cols >= cur_cols) {
             self.state.pty_pending_shrinks.remove(terminal_id);
             self.resize_pane_runtime(ws_idx, pane_id, rows, cols, cell_width_px, cell_height_px);
-            return (rows, cols) != (cur_rows, cur_cols);
+            let next = self
+                .state
+                .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
+                .map(|runtime| runtime.current_geometry());
+            return next != Some(cur_geometry);
         }
 
         // Debounced shrink (a wider viewer left): honour (or arm) the debounce.

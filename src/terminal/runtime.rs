@@ -664,6 +664,10 @@ impl TerminalRuntime {
         self.0.current_size()
     }
 
+    pub(crate) fn current_geometry(&self) -> (u16, u16, u32, u32) {
+        self.0.current_geometry()
+    }
+
     pub(crate) fn content_seq(&self) -> u64 {
         self.0.content_seq()
     }
