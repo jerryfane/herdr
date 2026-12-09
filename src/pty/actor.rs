@@ -136,6 +136,7 @@ mod windows {
         },
     }
 
+    #[derive(Debug)]
     struct SubmissionPartAck {
         written: bool,
         write_seq: Option<u64>,
@@ -509,8 +510,9 @@ mod windows {
                         }
                     };
                     let failed = ack.result.as_ref().is_err_and(|err| {
-                        err.kind() != std::io::ErrorKind::TimedOut
-                            && !(err.kind() == super::SUBMISSION_TEXT_UNWRITTEN && !ack.written)
+                        let withheld =
+                            err.kind() == super::SUBMISSION_TEXT_UNWRITTEN && !ack.written;
+                        err.kind() != std::io::ErrorKind::TimedOut && !withheld
                     });
                     // Wake synchronous shutdown directly; it may be blocking the executor
                     // worker that would otherwise receive the async acknowledgement.
@@ -646,10 +648,12 @@ mod windows {
                         }
                     }
                     let failed = ack.result.as_ref().is_err_and(|err| {
+                        let withheld =
+                            err.kind() == super::SUBMISSION_TEXT_UNWRITTEN && !ack.text_written;
                         !matches!(
                             err.kind(),
                             std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted
-                        ) && !(err.kind() == super::SUBMISSION_TEXT_UNWRITTEN && !ack.text_written)
+                        ) && !withheld
                     });
                     let _ = reply.send(ack);
                     if failed {
