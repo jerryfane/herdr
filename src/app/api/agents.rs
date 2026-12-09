@@ -16,6 +16,60 @@ const AGENT_PROMPT_SUBMIT_DELAY_MAX: Duration = Duration::from_millis(800);
 const AGENT_PROMPT_SUBMIT_DELAY_STEP: Duration = Duration::from_millis(50);
 const AGENT_PROMPT_SUBMIT_DELAY_BYTE_STEP: usize = 512;
 const AGENT_PROMPT_SUBMIT_DELAY_MULTILINE_THRESHOLD: usize = 3;
+const AGY_SURVEY_DISMISS_TIMEOUT: Duration = Duration::from_millis(1200);
+const AGY_SURVEY_DISMISS_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const AGY_SURVEY_DISMISS_COOLDOWN: Duration = Duration::from_millis(1500);
+
+/// Returns true when `text` ends with an `agy` `@`-mention token that opens
+/// the `@` file picker (`↑/↓ Navigate · enter Select · tab Complete`) on paste,
+/// causing a subsequent `Enter` to select the first match instead of submitting.
+///
+/// Verified against live `agy 1.5.27`:
+/// - `check @AGENTS`, `check @`, `check (@Cargo` open the `@` file picker.
+/// - `email foo@bar.com` (word char before `@`) does not.
+/// - Appending a single trailing space prevents the picker from opening without
+///   risking `Esc` (which would cancel a running turn).
+fn agy_prompt_ends_with_at_mention(text: &str) -> bool {
+    let Some(last_char) = text.chars().next_back() else {
+        return false;
+    };
+    if last_char.is_whitespace() {
+        return false;
+    }
+    let token_start = text.rfind(char::is_whitespace).map_or(0, |idx| {
+        idx + text[idx..].chars().next().map_or(1, char::len_utf8)
+    });
+    let token = &text[token_start..];
+    token
+        .match_indices('@')
+        .any(|(at_pos, _)| match token[..at_pos].chars().next_back() {
+            None => true,
+            Some(prev) => !prev.is_alphanumeric() && prev != '_',
+        })
+}
+
+/// Returns true when pasting `text` into `agy` would cause the following
+/// `Enter` to be eaten by either the `@` file picker or trailing-`\` line
+/// continuation. Slash commands (`/compact`, `/model`, `/plan`) execute on the
+/// first `Enter` in `agy` and are intentionally left untouched.
+fn agy_prompt_needs_trailing_space(text: &str) -> bool {
+    text.ends_with('\\') || agy_prompt_ends_with_at_mention(text)
+}
+
+fn agy_prepare_prompt_text(text: &str, bracketed: bool) -> std::borrow::Cow<'_, str> {
+    let effective = if bracketed {
+        crate::app::api_helpers::sanitize_bracketed_paste_text(text)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    if agy_prompt_needs_trailing_space(&effective) {
+        let mut padded = effective.into_owned();
+        padded.push(' ');
+        std::borrow::Cow::Owned(padded)
+    } else {
+        effective
+    }
+}
 
 /// Scales the paste-to-Enter submit delay gently for larger or multiline
 /// prompts while preserving the 300ms baseline for short single-line prompts.
@@ -485,11 +539,16 @@ impl App {
             let Ok((id, agent, completion, outcome, prompt_log_entry)) = handoff_rx.recv() else {
                 return;
             };
-            let result = completion.recv();
+            let wait_result = match completion {
+                PromptCompletion::Ready(rx) => PromptWaitResult::Completion(rx.recv()),
+                PromptCompletion::DismissAgySurveyThenSubmit(deferred) => {
+                    wait_for_agy_survey_clear_and_submit(*deferred)
+                }
+            };
             // The completion is the submission's own report: Ok once Enter was
             // written. Anything else drops the handle, which reports failure.
             // Either way the record is resolved before the caller hears back.
-            let delivered = matches!(result, Ok(Ok(())));
+            let delivered = matches!(wait_result, PromptWaitResult::Completion(Ok(Ok(()))));
             let tracked_delivery = delivered && outcome.is_some();
             match (outcome, delivered) {
                 (Some(outcome), true) => outcome.delivered(),
@@ -512,7 +571,12 @@ impl App {
                     tracing::debug!("app event channel closed before a prompt log entry settled");
                 }
             }
-            let response = encode_prompt_completion_response(id, agent, result);
+            let response = match wait_result {
+                PromptWaitResult::Completion(result) => {
+                    encode_prompt_completion_response(id, agent, result)
+                }
+                PromptWaitResult::Error { code, message } => encode_error(id, code, message),
+            };
             let _ = waiter_respond_to.send(response);
         });
         if let Err(err) = spawned {
@@ -1413,10 +1477,31 @@ impl App {
         // Capturing it after the blocking acknowledgement would adopt whatever
         // occupies the pane by then as the expected occupant.
         let expected_group = super::super::agents::capture_occupant_group(runtime);
+        let agy_survey_active = expected_agent == crate::detect::Agent::Antigravity
+            && crate::api::answer::agy::screen_has_proactive_feedback_survey(
+                &runtime.composer_frame().0.screen,
+            );
+        let agy_survey_skip_key = if agy_survey_active {
+            let zero = crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('0'),
+                crossterm::event::KeyModifiers::NONE,
+            );
+            let encoded = runtime.encode_terminal_key(zero.into());
+            Some(if encoded.is_empty() {
+                b"0".to_vec()
+            } else {
+                encoded
+            })
+        } else {
+            None
+        };
+        let wire_text = if expected_agent == crate::detect::Agent::Antigravity {
+            agy_prepare_prompt_text(&params.text, bracketed)
+        } else {
+            std::borrow::Cow::Borrowed(params.text.as_str())
+        };
         let (text, enter) = crate::app::api_helpers::encode_api_submission_parts_with_bracketed(
-            runtime,
-            &params.text,
-            bracketed,
+            runtime, &wire_text, bracketed,
         );
         let text = if expected_agent == crate::detect::Agent::Codex && (cfg!(windows) || !bracketed)
         {
@@ -1426,11 +1511,16 @@ impl App {
         } else {
             text
         };
-        let submit_delay = agent_prompt_submit_delay(&params.text);
+        let submit_delay = agent_prompt_submit_delay(&wire_text);
         let composer_baseline = runtime.detection_content_seq();
+        let pre_enter_baseline =
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(composer_baseline));
         let submit_watch = std::sync::Arc::new(crate::terminal::PromptSubmitWatch::default());
-        let occupant_check =
-            super::super::agents::runtime_agent_guard(runtime, expected_agent, expected_group);
+        let occupant_check: std::sync::Arc<dyn Fn() -> bool + Send + Sync> = std::sync::Arc::from(
+            super::super::agents::runtime_agent_guard(runtime, expected_agent, expected_group),
+        );
+        let guard_occupant_check = std::sync::Arc::clone(&occupant_check);
+        let guard_baseline = std::sync::Arc::clone(&pre_enter_baseline);
         let pre_enter_draft_check =
             crate::detect::manifest::submission_verification_supported(expected_agent).then(|| {
                 (
@@ -1440,7 +1530,7 @@ impl App {
             });
         let guard = crate::pty::actor::SubmissionGuard {
             occupant_unchanged: std::sync::Arc::new(move || {
-                if !occupant_check() {
+                if !guard_occupant_check() {
                     return false;
                 }
                 if let Some((sample_composer, watch)) = pre_enter_draft_check.as_ref() {
@@ -1448,7 +1538,8 @@ impl App {
                     let write = crate::terminal::ComposerWrite {
                         attempt_id: String::new(),
                         source: crate::terminal::ComposerInputSource::AgentPrompt,
-                        baseline_content_seq: composer_baseline,
+                        baseline_content_seq: guard_baseline
+                            .load(std::sync::atomic::Ordering::SeqCst),
                     };
                     let assessment = crate::terminal::assess_composer(
                         Some(&write),
@@ -1470,15 +1561,59 @@ impl App {
             }),
             watch: Some(std::sync::Arc::clone(&submit_watch)),
         };
-        let completion = runtime
-            .queue_user_input_submission_guarded(
-                Bytes::from(text),
-                Bytes::from(enter),
+        let completion = if let Some(skip_key) = agy_survey_skip_key {
+            let input = runtime.direct_input_handle();
+            let sample_composer = runtime.composer_frame_sampler();
+            let now = std::time::Instant::now();
+            let recently_sent = self
+                .state
+                .workspaces
+                .get(ws_idx)
+                .and_then(|workspace| workspace.terminal_id(pane_id))
+                .and_then(|terminal_id| self.state.terminals.get(terminal_id))
+                .and_then(|terminal| terminal.last_agy_survey_dismiss_at)
+                .is_some_and(|last| now.duration_since(last) < AGY_SURVEY_DISMISS_COOLDOWN);
+            if !recently_sent {
+                if let Err(err) = input.try_send_bytes(Bytes::from(skip_key)) {
+                    return Err(encode_error(id, "agent_prompt_failed", err.to_string()));
+                }
+                if let Some(terminal_id) = self
+                    .state
+                    .workspaces
+                    .get(ws_idx)
+                    .and_then(|workspace| workspace.terminal_id(pane_id))
+                    .cloned()
+                {
+                    if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
+                        terminal.last_agy_survey_dismiss_at = Some(now);
+                    }
+                }
+            }
+            PromptCompletion::DismissAgySurveyThenSubmit(Box::new(DeferredAgySurveySubmit {
+                input,
+                sample_composer,
+                occupant_check,
+                pre_enter_baseline,
+                submit_watch: std::sync::Arc::clone(&submit_watch),
+                text: Bytes::from(text),
+                enter: Bytes::from(enter),
                 submit_delay,
                 submit_deadline,
-                Some(guard),
-            )
-            .map_err(|err| encode_error(id.clone(), "agent_prompt_failed", err.to_string()))?;
+                guard,
+                target: params.target.clone(),
+            }))
+        } else {
+            let rx = runtime
+                .queue_user_input_submission_guarded(
+                    Bytes::from(text),
+                    Bytes::from(enter),
+                    submit_delay,
+                    submit_deadline,
+                    Some(guard),
+                )
+                .map_err(|err| encode_error(id.clone(), "agent_prompt_failed", err.to_string()))?;
+            PromptCompletion::Ready(rx)
+        };
         self.record_pane_prompt_submit_watch(ws_idx, pane_id, std::sync::Arc::clone(&submit_watch));
         self.record_pane_composer_write(
             ws_idx,
@@ -1759,13 +1894,153 @@ impl App {
     }
 }
 
+enum PromptCompletion {
+    Ready(std::sync::mpsc::Receiver<std::io::Result<()>>),
+    DismissAgySurveyThenSubmit(Box<DeferredAgySurveySubmit>),
+}
+
+enum PromptWaitResult {
+    Completion(Result<std::io::Result<()>, std::sync::mpsc::RecvError>),
+    Error { code: &'static str, message: String },
+}
+
+struct DeferredAgySurveySubmit {
+    input: crate::pane::DirectInputHandle,
+    sample_composer: Box<dyn Fn() -> (crate::pane::TerminalComposerFrame, u64) + Send + Sync>,
+    occupant_check: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    pre_enter_baseline: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    submit_watch: std::sync::Arc<crate::terminal::PromptSubmitWatch>,
+    text: Bytes,
+    enter: Bytes,
+    submit_delay: Duration,
+    submit_deadline: Option<std::time::Instant>,
+    guard: crate::pty::actor::SubmissionGuard,
+    target: String,
+}
+
+fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> PromptWaitResult {
+    let DeferredAgySurveySubmit {
+        input,
+        sample_composer,
+        occupant_check,
+        pre_enter_baseline,
+        submit_watch,
+        text,
+        enter,
+        submit_delay,
+        submit_deadline,
+        guard,
+        target,
+    } = deferred;
+    let dismiss_deadline = std::time::Instant::now() + AGY_SURVEY_DISMISS_TIMEOUT;
+    let deadline =
+        submit_deadline.map_or(dismiss_deadline, |overall| overall.min(dismiss_deadline));
+    let mut waited_unstable_frame = false;
+
+    loop {
+        if !input.is_alive() || !occupant_check() {
+            submit_watch
+                .abandoned
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            return PromptWaitResult::Error {
+                code: "agent_not_ready",
+                message: format!(
+                    "agent {target} changed while dismissing agy's proactive feedback survey; prompt was not sent"
+                ),
+            };
+        }
+
+        let (frame, content_seq) = sample_composer();
+        let still_showing =
+            crate::api::answer::agy::screen_has_proactive_feedback_survey(&frame.screen);
+        if !still_showing {
+            if !frame.frame_stable && !waited_unstable_frame {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if !remaining.is_zero() {
+                    waited_unstable_frame = true;
+                    std::thread::sleep(remaining.min(AGY_SURVEY_DISMISS_POLL_INTERVAL));
+                    continue;
+                }
+            }
+            let detection =
+                crate::detect::manifest::detect(crate::detect::Agent::Antigravity, &frame.screen);
+            if detection.state == crate::detect::AgentState::Blocked {
+                submit_watch
+                    .abandoned
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                return PromptWaitResult::Error {
+                    code: "agent_blocked",
+                    message: format!(
+                        "dismissed agy's proactive feedback survey on {target}, which revealed a blocked dialog; prompt was not sent"
+                    ),
+                };
+            }
+            let input_kind = crate::detect::manifest::detect_input_with_osc(
+                crate::detect::Agent::Antigravity,
+                crate::detect::manifest::DetectionInput {
+                    screen: &frame.screen,
+                    osc_title: "",
+                    osc_progress: "",
+                },
+            );
+            if input_kind.is_some() {
+                submit_watch
+                    .abandoned
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                return PromptWaitResult::Error {
+                    code: "agent_input_pending",
+                    message: format!(
+                        "dismissed agy's proactive feedback survey on {target}, which revealed pending input{}; prompt was not sent",
+                        input_kind_suffix(input_kind)
+                    ),
+                };
+            }
+            pre_enter_baseline.store(
+                content_seq.max(input.detection_content_seq()),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            return match input.queue_user_input_submission_guarded(
+                text,
+                enter,
+                submit_delay,
+                submit_deadline,
+                Some(guard),
+            ) {
+                Ok(rx) => PromptWaitResult::Completion(rx.recv()),
+                Err(err) => {
+                    submit_watch
+                        .abandoned
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    PromptWaitResult::Error {
+                        code: "agent_prompt_failed",
+                        message: err.to_string(),
+                    }
+                }
+            };
+        }
+
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            submit_watch
+                .abandoned
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            return PromptWaitResult::Error {
+                code: "agent_prompt_failed",
+                message: "agy's proactive feedback survey did not clear after sending 0 to skip it; prompt was not sent"
+                    .to_string(),
+            };
+        }
+        std::thread::sleep(remaining.min(AGY_SURVEY_DISMISS_POLL_INTERVAL));
+    }
+}
+
 /// An accepted `agent.prompt` handed to its completion waiter: the request
 /// id, the agent as reported, the submission's completion, and the handle
 /// that resolves a non-owner prompt's record.
 type PromptSubmission = (
     String,
     crate::api::schema::AgentInfo,
-    std::sync::mpsc::Receiver<std::io::Result<()>>,
+    PromptCompletion,
     Option<crate::agent_transcript::PromptOutcome>,
     // The pending prompt log entry this submission settles.
     Option<String>,
@@ -3405,6 +3680,478 @@ mod tests {
             Bytes::from_static(b"\x1b[200~hello\x1b[201~")
         );
         assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\r"));
+    }
+
+    #[tokio::test]
+    async fn agy_prompt_pads_trailing_at_mention_and_backslash_without_breaking_slash_commands() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_detected_state(Some(Agent::Antigravity), AgentState::Idle);
+        let (runtime, mut rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+                80, 24, 0, b"", 16,
+            );
+        runtime.test_process_pty_bytes(b"\x1b[?2004h");
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        for (input, expected_wire) in [
+            ("check @AGENTS", &b"\x1b[200~check @AGENTS \x1b[201~"[..]),
+            ("check @", &b"\x1b[200~check @ \x1b[201~"[..]),
+            ("check (@Cargo", &b"\x1b[200~check (@Cargo \x1b[201~"[..]),
+            ("hello \\", &b"\x1b[200~hello \\ \x1b[201~"[..]),
+            ("hello \\\\", &b"\x1b[200~hello \\\\ \x1b[201~"[..]),
+            (
+                "email foo@bar.com",
+                &b"\x1b[200~email foo@bar.com\x1b[201~"[..],
+            ),
+            ("/compact", &b"\x1b[200~/compact\x1b[201~"[..]),
+            ("/plan fix it", &b"\x1b[200~/plan fix it\x1b[201~"[..]),
+        ] {
+            let response = run_deferred_agent_prompt(
+                &mut app,
+                "req-agy-pad",
+                AgentPromptParams {
+                    input_source: None,
+                    guest_prompt: None,
+                    target: "reviewer".into(),
+                    text: input.into(),
+                    wait: None,
+                },
+            );
+            let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+            assert!(matches!(
+                success.result,
+                ResponseResult::AgentPrompted { .. }
+            ));
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                Bytes::copy_from_slice(expected_wire),
+                "unexpected wire bytes for agy input {input:?}"
+            );
+            assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\r"));
+        }
+    }
+
+    #[tokio::test]
+    async fn agy_prompt_dismisses_active_proactive_feedback_survey_before_pasting() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_detected_state(Some(Agent::Antigravity), AgentState::Idle);
+        let (runtime, mut rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+                100, 24, 0, b"", 8,
+            );
+        runtime.test_process_pty_bytes(
+            b"\x1b[?2004h\x1b[2J\x1b[H\
+              Done.\r\n\r\n\
+               How's the CLI experience so far? Help us improve:\r\n\
+               [1] Good  [2] Fine  [3] Bad  [0] Skip\r\n\r\n\
+              esc to cancel                                       accept-edits \xc2\xb7 Gemini 4 Neon\r\n",
+        );
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        let (respond_tx, respond_rx) = std::sync::mpsc::channel();
+        assert!(app.handle_deferred_agent_api_request(
+            crate::api::schema::Request {
+                id: "req-survey".into(),
+                method: crate::api::schema::Method::AgentPrompt(AgentPromptParams {
+                    input_source: None,
+                    guest_prompt: None,
+                    target: "reviewer".into(),
+                    text: "continue work".into(),
+                    wait: None,
+                }),
+            },
+            respond_tx,
+        ));
+
+        // Expect `0` (Skip) FIRST, before any pasted prompt bytes.
+        let first = rx
+            .recv()
+            .await
+            .expect("expected 0 keypress to dismiss survey");
+        assert_eq!(
+            first,
+            Bytes::from_static(b"0"),
+            "must send 0 to dismiss active proactive feedback survey before pasting"
+        );
+
+        // Simulate agy clearing the survey and restoring the composer box.
+        app.lookup_runtime_sender(0, pane_id)
+            .unwrap()
+            .test_process_pty_bytes(
+                b"\x1b[2J\x1b[H\
+                  Done.\r\n\
+                  \xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\r\n\
+                  > \r\n\
+                  \xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\r\n\
+                  ? for shortcuts\r\n",
+            );
+
+        let response = respond_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("prompt response");
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert!(matches!(
+            success.result,
+            ResponseResult::AgentPrompted { .. }
+        ));
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            Bytes::from_static(b"\x1b[200~continue work\x1b[201~")
+        );
+        assert_eq!(rx.recv().await.unwrap(), Bytes::from_static(b"\r"));
+    }
+
+    #[tokio::test]
+    async fn agy_prompt_fails_safe_when_proactive_feedback_survey_does_not_clear() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_detected_state(Some(Agent::Antigravity), AgentState::Idle);
+        let (runtime, mut rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+                100, 24, 0, b"", 8,
+            );
+        runtime.test_process_pty_bytes(
+            b"\x1b[?2004h\x1b[2J\x1b[H\
+               How's the CLI experience so far? Help us improve:\r\n\
+               [1] Good  [2] Fine  [3] Bad  [0] Skip\r\n\r\n\
+              esc to cancel\r\n",
+        );
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        let response = start_deferred_agent_prompt(
+            &mut app,
+            "req-survey-stuck",
+            AgentPromptParams {
+                input_source: None,
+                guest_prompt: None,
+                target: "reviewer".into(),
+                text: "never paste into stuck survey".into(),
+                wait: None,
+            },
+        )
+        .recv_timeout(Duration::from_secs(5))
+        .expect("agent prompt responds after survey dismiss timeout");
+        let err: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(err.error.code, "agent_prompt_failed");
+        assert!(err.error.message.contains("proactive feedback survey"));
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"0"));
+        assert!(
+            rx.try_recv().is_err(),
+            "must NOT paste prompt or Enter when survey did not clear"
+        );
+    }
+
+    #[tokio::test]
+    async fn agy_prompt_fails_safe_when_dismissing_survey_reveals_blocked_dialog() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_detected_state(Some(Agent::Antigravity), AgentState::Idle);
+        let (runtime, mut rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+                100, 24, 0, b"", 8,
+            );
+        runtime.test_process_pty_bytes(
+            b"\x1b[?2004h\x1b[2J\x1b[H\
+               How's the CLI experience so far? Help us improve:\r\n\
+               [1] Good  [2] Fine  [3] Bad  [0] Skip\r\n\r\n\
+              esc to cancel\r\n",
+        );
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        let (respond_tx, respond_rx) = std::sync::mpsc::channel();
+        assert!(app.handle_deferred_agent_api_request(
+            crate::api::schema::Request {
+                id: "req-survey-blocked".into(),
+                method: crate::api::schema::Method::AgentPrompt(AgentPromptParams {
+                    input_source: None,
+                    guest_prompt: None,
+                    target: "reviewer".into(),
+                    text: "do not paste into ask dialog".into(),
+                    wait: None,
+                }),
+            },
+            respond_tx,
+        ));
+        assert_eq!(rx.recv().await.unwrap(), Bytes::from_static(b"0"));
+
+        // Dismissing the survey reveals an underlying question prompt.
+        app.lookup_runtime_sender(0, pane_id)
+            .unwrap()
+            .test_process_pty_bytes(
+                b"\x1b[2J\x1b[H\
+                  Question 1/1: Proceed?\r\n\
+                  > 1. Yes\r\n\
+                    2. No\r\n\
+                  \xe2\x86\x91/\xe2\x86\x93 Navigate \xc2\xb7 enter Select \xc2\xb7 esc Skip\r\n\
+                  esc to cancel\r\n",
+            );
+
+        let response = respond_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("prompt response");
+        let err: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(err.error.code, "agent_blocked");
+        assert!(
+            rx.try_recv().is_err(),
+            "must NOT paste prompt into newly revealed blocked dialog"
+        );
+    }
+
+    #[tokio::test]
+    async fn agy_prompt_ignores_old_proactive_feedback_survey_in_scrollback() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_detected_state(Some(Agent::Antigravity), AgentState::Idle);
+        let (runtime, mut rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+                100, 24, 0, b"", 8,
+            );
+        runtime.test_process_pty_bytes(
+            b"\x1b[?2004h\x1b[2J\x1b[H\
+               How's the CLI experience so far? Help us improve:\r\n\
+               [1] Good  [2] Fine  [3] Bad  [0] Skip\r\n\r\n\
+              \xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\r\n\
+              > \r\n\
+              \xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\r\n\
+              ? for shortcuts\r\n",
+        );
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        let response = run_deferred_agent_prompt(
+            &mut app,
+            "req-scrollback-survey",
+            AgentPromptParams {
+                input_source: None,
+                guest_prompt: None,
+                target: "reviewer".into(),
+                text: "normal prompt".into(),
+                wait: None,
+            },
+        );
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert!(matches!(
+            success.result,
+            ResponseResult::AgentPrompted { .. }
+        ));
+        // Must NOT send `0`! First bytes must be the pasted prompt directly.
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Bytes::from_static(b"\x1b[200~normal prompt\x1b[201~")
+        );
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\r"));
+    }
+
+    #[tokio::test]
+    async fn agy_prompt_deduplicates_zero_keypress_across_back_to_back_survey_prompts() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_detected_state(Some(Agent::Antigravity), AgentState::Idle);
+        let (runtime, mut rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+                100, 24, 0, b"", 16,
+            );
+        runtime.test_process_pty_bytes(
+            b"\x1b[?2004h\x1b[2J\x1b[H\
+               How's the CLI experience so far? Help us improve:\r\n\
+               [1] Good  [2] Fine  [3] Bad  [0] Skip\r\n\r\n\
+              esc to cancel\r\n",
+        );
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        assert!(app.handle_deferred_agent_api_request(
+            crate::api::schema::Request {
+                id: "req-survey-1".into(),
+                method: crate::api::schema::Method::AgentPrompt(AgentPromptParams {
+                    input_source: None,
+                    guest_prompt: None,
+                    target: "reviewer".into(),
+                    text: "first".into(),
+                    wait: None,
+                }),
+            },
+            tx1,
+        ));
+        assert!(app.handle_deferred_agent_api_request(
+            crate::api::schema::Request {
+                id: "req-survey-2".into(),
+                method: crate::api::schema::Method::AgentPrompt(AgentPromptParams {
+                    input_source: None,
+                    guest_prompt: None,
+                    target: "reviewer".into(),
+                    text: "second".into(),
+                    wait: None,
+                }),
+            },
+            tx2,
+        ));
+
+        // Exactly one `0` should be queued, never a duplicate `0`.
+        assert_eq!(rx.recv().await.unwrap(), Bytes::from_static(b"0"));
+        assert!(
+            rx.try_recv().is_err(),
+            "second concurrent prompt must not inject a duplicate 0"
+        );
+
+        // Clear the survey; both prompts should now submit cleanly.
+        app.lookup_runtime_sender(0, pane_id)
+            .unwrap()
+            .test_process_pty_bytes(
+                b"\x1b[2J\x1b[H\
+                  \xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\r\n\
+                  > \r\n\
+                  \xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\r\n\
+                  ? for shortcuts\r\n",
+            );
+
+        for resp_rx in [rx1, rx2] {
+            let response = resp_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+            assert!(matches!(
+                success.result,
+                ResponseResult::AgentPrompted { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn agy_prompt_prepare_text_seeded_fuzz_400_cases() {
+        let mut seed: u64 = 0xA670_BEEF_2026_1209;
+        let mut next_u64 = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let prefixes = [
+            "",
+            "check ",
+            "line1\n",
+            "please inspect (",
+            "path: \"",
+            "hello world ",
+        ];
+        let mentions = [
+            "@",
+            "@AGENTS",
+            "@src/main.rs",
+            "@foo@bar",
+            "@Cargo.toml",
+            "@日本語",
+        ];
+        let slash_cmds = ["/compact", "/model", "/plan", "/plan do work", "/help"];
+        let emails = ["foo@bar.com", "alice_1@example.org", "x9@y.io"];
+
+        for case in 0..400usize {
+            let bracketed = next_u64() % 2 == 0;
+            let prefix = prefixes[(next_u64() as usize) % prefixes.len()];
+            match next_u64() % 5 {
+                // Trailing @-mention -> must pad with one space and become idempotent
+                0 => {
+                    let mention = mentions[(next_u64() as usize) % mentions.len()];
+                    let raw = if bracketed && next_u64() % 3 == 0 {
+                        format!("{prefix}{mention}\x1b[201~")
+                    } else {
+                        format!("{prefix}{mention}")
+                    };
+                    let prepared = agy_prepare_prompt_text(&raw, bracketed);
+                    assert!(
+                        prepared.ends_with(' '),
+                        "case {case}: expected trailing space for {raw:?}, got {prepared:?}"
+                    );
+                    assert!(
+                        !agy_prompt_needs_trailing_space(&prepared),
+                        "case {case}: prepared text must be idempotent: {prepared:?}"
+                    );
+                    assert!(!prepared.contains('\x1b'));
+                }
+                // Trailing backslash -> must pad with one space and preserve backslash
+                1 => {
+                    let count = 1 + (next_u64() % 3) as usize;
+                    let slashes = "\\".repeat(count);
+                    let raw = if bracketed && next_u64() % 3 == 0 {
+                        format!("{prefix}cmd {slashes}\x1b[201~")
+                    } else {
+                        format!("{prefix}cmd {slashes}")
+                    };
+                    let prepared = agy_prepare_prompt_text(&raw, bracketed);
+                    assert!(
+                        prepared.ends_with(&format!("{slashes} ")),
+                        "case {case}: expected preserved backslashes + space for {raw:?}, got {prepared:?}"
+                    );
+                    assert!(!agy_prompt_needs_trailing_space(&prepared));
+                }
+                // Legitimate slash commands -> untouched
+                2 => {
+                    let cmd = slash_cmds[(next_u64() as usize) % slash_cmds.len()];
+                    let prepared = agy_prepare_prompt_text(cmd, bracketed);
+                    assert_eq!(
+                        prepared.as_ref(),
+                        cmd,
+                        "case {case}: slash command must not be altered"
+                    );
+                }
+                // Email addresses -> untouched
+                3 => {
+                    let email = emails[(next_u64() as usize) % emails.len()];
+                    let raw = format!("{prefix}{email}");
+                    let prepared = agy_prepare_prompt_text(&raw, bracketed);
+                    assert_eq!(
+                        prepared.as_ref(),
+                        raw,
+                        "case {case}: email must not be altered"
+                    );
+                }
+                // Arbitrary randomized tokens -> never panics, always idempotent
+                _ => {
+                    let alphabet = ['a', ' ', '\n', '@', '\\', '/', '(', ')', '_', '1', '日'];
+                    let len = (next_u64() % 24) as usize;
+                    let mut raw = String::with_capacity(len);
+                    for _ in 0..len {
+                        raw.push(alphabet[(next_u64() as usize) % alphabet.len()]);
+                    }
+                    let prepared = agy_prepare_prompt_text(&raw, bracketed);
+                    assert!(
+                        !agy_prompt_needs_trailing_space(&prepared),
+                        "case {case}: prepared output must never still trigger padding: {raw:?} -> {prepared:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

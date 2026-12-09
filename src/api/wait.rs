@@ -2085,4 +2085,81 @@ mod tests {
         assert_eq!(unavailable.id, "wait");
         assert_eq!(unavailable.error.code, "server_unavailable");
     }
+
+    #[test]
+    fn agy_prompt_verifies_composer_submission_and_reports_unsubmitted() {
+        assert!(
+            crate::detect::manifest::submission_verification_supported(
+                crate::detect::Agent::Antigravity
+            ),
+            "agy must support composer verification so observe_prompt_effect polls"
+        );
+
+        let mut before = test_agent(crate::api::schema::AgentStatus::Idle, 10);
+        before.agent = Some("agy".into());
+
+        // Case 1: Draft remains trapped in agy's composer -> emits `agent_prompt_unsubmitted`
+        let mut trapped = before.clone();
+        trapped.composer = crate::api::schema::ComposerInfo {
+            state: crate::api::schema::ComposerState::DraftPresent,
+            attempt_id: Some("cmp-agy-1".into()),
+            author: None,
+            submit_abandoned: false,
+            evidence: crate::api::schema::ComposerEvidence {
+                provenance: crate::api::schema::ComposerProvenance::AgentPrompt,
+                region: crate::api::schema::ComposerRegionEvidence::Text,
+                cursor: crate::api::schema::ComposerCursorEvidence::Draft,
+                style: crate::api::schema::ComposerStyleEvidence::Unavailable,
+                frame_stable: true,
+            },
+        };
+        let unsubmitted = run_prompt_harness(
+            "agy-trapped",
+            "check @AGENTS",
+            crate::api::schema::AgentStatus::Idle,
+            80,
+            PromptHarness {
+                agents: VecDeque::from([before.clone(), trapped.clone()]),
+                prompted: trapped.clone(),
+                prompt_error: None,
+            },
+        );
+        assert_eq!(
+            unsubmitted["error"]["code"], "agent_prompt_unsubmitted",
+            "trapped agy composer draft must return agent_prompt_unsubmitted: {unsubmitted}"
+        );
+
+        // Case 2: Draft clears to stable empty composer -> returns `submitted`
+        let mut cleared = before.clone();
+        cleared.state_change_seq = 11;
+        cleared.agent_status = crate::api::schema::AgentStatus::Working;
+        cleared.composer = crate::api::schema::ComposerInfo {
+            state: crate::api::schema::ComposerState::Empty,
+            attempt_id: Some("cmp-agy-1".into()),
+            author: None,
+            submit_abandoned: false,
+            evidence: crate::api::schema::ComposerEvidence {
+                provenance: crate::api::schema::ComposerProvenance::AgentPrompt,
+                region: crate::api::schema::ComposerRegionEvidence::Empty,
+                cursor: crate::api::schema::ComposerCursorEvidence::Unavailable,
+                style: crate::api::schema::ComposerStyleEvidence::Unavailable,
+                frame_stable: true,
+            },
+        };
+        let submitted = run_prompt_harness(
+            "agy-submitted",
+            "check @AGENTS",
+            crate::api::schema::AgentStatus::Working,
+            500,
+            PromptHarness {
+                agents: VecDeque::from([before, cleared]),
+                prompted: trapped,
+                prompt_error: None,
+            },
+        );
+        assert_eq!(
+            submitted["result"]["delivery"], "submitted",
+            "cleared agy composer must confirm submitted delivery: {submitted}"
+        );
+    }
 }

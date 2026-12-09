@@ -7,7 +7,7 @@
 //! normal app request, so the app loop is never blocked while the selector
 //! settles or the answer is confirmed.
 
-mod agy;
+pub(crate) mod agy;
 mod form;
 mod selector;
 

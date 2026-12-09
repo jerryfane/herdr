@@ -1,8 +1,11 @@
 id = "agy"
-version = "2026.12.01.2"
-min_engine_version = 1
-updated_at = "2026-12-01T00:00:00Z"
+version = "2026.12.09.1"
+min_engine_version = 5
+updated_at = "2026-12-09T00:00:00Z"
 aliases = ["antigravity", "antigravity-cli"]
+
+[composer]
+region = "prompt_box_body"
 
 # Evidence: Antigravity CLI 1.2.17 live pane reads, plus reporter captures
 # from 1.1.28 through 1.2.16 and 2026-11-29 live dev2306 panes.
@@ -28,6 +31,22 @@ aliases = ["antigravity", "antigravity-cli"]
 # on wider terminals, "· N task(s)" / "· N subagent(s)" in the footer. While
 # any background task or subagent is actively running, the agent counts as
 # working even when back at its prompt.
+
+# Proactive feedback survey overlay ("How's the CLI experience so far? ... [0] Skip")
+# temporarily replaces the bottom interactive chrome without changing the underlying
+# turn state (idle, working, or blocked on an ask dialog). Preserve the previous
+# state while it occupies the bottom interactive region; never match old scrollback
+# text above a normal composer or conversation output.
+[[rules]]
+id = "proactive_feedback_survey"
+state = "unknown"
+priority = 310
+region = "bottom_non_empty_lines(12)"
+skip_state_update = true
+regex = ['''(?m)^[ │|]*How's(?: +| *\r?\n[ │|]*)the(?: +| *\r?\n[ │|]*)CLI(?: +| *\r?\n[ │|]*)experience(?: +| *\r?\n[ │|]*)so(?: +| *\r?\n[ │|]*)far\?(?:(?: +| *\r?\n[ │|]*)Help(?: +| *\r?\n[ │|]*)us(?: +| *\r?\n[ │|]*)improve:)?(?: +| *\r?\n[ │|]*)\[1\](?: +| *\r?\n[ │|]*)Good(?: +| *\r?\n[ │|]*)\[2\](?: +| *\r?\n[ │|]*)Fine(?: +| *\r?\n[ │|]*)\[3\](?: +| *\r?\n[ │|]*)Bad(?: +| *\r?\n[ │|]*)\[0\](?: +| *\r?\n[ │|]*)Skip[ │|]*(?:\r?\n[ │|]*)*(?:esc to cancel(?:  [^\n]*)?[ │|]*(?:\r?\n[ │|]*)*)?\z''']
+not = [
+  { regex = ['''(?m)^[^\n]*How's[^\n]*\[0\] Skip[^\n]*$'''] },
+]
 
 [[rules]]
 id = "permission_prompt"

@@ -1749,6 +1749,40 @@ impl DirectInputHandle {
         result
     }
 
+    pub(crate) fn queue_user_input_submission_guarded(
+        &self,
+        text: Bytes,
+        enter: Bytes,
+        delay: std::time::Duration,
+        deadline: Option<std::time::Instant>,
+        guard: Option<crate::pty::SubmissionGuard>,
+    ) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<()>>> {
+        if !self.is_alive() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "pty actor closed",
+            ));
+        }
+        self.user_input_seq.fetch_add(1, Ordering::AcqRel);
+        match &self.io {
+            DirectInputIo::Actor(actor) => {
+                #[cfg(windows)]
+                return actor
+                    .queue_user_input_submission_guarded(text, enter, delay, deadline, guard);
+                #[cfg(unix)]
+                {
+                    let _ = deadline;
+                    actor.queue_user_input_submission_guarded(text, enter, delay, guard)
+                }
+            }
+            #[cfg(test)]
+            DirectInputIo::TestChannel(sender) => {
+                let _ = deadline;
+                queue_test_channel_submission(sender.clone(), text, enter, delay, guard)
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn test_from_channel(sender: mpsc::Sender<Bytes>, alive: Arc<AtomicBool>) -> Self {
         Self::test_from_channel_with_content_seq(sender, alive, Arc::new(AtomicU64::new(0)))
@@ -1924,54 +1958,62 @@ impl PaneRuntimeIo {
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { sender, .. } => {
                 let _ = deadline;
-                let sender = sender.clone();
-                let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-                std::thread::spawn(move || {
-                    let result = if text.is_empty() {
-                        Ok(())
-                    } else {
-                        sender.try_send(text).map_err(|err| {
-                            crate::pty::actor::submission_text_unwritten(&std::io::Error::other(
-                                err,
-                            ))
-                        })
-                    }
-                    .and_then(|()| {
-                        std::thread::sleep(delay);
-                        if let Some(guard) = guard.as_ref() {
-                            if !(guard.occupant_unchanged)() {
-                                if let Some(watch) = guard.watch.as_ref() {
-                                    watch
-                                        .abandoned
-                                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                                }
-                                return Err(std::io::Error::new(
-                                    std::io::ErrorKind::Interrupted,
-                                    "pane occupant changed before prompt submission",
-                                ));
-                            }
-                        }
-                        if let Err(err) = sender.try_send(enter) {
-                            if let Some(watch) = guard.as_ref().and_then(|g| g.watch.as_ref()) {
-                                watch
-                                    .abandoned
-                                    .store(true, std::sync::atomic::Ordering::SeqCst);
-                            }
-                            return Err(std::io::Error::other(err));
-                        }
-                        if let Some(watch) = guard.as_ref().and_then(|g| g.watch.as_ref()) {
-                            watch
-                                .submitted
-                                .store(true, std::sync::atomic::Ordering::SeqCst);
-                        }
-                        Ok(())
-                    });
-                    let _ = reply_tx.send(result);
-                });
-                Ok(reply_rx)
+                queue_test_channel_submission(sender.clone(), text, enter, delay, guard)
             }
         }
     }
+}
+
+#[cfg(test)]
+fn queue_test_channel_submission(
+    sender: mpsc::Sender<Bytes>,
+    text: Bytes,
+    enter: Bytes,
+    delay: std::time::Duration,
+    guard: Option<crate::pty::SubmissionGuard>,
+) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<()>>> {
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = if text.is_empty() {
+            Ok(())
+        } else {
+            sender.try_send(text).map_err(|err| {
+                crate::pty::actor::submission_text_unwritten(&std::io::Error::other(err))
+            })
+        }
+        .and_then(|()| {
+            std::thread::sleep(delay);
+            if let Some(guard) = guard.as_ref() {
+                if !(guard.occupant_unchanged)() {
+                    if let Some(watch) = guard.watch.as_ref() {
+                        watch
+                            .abandoned
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "pane occupant changed before prompt submission",
+                    ));
+                }
+            }
+            if let Err(err) = sender.try_send(enter) {
+                if let Some(watch) = guard.as_ref().and_then(|g| g.watch.as_ref()) {
+                    watch
+                        .abandoned
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                return Err(std::io::Error::other(err));
+            }
+            if let Some(watch) = guard.as_ref().and_then(|g| g.watch.as_ref()) {
+                watch
+                    .submitted
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(())
+        });
+        let _ = reply_tx.send(result);
+    });
+    Ok(reply_rx)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
