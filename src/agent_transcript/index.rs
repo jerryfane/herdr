@@ -167,24 +167,30 @@ pub(super) struct CiIndexCache {
     pub(super) latest_branch_ts: Option<u64>,
 }
 
+/// Immutable per-`ReviewResult` extracted `toolCallId` and run ids.
+#[derive(Debug, Clone)]
+pub(super) struct CachedReviewResult {
+    pub(super) tool_call_id: Option<String>,
+    pub(super) runs: Vec<String>,
+}
+
 /// Immutable per-assistant extracted `gitmoot review request` bash calls.
 #[derive(Debug, Clone)]
 pub(super) struct CachedAssistantReviewCalls {
     pub(super) requested_ms: u64,
-    /// `(tool_call_id, command)` pairs in content order.
-    pub(super) calls: Vec<(String, String)>,
+    /// `(tool_call_id, parsed_args)` pairs in content order (`None` when the
+    /// command carried no statically parseable `--repo`/`--pr`/`--head-sha`).
+    pub(super) calls: Vec<(String, Option<super::gitmoot_reviews::RequestArgs>)>,
 }
 
 /// Incremental gitmoot review requests cache stored inside `SessionIndex`.
 #[derive(Debug, Default)]
 pub(super) struct ReviewIndexCache {
-    /// Immutable per-`ReviewResult` extracted run ids.
-    pub(super) by_result: HashMap<u32, Vec<String>>,
+    /// Immutable per-`ReviewResult` extracted tool call id and run ids.
+    pub(super) by_result: HashMap<u32, CachedReviewResult>,
     /// Immutable per-`Assistant` extracted review-request bash calls.
     pub(super) by_assistant: HashMap<u32, CachedAssistantReviewCalls>,
     pub(super) prefix: BranchPrefix,
-    /// `SessionIndex::results_overwrite_epoch` observed when `requests` was folded.
-    pub(super) results_epoch: u64,
     pub(super) last_assistant: Option<u32>,
     pub(super) requests: Vec<super::gitmoot_reviews::Request>,
     pub(super) last_stamp: Option<(u32, u64)>,
@@ -230,9 +236,10 @@ pub(super) struct CachedHistoryRecap {
 pub(super) struct SessionIndex {
     path: PathBuf,
     has_refreshed: bool,
-    identity: Option<super::sqlite_cache::FileIdentity>,
+    identity: Option<super::file_identity::FileIdentity>,
     last_meta_len: u64,
     last_modified: Option<SystemTime>,
+    last_ctime: Option<super::file_identity::UnixTimestamp>,
     /// Bytes consumed; always just past a newline.
     scanned: u64,
     pub(super) session_id: Option<String>,
@@ -240,9 +247,6 @@ pub(super) struct SessionIndex {
     by_id: HashMap<Box<str>, u32>,
     /// `toolCallId` → its tool result record.
     results: HashMap<Box<str>, u32>,
-    /// Incremented whenever an existing `toolCallId` entry in `results` is
-    /// overwritten by a later `toolResult` record (e.g. on a sibling branch).
-    pub(super) results_overwrite_epoch: u64,
     /// Suggestion id → its `topic-suggestion` record.
     suggestions: HashMap<Box<str>, u32>,
     /// Suggestion id → its `topic-suggestion-state` records, in file order.
@@ -332,12 +336,12 @@ impl SessionIndex {
             identity: None,
             last_meta_len: 0,
             last_modified: None,
+            last_ctime: None,
             scanned: 0,
             session_id: None,
             records: Vec::new(),
             by_id: HashMap::new(),
             results: HashMap::new(),
-            results_overwrite_epoch: 0,
             suggestions: HashMap::new(),
             suggestion_states: HashMap::new(),
             malformed: 0,
@@ -407,23 +411,38 @@ impl SessionIndex {
     /// Catch up with the file: tail what was appended, or rebuild from scratch
     /// when the file was replaced, truncated or rewritten under the index.
     pub(super) fn refresh(&mut self) -> std::io::Result<File> {
+        self.refresh_inner(|| {})
+    }
+
+    #[cfg(test)]
+    pub(super) fn refresh_with_after_scan_hook(
+        &mut self,
+        after_scan: impl FnOnce(),
+    ) -> std::io::Result<File> {
+        self.refresh_inner(after_scan)
+    }
+
+    fn refresh_inner(&mut self, after_scan: impl FnOnce()) -> std::io::Result<File> {
         let mut file = File::open(&self.path)?;
-        let meta = file.metadata()?;
-        let meta_len = meta.len();
-        let modified = meta.modified().ok();
-        let identity = super::sqlite_cache::file_identity_of_file(&file);
+        let pre_meta = file.metadata()?;
+        let pre_len = pre_meta.len();
+        let pre_modified = pre_meta.modified().ok();
+        let pre_ctime = super::file_identity::ctime_of_metadata(&pre_meta);
+        let identity = super::file_identity::FileIdentity::from_metadata_or_file(&pre_meta, &file);
         let rewritten = if self.has_refreshed {
             let identity_changed = match (self.identity, identity) {
                 (Some(known), Some(curr)) => known != curr,
                 (None, None) => false,
                 _ => true,
             };
-            let shrunk = meta_len < self.scanned || meta_len < self.last_meta_len;
-            // Same-length in-place rewrite (mtime changed without the file
-            // growing) must reset all cached records even if the last record's
-            // id still matches.
-            let same_len_modified = meta_len == self.last_meta_len
-                && (modified.is_none() || self.last_modified != modified);
+            let shrunk = pre_len < self.scanned || pre_len < self.last_meta_len;
+            // Same-length in-place rewrite (mtime/ctime changed without the file
+            // growing, or prior scan saw a concurrent modification so timestamps
+            // were intentionally left unpinned) must reset all cached records
+            // even if the last record's id still matches.
+            let ctime_changed = pre_ctime.is_some() && self.last_ctime != pre_ctime;
+            let same_len_modified = pre_len == self.last_meta_len
+                && (pre_modified.is_none() || self.last_modified != pre_modified || ctime_changed);
             identity_changed
                 || shrunk
                 || same_len_modified
@@ -436,16 +455,38 @@ impl SessionIndex {
         }
         self.has_refreshed = true;
         self.identity = identity;
-        if meta_len > self.scanned {
+        if pre_len > self.scanned {
             let before = self.records.len();
             self.scan(&mut file)?;
             self.extend_branch(before);
-            let after_meta = file.metadata()?;
-            self.last_meta_len = after_meta.len();
-            self.last_modified = after_meta.modified().ok();
+            after_scan();
+            let post_meta = file.metadata()?;
+            let post_len = post_meta.len();
+            let post_modified = post_meta.modified().ok();
+            let post_ctime = super::file_identity::ctime_of_metadata(&post_meta);
+            // Only pin pre-scan timestamps when the post-scan stat matches the
+            // exact pre-scan stat and did not overrun `pre_len`. If a concurrent
+            // same-length rewrite (or growth/truncation) raced the scan, leave
+            // timestamps unpinned (`None`) so the next refresh detects it
+            // instead of attaching the newer mtime to stale indexed bytes.
+            if post_len == pre_len
+                && self.scanned <= pre_len
+                && post_modified.is_some()
+                && post_modified == pre_modified
+                && post_ctime == pre_ctime
+            {
+                self.last_meta_len = pre_len;
+                self.last_modified = pre_modified;
+                self.last_ctime = pre_ctime;
+            } else {
+                self.last_meta_len = post_len;
+                self.last_modified = None;
+                self.last_ctime = None;
+            }
         } else {
-            self.last_meta_len = meta_len;
-            self.last_modified = modified;
+            self.last_meta_len = pre_len;
+            self.last_modified = pre_modified;
+            self.last_ctime = pre_ctime;
         }
         Ok(file)
     }
@@ -529,14 +570,7 @@ impl SessionIndex {
                     Some("assistant") => Kind::Assistant,
                     Some("toolResult") => {
                         if let Some(call_id) = message.and_then(|m| m.tool_call_id.as_deref()) {
-                            if self
-                                .results
-                                .insert(call_id.into(), index)
-                                .is_some_and(|prev| prev != index)
-                            {
-                                self.results_overwrite_epoch =
-                                    self.results_overwrite_epoch.wrapping_add(1);
-                            }
+                            self.results.insert(call_id.into(), index);
                         }
                         match message.and_then(|m| m.tool_name.as_deref()) {
                             Some("todo") => Kind::TodoResult,

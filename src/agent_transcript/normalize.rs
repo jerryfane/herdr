@@ -141,6 +141,8 @@ pub(super) struct ResultLine {
 
 #[derive(Deserialize)]
 pub(super) struct ResultMessage {
+    #[serde(rename = "toolCallId", default)]
+    pub(super) tool_call_id: Option<String>,
     #[serde(default)]
     pub(super) timestamp: Option<u64>,
     #[serde(default)]

@@ -1179,18 +1179,29 @@ impl View<'_> {
                 .insert(record, stamp);
         }
 
-        // Fold into local staging copies so any fallible `WaitResult` read
-        // mid-loop leaves the cached prefix and accumulator completely
-        // untouched rather than half-applied.
-        let (mut spawns, mut by_id, mut saw_session_exit) = if need_reset {
-            (Vec::new(), HashMap::new(), false)
-        } else {
-            let cache = self.index.subagent_cache.borrow();
-            (
-                cache.spawns.clone(),
-                cache.by_id.clone(),
-                cache.saw_session_exit,
-            )
+        // Move derived branch state out in O(1) (no full Vec/HashMap clone on
+        // every append) and invalidate the cached prefix before running the
+        // fallible loop. If a `WaitResult` read fails mid-loop, derived branch
+        // state remains cleared so the next call cleanly replays from the
+        // immutable per-record caches with zero half-applied state.
+        let (mut spawns, mut by_id, mut saw_session_exit) = {
+            let mut cache = self.index.subagent_cache.borrow_mut();
+            cache.prefix = super::index::BranchPrefix::default();
+            cache.cached_newest_prompt = None;
+            if need_reset {
+                cache.spawns.clear();
+                cache.by_id.clear();
+                cache.saw_session_exit = false;
+                (Vec::new(), HashMap::new(), false)
+            } else {
+                let prev_exit = cache.saw_session_exit;
+                cache.saw_session_exit = false;
+                (
+                    std::mem::take(&mut cache.spawns),
+                    std::mem::take(&mut cache.by_id),
+                    prev_exit,
+                )
+            }
         };
 
         let in_newest_turn = |position: usize| newest_prompt.is_none_or(|prompt| position > prompt);

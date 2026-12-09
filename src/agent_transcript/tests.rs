@@ -4906,6 +4906,101 @@ fn review_requests_invalidated_when_sibling_branch_overwrites_tool_result() {
         warm_after, fresh_after,
         "warm review_requests must match fresh index when a sibling branch overwrites result_for"
     );
+    assert_eq!(
+        warm_after.len(),
+        1,
+        "off-branch sibling toolResult for same toolCallId must NOT erase active-branch review request"
+    );
+    assert_eq!(warm_after[0].run_id, "run-old");
+}
+
+#[test]
+fn history_recap_cache_detects_in_place_backup_restore_preserving_inode() {
+    use std::io::Write as _;
+
+    let mut session = Fixture::in_agent_dir("history-recap-inplace-restore");
+    session.user("question");
+    let turn = session.assistant(vec![text("answer")], "stop");
+    let db = session.dir.join("history.db");
+    let bak = session.dir.join("history.db.bak");
+    let recap_ts = (T0_MS / 1000) as i64 + 600;
+
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=DELETE;
+             CREATE TABLE session_recaps (id INTEGER PRIMARY KEY, session_id TEXT, recap TEXT, created_at INTEGER);",
+        )
+        .unwrap();
+    }
+    // Fork a backup copy at the same base schema, then apply 1 write to each so
+    // both files have the exact same SQLite file-change counter (offset 24..28)
+    // and size, but different recap contents.
+    std::fs::copy(&db, &bak).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&bak).unwrap();
+        conn.execute(
+            "INSERT INTO session_recaps (session_id, recap, created_at) VALUES ('sess-1', 'restored recap', ?1)",
+            [recap_ts],
+        )
+        .unwrap();
+    }
+    let bak_bytes = std::fs::read(&bak).unwrap();
+
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO session_recaps (session_id, recap, created_at) VALUES ('sess-1', 'newer live!!..', ?1)",
+            [recap_ts + 10],
+        )
+        .unwrap();
+    }
+
+    // Warm the cached history_recap reader.
+    let before = session.newest();
+    assert_eq!(
+        before.recap,
+        Some(TranscriptRecap {
+            turn_id: turn.clone(),
+            text: "newer live!!..".into(),
+        })
+    );
+
+    // Restore backup IN PLACE over `history.db` (truncating & writing to the same inode!).
+    #[cfg(unix)]
+    let ino_before = {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(&db).unwrap().ino()
+    };
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&db)
+            .unwrap();
+        f.write_all(&bak_bytes).unwrap();
+        f.sync_all().unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        assert_eq!(
+            std::fs::metadata(&db).unwrap().ino(),
+            ino_before,
+            "in-place restore must preserve inode"
+        );
+    }
+
+    // Next warm poll must immediately see the restored recap!
+    let after = session.newest();
+    assert_eq!(
+        after.recap,
+        Some(TranscriptRecap {
+            turn_id: turn,
+            text: "restored recap".into(),
+        }),
+        "in-place backup restore over history.db must not return stale cached recap"
+    );
 }
 
 #[test]
@@ -4950,6 +5045,146 @@ fn session_index_resets_on_same_length_in_place_rewrite_preserving_last_id() {
         after_warm, after_fresh,
         "same-length in-place JSONL rewrite preserving last record ID must reset SessionIndex caches"
     );
+}
+
+#[test]
+fn session_index_detects_same_length_rewrite_between_scan_and_final_stat() {
+    use std::io::Write as _;
+
+    let mut session = Fixture::new("same-len-rewrite-mid-scan");
+    session.user("user-AAAA");
+    session.assistant(vec![text("reply-1111")], "stop");
+
+    let prompts = vec![BrokeredPrompt {
+        submitted_unix_ms: session.ms(0).saturating_sub(100),
+        sha256: origin::text_digest("user-BBBB"),
+        origin: crate::terminal::TurnOrigin::Mine,
+    }];
+
+    // Warm SessionIndex and populate user_turn_cache with "user-AAAA".
+    let mut index = SessionIndex::new(&session.path);
+    {
+        let file = index.refresh().unwrap();
+        let warm_view = View {
+            index: &index,
+            branch: index.branch(),
+            file: std::sync::Mutex::new(file),
+            relays: Relays::None,
+        };
+        assert!(warm_view.marked_user_turns(&prompts).unwrap().is_empty());
+    }
+
+    // Append another line so the next refresh enters `scan()`, then inject a
+    // same-length in-place rewrite ("user-AAAA" -> "user-BBBB", same inode,
+    // same byte length, same last record ID, newer mtime) right between
+    // `scan()` and the post-scan `fstat`.
+    session.assistant(vec![text("reply-2222")], "stop");
+    let original = std::fs::read_to_string(&session.path).unwrap();
+    let rewritten = original.replacen("user-AAAA", "user-BBBB", 1);
+    assert_eq!(original.len(), rewritten.len());
+
+    let path_for_hook = session.path.clone();
+    let rewritten_bytes = rewritten.into_bytes();
+    let file = index
+        .refresh_with_after_scan_hook(|| {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&path_for_hook)
+                .unwrap();
+            f.write_all(&rewritten_bytes).unwrap();
+            f.sync_all().unwrap();
+            let future = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+            f.set_modified(future).unwrap();
+        })
+        .unwrap();
+
+    // First view still serves the cached pre-rewrite user turn ("user-AAAA").
+    let first_view = View {
+        index: &index,
+        branch: index.branch(),
+        file: std::sync::Mutex::new(file),
+        relays: Relays::None,
+    };
+    assert!(first_view.marked_user_turns(&prompts).unwrap().is_empty());
+    drop(first_view);
+
+    // Next refresh MUST NOT treat the newer post-rewrite mtime as matching the
+    // stale indexed bytes; it must reset, rescan, and surface "user-BBBB"!
+    let file2 = index.refresh().unwrap();
+    let second_view = View {
+        index: &index,
+        branch: index.branch(),
+        file: std::sync::Mutex::new(file2),
+        relays: Relays::None,
+    };
+    let marked = second_view.marked_user_turns(&prompts).unwrap();
+    assert_eq!(
+        marked.len(),
+        1,
+        "same-length rewrite between scan and final stat must not pin newer mtime onto stale bytes"
+    );
+}
+
+#[test]
+fn review_requests_cache_stores_parsed_args_not_raw_command_and_preserves_active_branch() {
+    let mut session = Fixture::new("review-parsed-args-and-branch");
+    let root = session.user("start");
+    let big_script = format!(
+        "gitmoot review request --repo acme/widget --pr 77 --head-sha deadbeef && echo '{}'",
+        "x".repeat(4096)
+    );
+    session.assistant(
+        vec![call(
+            "call-review-1",
+            "bash",
+            Some("Review"),
+            json!({"command": big_script}),
+        )],
+        "toolUse",
+    );
+    session.push(json!({"type": "message", "message": {
+        "role": "toolResult", "toolCallId": "call-review-1", "toolName": "bash", "isError": false,
+        "content": [{"type": "text", "text": "run: run-active-77 (queued)\n"}],
+        "timestamp": session.ms(10),
+    }}));
+    let active_tip = session.assistant(vec![text("done")], "stop");
+
+    // Off-branch sibling reusing the same toolCallId must not affect active branch.
+    session.last = Some(root);
+    session.push(json!({"type": "message", "message": {
+        "role": "toolResult", "toolCallId": "call-review-1", "toolName": "bash", "isError": false,
+        "content": [{"type": "text", "text": "off-branch result"}],
+        "timestamp": session.ms(20),
+    }}));
+    session.last = Some(active_tip);
+    session.assistant(vec![text("still on active branch")], "stop");
+
+    let mut index = SessionIndex::new(&session.path);
+    let file = index.refresh().unwrap();
+    let view = View {
+        index: &index,
+        branch: index.branch(),
+        file: std::sync::Mutex::new(file),
+        relays: Relays::None,
+    };
+    let reqs = view.review_requests().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].run_id, "run-active-77");
+    assert_eq!(reqs[0].args.repo.as_deref(), Some("acme/widget"));
+    assert_eq!(reqs[0].args.pull_request, Some(77));
+    assert_eq!(reqs[0].args.head_sha.as_deref(), Some("deadbeef"));
+
+    // Verify by_assistant stores parsed Option<RequestArgs>, not the raw shell command.
+    let cache = index.review_cache.borrow();
+    assert_eq!(cache.by_assistant.len(), 1);
+    let entry = cache.by_assistant.values().next().unwrap();
+    assert_eq!(entry.calls.len(), 1);
+    assert_eq!(entry.calls[0].0, "call-review-1");
+    let cached_args = entry.calls[0].1.as_ref().expect("parsed args cached");
+    assert_eq!(cached_args.repo.as_deref(), Some("acme/widget"));
+    assert_eq!(cached_args.pull_request, Some(77));
+    assert_eq!(cached_args.head_sha.as_deref(), Some("deadbeef"));
 }
 
 #[test]
