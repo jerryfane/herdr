@@ -317,6 +317,15 @@ impl RestoreDirWait {
     }
 }
 
+/// Coordinated state for auto-dismissing `agy`'s proactive feedback survey
+/// with `0`: prevents duplicate concurrent `0` writes and starts the 1.5s
+/// cooldown only after acknowledged delivery at the PTY actor boundary.
+#[derive(Debug, Default)]
+pub(crate) struct AgySurveyDismissState {
+    pub(crate) in_flight: bool,
+    pub(crate) last_delivered_at: Option<std::time::Instant>,
+}
+
 /// Pure state for a server-owned terminal.
 ///
 /// During the migration this is still one-to-one with a pane-backed PTY, but
@@ -371,10 +380,10 @@ pub struct TerminalState {
     /// the author of composer text. Durable because the fact is only observable
     /// at the moment the watch is discarded.
     pub(crate) prompt_claim_retired: bool,
-    /// When we last sent `0` (Skip) to auto-dismiss an `agy` proactive feedback
-    /// survey on this terminal, preventing back-to-back prompts from sending a
-    /// duplicate `0` into the restored composer.
-    pub(crate) last_agy_survey_dismiss_at: Option<std::time::Instant>,
+    /// Coordinated state for auto-dismissing `agy`'s proactive feedback survey
+    /// with `0`: prevents duplicate concurrent `0` writes and starts the 1.5s
+    /// cooldown only after acknowledged delivery at the PTY actor boundary.
+    pub(crate) agy_survey_dismiss: std::sync::Arc<std::sync::Mutex<AgySurveyDismissState>>,
     /// Attempt id of the just-completed `AgentPrompt` whose draft was observed
     /// and submitted before its turn retired the watch. Allows a post-completion
     /// poll of a stably empty composer to still recognize the clear without
@@ -509,7 +518,9 @@ impl TerminalState {
             prompt_submit_abandoned: None,
             displaced_submit_unknown: false,
             prompt_claim_retired: false,
-            last_agy_survey_dismiss_at: None,
+            agy_survey_dismiss: std::sync::Arc::new(std::sync::Mutex::new(
+                AgySurveyDismissState::default(),
+            )),
             last_confirmed_submit_attempt_id: None,
             last_agent_state_change_seq: None,
             agent_status_since_unix_ms: None,
@@ -617,12 +628,55 @@ impl TerminalState {
             }
         }
         let attempt_id = super::composer::fresh_composer_attempt_id();
+        self.record_composer_write_with_attempt_id(
+            source,
+            baseline_content_seq,
+            attempt_id.clone(),
+        );
+        attempt_id
+    }
+
+    pub(crate) fn record_composer_write_with_attempt_id(
+        &mut self,
+        source: super::ComposerInputSource,
+        baseline_content_seq: u64,
+        attempt_id: String,
+    ) {
+        self.last_confirmed_submit_attempt_id = None;
         self.composer_write = Some(super::ComposerWrite {
-            attempt_id: attempt_id.clone(),
+            attempt_id,
             source,
             baseline_content_seq,
         });
-        attempt_id
+    }
+
+    pub(crate) fn record_prompt_submit_watch(
+        &mut self,
+        flag: std::sync::Arc<super::PromptSubmitWatch>,
+    ) {
+        // A second prompt inside the delay window would otherwise orphan the
+        // first watch, and any abandonment it later raises becomes
+        // unobservable — a silent-loss channel in the very mechanism that
+        // exists to make loss visible. Displacing an ARMED watch is itself
+        // an unknown outcome, so record it rather than dropping it.
+        // A retirement belongs to the prompt that earned it. Arming a NEW
+        // watch means a new claim exists, so the old verdict must not be
+        // applied to it — left sticky, `spent` degenerates into
+        // "has this pane ever retired", and every later prompt is stripped
+        // of provenance, attempt_id and author at report time. That is the
+        // same degeneration family as the dead turn_at_write predicate.
+        self.prompt_claim_retired = false;
+        self.last_confirmed_submit_attempt_id = None;
+        if let Some(previous) = self.prompt_submit_abandoned.replace(flag) {
+            // "Unresolved" now means neither outcome was recorded: the
+            // watch grew a second flag in #31, so checking abandonment
+            // alone would treat a SUBMITTED prompt as displaced-unknown.
+            let resolved = previous.abandoned.load(std::sync::atomic::Ordering::SeqCst)
+                || previous.submitted.load(std::sync::atomic::Ordering::SeqCst);
+            if !resolved {
+                self.displaced_submit_unknown = true;
+            }
+        }
     }
 
     /// Attribute input written to this terminal. Input while no turn runs

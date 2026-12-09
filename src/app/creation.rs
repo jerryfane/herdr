@@ -231,29 +231,7 @@ impl App {
             return;
         };
         if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
-            // A second prompt inside the delay window would otherwise orphan the
-            // first watch, and any abandonment it later raises becomes
-            // unobservable — a silent-loss channel in the very mechanism that
-            // exists to make loss visible. Displacing an ARMED watch is itself
-            // an unknown outcome, so record it rather than dropping it.
-            // A retirement belongs to the prompt that earned it. Arming a NEW
-            // watch means a new claim exists, so the old verdict must not be
-            // applied to it — left sticky, `spent` degenerates into
-            // "has this pane ever retired", and every later prompt is stripped
-            // of provenance, attempt_id and author at report time. That is the
-            // same degeneration family as the dead turn_at_write predicate.
-            terminal.prompt_claim_retired = false;
-            terminal.last_confirmed_submit_attempt_id = None;
-            if let Some(previous) = terminal.prompt_submit_abandoned.replace(flag) {
-                // "Unresolved" now means neither outcome was recorded: the
-                // watch grew a second flag in #31, so checking abandonment
-                // alone would treat a SUBMITTED prompt as displaced-unknown.
-                let resolved = previous.abandoned.load(std::sync::atomic::Ordering::SeqCst)
-                    || previous.submitted.load(std::sync::atomic::Ordering::SeqCst);
-                if !resolved {
-                    terminal.displaced_submit_unknown = true;
-                }
-            }
+            terminal.record_prompt_submit_watch(flag);
         }
     }
 

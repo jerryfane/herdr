@@ -6,6 +6,12 @@ pub(crate) fn submission_text_unwritten(source: &std::io::Error) -> std::io::Err
 
 #[derive(Clone)]
 pub(crate) struct SubmissionGuard {
+    /// Checked at the serialized PTY actor write boundary before writing `text`.
+    /// When this returns `false`, zero bytes are written and the submission fails
+    /// with [`SUBMISSION_TEXT_UNWRITTEN`].
+    pub(crate) before_text: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Checked at the serialized PTY actor write boundary before writing `enter`
+    /// after the paste delay.
     pub(crate) occupant_unchanged: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
     pub(crate) watch: Option<std::sync::Arc<crate::terminal::PromptSubmitWatch>>,
 }
@@ -13,6 +19,7 @@ pub(crate) struct SubmissionGuard {
 impl std::fmt::Debug for SubmissionGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SubmissionGuard")
+            .field("before_text", &self.before_text.is_some())
             .field("watch", &self.watch.is_some())
             .finish()
     }
@@ -393,6 +400,29 @@ mod windows {
                     reply,
                     guard,
                 } => {
+                    if guard
+                        .as_ref()
+                        .and_then(|guard| guard.before_text.as_ref())
+                        .is_some_and(|check| !check())
+                    {
+                        if let Some(watch) = guard.as_ref().and_then(|guard| guard.watch.as_ref()) {
+                            watch
+                                .abandoned
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        tracing::warn!(
+                            event = "pty.submission.text_withheld",
+                            subsystem = "pty",
+                            "PTY input text withheld at actor boundary: pre-write guard failed"
+                        );
+                        let _ = reply.send(Err(super::submission_text_unwritten(
+                            &std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "pane state changed before prompt text write",
+                            ),
+                        )));
+                        continue;
+                    }
                     let result = if deadline.is_some_and(|deadline| {
                         deadline.saturating_duration_since(Instant::now()) <= delay
                     }) {
@@ -410,6 +440,9 @@ mod windows {
                                         super::submission_text_unwritten(&err)
                                     }
                                 })?;
+                            if enter.is_empty() && delay.is_zero() {
+                                return Ok(());
+                            }
                             // A started text write is committed. Finish Enter even if the caller
                             // stops waiting so a timeout cannot leave a partial prompt.
                             if !delay.is_zero() {
@@ -439,6 +472,9 @@ mod windows {
                                         "pane occupant changed before prompt submission",
                                     ));
                                 }
+                            }
+                            if enter.is_empty() {
+                                return Ok(());
                             }
                             let written =
                                 write_submission_part(&write_tx, enter, None, Some(&accepting))
@@ -710,6 +746,7 @@ mod windows {
                     delay: Duration::ZERO,
                     deadline: None,
                     guard: Some(SubmissionGuard {
+                        before_text: None,
                         occupant_unchanged: Arc::new(|| false),
                         watch: Some(Arc::clone(&watch)),
                     }),

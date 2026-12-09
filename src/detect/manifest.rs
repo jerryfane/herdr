@@ -845,6 +845,15 @@ pub(crate) fn composer_visual_observation(
     }
 }
 
+/// Verified single-line empty-composer mode placeholders rendered by `agy 1.5.27`.
+/// Narrow terminals truncate these on the right with `...` or `…`.
+const AGY_COMPOSER_PLACEHOLDERS: &[&str] = &[
+    "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+    "Plan mode: research & plan only (shift+tab to cycle)",
+    "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+    "Best-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)",
+];
+
 fn agy_composer_visual_observation(
     screen: &str,
     cursor: Option<crate::pane::TerminalCursorState>,
@@ -856,7 +865,7 @@ fn agy_composer_visual_observation(
         ComposerStyleObservation as Style, ComposerVisualObservation,
     };
 
-    let Some((start_row, end_row, prompt_glyph_byte)) = agy_composer_rows(screen) else {
+    let Some((start_row, end_row, prompt_glyph_byte)) = agy_composer_rows(screen, cursor) else {
         return ComposerVisualObservation {
             region: Region::Missing,
             cursor: Cursor::Unavailable,
@@ -877,25 +886,99 @@ fn agy_composer_visual_observation(
             })
         });
 
+    if !has_text
+        || agy_composer_shows_placeholder(screen, start_row, end_row, prompt_glyph_byte, cursor)
+    {
+        return ComposerVisualObservation {
+            region: Region::Empty,
+            cursor: Cursor::Unavailable,
+            style: Style::Unavailable,
+            frame_stable,
+            content_seq,
+        };
+    }
+
     ComposerVisualObservation {
-        region: if has_text {
-            Region::Text
-        } else {
-            Region::Empty
-        },
-        cursor: if has_text {
-            agy_composer_cursor_observation(screen, start_row, end_row, prompt_glyph_byte, cursor)
-        } else {
-            Cursor::Unavailable
-        },
+        region: Region::Text,
+        cursor: agy_composer_cursor_observation(
+            screen,
+            start_row,
+            end_row,
+            prompt_glyph_byte,
+            cursor,
+        ),
         style: Style::Unavailable,
         frame_stable,
         content_seq,
     }
 }
 
-fn agy_composer_rows(screen: &str) -> Option<(usize, usize, usize)> {
-    if crate::api::answer::agy::screen_has_proactive_feedback_survey(screen)
+/// True when the bordered `agy` composer holds only one of `agy`'s verified
+/// mode placeholder strings (exact or narrow-pane ellipsis-truncated) on the
+/// prompt row, with no text on later rows and (when cursor is visible) the
+/// cursor sitting at the exact start of the placeholder body.
+fn agy_composer_shows_placeholder(
+    screen: &str,
+    start_row: usize,
+    end_row: usize,
+    prompt_glyph_byte: usize,
+    cursor: Option<crate::pane::TerminalCursorState>,
+) -> bool {
+    let mut lines = screen.lines().skip(start_row).take(end_row - start_row);
+    let Some(first_line) = lines.next() else {
+        return false;
+    };
+    if lines.any(|line| !line.trim().is_empty()) {
+        return false;
+    }
+
+    let after_glyph_byte = prompt_glyph_byte + '>'.len_utf8();
+    let Some(after_glyph) = first_line.get(after_glyph_byte..) else {
+        return false;
+    };
+    let Some((rel_first_non_ws, _)) = after_glyph
+        .char_indices()
+        .find(|(_, ch)| !ch.is_whitespace())
+    else {
+        return false;
+    };
+    let body = after_glyph[rel_first_non_ws..].trim_end();
+    if !is_verified_agy_placeholder(body) {
+        return false;
+    }
+
+    if let Some(cursor) = cursor.filter(|cursor| cursor.visible) {
+        let body_start_byte = after_glyph_byte + rel_first_non_ws;
+        let body_start_col = unicode_width::UnicodeWidthStr::width(&first_line[..body_start_byte]);
+        if usize::from(cursor.y) != start_row || usize::from(cursor.x) != body_start_col {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_verified_agy_placeholder(body: &str) -> bool {
+    if AGY_COMPOSER_PLACEHOLDERS.contains(&body) {
+        return true;
+    }
+    let truncated_prefix = body
+        .strip_suffix("...")
+        .or_else(|| body.strip_suffix('…'))
+        .map(str::trim_end);
+    let Some(prefix) = truncated_prefix else {
+        return false;
+    };
+    prefix.contains("mode:")
+        && AGY_COMPOSER_PLACEHOLDERS
+            .iter()
+            .any(|placeholder| placeholder.starts_with(prefix))
+}
+
+fn agy_composer_rows(
+    screen: &str,
+    cursor: Option<crate::pane::TerminalCursorState>,
+) -> Option<(usize, usize, usize)> {
+    if crate::detect::agy_screen::screen_has_proactive_feedback_survey(screen)
         || agy_screen_has_modal_dialog(screen)
     {
         return None;
@@ -925,33 +1008,132 @@ fn agy_composer_rows(screen: &str) -> Option<(usize, usize, usize)> {
         return None;
     }
 
-    // Prefer the bottom-most horizontal-rule pair first. This naturally ignores
-    // any 3rd horizontal rule ABOVE the composer (such as a `· N task(s)` panel
-    // or a markdown divider in transcript output).
-    let bottom_top = rules[rules.len() - 2];
-    let bottom_end = rules[rules.len() - 1];
-    if let Some(prompt_glyph_byte) = agy_composer_box_prompt_byte(&lines, bottom_top, bottom_end) {
-        return Some((bottom_top + 1, bottom_end, prompt_glyph_byte));
-    }
+    let visible_cursor_row = cursor
+        .filter(|cursor| cursor.visible)
+        .map(|cursor| usize::from(cursor.y));
 
     // When agy renders its active-items tray between horizontal rules directly
     // below the composer (`───\n> ...\n───\n  ● [...] running\n───\n? for shortcuts`),
-    // the bottom-most pair is the short non-composer tray and the composer is the
-    // adjacent pair immediately above it.
-    if rules.len() >= 3 && tail_is_footer {
-        let tray_rows = bottom_end.saturating_sub(bottom_top + 1);
-        if (1..=8).contains(&tray_rows) {
-            let above_top = rules[rules.len() - 3];
-            let above_end = bottom_top;
-            if let Some(prompt_glyph_byte) =
-                agy_composer_box_prompt_byte(&lines, above_top, above_end)
-            {
-                return Some((above_top + 1, above_end, prompt_glyph_byte));
+    // recognize the tray by its actual task/subagent markers (and verify the
+    // cursor is not editing inside it), then anchor the composer's bottom border
+    // immediately above the tray.
+    let composer_bottom_idx = if rules.len() >= 3 && tail_is_footer {
+        let tray_top = rules[rules.len() - 2];
+        let tray_end = last_rule;
+        let cursor_in_tray = visible_cursor_row.is_some_and(|row| row > tray_top && row < tray_end);
+        if !cursor_in_tray && agy_slice_is_task_tray(&lines[tray_top + 1..tray_end]) {
+            rules.len() - 2
+        } else {
+            rules.len() - 1
+        }
+    } else {
+        rules.len() - 1
+    };
+
+    let composer_bottom = rules[composer_bottom_idx];
+
+    // Scan upward from `composer_bottom` to find the nearest horizontal rule
+    // whose following line starts with the composer prompt glyph (`> `).
+    // Skipping intermediate rules handles multiline drafts that contain a
+    // horizontal-rule-looking continuation line (both with and without a task
+    // tray below the composer).
+    for top_idx in (0..composer_bottom_idx).rev() {
+        let top_rule = rules[top_idx];
+        let Some(prompt_glyph_byte) =
+            agy_composer_box_prompt_byte(&lines, top_rule, composer_bottom)
+        else {
+            continue;
+        };
+        let crossed_internal_rule = top_idx + 1 < composer_bottom_idx;
+        if crossed_internal_rule {
+            if let Some(cursor_row) = visible_cursor_row {
+                if cursor_row <= top_rule || cursor_row >= composer_bottom {
+                    continue;
+                }
+            } else {
+                let box_rows = composer_bottom.saturating_sub(top_rule + 1);
+                if box_rows > 24
+                    || lines[top_rule + 1..composer_bottom].iter().any(|line| {
+                        let lower = line.trim().to_lowercase();
+                        lower.starts_with("? for shortcuts") || lower.starts_with("esc to cancel")
+                    })
+                {
+                    continue;
+                }
             }
         }
+        return Some((top_rule + 1, composer_bottom, prompt_glyph_byte));
     }
 
     None
+}
+
+fn has_bracketed_clock_timestamp(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.windows(10).any(|w| {
+        w[0] == b'['
+            && w[1].is_ascii_digit()
+            && w[2].is_ascii_digit()
+            && w[3] == b':'
+            && w[4].is_ascii_digit()
+            && w[5].is_ascii_digit()
+            && w[6] == b':'
+            && w[7].is_ascii_digit()
+            && w[8].is_ascii_digit()
+            && w[9] == b']'
+    })
+}
+
+fn agy_line_is_task_tray_item(line: &str) -> bool {
+    let trimmed = line.trim();
+    let Some(first) = trimmed.chars().next() else {
+        return false;
+    };
+    let has_marker = matches!(
+        first,
+        '●' | '○' | '◉' | '✓' | '✔' | '✗' | '✘' | '·' | '\u{2801}'..='\u{28FF}'
+    );
+    if !has_marker {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    lower.contains("running")
+        || lower.contains("working")
+        || lower.contains("done")
+        || lower.contains("completed")
+        || lower.contains("failed")
+        || lower.contains("queued")
+        || lower.contains("pending")
+        || lower.contains("task")
+        || lower.contains("subagent")
+        || has_bracketed_clock_timestamp(trimmed)
+}
+
+fn agy_line_is_task_tray_overflow(line: &str) -> bool {
+    let trimmed = line.trim();
+    (trimmed.starts_with('↓') || trimmed.starts_with('↑') || trimmed.starts_with("..."))
+        && trimmed.to_lowercase().contains("more")
+}
+
+fn agy_slice_is_task_tray(slice: &[&str]) -> bool {
+    if !(1..=8).contains(&slice.len()) {
+        return false;
+    }
+    if agy_composer_prompt_glyph_byte(slice[0]).is_some() {
+        return false;
+    }
+    let mut saw_item = false;
+    for line in slice {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if agy_line_is_task_tray_item(line) {
+            saw_item = true;
+        } else if !agy_line_is_task_tray_overflow(line) {
+            return false;
+        }
+    }
+    saw_item
 }
 
 fn agy_composer_box_prompt_byte(
@@ -1004,7 +1186,7 @@ fn agy_screen_has_modal_dialog(screen: &str) -> bool {
     {
         return true;
     }
-    crate::api::answer::agy::screen_has_write_in_prompt(bottom8)
+    crate::detect::agy_screen::screen_has_active_write_in_dialog(screen)
 }
 
 fn agy_composer_cursor_observation(

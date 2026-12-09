@@ -96,6 +96,26 @@ pub(super) fn encode_api_submission_parts_with_bracketed(
     (text, runtime.encode_terminal_key(enter.into()))
 }
 
+/// Like [`encode_api_submission_parts_with_bracketed`], when `text` has
+/// already passed [`sanitize_bracketed_paste_text`] so we avoid re-scanning it.
+pub(super) fn encode_sanitized_api_submission_parts(
+    runtime: &crate::terminal::TerminalRuntime,
+    text: &str,
+    bracketed: bool,
+) -> (Vec<u8>, Vec<u8>) {
+    let text = if bracketed {
+        debug_assert!(!text.contains("\x1b[201~"));
+        format!("\x1b[200~{text}\x1b[201~").into_bytes()
+    } else {
+        text.as_bytes().to_vec()
+    };
+    let enter = crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    (text, runtime.encode_terminal_key(enter.into()))
+}
+
 pub(super) fn encode_api_submission_parts(
     runtime: &crate::terminal::TerminalRuntime,
     text: &str,
