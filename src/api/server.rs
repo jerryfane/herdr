@@ -5954,6 +5954,8 @@ mod federation_tests {
             ("pane.stream.open", Denied),
             ("pane.stream.close", Denied),
             ("pane.pty_lease.release", Denied),
+            ("pane.ask_lease.acquire", Denied),
+            ("pane.ask_lease.release", Denied),
             ("pane.input.stream", Denied),
             ("pane.input.stream.open", Denied),
             ("gram.upload.stream", Denied),

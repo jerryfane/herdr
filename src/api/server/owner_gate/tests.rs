@@ -161,6 +161,8 @@ const TABLE: &[(&str, &str)] = &[
     ("pane.stream.open", "-"),
     ("pane.stream.close", "-"),
     ("pane.pty_lease.release", "-"),
+    ("pane.ask_lease.acquire", "-"),
+    ("pane.ask_lease.release", "-"),
     ("pane.input.stream", "terminal"),
     ("pane.input.stream.open", "-"),
     ("gram.upload.stream", "-"),
