@@ -2496,3 +2496,94 @@ details
         );
     }
 }
+
+#[test]
+fn agy_write_in_answer_with_two_pure_dividers_stays_vetoed() {
+    let screen = "\
+────────────────────────────────────────
+> previous prompt
+────────────────────────────────────────
+> 2. Write-in...
+Your answer:
+────────────────────────────────────────
+details
+────────────────────────────────────────
+esc to cancel
+";
+    assert!(
+        crate::detect::agy_screen::screen_has_active_write_in_dialog(screen),
+        "two pure divider rows inside a write-in answer must NOT bypass write-in veto"
+    );
+    let obs = composer_visual_observation(
+        Agent::Antigravity,
+        screen,
+        Some(crate::pane::TerminalCursorState {
+            x: 7,
+            y: 6,
+            visible: true,
+            shape: 0,
+        }),
+        true,
+        104,
+    );
+    assert_eq!(
+        obs.region,
+        crate::terminal::ComposerRegionObservation::Missing,
+        "two-divider write-in answer with cursor in details must return Missing, not Text/Draft: {obs:?}"
+    );
+}
+
+#[test]
+fn agy_wide_pane_draft_with_bare_clock_prefix_is_not_task_tray() {
+    let screen = "\
+──────────────────────────────────────────────────────────────────────
+> 
+──────────────────────────────────────────────────────────────────────
+● [07
+──────────────────────────────────────────────────────────────────────
+? for shortcuts
+";
+    let obs_suggestion = composer_visual_observation(
+        Agent::Antigravity,
+        screen,
+        Some(crate::pane::TerminalCursorState {
+            x: 2,
+            y: 1,
+            visible: true,
+            shape: 0,
+        }),
+        true,
+        105,
+    );
+    assert_eq!(
+        obs_suggestion.region,
+        crate::terminal::ComposerRegionObservation::Text,
+        "70-col multiline draft containing `● [07` must NOT shrink composer into Empty: {obs_suggestion:?}"
+    );
+    assert_eq!(
+        obs_suggestion.cursor,
+        crate::terminal::ComposerCursorObservation::Suggestion,
+        "cursor before `● [07` on 70-col pane must stay Suggestion, not Unavailable: {obs_suggestion:?}"
+    );
+}
+
+#[test]
+fn agy_wrapped_four_line_heavy_bordered_survey_matches_manifest_and_screen_identically() {
+    let screen = "\
+┃ How's the CLI experience ┃
+┃ so far? Help us improve: ┃
+┃ [1] Good  [2] Fine       ┃
+┃ [3] Bad   [0] Skip       ┃
+";
+    assert!(
+        crate::detect::agy_screen::screen_has_proactive_feedback_survey(screen),
+        "agy_screen must recognize wrapped four-line heavy-bordered survey"
+    );
+    let explained = explain(Agent::Antigravity, screen);
+    assert_eq!(
+        explained.matched_rule.as_ref().map(|r| r.id.as_str()),
+        Some("proactive_feedback_survey"),
+        "antigravity.toml must match wrapped four-line heavy-bordered survey identically to agy_screen"
+    );
+    assert!(explained.skip_state_update);
+}

@@ -188,14 +188,22 @@ pub(super) fn apply_terminal_attach_input(
     runtime: &crate::terminal::TerminalRuntime,
     data: Vec<u8>,
 ) -> Result<(), String> {
+    apply_terminal_attach_input_with_hook(runtime, data, None)
+}
+
+pub(super) fn apply_terminal_attach_input_with_hook(
+    runtime: &crate::terminal::TerminalRuntime,
+    data: Vec<u8>,
+    on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+) -> Result<(), String> {
     runtime.scroll_reset();
     if let Some(text) = crate::raw_input::complete_text_bracketed_paste(&data) {
         runtime
-            .try_send_paste(text.to_owned())
+            .try_send_paste_with_hook(text.to_owned(), on_first_byte_written)
             .map_err(|err| format!("terminal attach paste failed: {err}"))
     } else {
         runtime
-            .try_send_bytes(Bytes::from(data))
+            .try_send_bytes_with_hook(Bytes::from(data), on_first_byte_written)
             .map_err(|err| format!("terminal attach input failed: {err}"))
     }
 }
@@ -213,7 +221,7 @@ pub(super) fn apply_client_pane_input_events(
     events: &[ClientPaneInputEvent],
 ) -> Result<bool, String> {
     let mut forwarded = ForwardedInput::default();
-    apply_client_terminal_input_events(runtime, events, true, &mut forwarded)?;
+    apply_client_terminal_input_events(runtime, events, true, &mut forwarded, None)?;
     Ok(forwarded.keyboard)
 }
 
@@ -222,24 +230,20 @@ pub(super) fn apply_client_popup_input_events(
     events: &[ClientPaneInputEvent],
 ) -> Result<bool, String> {
     let mut forwarded = ForwardedInput::default();
-    apply_client_terminal_input_events(runtime, events, false, &mut forwarded)?;
+    apply_client_terminal_input_events(runtime, events, false, &mut forwarded, None)?;
     Ok(forwarded.keyboard)
 }
 
 /// What an attached client's input batch delivered to the pane.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub(super) struct ForwardedInput {
     /// Key presses or typed text reached the PTY.
     pub(super) keyboard: bool,
     /// A non-empty paste reached the PTY.
     pub(super) paste: bool,
-}
-
-impl ForwardedInput {
-    /// The person at the client typed or pasted into the pane.
-    pub(super) fn owner_input(self) -> bool {
-        self.keyboard || self.paste
-    }
+    /// Pending byte-0 writer attribution records for owner keyboard/text/paste
+    /// writes accepted by the PTY runtime.
+    pub(super) pending_attributions: Vec<crate::app::creation::PendingByteZeroAttribution>,
 }
 
 pub(super) fn apply_client_terminal_input_events(
@@ -247,6 +251,7 @@ pub(super) fn apply_client_terminal_input_events(
     events: &[ClientPaneInputEvent],
     host_page_keys: bool,
     forwarded: &mut ForwardedInput,
+    owner_terminal_id: Option<&crate::terminal::TerminalId>,
 ) -> Result<(), String> {
     for event in events {
         if let ClientPaneInputEvent::Mouse {
@@ -342,25 +347,88 @@ pub(super) fn apply_client_terminal_input_events(
                 runtime.scroll_reset();
                 let bytes = runtime.encode_terminal_key(key);
                 if !bytes.is_empty() {
+                    let is_owner_input = key_event.kind != KeyEventKind::Release;
+                    let (pending, hook) = if is_owner_input {
+                        if let Some(terminal_id) = owner_terminal_id {
+                            let (pending, hook) =
+                                crate::app::creation::PendingByteZeroAttribution::new(
+                                    crate::app::creation::OrdinaryInputAttribution {
+                                        terminal_id: terminal_id.clone(),
+                                        composer_write: None,
+                                        origins: vec![crate::terminal::TurnOrigin::Mine],
+                                    },
+                                );
+                            (Some(pending), Some(hook))
+                        } else {
+                            (None, None)
+                        }
+                    } else {
+                        (None, None)
+                    };
                     runtime
-                        .try_send_bytes(Bytes::from(bytes))
+                        .try_send_bytes_with_hook(Bytes::from(bytes), hook)
                         .map_err(|err| format!("targeted pane key input failed: {err}"))?;
-                    forwarded.keyboard |= key_event.kind != KeyEventKind::Release;
+                    if let Some(pending) = pending {
+                        forwarded.pending_attributions.push(pending);
+                    }
+                    forwarded.keyboard |= is_owner_input;
                 }
             }
             crate::raw_input::RawInputEvent::Text(text) => {
                 runtime.scroll_reset();
+                let non_empty = !text.as_str().is_empty();
+                let (pending, hook) = if non_empty {
+                    if let Some(terminal_id) = owner_terminal_id {
+                        let (pending, hook) = crate::app::creation::PendingByteZeroAttribution::new(
+                            crate::app::creation::OrdinaryInputAttribution {
+                                terminal_id: terminal_id.clone(),
+                                composer_write: None,
+                                origins: vec![crate::terminal::TurnOrigin::Mine],
+                            },
+                        );
+                        (Some(pending), Some(hook))
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                };
                 runtime
-                    .try_send_bytes(Bytes::copy_from_slice(text.as_str().as_bytes()))
+                    .try_send_bytes_with_hook(
+                        Bytes::copy_from_slice(text.as_str().as_bytes()),
+                        hook,
+                    )
                     .map_err(|err| format!("targeted pane text input failed: {err}"))?;
-                forwarded.keyboard |= !text.as_str().is_empty();
+                if let Some(pending) = pending {
+                    forwarded.pending_attributions.push(pending);
+                }
+                forwarded.keyboard |= non_empty;
             }
             crate::raw_input::RawInputEvent::Paste(text) => {
                 runtime.scroll_reset();
                 let pasted = !text.is_empty();
+                let (pending, hook) = if pasted {
+                    if let Some(terminal_id) = owner_terminal_id {
+                        let (pending, hook) = crate::app::creation::PendingByteZeroAttribution::new(
+                            crate::app::creation::OrdinaryInputAttribution {
+                                terminal_id: terminal_id.clone(),
+                                composer_write: None,
+                                origins: vec![crate::terminal::TurnOrigin::Mine],
+                            },
+                        );
+                        (Some(pending), Some(hook))
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                };
                 runtime
-                    .try_send_paste(text)
+                    .try_send_paste_with_hook(text, hook)
                     .map_err(|err| format!("targeted pane paste failed: {err}"))?;
+                if let Some(pending) = pending {
+                    forwarded.pending_attributions.push(pending);
+                }
                 forwarded.paste |= pasted;
             }
             crate::raw_input::RawInputEvent::Mouse(_)

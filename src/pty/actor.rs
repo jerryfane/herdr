@@ -84,10 +84,450 @@ mod unix;
 #[cfg(unix)]
 pub(crate) use unix::*;
 
+#[cfg(any(windows, test))]
+mod sync_writer {
+    use std::io::Write;
+    use std::sync::{mpsc as std_mpsc, Arc};
+    use std::time::Instant;
+
+    use bytes::Bytes;
+    use tokio::sync::oneshot;
+
+    #[derive(Debug)]
+    pub(super) struct SubmissionPartAck {
+        pub(super) written: bool,
+        pub(super) write_seq: Option<u64>,
+        pub(super) result: std::io::Result<()>,
+    }
+
+    pub(super) enum PtyIoWriteCommand {
+        Write {
+            bytes: Bytes,
+            on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+        },
+        SubmissionPart {
+            bytes: Bytes,
+            deadline: Option<Instant>,
+            before_write: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+            on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+            is_text: bool,
+            reply: oneshot::Sender<SubmissionPartAck>,
+            enter_completion: Option<std_mpsc::Sender<()>>,
+        },
+    }
+
+    fn write_and_flush_with_hook(
+        writer: &mut impl Write,
+        bytes: &[u8],
+        on_first_byte_written: &mut Option<Box<dyn FnOnce(u64) + Send>>,
+    ) -> std::io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut offset = 0usize;
+        let mut written = false;
+        while offset < bytes.len() {
+            match writer.write(&bytes[offset..]) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "windows pty writer wrote zero bytes",
+                    ));
+                }
+                Ok(n) => {
+                    if !written {
+                        written = true;
+                        let seq = super::next_pty_write_seq();
+                        if let Some(hook) = on_first_byte_written.take() {
+                            hook(seq);
+                        }
+                    }
+                    offset += n;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err),
+            }
+        }
+        writer.flush()
+    }
+
+    pub(super) fn run_writer(
+        writer: &mut impl Write,
+        write_rx: std_mpsc::Receiver<PtyIoWriteCommand>,
+    ) {
+        for command in write_rx {
+            let result = match command {
+                PtyIoWriteCommand::Write {
+                    bytes,
+                    mut on_first_byte_written,
+                } => write_and_flush_with_hook(writer, &bytes, &mut on_first_byte_written),
+                PtyIoWriteCommand::SubmissionPart {
+                    bytes,
+                    deadline,
+                    before_write,
+                    mut on_first_byte_written,
+                    is_text,
+                    reply,
+                    enter_completion,
+                } => {
+                    let ack = if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        SubmissionPartAck {
+                            written: false,
+                            write_seq: None,
+                            result: Err(super::input_submission_timed_out()),
+                        }
+                    } else if before_write.as_ref().is_some_and(|check| !check()) {
+                        tracing::warn!(
+                            event = "pty.submission.text_withheld",
+                            subsystem = "pty",
+                            "PTY input text withheld at writer boundary: pre-write guard failed"
+                        );
+                        SubmissionPartAck {
+                            written: false,
+                            write_seq: None,
+                            result: Err(super::submission_text_unwritten(&std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "pane state changed before prompt text write",
+                            ))),
+                        }
+                    } else if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        SubmissionPartAck {
+                            written: false,
+                            write_seq: None,
+                            result: Err(super::input_submission_timed_out()),
+                        }
+                    } else if bytes.is_empty() {
+                        SubmissionPartAck {
+                            written: false,
+                            write_seq: None,
+                            result: Ok(()),
+                        }
+                    } else {
+                        let mut offset = 0usize;
+                        let mut written = false;
+                        let mut write_seq = None;
+                        let mut io_result = Ok(());
+                        while offset < bytes.len() {
+                            match writer.write(&bytes[offset..]) {
+                                Ok(0) => {
+                                    io_result = Err(std::io::Error::new(
+                                        std::io::ErrorKind::WriteZero,
+                                        "windows pty writer wrote zero bytes",
+                                    ));
+                                    break;
+                                }
+                                Ok(n) => {
+                                    if !written {
+                                        written = true;
+                                        if is_text {
+                                            let seq = super::next_pty_write_seq();
+                                            write_seq = Some(seq);
+                                            if let Some(hook) = on_first_byte_written.take() {
+                                                hook(seq);
+                                            }
+                                        }
+                                    }
+                                    offset += n;
+                                }
+                                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                                    if !written {
+                                        if deadline
+                                            .is_some_and(|deadline| Instant::now() >= deadline)
+                                        {
+                                            io_result = Err(super::input_submission_timed_out());
+                                            break;
+                                        }
+                                        if before_write.as_ref().is_some_and(|check| !check()) {
+                                            io_result = Err(super::submission_text_unwritten(
+                                                &std::io::Error::new(
+                                                    std::io::ErrorKind::Interrupted,
+                                                    "pane state changed before prompt text write",
+                                                ),
+                                            ));
+                                            break;
+                                        }
+                                        if deadline
+                                            .is_some_and(|deadline| Instant::now() >= deadline)
+                                        {
+                                            io_result = Err(super::input_submission_timed_out());
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    io_result = Err(err);
+                                    break;
+                                }
+                            }
+                        }
+                        if io_result.is_ok() {
+                            io_result = writer.flush();
+                        }
+                        SubmissionPartAck {
+                            written,
+                            write_seq,
+                            result: io_result,
+                        }
+                    };
+                    let failed = ack.result.as_ref().is_err_and(|err| {
+                        let withheld =
+                            err.kind() == super::SUBMISSION_TEXT_UNWRITTEN && !ack.written;
+                        err.kind() != std::io::ErrorKind::TimedOut && !withheld
+                    });
+                    // Wake synchronous shutdown directly; it may be blocking the executor
+                    // worker that would otherwise receive the async acknowledgement.
+                    drop(enter_completion);
+                    let _ = reply.send(ack);
+                    if failed {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            if result.is_err() {
+                break;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        struct GateableWriter {
+            writes: Vec<Vec<u8>>,
+            block_first_write: Option<(std_mpsc::Sender<()>, std_mpsc::Receiver<()>)>,
+            interrupt_once: bool,
+        }
+
+        impl Write for GateableWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if let Some((entered_tx, release_rx)) = self.block_first_write.take() {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                }
+                if self.interrupt_once {
+                    self.interrupt_once = false;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "simulated EINTR before byte 0",
+                    ));
+                }
+                self.writes.push(buf.to_vec());
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        #[test]
+        fn windows_writer_rechecks_deadline_after_before_write_guard_returns() {
+            let mut writer = GateableWriter {
+                writes: Vec::new(),
+                block_first_write: None,
+                interrupt_once: false,
+            };
+            let (write_tx, write_rx) = std_mpsc::channel();
+            let (reply, mut completion) = oneshot::channel();
+            let hook_fired = Arc::new(AtomicBool::new(false));
+            let hook_flag = Arc::clone(&hook_fired);
+            let deadline = Instant::now() + Duration::from_millis(35);
+
+            write_tx
+                .send(PtyIoWriteCommand::SubmissionPart {
+                    bytes: Bytes::from_static(b"0"),
+                    deadline: Some(deadline),
+                    before_write: Some(Arc::new(|| {
+                        std::thread::sleep(Duration::from_millis(70));
+                        true
+                    })),
+                    on_first_byte_written: Some(Box::new(move |_| {
+                        hook_flag.store(true, Ordering::SeqCst);
+                    })),
+                    is_text: true,
+                    reply,
+                    enter_completion: None,
+                })
+                .unwrap();
+            drop(write_tx);
+
+            run_writer(&mut writer, write_rx);
+
+            let ack = completion.try_recv().expect("writer replies");
+            assert!(!ack.written);
+            assert!(ack.write_seq.is_none());
+            assert!(!hook_fired.load(Ordering::SeqCst));
+            assert_eq!(ack.result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+            assert!(writer.writes.is_empty());
+        }
+
+        #[test]
+        fn windows_writer_rechecks_deadline_after_before_write_on_interrupted_retry() {
+            let mut writer = GateableWriter {
+                writes: Vec::new(),
+                block_first_write: None,
+                interrupt_once: true,
+            };
+            let (write_tx, write_rx) = std_mpsc::channel();
+            let (reply, mut completion) = oneshot::channel();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let guard_calls = Arc::clone(&calls);
+            let deadline = Instant::now() + Duration::from_millis(45);
+
+            write_tx
+                .send(PtyIoWriteCommand::SubmissionPart {
+                    bytes: Bytes::from_static(b"0"),
+                    deadline: Some(deadline),
+                    before_write: Some(Arc::new(move || {
+                        let call = guard_calls.fetch_add(1, Ordering::SeqCst);
+                        if call >= 1 {
+                            std::thread::sleep(Duration::from_millis(80));
+                        }
+                        true
+                    })),
+                    on_first_byte_written: None,
+                    is_text: true,
+                    reply,
+                    enter_completion: None,
+                })
+                .unwrap();
+            drop(write_tx);
+
+            run_writer(&mut writer, write_rx);
+
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            let ack = completion.try_recv().expect("writer replies");
+            assert!(!ack.written);
+            assert!(ack.write_seq.is_none());
+            assert_eq!(ack.result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+            assert!(writer.writes.is_empty());
+        }
+
+        #[test]
+        fn windows_writer_withholds_submission_when_guard_invalidated_during_preceding_blocked_write(
+        ) {
+            let (entered_tx, entered_rx) = std_mpsc::channel();
+            let (release_tx, release_rx) = std_mpsc::channel();
+            let mut writer = GateableWriter {
+                writes: Vec::new(),
+                block_first_write: Some((entered_tx, release_rx)),
+                interrupt_once: false,
+            };
+            let (write_tx, write_rx) = std_mpsc::channel();
+            let guard_ok = Arc::new(AtomicBool::new(true));
+            let guard_check = Arc::clone(&guard_ok);
+            let hook_fired = Arc::new(AtomicBool::new(false));
+            let hook_flag = Arc::clone(&hook_fired);
+            let (reply, mut completion) = oneshot::channel();
+
+            let writer_thread = std::thread::spawn(move || {
+                run_writer(&mut writer, write_rx);
+                writer
+            });
+
+            write_tx
+                .send(PtyIoWriteCommand::Write {
+                    bytes: Bytes::from_static(b"preceding"),
+                    on_first_byte_written: None,
+                })
+                .unwrap();
+            entered_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("preceding write enters writer");
+
+            write_tx
+                .send(PtyIoWriteCommand::SubmissionPart {
+                    bytes: Bytes::from_static(b"must-not-write"),
+                    deadline: None,
+                    before_write: Some(Arc::new(move || guard_check.load(Ordering::SeqCst))),
+                    on_first_byte_written: Some(Box::new(move |_| {
+                        hook_flag.store(true, Ordering::SeqCst);
+                    })),
+                    is_text: true,
+                    reply,
+                    enter_completion: None,
+                })
+                .unwrap();
+
+            // Invalidate the guard while the preceding write is still blocked.
+            guard_ok.store(false, Ordering::SeqCst);
+            release_tx.send(()).unwrap();
+            drop(write_tx);
+
+            let writer = writer_thread.join().expect("writer thread finishes");
+            let ack = completion.try_recv().expect("submission replies");
+            assert!(!ack.written);
+            assert!(ack.write_seq.is_none());
+            assert!(!hook_fired.load(Ordering::SeqCst));
+            assert_eq!(
+                ack.result.unwrap_err().kind(),
+                super::super::SUBMISSION_TEXT_UNWRITTEN
+            );
+            assert_eq!(writer.writes, vec![b"preceding".to_vec()]);
+        }
+
+        #[test]
+        fn windows_writer_orders_ordinary_write_seq_after_preceding_submission() {
+            let mut writer = GateableWriter {
+                writes: Vec::new(),
+                block_first_write: None,
+                interrupt_once: false,
+            };
+            let (write_tx, write_rx) = std_mpsc::channel();
+            let (sub_seq_tx, sub_seq_rx) = std_mpsc::channel();
+            let (ord_seq_tx, ord_seq_rx) = std_mpsc::channel();
+            let (reply, mut completion) = oneshot::channel();
+
+            write_tx
+                .send(PtyIoWriteCommand::SubmissionPart {
+                    bytes: Bytes::from_static(b"PROMPT_A"),
+                    deadline: None,
+                    before_write: Some(Arc::new(|| true)),
+                    on_first_byte_written: Some(Box::new(move |seq| {
+                        let _ = sub_seq_tx.send(seq);
+                    })),
+                    is_text: true,
+                    reply,
+                    enter_completion: None,
+                })
+                .unwrap();
+            write_tx
+                .send(PtyIoWriteCommand::Write {
+                    bytes: Bytes::from_static(b"USER_B"),
+                    on_first_byte_written: Some(Box::new(move |seq| {
+                        let _ = ord_seq_tx.send(seq);
+                    })),
+                })
+                .unwrap();
+            drop(write_tx);
+
+            run_writer(&mut writer, write_rx);
+
+            let ack = completion.try_recv().expect("submission replies");
+            let sub_seq = sub_seq_rx.try_recv().expect("submission byte-0 hook");
+            let ord_seq = ord_seq_rx.try_recv().expect("ordinary write byte-0 hook");
+            assert_eq!(ack.write_seq, Some(sub_seq));
+            assert!(
+                sub_seq < ord_seq,
+                "ordinary write behind submission must get higher write_seq ({sub_seq} < {ord_seq})"
+            );
+            assert_eq!(
+                writer.writes,
+                vec![b"PROMPT_A".to_vec(), b"USER_B".to_vec()]
+            );
+        }
+    }
+}
+
 #[cfg(windows)]
 mod windows {
+    use super::sync_writer::{run_writer, PtyIoWriteCommand, SubmissionPartAck};
     use super::{SubmissionAck, SubmissionGuard};
-    use std::io::{Read, Write};
+    use std::io::Read;
     use std::sync::{mpsc as std_mpsc, Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -125,7 +565,10 @@ mod windows {
     }
 
     enum PtyIoDataCommand {
-        WriteUserInput(Bytes),
+        WriteUserInput {
+            bytes: Bytes,
+            on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+        },
         SubmitUserInput {
             text: Bytes,
             enter: Bytes,
@@ -133,26 +576,6 @@ mod windows {
             deadline: Option<Instant>,
             guard: Option<SubmissionGuard>,
             reply: std_mpsc::Sender<SubmissionAck>,
-        },
-    }
-
-    #[derive(Debug)]
-    struct SubmissionPartAck {
-        written: bool,
-        write_seq: Option<u64>,
-        result: std::io::Result<()>,
-    }
-
-    enum PtyIoWriteCommand {
-        Write(Bytes),
-        SubmissionPart {
-            bytes: Bytes,
-            deadline: Option<Instant>,
-            before_write: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
-            on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
-            is_text: bool,
-            reply: oneshot::Sender<SubmissionPartAck>,
-            enter_completion: Option<std_mpsc::Sender<()>>,
         },
     }
 
@@ -176,9 +599,10 @@ mod windows {
     }
 
     impl PtyIoActorHandle {
-        pub(crate) fn try_write_user_input(
+        pub(crate) fn try_write_user_input_with_hook(
             &self,
             bytes: Bytes,
+            on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
         ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
             if !self
                 .accepting
@@ -189,16 +613,19 @@ mod windows {
                 return Err(mpsc::error::TrySendError::Closed(bytes));
             }
             self.data_tx
-                .try_send(PtyIoDataCommand::WriteUserInput(bytes))
+                .try_send(PtyIoDataCommand::WriteUserInput {
+                    bytes,
+                    on_first_byte_written,
+                })
                 .map_err(|err| match err {
                     mpsc::error::TrySendError::Full(command) => {
-                        let PtyIoDataCommand::WriteUserInput(bytes) = command else {
+                        let PtyIoDataCommand::WriteUserInput { bytes, .. } = command else {
                             unreachable!("queued write returned another command")
                         };
                         mpsc::error::TrySendError::Full(bytes)
                     }
                     mpsc::error::TrySendError::Closed(command) => {
-                        let PtyIoDataCommand::WriteUserInput(bytes) = command else {
+                        let PtyIoDataCommand::WriteUserInput { bytes, .. } = command else {
                             unreachable!("queued write returned another command")
                         };
                         mpsc::error::TrySendError::Closed(bytes)
@@ -252,7 +679,10 @@ mod windows {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(bytes) = response().filter(|bytes| !bytes.is_empty()) {
-                let _ = self.write_tx.send(PtyIoWriteCommand::Write(bytes));
+                let _ = self.write_tx.send(PtyIoWriteCommand::Write {
+                    bytes,
+                    on_first_byte_written: None,
+                });
             }
         }
 
@@ -349,7 +779,12 @@ mod windows {
                                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                                 let result = on_read(&buf[..n]);
                                 if result.terminal_responses.into_iter().any(|response| {
-                                    write_tx.send(PtyIoWriteCommand::Write(response)).is_err()
+                                    write_tx
+                                        .send(PtyIoWriteCommand::Write {
+                                            bytes: response,
+                                            on_first_byte_written: None,
+                                        })
+                                        .is_err()
                                 }) {
                                     break;
                                 }
@@ -387,7 +822,12 @@ mod windows {
                                     warn!(pane_id, err = %err, "windows pty resize failed");
                                 }
                                 if request.terminal_responses.into_iter().any(|response| {
-                                    write_tx.send(PtyIoWriteCommand::Write(response)).is_err()
+                                    write_tx
+                                        .send(PtyIoWriteCommand::Write {
+                                            bytes: response,
+                                            on_first_byte_written: None,
+                                        })
+                                        .is_err()
                                 }) {
                                     break;
                                 }
@@ -409,127 +849,6 @@ mod windows {
         }
     }
 
-    fn run_writer(writer: &mut impl Write, write_rx: std_mpsc::Receiver<PtyIoWriteCommand>) {
-        for command in write_rx {
-            let result = match command {
-                PtyIoWriteCommand::Write(bytes) => write_and_flush(writer, &bytes),
-                PtyIoWriteCommand::SubmissionPart {
-                    bytes,
-                    deadline,
-                    before_write,
-                    mut on_first_byte_written,
-                    is_text,
-                    reply,
-                    enter_completion,
-                } => {
-                    let ack = if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                        SubmissionPartAck {
-                            written: false,
-                            write_seq: None,
-                            result: Err(super::input_submission_timed_out()),
-                        }
-                    } else if before_write.as_ref().is_some_and(|check| !check()) {
-                        tracing::warn!(
-                            event = "pty.submission.text_withheld",
-                            subsystem = "pty",
-                            "PTY input text withheld at writer boundary: pre-write guard failed"
-                        );
-                        SubmissionPartAck {
-                            written: false,
-                            write_seq: None,
-                            result: Err(super::submission_text_unwritten(&std::io::Error::new(
-                                std::io::ErrorKind::Interrupted,
-                                "pane state changed before prompt text write",
-                            ))),
-                        }
-                    } else if bytes.is_empty() {
-                        SubmissionPartAck {
-                            written: false,
-                            write_seq: None,
-                            result: Ok(()),
-                        }
-                    } else {
-                        let mut offset = 0usize;
-                        let mut written = false;
-                        let mut write_seq = None;
-                        let mut io_result = Ok(());
-                        while offset < bytes.len() {
-                            match writer.write(&bytes[offset..]) {
-                                Ok(0) => {
-                                    io_result = Err(std::io::Error::new(
-                                        std::io::ErrorKind::WriteZero,
-                                        "windows pty writer wrote zero bytes",
-                                    ));
-                                    break;
-                                }
-                                Ok(n) => {
-                                    if !written {
-                                        written = true;
-                                        if is_text {
-                                            let seq = super::next_pty_write_seq();
-                                            write_seq = Some(seq);
-                                            if let Some(hook) = on_first_byte_written.take() {
-                                                hook(seq);
-                                            }
-                                        }
-                                    }
-                                    offset += n;
-                                }
-                                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
-                                    if !written {
-                                        if deadline
-                                            .is_some_and(|deadline| Instant::now() >= deadline)
-                                        {
-                                            io_result = Err(super::input_submission_timed_out());
-                                            break;
-                                        }
-                                        if before_write.as_ref().is_some_and(|check| !check()) {
-                                            io_result = Err(super::submission_text_unwritten(
-                                                &std::io::Error::new(
-                                                    std::io::ErrorKind::Interrupted,
-                                                    "pane state changed before prompt text write",
-                                                ),
-                                            ));
-                                            break;
-                                        }
-                                    }
-                                }
-                                Err(err) => {
-                                    io_result = Err(err);
-                                    break;
-                                }
-                            }
-                        }
-                        if io_result.is_ok() {
-                            io_result = writer.flush();
-                        }
-                        SubmissionPartAck {
-                            written,
-                            write_seq,
-                            result: io_result,
-                        }
-                    };
-                    let failed = ack.result.as_ref().is_err_and(|err| {
-                        let withheld =
-                            err.kind() == super::SUBMISSION_TEXT_UNWRITTEN && !ack.written;
-                        err.kind() != std::io::ErrorKind::TimedOut && !withheld
-                    });
-                    // Wake synchronous shutdown directly; it may be blocking the executor
-                    // worker that would otherwise receive the async acknowledgement.
-                    drop(enter_completion);
-                    let _ = reply.send(ack);
-                    if failed {
-                        break;
-                    }
-                    continue;
-                }
-            };
-            if result.is_err() {
-                break;
-            }
-        }
-    }
-
     async fn run_input_forwarder(
         data_rx: &mut mpsc::Receiver<PtyIoDataCommand>,
         write_tx: std_mpsc::Sender<PtyIoWriteCommand>,
@@ -537,8 +856,17 @@ mod windows {
     ) {
         while let Some(command) = data_rx.recv().await {
             match command {
-                PtyIoDataCommand::WriteUserInput(bytes) => {
-                    if write_tx.send(PtyIoWriteCommand::Write(bytes)).is_err() {
+                PtyIoDataCommand::WriteUserInput {
+                    bytes,
+                    on_first_byte_written,
+                } => {
+                    if write_tx
+                        .send(PtyIoWriteCommand::Write {
+                            bytes,
+                            on_first_byte_written,
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -725,14 +1053,10 @@ mod windows {
         std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pty actor closed")
     }
 
-    fn write_and_flush(writer: &mut impl Write, bytes: &[u8]) -> std::io::Result<()> {
-        writer.write_all(bytes)?;
-        writer.flush()
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::io::Write;
 
         fn input_acceptance(accepting: bool) -> Arc<Mutex<InputAcceptance>> {
             Arc::new(Mutex::new(InputAcceptance {
@@ -822,9 +1146,10 @@ mod windows {
                 })
                 .unwrap();
             data_tx
-                .try_send(PtyIoDataCommand::WriteUserInput(Bytes::from_static(
-                    b"user",
-                )))
+                .try_send(PtyIoDataCommand::WriteUserInput {
+                    bytes: Bytes::from_static(b"user"),
+                    on_first_byte_written: None,
+                })
                 .unwrap();
             let writer_thread = std::thread::spawn(move || {
                 run_writer(&mut writer, write_rx);
@@ -850,7 +1175,10 @@ mod windows {
             let delay = Duration::from_millis(30);
             let (writer, result) = run_recorded_submission(None, delay, None, |write_tx, _| {
                 write_tx
-                    .send(PtyIoWriteCommand::Write(Bytes::from_static(b"response")))
+                    .send(PtyIoWriteCommand::Write {
+                        bytes: Bytes::from_static(b"response"),
+                        on_first_byte_written: None,
+                    })
                     .unwrap();
             });
             result.result.expect("submission succeeds");
@@ -923,9 +1251,10 @@ mod windows {
                 })
                 .unwrap();
             data_tx
-                .try_send(PtyIoDataCommand::WriteUserInput(Bytes::from_static(
-                    b"user",
-                )))
+                .try_send(PtyIoDataCommand::WriteUserInput {
+                    bytes: Bytes::from_static(b"user"),
+                    on_first_byte_written: None,
+                })
                 .unwrap();
 
             let writer_thread = std::thread::spawn(move || {
@@ -958,7 +1287,7 @@ mod windows {
         }
 
         #[test]
-        fn expired_queued_submission_is_not_written() {
+        fn windows_expired_queued_submission_is_not_written() {
             let (flushed_tx, _flushed_rx) = std_mpsc::channel();
             let mut writer = RecordingWriter {
                 writes: Vec::new(),
@@ -1153,9 +1482,10 @@ mod windows {
                 })
                 .unwrap();
             data_tx
-                .try_send(PtyIoDataCommand::WriteUserInput(Bytes::from_static(
-                    b"after",
-                )))
+                .try_send(PtyIoDataCommand::WriteUserInput {
+                    bytes: Bytes::from_static(b"after"),
+                    on_first_byte_written: None,
+                })
                 .unwrap();
             drop(data_tx);
             let forwarder = tokio::spawn(async move {
@@ -1205,7 +1535,7 @@ mod windows {
                 })
                 .unwrap();
             forwarder.await.unwrap();
-            let PtyIoWriteCommand::Write(bytes) = write_rx.try_recv().unwrap() else {
+            let PtyIoWriteCommand::Write { bytes, .. } = write_rx.try_recv().unwrap() else {
                 panic!("ordinary user input follows Enter");
             };
             assert_eq!(bytes, b"after".as_slice());

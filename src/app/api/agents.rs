@@ -1378,11 +1378,11 @@ impl App {
     }
 
     /// Runs every check that can reject a prompt without touching the pane.
-    fn validate_agent_prompt(
+    fn validate_agent_prompt<'a>(
         &self,
         id: String,
-        params: &AgentPromptParams,
-    ) -> Result<ValidatedAgentPrompt, String> {
+        params: &'a AgentPromptParams,
+    ) -> Result<ValidatedAgentPrompt<'a>, String> {
         if params.text.is_empty() {
             return Err(encode_error(
                 id,
@@ -1459,7 +1459,7 @@ impl App {
                 "agent prompt must not be empty",
             ));
         }
-        let sanitized_text = sanitized.into_owned();
+        let sanitized_text = sanitized;
         if !super::super::agents::runtime_hosts_agent(runtime, expected_agent) {
             return Err(encode_error(
                 id,
@@ -1483,10 +1483,10 @@ impl App {
         })
     }
 
-    fn submit_agent_prompt(
+    fn submit_agent_prompt<'a>(
         &mut self,
-        validated: ValidatedAgentPrompt,
-        params: &AgentPromptParams,
+        validated: ValidatedAgentPrompt<'a>,
+        params: &'a AgentPromptParams,
     ) -> Result<PromptSubmission, String> {
         let ValidatedAgentPrompt {
             id,
@@ -1977,19 +1977,28 @@ impl App {
         let bytes: Vec<u8> = encoded.into_iter().flatten().collect();
         let composer_baseline = runtime.detection_content_seq();
         let wrote_input = !bytes.is_empty();
-        if let Err(err) = runtime.try_send_bytes(Bytes::from(bytes)) {
+        let (pending_attribution, hook) = if wrote_input {
+            let (pending, hook) = crate::app::creation::PendingByteZeroAttribution::new(
+                crate::app::creation::OrdinaryInputAttribution {
+                    terminal_id: terminal_id.clone(),
+                    composer_write: Some((
+                        crate::terminal::ComposerInputSource::Api,
+                        composer_baseline,
+                        false,
+                        false,
+                    )),
+                    origins: vec![crate::app::creation::input_origin(params.input_source)],
+                },
+            );
+            (Some(pending), Some(hook))
+        } else {
+            (None, None)
+        };
+        if let Err(err) = runtime.try_send_bytes_with_hook(Bytes::from(bytes), hook) {
             return encode_error(id, "agent_send_keys_failed", err.to_string());
         }
-        self.record_pane_composer_write(
-            resolved.ws_idx,
-            resolved.pane_id,
-            crate::terminal::ComposerInputSource::Api,
-            composer_baseline,
-            false,
-            false,
-        );
-        if wrote_input {
-            self.record_pane_input_source(resolved.ws_idx, resolved.pane_id, params.input_source);
+        if let Some(pending) = pending_attribution {
+            pending.finish(self);
         }
         if super::super::api_helpers::api_keys_abort_turn(&params.keys) {
             if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
@@ -2153,7 +2162,6 @@ struct PromptAttributionState {
     sample_composer: ComposerFrameSampler,
     event_tx: crate::events::AppEventSender,
     committed_sent: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    byte_zero_composer: std::sync::Arc<std::sync::Mutex<Option<crate::api::schema::ComposerInfo>>>,
 }
 
 impl PromptAttributionState {
@@ -2180,39 +2188,22 @@ impl PromptAttributionState {
             sample_composer,
             event_tx,
             committed_sent: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            byte_zero_composer: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
+    /// Lightweight byte-0 hook run synchronously inside the serialized PTY
+    /// writer: publishes `PromptAttributionCommitted` without sampling or
+    /// classifying the terminal frame on the writer thread.
     fn first_byte_hook(&self) -> Box<dyn FnOnce(u64) + Send> {
         let terminal_id = self.terminal_id.clone();
-        let expected_agent = self.expected_agent;
         let attempt_id = self.attempt_id.clone();
         let baseline_content_seq = std::sync::Arc::clone(&self.baseline_content_seq);
         let origin = self.origin;
         let submit_watch = std::sync::Arc::clone(&self.submit_watch);
-        let displaced_submit_unknown = self.displaced_submit_unknown;
-        let sample_composer = std::sync::Arc::clone(&self.sample_composer);
         let event_tx = self.event_tx.clone();
         let committed_sent = std::sync::Arc::clone(&self.committed_sent);
-        let byte_zero_composer = std::sync::Arc::clone(&self.byte_zero_composer);
         Box::new(move |write_seq| {
             let baseline = baseline_content_seq.load(std::sync::atomic::Ordering::SeqCst);
-            let (frame, content_seq) = sample_composer();
-            let write = crate::terminal::ComposerWrite {
-                attempt_id: attempt_id.clone(),
-                source: crate::terminal::ComposerInputSource::AgentPrompt,
-                baseline_content_seq: baseline,
-            };
-            let fresh = crate::app::creation::composer_info_for_committed_prompt(
-                expected_agent,
-                &frame,
-                content_seq,
-                &write,
-                &submit_watch,
-                displaced_submit_unknown,
-            );
-            *byte_zero_composer.lock().unwrap_or_else(|p| p.into_inner()) = Some(fresh);
             let committed = crate::events::AppEvent::PromptAttributionCommitted {
                 terminal_id,
                 write_seq,
@@ -2249,15 +2240,9 @@ impl PromptAttributionState {
         }
     }
 
+    /// Project the response's `ComposerInfo` once on the completion waiter
+    /// thread from the acknowledged attempt and its watch.
     fn fresh_composer(&self) -> crate::api::schema::ComposerInfo {
-        if let Some(composer) = self
-            .byte_zero_composer
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
-            return composer;
-        }
         let baseline = self
             .baseline_content_seq
             .load(std::sync::atomic::Ordering::SeqCst);
@@ -2366,7 +2351,8 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
                 };
             }
         };
-        match dismiss_rx.recv() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match dismiss_rx.recv_timeout(remaining) {
             Ok(ack) if ack.result.is_ok() => {
                 // Start the 1.5s dedup cooldown ONLY after acknowledged PTY delivery.
                 permit.finish(ack.text_written);
@@ -2407,7 +2393,17 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
                     message: ack.result.unwrap_err().to_string(),
                 };
             }
-            Err(_) => {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                permit.finish(false);
+                submit_watch
+                    .abandoned
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                return PromptWaitResult::Error {
+                    code: "timeout",
+                    message: crate::pty::actor::input_submission_timed_out().to_string(),
+                };
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 permit.finish(false);
                 submit_watch
                     .abandoned
@@ -2529,12 +2525,12 @@ type PromptSubmission = (
     Option<String>,
 );
 
-struct ValidatedAgentPrompt {
+struct ValidatedAgentPrompt<'a> {
     id: String,
     ws_idx: usize,
     pane_id: crate::layout::PaneId,
     expected_agent: crate::detect::Agent,
-    sanitized_text: crate::app::api_helpers::SanitizedPromptText<'static>,
+    sanitized_text: crate::app::api_helpers::SanitizedPromptText<'a>,
     agent: crate::api::schema::AgentInfo,
 }
 
@@ -4772,6 +4768,175 @@ mod tests {
         assert!(!terminal.displaced_submit_unknown);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn buffered_agent_prompt_cannot_overwrite_subsequent_pane_send_text_attribution() {
+        use std::io::Read;
+        use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
+        use std::os::unix::net::UnixStream;
+        use std::time::Instant;
+
+        let (actor_socket, mut peer) = UnixStream::pair().expect("socket pair");
+        actor_socket
+            .set_nonblocking(true)
+            .expect("actor socket nonblocking");
+        peer.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("peer read timeout");
+        let owned = unsafe { OwnedFd::from_raw_fd(actor_socket.into_raw_fd()) };
+        let actor = crate::pty::actor::PtyIoActor::spawn(crate::pty::actor::PtyIoActorConfig {
+            pane_id: 1,
+            master_fd: owned,
+            initially_quiesced: false,
+            on_read: Box::new(|_| crate::pty::actor::PtyReadResult {
+                terminal_responses: Vec::new(),
+            }),
+            on_reader_exit: None,
+        })
+        .expect("spawn unix pty actor");
+
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let public_pane_id = app.public_pane_id(0, pane_id).expect("public pane id");
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_detected_state(Some(Agent::Antigravity), AgentState::Idle);
+
+        let runtime = crate::terminal::TerminalRuntime::test_with_actor(actor);
+        runtime.test_process_pty_bytes(
+            b"\x1b[?2004h\x1b[2J\x1b[H\
+              \xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\r\n\
+              > \r\n\
+              \xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\r\n\
+              ? for shortcuts\r\n",
+        );
+        // Pre-fill the socket send buffer so agent.prompt A buffers behind it!
+        let filler = Bytes::from(vec![b'F'; 64 * 1024]);
+        let mut total_filler = 0usize;
+        for _ in 0..32 {
+            runtime
+                .try_send_bytes(filler.clone())
+                .expect("queue filler");
+            total_filler += filler.len();
+        }
+        app.state.insert_test_runtime(pane_id, runtime);
+        std::thread::sleep(Duration::from_millis(50));
+
+        // Enqueue agent.prompt A (origin: Other) while socket buffer is full.
+        let reply_a = start_deferred_agent_prompt(
+            &mut app,
+            "req-prompt-a",
+            AgentPromptParams {
+                input_source: None,
+                guest_prompt: None,
+                target: "reviewer".into(),
+                text: "PROMPT_A".into(),
+                wait: None,
+            },
+        );
+        std::thread::sleep(Duration::from_millis(30));
+
+        // Enqueue pane.send_text B (origin: App/Mine, source: Api) BEHIND buffered A.
+        let reply_b = app.handle_pane_send_text(
+            "req-send-b".into(),
+            crate::api::schema::PaneSendTextParams {
+                pane_id: public_pane_id,
+                text: "USER_B".into(),
+                bracketed: false,
+                input_source: Some(crate::api::schema::InputSource::App),
+            },
+        );
+        assert!(reply_b.contains("\"ok\""), "{reply_b}");
+
+        // Drain the peer socket on a helper thread so A then B write in order.
+        let drain_thread = std::thread::spawn(move || {
+            let mut received = Vec::new();
+            let mut buf = [0u8; 32 * 1024];
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                match peer.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        received.extend_from_slice(&buf[..n]);
+                        if received.len() >= total_filler
+                            && received[total_filler..].windows(6).any(|w| w == b"USER_B")
+                        {
+                            break;
+                        }
+                    }
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut =>
+                    {
+                        break;
+                    }
+                    Err(e) => panic!("peer read error: {e}"),
+                }
+            }
+            received
+        });
+
+        let response_a = reply_a
+            .recv_timeout(Duration::from_secs(5))
+            .expect("agent.prompt A completes once socket drains");
+        assert!(response_a.contains("\"agent\""), "{response_a}");
+
+        let received = drain_thread.join().expect("drain thread");
+        assert!(received.len() > total_filler);
+        let tail = &received[total_filler..];
+        let pos_a = tail
+            .windows(8)
+            .position(|w| w == b"PROMPT_A")
+            .expect("PROMPT_A written to peer");
+        let pos_b = tail
+            .windows(6)
+            .position(|w| w == b"USER_B")
+            .expect("USER_B written to peer");
+        assert!(
+            pos_a < pos_b,
+            "A must write to PTY before B (pos_a={pos_a}, pos_b={pos_b})"
+        );
+
+        // Pump all pending AppEvents (including byte-0 attribution events for A and B)
+        // and verify A's writer write_seq < B's writer write_seq.
+        std::thread::sleep(Duration::from_millis(40));
+        let mut seq_a = None;
+        let mut seq_b = None;
+        while let Ok(event) = app.event_rx.try_recv() {
+            match &event {
+                crate::events::AppEvent::PromptAttributionCommitted { write_seq, .. } => {
+                    seq_a = Some(*write_seq);
+                }
+                crate::events::AppEvent::InputAttributionCommitted { write_seq, .. } => {
+                    seq_b = Some(*write_seq);
+                }
+                _ => {}
+            }
+            app.handle_internal_event(event);
+        }
+        let seq_a = seq_a.expect("agent.prompt A emitted PromptAttributionCommitted");
+        let seq_b = seq_b.expect("pane.send_text B emitted InputAttributionCommitted");
+        assert!(
+            seq_a < seq_b,
+            "buffered agent.prompt A must receive an earlier writer write_seq than subsequent pane.send_text B ({seq_a} < {seq_b})"
+        );
+
+        let terminal = &app.state.terminals[&terminal_id];
+        assert_eq!(terminal.last_prompt_write_seq, seq_b);
+        assert_eq!(
+            terminal.composer_write.as_ref().map(|w| w.source),
+            Some(crate::terminal::ComposerInputSource::Api),
+            "later pane.send_text B must own composer_write (buffered agent.prompt A must NOT overwrite B!)"
+        );
+        assert_eq!(
+            terminal.turn_origin,
+            Some(crate::terminal::TurnOrigin::Mine),
+            "later pane.send_text B (App/Mine) must own turn_origin (buffered agent.prompt A must NOT overwrite B!)"
+        );
+    }
+
     #[tokio::test]
     async fn ordinary_guarded_rejected_prompt_does_not_corrupt_attribution() {
         let mut app = app_with_agent();
@@ -5582,8 +5747,8 @@ mod tests {
         };
         assert_eq!(
             receipt.composer.state,
-            crate::api::schema::ComposerState::Unknown,
-            "receipt captured before echo has Unknown state"
+            crate::api::schema::ComposerState::DraftPresent,
+            "receipt projected on waiter after defer-window echo reflects the live draft"
         );
 
         // Claude clears its composer immediately after Enter, before the first
@@ -11333,8 +11498,13 @@ mod tests {
             h.report("working");
             // What the headless server records for attached-terminal keystrokes.
             let terminal_id = h.terminal_id.clone();
-            h.app
-                .record_terminal_input_origin(&terminal_id, TurnOrigin::Mine);
+            h.app.handle_input_attribution_committed(
+                terminal_id.as_str(),
+                None,
+                crate::pty::actor::next_pty_write_seq(),
+                None,
+                &[TurnOrigin::Mine],
+            );
             assert_eq!(h.finish().turn_origin, Some(TurnOrigin::Mine));
         }
 

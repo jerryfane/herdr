@@ -61,6 +61,39 @@ pub(crate) enum GuardedDirectSendError {
     Guard(String),
 }
 
+/// Per-write byte-0 synchronization slot linking a direct PTY write to the
+/// serialized PTY writer's monotonic `write_seq` timeline.
+pub(crate) enum DirectWriteSeqSlot {
+    /// Byte 0 has not written yet and `apply_direct_input_meta` has not run yet.
+    Pending,
+    /// Byte 0 already wrote on the serialized PTY writer with `write_seq`.
+    Written(u64),
+    /// `apply_direct_input_meta` already drained this metadata record while the
+    /// write was still buffered in the PTY actor; when byte 0 later writes, emit
+    /// `AppEvent::InputAttributionCommitted` with the true writer `write_seq`.
+    Deferred {
+        terminal_id: TerminalId,
+        handle: DirectInputHandle,
+        event_tx: AppEventSender,
+        composer_baseline: u64,
+        wrote_input: bool,
+        origins: Vec<TurnOrigin>,
+    },
+}
+
+impl std::fmt::Debug for DirectWriteSeqSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Pending => f.write_str("Pending"),
+            Self::Written(seq) => f.debug_tuple("Written").field(seq).finish(),
+            Self::Deferred { terminal_id, .. } => f
+                .debug_struct("Deferred")
+                .field("terminal_id", terminal_id)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
 /// One causally sequenced metadata record (or contiguous burst on the same
 /// runtime with zero intervening `AppEvent`s) produced by direct PTY writes.
 ///
@@ -73,11 +106,13 @@ pub(crate) struct SequencedDirectInputMeta {
     pub(crate) last_seq: u64,
     pub(crate) terminal_id: TerminalId,
     pub(crate) handle: DirectInputHandle,
+    pub(crate) event_tx: AppEventSender,
     pub(crate) composer_baseline: u64,
     pub(crate) wrote_input: bool,
     pub(crate) saw_mine_origin: bool,
     pub(crate) last_origin: Option<TurnOrigin>,
     pub(crate) aborted_at: Option<Instant>,
+    pub(crate) write_seq_slots: Vec<Arc<Mutex<DirectWriteSeqSlot>>>,
 }
 
 enum AtomicSendError {
@@ -174,6 +209,7 @@ impl DirectInputMetaQueue {
         &self,
         terminal_id: &TerminalId,
         handle: &DirectInputHandle,
+        event_tx: &AppEventSender,
         bytes: Bytes,
         wrote_input: bool,
         origin: Option<TurnOrigin>,
@@ -231,7 +267,42 @@ impl DirectInputMetaQueue {
         // enqueue attempt so backpressure retries do not record a stale
         // baseline from before earlier screen output arrived.
         let composer_baseline = handle.detection_content_seq();
-        match handle.try_send_bytes(bytes) {
+        let (write_seq_slot, first_byte_hook) = if bytes.is_empty() {
+            (None, None)
+        } else {
+            let slot = Arc::new(Mutex::new(DirectWriteSeqSlot::Pending));
+            let hook_slot = Arc::clone(&slot);
+            let hook: Box<dyn FnOnce(u64) + Send> = Box::new(move |write_seq| {
+                let mut guard = hook_slot.lock().unwrap_or_else(PoisonError::into_inner);
+                match std::mem::replace(&mut *guard, DirectWriteSeqSlot::Written(write_seq)) {
+                    DirectWriteSeqSlot::Pending | DirectWriteSeqSlot::Written(_) => {}
+                    DirectWriteSeqSlot::Deferred {
+                        terminal_id,
+                        handle,
+                        event_tx,
+                        composer_baseline,
+                        wrote_input,
+                        origins,
+                    } => {
+                        drop(guard);
+                        let _ = event_tx.try_send(AppEvent::InputAttributionCommitted {
+                            terminal_id: terminal_id.as_str().to_owned(),
+                            direct_handle: Some(handle),
+                            write_seq,
+                            composer_write: Some((
+                                crate::terminal::ComposerInputSource::Api,
+                                composer_baseline,
+                                true,
+                                false,
+                            )),
+                            origins: if wrote_input { origins } else { Vec::new() },
+                        });
+                    }
+                }
+            });
+            (Some(slot), Some(hook))
+        };
+        match handle.try_send_bytes_with_hook(bytes, first_byte_hook) {
             Ok(()) => {
                 #[cfg(test)]
                 if let Some(hook) = after_try_send_hook
@@ -256,6 +327,9 @@ impl DirectInputMetaQueue {
                     if let Some(at) = aborted_at {
                         back.aborted_at = Some(at);
                     }
+                    if let Some(slot) = write_seq_slot {
+                        back.write_seq_slots.push(slot);
+                    }
                     None
                 } else {
                     entries.push_back(SequencedDirectInputMeta {
@@ -263,11 +337,13 @@ impl DirectInputMetaQueue {
                         last_seq: seq,
                         terminal_id: terminal_id.clone(),
                         handle: handle.clone(),
+                        event_tx: event_tx.clone(),
                         composer_baseline,
                         wrote_input,
                         saw_mine_origin: origin == Some(TurnOrigin::Mine),
                         last_origin: origin,
                         aborted_at,
+                        write_seq_slots: write_seq_slot.into_iter().collect(),
                     });
                     Some(seq)
                 };
@@ -489,6 +565,7 @@ impl DirectInputTarget {
             match self.meta_queue.try_send_and_push(
                 &self.terminal_id,
                 &self.handle,
+                &self.event_tx,
                 bytes,
                 wrote_input,
                 origin,

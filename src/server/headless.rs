@@ -63,10 +63,12 @@ use crate::server::keybindings::{app_keybindings, apply_keybindings};
 use crate::server::notifications::{
     should_forward_toast_to_clients, toast_message_from_state_change, toast_notify_kind,
 };
+#[cfg(test)]
+use crate::server::pane_input::apply_terminal_attach_input;
 use crate::server::pane_input::{
     apply_client_pane_input_events, apply_client_popup_input_events,
-    apply_client_terminal_input_events, apply_terminal_attach_input, apply_terminal_attach_scroll,
-    terminal_attach_mouse_position, ForwardedInput,
+    apply_client_terminal_input_events, apply_terminal_attach_input_with_hook,
+    apply_terminal_attach_scroll, terminal_attach_mouse_position, ForwardedInput,
 };
 use crate::server::shutdown::{ServerStop, ShutdownReason};
 use crate::server::socket_paths::{
@@ -2316,23 +2318,38 @@ impl HeadlessServer {
                         .runtime_for_terminal_id_string(&terminal_id)
                         .map(|runtime| {
                             let baseline = runtime.detection_content_seq();
-                            (baseline, apply_terminal_attach_input(runtime, data))
+                            let (pending, hook) = if !data.is_empty() {
+                                if let Some(internal_terminal_id) = internal_terminal_id.as_ref() {
+                                    let (pending, hook) =
+                                        crate::app::creation::PendingByteZeroAttribution::new(
+                                            crate::app::creation::OrdinaryInputAttribution {
+                                                terminal_id: internal_terminal_id.clone(),
+                                                composer_write: Some((
+                                                    crate::terminal::ComposerInputSource::Human,
+                                                    baseline,
+                                                    true,
+                                                    false,
+                                                )),
+                                                origins: vec![crate::terminal::TurnOrigin::Mine],
+                                            },
+                                        );
+                                    (Some(pending), Some(hook))
+                                } else {
+                                    (None, None)
+                                }
+                            } else {
+                                (None, None)
+                            };
+                            (
+                                pending,
+                                apply_terminal_attach_input_with_hook(runtime, data, hook),
+                            )
                         });
-                    if let Some((baseline, result)) = write {
+                    if let Some((pending, result)) = write {
                         if let Err(err) = result {
                             warn!(client_id, terminal_id = %terminal_id, err = %err);
-                        } else if let Some(internal_terminal_id) = internal_terminal_id.as_ref() {
-                            self.app.record_terminal_composer_write(
-                                internal_terminal_id,
-                                crate::terminal::ComposerInputSource::Human,
-                                baseline,
-                                true,
-                                false,
-                            );
-                            self.app.record_terminal_input_origin(
-                                internal_terminal_id,
-                                crate::terminal::TurnOrigin::Mine,
-                            );
+                        } else if let Some(pending) = pending {
+                            pending.finish(&mut self.app);
                         }
                     }
                     return true;
@@ -2672,6 +2689,7 @@ impl HeadlessServer {
                     interaction && self.promote_client_to_foreground(client_id);
                 let geometry_changed =
                     interaction && self.claim_shell_tab_geometry(client_id, false);
+                let owner_terminal_id = self.app.pane_terminal_id(workspace_index, runtime_pane_id);
                 let Some(runtime) = self.app.state.runtime_for_pane_in_workspace(
                     &self.app.terminal_runtimes,
                     workspace_index,
@@ -2681,19 +2699,21 @@ impl HeadlessServer {
                 };
                 let scroll_before = runtime.scroll_metrics();
                 let mut forwarded = ForwardedInput::default();
-                let input_result =
-                    apply_client_terminal_input_events(runtime, &events, true, &mut forwarded);
+                let input_result = apply_client_terminal_input_events(
+                    runtime,
+                    &events,
+                    true,
+                    &mut forwarded,
+                    owner_terminal_id.as_ref(),
+                );
                 let scroll_changed = runtime.scroll_metrics() != scroll_before;
                 if forwarded.keyboard {
                     self.note_interactive_input(runtime_pane_id, Instant::now());
                 }
-                // Typing or pasting in an attached herdr client is the owner's.
-                if forwarded.owner_input() {
-                    self.app.record_pane_input_source(
-                        workspace_index,
-                        runtime_pane_id,
-                        Some(crate::api::schema::InputSource::App),
-                    );
+                // Typing or pasting in an attached herdr client is the owner's,
+                // committed on the serialized PTY writer's byte-0 `write_seq`.
+                for pending in forwarded.pending_attributions {
+                    pending.finish(&mut self.app);
                 }
                 if let Err(err) = input_result {
                     warn!(client_id, pane_id, err = %err, "targeted client shell input failed");
@@ -2774,8 +2794,13 @@ impl HeadlessServer {
                 };
                 let scroll_before = runtime.scroll_metrics();
                 let mut forwarded = ForwardedInput::default();
-                let input_result =
-                    apply_client_terminal_input_events(runtime, &events, false, &mut forwarded);
+                let input_result = apply_client_terminal_input_events(
+                    runtime,
+                    &events,
+                    false,
+                    &mut forwarded,
+                    None,
+                );
                 let scroll_changed = runtime.scroll_metrics() != scroll_before;
                 if forwarded.keyboard {
                     self.note_interactive_input(popup_pane_id, Instant::now());

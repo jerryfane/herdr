@@ -22,7 +22,7 @@ pub(crate) use api_helpers::{api_text_aborts_turn, limit_snapshot_lines};
 // same file the readiness gate reads — including the default-config-home sibling rule
 // (issue #94), which must not be re-derived anywhere.
 pub(crate) use api::agents::{claude_account_has_credentials, claude_config_file};
-mod creation;
+pub(crate) mod creation;
 pub(crate) use creation::input_origin;
 mod custom_commands;
 mod git_refresh;

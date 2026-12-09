@@ -82,13 +82,6 @@ impl<'a> SanitizedPromptText<'a> {
     pub(super) fn push_space(&mut self) {
         self.text.to_mut().push(' ');
     }
-
-    pub(super) fn into_owned(self) -> SanitizedPromptText<'static> {
-        SanitizedPromptText {
-            text: std::borrow::Cow::Owned(self.text.into_owned()),
-            bracketed: self.bracketed,
-        }
-    }
 }
 
 pub(super) fn encode_api_text_with_bracketed(text: &str, bracketed: bool) -> Vec<u8> {

@@ -532,6 +532,15 @@ impl TerminalRuntime {
         self.0.try_send_bytes(bytes)
     }
 
+    pub(crate) fn try_send_bytes_with_hook(
+        &self,
+        bytes: Bytes,
+        on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+    ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        self.0
+            .try_send_bytes_with_hook(bytes, on_first_byte_written)
+    }
+
     pub(crate) fn direct_input_handle(&self) -> crate::pane::DirectInputHandle {
         self.0.direct_input_handle()
     }
@@ -559,8 +568,12 @@ impl TerminalRuntime {
             .queue_user_input_submission_guarded(text, enter, delay, deadline, guard)
     }
 
-    pub fn try_send_paste(&self, text: String) -> Result<(), mpsc::error::TrySendError<Bytes>> {
-        self.0.try_send_paste(text)
+    pub(crate) fn try_send_paste_with_hook(
+        &self,
+        text: String,
+        on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+    ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        self.0.try_send_paste_with_hook(text, on_first_byte_written)
     }
 
     pub fn try_send_focus_event(&self, event: crate::ghostty::FocusEvent) -> bool {

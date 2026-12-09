@@ -153,43 +153,135 @@ pub(crate) fn input_origin(
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct OrdinaryInputAttribution {
+    pub(crate) terminal_id: crate::terminal::TerminalId,
+    pub(crate) composer_write: Option<(crate::terminal::ComposerInputSource, u64, bool, bool)>,
+    pub(crate) origins: Vec<crate::terminal::TurnOrigin>,
+}
+
+enum SyncAttributionSlot {
+    /// Caller is still inside the write call; if the byte-0 hook fires now
+    /// (e.g. `TestChannelIo` idle fast-path or a fast actor thread), record
+    /// the writer-assigned `write_seq` for immediate synchronous commit on
+    /// `&mut App`.
+    CallerSync,
+    /// Byte 0 wrote synchronously before the caller left the write call.
+    FiredSync(u64),
+    /// Caller returned while the write is still queued in the PTY actor; when
+    /// byte 0 later writes on the actor thread, emit `InputAttributionCommitted`.
+    Async {
+        event_tx: crate::events::AppEventSender,
+        attribution: OrdinaryInputAttribution,
+    },
+}
+
+/// Bridges ordinary user/API PTY writes (`pane.send_text`, `pane.send_input`,
+/// `pane.send_keys`, `agent.send_keys`, interactive terminal attach/shell
+/// input) onto the exact same serialized writer byte-0 `write_seq` timeline as
+/// `agent.prompt`.
+pub(crate) struct PendingByteZeroAttribution {
+    slot: std::sync::Arc<std::sync::Mutex<SyncAttributionSlot>>,
+    attribution: OrdinaryInputAttribution,
+}
+
+impl std::fmt::Debug for PendingByteZeroAttribution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingByteZeroAttribution")
+            .field("attribution", &self.attribution)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingByteZeroAttribution {
+    pub(crate) fn new(
+        attribution: OrdinaryInputAttribution,
+    ) -> (Self, Box<dyn FnOnce(u64) + Send>) {
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(SyncAttributionSlot::CallerSync));
+        let hook_slot = std::sync::Arc::clone(&slot);
+        let hook: Box<dyn FnOnce(u64) + Send> = Box::new(move |write_seq| {
+            let mut guard = hook_slot.lock().unwrap_or_else(|p| p.into_inner());
+            match std::mem::replace(&mut *guard, SyncAttributionSlot::FiredSync(write_seq)) {
+                SyncAttributionSlot::CallerSync | SyncAttributionSlot::FiredSync(_) => {}
+                SyncAttributionSlot::Async {
+                    event_tx,
+                    attribution,
+                } => {
+                    drop(guard);
+                    let _ = event_tx.try_send(crate::events::AppEvent::InputAttributionCommitted {
+                        terminal_id: attribution.terminal_id.as_str().to_owned(),
+                        direct_handle: None,
+                        write_seq,
+                        composer_write: attribution.composer_write,
+                        origins: attribution.origins,
+                    });
+                }
+            }
+        });
+        (Self { slot, attribution }, hook)
+    }
+
+    pub(crate) fn finish(self, app: &mut App) {
+        let mut guard = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        match *guard {
+            SyncAttributionSlot::FiredSync(write_seq) => {
+                drop(guard);
+                app.handle_input_attribution_committed(
+                    self.attribution.terminal_id.as_str(),
+                    None,
+                    write_seq,
+                    self.attribution.composer_write,
+                    &self.attribution.origins,
+                );
+            }
+            SyncAttributionSlot::CallerSync => {
+                *guard = SyncAttributionSlot::Async {
+                    event_tx: app.event_tx.clone(),
+                    attribution: self.attribution,
+                };
+            }
+            SyncAttributionSlot::Async { .. } => {}
+        }
+    }
+}
+
 impl App {
-    /// Attribute a write to a pane's current or next turn by its source.
-    pub(crate) fn record_pane_input_source(
+    /// Commit ordinary PTY input attribution in strictly serialized byte-0
+    /// `write_seq` order. Stale events with `write_seq <= last_prompt_write_seq`
+    /// are ignored so an older write can never overwrite a newer one.
+    pub(crate) fn handle_input_attribution_committed(
         &mut self,
-        ws_idx: usize,
-        pane_id: crate::layout::PaneId,
-        input_source: Option<crate::api::schema::InputSource>,
+        terminal_id: &str,
+        direct_handle: Option<&crate::pane::DirectInputHandle>,
+        write_seq: u64,
+        composer_write: Option<(crate::terminal::ComposerInputSource, u64, bool, bool)>,
+        origins: &[crate::terminal::TurnOrigin],
     ) {
-        self.record_pane_input_origin(ws_idx, pane_id, input_origin(input_source));
+        if let Some(handle) = direct_handle {
+            let terminal_key = crate::terminal::TerminalId::from_persisted(terminal_id.to_owned());
+            let Some(runtime) = self.terminal_runtimes.get(&terminal_key) else {
+                return;
+            };
+            if !runtime.matches_direct_input_handle(handle) {
+                return;
+            }
+        }
+        let Some(terminal) = self.state.terminals.get_mut(terminal_id) else {
+            return;
+        };
+        terminal.commit_input_attribution(write_seq, composer_write, origins);
     }
 
-    pub(crate) fn record_pane_input_origin(
-        &mut self,
+    pub(crate) fn pane_terminal_id(
+        &self,
         ws_idx: usize,
         pane_id: crate::layout::PaneId,
-        origin: crate::terminal::TurnOrigin,
-    ) {
-        if let Some(terminal_id) = self
-            .state
+    ) -> Option<crate::terminal::TerminalId> {
+        self.state
             .workspaces
-            .get(ws_idx)
-            .and_then(|workspace| workspace.terminal_id(pane_id))
+            .get(ws_idx)?
+            .terminal_id(pane_id)
             .cloned()
-        {
-            self.record_terminal_input_origin(&terminal_id, origin);
-        }
-    }
-
-    pub(crate) fn record_terminal_input_origin(
-        &mut self,
-        terminal_id: &crate::terminal::TerminalId,
-        origin: crate::terminal::TurnOrigin,
-    ) {
-        if let Some(terminal) = self.state.terminals.get_mut(terminal_id) {
-            terminal.advance_prompt_write_seq_fence();
-            terminal.record_input_origin(origin);
-        }
     }
 
     /// Admit a brokered prompt sent for `origin` (the owner's or anyone
@@ -229,48 +321,6 @@ impl App {
             self.state.mark_session_dirty();
         }
         Ok(Some(outcome))
-    }
-
-    pub(crate) fn record_pane_composer_write(
-        &mut self,
-        ws_idx: usize,
-        pane_id: crate::layout::PaneId,
-        source: crate::terminal::ComposerInputSource,
-        baseline_content_seq: u64,
-        create_if_absent: bool,
-        force_new_attempt: bool,
-    ) -> Option<String> {
-        let terminal_id = self
-            .state
-            .workspaces
-            .get(ws_idx)?
-            .terminal_id(pane_id)?
-            .clone();
-        self.record_terminal_composer_write(
-            &terminal_id,
-            source,
-            baseline_content_seq,
-            create_if_absent,
-            force_new_attempt,
-        )
-    }
-
-    pub(crate) fn record_terminal_composer_write(
-        &mut self,
-        terminal_id: &crate::terminal::TerminalId,
-        source: crate::terminal::ComposerInputSource,
-        baseline_content_seq: u64,
-        create_if_absent: bool,
-        force_new_attempt: bool,
-    ) -> Option<String> {
-        let terminal = self.state.terminals.get_mut(terminal_id)?;
-        if terminal.composer_write.is_none() && !create_if_absent {
-            return None;
-        }
-        terminal.is_agent_terminal().then(|| {
-            terminal.advance_prompt_write_seq_fence();
-            terminal.record_composer_write(source, baseline_content_seq, force_new_attempt)
-        })
     }
 
     pub(super) fn seed_cwd_from_workspace(&self, ws_idx: usize) -> Option<PathBuf> {

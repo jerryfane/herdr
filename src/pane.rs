@@ -1704,26 +1704,134 @@ struct TestChannelSubmission {
 }
 
 #[cfg(test)]
+enum TestChannelCommand {
+    Write {
+        bytes: Bytes,
+        on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+    },
+    Submission(TestChannelSubmission),
+}
+
+#[cfg(test)]
+struct TestChannelQueueState {
+    queue: std::collections::VecDeque<TestChannelCommand>,
+    worker_busy: bool,
+    closed: bool,
+}
+
+#[cfg(test)]
+struct TestChannelShared {
+    sender: mpsc::Sender<Bytes>,
+    state: Mutex<TestChannelQueueState>,
+    wake: std::sync::Condvar,
+}
+
+#[cfg(test)]
+struct TestChannelLifecycle(Arc<TestChannelShared>);
+
+#[cfg(test)]
+impl Drop for TestChannelLifecycle {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.closed = true;
+        self.0.wake.notify_one();
+    }
+}
+
+#[cfg(test)]
 #[derive(Clone)]
 struct TestChannelIo {
-    sender: mpsc::Sender<Bytes>,
-    submission_tx: std::sync::mpsc::Sender<TestChannelSubmission>,
+    lifecycle: Arc<TestChannelLifecycle>,
 }
 
 #[cfg(test)]
 impl TestChannelIo {
     fn new(sender: mpsc::Sender<Bytes>) -> Self {
-        let (submission_tx, submission_rx) = std::sync::mpsc::channel::<TestChannelSubmission>();
-        let worker_sender = sender.clone();
-        std::thread::spawn(move || {
-            for submission in submission_rx {
-                run_test_channel_submission(&worker_sender, submission);
+        let shared = Arc::new(TestChannelShared {
+            sender,
+            state: Mutex::new(TestChannelQueueState {
+                queue: std::collections::VecDeque::new(),
+                worker_busy: false,
+                closed: false,
+            }),
+            wake: std::sync::Condvar::new(),
+        });
+        let worker_shared = Arc::clone(&shared);
+        std::thread::spawn(move || loop {
+            let command = {
+                let mut state = worker_shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                loop {
+                    if let Some(cmd) = state.queue.pop_front() {
+                        state.worker_busy = true;
+                        break cmd;
+                    }
+                    state.worker_busy = false;
+                    if state.closed {
+                        return;
+                    }
+                    state = worker_shared
+                        .wake
+                        .wait(state)
+                        .unwrap_or_else(|p| p.into_inner());
+                }
+            };
+            match command {
+                TestChannelCommand::Write {
+                    bytes,
+                    on_first_byte_written,
+                } => {
+                    if !bytes.is_empty() && worker_shared.sender.blocking_send(bytes).is_ok() {
+                        let seq = crate::pty::actor::next_pty_write_seq();
+                        if let Some(hook) = on_first_byte_written {
+                            hook(seq);
+                        }
+                    }
+                }
+                TestChannelCommand::Submission(submission) => {
+                    run_test_channel_submission(&worker_shared.sender, submission);
+                }
             }
         });
         Self {
-            sender,
-            submission_tx,
+            lifecycle: Arc::new(TestChannelLifecycle(shared)),
         }
+    }
+
+    fn try_send_bytes_with_hook(
+        &self,
+        bytes: Bytes,
+        on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+    ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        let shared = &self.lifecycle.0;
+        let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.queue.is_empty() && !state.worker_busy {
+            if bytes.is_empty() {
+                if shared.sender.is_closed() {
+                    return Err(mpsc::error::TrySendError::Closed(bytes));
+                }
+                return Ok(());
+            }
+            shared.sender.try_send(bytes)?;
+            let seq = crate::pty::actor::next_pty_write_seq();
+            if let Some(hook) = on_first_byte_written {
+                hook(seq);
+            }
+            return Ok(());
+        }
+        if shared.sender.is_closed() {
+            return Err(mpsc::error::TrySendError::Closed(bytes));
+        }
+        if !bytes.is_empty() {
+            state.queue.push_back(TestChannelCommand::Write {
+                bytes,
+                on_first_byte_written,
+            });
+            shared.wake.notify_one();
+        }
+        Ok(())
     }
 
     fn queue_submission(
@@ -1734,17 +1842,20 @@ impl TestChannelIo {
         deadline: Option<std::time::Instant>,
         guard: Option<crate::pty::SubmissionGuard>,
     ) -> std::io::Result<std::sync::mpsc::Receiver<crate::pty::SubmissionAck>> {
+        let shared = &self.lifecycle.0;
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-        self.submission_tx
-            .send(TestChannelSubmission {
+        let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .queue
+            .push_back(TestChannelCommand::Submission(TestChannelSubmission {
                 text,
                 enter,
                 delay,
                 deadline,
                 guard,
                 reply: reply_tx,
-            })
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pty actor closed"))?;
+            }));
+        shared.wake.notify_one();
         Ok(reply_rx)
     }
 }
@@ -1787,17 +1898,22 @@ impl DirectInputHandle {
         self.detection_content_seq.load(Ordering::Acquire)
     }
 
-    pub(crate) fn try_send_bytes(
+    pub(crate) fn try_send_bytes_with_hook(
         &self,
         bytes: Bytes,
+        on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
     ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
         if !self.is_alive() {
             return Err(mpsc::error::TrySendError::Closed(bytes));
         }
         let result = match &self.io {
-            DirectInputIo::Actor(actor) => actor.try_write_user_input(bytes),
+            DirectInputIo::Actor(actor) => {
+                actor.try_write_user_input_with_hook(bytes, on_first_byte_written)
+            }
             #[cfg(test)]
-            DirectInputIo::TestChannel(channel) => channel.sender.try_send(bytes),
+            DirectInputIo::TestChannel(channel) => {
+                channel.try_send_bytes_with_hook(bytes, on_first_byte_written)
+            }
         };
         if result.is_ok() {
             self.user_input_seq.fetch_add(1, Ordering::AcqRel);
@@ -1962,11 +2078,19 @@ impl PaneRuntimeIo {
         }
     }
 
-    fn try_send_bytes(&self, bytes: Bytes) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+    fn try_send_bytes_with_hook(
+        &self,
+        bytes: Bytes,
+        on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+    ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
         match self {
-            PaneRuntimeIo::Actor(actor) => actor.try_write_user_input(bytes),
+            PaneRuntimeIo::Actor(actor) => {
+                actor.try_write_user_input_with_hook(bytes, on_first_byte_written)
+            }
             #[cfg(test)]
-            PaneRuntimeIo::TestChannel { channel, .. } => channel.sender.try_send(bytes),
+            PaneRuntimeIo::TestChannel { channel, .. } => {
+                channel.try_send_bytes_with_hook(bytes, on_first_byte_written)
+            }
         }
     }
 
@@ -1976,7 +2100,7 @@ impl PaneRuntimeIo {
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { channel, .. } => {
                 if let Some(bytes) = response() {
-                    let _ = channel.sender.try_send(bytes);
+                    let _ = channel.try_send_bytes_with_hook(bytes, None);
                 }
             }
         }
@@ -2060,6 +2184,17 @@ fn run_test_channel_submission(sender: &mpsc::Sender<Bytes>, submission: TestCha
                 std::io::ErrorKind::Interrupted,
                 "pane state changed before prompt text write",
             )),
+        ));
+        return;
+    }
+    if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+        if let Some(watch) = guard.as_ref().and_then(|g| g.watch.as_ref()) {
+            watch
+                .abandoned
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let _ = reply.send(crate::pty::SubmissionAck::unwritten(
+            crate::pty::actor::input_submission_timed_out(),
         ));
         return;
     }
@@ -4286,8 +4421,17 @@ impl PaneRuntime {
     }
 
     pub fn try_send_bytes(&self, bytes: Bytes) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        self.try_send_bytes_with_hook(bytes, None)
+    }
+
+    pub(crate) fn try_send_bytes_with_hook(
+        &self,
+        bytes: Bytes,
+        on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+    ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
         self.user_input_seq.fetch_add(1, Ordering::AcqRel);
-        self.io.try_send_bytes(bytes)
+        self.io
+            .try_send_bytes_with_hook(bytes, on_first_byte_written)
     }
 
     pub(crate) fn direct_input_handle(&self) -> DirectInputHandle {
@@ -4343,8 +4487,12 @@ impl PaneRuntime {
             .queue_user_input_submission_guarded(text, enter, delay, deadline, guard)
     }
 
-    pub fn try_send_paste(&self, text: String) -> Result<(), mpsc::error::TrySendError<Bytes>> {
-        self.try_send_bytes(self.paste_payload(text))
+    pub(crate) fn try_send_paste_with_hook(
+        &self,
+        text: String,
+        on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+    ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        self.try_send_bytes_with_hook(self.paste_payload(text), on_first_byte_written)
     }
 
     fn paste_payload(&self, text: String) -> Bytes {
@@ -7658,5 +7806,98 @@ mod tests {
             rx.recv().await,
             Some(AppEvent::CodexPromptObserved { ready: true, .. })
         ));
+    }
+
+    #[test]
+    fn test_channel_io_rechecks_deadline_after_before_text_guard_returns() {
+        let (tx, mut rx) = mpsc::channel::<Bytes>(4);
+        let io = TestChannelIo::new(tx);
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        let hook_flag = Arc::clone(&hook_fired);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(35);
+
+        let reply_rx = io
+            .queue_submission(
+                Bytes::from_static(b"0"),
+                Bytes::new(),
+                std::time::Duration::ZERO,
+                Some(deadline),
+                Some(crate::pty::SubmissionGuard {
+                    before_text: Some(Arc::new(|| {
+                        std::thread::sleep(std::time::Duration::from_millis(70));
+                        true
+                    })),
+                    on_first_byte_written: Some(Box::new(move |_| {
+                        hook_flag.store(true, Ordering::SeqCst);
+                    })),
+                    occupant_unchanged: Arc::new(|| true),
+                    watch: None,
+                }),
+            )
+            .expect("queue submission");
+
+        let ack = reply_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("submission replies");
+        assert!(!ack.text_written);
+        assert!(ack.write_seq.is_none());
+        assert!(!hook_fired.load(Ordering::SeqCst));
+        assert_eq!(ack.result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            rx.try_recv().is_err(),
+            "zero bytes may be written after post-guard deadline expiry"
+        );
+    }
+
+    #[test]
+    fn test_channel_io_serializes_ordinary_input_behind_queued_submission() {
+        let (tx, mut rx) = mpsc::channel::<Bytes>(8);
+        let io = TestChannelIo::new(tx);
+        let (sub_seq_tx, sub_seq_rx) = std::sync::mpsc::channel();
+        let (ord_seq_tx, ord_seq_rx) = std::sync::mpsc::channel();
+
+        let reply_rx = io
+            .queue_submission(
+                Bytes::from_static(b"PROMPT_A"),
+                Bytes::from_static(b"\r"),
+                std::time::Duration::from_millis(60),
+                None,
+                Some(crate::pty::SubmissionGuard {
+                    before_text: Some(Arc::new(|| true)),
+                    on_first_byte_written: Some(Box::new(move |seq| {
+                        let _ = sub_seq_tx.send(seq);
+                    })),
+                    occupant_unchanged: Arc::new(|| true),
+                    watch: None,
+                }),
+            )
+            .expect("queue delayed submission");
+
+        // Enqueue ordinary input while submission is still in its delay window.
+        io.try_send_bytes_with_hook(
+            Bytes::from_static(b"USER_B"),
+            Some(Box::new(move |seq| {
+                let _ = ord_seq_tx.send(seq);
+            })),
+        )
+        .expect("enqueue ordinary write behind submission");
+
+        let ack = reply_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("submission completes");
+        ack.result.expect("submission succeeds");
+        let sub_seq = sub_seq_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("submission seq");
+        let ord_seq = ord_seq_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("ordinary write seq");
+        assert!(
+            sub_seq < ord_seq,
+            "ordinary write queued behind submission must receive higher write_seq ({sub_seq} < {ord_seq})"
+        );
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"PROMPT_A"));
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\r"));
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"USER_B"));
     }
 }

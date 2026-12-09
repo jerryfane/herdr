@@ -6,6 +6,7 @@
 pub(crate) mod agy_screen;
 pub mod manifest;
 pub mod manifest_update;
+pub(crate) mod screen_chrome;
 
 /// Best-effort classification of a live agent-owned input prompt.
 #[derive(

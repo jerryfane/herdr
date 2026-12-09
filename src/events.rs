@@ -603,6 +603,16 @@ pub enum AppEvent {
         origin: crate::terminal::TurnOrigin,
         submit_watch: std::sync::Arc<crate::terminal::PromptSubmitWatch>,
     },
+    /// An ordinary PTY user/API write positively wrote byte 0 to the PTY:
+    /// commit its composer authorship and/or turn origin on the exact same
+    /// serialized `write_seq` timeline as `PromptAttributionCommitted`.
+    InputAttributionCommitted {
+        terminal_id: String,
+        direct_handle: Option<crate::pane::DirectInputHandle>,
+        write_seq: u64,
+        composer_write: Option<(crate::terminal::ComposerInputSource, u64, bool, bool)>,
+        origins: Vec<crate::terminal::TurnOrigin>,
+    },
     /// A plugin action or event command finished.
     PluginCommandFinished {
         log_id: String,

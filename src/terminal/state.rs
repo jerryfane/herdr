@@ -615,13 +615,31 @@ impl TerminalState {
         suppress_completion
     }
 
-    /// Advance the attribution write-order fence when a direct main-loop write
-    /// (keyboard, `pane.write`, `agent.send_keys`) mutates composer/turn state,
-    /// so an older in-flight async prompt attribution cannot clobber it later.
-    pub(crate) fn advance_prompt_write_seq_fence(&mut self) {
-        self.last_prompt_write_seq = self
-            .last_prompt_write_seq
-            .max(crate::pty::actor::next_pty_write_seq());
+    /// Commit ordinary user/API input attribution (composer write and/or turn
+    /// origins) stamped with the serialized PTY writer's byte-0 `write_seq`.
+    /// Returns `false` and leaves terminal state untouched when
+    /// `write_seq <= self.last_prompt_write_seq`.
+    pub(crate) fn commit_input_attribution(
+        &mut self,
+        write_seq: u64,
+        composer_write: Option<(super::ComposerInputSource, u64, bool, bool)>,
+        origins: &[TurnOrigin],
+    ) -> bool {
+        if write_seq <= self.last_prompt_write_seq {
+            return false;
+        }
+        self.last_prompt_write_seq = write_seq;
+        if let Some((source, baseline_content_seq, create_if_absent, force_new_attempt)) =
+            composer_write
+        {
+            if self.is_agent_terminal() && (self.composer_write.is_some() || create_if_absent) {
+                self.record_composer_write(source, baseline_content_seq, force_new_attempt);
+            }
+        }
+        for &origin in origins {
+            self.record_input_origin(origin);
+        }
+        true
     }
 
     /// Commit positive-write prompt attribution (submit watch, composer write,

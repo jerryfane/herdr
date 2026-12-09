@@ -5,11 +5,11 @@
 //! composer readiness checks, prompt survey dismissal, and the ask driver
 //! agree on the exact same screen grammar.
 
-/// Characters that may sit left of a panel's content: padding and box borders.
-pub(crate) const LEFT_EDGE: [char; 5] = [' ', '│', '|', '┃', '║'];
-/// Characters that may close a row on the right: panel borders and scrollbars.
-pub(crate) const RIGHT_EDGE: [char; 12] =
-    ['│', '|', '┃', '║', '█', '▐', '▌', '░', '▒', '▓', '╎', '┆'];
+use crate::detect::screen_chrome::{
+    is_pure_horizontal_rule, pure_horizontal_rule_width, strip_panel_edges, trim_right_edge,
+    LEFT_EDGE,
+};
+
 /// Cursor glyphs accepted for `agy`'s highlighted option row (`> ` by default).
 const AGY_CURSOR_GLYPHS: [char; 3] = ['>', '❯', '▸'];
 
@@ -21,20 +21,15 @@ const PROACTIVE_FEEDBACK_SUBTITLE_TOKENS: &[&str] = &["Help", "us", "improve:"];
 const PROACTIVE_FEEDBACK_CHOICE_TOKENS: &[&str] =
     &["[1]", "Good", "[2]", "Fine", "[3]", "Bad", "[0]", "Skip"];
 
-pub(crate) fn trim_right_edge(line: &str) -> &str {
-    let mut line = line.trim_end();
-    // Border plus scrollbar at most; more would start eating content text.
-    for _ in 0..2 {
-        match line.strip_suffix(RIGHT_EDGE) {
-            Some(rest) => line = rest.trim_end(),
-            None => break,
-        }
-    }
-    line
-}
-
-pub(crate) fn strip_panel_edges(line: &str) -> &str {
-    trim_right_edge(line).trim_start_matches(LEFT_EDGE).trim()
+/// Shared bounds of a bordered `agy` composer box located by
+/// [`agy_composer_box_bounds`], used by both composer observation (`manifest`)
+/// and write-in readiness/veto checks (`agy_screen`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AgyComposerBounds {
+    pub(crate) start_row: usize,
+    pub(crate) end_row: usize,
+    pub(crate) prompt_glyph_byte: usize,
+    pub(crate) top_rule_width: usize,
 }
 
 pub(crate) fn is_write_in_prompt_trimmed(trimmed: &str) -> bool {
@@ -58,28 +53,6 @@ pub(crate) fn screen_has_write_in_prompt(screen: &str) -> bool {
 
 pub(crate) fn is_modal_cancel_footer(trimmed: &str) -> bool {
     trimmed == "esc to cancel" || trimmed.starts_with("esc to cancel  ")
-}
-
-/// Returns the character width of a pure horizontal box-drawing rule (`───...`,
-/// at least 3 `'─'` characters and no other non-whitespace text). Rejects
-/// prose or divider-prefixed lines like `"─── details"`.
-pub(crate) fn pure_horizontal_rule_width(line: &str) -> Option<usize> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut count = 0usize;
-    for ch in trimmed.chars() {
-        if ch != '─' {
-            return None;
-        }
-        count += 1;
-    }
-    (count >= 3).then_some(count)
-}
-
-pub(crate) fn is_pure_horizontal_rule(line: &str) -> bool {
-    pure_horizontal_rule_width(line).is_some()
 }
 
 /// Byte offset of `agy`'s composer prompt glyph (`> ` or `>` at column 0..=2).
@@ -164,30 +137,198 @@ fn is_highlighted_numbered_option_line(line: &str) -> bool {
         && digits.parse::<usize>().is_ok_and(|n| n >= 1)
 }
 
+/// True when any `Your answer:` line inside `lines` is preceded (within 16
+/// lines without crossing a pure horizontal rule) by a highlighted numbered
+/// option row (`> N. ...`).
 fn slice_has_write_in_option_pair(lines: &[&str]) -> bool {
-    let Some(write_in_idx) = lines.iter().rposition(|line| is_write_in_prompt_line(line)) else {
-        return false;
-    };
-    let search_start = write_in_idx.saturating_sub(16);
-    lines[search_start..write_in_idx]
-        .iter()
-        .any(|line| is_highlighted_numbered_option_line(line))
+    lines.iter().enumerate().any(|(write_in_idx, line)| {
+        if !is_write_in_prompt_line(line) {
+            return false;
+        }
+        let search_start = write_in_idx.saturating_sub(16);
+        for above in lines[search_start..write_in_idx].iter().rev() {
+            if is_pure_horizontal_rule(above) {
+                break;
+            }
+            if is_highlighted_numbered_option_line(above) {
+                return true;
+            }
+        }
+        false
+    })
 }
 
-/// Locate genuine bordered `agy` composer bounds `(top_rule, bottom_rule)` at
-/// the bottom of `lines`: paired pure horizontal rules enclosing a `> ` prompt
-/// row (never an option-block header `> N. ...`), followed only by a composer
-/// footer or completion dropdown (never a write-in dialog below `bottom_rule`).
-fn bottom_genuine_composer_bounds(lines: &[&str]) -> Option<(usize, usize)> {
-    let rules: Vec<usize> = lines
+fn has_bracketed_clock_timestamp(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.windows(10).any(|w| {
+        w[0] == b'['
+            && w[1].is_ascii_digit()
+            && w[2].is_ascii_digit()
+            && w[3] == b':'
+            && w[4].is_ascii_digit()
+            && w[5].is_ascii_digit()
+            && w[6] == b':'
+            && w[7].is_ascii_digit()
+            && w[8].is_ascii_digit()
+            && w[9] == b']'
+    })
+}
+
+/// True when `line` shows a narrow-pane clipped `[HH:MM:SS]` clock timestamp
+/// prefix such as `● [07:44:5…`, `● [07:44…`, or hard-clipped `● [07:44:5`
+/// right up to `rule_width`. Rejects unclipped wide-pane draft fragments like
+/// bare `● [07` on a 70-column pane.
+fn starts_with_clipped_clock_timestamp(line: &str, after_marker: &str, rule_width: usize) -> bool {
+    if rule_width > 20 {
+        return false;
+    }
+    let line_width = unicode_width::UnicodeWidthStr::width(line.trim_end());
+    let has_ellipsis = after_marker.ends_with("...") || after_marker.ends_with('…');
+    if !has_ellipsis && line_width + 1 < rule_width {
+        return false;
+    }
+    if has_ellipsis && line_width + 2 < rule_width {
+        return false;
+    }
+    let Some(rest) = after_marker.strip_prefix('[') else {
+        return false;
+    };
+    let rest = rest
+        .strip_suffix("...")
+        .or_else(|| rest.strip_suffix('…'))
+        .unwrap_or(rest);
+    if rest.len() < 2 {
+        return false;
+    }
+    const PATTERN: [u8; 9] = [b'D', b'D', b':', b'D', b'D', b':', b'D', b'D', b']'];
+    if rest.len() > PATTERN.len() {
+        return false;
+    }
+    rest.bytes().zip(PATTERN).all(|(b, pat)| match pat {
+        b'D' => b.is_ascii_digit(),
+        lit => b == lit,
+    })
+}
+
+fn is_clipped_narrow_tray_status(after_marker: &str, rule_width: usize) -> bool {
+    if rule_width > 24 {
+        return false;
+    }
+    let Some(prefix) = after_marker
+        .strip_suffix("...")
+        .or_else(|| after_marker.strip_suffix('…'))
+        .map(str::trim_end)
+    else {
+        return false;
+    };
+    let lower = prefix.to_lowercase();
+    if lower.len() < 3 {
+        return false;
+    }
+    const TRAY_STATUS_WORDS: &[&str] = &[
+        "running",
+        "working",
+        "completed",
+        "failed",
+        "queued",
+        "pending",
+        "subagent",
+        "task",
+    ];
+    if TRAY_STATUS_WORDS
+        .iter()
+        .any(|word| word.starts_with(&lower))
+    {
+        return true;
+    }
+    // Clipped count header like `· 2 task…` or `· 1 suba…`.
+    if let Some((digits, word)) = lower.split_once(' ') {
+        return !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && !word.is_empty()
+            && ("tasks".starts_with(word) || "subagents".starts_with(word));
+    }
+    false
+}
+
+fn agy_line_is_task_tray_item(line: &str, rule_width: usize) -> bool {
+    let trimmed = line.trim();
+    let Some(first) = trimmed.chars().next() else {
+        return false;
+    };
+    let has_marker = matches!(
+        first,
+        '●' | '○' | '◉' | '✓' | '✔' | '✗' | '✘' | '·' | '\u{2801}'..='\u{28FF}'
+    );
+    if !has_marker {
+        return false;
+    }
+    let after_marker = trimmed[first.len_utf8()..].trim_start();
+    let lower = trimmed.to_lowercase();
+    lower.contains("running")
+        || lower.contains("working")
+        || lower.contains("done")
+        || lower.contains("completed")
+        || lower.contains("failed")
+        || lower.contains("queued")
+        || lower.contains("pending")
+        || lower.contains("task")
+        || lower.contains("subagent")
+        || has_bracketed_clock_timestamp(trimmed)
+        || starts_with_clipped_clock_timestamp(line, after_marker, rule_width)
+        || is_clipped_narrow_tray_status(after_marker, rule_width)
+}
+
+fn agy_line_is_task_tray_overflow(line: &str) -> bool {
+    let trimmed = line.trim();
+    (trimmed.starts_with('↓') || trimmed.starts_with('↑') || trimmed.starts_with("..."))
+        && trimmed.to_lowercase().contains("more")
+}
+
+fn agy_slice_is_task_tray(slice: &[&str], rule_width: usize) -> bool {
+    if !(1..=8).contains(&slice.len()) {
+        return false;
+    }
+    if agy_composer_prompt_glyph_byte(slice[0]).is_some() {
+        return false;
+    }
+    let mut saw_item = false;
+    for line in slice {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if agy_line_is_task_tray_item(line, rule_width) {
+            saw_item = true;
+        } else if !agy_line_is_task_tray_overflow(line) {
+            return false;
+        }
+    }
+    saw_item
+}
+
+/// Single shared bordered `agy` composer-bounds parser used by BOTH composer
+/// observation (`manifest::agy_composer_rows`) and write-in readiness/veto
+/// (`screen_has_active_write_in_dialog`).
+///
+/// Locates paired pure horizontal rules at the bottom of `lines` enclosing a
+/// `> ` prompt row (never an option-block header `> N. ...`), accounting for an
+/// optional active-items task tray below the composer, and rejecting any
+/// candidate span that crosses an internal pure rule containing an active
+/// highlighted-option + `Your answer:` pair anywhere inside it.
+pub(crate) fn agy_composer_box_bounds(
+    lines: &[&str],
+    visible_cursor_row: Option<usize>,
+) -> Option<AgyComposerBounds> {
+    let rules: Vec<(usize, usize)> = lines
         .iter()
         .enumerate()
-        .filter_map(|(idx, line)| is_pure_horizontal_rule(line).then_some(idx))
+        .filter_map(|(idx, line)| pure_horizontal_rule_width(line).map(|width| (idx, width)))
         .collect();
     if rules.len() < 2 {
         return None;
     }
-    let last_rule = *rules.last()?;
+
+    let (last_rule, _) = *rules.last()?;
     let tail_non_empty: Vec<&str> = lines[last_rule + 1..]
         .iter()
         .copied()
@@ -206,38 +347,71 @@ fn bottom_genuine_composer_bounds(lines: &[&str]) -> Option<(usize, usize)> {
         return None;
     }
 
-    let first_bottom_idx = if rules.len() >= 3
-        && tail_is_footer
-        && !slice_has_write_in_option_pair(&lines[rules[rules.len() - 2] + 1..last_rule])
-    {
-        rules.len() - 2
+    // When agy renders its active-items tray between horizontal rules directly
+    // below the composer (`───\n> ...\n───\n  ● [...] running\n───\n? for shortcuts`),
+    // recognize the tray by its actual task/subagent markers (while verifying
+    // the cursor is not editing inside it), then anchor the composer's bottom
+    // border immediately above the tray.
+    let composer_bottom_idx = if rules.len() >= 3 && tail_is_footer {
+        let (tray_top, tray_rule_width) = rules[rules.len() - 2];
+        let tray_end = last_rule;
+        let cursor_in_tray = visible_cursor_row.is_some_and(|row| row > tray_top && row < tray_end);
+        if !cursor_in_tray
+            && agy_slice_is_task_tray(&lines[tray_top + 1..tray_end], tray_rule_width)
+        {
+            rules.len() - 2
+        } else {
+            rules.len() - 1
+        }
     } else {
         rules.len() - 1
     };
-    for bottom_idx in (first_bottom_idx..rules.len()).rev() {
-        let bottom_rule = rules[bottom_idx];
-        for top_idx in (0..bottom_idx).rev() {
-            let top_rule = rules[top_idx];
-            if top_rule + 1 >= bottom_rule {
-                continue;
-            }
-            if agy_composer_prompt_glyph_byte(lines[top_rule + 1]).is_none()
-                || is_highlighted_numbered_option_line(lines[top_rule + 1])
-            {
-                continue;
-            }
-            // When crossing an internal pure rule, do not mistake a scrollback
-            // composer above + a pure rule typed inside a write-in answer below
+
+    let (composer_bottom, _) = rules[composer_bottom_idx];
+
+    for top_idx in (0..composer_bottom_idx).rev() {
+        let (top_rule, top_rule_width) = rules[top_idx];
+        if top_rule + 1 >= composer_bottom {
+            continue;
+        }
+        let Some(prompt_glyph_byte) = agy_composer_prompt_glyph_byte(lines[top_rule + 1]) else {
+            continue;
+        };
+        if is_highlighted_numbered_option_line(lines[top_rule + 1]) {
+            continue;
+        }
+        let crossed_internal_rule = top_idx + 1 < composer_bottom_idx;
+        if crossed_internal_rule {
+            // Never mistake an older scrollback composer above + one or more
+            // pure divider rows typed inside an active write-in answer below
             // for one giant composer box.
-            if top_idx + 1 < bottom_idx {
-                let inner_rule = rules[bottom_idx - 1];
-                if slice_has_write_in_option_pair(&lines[inner_rule + 1..bottom_rule]) {
+            if slice_has_write_in_option_pair(&lines[top_rule + 1..composer_bottom]) {
+                continue;
+            }
+            if let Some(cursor_row) = visible_cursor_row {
+                if cursor_row <= top_rule || cursor_row >= composer_bottom {
+                    continue;
+                }
+            } else {
+                let box_rows = composer_bottom.saturating_sub(top_rule + 1);
+                if box_rows > 24
+                    || lines[top_rule + 1..composer_bottom].iter().any(|line| {
+                        let lower = line.trim().to_lowercase();
+                        lower.starts_with("? for shortcuts") || lower.starts_with("esc to cancel")
+                    })
+                {
                     continue;
                 }
             }
-            return Some((top_rule, bottom_rule));
         }
+        return Some(AgyComposerBounds {
+            start_row: top_rule + 1,
+            end_row: composer_bottom,
+            prompt_glyph_byte,
+            top_rule_width,
+        });
     }
+
     None
 }
 
@@ -252,7 +426,7 @@ fn bottom_genuine_composer_bounds(lines: &[&str]) -> Option<(usize, usize)> {
 ///   without crossing a pure horizontal rule.
 pub(crate) fn screen_has_active_write_in_dialog(screen: &str) -> bool {
     let lines: Vec<&str> = screen.lines().collect();
-    if bottom_genuine_composer_bounds(&lines).is_some() {
+    if agy_composer_box_bounds(&lines, None).is_some() {
         return false;
     }
 
