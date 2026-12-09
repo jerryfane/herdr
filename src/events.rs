@@ -592,6 +592,16 @@ pub enum AppEvent {
     /// (and any forgotten span it widens) reaches the pane snapshot without
     /// waiting for the next agent state change or prompt.
     BrokeredPromptDelivered { terminal_id: String },
+    /// A survey-deferred `agent.prompt` actually wrote its prompt bytes to the
+    /// PTY at the guarded write boundary: commit its composer authorship,
+    /// submit watch, and turn origin only now (never before the write occurs).
+    DeferredPromptAttributionCommitted {
+        terminal_id: String,
+        attempt_id: String,
+        baseline_content_seq: u64,
+        origin: crate::terminal::TurnOrigin,
+        submit_watch: std::sync::Arc<crate::terminal::PromptSubmitWatch>,
+    },
     /// A plugin action or event command finished.
     PluginCommandFinished {
         log_id: String,

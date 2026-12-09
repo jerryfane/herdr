@@ -94,6 +94,22 @@ impl App {
                 // Only the saved snapshot changes; nothing on screen does.
                 false
             }
+            AppEvent::DeferredPromptAttributionCommitted {
+                terminal_id,
+                attempt_id,
+                baseline_content_seq,
+                origin,
+                submit_watch,
+            } => {
+                self.handle_deferred_prompt_attribution_committed(
+                    &terminal_id,
+                    attempt_id,
+                    baseline_content_seq,
+                    origin,
+                    submit_watch,
+                );
+                false
+            }
             AppEvent::AgentSessionTransferPrepared {
                 terminal_id,
                 transfer_id,
@@ -468,6 +484,24 @@ impl App {
 
         if let AppEvent::BrokeredPromptDelivered { terminal_id } = ev {
             self.handle_brokered_prompt_delivered(&terminal_id);
+            return Vec::new();
+        }
+
+        if let AppEvent::DeferredPromptAttributionCommitted {
+            terminal_id,
+            attempt_id,
+            baseline_content_seq,
+            origin,
+            submit_watch,
+        } = ev
+        {
+            self.handle_deferred_prompt_attribution_committed(
+                &terminal_id,
+                attempt_id,
+                baseline_content_seq,
+                origin,
+                submit_watch,
+            );
             return Vec::new();
         }
 

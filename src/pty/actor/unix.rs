@@ -675,6 +675,29 @@ impl PtyIoActorRunner {
                 reply,
             } => {
                 if self.state == ActorState::Running {
+                    if guard
+                        .as_ref()
+                        .and_then(|guard| guard.before_text.as_ref())
+                        .is_some_and(|check| !check())
+                    {
+                        if let Some(watch) = guard.as_ref().and_then(|guard| guard.watch.as_ref()) {
+                            watch
+                                .abandoned
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        tracing::warn!(
+                            event = "pty.submission.text_withheld",
+                            subsystem = "pty",
+                            "PTY input text withheld at actor boundary: pre-write guard failed"
+                        );
+                        let _ = reply.send(Err(super::submission_text_unwritten(
+                            &std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "pane state changed before prompt text write",
+                            ),
+                        )));
+                        return false;
+                    }
                     let phase = if text.is_empty() {
                         SubmissionPhase::WaitingUntil(Instant::now() + delay)
                     } else {
@@ -891,6 +914,16 @@ impl PtyIoActorRunner {
     fn complete_submission_boundary(&mut self, boundary: SubmissionBoundary) {
         match boundary {
             SubmissionBoundary::Text => {
+                let complete_now = self.active_submission.as_ref().is_some_and(|submission| {
+                    submission.enter.is_empty() && submission.delay.is_zero()
+                });
+                if complete_now {
+                    if let Some(submission) = self.active_submission.take() {
+                        debug_assert!(matches!(submission.phase, SubmissionPhase::WritingText));
+                        let _ = submission.reply.send(Ok(()));
+                    }
+                    return;
+                }
                 let Some(submission) = self.active_submission.as_mut() else {
                     return;
                 };

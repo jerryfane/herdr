@@ -1640,6 +1640,314 @@ esc to cancel                                              accept-edits · Gemin
 }
 
 #[test]
+fn agy_composer_normal_placeholder_classifies_as_empty_for_submission_verification() {
+    let placeholder = "\
+────────────────────────────────────────────────────
+> Accept-edits mode: file edits auto-approved (shift+tab to cycle)
+────────────────────────────────────────────────────
+? for shortcuts                 accept-edits · Gemini 4 Neon · high
+";
+    let obs = composer_visual_observation(
+        Agent::Antigravity,
+        placeholder,
+        Some(crate::pane::TerminalCursorState {
+            x: 2,
+            y: 1,
+            visible: true,
+            shape: 0,
+        }),
+        true,
+        20,
+    );
+    assert_eq!(
+        obs.region,
+        crate::terminal::ComposerRegionObservation::Empty,
+        "verified agy placeholder must classify as Empty so --wait can confirm clearance: {obs:?}"
+    );
+    assert_eq!(
+        obs.cursor,
+        crate::terminal::ComposerCursorObservation::Unavailable
+    );
+
+    // Narrow-pane truncated placeholder and other verified mode placeholders also classify as Empty.
+    for narrow_or_mode in [
+        "> Accept-edits mode: file edits auto-a...",
+        "> Plan mode: research & plan only (shift+tab to cycle)",
+        "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+        "> Best-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)",
+    ] {
+        let screen = format!(
+            "────────────────────────────────────────────────────\n\
+             {narrow_or_mode}\n\
+             ────────────────────────────────────────────────────\n\
+             ? for shortcuts\n"
+        );
+        let obs = composer_visual_observation(
+            Agent::Antigravity,
+            &screen,
+            Some(crate::pane::TerminalCursorState {
+                x: 2,
+                y: 1,
+                visible: true,
+                shape: 0,
+            }),
+            true,
+            20,
+        );
+        assert_eq!(
+            obs.region,
+            crate::terminal::ComposerRegionObservation::Empty,
+            "placeholder {narrow_or_mode:?} must classify as Empty: {obs:?}"
+        );
+        assert_eq!(
+            obs.cursor,
+            crate::terminal::ComposerCursorObservation::Unavailable
+        );
+    }
+
+    // If the user actually typed the placeholder text (cursor at end), it is Text/Draft.
+    let obs_typed_placeholder = composer_visual_observation(
+        Agent::Antigravity,
+        placeholder,
+        Some(crate::pane::TerminalCursorState {
+            x: 66,
+            y: 1,
+            visible: true,
+            shape: 0,
+        }),
+        true,
+        20,
+    );
+    assert_eq!(
+        obs_typed_placeholder.region,
+        crate::terminal::ComposerRegionObservation::Text
+    );
+    assert_eq!(
+        obs_typed_placeholder.cursor,
+        crate::terminal::ComposerCursorObservation::Draft
+    );
+
+    // Arbitrary user text with cursor at col 2 must still classify as Text, never Empty.
+    let arbitrary_at_col2 = "\
+────────────────────────────────────────────────────
+> hello world
+────────────────────────────────────────────────────
+? for shortcuts                 accept-edits · Gemini 4 Neon · high
+";
+    let obs_text = composer_visual_observation(
+        Agent::Antigravity,
+        arbitrary_at_col2,
+        Some(crate::pane::TerminalCursorState {
+            x: 2,
+            y: 1,
+            visible: true,
+            shape: 0,
+        }),
+        true,
+        21,
+    );
+    assert_eq!(
+        obs_text.region,
+        crate::terminal::ComposerRegionObservation::Text,
+        "arbitrary draft text at col 2 must remain Text: {obs_text:?}"
+    );
+    assert_eq!(
+        obs_text.cursor,
+        crate::terminal::ComposerCursorObservation::Conflict
+    );
+}
+
+#[test]
+fn agy_composer_draft_containing_your_answer_is_not_vetoed_as_modal() {
+    let draft_with_your_answer = "\
+────────────────────────────────────────────────────
+> Translate this UI copy:
+Your answer: type here
+────────────────────────────────────────────────────
+? for shortcuts                 accept-edits · Gemini 4 Neon · high
+";
+    let obs = composer_visual_observation(
+        Agent::Antigravity,
+        draft_with_your_answer,
+        Some(crate::pane::TerminalCursorState {
+            x: 22,
+            y: 2,
+            visible: true,
+            shape: 0,
+        }),
+        true,
+        22,
+    );
+    assert_eq!(
+        obs.region,
+        crate::terminal::ComposerRegionObservation::Text,
+        "bordered draft containing 'Your answer:' must not be vetoed as a modal: {obs:?}"
+    );
+    assert_eq!(
+        obs.cursor,
+        crate::terminal::ComposerCursorObservation::Draft
+    );
+
+    // Even a bordered draft quoting both a highlighted option row and `Your answer:`
+    // stays Text/Draft because it is inside the bordered composer.
+    let draft_quoting_write_in = "\
+────────────────────────────────────────────────────
+> Please check this UI copy:
+> 3. Write-in...
+Your answer: type here
+────────────────────────────────────────────────────
+? for shortcuts
+";
+    let obs_quoted = composer_visual_observation(
+        Agent::Antigravity,
+        draft_quoting_write_in,
+        Some(crate::pane::TerminalCursorState {
+            x: 22,
+            y: 3,
+            visible: true,
+            shape: 0,
+        }),
+        true,
+        23,
+    );
+    assert_eq!(
+        obs_quoted.region,
+        crate::terminal::ComposerRegionObservation::Text
+    );
+    assert_eq!(
+        obs_quoted.cursor,
+        crate::terminal::ComposerCursorObservation::Draft
+    );
+
+    // An actual active write-in dialog below a scrollback horizontal rule MUST return Missing.
+    let write_in_below_scrollback_box = "\
+────────────────────────────────────────────────────
+> earlier prompt in scrollback
+────────────────────────────────────────────────────
+> 3. Write-in...
+Your answer:
+> custom
+esc to cancel
+";
+    let obs_modal = composer_visual_observation(
+        Agent::Antigravity,
+        write_in_below_scrollback_box,
+        None,
+        true,
+        24,
+    );
+    assert_eq!(
+        obs_modal.region,
+        crate::terminal::ComposerRegionObservation::Missing,
+        "active write-in dialog outside composer must return Missing: {obs_modal:?}"
+    );
+}
+
+#[test]
+fn agy_composer_multiline_draft_with_horizontal_rule_and_task_tray_below() {
+    // 4-rule screen: top border, horizontal-rule divider inside multiline draft,
+    // composer bottom border, active-items task tray, tray bottom border.
+    let four_rules = "\
+────────────────────────────────────────────────────
+> Here is the report:
+────────────────────────────────────────────────────
+second paragraph
+────────────────────────────────────────────────────
+  ● [07:44:58] cargo test ... running
+────────────────────────────────────────────────────
+? for shortcuts                 Gemini 4 Neon · high
+";
+    let obs = composer_visual_observation(
+        Agent::Antigravity,
+        four_rules,
+        Some(crate::pane::TerminalCursorState {
+            x: 16,
+            y: 3,
+            visible: true,
+            shape: 0,
+        }),
+        true,
+        25,
+    );
+    assert_eq!(
+        obs.region,
+        crate::terminal::ComposerRegionObservation::Text,
+        "4-rule multiline draft with internal divider + task tray must detect Text: {obs:?}"
+    );
+    assert_eq!(
+        obs.cursor,
+        crate::terminal::ComposerCursorObservation::Draft
+    );
+
+    // Same multiline draft with an internal horizontal rule and NO task tray below.
+    let three_rules_internal_divider = "\
+────────────────────────────────────────────────────
+> Here is the report:
+────────────────────────────────────────────────────
+second paragraph
+────────────────────────────────────────────────────
+? for shortcuts                 Gemini 4 Neon · high
+";
+    let obs_no_tray = composer_visual_observation(
+        Agent::Antigravity,
+        three_rules_internal_divider,
+        Some(crate::pane::TerminalCursorState {
+            x: 16,
+            y: 3,
+            visible: true,
+            shape: 0,
+        }),
+        true,
+        26,
+    );
+    assert_eq!(
+        obs_no_tray.region,
+        crate::terminal::ComposerRegionObservation::Text,
+        "3-rule multiline draft with internal divider must detect Text: {obs_no_tray:?}"
+    );
+    assert_eq!(
+        obs_no_tray.cursor,
+        crate::terminal::ComposerCursorObservation::Draft
+    );
+}
+
+#[test]
+fn skip_state_update_rule_preserves_state_without_marking_blocker_or_working() {
+    with_manifest_dirs("skip-state-update", || {
+        write_local_codex(&rules_manifest(
+            r#"
+[[rules]]
+id = "overlay"
+state = "unknown"
+priority = 200
+region = "bottom_non_empty_lines(4)"
+skip_state_update = true
+contains = ["overlay banner"]
+
+[[rules]]
+id = "working"
+state = "working"
+priority = 100
+region = "bottom_non_empty_lines(4)"
+visible_working = true
+contains = ["esc to cancel"]
+"#,
+        ));
+
+        let overlay_explain = explain(Agent::Codex, "overlay banner\nesc to cancel\n");
+        assert!(overlay_explain.skip_state_update);
+        assert_eq!(overlay_explain.state, AgentState::Unknown);
+        assert!(!overlay_explain.visible_working);
+        assert!(!overlay_explain.visible_blocker);
+
+        let working_explain = explain(Agent::Codex, "normal output\nesc to cancel\n");
+        assert!(!working_explain.skip_state_update);
+        assert_eq!(working_explain.state, AgentState::Working);
+        assert!(working_explain.visible_working);
+    });
+}
+
+#[test]
 fn agy_manifest_marks_active_proactive_feedback_survey_as_overlay_without_matching_scrollback() {
     let live_survey = "\
 ? All 4 PRs are now green.
@@ -1654,12 +1962,36 @@ esc to cancel                                              accept-edits · Gemin
         explain_live.skip_state_update,
         "active survey should skip state update: {explain_live:?}"
     );
-    assert_eq!(
-        explain_live.matched_rule.as_ref().map(|r| r.id.as_str()),
-        Some("proactive_feedback_survey")
-    );
     assert_eq!(explain_live.state, AgentState::Unknown);
     assert!(!explain_live.visible_blocker);
+    assert!(!explain_live.visible_working);
+
+    // An earlier single-line quote mentioning `How's ... [0] Skip` MUST NOT veto
+    // a genuine active multi-line survey immediately below it (#776).
+    let quote_above_live_survey = "\
+Quoted: How's the CLI experience so far? [1] Good [2] Fine [3] Bad [0] Skip
+ How's the CLI experience so far? Help us improve:
+ [1] Good  [2] Fine  [3] Bad  [0] Skip
+
+esc to cancel                                              accept-edits · Gemini 4 Neon · high
+";
+    let explain_quoted_above = explain(Agent::Antigravity, quote_above_live_survey);
+    assert!(
+        explain_quoted_above.skip_state_update,
+        "earlier single-line quote must not veto a genuine active survey below it: {explain_quoted_above:?}"
+    );
+    assert!(
+        crate::detect::agy_screen::screen_has_proactive_feedback_survey(quote_above_live_survey)
+    );
+
+    // A single-line survey at the bottom (not multi-line) must NOT match.
+    let single_line_only = "\
+How's the CLI experience so far? Help us improve: [1] Good [2] Fine [3] Bad [0] Skip
+esc to cancel
+";
+    let explain_single = explain(Agent::Antigravity, single_line_only);
+    assert!(!explain_single.skip_state_update);
+    assert!(!crate::detect::agy_screen::screen_has_proactive_feedback_survey(single_line_only));
 
     // Survey in old scrollback above normal composer must NOT match.
     let scrollback_survey = "\
@@ -1740,7 +2072,7 @@ fn agy_composer_and_survey_detector_seeded_fuzz_500_cases() {
                 lines.push(footer.to_string());
                 let screen = lines.join("\n") + "\n";
                 assert!(
-                    !crate::api::answer::agy::screen_has_proactive_feedback_survey(&screen),
+                    !crate::detect::agy_screen::screen_has_proactive_feedback_survey(&screen),
                     "case {case}: scrollback survey above empty composer must not match"
                 );
                 let obs = composer_visual_observation(
@@ -1842,7 +2174,7 @@ fn agy_composer_and_survey_detector_seeded_fuzz_500_cases() {
                     assert_eq!(obs.region, ComposerRegionObservation::Empty, "case {case}");
                 }
             }
-            // Mode 3: Placeholder text at cursor col 2 -> NEVER Draft
+            // Mode 3: Verified placeholder text at cursor col 2 -> Empty/Unavailable
             3 => {
                 lines.push(rule.to_string());
                 let prompt_row = lines.len();
@@ -1865,10 +2197,15 @@ fn agy_composer_and_survey_detector_seeded_fuzz_500_cases() {
                     true,
                     case as u64 + 1,
                 );
-                assert_ne!(
+                assert_eq!(
+                    obs.region,
+                    ComposerRegionObservation::Empty,
+                    "case {case}: verified placeholder at cursor col 2 must be Empty"
+                );
+                assert_eq!(
                     obs.cursor,
-                    ComposerCursorObservation::Draft,
-                    "case {case}: placeholder at cursor must not be Draft"
+                    ComposerCursorObservation::Unavailable,
+                    "case {case}: verified placeholder must have Unavailable cursor"
                 );
             }
             // Mode 4: Active proactive feedback survey (normal or narrow-wrapped)
@@ -1902,7 +2239,7 @@ fn agy_composer_and_survey_detector_seeded_fuzz_500_cases() {
                 }
                 let screen = lines.join("\n") + "\n";
                 assert!(
-                    crate::api::answer::agy::screen_has_proactive_feedback_survey(&screen),
+                    crate::detect::agy_screen::screen_has_proactive_feedback_survey(&screen),
                     "case {case}: active survey must match:\n{screen}"
                 );
                 let obs = composer_visual_observation(
@@ -1982,7 +2319,7 @@ fn agy_composer_and_survey_detector_seeded_fuzz_500_cases() {
                 }
                 let screen = lines.join("\n") + "\n";
                 assert!(
-                    !crate::api::answer::agy::screen_has_proactive_feedback_survey(&screen),
+                    !crate::detect::agy_screen::screen_has_proactive_feedback_survey(&screen),
                     "case {case}: malformed survey must not match:\n{screen}"
                 );
                 let exp = explain(Agent::Antigravity, &screen);
@@ -2023,7 +2360,7 @@ fn agy_composer_and_survey_detector_seeded_fuzz_500_cases() {
                     case as u64 + 1,
                 );
                 let _ = explain(Agent::Antigravity, &screen);
-                let _ = crate::api::answer::agy::screen_has_proactive_feedback_survey(&screen);
+                let _ = crate::detect::agy_screen::screen_has_proactive_feedback_survey(&screen);
             }
         }
     }

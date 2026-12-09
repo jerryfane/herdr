@@ -1763,24 +1763,14 @@ impl DirectInputHandle {
                 "pty actor closed",
             ));
         }
-        self.user_input_seq.fetch_add(1, Ordering::AcqRel);
-        match &self.io {
-            DirectInputIo::Actor(actor) => {
-                #[cfg(windows)]
-                return actor
-                    .queue_user_input_submission_guarded(text, enter, delay, deadline, guard);
-                #[cfg(unix)]
-                {
-                    let _ = deadline;
-                    actor.queue_user_input_submission_guarded(text, enter, delay, guard)
-                }
-            }
+        let target = match &self.io {
+            DirectInputIo::Actor(actor) => SubmissionTarget::Actor(actor),
             #[cfg(test)]
-            DirectInputIo::TestChannel(sender) => {
-                let _ = deadline;
-                queue_test_channel_submission(sender.clone(), text, enter, delay, guard)
-            }
-        }
+            DirectInputIo::TestChannel(sender) => SubmissionTarget::TestChannel(sender),
+        };
+        let rx = dispatch_user_input_submission(target, text, enter, delay, deadline, guard)?;
+        self.user_input_seq.fetch_add(1, Ordering::AcqRel);
+        Ok(rx)
     }
 
     #[cfg(test)]
@@ -1944,22 +1934,43 @@ impl PaneRuntimeIo {
         deadline: Option<std::time::Instant>,
         guard: Option<crate::pty::SubmissionGuard>,
     ) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<()>>> {
-        match self {
-            PaneRuntimeIo::Actor(actor) => {
-                #[cfg(windows)]
-                return actor
-                    .queue_user_input_submission_guarded(text, enter, delay, deadline, guard);
-                #[cfg(unix)]
-                {
-                    let _ = deadline;
-                    actor.queue_user_input_submission_guarded(text, enter, delay, guard)
-                }
-            }
+        let target = match self {
+            PaneRuntimeIo::Actor(actor) => SubmissionTarget::Actor(actor),
             #[cfg(test)]
-            PaneRuntimeIo::TestChannel { sender, .. } => {
+            PaneRuntimeIo::TestChannel { sender, .. } => SubmissionTarget::TestChannel(sender),
+        };
+        dispatch_user_input_submission(target, text, enter, delay, deadline, guard)
+    }
+}
+
+enum SubmissionTarget<'a> {
+    Actor(&'a PtyIoActorHandle),
+    #[cfg(test)]
+    TestChannel(&'a mpsc::Sender<Bytes>),
+}
+
+fn dispatch_user_input_submission(
+    target: SubmissionTarget<'_>,
+    text: Bytes,
+    enter: Bytes,
+    delay: std::time::Duration,
+    deadline: Option<std::time::Instant>,
+    guard: Option<crate::pty::SubmissionGuard>,
+) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<()>>> {
+    match target {
+        SubmissionTarget::Actor(actor) => {
+            #[cfg(windows)]
+            return actor.queue_user_input_submission_guarded(text, enter, delay, deadline, guard);
+            #[cfg(unix)]
+            {
                 let _ = deadline;
-                queue_test_channel_submission(sender.clone(), text, enter, delay, guard)
+                actor.queue_user_input_submission_guarded(text, enter, delay, guard)
             }
+        }
+        #[cfg(test)]
+        SubmissionTarget::TestChannel(sender) => {
+            let _ = deadline;
+            queue_test_channel_submission(sender.clone(), text, enter, delay, guard)
         }
     }
 }
@@ -1974,6 +1985,24 @@ fn queue_test_channel_submission(
 ) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<()>>> {
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        if guard
+            .as_ref()
+            .and_then(|guard| guard.before_text.as_ref())
+            .is_some_and(|check| !check())
+        {
+            if let Some(watch) = guard.as_ref().and_then(|g| g.watch.as_ref()) {
+                watch
+                    .abandoned
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let _ = reply_tx.send(Err(crate::pty::actor::submission_text_unwritten(
+                &std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "pane state changed before prompt text write",
+                ),
+            )));
+            return;
+        }
         let result = if text.is_empty() {
             Ok(())
         } else {
@@ -1982,6 +2011,9 @@ fn queue_test_channel_submission(
             })
         }
         .and_then(|()| {
+            if enter.is_empty() && delay.is_zero() {
+                return Ok(());
+            }
             std::thread::sleep(delay);
             if let Some(guard) = guard.as_ref() {
                 if !(guard.occupant_unchanged)() {
@@ -1995,6 +2027,9 @@ fn queue_test_channel_submission(
                         "pane occupant changed before prompt submission",
                     ));
                 }
+            }
+            if enter.is_empty() {
+                return Ok(());
             }
             if let Err(err) = sender.try_send(enter) {
                 if let Some(watch) = guard.as_ref().and_then(|g| g.watch.as_ref()) {
