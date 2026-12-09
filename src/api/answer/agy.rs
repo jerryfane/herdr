@@ -35,14 +35,13 @@ const AGY_CURSOR_GLYPHS: [char; 3] = ['>', '❯', '▸'];
 /// `agy`'s trailing free-text row label (`<len+1>. Write-in...`).
 const AGY_WRITE_IN_LABEL: &str = "Write-in...";
 
-/// Maximum contiguous non-empty lines a narrow-wrapped `ProactiveFeedbackModel`
-/// survey banner can span at the bottom of the screen.
-const PROACTIVE_FEEDBACK_MAX_BLOCK_LINES: usize = 6;
-const PROACTIVE_FEEDBACK_PROMPT: &str = "How's the CLI experience so far?";
-const PROACTIVE_FEEDBACK_WITH_SUBTITLE: &str =
-    "How's the CLI experience so far? Help us improve: [1] Good [2] Fine [3] Bad [0] Skip";
-const PROACTIVE_FEEDBACK_BARE: &str =
-    "How's the CLI experience so far? [1] Good [2] Fine [3] Bad [0] Skip";
+/// Fixed tokens of `agy`'s `ProactiveFeedbackModel` survey banner
+/// (`third_party/jetski/cli/model/proactive_feedback.go`).
+const PROACTIVE_FEEDBACK_PROMPT_TOKENS: &[&str] =
+    &["How's", "the", "CLI", "experience", "so", "far?"];
+const PROACTIVE_FEEDBACK_SUBTITLE_TOKENS: &[&str] = &["Help", "us", "improve:"];
+const PROACTIVE_FEEDBACK_CHOICE_TOKENS: &[&str] =
+    &["[1]", "Good", "[2]", "Fine", "[3]", "Bad", "[0]", "Skip"];
 
 /// Target answer for one `agy` question.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,16 +223,78 @@ pub(crate) fn answers_match(expected: &[(usize, String)], recorded: &[(usize, St
             .all(|((e_num, e_txt), (r_num, r_txt))| e_num == r_num && e_txt.trim() == r_txt.trim())
 }
 
-/// True when `screen` shows `agy`'s focused write-in input header (`Your answer:`).
-pub(crate) fn screen_has_write_in_prompt(screen: &str) -> bool {
-    screen.lines().any(|line| {
-        let trimmed = trim_right_edge(line).trim_start_matches(LEFT_EDGE).trim();
-        trimmed == "Your answer:" || trimmed.starts_with("Your answer:")
-    })
+fn is_write_in_prompt_line(line: &str) -> bool {
+    let trimmed = trim_right_edge(line).trim_start_matches(LEFT_EDGE).trim();
+    trimmed == "Your answer:" || trimmed.starts_with("Your answer:")
 }
 
-fn is_survey_modal_footer(trimmed: &str) -> bool {
+fn lines_have_write_in_prompt(lines: &[&str]) -> bool {
+    lines.iter().any(|line| is_write_in_prompt_line(line))
+}
+
+/// True when `screen` shows `agy`'s focused write-in input header (`Your answer:`).
+pub(crate) fn screen_has_write_in_prompt(screen: &str) -> bool {
+    screen.lines().any(is_write_in_prompt_line)
+}
+
+fn is_modal_cancel_footer(trimmed: &str) -> bool {
     trimmed == "esc to cancel" || trimmed.starts_with("esc to cancel  ")
+}
+
+struct BackwardLineTokens<'a> {
+    lines: &'a [&'a str],
+    next_line: usize,
+    cur_tokens: Vec<&'a str>,
+    lines_consumed: usize,
+}
+
+impl<'a> BackwardLineTokens<'a> {
+    fn new(lines: &'a [&'a str], end: usize) -> Self {
+        Self {
+            lines,
+            next_line: end,
+            cur_tokens: Vec::new(),
+            lines_consumed: 0,
+        }
+    }
+
+    fn ensure_loaded(&mut self) -> bool {
+        if !self.cur_tokens.is_empty() {
+            return true;
+        }
+        if self.next_line == 0 {
+            return false;
+        }
+        let line = self.lines[self.next_line - 1];
+        if line.is_empty() {
+            return false;
+        }
+        self.next_line -= 1;
+        self.cur_tokens = line.split_whitespace().collect();
+        self.lines_consumed += 1;
+        !self.cur_tokens.is_empty()
+    }
+
+    fn peek(&mut self) -> Option<&'a str> {
+        if self.ensure_loaded() {
+            self.cur_tokens.last().copied()
+        } else {
+            None
+        }
+    }
+
+    fn consume_exact(&mut self, expected: &[&str]) -> bool {
+        for &want in expected.iter().rev() {
+            if !self.ensure_loaded() || self.cur_tokens.pop() != Some(want) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn at_line_start(&self) -> bool {
+        self.cur_tokens.is_empty()
+    }
 }
 
 /// True when `agy`'s `ProactiveFeedbackModel` survey banner is actively
@@ -245,13 +306,15 @@ fn is_survey_modal_footer(trimmed: &str) -> bool {
 ///  [1] Good  [2] Fine  [3] Bad  [0] Skip
 /// ```
 ///
-/// Requires the survey to be a contiguous active bottom control:
-/// - Prompt + choices spanning at least two contiguous non-empty lines with no
-///   intervening unrelated text or blank lines.
+/// Matches the fixed banner tokens backward from the bottom without imposing a
+/// physical-line cap (so narrow panes wrapping onto 7+ lines still match):
 /// - Below `[0] Skip`, only blank lines and at most one `agy` ask-modal footer
 ///   line (`esc to cancel` / `esc to cancel  ...`) are allowed — never a normal
 ///   composer prompt (`>` / `❯`), `? for shortcuts`, divider rules (`───`), or
 ///   other conversation text.
+/// - Prompt + optional subtitle + choices must span at least two contiguous
+///   non-empty lines with no blank lines or unrelated tokens in between, and
+///   `How's` must start its line.
 pub(crate) fn screen_has_proactive_feedback_survey(screen: &str) -> bool {
     let raw_lines: Vec<&str> = screen
         .lines()
@@ -266,7 +329,7 @@ pub(crate) fn screen_has_proactive_feedback_survey(screen: &str) -> bool {
         return false;
     }
 
-    if is_survey_modal_footer(raw_lines[end - 1]) {
+    if is_modal_cancel_footer(raw_lines[end - 1]) {
         end -= 1;
         while end > 0 && raw_lines[end - 1].is_empty() {
             end -= 1;
@@ -276,29 +339,19 @@ pub(crate) fn screen_has_proactive_feedback_survey(screen: &str) -> bool {
         return false;
     }
 
-    let mut block_start = end;
-    let limit = end.saturating_sub(PROACTIVE_FEEDBACK_MAX_BLOCK_LINES);
-    while block_start > limit && !raw_lines[block_start - 1].is_empty() {
-        block_start -= 1;
+    let mut cursor = BackwardLineTokens::new(&raw_lines, end);
+    if !cursor.consume_exact(PROACTIVE_FEEDBACK_CHOICE_TOKENS) {
+        return false;
     }
-
-    let collapsed: Vec<String> = raw_lines[block_start..end]
-        .iter()
-        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
-        .collect();
-
-    for start in (0..collapsed.len().saturating_sub(1)).rev() {
-        if !collapsed[start].starts_with(PROACTIVE_FEEDBACK_PROMPT)
-            && !PROACTIVE_FEEDBACK_PROMPT.starts_with(collapsed[start].as_str())
-        {
-            continue;
-        }
-        let joined = collapsed[start..].join(" ");
-        if joined == PROACTIVE_FEEDBACK_WITH_SUBTITLE || joined == PROACTIVE_FEEDBACK_BARE {
-            return true;
-        }
+    if cursor.peek() == PROACTIVE_FEEDBACK_SUBTITLE_TOKENS.last().copied()
+        && !cursor.consume_exact(PROACTIVE_FEEDBACK_SUBTITLE_TOKENS)
+    {
+        return false;
     }
-    false
+    if !cursor.consume_exact(PROACTIVE_FEEDBACK_PROMPT_TOKENS) {
+        return false;
+    }
+    cursor.at_line_start() && cursor.lines_consumed >= 2
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,45 +425,53 @@ pub(crate) fn locate_question_in_ask(
         }
     }
 
-    let body = locate_question_body(screen, question);
+    let body = scan_question_body(screen, question);
     if !header_missing {
-        return body;
+        return match body {
+            QuestionBodyScan::Verified(view) => Ok(view),
+            QuestionBodyScan::Ambiguous => Err(AgyScreenError::Ambiguous),
+            QuestionBodyScan::UnclearOrder => Err(AgyScreenError::UnclearOrder),
+            QuestionBodyScan::PlausiblyClipped | QuestionBodyScan::NotFound => {
+                Err(AgyScreenError::NotFound)
+            }
+        };
     }
 
     match body {
-        Ok(view) => {
+        QuestionBodyScan::Verified(view) => {
             for (other_idx, other_q) in questions.iter().enumerate() {
                 if other_idx == question_idx {
                     continue;
                 }
-                if !matches!(
-                    locate_question_body(screen, other_q),
-                    Err(AgyScreenError::NotFound)
-                ) {
-                    return Err(AgyScreenError::Ambiguous);
-                }
-                if screen_could_be_clipped_question(screen, other_q) {
-                    return Err(AgyScreenError::NotFound);
+                match scan_question_body(screen, other_q) {
+                    QuestionBodyScan::NotFound => {}
+                    QuestionBodyScan::PlausiblyClipped => return Err(AgyScreenError::NotFound),
+                    QuestionBodyScan::Verified(_)
+                    | QuestionBodyScan::Ambiguous
+                    | QuestionBodyScan::UnclearOrder => return Err(AgyScreenError::Ambiguous),
                 }
             }
             Ok(view)
         }
-        Err(AgyScreenError::NotFound) => {
-            if screen_could_be_clipped_question(screen, question) {
-                return Err(AgyScreenError::NotFound);
-            }
+        QuestionBodyScan::PlausiblyClipped => Err(AgyScreenError::NotFound),
+        QuestionBodyScan::NotFound => {
             let mut matched_other = None;
             for (other_idx, other_q) in questions.iter().enumerate() {
                 if other_idx == question_idx {
                     continue;
                 }
-                if locate_question_body(screen, other_q).is_ok() {
-                    if matched_other.is_some() {
+                match scan_question_body(screen, other_q) {
+                    QuestionBodyScan::Verified(_) => {
+                        if matched_other.is_some() {
+                            return Err(AgyScreenError::Ambiguous);
+                        }
+                        matched_other = Some(other_idx + 1);
+                    }
+                    QuestionBodyScan::PlausiblyClipped => return Err(AgyScreenError::NotFound),
+                    QuestionBodyScan::Ambiguous | QuestionBodyScan::UnclearOrder => {
                         return Err(AgyScreenError::Ambiguous);
                     }
-                    matched_other = Some(other_idx + 1);
-                } else if screen_could_be_clipped_question(screen, other_q) {
-                    return Err(AgyScreenError::NotFound);
+                    QuestionBodyScan::NotFound => {}
                 }
             }
             if let Some(found) = matched_other {
@@ -422,95 +483,107 @@ pub(crate) fn locate_question_in_ask(
                 Err(AgyScreenError::NotFound)
             }
         }
-        Err(err) => Err(err),
+        QuestionBodyScan::Ambiguous => Err(AgyScreenError::Ambiguous),
+        QuestionBodyScan::UnclearOrder => Err(AgyScreenError::UnclearOrder),
     }
 }
 
-fn locate_question_body(
-    screen: &str,
+enum BlockMatch {
+    Verified(AgyQuestionView),
+    /// Non-bottom rows matched strictly, and the final row at the bottom edge
+    /// matched only as a partial prefix (not a full match).
+    PlausiblyClipped,
+    UnclearOrder,
+    NonMatching,
+}
+
+enum QuestionBodyScan {
+    Verified(AgyQuestionView),
+    PlausiblyClipped,
+    Ambiguous,
+    UnclearOrder,
+    NotFound,
+}
+
+fn classify_block(
+    lines: &[&str],
+    block: &ParsedBlock,
     question: &AskQuestion,
-) -> Result<AgyQuestionView, AgyScreenError> {
-    let lines: Vec<&str> = screen.lines().map(trim_right_edge).collect();
-    let expected_labels: Vec<String> = question.options.iter().map(|opt| normalize(opt)).collect();
+    expected_labels: &[String],
+) -> BlockMatch {
     let total_rows = question.options.len() + 1;
-    let write_in_focused = screen_has_write_in_prompt(screen);
+    let first_num = block.rows[0].number;
+    let last_offset = block.rows.len() - 1;
+    let mut checked = vec![None; question.options.len()];
+    let mut visible_opt_rows: Vec<Option<&ParsedRow>> = vec![None; question.options.len()];
+    let mut used_bottom_prefix = false;
 
-    let mut found: Option<AgyQuestionView> = None;
-
-    for (index, line) in lines.iter().enumerate() {
-        let Some((edge, hi_row)) = parse_highlighted_row(line) else {
-            continue;
-        };
-        if hi_row.number == 0 || hi_row.number > total_rows {
-            continue;
+    for (offset, row) in block.rows.iter().enumerate() {
+        let expected_row_num = first_num + offset;
+        if row.number != expected_row_num || row.number == 0 || row.number > total_rows {
+            return BlockMatch::NonMatching;
         }
-        let block = collect_block(&lines, index, edge, hi_row, &expected_labels);
-        if !block_window_is_valid(&block, total_rows) {
-            continue;
-        }
-        let first_num = block.rows[0].number;
-        let mut valid = true;
-        let mut checked = vec![None; question.options.len()];
-        let mut visible_opt_rows: Vec<Option<&ParsedRow>> = vec![None; question.options.len()];
-        for (offset, row) in block.rows.iter().enumerate() {
-            let expected_row_num = first_num + offset;
-            if row.number != expected_row_num || row.number == 0 || row.number > total_rows {
-                valid = false;
-                break;
-            }
-            let row_idx = row.number - 1;
-            if row_idx < question.options.len() {
-                if question.multi {
-                    let Some(is_checked) = row.checked else {
-                        valid = false;
-                        break;
-                    };
-                    checked[row_idx] = Some(is_checked);
-                } else if row.checked.is_some() {
-                    valid = false;
-                    break;
-                } else {
-                    checked[row_idx] = Some(false);
-                }
-                if !row_shows_label(&row.label, &expected_labels[row_idx]) {
-                    valid = false;
-                    break;
-                }
-                visible_opt_rows[row_idx] = Some(row);
+        let row_idx = row.number - 1;
+        let is_bottom_edge_row = offset == last_offset && block.at_bottom_edge;
+        if row_idx < question.options.len() {
+            if question.multi {
+                let Some(is_checked) = row.checked else {
+                    return BlockMatch::NonMatching;
+                };
+                checked[row_idx] = Some(is_checked);
+            } else if row.checked.is_some() {
+                return BlockMatch::NonMatching;
             } else {
-                // Trailing Write-in row.
-                if row.checked.is_some() || !row_shows_label(&row.label, AGY_WRITE_IN_LABEL) {
-                    valid = false;
-                    break;
+                checked[row_idx] = Some(false);
+            }
+            if !row_shows_label(&row.label, &expected_labels[row_idx]) {
+                if is_bottom_edge_row
+                    && row_shows_label_prefix(&row.label, &expected_labels[row_idx])
+                {
+                    used_bottom_prefix = true;
+                } else {
+                    return BlockMatch::NonMatching;
+                }
+            }
+            visible_opt_rows[row_idx] = Some(row);
+        } else {
+            // Trailing Write-in row.
+            if row.checked.is_some() {
+                return BlockMatch::NonMatching;
+            }
+            if !row_shows_label(&row.label, AGY_WRITE_IN_LABEL) {
+                if is_bottom_edge_row && row_shows_label_prefix(&row.label, AGY_WRITE_IN_LABEL) {
+                    used_bottom_prefix = true;
+                } else {
+                    return BlockMatch::NonMatching;
                 }
             }
         }
-        if !valid {
-            continue;
-        }
-        if rows_fit_another_order(&visible_opt_rows, &expected_labels, &question.options) {
-            return Err(AgyScreenError::UnclearOrder);
-        }
-        if found.is_some() {
-            return Err(AgyScreenError::Ambiguous);
-        }
-        found = Some(AgyQuestionView {
-            highlighted: block.highlighted,
-            checked,
-            write_in_focused,
-        });
     }
 
-    found.ok_or(AgyScreenError::NotFound)
+    if used_bottom_prefix {
+        return BlockMatch::PlausiblyClipped;
+    }
+    if rows_fit_another_order(&visible_opt_rows, expected_labels, &question.options) {
+        return BlockMatch::UnclearOrder;
+    }
+    // Detect write-in editor focus strictly below the matched option block so
+    // wrapped option text starting with `Your answer:` never triggers a false positive.
+    let write_in_focused = lines_have_write_in_prompt(&lines[block.after_block_line..]);
+    BlockMatch::Verified(AgyQuestionView {
+        highlighted: block.highlighted,
+        checked,
+        write_in_focused,
+    })
 }
 
-/// True when `screen` could be a viewport-clipped view of `question`, treating
-/// the final visible row at the bottom clip edge as a partial prefix match
-/// rather than proof that `question` is absent.
-fn screen_could_be_clipped_question(screen: &str, question: &AskQuestion) -> bool {
+fn scan_question_body(screen: &str, question: &AskQuestion) -> QuestionBodyScan {
     let lines: Vec<&str> = screen.lines().map(trim_right_edge).collect();
     let expected_labels: Vec<String> = question.options.iter().map(|opt| normalize(opt)).collect();
     let total_rows = question.options.len() + 1;
+
+    let mut verified: Option<AgyQuestionView> = None;
+    let mut saw_clipped = false;
 
     for (index, line) in lines.iter().enumerate() {
         let Some((edge, hi_row)) = parse_highlighted_row(line) else {
@@ -523,53 +596,26 @@ fn screen_could_be_clipped_question(screen: &str, question: &AskQuestion) -> boo
         if !block_window_is_valid(&block, total_rows) {
             continue;
         }
-        let first_num = block.rows[0].number;
-        let last_offset = block.rows.len() - 1;
-        let mut valid = true;
-        for (offset, row) in block.rows.iter().enumerate() {
-            let expected_row_num = first_num + offset;
-            if row.number != expected_row_num || row.number == 0 || row.number > total_rows {
-                valid = false;
-                break;
+        match classify_block(&lines, &block, question, &expected_labels) {
+            BlockMatch::Verified(view) => {
+                if verified.is_some() {
+                    return QuestionBodyScan::Ambiguous;
+                }
+                verified = Some(view);
             }
-            let row_idx = row.number - 1;
-            let is_bottom_edge_row = offset == last_offset && block.at_bottom_edge;
-            if row_idx < question.options.len() {
-                if question.multi {
-                    if row.checked.is_none() {
-                        valid = false;
-                        break;
-                    }
-                } else if row.checked.is_some() {
-                    valid = false;
-                    break;
-                }
-                let matches = if is_bottom_edge_row {
-                    row_shows_label_prefix(&row.label, &expected_labels[row_idx])
-                } else {
-                    row_shows_label(&row.label, &expected_labels[row_idx])
-                };
-                if !matches {
-                    valid = false;
-                    break;
-                }
-            } else {
-                let matches = if is_bottom_edge_row {
-                    row_shows_label_prefix(&row.label, AGY_WRITE_IN_LABEL)
-                } else {
-                    row_shows_label(&row.label, AGY_WRITE_IN_LABEL)
-                };
-                if row.checked.is_some() || !matches {
-                    valid = false;
-                    break;
-                }
-            }
-        }
-        if valid {
-            return true;
+            BlockMatch::PlausiblyClipped => saw_clipped = true,
+            BlockMatch::UnclearOrder => return QuestionBodyScan::UnclearOrder,
+            BlockMatch::NonMatching => {}
         }
     }
-    false
+
+    if let Some(view) = verified {
+        QuestionBodyScan::Verified(view)
+    } else if saw_clipped {
+        QuestionBodyScan::PlausiblyClipped
+    } else {
+        QuestionBodyScan::NotFound
+    }
 }
 
 fn block_window_is_valid(block: &ParsedBlock, total_rows: usize) -> bool {
@@ -608,6 +654,8 @@ struct ParsedBlock {
     bottom_clipped: bool,
     /// True when only blank lines / bottom chrome follow the final visible row.
     at_bottom_edge: bool,
+    /// First line index strictly below the matched option block.
+    after_block_line: usize,
 }
 
 fn parse_highlighted_row(line: &str) -> Option<(&str, ParsedRow)> {
@@ -640,8 +688,7 @@ fn is_agy_chrome_line(line: &str) -> bool {
     let trimmed = line.trim_start_matches(LEFT_EDGE).trim();
     trimmed.starts_with("Your answer:")
         || trimmed.starts_with("↑/↓ Navigate")
-        || trimmed == "esc to cancel"
-        || trimmed.starts_with("esc to cancel  ")
+        || is_modal_cancel_footer(trimmed)
         || trimmed == "? for shortcuts"
         || trimmed.starts_with("? for shortcuts  ")
         || (trimmed.chars().count() >= 3 && trimmed.chars().all(|c| c == '─'))
@@ -850,6 +897,7 @@ fn collect_block(
             }
         }
     }
+    let after_block_line = stop_down.unwrap_or(lines.len());
     let at_bottom_edge = match stop_down {
         None => true,
         Some(idx) => lines[idx..].iter().all(|line| is_bottom_chrome_line(line)),
@@ -862,6 +910,7 @@ fn collect_block(
         top_clipped,
         bottom_clipped,
         at_bottom_edge,
+        after_block_line,
     }
 }
 
@@ -1127,15 +1176,20 @@ fn move_cursor(
     }
 }
 
-fn enter_write_in_and_submit(
+fn write_in_editor_is_open(screen: &str, questions: &[AskQuestion], q_idx: usize) -> bool {
+    match locate_question_in_ask(screen, questions, q_idx) {
+        Ok(view) => view.write_in_focused,
+        Err(AgyScreenError::NotFound) => screen_has_write_in_prompt(screen),
+        Err(_) => false,
+    }
+}
+
+fn open_write_in_and_submit(
     pane: &mut impl FormPane,
     questions: &[AskQuestion],
     q_idx: usize,
-    current_highlighted: usize,
     text: &str,
 ) -> Result<(), ErrorBody> {
-    let write_in_row = questions[q_idx].options.len();
-    move_cursor(pane, questions, q_idx, current_highlighted, write_in_row)?;
     pane.send(&Action::Keys(vec!["enter"]))?;
 
     let mut opened = false;
@@ -1144,7 +1198,7 @@ fn enter_write_in_and_submit(
             pane.pause();
         }
         let screen = pane.read_screen()?;
-        if screen_has_write_in_prompt(&screen) {
+        if write_in_editor_is_open(&screen, questions, q_idx) {
             opened = true;
             break;
         }
@@ -1158,6 +1212,27 @@ fn enter_write_in_and_submit(
     pane.send(&Action::Text(text.to_owned()))?;
     pane.pause();
     pane.send(&Action::Keys(vec!["enter"]))?;
+    Ok(())
+}
+
+/// Refuse if any previously verified checkbox is now visible in a different state
+/// (e.g. an operator toggled an earlier option in the terminal mid-drive).
+fn assert_verified_checkboxes(
+    view: &AgyQuestionView,
+    verified: &[Option<bool>],
+) -> Result<(), ErrorBody> {
+    for (idx, expected) in verified.iter().enumerate() {
+        if let Some(want) = *expected {
+            if let Some(observed) = view.checked.get(idx).copied().flatten() {
+                if observed != want {
+                    return Err(ui_error(format!(
+                        "checkbox {} changed in the terminal; answer in the terminal",
+                        idx + 1
+                    )));
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1195,73 +1270,66 @@ pub(crate) fn drive_form(
         }
 
         if question.multi {
+            let mut verified = vec![None; question.options.len()];
             for opt_idx in 0..question.options.len() {
                 let want = target.checked.contains(&opt_idx);
-                let mut settled_on_opt = false;
-                if view.checked[opt_idx].is_none() {
-                    view = move_cursor(pane, questions, q_idx, view.highlighted, opt_idx)?;
-                    settled_on_opt = true;
+                if view.checked[opt_idx] == Some(want) {
+                    verified[opt_idx] = Some(want);
+                    continue;
                 }
-                let mut current_checked = match view.checked[opt_idx] {
-                    Some(state) => state,
-                    None => {
-                        return Err(ui_error(format!(
-                            "could not read checkbox state for option {}; answer in the terminal",
-                            opt_idx + 1
-                        )));
-                    }
-                };
+                // Move/settle once on rows that are off-screen or need toggling,
+                // then re-verify earlier selections before reading/toggling.
+                view = move_cursor(pane, questions, q_idx, view.highlighted, opt_idx)?;
+                assert_verified_checkboxes(&view, &verified)?;
+                let current_checked = view.checked[opt_idx].ok_or_else(|| {
+                    ui_error(format!(
+                        "could not read checkbox state for option {}; answer in the terminal",
+                        opt_idx + 1
+                    ))
+                })?;
                 if current_checked != want {
-                    if !settled_on_opt {
-                        // Always re-verify the live highlight and checkbox state
-                        // (including same-row rechecks) before toggling with `space`.
-                        view = move_cursor(pane, questions, q_idx, view.highlighted, opt_idx)?;
-                        current_checked = match view.checked[opt_idx] {
-                            Some(state) => state,
-                            None => {
-                                return Err(ui_error(format!(
-                                    "could not read checkbox state for option {}; answer in the terminal",
-                                    opt_idx + 1
-                                )));
-                            }
-                        };
-                    }
-                    if current_checked != want {
-                        mark_mutated();
-                        pane.send(&Action::Keys(vec!["space"]))?;
-                        view = match settle_question(pane, questions, q_idx, |v| {
-                            !v.write_in_focused
-                                && v.highlighted == opt_idx
-                                && v.checked.get(opt_idx) == Some(&Some(want))
-                        })? {
-                            Ok(v) => v,
-                            Err(Some(err)) => return Err(screen_error_body(&err, total)),
-                            Err(None) => {
-                                return Err(ui_error(format!(
-                                    "checkbox {} did not toggle as expected",
-                                    opt_idx + 1
-                                )));
-                            }
-                        };
-                    }
+                    mark_mutated();
+                    pane.send(&Action::Keys(vec!["space"]))?;
+                    view = match settle_question(pane, questions, q_idx, |v| {
+                        !v.write_in_focused
+                            && v.highlighted == opt_idx
+                            && v.checked.get(opt_idx) == Some(&Some(want))
+                    })? {
+                        Ok(v) => v,
+                        Err(Some(err)) => return Err(screen_error_body(&err, total)),
+                        Err(None) => {
+                            return Err(ui_error(format!(
+                                "checkbox {} did not toggle as expected",
+                                opt_idx + 1
+                            )));
+                        }
+                    };
+                    assert_verified_checkboxes(&view, &verified)?;
                 }
+                verified[opt_idx] = Some(want);
             }
             if let Some(other) = &target.other {
+                let write_in_row = question.options.len();
+                view = move_cursor(pane, questions, q_idx, view.highlighted, write_in_row)?;
+                assert_verified_checkboxes(&view, &verified)?;
                 mark_mutated();
-                enter_write_in_and_submit(pane, questions, q_idx, view.highlighted, other)?;
+                open_write_in_and_submit(pane, questions, q_idx, other)?;
             } else {
                 // Pressing Enter on the Write-in row would open the write-in editor
                 // instead of submitting checkboxes; step off it first if needed.
                 if view.highlighted >= question.options.len() {
                     let safe_row = question.options.len().saturating_sub(1);
-                    move_cursor(pane, questions, q_idx, view.highlighted, safe_row)?;
+                    view = move_cursor(pane, questions, q_idx, view.highlighted, safe_row)?;
                 }
+                assert_verified_checkboxes(&view, &verified)?;
                 mark_mutated();
                 pane.send(&Action::Keys(vec!["enter"]))?;
             }
         } else if let Some(other) = &target.other {
+            let write_in_row = question.options.len();
+            move_cursor(pane, questions, q_idx, view.highlighted, write_in_row)?;
             mark_mutated();
-            enter_write_in_and_submit(pane, questions, q_idx, view.highlighted, other)?;
+            open_write_in_and_submit(pane, questions, q_idx, other)?;
         } else {
             let opt_idx = target.checked[0];
             move_cursor(pane, questions, q_idx, view.highlighted, opt_idx)?;
@@ -2155,23 +2223,33 @@ Unrelated conversation line below
         );
     }
 
+    struct FixedScreenPane {
+        screen: String,
+        actions: Vec<Action>,
+    }
+
+    impl FixedScreenPane {
+        fn new(screen: impl Into<String>) -> Self {
+            Self {
+                screen: screen.into(),
+                actions: Vec::new(),
+            }
+        }
+    }
+
+    impl FormPane for FixedScreenPane {
+        fn read_screen(&mut self) -> Result<String, ErrorBody> {
+            Ok(self.screen.clone())
+        }
+        fn send(&mut self, action: &Action) -> Result<(), ErrorBody> {
+            self.actions.push(action.clone());
+            Ok(())
+        }
+        fn pause(&mut self) {}
+    }
+
     #[test]
     fn recent_survey_text_above_normal_composer_does_not_inject_zero() {
-        struct StaticPane {
-            screen: String,
-            actions: Vec<Action>,
-        }
-        impl FormPane for StaticPane {
-            fn read_screen(&mut self) -> Result<String, ErrorBody> {
-                Ok(self.screen.clone())
-            }
-            fn send(&mut self, action: &Action) -> Result<(), ErrorBody> {
-                self.actions.push(action.clone());
-                Ok(())
-            }
-            fn pause(&mut self) {}
-        }
-
         let survey_then_composer = concat!(
             " How's the CLI experience so far? Help us improve:\n",
             " [1] Good  [2] Fine  [3] Bad  [0] Skip\n",
@@ -2212,10 +2290,7 @@ esc to cancel
             expected: vec![(1, "Alpha".into())],
         };
 
-        let mut form_pane = StaticPane {
-            screen: survey_then_composer.to_owned(),
-            actions: Vec::new(),
-        };
+        let mut form_pane = FixedScreenPane::new(survey_then_composer);
         let err = drive_form(&mut form_pane, std::slice::from_ref(&q), &plan, || {
             panic!("composer screen must not mutate")
         })
@@ -2227,10 +2302,7 @@ esc to cancel
             form_pane.actions
         );
 
-        let mut dismiss_pane = StaticPane {
-            screen: survey_then_composer.to_owned(),
-            actions: Vec::new(),
-        };
+        let mut dismiss_pane = FixedScreenPane::new(survey_then_composer);
         let err = drive_dismiss(&mut dismiss_pane, std::slice::from_ref(&q), || {
             panic!("composer screen must not claim dismiss")
         })
@@ -2245,21 +2317,6 @@ esc to cancel
 
     #[test]
     fn headerless_clipped_q2_with_partial_third_option_is_not_mistaken_for_q1() {
-        struct StaticPane {
-            screen: String,
-            actions: Vec<Action>,
-        }
-        impl FormPane for StaticPane {
-            fn read_screen(&mut self) -> Result<String, ErrorBody> {
-                Ok(self.screen.clone())
-            }
-            fn send(&mut self, action: &Action) -> Result<(), ErrorBody> {
-                self.actions.push(action.clone());
-                Ok(())
-            }
-            fn pause(&mut self) {}
-        }
-
         // Probe A: Q1 has ["Yes", "No"] (row 3 is Write-in...), Q2 has ["Yes", "No", long 3rd opt].
         // Headerless clipped Q2 shows only the first wrapped line of row 3.
         let q1 = question(&["Yes", "No"], false);
@@ -2296,10 +2353,7 @@ esc to cancel
             ],
             expected: vec![(1, "Yes".into()), (2, "No".into())],
         };
-        let mut form_pane = StaticPane {
-            screen: clipped_q2_screen.to_owned(),
-            actions: Vec::new(),
-        };
+        let mut form_pane = FixedScreenPane::new(clipped_q2_screen);
         let err = drive_form(&mut form_pane, &ask, &plan, || {
             panic!("clipped Q2 must not mark mutation while expecting Q1")
         })
@@ -2311,10 +2365,7 @@ esc to cancel
             form_pane.actions
         );
 
-        let mut dismiss_pane = StaticPane {
-            screen: clipped_q2_screen.to_owned(),
-            actions: Vec::new(),
-        };
+        let mut dismiss_pane = FixedScreenPane::new(clipped_q2_screen);
         let err = drive_dismiss(&mut dismiss_pane, &ask, || {
             panic!("clipped Q2 must not mark escape while expecting Q1")
         })
@@ -2375,25 +2426,7 @@ esc to cancel
             .expect("wrapped chrome-like continuation above highlight must match");
         assert_eq!(view2.highlighted, 1);
 
-        struct OneShotSubmitPane {
-            screen: String,
-            actions: Vec<Action>,
-        }
-        impl FormPane for OneShotSubmitPane {
-            fn read_screen(&mut self) -> Result<String, ErrorBody> {
-                Ok(self.screen.clone())
-            }
-            fn send(&mut self, action: &Action) -> Result<(), ErrorBody> {
-                self.actions.push(action.clone());
-                Ok(())
-            }
-            fn pause(&mut self) {}
-        }
-
-        let mut pane = OneShotSubmitPane {
-            screen: screen_hi_row_1.to_owned(),
-            actions: Vec::new(),
-        };
+        let mut pane = FixedScreenPane::new(screen_hi_row_1);
         let plan = AgyPlan {
             targets: vec![QuestionTarget {
                 checked: vec![0],
@@ -2406,6 +2439,200 @@ esc to cancel
             .expect("complete ask with wrapped chrome-like continuation submits");
         assert_eq!(mutated, 1);
         assert_eq!(pane.actions, vec![Action::Keys(vec!["enter"])]);
+    }
+
+    #[test]
+    fn wrapped_option_starting_with_your_answer_is_not_mistaken_for_write_in_editor() {
+        let q = question(
+            &[
+                "Show the custom label Your answer: to the user",
+                "Keep default",
+            ],
+            false,
+        );
+        let screen = "\
+? Pick label
+> 1. Show the custom label
+Your answer: to the user
+  2. Keep default
+  3. Write-in...
+esc to cancel
+";
+        let view = locate_single(screen, &q).expect("wrapped Your answer: continuation must match");
+        assert_eq!(view.highlighted, 0);
+        assert!(
+            !view.write_in_focused,
+            "Your answer: inside an option continuation must not mark write_in_focused"
+        );
+
+        // Drive form must submit option 1 cleanly.
+        let mut pane = FixedScreenPane::new(screen);
+        let plan = AgyPlan {
+            targets: vec![QuestionTarget {
+                checked: vec![0],
+                other: None,
+            }],
+            expected: vec![(1, "Show the custom label Your answer: to the user".into())],
+        };
+        drive_form(&mut pane, std::slice::from_ref(&q), &plan, || {})
+            .expect("must submit option whose wrapped continuation starts with Your answer:");
+        assert_eq!(pane.actions, vec![Action::Keys(vec!["enter"])]);
+
+        // When a real write-in editor IS open below the option list, it must still be detected.
+        let editor_open_screen = "\
+? Pick label
+  1. Show the custom label
+Your answer: to the user
+  2. Keep default
+> 3. Write-in...
+
+Your answer:
+> custom input
+esc to cancel
+";
+        let editor_view =
+            locate_single(editor_open_screen, &q).expect("dialog with active editor must parse");
+        assert!(
+            editor_view.write_in_focused,
+            "real Your answer: below the option list must still set write_in_focused"
+        );
+        assert!(
+            !write_in_editor_is_open(screen, std::slice::from_ref(&q), 0),
+            "write_in_editor_is_open must ignore Your answer: inside an option continuation"
+        );
+        assert!(
+            write_in_editor_is_open(editor_open_screen, std::slice::from_ref(&q), 0),
+            "write_in_editor_is_open must detect real Your answer: below the option list"
+        );
+    }
+
+    #[test]
+    fn narrow_seven_line_bottom_anchored_survey_is_detected_and_dismissed() {
+        let narrow_survey = "\
+Some prior conversation output
+How's the CLI
+experience so
+far? Help us
+improve:
+[1] Good [2]
+Fine [3] Bad
+[0] Skip
+esc to cancel
+";
+        assert!(
+            screen_has_proactive_feedback_survey(narrow_survey),
+            "7-line narrow bottom-anchored survey must be recognized"
+        );
+
+        // Bare (no subtitle) narrow survey also works across >= 7 lines.
+        let narrow_bare = "\
+How's
+the
+CLI
+experience
+so
+far?
+[1] Good
+[2] Fine
+[3] Bad
+[0] Skip
+";
+        assert!(
+            screen_has_proactive_feedback_survey(narrow_bare),
+            "10-line narrow bare survey must be recognized"
+        );
+
+        // Prefix text on the `How's` line must still be rejected.
+        let prefixed = "\
+Quoted: How's the CLI experience so far?
+[1] Good  [2] Fine  [3] Bad  [0] Skip
+";
+        assert!(
+            !screen_has_proactive_feedback_survey(prefixed),
+            "survey with prefix tokens on prompt line must be rejected"
+        );
+
+        // Single-line pasted survey must still be rejected.
+        let single_line =
+            "How's the CLI experience so far? Help us improve: [1] Good [2] Fine [3] Bad [0] Skip\n";
+        assert!(
+            !screen_has_proactive_feedback_survey(single_line),
+            "single-line survey must be rejected"
+        );
+    }
+
+    #[test]
+    fn multi_select_refuses_when_earlier_checkbox_changes_on_recheck() {
+        struct SequencePane {
+            screens: Vec<String>,
+            reads: usize,
+            actions: Vec<Action>,
+        }
+        impl FormPane for SequencePane {
+            fn read_screen(&mut self) -> Result<String, ErrorBody> {
+                let idx = self.reads.min(self.screens.len() - 1);
+                self.reads += 1;
+                Ok(self.screens[idx].clone())
+            }
+            fn send(&mut self, action: &Action) -> Result<(), ErrorBody> {
+                self.actions.push(action.clone());
+                Ok(())
+            }
+            fn pause(&mut self) {}
+        }
+
+        // Request Beta only; start with both unchecked and Beta highlighted.
+        // Before Beta's pre-toggle recheck, an operator checks BOTH Alpha and Beta.
+        // Driver must refuse without sending Space or Enter (never submit [Alpha, Beta]).
+        let q = question(&["Alpha", "Beta"], true);
+        let plan = AgyPlan {
+            targets: vec![QuestionTarget {
+                checked: vec![1],
+                other: None,
+            }],
+            expected: vec![(1, "Beta".into())],
+        };
+        let mut pane = SequencePane {
+            screens: vec![
+                "? Pick\n  1. [ ] Alpha\n> 2. [ ] Beta\n  3. Write-in...\n".to_owned(),
+                "? Pick\n  1. [x] Alpha\n> 2. [x] Beta\n  3. Write-in...\n".to_owned(),
+            ],
+            reads: 0,
+            actions: Vec::new(),
+        };
+        let err = drive_form(&mut pane, std::slice::from_ref(&q), &plan, || {
+            panic!("external checkbox drift must not mark mutation or press Enter")
+        })
+        .expect_err("external checkbox drift on earlier row must refuse submission");
+        assert_eq!(err.code, "ask_ui_not_found");
+        assert!(
+            pane.actions.is_empty(),
+            "must send zero keys when earlier checkbox drifted: {:?}",
+            pane.actions
+        );
+
+        // Also refuse if an earlier checkbox changes while stepping off Write-in before Enter.
+        let mut writein_step_pane = SequencePane {
+            screens: vec![
+                "? Pick\n  1. [ ] Alpha\n  2. [x] Beta\n> 3. Write-in...\n".to_owned(),
+                "? Pick\n  1. [x] Alpha\n> 2. [x] Beta\n  3. Write-in...\n".to_owned(),
+            ],
+            reads: 0,
+            actions: Vec::new(),
+        };
+        let err = drive_form(
+            &mut writein_step_pane,
+            std::slice::from_ref(&q),
+            &plan,
+            || panic!("checkbox drift while stepping off Write-in must not press Enter"),
+        )
+        .expect_err("checkbox drift while stepping off Write-in must refuse");
+        assert_eq!(err.code, "ask_ui_not_found");
+        assert_eq!(
+            writein_step_pane.actions,
+            vec![Action::Keys(vec!["up"])],
+            "must stop after stepping off Write-in without sending enter"
+        );
     }
 
     #[test]
