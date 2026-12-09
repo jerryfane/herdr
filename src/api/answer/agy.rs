@@ -249,6 +249,7 @@ struct BackwardLineTokens<'a, I> {
     cur_tokens: Option<std::iter::Rev<std::str::SplitWhitespace<'a>>>,
     peeked: Option<&'a str>,
     lines_consumed: usize,
+    stopped: bool,
 }
 
 impl<'a, I: Iterator<Item = &'a str>> BackwardLineTokens<'a, I> {
@@ -258,6 +259,7 @@ impl<'a, I: Iterator<Item = &'a str>> BackwardLineTokens<'a, I> {
             cur_tokens: None,
             peeked: None,
             lines_consumed: 0,
+            stopped: false,
         }
     }
 
@@ -265,16 +267,28 @@ impl<'a, I: Iterator<Item = &'a str>> BackwardLineTokens<'a, I> {
         if let Some(tok) = self.peeked.take() {
             return Some(tok);
         }
+        if self.stopped {
+            return None;
+        }
         if let Some(tok) = self.cur_tokens.as_mut().and_then(Iterator::next) {
             return Some(tok);
         }
-        let line = self.lines.next()?;
+        let Some(line) = self.lines.next() else {
+            self.stopped = true;
+            self.cur_tokens = None;
+            return None;
+        };
         if line.is_empty() {
+            self.stopped = true;
             self.cur_tokens = None;
             return None;
         }
         let mut iter = line.split_whitespace().rev();
-        let first = iter.next()?;
+        let Some(first) = iter.next() else {
+            self.stopped = true;
+            self.cur_tokens = None;
+            return None;
+        };
         self.lines_consumed += 1;
         self.cur_tokens = Some(iter);
         Some(first)
@@ -391,6 +405,34 @@ fn visible_question_header(screen: &str, total: usize) -> VisibleQuestionHeader 
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpectedQuestionHeader {
+    Matched,
+    Missing,
+}
+
+fn check_expected_question_header(
+    screen: &str,
+    total_questions: usize,
+    question_idx: usize,
+) -> Result<ExpectedQuestionHeader, AgyScreenError> {
+    if total_questions <= 1 {
+        return Ok(ExpectedQuestionHeader::Matched);
+    }
+    let expected_num = question_idx + 1;
+    match visible_question_header(screen, total_questions) {
+        VisibleQuestionHeader::One(found) if found != expected_num => {
+            Err(AgyScreenError::WrongQuestion {
+                found,
+                expected: expected_num,
+            })
+        }
+        VisibleQuestionHeader::Conflicting => Err(AgyScreenError::Ambiguous),
+        VisibleQuestionHeader::Missing => Ok(ExpectedQuestionHeader::Missing),
+        VisibleQuestionHeader::One(_) => Ok(ExpectedQuestionHeader::Matched),
+    }
+}
+
 /// Locate `questions[question_idx]` on `screen` with full ask context.
 ///
 /// For multi-question asks, a visible `Question <k>/<total>:` header for a
@@ -407,23 +449,11 @@ pub(crate) fn locate_question_in_ask(
     let Some(question) = questions.get(question_idx) else {
         return Err(AgyScreenError::NotFound);
     };
-    let total_questions = questions.len();
     let expected_num = question_idx + 1;
-    let mut header_missing = false;
-
-    if total_questions > 1 {
-        match visible_question_header(screen, total_questions) {
-            VisibleQuestionHeader::One(found) if found != expected_num => {
-                return Err(AgyScreenError::WrongQuestion {
-                    found,
-                    expected: expected_num,
-                });
-            }
-            VisibleQuestionHeader::Conflicting => return Err(AgyScreenError::Ambiguous),
-            VisibleQuestionHeader::Missing => header_missing = true,
-            VisibleQuestionHeader::One(_) => {}
-        }
-    }
+    let header_missing = matches!(
+        check_expected_question_header(screen, questions.len(), question_idx)?,
+        ExpectedQuestionHeader::Missing
+    );
 
     let body = scan_question_body(screen, question);
     if !header_missing {
@@ -431,7 +461,7 @@ pub(crate) fn locate_question_in_ask(
             QuestionBodyScan::Verified(view) => Ok(view),
             QuestionBodyScan::Ambiguous => Err(AgyScreenError::Ambiguous),
             QuestionBodyScan::UnclearOrder => Err(AgyScreenError::UnclearOrder),
-            QuestionBodyScan::PlausiblyClipped | QuestionBodyScan::NotFound => {
+            QuestionBodyScan::PlausiblyClipped(_) | QuestionBodyScan::NotFound => {
                 Err(AgyScreenError::NotFound)
             }
         };
@@ -445,7 +475,7 @@ pub(crate) fn locate_question_in_ask(
                 }
                 match scan_question_body(screen, other_q) {
                     QuestionBodyScan::NotFound => {}
-                    QuestionBodyScan::PlausiblyClipped => return Err(AgyScreenError::NotFound),
+                    QuestionBodyScan::PlausiblyClipped(_) => return Err(AgyScreenError::NotFound),
                     QuestionBodyScan::Verified(_)
                     | QuestionBodyScan::Ambiguous
                     | QuestionBodyScan::UnclearOrder => return Err(AgyScreenError::Ambiguous),
@@ -453,7 +483,7 @@ pub(crate) fn locate_question_in_ask(
             }
             Ok(view)
         }
-        QuestionBodyScan::PlausiblyClipped => Err(AgyScreenError::NotFound),
+        QuestionBodyScan::PlausiblyClipped(_) => Err(AgyScreenError::NotFound),
         QuestionBodyScan::NotFound => {
             let mut matched_other = None;
             for (other_idx, other_q) in questions.iter().enumerate() {
@@ -467,7 +497,7 @@ pub(crate) fn locate_question_in_ask(
                         }
                         matched_other = Some(other_idx + 1);
                     }
-                    QuestionBodyScan::PlausiblyClipped => return Err(AgyScreenError::NotFound),
+                    QuestionBodyScan::PlausiblyClipped(_) => return Err(AgyScreenError::NotFound),
                     QuestionBodyScan::Ambiguous | QuestionBodyScan::UnclearOrder => {
                         return Err(AgyScreenError::Ambiguous);
                     }
@@ -491,15 +521,17 @@ pub(crate) fn locate_question_in_ask(
 enum BlockMatch {
     Verified(AgyQuestionView),
     /// Non-bottom rows matched strictly, and the final row at the bottom edge
-    /// matched only as a partial prefix (not a full match).
-    PlausiblyClipped,
+    /// matched only as a partial prefix (not a full match). Carries checkbox
+    /// states for the strictly verified option rows so callers never discard
+    /// visible contradiction evidence on clipped polls.
+    PlausiblyClipped(Vec<Option<bool>>),
     UnclearOrder,
     NonMatching,
 }
 
 enum QuestionBodyScan {
     Verified(AgyQuestionView),
-    PlausiblyClipped,
+    PlausiblyClipped(Vec<Option<bool>>),
     Ambiguous,
     UnclearOrder,
     NotFound,
@@ -547,6 +579,10 @@ fn classify_block(
         if !row_shows_label(&row.label, expected_label) {
             if is_bottom_edge_row && row_shows_label_prefix(&row.label, expected_label) {
                 used_bottom_prefix = true;
+                // Only strictly verified option rows carry checkbox evidence.
+                if row_idx < checked.len() {
+                    checked[row_idx] = None;
+                }
             } else {
                 return BlockMatch::NonMatching;
             }
@@ -554,7 +590,7 @@ fn classify_block(
     }
 
     if used_bottom_prefix {
-        return BlockMatch::PlausiblyClipped;
+        return BlockMatch::PlausiblyClipped(checked);
     }
     if rows_fit_another_order(&visible_opt_rows, expected_labels, &question.options) {
         return BlockMatch::UnclearOrder;
@@ -575,7 +611,8 @@ fn scan_question_body(screen: &str, question: &AskQuestion) -> QuestionBodyScan 
     let total_rows = question.options.len() + 1;
 
     let mut verified: Option<AgyQuestionView> = None;
-    let mut saw_clipped = false;
+    let mut clipped_checked: Option<Vec<Option<bool>>> = None;
+    let mut clipped_count = 0usize;
 
     for (index, line) in lines.iter().enumerate() {
         let Some((edge, hi_row)) = parse_highlighted_row(line) else {
@@ -595,7 +632,14 @@ fn scan_question_body(screen: &str, question: &AskQuestion) -> QuestionBodyScan 
                 }
                 verified = Some(view);
             }
-            BlockMatch::PlausiblyClipped => saw_clipped = true,
+            BlockMatch::PlausiblyClipped(checked) => {
+                clipped_count += 1;
+                if clipped_count == 1 {
+                    clipped_checked = Some(checked);
+                } else {
+                    clipped_checked = None;
+                }
+            }
             BlockMatch::UnclearOrder => return QuestionBodyScan::UnclearOrder,
             BlockMatch::NonMatching => {}
         }
@@ -603,8 +647,8 @@ fn scan_question_body(screen: &str, question: &AskQuestion) -> QuestionBodyScan 
 
     if let Some(view) = verified {
         QuestionBodyScan::Verified(view)
-    } else if saw_clipped {
-        QuestionBodyScan::PlausiblyClipped
+    } else if clipped_count > 0 {
+        QuestionBodyScan::PlausiblyClipped(clipped_checked.unwrap_or_default())
     } else {
         QuestionBodyScan::NotFound
     }
@@ -1029,10 +1073,49 @@ enum SettleOutcome {
     },
 }
 
+/// Check whether a partially clipped poll (`NotFound` from `locate_question_in_ask`)
+/// still contains strictly verified rows of `questions[q_idx]` that contradict
+/// `verified_checkboxes`. Preserves visible contradiction evidence before
+/// discarding the poll for retry.
+fn check_clipped_checkbox_drift(
+    screen: &str,
+    questions: &[AskQuestion],
+    q_idx: usize,
+    verified_checkboxes: &[Option<bool>],
+) -> Result<(), ErrorBody> {
+    if verified_checkboxes.is_empty() {
+        return Ok(());
+    }
+    let Ok(header) = check_expected_question_header(screen, questions.len(), q_idx) else {
+        return Ok(());
+    };
+    let QuestionBodyScan::PlausiblyClipped(checked) = scan_question_body(screen, &questions[q_idx])
+    else {
+        return Ok(());
+    };
+    if header == ExpectedQuestionHeader::Missing {
+        let another_matches = questions
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| *idx != q_idx)
+            .any(|(_, other)| {
+                !matches!(
+                    scan_question_body(screen, other),
+                    QuestionBodyScan::NotFound
+                )
+            });
+        if another_matches {
+            return Ok(());
+        }
+    }
+    assert_verified_checkboxes_slice(&checked, verified_checkboxes)
+}
+
 fn settle_question_raw(
     pane: &mut impl FormPane,
     questions: &[AskQuestion],
     q_idx: usize,
+    verified_checkboxes: &[Option<bool>],
     check: impl Fn(&AgyQuestionView) -> Result<bool, ErrorBody>,
 ) -> Result<SettleOutcome, ErrorBody> {
     let mut last_err = Some(AgyScreenError::NotFound);
@@ -1043,19 +1126,30 @@ fn settle_question_raw(
         }
         let screen = pane.read_screen()?;
         let outcome = locate_question_in_ask(&screen, questions, q_idx);
-        last_screen = Some(screen);
         match outcome {
-            Ok(view) => match check(&view)? {
-                true => return Ok(SettleOutcome::Found(view)),
-                false => last_err = None,
-            },
+            Ok(view) => {
+                assert_verified_checkboxes_slice(&view.checked, verified_checkboxes)?;
+                last_screen = Some(screen);
+                match check(&view)? {
+                    true => return Ok(SettleOutcome::Found(view)),
+                    false => last_err = None,
+                }
+            }
             Err(err @ AgyScreenError::WrongQuestion { .. }) => {
                 return Ok(SettleOutcome::Failed {
                     err: Some(err),
-                    last_screen,
+                    last_screen: Some(screen),
                 });
             }
-            Err(err) => last_err = Some(err),
+            Err(AgyScreenError::NotFound) => {
+                check_clipped_checkbox_drift(&screen, questions, q_idx, verified_checkboxes)?;
+                last_screen = Some(screen);
+                last_err = Some(AgyScreenError::NotFound);
+            }
+            Err(err) => {
+                last_screen = Some(screen);
+                last_err = Some(err);
+            }
         }
     }
     Ok(SettleOutcome::Failed {
@@ -1068,9 +1162,10 @@ fn settle_question(
     pane: &mut impl FormPane,
     questions: &[AskQuestion],
     q_idx: usize,
+    verified_checkboxes: &[Option<bool>],
     check: impl Fn(&AgyQuestionView) -> Result<bool, ErrorBody>,
 ) -> Result<Result<AgyQuestionView, Option<AgyScreenError>>, ErrorBody> {
-    match settle_question_raw(pane, questions, q_idx, check)? {
+    match settle_question_raw(pane, questions, q_idx, verified_checkboxes, check)? {
         SettleOutcome::Found(view) => Ok(Ok(view)),
         SettleOutcome::Failed { err, .. } => Ok(Err(err)),
     }
@@ -1093,7 +1188,7 @@ fn settle_question_or_dismiss_survey(
     } else {
         "answer in the terminal"
     };
-    match settle_question_raw(pane, questions, q_idx, |_| Ok(true))? {
+    match settle_question_raw(pane, questions, q_idx, &[], |_| Ok(true))? {
         SettleOutcome::Found(view) => Ok(view),
         SettleOutcome::Failed {
             err: Some(AgyScreenError::NotFound),
@@ -1104,7 +1199,7 @@ fn settle_question_or_dismiss_survey(
         {
             *survey_dismissed = true;
             pane.send(&Action::Keys(vec!["0"]))?;
-            match settle_question_raw(pane, questions, q_idx, |_| Ok(true))? {
+            match settle_question_raw(pane, questions, q_idx, &[], |_| Ok(true))? {
                 SettleOutcome::Found(view) => Ok(view),
                 SettleOutcome::Failed {
                     err: Some(AgyScreenError::NotFound),
@@ -1148,11 +1243,10 @@ fn move_cursor(
 ) -> Result<AgyQuestionView, ErrorBody> {
     let total_q = questions.len();
     let check_poll = |v: &AgyQuestionView| -> Result<bool, ErrorBody> {
-        assert_verified_checkboxes(v, verified_checkboxes)?;
         Ok(!v.write_in_focused && v.highlighted == target)
     };
     if current == target {
-        return match settle_question(pane, questions, q_idx, check_poll)? {
+        return match settle_question(pane, questions, q_idx, verified_checkboxes, check_poll)? {
             Ok(view) => Ok(view),
             Err(Some(err)) => Err(screen_error_body(&err, total_q)),
             Err(None) => Err(ui_error("ask dialog highlight moved unexpectedly")),
@@ -1161,7 +1255,7 @@ fn move_cursor(
     let presses = target.abs_diff(current);
     let key = if target > current { "down" } else { "up" };
     pane.send(&Action::Keys(vec![key; presses]))?;
-    match settle_question(pane, questions, q_idx, check_poll)? {
+    match settle_question(pane, questions, q_idx, verified_checkboxes, check_poll)? {
         Ok(view) => Ok(view),
         Err(Some(err)) => Err(screen_error_body(&err, total_q)),
         Err(None) => Err(ui_error(format!(
@@ -1172,31 +1266,35 @@ fn move_cursor(
 }
 
 /// True when a post-Enter viewport clipped down to just the highlighted
-/// `<write_in_num>. Write-in...` row (no sibling option rows visible) with
-/// `Your answer:` strictly below it.
-fn has_clipped_write_in_row_with_editor(screen: &str, write_in_num: usize) -> bool {
+/// `<write_in_num>. Write-in...` row (including soft-wrapped continuations via
+/// `collect_block`, with no sibling option rows visible) and `Your answer:`
+/// strictly below the completed row.
+fn has_clipped_write_in_row_with_editor(screen: &str, question: &AskQuestion) -> bool {
     let lines: Vec<&str> = screen.lines().map(trim_right_edge).collect();
-    let mut found: Option<(usize, &str)> = None;
+    let expected_labels: Vec<String> = question.options.iter().map(|opt| normalize(opt)).collect();
+    let write_in_num = question.options.len() + 1;
+
+    let mut found: Option<(usize, &str, ParsedRow)> = None;
     for (idx, line) in lines.iter().enumerate() {
         if let Some((edge, row)) = parse_highlighted_row(line) {
-            if found.is_some()
-                || row.number != write_in_num
-                || row.checked.is_some()
-                || !row_shows_label(&row.label, AGY_WRITE_IN_LABEL)
-            {
+            if found.is_some() || row.number != write_in_num || row.checked.is_some() {
                 return false;
             }
-            found = Some((idx, edge));
+            found = Some((idx, edge, row));
         }
     }
-    let Some((idx, edge)) = found else {
+    let Some((idx, edge, hi_row)) = found else {
         return false;
     };
+    let block = collect_block(&lines, idx, edge, hi_row, &expected_labels);
+    if block.rows.len() != 1 || !row_shows_label(&block.rows[0].label, AGY_WRITE_IN_LABEL) {
+        return false;
+    }
     let has_other_numbered_row = lines
         .iter()
         .enumerate()
         .any(|(i, line)| i != idx && matches!(parse_sibling_row(line, edge), SiblingLine::Row(_)));
-    !has_other_numbered_row && lines_have_write_in_prompt(&lines[(idx + 1)..])
+    !has_other_numbered_row && lines_have_write_in_prompt(&lines[block.after_block_line..])
 }
 
 /// Verify the post-Enter transition into the Write-in editor for the already-
@@ -1205,7 +1303,7 @@ fn has_clipped_write_in_row_with_editor(screen: &str, write_in_num: usize) -> bo
 /// Unlike initial question discovery, a header scrolled off-screen by opening
 /// the editor is accepted even when another question has identical options,
 /// while any visible wrong/conflicting question header or any visible checkbox
-/// contradiction aborts immediately.
+/// contradiction (including on `PlausiblyClipped` polls) aborts immediately.
 fn verify_write_in_editor_poll(
     screen: &str,
     questions: &[AskQuestion],
@@ -1213,38 +1311,23 @@ fn verify_write_in_editor_poll(
     verified_checkboxes: &[Option<bool>],
 ) -> Result<bool, ErrorBody> {
     let total = questions.len();
-    if total > 1 {
-        match visible_question_header(screen, total) {
-            VisibleQuestionHeader::One(found) if found != q_idx + 1 => {
-                return Err(screen_error_body(
-                    &AgyScreenError::WrongQuestion {
-                        found,
-                        expected: q_idx + 1,
-                    },
-                    total,
-                ));
-            }
-            VisibleQuestionHeader::Conflicting => {
-                return Err(screen_error_body(&AgyScreenError::Ambiguous, total));
-            }
-            VisibleQuestionHeader::Missing | VisibleQuestionHeader::One(_) => {}
-        }
+    if let Err(err) = check_expected_question_header(screen, total, q_idx) {
+        return Err(screen_error_body(&err, total));
     }
 
     let question = &questions[q_idx];
     let write_in_row = question.options.len();
     match scan_question_body(screen, question) {
         QuestionBodyScan::Verified(view) => {
-            assert_verified_checkboxes(&view, verified_checkboxes)?;
+            assert_verified_checkboxes_slice(&view.checked, verified_checkboxes)?;
             Ok(view.highlighted == write_in_row && view.write_in_focused)
         }
-        QuestionBodyScan::NotFound => Ok(has_clipped_write_in_row_with_editor(
-            screen,
-            write_in_row + 1,
-        )),
-        QuestionBodyScan::PlausiblyClipped
-        | QuestionBodyScan::Ambiguous
-        | QuestionBodyScan::UnclearOrder => Ok(false),
+        QuestionBodyScan::PlausiblyClipped(checked) => {
+            assert_verified_checkboxes_slice(&checked, verified_checkboxes)?;
+            Ok(false)
+        }
+        QuestionBodyScan::NotFound => Ok(has_clipped_write_in_row_with_editor(screen, question)),
+        QuestionBodyScan::Ambiguous | QuestionBodyScan::UnclearOrder => Ok(false),
     }
 }
 
@@ -1252,9 +1335,21 @@ fn open_write_in_and_submit(
     pane: &mut impl FormPane,
     questions: &[AskQuestion],
     q_idx: usize,
+    current_highlighted: usize,
     text: &str,
     verified_checkboxes: &[Option<bool>],
+    on_mutating_key: impl FnOnce(),
 ) -> Result<(), ErrorBody> {
+    let write_in_row = questions[q_idx].options.len();
+    move_cursor(
+        pane,
+        questions,
+        q_idx,
+        current_highlighted,
+        write_in_row,
+        verified_checkboxes,
+    )?;
+    on_mutating_key();
     pane.send(&Action::Keys(vec!["enter"]))?;
 
     let mut opened = false;
@@ -1282,13 +1377,13 @@ fn open_write_in_and_submit(
 
 /// Refuse if any previously verified checkbox is now visible in a different state
 /// (e.g. an operator toggled an earlier option in the terminal mid-drive).
-fn assert_verified_checkboxes(
-    view: &AgyQuestionView,
+fn assert_verified_checkboxes_slice(
+    observed_checked: &[Option<bool>],
     verified: &[Option<bool>],
 ) -> Result<(), ErrorBody> {
     for (idx, expected) in verified.iter().enumerate() {
         if let Some(want) = *expected {
-            if let Some(observed) = view.checked.get(idx).copied().flatten() {
+            if let Some(observed) = observed_checked.get(idx).copied().flatten() {
                 if observed != want {
                     return Err(ui_error(format!(
                         "checkbox {} changed in the terminal; answer in the terminal",
@@ -1343,7 +1438,7 @@ pub(crate) fn drive_form(
                     continue;
                 }
                 // Move/settle once on rows that are off-screen or need toggling;
-                // every parsed poll checks `verified` before filtering or retrying.
+                // every parsed poll (including clipped ones) checks `verified`.
                 view = move_cursor(pane, questions, q_idx, view.highlighted, opt_idx, &verified)?;
                 let current_checked = view.checked[opt_idx].ok_or_else(|| {
                     ui_error(format!(
@@ -1354,8 +1449,7 @@ pub(crate) fn drive_form(
                 if current_checked != want {
                     mark_mutated();
                     pane.send(&Action::Keys(vec!["space"]))?;
-                    view = match settle_question(pane, questions, q_idx, |v| {
-                        assert_verified_checkboxes(v, &verified)?;
+                    view = match settle_question(pane, questions, q_idx, &verified, |v| {
                         Ok(!v.write_in_focused
                             && v.highlighted == opt_idx
                             && v.checked.get(opt_idx) == Some(&Some(want)))
@@ -1373,17 +1467,15 @@ pub(crate) fn drive_form(
                 verified[opt_idx] = Some(want);
             }
             if let Some(other) = &target.other {
-                let write_in_row = question.options.len();
-                move_cursor(
+                open_write_in_and_submit(
                     pane,
                     questions,
                     q_idx,
                     view.highlighted,
-                    write_in_row,
+                    other,
                     &verified,
+                    &mut mark_mutated,
                 )?;
-                mark_mutated();
-                open_write_in_and_submit(pane, questions, q_idx, other, &verified)?;
             } else {
                 // Pressing Enter on the Write-in row would open the write-in editor
                 // instead of submitting checkboxes; step off it first if needed.
@@ -1402,10 +1494,15 @@ pub(crate) fn drive_form(
                 pane.send(&Action::Keys(vec!["enter"]))?;
             }
         } else if let Some(other) = &target.other {
-            let write_in_row = question.options.len();
-            move_cursor(pane, questions, q_idx, view.highlighted, write_in_row, &[])?;
-            mark_mutated();
-            open_write_in_and_submit(pane, questions, q_idx, other, &[])?;
+            open_write_in_and_submit(
+                pane,
+                questions,
+                q_idx,
+                view.highlighted,
+                other,
+                &[],
+                &mut mark_mutated,
+            )?;
         } else {
             let opt_idx = target.checked[0];
             move_cursor(pane, questions, q_idx, view.highlighted, opt_idx, &[])?;
@@ -2910,6 +3007,142 @@ Quoted: How's the CLI experience so far?
             vec![Action::Keys(vec!["enter"])],
             "must not type text or send final enter without verified Write-in editor: {:?}",
             pane.actions
+        );
+    }
+
+    #[test]
+    fn multi_select_aborts_on_drift_in_plausibly_clipped_move_poll() {
+        let q = question(
+            &[
+                "Alpha",
+                "Beta",
+                "Gamma option with a long wrapped tail that can clip at the bottom edge",
+            ],
+            true,
+        );
+        let plan = AgyPlan {
+            targets: vec![QuestionTarget {
+                checked: vec![1],
+                other: None,
+            }],
+            expected: vec![(1, "Beta".into())],
+        };
+        // Initial: Alpha=[ ], Beta=[ ], Gamma=[ ], hi=Alpha.
+        // Driver sends `down` to move to Beta.
+        // Poll 1: Alpha visibly flipped to [x], while row 3 is clipped at bottom (`PlausiblyClipped`).
+        // Poll 2: viewport scrolls so Alpha is hidden off-screen and Beta is highlighted & checked.
+        // Driver must abort on Poll 1 rather than discarding it and submitting [Alpha, Beta].
+        let mut pane = SequencePane::new([
+            "? Pick\n> 1. [ ] Alpha\n  2. [ ] Beta\n  3. [ ] Gamma option with a long wrapped tail that can clip at the bottom edge\n  4. Write-in...\n",
+            "? Pick\n> 1. [x] Alpha\n  2. [ ] Beta\n  3. [ ] Gamma option\nesc to cancel\n",
+            "> 2. [x] Beta\n  3. [ ] Gamma option with a long wrapped tail that can clip at the bottom edge\n  4. Write-in...\n",
+        ]);
+        let err = drive_form(&mut pane, std::slice::from_ref(&q), &plan, || {
+            panic!("drift on PlausiblyClipped poll must abort before Space or Enter")
+        })
+        .expect_err("must abort on checkbox drift in PlausiblyClipped poll");
+        assert_eq!(err.code, "ask_ui_not_found");
+        assert_eq!(
+            pane.actions,
+            vec![Action::Keys(vec!["down"])],
+            "must not submit after visible drift on PlausiblyClipped poll: {:?}",
+            pane.actions
+        );
+    }
+
+    #[test]
+    fn multi_select_write_in_aborts_on_drift_in_plausibly_clipped_editor_poll() {
+        let q = question(&["Alpha", "Beta"], true);
+        let plan = AgyPlan {
+            targets: vec![QuestionTarget {
+                checked: vec![1],
+                other: Some("Custom".into()),
+            }],
+            expected: vec![(1, "Beta, Custom".into())],
+        };
+        // Initial + same-row settle on Write-in: Alpha=[ ], Beta=[x], hi=Write-in.
+        // Driver sends Enter to open editor.
+        // Editor poll 1: Alpha visibly flipped to [x], while Write-in label is clipped (`3. Write-in`).
+        // Editor poll 2: viewport scrolls Alpha off-screen and shows Beta=[x], Write-in..., Your answer:.
+        // Driver must abort on Editor poll 1 rather than discarding it and submitting [Alpha, Beta, Custom].
+        let mut pane = SequencePane::new([
+            "? Pick\n  1. [ ] Alpha\n  2. [x] Beta\n> 3. Write-in...\n",
+            "? Pick\n  1. [ ] Alpha\n  2. [x] Beta\n> 3. Write-in...\n",
+            "? Pick\n  1. [x] Alpha\n  2. [x] Beta\n> 3. Write-in\nesc to cancel\n",
+            "  2. [x] Beta\n> 3. Write-in...\n\nYour answer:\n> \n",
+        ]);
+        let err = drive_form(&mut pane, std::slice::from_ref(&q), &plan, || {})
+            .expect_err("must abort on checkbox drift in PlausiblyClipped editor poll");
+        assert_eq!(err.code, "ask_ui_not_found");
+        assert_eq!(
+            pane.actions,
+            vec![Action::Keys(vec!["enter"])],
+            "must not type Custom or press final Enter after drift in clipped editor poll: {:?}",
+            pane.actions
+        );
+    }
+
+    #[test]
+    fn survey_separated_by_blank_line_between_prompt_and_choices_is_rejected() {
+        let blank_separated = "\
+How's the CLI experience so far?
+
+[1] Good  [2] Fine  [3] Bad  [0] Skip
+";
+        assert!(
+            !screen_has_proactive_feedback_survey(blank_separated),
+            "blank line between prompt and choices must permanently end the survey block"
+        );
+        let blank_with_subtitle = "\
+How's the CLI experience so far? Help us improve:
+
+[1] Good  [2] Fine  [3] Bad  [0] Skip
+";
+        assert!(
+            !screen_has_proactive_feedback_survey(blank_with_subtitle),
+            "blank line between subtitle and choices must reject survey"
+        );
+
+        let q = question(&["Yes", "No"], false);
+        let mut pane = FixedScreenPane::new(blank_separated);
+        let err = drive_dismiss(&mut pane, std::slice::from_ref(&q), || {
+            panic!("blank-separated survey must not send escape")
+        })
+        .expect_err("blank-separated survey must fail without sending 0");
+        assert_eq!(err.code, "ask_ui_not_found");
+        assert!(
+            pane.actions.is_empty(),
+            "drive_dismiss must send zero keys on blank-separated survey: {:?}",
+            pane.actions
+        );
+    }
+
+    #[test]
+    fn clipped_one_row_soft_wrapped_write_in_with_editor_succeeds() {
+        let q = question(&["Alpha", "Beta"], false);
+        let plan = AgyPlan {
+            targets: vec![QuestionTarget {
+                checked: vec![],
+                other: Some("Custom".into()),
+            }],
+            expected: vec![(1, "Custom".into())],
+        };
+        // Narrow viewport: after Enter opens the editor, sibling options clip off-screen
+        // and the highlighted Write-in row soft-wraps across two lines (`> 3. Write-in` / `...`).
+        let mut pane = SequencePane::new([
+            "? Pick\n  1. Alpha\n  2. Beta\n> 3. Write-in\n...\n",
+            "? Pick\n  1. Alpha\n  2. Beta\n> 3. Write-in\n...\n",
+            "> 3. Write-in\n...\n\nYour answer:\n> \nesc to cancel\n",
+        ]);
+        drive_form(&mut pane, std::slice::from_ref(&q), &plan, || {})
+            .expect("1-row soft-wrapped Write-in with open editor must succeed");
+        assert_eq!(
+            pane.actions,
+            vec![
+                Action::Keys(vec!["enter"]),
+                Action::Text("Custom".into()),
+                Action::Keys(vec!["enter"]),
+            ]
         );
     }
 
