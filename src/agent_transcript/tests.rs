@@ -4649,3 +4649,472 @@ fn a_suggestion_before_the_clients_window_is_not_resent() {
     };
     assert_eq!(state, TopicSuggestionState::Dismissed);
 }
+
+#[test]
+fn cache_lookup_does_not_block_on_unrelated_locked_session() {
+    let mut session_a = Fixture::new("convoy-a");
+    session_a.user("hello a");
+    session_a.assistant(vec![text("reply a")], "stop");
+    let mut session_b = Fixture::new("convoy-b");
+    session_b.user("hello b");
+    session_b.assistant(vec![text("reply b")], "stop");
+
+    // Populate session A in CACHE and hold its SessionIndex mutex to simulate a
+    // slow scan or page read on session A.
+    let slot_a = cached_index(&session_a.path);
+    let _guard_a = slot_a.lock().unwrap();
+
+    let path_b = session_b.path.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let res = read_page(&path_b, &PageRequest::default());
+        let _ = tx.send(res.map(|p| p.entries.len()));
+    });
+
+    let count = rx
+        .recv_timeout(std::time::Duration::from_millis(500))
+        .expect("reading session B must not stall while session A's SessionIndex mutex is held")
+        .expect("session B page read should succeed");
+    assert!(count >= 2, "expected session B entries, got {count}");
+}
+
+#[test]
+fn warm_after_poll_does_not_reread_old_ci_review_subagent_and_user_records() {
+    let mut session = Fixture::new("warm-omp-no-reread");
+    for i in 0..25 {
+        session.user(&format!("prompt {i}"));
+        let call_ci = format!("ci_{i}");
+        let call_rev = format!("rev_{i}");
+        let call_task = format!("task_{i}");
+        session.assistant(
+            vec![
+                call(
+                    &call_ci,
+                    "bash",
+                    Some("Check PR"),
+                    json!({"command": format!("gh pr checks {} --repo owner/repo", i + 1)}),
+                ),
+                call(
+                    &call_rev,
+                    "bash",
+                    Some("Request review"),
+                    json!({"command": format!("gitmoot review request --repo owner/repo --pr {} --head-sha {:040x}", i + 1, i + 1)}),
+                ),
+                call(&call_task, "task", Some("Spawn helper"), json!({})),
+            ],
+            "toolUse",
+        );
+        let ms_ci = session.ms(session.next + 1);
+        session.push(json!({"type": "message", "message": {
+            "role": "toolResult", "toolCallId": call_ci, "toolName": "bash", "isError": false,
+            "content": [{"type": "text", "text": format!("https://github.com/owner/repo/pull/{}", i + 1)}],
+            "timestamp": ms_ci,
+        }}));
+        let ms_rev = session.ms(session.next + 1);
+        session.push(json!({"type": "message", "message": {
+            "role": "toolResult", "toolCallId": call_rev, "toolName": "bash", "isError": false,
+            "content": [{"type": "text", "text": format!("run: run-{i} (queued)\n")}],
+            "timestamp": ms_rev,
+        }}));
+        session.result(
+            &call_task,
+            "task",
+            false,
+            json!({
+                "progress": [{"id": format!("sub_{i}"), "agent": "worker", "status": "completed"}],
+                "results": [{"id": format!("sub_{i}"), "exitCode": 0, "durationMs": 50}]
+            }),
+        );
+        session.assistant(vec![text(&format!("done {i}"))], "stop");
+    }
+
+    let prompts = vec![BrokeredPrompt {
+        submitted_unix_ms: T0_MS,
+        sha256: origin::text_digest("prompt 0"),
+        origin: crate::terminal::TurnOrigin::Mine,
+    }];
+    let req = PageRequest {
+        guest: true,
+        review: Some("skip-live-gitmoot".into()),
+        brokered_prompts: prompts.clone(),
+        ..PageRequest::default()
+    };
+
+    // Prime the cached SessionIndex and all incremental caches.
+    let first = with_index(&session.path, |view| {
+        let (ci, _, _) = view.ci_mentions()?;
+        assert_eq!(ci.len(), 25);
+        let reviews = view.review_requests()?;
+        assert_eq!(reviews.len(), 25);
+        let _ = view.current_subagents()?;
+        let _ = view.marked_user_turns(&prompts)?;
+        view.page(&req, 20, &prompts)
+    })
+    .unwrap();
+
+    // Warm idle `after` poll with no new records appended must not re-read all
+    // 25 turns of CI, review, subagent, and user records from disk.
+    let after_req = PageRequest {
+        after: Some(first.after.clone()),
+        ..req
+    };
+    RECORD_READS.with(|reads| reads.set(0));
+    let warm = with_index(&session.path, |view| {
+        let (ci, _, _) = view.ci_mentions()?;
+        assert_eq!(ci.len(), 25);
+        let reviews = view.review_requests()?;
+        assert_eq!(reviews.len(), 25);
+        let _ = view.current_subagents()?;
+        let _ = view.marked_user_turns(&prompts)?;
+        view.page(&after_req, 20, &prompts)
+    })
+    .unwrap();
+    let warm_reads = RECORD_READS.with(|reads| reads.get());
+    assert!(warm.entries.is_empty());
+    assert!(
+        warm_reads <= 6,
+        "warm idle after-poll re-read {warm_reads} old records from disk (expected <= 6)"
+    );
+}
+
+#[test]
+fn history_recap_cache_hits_when_unchanged_and_updates_when_db_changes() {
+    let mut session = Fixture::in_agent_dir("history-recap-cache");
+    session.user("question");
+    let turn = session.assistant(vec![text("answer")], "stop");
+    let db = session.dir.join("history.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE session_recaps (id INTEGER PRIMARY KEY, session_id TEXT, recap TEXT, created_at INTEGER);",
+    )
+    .unwrap();
+    let recap_ts = (T0_MS / 1000) as i64 + 600;
+    conn.execute(
+        "INSERT INTO session_recaps (session_id, recap, created_at) VALUES ('sess-1', 'first recap', ?1)",
+        [recap_ts],
+    )
+    .unwrap();
+
+    let p1 = session.newest();
+    assert_eq!(
+        p1.recap,
+        Some(TranscriptRecap {
+            turn_id: turn.clone(),
+            text: "first recap".into(),
+        })
+    );
+    // Repeated read hits cache cleanly.
+    let p2 = session.newest();
+    assert_eq!(p1.recap, p2.recap);
+
+    // Immediately insert a newer recap (same microsecond!) -> SqliteDbStamp detects change.
+    conn.execute(
+        "INSERT INTO session_recaps (session_id, recap, created_at) VALUES ('sess-1', 'updated recap', ?1)",
+        [recap_ts + 10],
+    )
+    .unwrap();
+    let p3 = session.newest();
+    assert_eq!(
+        p3.recap,
+        Some(TranscriptRecap {
+            turn_id: turn,
+            text: "updated recap".into(),
+        })
+    );
+    drop(conn);
+}
+
+#[test]
+fn omp_incremental_caches_match_uncached_across_appends_branches_clears_and_property_fuzz() {
+    let mut session = Fixture::new("omp-incr-fuzz");
+    let mut rng: u64 = 0x5eed_cafe_1234_9876;
+    let mut next_u64 = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    let mut known_ids: Vec<String> = Vec::new();
+    let mut prompts: Vec<BrokeredPrompt> = Vec::new();
+    let mut open_subs: Vec<String> = Vec::new();
+    let mut seq = 0u32;
+
+    for step in 0..250u32 {
+        seq += 1;
+        let op = next_u64() % 100;
+        let ms = session.ms(seq * 10);
+
+        if op < 12 && !known_ids.is_empty() {
+            // Branch switch / rewind: attach a new entry to an earlier parent.
+            let target = (next_u64() as usize) % known_ids.len();
+            session.last = Some(known_ids[target].clone());
+        }
+
+        match op % 9 {
+            0 => {
+                // User turn (sometimes matching a brokered prompt).
+                let text_body = format!("user msg {step}");
+                if step % 3 == 0 {
+                    prompts.push(BrokeredPrompt {
+                        submitted_unix_ms: ms.saturating_sub(100),
+                        sha256: origin::text_digest(&text_body),
+                        origin: crate::terminal::TurnOrigin::Mine,
+                    });
+                }
+                let id = session.user(&text_body);
+                known_ids.push(id);
+            }
+            1 => {
+                // Assistant shell command with CI mention + tool result with PR URL.
+                let pr = (next_u64() % 12) + 1;
+                let call_id = format!("ci_call_{step}");
+                let sha = format!("{:040x}", (next_u64() % 5) + 1);
+                let cmd = if step % 2 == 0 {
+                    format!("gitmoot review request --repo o/r --pr {pr} --head-sha {sha}")
+                } else {
+                    format!("gh pr checks {pr} --repo o/r")
+                };
+                let aid = session.assistant(
+                    vec![call(&call_id, "bash", Some("CI"), json!({"command": cmd}))],
+                    "toolUse",
+                );
+                known_ids.push(aid);
+                let rid = session.push(json!({"type": "message", "message": {
+                    "role": "toolResult", "toolCallId": call_id, "toolName": "bash", "isError": false,
+                    "content": [{"type": "text", "text": format!("https://github.com/o/r/pull/{pr}\nrun: rev-{step} (queued)\n")}],
+                    "timestamp": ms + 1,
+                }}));
+                known_ids.push(rid);
+            }
+            2 => {
+                // Assistant gitmoot review request with multiple runs.
+                let call_id = format!("rev_call_{step}");
+                let pr = (next_u64() % 10) + 1;
+                let aid = session.assistant(
+                    vec![call(
+                        &call_id,
+                        "bash",
+                        Some("Review"),
+                        json!({"command": format!("gitmoot review request --repo o/r --pr {pr}")}),
+                    )],
+                    "toolUse",
+                );
+                known_ids.push(aid);
+                let rid = session.push(json!({"type": "message", "message": {
+                    "role": "toolResult", "toolCallId": call_id, "toolName": "bash", "isError": false,
+                    "content": [{"type": "text", "text": format!("run: run-a-{step} (queued)\nrun: run-b-{} (queued)\n", step % 7)}],
+                    "timestamp": ms + 1,
+                }}));
+                known_ids.push(rid);
+            }
+            3 => {
+                // Background subagent spawn.
+                let call_id = format!("task_call_{step}");
+                let sub_id = format!("sub_{}", step % 15);
+                open_subs.push(sub_id.clone());
+                let aid = session.assistant(
+                    vec![call(&call_id, "task", Some("Spawn"), json!({}))],
+                    "toolUse",
+                );
+                known_ids.push(aid);
+                let rid = session.result(
+                    &call_id,
+                    "task",
+                    false,
+                    json!({
+                        "async": {"state": "running"},
+                        "progress": [{"id": sub_id, "agent": "worker", "status": "running"}]
+                    }),
+                );
+                known_ids.push(rid);
+            }
+            4 => {
+                // AsyncResult settling a subagent.
+                if let Some(sub_id) = open_subs
+                    .get((next_u64() as usize) % open_subs.len().max(1))
+                    .cloned()
+                {
+                    let nid = session.note(
+                        "async-result",
+                        &format!(
+                            "<task-result id=\"{sub_id}\" status=\"completed\">ok</task-result>"
+                        ),
+                        true,
+                        json!({"jobs": [{"jobId": sub_id, "type": "task", "durationMs": 42}]}),
+                    );
+                    known_ids.push(nid);
+                }
+            }
+            5 => {
+                // WaitResult settling a subagent.
+                if let Some(sub_id) = open_subs
+                    .get((next_u64() as usize) % open_subs.len().max(1))
+                    .cloned()
+                {
+                    let call_id = format!("wait_call_{step}");
+                    let aid = session.assistant(
+                        vec![call(&call_id, "wait", Some("Wait"), json!({}))],
+                        "toolUse",
+                    );
+                    known_ids.push(aid);
+                    let rid = session.result(
+                        &call_id,
+                        "wait",
+                        false,
+                        json!({"jobs": [{"id": sub_id, "type": "task", "status": "completed", "durationMs": 77}]}),
+                    );
+                    known_ids.push(rid);
+                }
+            }
+            6 => {
+                // SessionExit (exercises SessionExit + later User turn replay!).
+                let eid = session.push(json!({"type": "custom", "customType": "session_exit"}));
+                known_ids.push(eid);
+            }
+            7 => {
+                // `/clear` reset boundary occasionally.
+                if next_u64() % 4 == 0 {
+                    let cid = session.push(json!({"type": "reset_boundary"}));
+                    known_ids.push(cid);
+                } else {
+                    let aid = session.assistant(vec![text(&format!("reply {step}"))], "stop");
+                    known_ids.push(aid);
+                }
+            }
+            _ => {
+                // Synchronous subagent spawn + reply.
+                let call_id = format!("sync_task_{step}");
+                let aid = session.assistant(
+                    vec![call(&call_id, "task", Some("Sync"), json!({}))],
+                    "toolUse",
+                );
+                known_ids.push(aid);
+                let rid = session.result(
+                    &call_id,
+                    "task",
+                    false,
+                    json!({
+                        "progress": [{"id": format!("sync_{step}"), "agent": "worker", "status": "completed"}],
+                        "results": [{"id": format!("sync_{step}"), "exitCode": 0, "durationMs": 12}]
+                    }),
+                );
+                known_ids.push(rid);
+            }
+        }
+
+        // Compare cached SessionIndex vs brand-new uncached SessionIndex!
+        // Skip live GitHub / gitmoot subprocesses inside `view.page` and verify
+        // `ci_mentions` and `review_requests` directly instead.
+        let req = PageRequest {
+            guest: true,
+            review: Some("skip-live-gitmoot".into()),
+            brokered_prompts: prompts.clone(),
+            ..PageRequest::default()
+        };
+        let cached_snapshot = with_index(&session.path, |view| {
+            let (mut ci, ci_prompt, ci_ms) = view.ci_mentions()?;
+            ci.sort_by_key(|m| m.key.id());
+            let reviews = view.review_requests()?;
+            let subs = view.current_subagents()?;
+            let marks = view.marked_user_turns(&req.brokered_prompts)?;
+            let page = view.page(&req, 20, &req.brokered_prompts)?;
+            Ok((ci, ci_prompt, ci_ms, reviews, subs, marks, page))
+        })
+        .unwrap();
+        let fresh_snapshot = with_fresh_index(&session.path, |view| {
+            let (mut ci, ci_prompt, ci_ms) = view.ci_mentions()?;
+            ci.sort_by_key(|m| m.key.id());
+            let reviews = view.review_requests()?;
+            let subs = view.current_subagents()?;
+            let marks = view.marked_user_turns(&req.brokered_prompts)?;
+            let page = view.page(&req, 20, &req.brokered_prompts)?;
+            Ok((ci, ci_prompt, ci_ms, reviews, subs, marks, page))
+        })
+        .unwrap();
+
+        assert_eq!(
+            cached_snapshot.0, fresh_snapshot.0,
+            "step {step}: ci_mentions mismatch"
+        );
+        assert_eq!(
+            (cached_snapshot.1, cached_snapshot.2),
+            (fresh_snapshot.1, fresh_snapshot.2),
+            "step {step}: ci_mentions metadata mismatch"
+        );
+        assert_eq!(
+            cached_snapshot.3, fresh_snapshot.3,
+            "step {step}: review_requests mismatch"
+        );
+        assert_eq!(
+            cached_snapshot.4, fresh_snapshot.4,
+            "step {step}: current_subagents mismatch"
+        );
+        assert_eq!(
+            cached_snapshot.5, fresh_snapshot.5,
+            "step {step}: marked_user_turns mismatch"
+        );
+        assert_eq!(
+            cached_snapshot.6.entries, fresh_snapshot.6.entries,
+            "step {step}: page entries mismatch"
+        );
+        assert_eq!(
+            cached_snapshot.6.after, fresh_snapshot.6.after,
+            "step {step}: page after cursor mismatch"
+        );
+    }
+}
+
+#[test]
+#[ignore = "manual perf benchmark; run with --ignored --nocapture"]
+fn bench_omp_warm_and_incremental_transcript() {
+    use std::time::Instant;
+    let path = match std::env::var("HERDR_BENCH_OMP_JSONL") {
+        Ok(p) => PathBuf::from(p),
+        Err(_) => return,
+    };
+    let req = PageRequest {
+        guest: true,
+        review: Some("skip-live-gitmoot".into()),
+        ..PageRequest::default()
+    };
+
+    let t0 = Instant::now();
+    let p_cold = with_index(&path, |view| {
+        let _ = view.ci_mentions()?;
+        let _ = view.review_requests()?;
+        let _ = view.current_subagents()?;
+        view.page(&req, 20, &[])
+    })
+    .unwrap();
+    let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let after_req = PageRequest {
+        after: Some(p_cold.after.clone()),
+        ..req.clone()
+    };
+    let t1 = Instant::now();
+    let _p_warm = with_index(&path, |view| {
+        let _ = view.ci_mentions()?;
+        let _ = view.review_requests()?;
+        let _ = view.current_subagents()?;
+        view.page(&after_req, 20, &[])
+    })
+    .unwrap();
+    let warm_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    let t2 = Instant::now();
+    let _p_fresh = with_fresh_index(&path, |view| {
+        let _ = view.ci_mentions()?;
+        let _ = view.review_requests()?;
+        let _ = view.current_subagents()?;
+        view.page(&after_req, 20, &[])
+    })
+    .unwrap();
+    let fresh_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+    eprintln!(
+        "OMP REAL JSONL ({}): fresh_uncached={fresh_ms:.2}ms cold={cold_ms:.2}ms warm_after={warm_ms:.2}ms",
+        path.display()
+    );
+}

@@ -2659,29 +2659,31 @@ fn parse_gitmoot_invocation(args: &[String]) -> Option<MentionSeed> {
     })
 }
 
+fn insert_dedup_mention(map: &mut HashMap<CheckKey, Mention>, mention: Mention) {
+    match map.get_mut(&mention.key) {
+        Some(existing) => {
+            if (mention.updated_ms, mention.position) >= (existing.updated_ms, existing.position) {
+                let prev_sha = existing.head_sha.take();
+                *existing = mention;
+                if existing.head_sha.is_none() {
+                    existing.head_sha = prev_sha;
+                }
+            } else if existing.head_sha.is_none() {
+                existing.head_sha = mention.head_sha;
+            }
+        }
+        None => {
+            map.insert(mention.key.clone(), mention);
+        }
+    }
+}
+
 /// Deduplicates raw mentions by canonical key, keeping the latest mention time
 /// and position (and preserving any `head_sha` hint).
 pub(super) fn dedup_mentions(raw: Vec<Mention>) -> Vec<Mention> {
     let mut map: HashMap<CheckKey, Mention> = HashMap::new();
     for mention in raw {
-        match map.get_mut(&mention.key) {
-            Some(existing) => {
-                if (mention.updated_ms, mention.position)
-                    >= (existing.updated_ms, existing.position)
-                {
-                    let prev_sha = existing.head_sha.take();
-                    *existing = mention;
-                    if existing.head_sha.is_none() {
-                        existing.head_sha = prev_sha;
-                    }
-                } else if existing.head_sha.is_none() {
-                    existing.head_sha = mention.head_sha;
-                }
-            }
-            None => {
-                map.insert(mention.key.clone(), mention);
-            }
-        }
+        insert_dedup_mention(&mut map, mention);
     }
     map.into_values().collect()
 }
@@ -2723,78 +2725,169 @@ impl View<'_> {
         Ok(poller.select_and_build(mentions, newest_prompt, newest_record_ms))
     }
 
-    fn ci_mentions(&self) -> Result<(Vec<Mention>, Option<usize>, u64), TranscriptError> {
-        let mut raw = Vec::new();
-        let mut newest_prompt = None;
-        let mut max_mention_ms = 0u64;
-
-        for (position, &record) in self.branch.iter().enumerate() {
-            let meta = self.index.record(record);
-            if meta.kind == Kind::User {
-                newest_prompt = Some(position);
-                continue;
-            }
-            if !meta.has_ci_hint {
-                continue;
-            }
-            match meta.kind {
-                Kind::Assistant => {
-                    let Some(line) = self.parse::<AssistantLine>(record)? else {
+    fn extract_record_ci_mentions(
+        &self,
+        record: u32,
+    ) -> Result<super::index::RecordCiMentions, TranscriptError> {
+        let meta = self.index.record(record);
+        match meta.kind {
+            Kind::Assistant => {
+                let Some(line) = self.parse::<AssistantLine>(record)? else {
+                    return Ok(super::index::RecordCiMentions {
+                        ts_ms: 0,
+                        seeds: Vec::new(),
+                    });
+                };
+                let ts_ms = normalize::ts_ms(line.message.timestamp, line.timestamp.as_deref());
+                let mut seeds = Vec::new();
+                for part in &line.message.content {
+                    if part.kind != "toolCall" {
                         continue;
-                    };
-                    let ts_ms = normalize::ts_ms(line.message.timestamp, line.timestamp.as_deref());
-                    for part in &line.message.content {
-                        if part.kind != "toolCall" {
-                            continue;
-                        }
-                        if !part.name.as_deref().is_some_and(is_shell_tool) {
-                            continue;
-                        }
-                        let Some(command) = part.arguments.as_ref().and_then(|args| {
-                            args.get("command")
-                                .or_else(|| args.get("CommandLine"))
-                                .and_then(serde_json::Value::as_str)
-                        }) else {
-                            continue;
-                        };
-                        for seed in extract_from_command(command) {
-                            max_mention_ms = max_mention_ms.max(ts_ms);
-                            raw.push(Mention {
-                                key: seed.key,
-                                head_sha: seed.head_sha,
-                                updated_ms: ts_ms,
-                                position,
-                            });
-                        }
                     }
-                }
-                Kind::ToolResult | Kind::ReviewResult => {
-                    let Some(line) = self.parse::<ResultLine>(record)? else {
+                    if !part.name.as_deref().is_some_and(is_shell_tool) {
+                        continue;
+                    }
+                    let Some(command) = part.arguments.as_ref().and_then(|args| {
+                        args.get("command")
+                            .or_else(|| args.get("CommandLine"))
+                            .and_then(serde_json::Value::as_str)
+                    }) else {
                         continue;
                     };
-                    let ts_ms = normalize::ts_ms(line.message.timestamp, line.timestamp.as_deref());
-                    let text = normalize::content_text(&line.message.content);
-                    for seed in extract_from_output(&text) {
-                        max_mention_ms = max_mention_ms.max(ts_ms);
-                        raw.push(Mention {
+                    seeds.extend(extract_from_command(command));
+                }
+                Ok(super::index::RecordCiMentions { ts_ms, seeds })
+            }
+            Kind::ToolResult | Kind::ReviewResult => {
+                let Some(line) = self.parse::<ResultLine>(record)? else {
+                    return Ok(super::index::RecordCiMentions {
+                        ts_ms: 0,
+                        seeds: Vec::new(),
+                    });
+                };
+                let ts_ms = normalize::ts_ms(line.message.timestamp, line.timestamp.as_deref());
+                let text = normalize::content_text(&line.message.content);
+                Ok(super::index::RecordCiMentions {
+                    ts_ms,
+                    seeds: extract_from_output(&text),
+                })
+            }
+            _ => Ok(super::index::RecordCiMentions {
+                ts_ms: 0,
+                seeds: Vec::new(),
+            }),
+        }
+    }
+
+    pub(super) fn ci_mentions(
+        &self,
+    ) -> Result<(Vec<Mention>, Option<usize>, u64), TranscriptError> {
+        let (need_reset, start) = {
+            let cache = self.index.ci_cache.borrow();
+            if cache.prefix.matches(self.branch) {
+                let start = cache.prefix.scanned_len;
+                if start == self.branch.len()
+                    && (cache.deduped.is_empty() || cache.latest_branch_ts.is_some())
+                {
+                    if cache.deduped.is_empty() {
+                        return Ok((Vec::new(), cache.newest_prompt, 0));
+                    }
+                    let newest_record_ms = cache
+                        .max_mention_ms
+                        .max(cache.latest_branch_ts.unwrap_or(0));
+                    return Ok((
+                        cache.deduped.values().cloned().collect(),
+                        cache.newest_prompt,
+                        newest_record_ms,
+                    ));
+                }
+                (false, start)
+            } else {
+                (true, 0)
+            }
+        };
+
+        // Populate immutable per-record extracted CI seeds for any unseen
+        // records in the delta slice with no RefCell borrow held across I/O.
+        let mut missing = Vec::new();
+        {
+            let cache = self.index.ci_cache.borrow();
+            for &record in &self.branch[start..] {
+                let meta = self.index.record(record);
+                if meta.kind != Kind::User
+                    && meta.has_ci_hint
+                    && !cache.by_record.contains_key(&record)
+                {
+                    missing.push(record);
+                }
+            }
+        }
+        for record in missing {
+            let extracted = self.extract_record_ci_mentions(record)?;
+            self.index
+                .ci_cache
+                .borrow_mut()
+                .by_record
+                .insert(record, extracted);
+        }
+
+        // Fold the delta into the branch accumulator.
+        let (is_empty, existing_ts) = {
+            let mut cache = self.index.ci_cache.borrow_mut();
+            if need_reset {
+                cache.prefix = super::index::BranchPrefix::default();
+                cache.newest_prompt = None;
+                cache.max_mention_ms = 0;
+                cache.deduped.clear();
+                cache.latest_branch_ts = None;
+            }
+            for (offset, &record) in self.branch[start..].iter().enumerate() {
+                let position = start + offset;
+                let meta = self.index.record(record);
+                if meta.kind == Kind::User {
+                    cache.newest_prompt = Some(position);
+                    continue;
+                }
+                if !meta.has_ci_hint {
+                    continue;
+                }
+                let Some(rec) = cache.by_record.get(&record).cloned() else {
+                    continue;
+                };
+                for seed in rec.seeds {
+                    cache.max_mention_ms = cache.max_mention_ms.max(rec.ts_ms);
+                    insert_dedup_mention(
+                        &mut cache.deduped,
+                        Mention {
                             key: seed.key,
                             head_sha: seed.head_sha,
-                            updated_ms: ts_ms,
+                            updated_ms: rec.ts_ms,
                             position,
-                        });
-                    }
+                        },
+                    );
                 }
-                _ => {}
             }
-        }
+            cache.prefix = super::index::BranchPrefix::of(self.branch);
+            if cache.deduped.is_empty() {
+                cache.latest_branch_ts = None;
+                return Ok((Vec::new(), cache.newest_prompt, 0));
+            }
+            (false, cache.latest_branch_ts)
+        };
+        let _ = is_empty;
 
-        if raw.is_empty() {
-            return Ok((Vec::new(), newest_prompt, 0));
+        // Conversation newest record timestamp (record clock, not wall clock):
+        // scan only newly appended records when extending an already-timestamped branch.
+        let scan_slice = if need_reset || existing_ts.is_none() {
+            self.branch
+        } else {
+            &self.branch[start..]
+        };
+        let mut newest_ts = existing_ts.unwrap_or(0);
+        if need_reset || existing_ts.is_none() {
+            newest_ts = 0;
         }
-
-        // Conversation newest record timestamp (record clock, not wall clock).
-        let mut newest_record_ms = max_mention_ms;
-        for &record in self.branch.iter().rev() {
+        for &record in scan_slice.iter().rev() {
             let ts = self.parse::<CiStampLine>(record)?.map(|line| {
                 normalize::ts_ms(
                     line.message.and_then(|message| message.timestamp),
@@ -2802,12 +2895,19 @@ impl View<'_> {
                 )
             });
             if let Some(ms) = ts.filter(|&ms| ms > 0) {
-                newest_record_ms = newest_record_ms.max(ms);
+                newest_ts = ms;
                 break;
             }
         }
 
-        Ok((dedup_mentions(raw), newest_prompt, newest_record_ms))
+        let mut cache = self.index.ci_cache.borrow_mut();
+        cache.latest_branch_ts = Some(newest_ts);
+        let newest_record_ms = cache.max_mention_ms.max(newest_ts);
+        Ok((
+            cache.deduped.values().cloned().collect(),
+            cache.newest_prompt,
+            newest_record_ms,
+        ))
     }
 }
 
