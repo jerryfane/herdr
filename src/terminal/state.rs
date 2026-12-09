@@ -371,6 +371,10 @@ pub struct TerminalState {
     /// the author of composer text. Durable because the fact is only observable
     /// at the moment the watch is discarded.
     pub(crate) prompt_claim_retired: bool,
+    /// When we last sent `0` (Skip) to auto-dismiss an `agy` proactive feedback
+    /// survey on this terminal, preventing back-to-back prompts from sending a
+    /// duplicate `0` into the restored composer.
+    pub(crate) last_agy_survey_dismiss_at: Option<std::time::Instant>,
     /// Attempt id of the just-completed `AgentPrompt` whose draft was observed
     /// and submitted before its turn retired the watch. Allows a post-completion
     /// poll of a stably empty composer to still recognize the clear without
@@ -505,6 +509,7 @@ impl TerminalState {
             prompt_submit_abandoned: None,
             displaced_submit_unknown: false,
             prompt_claim_retired: false,
+            last_agy_survey_dismiss_at: None,
             last_confirmed_submit_attempt_id: None,
             last_agent_state_change_seq: None,
             agent_status_since_unix_ms: None,

@@ -808,6 +808,9 @@ pub(crate) fn composer_visual_observation(
             content_seq,
         };
     };
+    if agent == Agent::Antigravity && composer.region == "prompt_box_body" {
+        return agy_composer_visual_observation(screen, cursor, frame_stable, content_seq);
+    }
     let Some((region_text, start_row, end_row)) =
         composer_region_with_rows(screen, &composer.region)
     else {
@@ -839,6 +842,212 @@ pub(crate) fn composer_visual_observation(
         style: Style::Unavailable,
         frame_stable,
         content_seq,
+    }
+}
+
+fn agy_composer_visual_observation(
+    screen: &str,
+    cursor: Option<crate::pane::TerminalCursorState>,
+    frame_stable: bool,
+    content_seq: u64,
+) -> crate::terminal::ComposerVisualObservation {
+    use crate::terminal::{
+        ComposerCursorObservation as Cursor, ComposerRegionObservation as Region,
+        ComposerStyleObservation as Style, ComposerVisualObservation,
+    };
+
+    let Some((start_row, end_row, prompt_glyph_byte)) = agy_composer_rows(screen) else {
+        return ComposerVisualObservation {
+            region: Region::Missing,
+            cursor: Cursor::Unavailable,
+            style: Style::Unavailable,
+            frame_stable,
+            content_seq,
+        };
+    };
+
+    let has_text = screen
+        .lines()
+        .enumerate()
+        .take(end_row)
+        .skip(start_row)
+        .any(|(row, line)| {
+            line.char_indices().any(|(byte_idx, ch)| {
+                !(ch.is_whitespace() || (row == start_row && byte_idx == prompt_glyph_byte))
+            })
+        });
+
+    ComposerVisualObservation {
+        region: if has_text {
+            Region::Text
+        } else {
+            Region::Empty
+        },
+        cursor: if has_text {
+            agy_composer_cursor_observation(screen, start_row, end_row, prompt_glyph_byte, cursor)
+        } else {
+            Cursor::Unavailable
+        },
+        style: Style::Unavailable,
+        frame_stable,
+        content_seq,
+    }
+}
+
+fn agy_composer_rows(screen: &str) -> Option<(usize, usize, usize)> {
+    if crate::api::answer::agy::screen_has_proactive_feedback_survey(screen)
+        || agy_screen_has_modal_dialog(screen)
+    {
+        return None;
+    }
+
+    let lines: Vec<&str> = screen.lines().collect();
+    let rules: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, line)| is_horizontal_rule(line).then_some(idx))
+        .collect();
+    if rules.len() < 2 {
+        return None;
+    }
+
+    let last_rule = *rules.last().unwrap();
+    let tail_non_empty: Vec<&str> = lines[last_rule + 1..]
+        .iter()
+        .copied()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+
+    let tail_is_footer = tail_non_empty.len() <= 4;
+    let tail_is_dropdown =
+        tail_non_empty.len() <= 20 && agy_tail_has_completion_dropdown(&tail_non_empty);
+    if !tail_is_footer && !tail_is_dropdown {
+        return None;
+    }
+
+    // Prefer the bottom-most horizontal-rule pair first. This naturally ignores
+    // any 3rd horizontal rule ABOVE the composer (such as a `· N task(s)` panel
+    // or a markdown divider in transcript output).
+    let bottom_top = rules[rules.len() - 2];
+    let bottom_end = rules[rules.len() - 1];
+    if let Some(prompt_glyph_byte) = agy_composer_box_prompt_byte(&lines, bottom_top, bottom_end) {
+        return Some((bottom_top + 1, bottom_end, prompt_glyph_byte));
+    }
+
+    // When agy renders its active-items tray between horizontal rules directly
+    // below the composer (`───\n> ...\n───\n  ● [...] running\n───\n? for shortcuts`),
+    // the bottom-most pair is the short non-composer tray and the composer is the
+    // adjacent pair immediately above it.
+    if rules.len() >= 3 && tail_is_footer {
+        let tray_rows = bottom_end.saturating_sub(bottom_top + 1);
+        if (1..=8).contains(&tray_rows) {
+            let above_top = rules[rules.len() - 3];
+            let above_end = bottom_top;
+            if let Some(prompt_glyph_byte) =
+                agy_composer_box_prompt_byte(&lines, above_top, above_end)
+            {
+                return Some((above_top + 1, above_end, prompt_glyph_byte));
+            }
+        }
+    }
+
+    None
+}
+
+fn agy_composer_box_prompt_byte(
+    lines: &[&str],
+    top_rule: usize,
+    bottom_rule: usize,
+) -> Option<usize> {
+    if top_rule + 1 >= bottom_rule {
+        return None;
+    }
+    agy_composer_prompt_glyph_byte(lines[top_rule + 1])
+}
+
+fn agy_composer_prompt_glyph_byte(line: &str) -> Option<usize> {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 2 {
+        return None;
+    }
+    let rest = &line[leading_spaces..];
+    let after_glyph = rest.strip_prefix('>')?;
+    if after_glyph.is_empty() || after_glyph.starts_with(' ') || after_glyph.starts_with('\u{a0}') {
+        Some(leading_spaces)
+    } else {
+        None
+    }
+}
+
+fn agy_tail_has_completion_dropdown(tail_non_empty: &[&str]) -> bool {
+    tail_non_empty.iter().rev().take(3).any(|line| {
+        let lower = line.to_lowercase();
+        (lower.contains("navigate")
+            && lower.contains("enter select")
+            && lower.contains("tab complete"))
+            || lower.contains("fetching matches for")
+            || lower.trim() == "esc cancel"
+    })
+}
+
+fn agy_screen_has_modal_dialog(screen: &str) -> bool {
+    let bottom2 = bottom_non_empty_lines(screen, 2).to_lowercase();
+    if bottom2.contains("navigate")
+        && (bottom2.contains("tab amend") || bottom2.contains("esc skip"))
+    {
+        return true;
+    }
+    let bottom8 = bottom_non_empty_lines(screen, 8);
+    let bottom8_lower = bottom8.to_lowercase();
+    if bottom8_lower.contains("do you trust the contents of this project?")
+        && bottom8_lower.contains("enter confirm")
+    {
+        return true;
+    }
+    crate::api::answer::agy::screen_has_write_in_prompt(bottom8)
+}
+
+fn agy_composer_cursor_observation(
+    content: &str,
+    start_row: usize,
+    end_row: usize,
+    prompt_glyph_byte: usize,
+    cursor: Option<crate::pane::TerminalCursorState>,
+) -> crate::terminal::ComposerCursorObservation {
+    use crate::terminal::ComposerCursorObservation as Cursor;
+
+    let Some(cursor) = cursor.filter(|cursor| cursor.visible) else {
+        return Cursor::Unavailable;
+    };
+    let cursor_row = usize::from(cursor.y);
+    if cursor_row < start_row || cursor_row >= end_row {
+        return Cursor::Conflict;
+    }
+    let mut left = false;
+    let mut right = false;
+    let mut at = false;
+    for (row, line) in content.lines().enumerate().take(end_row).skip(start_row) {
+        let mut col = 0usize;
+        for (byte_idx, ch) in line.char_indices() {
+            let width = ch.width().unwrap_or(0);
+            if !(ch.is_whitespace() || (row == start_row && byte_idx == prompt_glyph_byte)) {
+                if row < cursor_row || (row == cursor_row && col < usize::from(cursor.x)) {
+                    left = true;
+                } else if row == cursor_row && col == usize::from(cursor.x) {
+                    at = true;
+                } else {
+                    right = true;
+                }
+            }
+            col = col.saturating_add(width);
+        }
+    }
+    if left {
+        Cursor::Draft
+    } else if right && !at {
+        Cursor::Suggestion
+    } else {
+        Cursor::Conflict
     }
 }
 
