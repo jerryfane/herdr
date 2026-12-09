@@ -956,11 +956,11 @@ impl App {
                     // parting handoff while an internal Ask lease is active,
                     // remember that parting geometry so releasing the Ask lease
                     // restores it instead of an older pre-Ask size.
-                    if !self
+                    if self
                         .state
                         .pty_width_leases
                         .get(&terminal_id)
-                        .is_some_and(|viewers| !viewers.is_empty())
+                        .is_none_or(std::collections::HashMap::is_empty)
                     {
                         if let Some(ask) = self.state.pty_ask_leases.get_mut(&terminal_id) {
                             ask.restore_size = (params.rows.max(2), params.cols.max(4));
