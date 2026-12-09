@@ -1320,6 +1320,7 @@ impl AppState {
     ///
     /// O(leases-on-this-terminal) and only called off the render path (the set
     /// handler, `pane.stream` close, and the sweep tick), never per-render.
+    #[cfg(test)]
     pub fn effective_pty_size(
         &self,
         terminal_id: &crate::terminal::TerminalId,
