@@ -9,6 +9,7 @@
 pub(crate) mod agy;
 pub(crate) mod ask_form;
 mod ci_checks;
+mod file_identity;
 mod gitmoot_reviews;
 mod history;
 mod index;

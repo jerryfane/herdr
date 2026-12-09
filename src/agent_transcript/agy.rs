@@ -7,7 +7,7 @@
 //! process file descriptors (falling back to `--conversation` / `--resume`
 //! arguments or a reported session id).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
@@ -1125,36 +1125,65 @@ fn step_row_fingerprint(
     }
 }
 
+/// Immutable cached decoded step + pre-extracted CI seeds shared across
+/// `CachedConversation` snapshots via `Arc` so unchanged rows on an incremental
+/// reload clone only an `Arc` pointer (zero payload or CI-seed deep clones).
+struct CachedDecodedStep {
+    step: DecodedStep,
+    output_ci_seeds: Vec<super::ci_checks::MentionSeed>,
+    command_ci_seeds: Vec<super::ci_checks::MentionSeed>,
+}
+
+impl CachedDecodedStep {
+    fn has_ci_seeds(&self) -> bool {
+        !self.output_ci_seeds.is_empty() || !self.command_ci_seeds.is_empty()
+    }
+
+    #[cfg(test)]
+    fn wrap_steps(steps: &[DecodedStep]) -> Vec<Arc<Self>> {
+        steps
+            .iter()
+            .cloned()
+            .map(|step| {
+                Arc::new(Self {
+                    step,
+                    output_ci_seeds: Vec::new(),
+                    command_ci_seeds: Vec::new(),
+                })
+            })
+            .collect()
+    }
+}
+
+impl std::ops::Deref for CachedDecodedStep {
+    type Target = DecodedStep;
+
+    fn deref(&self) -> &Self::Target {
+        &self.step
+    }
+}
+
 struct CachedConversation {
     session_id: String,
     model: Option<TranscriptModel>,
-    /// Decoded `step_format = 0` steps with valid `u32` idx, sorted by `idx`.
-    steps: Vec<DecodedStep>,
+    /// Shared immutable `step_format = 0` steps with valid `u32` idx, sorted by `idx`.
+    steps: Vec<Arc<CachedDecodedStep>>,
     /// Exact row fingerprints parallel to `steps` (same length and `idx` order).
     fingerprints: Vec<StepRowFingerprint>,
-    /// Pre-extracted CI seeds per step idx: `(output_seeds, command_seeds)`.
-    ci_seeds_by_idx: BTreeMap<
-        u32,
-        (
-            Vec<super::ci_checks::MentionSeed>,
-            Vec<super::ci_checks::MentionSeed>,
-        ),
-    >,
+    /// Ascending positions in `steps` that have non-empty CI seeds.
+    ci_step_positions: Vec<usize>,
 }
 
 impl CachedConversation {
     fn collect_ci_mentions(&self) -> (Vec<super::ci_checks::Mention>, Option<usize>, u64) {
-        if self.ci_seeds_by_idx.is_empty() {
+        if self.ci_step_positions.is_empty() {
             return (Vec::new(), None, 0);
         }
         let mut mentions = Vec::new();
-        for (&idx, (output_seeds, _)) in &self.ci_seeds_by_idx {
-            let Ok(pos) = self.steps.binary_search_by_key(&idx, |s| s.idx) else {
-                continue;
-            };
-            let step = &self.steps[pos];
-            let ts_ms = step.completed_ms.unwrap_or(step.created_ms);
-            for seed in output_seeds {
+        for &pos in &self.ci_step_positions {
+            let cached = &self.steps[pos];
+            let ts_ms = cached.completed_ms.unwrap_or(cached.created_ms);
+            for seed in &cached.output_ci_seeds {
                 mentions.push(super::ci_checks::Mention {
                     key: seed.key.clone(),
                     head_sha: seed.head_sha.clone(),
@@ -1163,13 +1192,10 @@ impl CachedConversation {
                 });
             }
         }
-        for (&idx, (_, cmd_seeds)) in &self.ci_seeds_by_idx {
-            let Ok(pos) = self.steps.binary_search_by_key(&idx, |s| s.idx) else {
-                continue;
-            };
-            let step = &self.steps[pos];
-            let ts_ms = step.completed_ms.unwrap_or(step.created_ms);
-            for seed in cmd_seeds {
+        for &pos in &self.ci_step_positions {
+            let cached = &self.steps[pos];
+            let ts_ms = cached.completed_ms.unwrap_or(cached.created_ms);
+            for seed in &cached.command_ci_seeds {
                 mentions.push(super::ci_checks::Mention {
                     key: seed.key.clone(),
                     head_sha: seed.head_sha.clone(),
@@ -1178,7 +1204,7 @@ impl CachedConversation {
                 });
             }
         }
-        let newest_prompt = self.steps.iter().rposition(DecodedStep::is_user);
+        let newest_prompt = self.steps.iter().rposition(|s| s.is_user());
         let newest_record_ms = self
             .steps
             .iter()
@@ -1186,20 +1212,6 @@ impl CachedConversation {
             .max()
             .unwrap_or(0);
         (mentions, newest_prompt, newest_record_ms)
-    }
-
-    fn record_step_ci(
-        &mut self,
-        idx: u32,
-        output_seeds: Vec<super::ci_checks::MentionSeed>,
-        step: &DecodedStep,
-    ) {
-        let cmd_seeds = extract_step_command_ci_seeds(step);
-        if output_seeds.is_empty() && cmd_seeds.is_empty() {
-            self.ci_seeds_by_idx.remove(&idx);
-        } else {
-            self.ci_seeds_by_idx.insert(idx, (output_seeds, cmd_seeds));
-        }
     }
 }
 
@@ -1328,7 +1340,7 @@ fn load_conversation_from_conn(
         model,
         steps: Vec::with_capacity(initial_cap),
         fingerprints: Vec::with_capacity(initial_cap),
-        ci_seeds_by_idx: BTreeMap::new(),
+        ci_step_positions: Vec::new(),
     };
 
     let mut prev_cursor = 0usize;
@@ -1372,17 +1384,19 @@ fn load_conversation_from_conn(
                 prev_cursor += 1;
             }
             if prev_cursor < old.fingerprints.len() && old.fingerprints[prev_cursor] == fp {
-                conv.steps.push(old.steps[prev_cursor].clone());
-                conv.fingerprints.push(fp);
-                if let Some(seeds) = old.ci_seeds_by_idx.get(&idx) {
-                    conv.ci_seeds_by_idx.insert(idx, seeds.clone());
+                let shared = Arc::clone(&old.steps[prev_cursor]);
+                let pos = conv.steps.len();
+                if shared.has_ci_seeds() {
+                    conv.ci_step_positions.push(pos);
                 }
+                conv.steps.push(shared);
+                conv.fingerprints.push(fp);
                 prev_cursor += 1;
                 continue;
             }
         }
 
-        let (step, output_seeds) = decode_step_row_with_ci(
+        let (step, output_ci_seeds) = decode_step_row_with_ci(
             idx,
             step_type,
             status,
@@ -1390,8 +1404,17 @@ fn load_conversation_from_conn(
             error_details,
             step_payload,
         );
-        conv.record_step_ci(idx, output_seeds, &step);
-        conv.steps.push(step);
+        let command_ci_seeds = extract_step_command_ci_seeds(&step);
+        let cached = Arc::new(CachedDecodedStep {
+            step,
+            output_ci_seeds,
+            command_ci_seeds,
+        });
+        let pos = conv.steps.len();
+        if cached.has_ci_seeds() {
+            conv.ci_step_positions.push(pos);
+        }
+        conv.steps.push(cached);
         conv.fingerprints.push(fp);
     }
 
@@ -1529,13 +1552,14 @@ fn page_steps(
     request: &PageRequest,
     limit: usize,
 ) -> Result<Page, TranscriptError> {
-    page_steps_with_db(session_id, steps, request, limit, None, None, None, false)
+    let shared = CachedDecodedStep::wrap_steps(steps);
+    page_steps_with_db(session_id, &shared, request, limit, None, None, None, false)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn page_steps_with_db(
     session_id: &str,
-    steps: &[DecodedStep],
+    steps: &[Arc<CachedDecodedStep>],
     request: &PageRequest,
     limit: usize,
     db_path: Option<&Path>,
@@ -1988,7 +2012,7 @@ fn extract_step_command_ci_seeds(step: &DecodedStep) -> Vec<super::ci_checks::Me
 }
 
 fn collect_agy_ci_mentions(
-    steps: &[DecodedStep],
+    steps: &[Arc<CachedDecodedStep>],
     output_mentions: &[super::ci_checks::Mention],
 ) -> (Vec<super::ci_checks::Mention>, Option<usize>, u64) {
     let mut mentions = output_mentions.to_vec();
@@ -2001,7 +2025,7 @@ fn collect_agy_ci_mentions(
             newest_prompt = Some(pos);
             continue;
         }
-        for seed in extract_step_command_ci_seeds(step) {
+        for seed in extract_step_command_ci_seeds(&step.step) {
             mentions.push(super::ci_checks::Mention {
                 key: seed.key,
                 head_sha: seed.head_sha,
@@ -2014,7 +2038,7 @@ fn collect_agy_ci_mentions(
 }
 
 /// The steps as origin updates walk them.
-struct HeldSteps<'a>(&'a [DecodedStep]);
+struct HeldSteps<'a>(&'a [Arc<CachedDecodedStep>]);
 
 impl HeldUsers for HeldSteps<'_> {
     fn position(&self, number: u32) -> usize {
@@ -2039,7 +2063,7 @@ impl HeldUsers for HeldSteps<'_> {
 }
 
 fn held_floor(
-    steps: &[DecodedStep],
+    steps: &[Arc<CachedDecodedStep>],
     held_from: Option<&str>,
     session_id: &str,
     floor: Option<u32>,
@@ -2062,7 +2086,7 @@ fn held_floor(
     floor.map(|f| f.min(held))
 }
 
-fn page_start(steps: &[DecodedStep], end: usize, limit: usize) -> usize {
+fn page_start(steps: &[Arc<CachedDecodedStep>], end: usize, limit: usize) -> usize {
     let mut turns = 0;
     let mut cost = 0;
     let mut last_turn_start = None;
@@ -2086,7 +2110,7 @@ fn page_start(steps: &[DecodedStep], end: usize, limit: usize) -> usize {
     0
 }
 
-fn budget_end(steps: &[DecodedStep], start: usize) -> usize {
+fn budget_end(steps: &[Arc<CachedDecodedStep>], start: usize) -> usize {
     let mut cost = 0;
     for (offset, step) in steps[start..].iter().enumerate() {
         if step.is_rendered() {
@@ -2099,7 +2123,10 @@ fn budget_end(steps: &[DecodedStep], start: usize) -> usize {
     steps.len()
 }
 
-fn marked_user_turns(steps: &[DecodedStep], prompts: &[BrokeredPrompt]) -> Vec<MarkedTurn> {
+fn marked_user_turns(
+    steps: &[Arc<CachedDecodedStep>],
+    prompts: &[BrokeredPrompt],
+) -> Vec<MarkedTurn> {
     let Some(earliest_ms) = origin::earliest_turn_ms(prompts) else {
         return Vec::new();
     };
@@ -2137,7 +2164,7 @@ fn marked_user_turns(steps: &[DecodedStep], prompts: &[BrokeredPrompt]) -> Vec<M
 }
 
 fn render_within(
-    steps: &[DecodedStep],
+    steps: &[Arc<CachedDecodedStep>],
     start: usize,
     end: usize,
     max_bytes: usize,
@@ -2168,7 +2195,7 @@ fn render_within(
     kept
 }
 
-fn turn_bounds(steps: &[DecodedStep], pos: usize) -> (usize, usize) {
+fn turn_bounds(steps: &[Arc<CachedDecodedStep>], pos: usize) -> (usize, usize) {
     let start = (0..=pos).rev().find(|&p| steps[p].is_user()).unwrap_or(0);
     let end = ((pos + 1)..steps.len())
         .find(|&p| steps[p].is_user())
@@ -2176,19 +2203,23 @@ fn turn_bounds(steps: &[DecodedStep], pos: usize) -> (usize, usize) {
     (start, end)
 }
 
-fn turn_id_for(steps: &[DecodedStep], pos: usize) -> &str {
+fn turn_id_for(steps: &[Arc<CachedDecodedStep>], pos: usize) -> &str {
     (0..=pos)
         .rev()
         .find(|&p| steps[p].is_user())
         .map_or(steps[pos].step_id.as_str(), |p| steps[p].step_id.as_str())
 }
 
-fn turn_plan_owner(steps: &[DecodedStep], turn_start: usize, turn_end: usize) -> Option<usize> {
+fn turn_plan_owner(
+    steps: &[Arc<CachedDecodedStep>],
+    turn_start: usize,
+    turn_end: usize,
+) -> Option<usize> {
     (turn_start..turn_end).find(|&p| steps[p].plan_items().is_some())
 }
 
 fn build_turn_plan(
-    steps: &[DecodedStep],
+    steps: &[Arc<CachedDecodedStep>],
     turn_start: usize,
     turn_end: usize,
 ) -> Option<TranscriptEntry> {
@@ -2211,7 +2242,7 @@ fn build_turn_plan(
 /// - nothing after it in the same turn is still running, and
 /// - if the planner explicitly requested tool calls (`has_tool_calls`), those
 ///   tool steps have already landed (and none are still running).
-fn is_reply_final(steps: &[DecodedStep], pos: usize) -> bool {
+fn is_reply_final(steps: &[Arc<CachedDecodedStep>], pos: usize) -> bool {
     let step = &steps[pos];
     let StepPayload::Planner {
         reply,
@@ -2242,7 +2273,7 @@ fn is_reply_final(steps: &[DecodedStep], pos: usize) -> bool {
     true
 }
 
-fn turn_completed_ms(steps: &[DecodedStep], pos: usize) -> u64 {
+fn turn_completed_ms(steps: &[Arc<CachedDecodedStep>], pos: usize) -> u64 {
     let (_, turn_end) = turn_bounds(steps, pos);
     steps[pos..turn_end]
         .iter()
@@ -2251,7 +2282,7 @@ fn turn_completed_ms(steps: &[DecodedStep], pos: usize) -> u64 {
         .unwrap_or(steps[pos].created_ms)
 }
 
-fn turn_end_status(steps: &[DecodedStep], pos: usize) -> TranscriptTurnStatus {
+fn turn_end_status(steps: &[Arc<CachedDecodedStep>], pos: usize) -> TranscriptTurnStatus {
     let (_, turn_end) = turn_bounds(steps, pos);
     let last_status = steps[pos..turn_end]
         .iter()
@@ -2275,7 +2306,7 @@ fn turn_end_status(steps: &[DecodedStep], pos: usize) -> TranscriptTurnStatus {
 /// `reply_pos`: the last trailing tool step (if any) in the turn, otherwise
 /// `reply_pos` itself. `TurnEnd` is attached here so it always appears after
 /// any trailing tool steps.
-fn turn_close_pos_for_reply(steps: &[DecodedStep], reply_pos: usize) -> Option<usize> {
+fn turn_close_pos_for_reply(steps: &[Arc<CachedDecodedStep>], reply_pos: usize) -> Option<usize> {
     if !is_reply_final(steps, reply_pos) {
         return None;
     }
@@ -2287,7 +2318,7 @@ fn turn_close_pos_for_reply(steps: &[DecodedStep], reply_pos: usize) -> Option<u
 }
 
 fn last_nonblank_planner_reply(
-    steps: &[DecodedStep],
+    steps: &[Arc<CachedDecodedStep>],
     range: std::ops::Range<usize>,
 ) -> Option<usize> {
     range.rev().find(|&p| {
@@ -2300,14 +2331,14 @@ fn last_nonblank_planner_reply(
 
 /// If `pos` is the closing step of a settled turn, return the `reply_pos` that
 /// owns that turn's `{step_id}:end` entry.
-fn settled_turn_reply_for_close_pos(steps: &[DecodedStep], pos: usize) -> Option<usize> {
+fn settled_turn_reply_for_close_pos(steps: &[Arc<CachedDecodedStep>], pos: usize) -> Option<usize> {
     let (turn_start, turn_end) = turn_bounds(steps, pos);
     let reply_pos = last_nonblank_planner_reply(steps, turn_start..turn_end)?;
     (turn_close_pos_for_reply(steps, reply_pos) == Some(pos)).then_some(reply_pos)
 }
 
 fn latest_tip_reply_state(
-    steps: &[DecodedStep],
+    steps: &[Arc<CachedDecodedStep>],
     seen_end_pos: usize,
 ) -> Option<(u32, bool, Option<u32>)> {
     if seen_end_pos == 0 {
@@ -2327,7 +2358,7 @@ fn latest_tip_reply_state(
 }
 
 fn render_step(
-    steps: &[DecodedStep],
+    steps: &[Arc<CachedDecodedStep>],
     pos: usize,
     include_turn_end: bool,
     out: &mut Vec<TranscriptEntry>,
@@ -2616,7 +2647,7 @@ fn classify_agy_ask_outcome(
     }
 }
 
-fn step_ask_outcome(steps: &[DecodedStep], ask_id: &str) -> Option<AgyAskOutcome> {
+fn step_ask_outcome(steps: &[Arc<CachedDecodedStep>], ask_id: &str) -> Option<AgyAskOutcome> {
     for step in steps.iter().rev() {
         if let StepPayload::Tool {
             call_id,
@@ -2685,8 +2716,8 @@ fn strip_agy_answer_prefix(line: &str) -> Option<(usize, &str)> {
     (num >= 1).then_some((num, after))
 }
 
-fn current_pending_ask(steps: &[DecodedStep]) -> Option<PendingAsk> {
-    let last_user = steps.iter().rposition(DecodedStep::is_user).unwrap_or(0);
+fn current_pending_ask(steps: &[Arc<CachedDecodedStep>]) -> Option<PendingAsk> {
+    let last_user = steps.iter().rposition(|s| s.is_user()).unwrap_or(0);
     for step in steps[last_user..].iter().rev() {
         if !step.is_running() {
             continue;
@@ -2776,7 +2807,7 @@ fn extract_sender_ids(text: &str) -> Vec<&str> {
     out
 }
 
-fn has_spawned_subagent(steps: &[DecodedStep], target_id: &str) -> bool {
+fn has_spawned_subagent(steps: &[Arc<CachedDecodedStep>], target_id: &str) -> bool {
     steps.iter().any(|step| {
         matches!(
             &step.payload,
@@ -3106,10 +3137,10 @@ fn settle_agy_subagent(
 /// running first, newest first, capped at [`MAX_SUBAGENTS`].
 fn current_subagents(
     session_id: &str,
-    steps: &[DecodedStep],
+    steps: &[Arc<CachedDecodedStep>],
     parent_db_path: Option<&Path>,
 ) -> Option<Vec<TranscriptSubagent>> {
-    let newest_prompt = steps.iter().rposition(DecodedStep::is_user);
+    let newest_prompt = steps.iter().rposition(|s| s.is_user());
     let in_newest_turn = |pos: usize| newest_prompt.is_none_or(|prompt| pos > prompt);
 
     let mut spawns: Vec<AgySpawn> = Vec::new();
@@ -3319,8 +3350,8 @@ fn current_subagents(
     (!spawns.is_empty()).then(|| spawns.into_iter().map(|s| s.subagent).collect())
 }
 
-fn current_working(steps: &[DecodedStep]) -> Option<TranscriptWorking> {
-    let last_user = steps.iter().rposition(DecodedStep::is_user).unwrap_or(0);
+fn current_working(steps: &[Arc<CachedDecodedStep>]) -> Option<TranscriptWorking> {
+    let last_user = steps.iter().rposition(|s| s.is_user()).unwrap_or(0);
     // Prefer any active tool step (running or queued) in the current turn, even
     // if a planner reply has already been emitted; otherwise surface a
     // generating planner in the current turn, or a background command/workflow
@@ -3378,7 +3409,7 @@ fn current_working(steps: &[DecodedStep]) -> Option<TranscriptWorking> {
         })
 }
 
-fn current_plan(steps: &[DecodedStep]) -> Option<Vec<TranscriptPlanItem>> {
+fn current_plan(steps: &[Arc<CachedDecodedStep>]) -> Option<Vec<TranscriptPlanItem>> {
     for step in steps.iter().rev() {
         if let StepPayload::Tool {
             tool, args_json, ..
@@ -4548,7 +4579,8 @@ mod tests {
 
         // Even after a non-tool planner reply, the backgrounded run_command is still working,
         // and raw CommandLine args stay out of shared intent (kept in owner-only detail).
-        let working = current_working(&steps).expect("background run_command still working");
+        let working = current_working(&CachedDecodedStep::wrap_steps(&steps))
+            .expect("background run_command still working");
         assert_eq!(working.tool, "run_command");
         assert_eq!(working.intent, "Run command");
 
@@ -4580,13 +4612,14 @@ mod tests {
                 spawned_subagent_id: None,
             },
         });
-        let still = current_working(&steps).expect("earlier background command still working");
+        let still = current_working(&CachedDecodedStep::wrap_steps(&steps))
+            .expect("earlier background command still working");
         assert_eq!(still.tool, "run_command");
         assert_eq!(still.intent, "Run command");
 
         // Once the command settles, the waiting schedule timer alone is not reported as working.
         steps[1].status = STATUS_DONE;
-        assert!(current_working(&steps).is_none());
+        assert!(current_working(&CachedDecodedStep::wrap_steps(&steps)).is_none());
     }
 
     #[test]
@@ -5460,7 +5493,10 @@ mod tests {
         // - working is None (ask card shown instead of spinner)
         // - preceding planner reply is NOT final and no TurnEnd is emitted
         // - step_ask_outcome returns None (still waiting)
-        assert_eq!(step_ask_outcome(&steps, "g2:c-wait"), None);
+        assert_eq!(
+            step_ask_outcome(&CachedDecodedStep::wrap_steps(&steps), "g2:c-wait"),
+            None
+        );
         let p1 = page_steps("s-wait", &steps, &PageRequest::default(), 20).unwrap();
         assert!(p1.working.is_none());
         let pending = p1
@@ -7021,8 +7057,17 @@ mod tests {
         let model: TranscriptModel =
             serde_json::from_value(serde_json::json!({"provider": "google", "id": "gemini-3-pro"}))
                 .unwrap();
-        let page =
-            page_steps_with_db("s1", &steps, &request, 20, None, Some(model), None, false).unwrap();
+        let page = page_steps_with_db(
+            "s1",
+            &CachedDecodedStep::wrap_steps(&steps),
+            &request,
+            20,
+            None,
+            Some(model),
+            None,
+            false,
+        )
+        .unwrap();
         assert!(page.model.is_some());
         assert_eq!(page.origin_updates.len(), 1, "{:?}", page.origin_updates);
         assert!((limit.measure)(&page) <= limit.max_bytes);
@@ -7360,28 +7405,52 @@ mod tests {
             .execute_batch("BEGIN; SELECT COUNT(*) FROM steps;")
             .unwrap();
 
-        let try_exclusive = |path: &Path| -> bool {
-            Command::new("python3")
-                .args([
-                    "-c",
-                    "import sqlite3, sys; c=sqlite3.connect(sys.argv[1], timeout=0, isolation_level=None); c.execute('BEGIN EXCLUSIVE')",
-                ])
+        let try_exclusive = |path: &Path| -> String {
+            let py = [
+                "import sqlite3, sys",
+                "c = sqlite3.connect(sys.argv[1], timeout=0, isolation_level=None)",
+                "try:",
+                "    c.execute('BEGIN EXCLUSIVE')",
+                "    c.execute('ROLLBACK')",
+                "    print('OK')",
+                "except sqlite3.OperationalError as e:",
+                "    code = getattr(e, 'sqlite_errorcode', '')",
+                "    print(f'SQLITE_ERR:{code}:{e}')",
+            ]
+            .join("\n");
+            let out = Command::new("python3")
+                .args(["-c", &py])
                 .arg(path)
-                .status()
-                .expect("python3 must run")
-                .success()
+                .output()
+                .expect("python3 must run");
+            assert!(
+                out.status.success(),
+                "python3 probe must exit 0 (stderr={})",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
         };
+        let baseline_del = try_exclusive(&db_del);
         assert!(
-            !try_exclusive(&db_del),
-            "baseline: active read transaction must hold POSIX lock on .db"
+            baseline_del.starts_with("SQLITE_ERR:")
+                && (baseline_del.contains("database is locked") || baseline_del.contains(":5:")),
+            "baseline: active read transaction must fail external BEGIN EXCLUSIVE with SQLITE_BUSY, got {baseline_del:?}"
         );
         // Perform a warm read_page through the cache: must NOT drop reader_del's POSIX lock!
         let _ = read_page(&db_del, &req).unwrap();
+        let after_warm_del = try_exclusive(&db_del);
         assert!(
-            !try_exclusive(&db_del),
-            "agy cache check must NOT release another connection's POSIX fcntl lock on .db"
+            after_warm_del.starts_with("SQLITE_ERR:")
+                && (after_warm_del.contains("database is locked")
+                    || after_warm_del.contains(":5:")),
+            "agy cache check must NOT release another connection's POSIX fcntl lock on .db, got {after_warm_del:?}"
         );
         drop(reader_del);
+        let after_drop_del = try_exclusive(&db_del);
+        assert_eq!(
+            after_drop_del, "OK",
+            "external BEGIN EXCLUSIVE must succeed once reader_del is dropped"
+        );
 
         // 2) WAL mode: active reader holds POSIX fcntl read-mark lock on -shm.
         let db_wal = dir.join("wal-mode.db");
@@ -7420,30 +7489,123 @@ mod tests {
             .execute_batch("BEGIN; SELECT COUNT(*) FROM steps;")
             .unwrap();
 
-        let try_truncate_checkpoint = |path: &Path| -> bool {
-            Command::new("python3")
-                .args([
-                    "-c",
-                    "import sqlite3, sys; c=sqlite3.connect(sys.argv[1], timeout=0, isolation_level=None); r=c.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone(); sys.exit(0 if r[0]==0 else 1)",
-                ])
+        let try_truncate_checkpoint = |path: &Path| -> (i64, i64, i64) {
+            let py = [
+                "import sqlite3, sys",
+                "c = sqlite3.connect(sys.argv[1], timeout=0, isolation_level=None)",
+                "r = c.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()",
+                "print(f'CHECKPOINT:{r[0]}:{r[1]}:{r[2]}')",
+            ]
+            .join("\n");
+            let out = Command::new("python3")
+                .args(["-c", &py])
                 .arg(path)
-                .status()
-                .expect("python3 must run")
-                .success()
+                .output()
+                .expect("python3 must run");
+            assert!(
+                out.status.success(),
+                "python3 wal_checkpoint probe must exit 0 (stderr={})",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let parts: Vec<&str> = stdout.trim().split(':').collect();
+            assert_eq!(
+                parts.len(),
+                4,
+                "unexpected wal_checkpoint probe output: {stdout:?}"
+            );
+            assert_eq!(parts[0], "CHECKPOINT");
+            (
+                parts[1].parse().unwrap(),
+                parts[2].parse().unwrap(),
+                parts[3].parse().unwrap(),
+            )
         };
-        assert!(
-            !try_truncate_checkpoint(&db_wal),
-            "baseline: active WAL reader must block external wal_checkpoint(TRUNCATE)"
+        let baseline_wal = try_truncate_checkpoint(&db_wal);
+        assert_eq!(
+            baseline_wal.0, 1,
+            "baseline: active WAL reader must produce checkpoint_busy == 1, got {baseline_wal:?}"
         );
         let _ = read_page(&db_wal, &req).unwrap();
-        assert!(
-            !try_truncate_checkpoint(&db_wal),
-            "agy cache check must NOT release another connection's POSIX fcntl lock on -shm"
+        let after_warm_wal = try_truncate_checkpoint(&db_wal);
+        assert_eq!(
+            after_warm_wal.0, 1,
+            "agy cache check must NOT release another connection's POSIX fcntl lock on -shm, got {after_warm_wal:?}"
         );
 
         drop(reader_wal);
+        let after_drop_wal = try_truncate_checkpoint(&db_wal);
+        assert_eq!(
+            after_drop_wal.0, 0,
+            "wal_checkpoint(TRUNCATE) must succeed (checkpoint_busy == 0) after dropping reader_wal, got {after_drop_wal:?}"
+        );
         drop(writer_wal);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_warm_wal_read_does_not_block_journal_mode_delete() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-agy-wal-delete-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("wal-switch.db");
+        let make_user = |txt: &str| pb_len_delim(19, &pb_len_delim(2, txt.as_bytes()));
+        {
+            let writer = Connection::open(&db_path).unwrap();
+            writer
+                .execute_batch(
+                    "PRAGMA journal_mode=WAL;
+                     CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT);
+                     CREATE TABLE steps (
+                         idx INTEGER PRIMARY KEY,
+                         step_type INTEGER NOT NULL DEFAULT 0,
+                         status INTEGER NOT NULL DEFAULT 0,
+                         metadata BLOB,
+                         error_details BLOB,
+                         step_payload BLOB,
+                         step_format INTEGER NOT NULL DEFAULT 0
+                     );
+                     CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+                     INSERT INTO trajectory_meta (trajectory_id, cascade_id) VALUES ('t1', 'wal-switch');",
+                )
+                .unwrap();
+            writer
+                .execute(
+                    "INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (0, ?1, ?2, ?3, 0)",
+                    rusqlite::params![STEP_TYPE_USER_INPUT, STATUS_DONE, make_user("hello wal")],
+                )
+                .unwrap();
+        }
+
+        let req = PageRequest {
+            guest: true,
+            ..PageRequest::default()
+        };
+        let _ = read_page(&db_path, &req).unwrap();
+        let _ = read_page(&db_path, &req).unwrap();
+
+        // Another connection must be able to switch journal_mode=DELETE immediately
+        // with zero busy timeout (no idle WAL connection retained by the cache!).
+        let switcher = Connection::open(&db_path).unwrap();
+        switcher.busy_timeout(Duration::ZERO).unwrap();
+        let mode: Result<String, _> =
+            switcher.query_row("PRAGMA journal_mode=DELETE;", [], |row| row.get(0));
+        drop(switcher);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            mode.expect(
+                "PRAGMA journal_mode=DELETE must not fail with SQLITE_BUSY after warm WAL read"
+            )
+            .to_ascii_lowercase(),
+            "delete"
+        );
     }
 
     #[test]
@@ -7681,7 +7843,9 @@ mod tests {
             "unchanged agy DB must hit cache with 0 step decodes, got {warm_decodes}"
         );
 
-        // 3) Update step 10 to DONE and append step 11 -> incremental read must decode <= 2 steps.
+        // 3) Update step 10 to DONE and append step 11 -> incremental read must decode <= 2 steps
+        //    and share unchanged steps via Arc::ptr_eq (zero deep cloning).
+        let snap_before = load_conversation_snapshot(&db_path).unwrap();
         conn.execute(
             "UPDATE steps SET status = ?1, step_payload = ?2 WHERE idx = 10",
             rusqlite::params![STATUS_DONE, make_planner_payload("finished step 10")],
@@ -7696,9 +7860,20 @@ mod tests {
         AGY_STEP_DECODES.with(|d| d.set(0));
         let p3 = read_page(&db_path, &PageRequest::default()).unwrap();
         let incr_decodes = AGY_STEP_DECODES.with(|d| d.get());
+        let snap_after = load_conversation_snapshot(&db_path).unwrap();
         assert!(
             incr_decodes <= 2,
             "incremental agy update must decode only changed/new steps (<= 2), got {incr_decodes}"
+        );
+        for i in 0..10 {
+            assert!(
+                Arc::ptr_eq(&snap_before.steps[i], &snap_after.steps[i]),
+                "unchanged step {i} must share Arc<CachedDecodedStep> across snapshots"
+            );
+        }
+        assert!(
+            !Arc::ptr_eq(&snap_before.steps[10], &snap_after.steps[10]),
+            "updated step 10 must have a fresh Arc<CachedDecodedStep>"
         );
         assert!(p3.entries.iter().any(
             |e| matches!(e, TranscriptEntry::Reply { text, .. } if text == "finished step 10")
@@ -8081,6 +8256,10 @@ mod tests {
             let t1 = Instant::now();
             let p_cold = read_page(&path, &req).unwrap();
             let cold_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+            // Wait past the 100 ms quiet window so the warm read exercises the
+            // 0-SQLite-open pure-stat fast path.
+            std::thread::sleep(Duration::from_millis(150));
 
             let t2 = Instant::now();
             let p_warm = read_page(&path, &req).unwrap();
