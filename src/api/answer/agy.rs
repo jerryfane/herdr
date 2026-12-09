@@ -223,9 +223,12 @@ pub(crate) fn answers_match(expected: &[(usize, String)], recorded: &[(usize, St
             .all(|((e_num, e_txt), (r_num, r_txt))| e_num == r_num && e_txt.trim() == r_txt.trim())
 }
 
+fn is_write_in_prompt_trimmed(trimmed: &str) -> bool {
+    trimmed.starts_with("Your answer:")
+}
+
 fn is_write_in_prompt_line(line: &str) -> bool {
-    let trimmed = trim_right_edge(line).trim_start_matches(LEFT_EDGE).trim();
-    trimmed == "Your answer:" || trimmed.starts_with("Your answer:")
+    is_write_in_prompt_trimmed(trim_right_edge(line).trim_start_matches(LEFT_EDGE).trim())
 }
 
 fn lines_have_write_in_prompt(lines: &[&str]) -> bool {
@@ -241,59 +244,62 @@ fn is_modal_cancel_footer(trimmed: &str) -> bool {
     trimmed == "esc to cancel" || trimmed.starts_with("esc to cancel  ")
 }
 
-struct BackwardLineTokens<'a> {
-    lines: &'a [&'a str],
-    next_line: usize,
-    cur_tokens: Vec<&'a str>,
+struct BackwardLineTokens<'a, I> {
+    lines: I,
+    cur_tokens: Option<std::iter::Rev<std::str::SplitWhitespace<'a>>>,
+    peeked: Option<&'a str>,
     lines_consumed: usize,
 }
 
-impl<'a> BackwardLineTokens<'a> {
-    fn new(lines: &'a [&'a str], end: usize) -> Self {
+impl<'a, I: Iterator<Item = &'a str>> BackwardLineTokens<'a, I> {
+    fn new(lines: I) -> Self {
         Self {
             lines,
-            next_line: end,
-            cur_tokens: Vec::new(),
+            cur_tokens: None,
+            peeked: None,
             lines_consumed: 0,
         }
     }
 
-    fn ensure_loaded(&mut self) -> bool {
-        if !self.cur_tokens.is_empty() {
-            return true;
+    fn next_token(&mut self) -> Option<&'a str> {
+        if let Some(tok) = self.peeked.take() {
+            return Some(tok);
         }
-        if self.next_line == 0 {
-            return false;
+        if let Some(tok) = self.cur_tokens.as_mut().and_then(Iterator::next) {
+            return Some(tok);
         }
-        let line = self.lines[self.next_line - 1];
+        let line = self.lines.next()?;
         if line.is_empty() {
-            return false;
+            self.cur_tokens = None;
+            return None;
         }
-        self.next_line -= 1;
-        self.cur_tokens = line.split_whitespace().collect();
+        let mut iter = line.split_whitespace().rev();
+        let first = iter.next()?;
         self.lines_consumed += 1;
-        !self.cur_tokens.is_empty()
+        self.cur_tokens = Some(iter);
+        Some(first)
     }
 
     fn peek(&mut self) -> Option<&'a str> {
-        if self.ensure_loaded() {
-            self.cur_tokens.last().copied()
-        } else {
-            None
+        if self.peeked.is_none() {
+            self.peeked = self.next_token();
         }
+        self.peeked
     }
 
     fn consume_exact(&mut self, expected: &[&str]) -> bool {
-        for &want in expected.iter().rev() {
-            if !self.ensure_loaded() || self.cur_tokens.pop() != Some(want) {
-                return false;
-            }
-        }
-        true
+        expected
+            .iter()
+            .rev()
+            .all(|&want| self.next_token() == Some(want))
     }
 
-    fn at_line_start(&self) -> bool {
-        self.cur_tokens.is_empty()
+    fn at_line_start(&mut self) -> bool {
+        self.peeked.is_none()
+            && self
+                .cur_tokens
+                .as_mut()
+                .is_none_or(|iter| iter.next().is_none())
     }
 }
 
@@ -316,30 +322,24 @@ impl<'a> BackwardLineTokens<'a> {
 ///   non-empty lines with no blank lines or unrelated tokens in between, and
 ///   `How's` must start its line.
 pub(crate) fn screen_has_proactive_feedback_survey(screen: &str) -> bool {
-    let raw_lines: Vec<&str> = screen
+    let mut rev_lines = screen
         .lines()
+        .rev()
         .map(|line| trim_right_edge(line).trim_start_matches(LEFT_EDGE).trim())
-        .collect();
+        .skip_while(|line| line.is_empty())
+        .peekable();
 
-    let mut end = raw_lines.len();
-    while end > 0 && raw_lines[end - 1].is_empty() {
-        end -= 1;
-    }
-    if end == 0 {
-        return false;
-    }
-
-    if is_modal_cancel_footer(raw_lines[end - 1]) {
-        end -= 1;
-        while end > 0 && raw_lines[end - 1].is_empty() {
-            end -= 1;
+    if rev_lines
+        .peek()
+        .is_some_and(|line| is_modal_cancel_footer(line))
+    {
+        rev_lines.next();
+        while rev_lines.peek().is_some_and(|line| line.is_empty()) {
+            rev_lines.next();
         }
     }
-    if end < 2 {
-        return false;
-    }
 
-    let mut cursor = BackwardLineTokens::new(&raw_lines, end);
+    let mut cursor = BackwardLineTokens::new(rev_lines);
     if !cursor.consume_exact(PROACTIVE_FEEDBACK_CHOICE_TOKENS) {
         return false;
     }
@@ -523,8 +523,10 @@ fn classify_block(
         if row.number != expected_row_num || row.number == 0 || row.number > total_rows {
             return BlockMatch::NonMatching;
         }
+        let Some(expected_label) = expected_label_for_row(expected_labels, row.number) else {
+            return BlockMatch::NonMatching;
+        };
         let row_idx = row.number - 1;
-        let is_bottom_edge_row = offset == last_offset && block.at_bottom_edge;
         if row_idx < question.options.len() {
             if question.multi {
                 let Some(is_checked) = row.checked else {
@@ -536,27 +538,17 @@ fn classify_block(
             } else {
                 checked[row_idx] = Some(false);
             }
-            if !row_shows_label(&row.label, &expected_labels[row_idx]) {
-                if is_bottom_edge_row
-                    && row_shows_label_prefix(&row.label, &expected_labels[row_idx])
-                {
-                    used_bottom_prefix = true;
-                } else {
-                    return BlockMatch::NonMatching;
-                }
-            }
             visible_opt_rows[row_idx] = Some(row);
-        } else {
-            // Trailing Write-in row.
-            if row.checked.is_some() {
+        } else if row.checked.is_some() {
+            return BlockMatch::NonMatching;
+        }
+
+        let is_bottom_edge_row = offset == last_offset && block.at_bottom_edge;
+        if !row_shows_label(&row.label, expected_label) {
+            if is_bottom_edge_row && row_shows_label_prefix(&row.label, expected_label) {
+                used_bottom_prefix = true;
+            } else {
                 return BlockMatch::NonMatching;
-            }
-            if !row_shows_label(&row.label, AGY_WRITE_IN_LABEL) {
-                if is_bottom_edge_row && row_shows_label_prefix(&row.label, AGY_WRITE_IN_LABEL) {
-                    used_bottom_prefix = true;
-                } else {
-                    return BlockMatch::NonMatching;
-                }
             }
         }
     }
@@ -686,7 +678,7 @@ enum SiblingLine<'a> {
 
 fn is_agy_chrome_line(line: &str) -> bool {
     let trimmed = line.trim_start_matches(LEFT_EDGE).trim();
-    trimmed.starts_with("Your answer:")
+    is_write_in_prompt_trimmed(trimmed)
         || trimmed.starts_with("↑/↓ Navigate")
         || is_modal_cancel_footer(trimmed)
         || trimmed == "? for shortcuts"
@@ -1041,7 +1033,7 @@ fn settle_question_raw(
     pane: &mut impl FormPane,
     questions: &[AskQuestion],
     q_idx: usize,
-    predicate: impl Fn(&AgyQuestionView) -> bool,
+    check: impl Fn(&AgyQuestionView) -> Result<bool, ErrorBody>,
 ) -> Result<SettleOutcome, ErrorBody> {
     let mut last_err = Some(AgyScreenError::NotFound);
     let mut last_screen = None;
@@ -1053,8 +1045,10 @@ fn settle_question_raw(
         let outcome = locate_question_in_ask(&screen, questions, q_idx);
         last_screen = Some(screen);
         match outcome {
-            Ok(view) if predicate(&view) => return Ok(SettleOutcome::Found(view)),
-            Ok(_) => last_err = None,
+            Ok(view) => match check(&view)? {
+                true => return Ok(SettleOutcome::Found(view)),
+                false => last_err = None,
+            },
             Err(err @ AgyScreenError::WrongQuestion { .. }) => {
                 return Ok(SettleOutcome::Failed {
                     err: Some(err),
@@ -1074,9 +1068,9 @@ fn settle_question(
     pane: &mut impl FormPane,
     questions: &[AskQuestion],
     q_idx: usize,
-    predicate: impl Fn(&AgyQuestionView) -> bool,
+    check: impl Fn(&AgyQuestionView) -> Result<bool, ErrorBody>,
 ) -> Result<Result<AgyQuestionView, Option<AgyScreenError>>, ErrorBody> {
-    match settle_question_raw(pane, questions, q_idx, predicate)? {
+    match settle_question_raw(pane, questions, q_idx, check)? {
         SettleOutcome::Found(view) => Ok(Ok(view)),
         SettleOutcome::Failed { err, .. } => Ok(Err(err)),
     }
@@ -1099,7 +1093,7 @@ fn settle_question_or_dismiss_survey(
     } else {
         "answer in the terminal"
     };
-    match settle_question_raw(pane, questions, q_idx, |_| true)? {
+    match settle_question_raw(pane, questions, q_idx, |_| Ok(true))? {
         SettleOutcome::Found(view) => Ok(view),
         SettleOutcome::Failed {
             err: Some(AgyScreenError::NotFound),
@@ -1110,7 +1104,7 @@ fn settle_question_or_dismiss_survey(
         {
             *survey_dismissed = true;
             pane.send(&Action::Keys(vec!["0"]))?;
-            match settle_question_raw(pane, questions, q_idx, |_| true)? {
+            match settle_question_raw(pane, questions, q_idx, |_| Ok(true))? {
                 SettleOutcome::Found(view) => Ok(view),
                 SettleOutcome::Failed {
                     err: Some(AgyScreenError::NotFound),
@@ -1150,12 +1144,15 @@ fn move_cursor(
     q_idx: usize,
     current: usize,
     target: usize,
+    verified_checkboxes: &[Option<bool>],
 ) -> Result<AgyQuestionView, ErrorBody> {
     let total_q = questions.len();
+    let check_poll = |v: &AgyQuestionView| -> Result<bool, ErrorBody> {
+        assert_verified_checkboxes(v, verified_checkboxes)?;
+        Ok(!v.write_in_focused && v.highlighted == target)
+    };
     if current == target {
-        return match settle_question(pane, questions, q_idx, |v| {
-            !v.write_in_focused && v.highlighted == target
-        })? {
+        return match settle_question(pane, questions, q_idx, check_poll)? {
             Ok(view) => Ok(view),
             Err(Some(err)) => Err(screen_error_body(&err, total_q)),
             Err(None) => Err(ui_error("ask dialog highlight moved unexpectedly")),
@@ -1164,9 +1161,7 @@ fn move_cursor(
     let presses = target.abs_diff(current);
     let key = if target > current { "down" } else { "up" };
     pane.send(&Action::Keys(vec![key; presses]))?;
-    match settle_question(pane, questions, q_idx, |v| {
-        !v.write_in_focused && v.highlighted == target
-    })? {
+    match settle_question(pane, questions, q_idx, check_poll)? {
         Ok(view) => Ok(view),
         Err(Some(err)) => Err(screen_error_body(&err, total_q)),
         Err(None) => Err(ui_error(format!(
@@ -1176,11 +1171,80 @@ fn move_cursor(
     }
 }
 
-fn write_in_editor_is_open(screen: &str, questions: &[AskQuestion], q_idx: usize) -> bool {
-    match locate_question_in_ask(screen, questions, q_idx) {
-        Ok(view) => view.write_in_focused,
-        Err(AgyScreenError::NotFound) => screen_has_write_in_prompt(screen),
-        Err(_) => false,
+/// True when a post-Enter viewport clipped down to just the highlighted
+/// `<write_in_num>. Write-in...` row (no sibling option rows visible) with
+/// `Your answer:` strictly below it.
+fn has_clipped_write_in_row_with_editor(screen: &str, write_in_num: usize) -> bool {
+    let lines: Vec<&str> = screen.lines().map(trim_right_edge).collect();
+    let mut found: Option<(usize, &str)> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        if let Some((edge, row)) = parse_highlighted_row(line) {
+            if found.is_some()
+                || row.number != write_in_num
+                || row.checked.is_some()
+                || !row_shows_label(&row.label, AGY_WRITE_IN_LABEL)
+            {
+                return false;
+            }
+            found = Some((idx, edge));
+        }
+    }
+    let Some((idx, edge)) = found else {
+        return false;
+    };
+    let has_other_numbered_row = lines
+        .iter()
+        .enumerate()
+        .any(|(i, line)| i != idx && matches!(parse_sibling_row(line, edge), SiblingLine::Row(_)));
+    !has_other_numbered_row && lines_have_write_in_prompt(&lines[(idx + 1)..])
+}
+
+/// Verify the post-Enter transition into the Write-in editor for the already-
+/// verified `questions[q_idx]` (and its `verified_checkboxes`).
+///
+/// Unlike initial question discovery, a header scrolled off-screen by opening
+/// the editor is accepted even when another question has identical options,
+/// while any visible wrong/conflicting question header or any visible checkbox
+/// contradiction aborts immediately.
+fn verify_write_in_editor_poll(
+    screen: &str,
+    questions: &[AskQuestion],
+    q_idx: usize,
+    verified_checkboxes: &[Option<bool>],
+) -> Result<bool, ErrorBody> {
+    let total = questions.len();
+    if total > 1 {
+        match visible_question_header(screen, total) {
+            VisibleQuestionHeader::One(found) if found != q_idx + 1 => {
+                return Err(screen_error_body(
+                    &AgyScreenError::WrongQuestion {
+                        found,
+                        expected: q_idx + 1,
+                    },
+                    total,
+                ));
+            }
+            VisibleQuestionHeader::Conflicting => {
+                return Err(screen_error_body(&AgyScreenError::Ambiguous, total));
+            }
+            VisibleQuestionHeader::Missing | VisibleQuestionHeader::One(_) => {}
+        }
+    }
+
+    let question = &questions[q_idx];
+    let write_in_row = question.options.len();
+    match scan_question_body(screen, question) {
+        QuestionBodyScan::Verified(view) => {
+            assert_verified_checkboxes(&view, verified_checkboxes)?;
+            Ok(view.highlighted == write_in_row && view.write_in_focused)
+        }
+        QuestionBodyScan::NotFound => Ok(has_clipped_write_in_row_with_editor(
+            screen,
+            write_in_row + 1,
+        )),
+        QuestionBodyScan::PlausiblyClipped
+        | QuestionBodyScan::Ambiguous
+        | QuestionBodyScan::UnclearOrder => Ok(false),
     }
 }
 
@@ -1189,6 +1253,7 @@ fn open_write_in_and_submit(
     questions: &[AskQuestion],
     q_idx: usize,
     text: &str,
+    verified_checkboxes: &[Option<bool>],
 ) -> Result<(), ErrorBody> {
     pane.send(&Action::Keys(vec!["enter"]))?;
 
@@ -1198,7 +1263,7 @@ fn open_write_in_and_submit(
             pane.pause();
         }
         let screen = pane.read_screen()?;
-        if write_in_editor_is_open(&screen, questions, q_idx) {
+        if verify_write_in_editor_poll(&screen, questions, q_idx, verified_checkboxes)? {
             opened = true;
             break;
         }
@@ -1277,10 +1342,9 @@ pub(crate) fn drive_form(
                     verified[opt_idx] = Some(want);
                     continue;
                 }
-                // Move/settle once on rows that are off-screen or need toggling,
-                // then re-verify earlier selections before reading/toggling.
-                view = move_cursor(pane, questions, q_idx, view.highlighted, opt_idx)?;
-                assert_verified_checkboxes(&view, &verified)?;
+                // Move/settle once on rows that are off-screen or need toggling;
+                // every parsed poll checks `verified` before filtering or retrying.
+                view = move_cursor(pane, questions, q_idx, view.highlighted, opt_idx, &verified)?;
                 let current_checked = view.checked[opt_idx].ok_or_else(|| {
                     ui_error(format!(
                         "could not read checkbox state for option {}; answer in the terminal",
@@ -1291,9 +1355,10 @@ pub(crate) fn drive_form(
                     mark_mutated();
                     pane.send(&Action::Keys(vec!["space"]))?;
                     view = match settle_question(pane, questions, q_idx, |v| {
-                        !v.write_in_focused
+                        assert_verified_checkboxes(v, &verified)?;
+                        Ok(!v.write_in_focused
                             && v.highlighted == opt_idx
-                            && v.checked.get(opt_idx) == Some(&Some(want))
+                            && v.checked.get(opt_idx) == Some(&Some(want)))
                     })? {
                         Ok(v) => v,
                         Err(Some(err)) => return Err(screen_error_body(&err, total)),
@@ -1304,35 +1369,46 @@ pub(crate) fn drive_form(
                             )));
                         }
                     };
-                    assert_verified_checkboxes(&view, &verified)?;
                 }
                 verified[opt_idx] = Some(want);
             }
             if let Some(other) = &target.other {
                 let write_in_row = question.options.len();
-                view = move_cursor(pane, questions, q_idx, view.highlighted, write_in_row)?;
-                assert_verified_checkboxes(&view, &verified)?;
+                move_cursor(
+                    pane,
+                    questions,
+                    q_idx,
+                    view.highlighted,
+                    write_in_row,
+                    &verified,
+                )?;
                 mark_mutated();
-                open_write_in_and_submit(pane, questions, q_idx, other)?;
+                open_write_in_and_submit(pane, questions, q_idx, other, &verified)?;
             } else {
                 // Pressing Enter on the Write-in row would open the write-in editor
                 // instead of submitting checkboxes; step off it first if needed.
                 if view.highlighted >= question.options.len() {
                     let safe_row = question.options.len().saturating_sub(1);
-                    view = move_cursor(pane, questions, q_idx, view.highlighted, safe_row)?;
+                    move_cursor(
+                        pane,
+                        questions,
+                        q_idx,
+                        view.highlighted,
+                        safe_row,
+                        &verified,
+                    )?;
                 }
-                assert_verified_checkboxes(&view, &verified)?;
                 mark_mutated();
                 pane.send(&Action::Keys(vec!["enter"]))?;
             }
         } else if let Some(other) = &target.other {
             let write_in_row = question.options.len();
-            move_cursor(pane, questions, q_idx, view.highlighted, write_in_row)?;
+            move_cursor(pane, questions, q_idx, view.highlighted, write_in_row, &[])?;
             mark_mutated();
-            open_write_in_and_submit(pane, questions, q_idx, other)?;
+            open_write_in_and_submit(pane, questions, q_idx, other, &[])?;
         } else {
             let opt_idx = target.checked[0];
-            move_cursor(pane, questions, q_idx, view.highlighted, opt_idx)?;
+            move_cursor(pane, questions, q_idx, view.highlighted, opt_idx, &[])?;
             mark_mutated();
             pane.send(&Action::Keys(vec!["enter"]))?;
         }
@@ -2497,12 +2573,19 @@ esc to cancel
             "real Your answer: below the option list must still set write_in_focused"
         );
         assert!(
-            !write_in_editor_is_open(screen, std::slice::from_ref(&q), 0),
-            "write_in_editor_is_open must ignore Your answer: inside an option continuation"
+            !verify_write_in_editor_poll(screen, std::slice::from_ref(&q), 0, &[]).unwrap(),
+            "verify_write_in_editor_poll must ignore Your answer: inside an option continuation"
         );
         assert!(
-            write_in_editor_is_open(editor_open_screen, std::slice::from_ref(&q), 0),
-            "write_in_editor_is_open must detect real Your answer: below the option list"
+            verify_write_in_editor_poll(editor_open_screen, std::slice::from_ref(&q), 0, &[])
+                .unwrap(),
+            "verify_write_in_editor_poll must detect real Your answer: below the option list"
+        );
+        let clipped_write_in_only = "> 3. Write-in...\n\nYour answer:\n> \n";
+        assert!(
+            verify_write_in_editor_poll(clipped_write_in_only, std::slice::from_ref(&q), 0, &[])
+                .unwrap(),
+            "verify_write_in_editor_poll must accept 1-row clipped Write-in row with editor"
         );
     }
 
@@ -2561,26 +2644,37 @@ Quoted: How's the CLI experience so far?
         );
     }
 
+    struct SequencePane {
+        screens: Vec<String>,
+        reads: usize,
+        actions: Vec<Action>,
+    }
+
+    impl SequencePane {
+        fn new(screens: impl IntoIterator<Item = impl Into<String>>) -> Self {
+            Self {
+                screens: screens.into_iter().map(Into::into).collect(),
+                reads: 0,
+                actions: Vec::new(),
+            }
+        }
+    }
+
+    impl FormPane for SequencePane {
+        fn read_screen(&mut self) -> Result<String, ErrorBody> {
+            let idx = self.reads.min(self.screens.len() - 1);
+            self.reads += 1;
+            Ok(self.screens[idx].clone())
+        }
+        fn send(&mut self, action: &Action) -> Result<(), ErrorBody> {
+            self.actions.push(action.clone());
+            Ok(())
+        }
+        fn pause(&mut self) {}
+    }
+
     #[test]
     fn multi_select_refuses_when_earlier_checkbox_changes_on_recheck() {
-        struct SequencePane {
-            screens: Vec<String>,
-            reads: usize,
-            actions: Vec<Action>,
-        }
-        impl FormPane for SequencePane {
-            fn read_screen(&mut self) -> Result<String, ErrorBody> {
-                let idx = self.reads.min(self.screens.len() - 1);
-                self.reads += 1;
-                Ok(self.screens[idx].clone())
-            }
-            fn send(&mut self, action: &Action) -> Result<(), ErrorBody> {
-                self.actions.push(action.clone());
-                Ok(())
-            }
-            fn pause(&mut self) {}
-        }
-
         // Request Beta only; start with both unchecked and Beta highlighted.
         // Before Beta's pre-toggle recheck, an operator checks BOTH Alpha and Beta.
         // Driver must refuse without sending Space or Enter (never submit [Alpha, Beta]).
@@ -2592,14 +2686,10 @@ Quoted: How's the CLI experience so far?
             }],
             expected: vec![(1, "Beta".into())],
         };
-        let mut pane = SequencePane {
-            screens: vec![
-                "? Pick\n  1. [ ] Alpha\n> 2. [ ] Beta\n  3. Write-in...\n".to_owned(),
-                "? Pick\n  1. [x] Alpha\n> 2. [x] Beta\n  3. Write-in...\n".to_owned(),
-            ],
-            reads: 0,
-            actions: Vec::new(),
-        };
+        let mut pane = SequencePane::new([
+            "? Pick\n  1. [ ] Alpha\n> 2. [ ] Beta\n  3. Write-in...\n",
+            "? Pick\n  1. [x] Alpha\n> 2. [x] Beta\n  3. Write-in...\n",
+        ]);
         let err = drive_form(&mut pane, std::slice::from_ref(&q), &plan, || {
             panic!("external checkbox drift must not mark mutation or press Enter")
         })
@@ -2612,14 +2702,10 @@ Quoted: How's the CLI experience so far?
         );
 
         // Also refuse if an earlier checkbox changes while stepping off Write-in before Enter.
-        let mut writein_step_pane = SequencePane {
-            screens: vec![
-                "? Pick\n  1. [ ] Alpha\n  2. [x] Beta\n> 3. Write-in...\n".to_owned(),
-                "? Pick\n  1. [x] Alpha\n> 2. [x] Beta\n  3. Write-in...\n".to_owned(),
-            ],
-            reads: 0,
-            actions: Vec::new(),
-        };
+        let mut writein_step_pane = SequencePane::new([
+            "? Pick\n  1. [ ] Alpha\n  2. [x] Beta\n> 3. Write-in...\n",
+            "? Pick\n  1. [x] Alpha\n> 2. [x] Beta\n  3. Write-in...\n",
+        ]);
         let err = drive_form(
             &mut writein_step_pane,
             std::slice::from_ref(&q),
@@ -2637,24 +2723,6 @@ Quoted: How's the CLI experience so far?
 
     #[test]
     fn multi_select_rechecks_highlight_before_toggling_already_highlighted_row() {
-        struct ShiftingHighlightPane {
-            screens: Vec<String>,
-            reads: usize,
-            actions: Vec<Action>,
-        }
-        impl FormPane for ShiftingHighlightPane {
-            fn read_screen(&mut self) -> Result<String, ErrorBody> {
-                let idx = self.reads.min(self.screens.len() - 1);
-                self.reads += 1;
-                Ok(self.screens[idx].clone())
-            }
-            fn send(&mut self, action: &Action) -> Result<(), ErrorBody> {
-                self.actions.push(action.clone());
-                Ok(())
-            }
-            fn pause(&mut self) {}
-        }
-
         let q = question(&["Alpha", "Beta"], true);
         let plan = AgyPlan {
             targets: vec![QuestionTarget {
@@ -2667,14 +2735,10 @@ Quoted: How's the CLI experience so far?
         // First read highlights row 1; before toggling, an operator arrow key
         // moves the highlight to row 2. Driver must recheck and refuse cleanly
         // without sending `space` or keeping the claim.
-        let mut pane = ShiftingHighlightPane {
-            screens: vec![
-                "? Pick\n> 1. [ ] Alpha\n  2. [ ] Beta\n  3. Write-in...\n".to_owned(),
-                "? Pick\n  1. [ ] Alpha\n> 2. [ ] Beta\n  3. Write-in...\n".to_owned(),
-            ],
-            reads: 0,
-            actions: Vec::new(),
-        };
+        let mut pane = SequencePane::new([
+            "? Pick\n> 1. [ ] Alpha\n  2. [ ] Beta\n  3. Write-in...\n",
+            "? Pick\n  1. [ ] Alpha\n> 2. [ ] Beta\n  3. Write-in...\n",
+        ]);
         let err = drive_form(&mut pane, std::slice::from_ref(&q), &plan, || {
             panic!("shifted highlight must not mark mutation or keep claim")
         })
@@ -2688,14 +2752,10 @@ Quoted: How's the CLI experience so far?
 
         // If the fresh recheck finds the operator already checked row 1,
         // drive_form must NOT send `space` (which would uncheck it), only `enter`.
-        let mut already_checked_pane = ShiftingHighlightPane {
-            screens: vec![
-                "? Pick\n> 1. [ ] Alpha\n  2. [ ] Beta\n  3. Write-in...\n".to_owned(),
-                "? Pick\n> 1. [x] Alpha\n  2. [ ] Beta\n  3. Write-in...\n".to_owned(),
-            ],
-            reads: 0,
-            actions: Vec::new(),
-        };
+        let mut already_checked_pane = SequencePane::new([
+            "? Pick\n> 1. [ ] Alpha\n  2. [ ] Beta\n  3. Write-in...\n",
+            "? Pick\n> 1. [x] Alpha\n  2. [ ] Beta\n  3. Write-in...\n",
+        ]);
         drive_form(
             &mut already_checked_pane,
             std::slice::from_ref(&q),
@@ -2706,6 +2766,150 @@ Quoted: How's the CLI experience so far?
         assert_eq!(
             already_checked_pane.actions,
             vec![Action::Keys(vec!["enter"])]
+        );
+    }
+
+    #[test]
+    fn valid_write_in_succeeds_when_editor_pushes_header_offscreen_with_repeated_options() {
+        let q1 = question(&["Yes", "No"], false);
+        let q2 = question(&["Yes", "No"], false);
+        let ask = [q1, q2];
+        let plan = AgyPlan {
+            targets: vec![
+                QuestionTarget {
+                    checked: vec![],
+                    other: Some("Custom".into()),
+                },
+                QuestionTarget {
+                    checked: vec![1],
+                    other: None,
+                },
+            ],
+            expected: vec![(1, "Custom".into()), (2, "No".into())],
+        };
+
+        // Q1 starts with header visible on row 1; moving to Write-in lands on row 3;
+        // opening the editor pushes `Question 1/2:` off-screen (options match Q2 too),
+        // then submitting advances to Q2.
+        let mut pane = SequencePane::new([
+            "Question 1/2: First?\n> 1. Yes\n  2. No\n  3. Write-in...\n",
+            "Question 1/2: First?\n  1. Yes\n  2. No\n> 3. Write-in...\n",
+            "  1. Yes\n  2. No\n> 3. Write-in...\n\nYour answer:\n> \nesc to cancel\n",
+            "Question 2/2: Second?\n> 1. Yes\n  2. No\n  3. Write-in...\n",
+            "Question 2/2: Second?\n  1. Yes\n> 2. No\n  3. Write-in...\n",
+        ]);
+        drive_form(&mut pane, &ask, &plan, || {})
+            .expect("headerless opened write-in editor for verified Q1 must succeed");
+        assert_eq!(
+            pane.actions,
+            vec![
+                Action::Keys(vec!["down", "down"]),
+                Action::Keys(vec!["enter"]),
+                Action::Text("Custom".into()),
+                Action::Keys(vec!["enter"]),
+                Action::Keys(vec!["down"]),
+                Action::Keys(vec!["enter"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn multi_select_aborts_on_checkbox_drift_seen_on_discarded_poll_before_clipping() {
+        let q = question(&["Alpha", "Beta", "Gamma"], true);
+        let plan = AgyPlan {
+            targets: vec![QuestionTarget {
+                checked: vec![1],
+                other: None,
+            }],
+            expected: vec![(1, "Beta".into())],
+        };
+        // Poll 1 (initial): Alpha=[ ], Beta=[ ], Gamma=[ ], hi=Alpha.
+        // Driver sends `down` to move to Beta.
+        // Poll 2 (during move_cursor): highlight is still on Alpha (so predicate is false),
+        // BUT Alpha visibly flipped to [x]!
+        // Poll 3: highlight lands on Beta and viewport clips Alpha off-screen.
+        // Driver must abort on Poll 2 rather than discarding it and submitting [Alpha, Beta].
+        let mut pane = SequencePane::new([
+            "? Pick\n> 1. [ ] Alpha\n  2. [ ] Beta\n  3. [ ] Gamma\n  4. Write-in...\n",
+            "? Pick\n> 1. [x] Alpha\n  2. [ ] Beta\n  3. [ ] Gamma\n  4. Write-in...\n",
+            "> 2. [x] Beta\n  3. [ ] Gamma\n  4. Write-in...\n",
+        ]);
+        let err = drive_form(&mut pane, std::slice::from_ref(&q), &plan, || {
+            panic!("discarded-poll checkbox drift must abort before Space or Enter")
+        })
+        .expect_err("must abort on visible checkbox drift seen on intermediate poll");
+        assert_eq!(err.code, "ask_ui_not_found");
+        assert_eq!(
+            pane.actions,
+            vec![Action::Keys(vec!["down"])],
+            "must not send space or enter after drift on intermediate poll: {:?}",
+            pane.actions
+        );
+    }
+
+    #[test]
+    fn multi_select_write_in_aborts_when_editor_open_snapshot_shows_extra_checked_option() {
+        let q = question(&["Alpha", "Beta"], true);
+        let plan = AgyPlan {
+            targets: vec![QuestionTarget {
+                checked: vec![1],
+                other: Some("Custom".into()),
+            }],
+            expected: vec![(1, "Beta, Custom".into())],
+        };
+        // Initial: Alpha=[ ], Beta=[x], hi=Write-in.
+        // Same-row settle on Write-in: still Alpha=[ ], Beta=[x], hi=Write-in.
+        // Driver sends Enter to open editor.
+        // Editor-open snapshot visibly shows Alpha=[x] (extra selection!).
+        // Driver must abort before typing "Custom" or pressing final Enter.
+        let mut pane = SequencePane::new([
+            "? Pick\n  1. [ ] Alpha\n  2. [x] Beta\n> 3. Write-in...\n",
+            "? Pick\n  1. [ ] Alpha\n  2. [x] Beta\n> 3. Write-in...\n",
+            "? Pick\n  1. [x] Alpha\n  2. [x] Beta\n> 3. Write-in...\n\nYour answer:\n> \n",
+        ]);
+        let err = drive_form(&mut pane, std::slice::from_ref(&q), &plan, || {})
+            .expect_err("extra checked Alpha on editor-open snapshot must abort submission");
+        assert_eq!(err.code, "ask_ui_not_found");
+        assert_eq!(
+            pane.actions,
+            vec![Action::Keys(vec!["enter"])],
+            "must not type write-in text or send final enter after checkbox drift: {:?}",
+            pane.actions
+        );
+    }
+
+    #[test]
+    fn clipped_post_enter_option_with_your_answer_continuation_is_not_mistaken_for_editor() {
+        let q = question(
+            &[
+                "Show the custom label Your answer: to the user",
+                "Keep default",
+            ],
+            false,
+        );
+        let plan = AgyPlan {
+            targets: vec![QuestionTarget {
+                checked: vec![],
+                other: Some("Custom".into()),
+            }],
+            expected: vec![(1, "Custom".into())],
+        };
+        // Starts on Write-in (row 3), sends Enter to open editor, but post-Enter
+        // snapshot is clipped to ONLY row 1 + its wrapped `Your answer:` continuation
+        // (no Write-in row, no editor). Must refuse instead of typing Custom + Enter.
+        let mut pane = SequencePane::new([
+            "? Pick\n  1. Show the custom label\nYour answer: to the user\n  2. Keep default\n> 3. Write-in...\n",
+            "? Pick\n  1. Show the custom label\nYour answer: to the user\n  2. Keep default\n> 3. Write-in...\n",
+            "> 1. Show the custom label\nYour answer: to the user\n",
+        ]);
+        let err = drive_form(&mut pane, std::slice::from_ref(&q), &plan, || {})
+            .expect_err("clipped single option with Your answer: continuation is not an editor");
+        assert_eq!(err.code, "ask_ui_not_found");
+        assert_eq!(
+            pane.actions,
+            vec![Action::Keys(vec!["enter"])],
+            "must not type text or send final enter without verified Write-in editor: {:?}",
+            pane.actions
         );
     }
 
