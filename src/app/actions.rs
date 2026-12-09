@@ -1763,7 +1763,7 @@ impl AppState {
             AppEvent::PromptLogTextResolved { .. }
             | AppEvent::PromptLogSubmissionSettled { .. }
             | AppEvent::BrokeredPromptDelivered { .. }
-            | AppEvent::DeferredPromptAttributionCommitted { .. } => Vec::new(),
+            | AppEvent::PromptAttributionCommitted { .. } => Vec::new(),
             AppEvent::PluginCommandFinished { .. } => Vec::new(),
             // The server-owned App wrapper intercepts transfer worker results
             // before delegating ordinary state events to this pure state layer.

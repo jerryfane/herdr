@@ -1669,19 +1669,26 @@ fn agy_composer_normal_placeholder_classifies_as_empty_for_submission_verificati
         crate::terminal::ComposerCursorObservation::Unavailable
     );
 
-    // Narrow-pane truncated placeholder and other verified mode placeholders also classify as Empty.
-    for narrow_or_mode in [
-        "> Accept-edits mode: file edits auto-a...",
-        "> Plan mode: research & plan only (shift+tab to cycle)",
-        "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
-        "> Best-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)",
+    // Narrow-pane truncated placeholder (exact clipped width) and other verified
+    // mode placeholders also classify as Empty.
+    for (rule_width, narrow_or_mode) in [
+        (41usize, "> Accept-edits mode: file edits auto-a..."),
+        (24usize, "> Plan mode: research &…"),
+        (
+            76usize,
+            "> Plan mode: research & plan only (shift+tab to cycle)",
+        ),
+        (
+            76usize,
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+        ),
+        (
+            76usize,
+            "> Best-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)",
+        ),
     ] {
-        let screen = format!(
-            "────────────────────────────────────────────────────\n\
-             {narrow_or_mode}\n\
-             ────────────────────────────────────────────────────\n\
-             ? for shortcuts\n"
-        );
+        let rule = "─".repeat(rule_width);
+        let screen = format!("{rule}\n{narrow_or_mode}\n{rule}\n? for shortcuts\n");
         let obs = composer_visual_observation(
             Agent::Antigravity,
             &screen,
@@ -1966,10 +1973,10 @@ esc to cancel                                              accept-edits · Gemin
     assert!(!explain_live.visible_blocker);
     assert!(!explain_live.visible_working);
 
-    // An earlier single-line quote mentioning `How's ... [0] Skip` MUST NOT veto
-    // a genuine active multi-line survey immediately below it (#776).
+    // An earlier single-line quote starting directly with `How's ... [0] Skip`
+    // MUST NOT veto a genuine active multi-line survey immediately below it (#776).
     let quote_above_live_survey = "\
-Quoted: How's the CLI experience so far? [1] Good [2] Fine [3] Bad [0] Skip
+How's the CLI experience so far? [1] Good [2] Fine [3] Bad [0] Skip
  How's the CLI experience so far? Help us improve:
  [1] Good  [2] Fine  [3] Bad  [0] Skip
 
@@ -1978,11 +1985,35 @@ esc to cancel                                              accept-edits · Gemin
     let explain_quoted_above = explain(Agent::Antigravity, quote_above_live_survey);
     assert!(
         explain_quoted_above.skip_state_update,
-        "earlier single-line quote must not veto a genuine active survey below it: {explain_quoted_above:?}"
+        "earlier How's-prefixed single-line quote must not veto a genuine active survey below it: {explain_quoted_above:?}"
     );
     assert!(
         crate::detect::agy_screen::screen_has_proactive_feedback_survey(quote_above_live_survey)
     );
+
+    // Bordered two-line surveys (light `│` and heavy `┃` borders) must match
+    // identically in both the bundled manifest and `agy_screen`.
+    for bordered_survey in [
+        "\
+│ How's the CLI experience so far? Help us improve: │
+│ [1] Good  [2] Fine  [3] Bad  [0] Skip             │
+",
+        "\
+┃ How's the CLI experience so far? Help us improve: ┃
+┃ [1] Good  [2] Fine  [3] Bad  [0] Skip             ┃
+esc to cancel
+",
+    ] {
+        let explain_bordered = explain(Agent::Antigravity, bordered_survey);
+        assert!(
+            explain_bordered.skip_state_update,
+            "bordered two-line survey must skip_state_update in manifest: {explain_bordered:?}"
+        );
+        assert!(
+            crate::detect::agy_screen::screen_has_proactive_feedback_survey(bordered_survey),
+            "bordered two-line survey must match in agy_screen"
+        );
+    }
 
     // A single-line survey at the bottom (not multi-line) must NOT match.
     let single_line_only = "\
@@ -2363,5 +2394,105 @@ fn agy_composer_and_survey_detector_seeded_fuzz_500_cases() {
                 let _ = crate::detect::agy_screen::screen_has_proactive_feedback_survey(&screen);
             }
         }
+    }
+}
+
+#[test]
+fn agy_composer_wide_pane_literal_plan_mode_ellipsis_is_text_not_placeholder() {
+    for rule_width in [80usize, 40usize] {
+        let rule = "─".repeat(rule_width);
+        let screen = format!("{rule}\n> Plan mode: …\n{rule}\n? for shortcuts\n");
+        let obs = composer_visual_observation(
+            Agent::Antigravity,
+            &screen,
+            Some(crate::pane::TerminalCursorState {
+                x: 2,
+                y: 1,
+                visible: true,
+                shape: 0,
+            }),
+            true,
+            101,
+        );
+        assert_eq!(
+            obs.region,
+            crate::terminal::ComposerRegionObservation::Text,
+            "rule_width={rule_width}: literal 'Plan mode: …' must classify as Text, not Empty: {obs:?}"
+        );
+        assert_eq!(
+            obs.cursor,
+            crate::terminal::ComposerCursorObservation::Conflict
+        );
+    }
+}
+
+#[test]
+fn agy_composer_narrow_12_col_clipped_task_tray_is_not_absorbed() {
+    let screen = "\
+────────────
+>
+────────────
+● [07:44:5…
+────────────
+? for short
+";
+    let obs = composer_visual_observation(
+        Agent::Antigravity,
+        screen,
+        Some(crate::pane::TerminalCursorState {
+            x: 2,
+            y: 1,
+            visible: true,
+            shape: 0,
+        }),
+        true,
+        102,
+    );
+    assert_eq!(
+        obs.region,
+        crate::terminal::ComposerRegionObservation::Empty,
+        "12-col clipped task tray must not be absorbed into composer: {obs:?}"
+    );
+    assert_eq!(
+        obs.cursor,
+        crate::terminal::ComposerCursorObservation::Unavailable
+    );
+}
+
+#[test]
+fn agy_write_in_answer_with_divider_prefix_stays_vetoed() {
+    for screen in [
+        "\
+────────────────────────────────────────
+> previous prompt
+────────────────────────────────────────
+Question 1/1: Details?
+  1. Option A
+> 2. Write-in...
+Your answer:
+> first line
+─── details
+",
+        "\
+────────────────────────────────────────
+> previous prompt
+────────────────────────────────────────
+> 2. Write-in...
+Your answer:
+> first line
+────────────────────────────────────────
+details
+",
+    ] {
+        assert!(
+            crate::detect::agy_screen::screen_has_active_write_in_dialog(screen),
+            "wrapped answer containing divider-shaped text must NOT bypass write-in veto:\n{screen}"
+        );
+        let obs = composer_visual_observation(Agent::Antigravity, screen, None, true, 103);
+        assert_eq!(
+            obs.region,
+            crate::terminal::ComposerRegionObservation::Missing,
+            "active write-in with divider-shaped answer must return Missing: {obs:?}"
+        );
     }
 }

@@ -554,7 +554,7 @@ impl TerminalRuntime {
         delay: std::time::Duration,
         deadline: Option<std::time::Instant>,
         guard: Option<crate::pty::SubmissionGuard>,
-    ) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<()>>> {
+    ) -> std::io::Result<std::sync::mpsc::Receiver<crate::pty::SubmissionAck>> {
         self.0
             .queue_user_input_submission_guarded(text, enter, delay, deadline, guard)
     }

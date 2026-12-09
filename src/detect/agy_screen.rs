@@ -6,9 +6,10 @@
 //! agree on the exact same screen grammar.
 
 /// Characters that may sit left of a panel's content: padding and box borders.
-const LEFT_EDGE: [char; 5] = [' ', '│', '|', '┃', '║'];
+pub(crate) const LEFT_EDGE: [char; 5] = [' ', '│', '|', '┃', '║'];
 /// Characters that may close a row on the right: panel borders and scrollbars.
-const RIGHT_EDGE: [char; 12] = ['│', '|', '┃', '║', '█', '▐', '▌', '░', '▒', '▓', '╎', '┆'];
+pub(crate) const RIGHT_EDGE: [char; 12] =
+    ['│', '|', '┃', '║', '█', '▐', '▌', '░', '▒', '▓', '╎', '┆'];
 /// Cursor glyphs accepted for `agy`'s highlighted option row (`> ` by default).
 const AGY_CURSOR_GLYPHS: [char; 3] = ['>', '❯', '▸'];
 
@@ -20,19 +21,19 @@ const PROACTIVE_FEEDBACK_SUBTITLE_TOKENS: &[&str] = &["Help", "us", "improve:"];
 const PROACTIVE_FEEDBACK_CHOICE_TOKENS: &[&str] =
     &["[1]", "Good", "[2]", "Fine", "[3]", "Bad", "[0]", "Skip"];
 
-fn trim_right_edge(line: &str) -> &str {
-    let mut trimmed = line.trim_end();
-    while let Some(last) = trimmed.chars().next_back() {
-        if RIGHT_EDGE.contains(&last) {
-            trimmed = trimmed[..trimmed.len() - last.len_utf8()].trim_end();
-        } else {
-            break;
+pub(crate) fn trim_right_edge(line: &str) -> &str {
+    let mut line = line.trim_end();
+    // Border plus scrollbar at most; more would start eating content text.
+    for _ in 0..2 {
+        match line.strip_suffix(RIGHT_EDGE) {
+            Some(rest) => line = rest.trim_end(),
+            None => break,
         }
     }
-    trimmed
+    line
 }
 
-fn strip_panel_edges(line: &str) -> &str {
+pub(crate) fn strip_panel_edges(line: &str) -> &str {
     trim_right_edge(line).trim_start_matches(LEFT_EDGE).trim()
 }
 
@@ -59,22 +60,88 @@ pub(crate) fn is_modal_cancel_footer(trimmed: &str) -> bool {
     trimmed == "esc to cancel" || trimmed.starts_with("esc to cancel  ")
 }
 
-fn is_horizontal_rule_line(line: &str) -> bool {
+/// Returns the character width of a pure horizontal box-drawing rule (`───...`,
+/// at least 3 `'─'` characters and no other non-whitespace text). Rejects
+/// prose or divider-prefixed lines like `"─── details"`.
+pub(crate) fn pure_horizontal_rule_width(line: &str) -> Option<usize> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
-        return false;
+        return None;
     }
-    let rule_chars = trimmed.chars().take_while(|&ch| ch == '─').count();
-    if rule_chars == 0 {
-        return false;
+    let mut count = 0usize;
+    for ch in trimmed.chars() {
+        if ch != '─' {
+            return None;
+        }
+        count += 1;
     }
-    let rule_bytes = trimmed
-        .char_indices()
-        .nth(rule_chars)
-        .map(|(index, _)| index)
-        .unwrap_or(trimmed.len());
-    let suffix = trimmed[rule_bytes..].trim_start();
-    suffix.is_empty() || rule_chars >= 3
+    (count >= 3).then_some(count)
+}
+
+pub(crate) fn is_pure_horizontal_rule(line: &str) -> bool {
+    pure_horizontal_rule_width(line).is_some()
+}
+
+/// Byte offset of `agy`'s composer prompt glyph (`> ` or `>` at column 0..=2).
+pub(crate) fn agy_composer_prompt_glyph_byte(line: &str) -> Option<usize> {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 2 {
+        return None;
+    }
+    let rest = &line[leading_spaces..];
+    let after_glyph = rest.strip_prefix('>')?;
+    if after_glyph.is_empty() || after_glyph.starts_with(' ') || after_glyph.starts_with('\u{a0}') {
+        Some(leading_spaces)
+    } else {
+        None
+    }
+}
+
+/// True when the non-empty lines below an `agy` composer bottom border contain
+/// active `@` file/attachment or slash completion picker chrome.
+pub(crate) fn agy_tail_has_completion_dropdown(tail_non_empty: &[&str]) -> bool {
+    let recent: Vec<String> = tail_non_empty
+        .iter()
+        .rev()
+        .take(3)
+        .map(|line| line.to_lowercase())
+        .collect();
+    if recent.iter().any(|lower| {
+        (lower.contains("navigate")
+            && lower.contains("enter select")
+            && lower.contains("tab complete"))
+            || lower.contains("fetching matches for")
+            || lower.trim() == "esc cancel"
+    }) {
+        return true;
+    }
+    let joined = recent
+        .iter()
+        .rev()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" ");
+    joined.contains("navigate")
+        && joined.contains("enter select")
+        && joined.contains("tab complete")
+}
+
+/// True when `screen` currently displays an active `agy` attachment/completion
+/// picker below the composer. Used by `classify_agy_post_survey_screen` to
+/// avoid firing automated paste+Enter into an open picker while keeping draft
+/// observation intact for `--wait`.
+pub(crate) fn screen_has_active_completion_picker(screen: &str) -> bool {
+    let lines: Vec<&str> = screen.lines().collect();
+    let tail_start = lines
+        .iter()
+        .rposition(|line| is_pure_horizontal_rule(line))
+        .map_or(0, |idx| idx + 1);
+    let tail_non_empty: Vec<&str> = lines[tail_start..]
+        .iter()
+        .copied()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    tail_non_empty.len() <= 20 && agy_tail_has_completion_dropdown(&tail_non_empty)
 }
 
 /// True when `line` is a highlighted `agy` numbered option row (`> 1. ...`,
@@ -97,27 +164,103 @@ fn is_highlighted_numbered_option_line(line: &str) -> bool {
         && digits.parse::<usize>().is_ok_and(|n| n >= 1)
 }
 
+fn slice_has_write_in_option_pair(lines: &[&str]) -> bool {
+    let Some(write_in_idx) = lines.iter().rposition(|line| is_write_in_prompt_line(line)) else {
+        return false;
+    };
+    let search_start = write_in_idx.saturating_sub(16);
+    lines[search_start..write_in_idx]
+        .iter()
+        .any(|line| is_highlighted_numbered_option_line(line))
+}
+
+/// Locate genuine bordered `agy` composer bounds `(top_rule, bottom_rule)` at
+/// the bottom of `lines`: paired pure horizontal rules enclosing a `> ` prompt
+/// row (never an option-block header `> N. ...`), followed only by a composer
+/// footer or completion dropdown (never a write-in dialog below `bottom_rule`).
+fn bottom_genuine_composer_bounds(lines: &[&str]) -> Option<(usize, usize)> {
+    let rules: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, line)| is_pure_horizontal_rule(line).then_some(idx))
+        .collect();
+    if rules.len() < 2 {
+        return None;
+    }
+    let last_rule = *rules.last()?;
+    let tail_non_empty: Vec<&str> = lines[last_rule + 1..]
+        .iter()
+        .copied()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if tail_non_empty
+        .iter()
+        .any(|line| is_write_in_prompt_line(line) || is_highlighted_numbered_option_line(line))
+    {
+        return None;
+    }
+    let tail_is_footer = tail_non_empty.len() <= 4;
+    let tail_is_dropdown =
+        tail_non_empty.len() <= 20 && agy_tail_has_completion_dropdown(&tail_non_empty);
+    if !tail_is_footer && !tail_is_dropdown {
+        return None;
+    }
+
+    let first_bottom_idx = if rules.len() >= 3
+        && tail_is_footer
+        && !slice_has_write_in_option_pair(&lines[rules[rules.len() - 2] + 1..last_rule])
+    {
+        rules.len() - 2
+    } else {
+        rules.len() - 1
+    };
+    for bottom_idx in (first_bottom_idx..rules.len()).rev() {
+        let bottom_rule = rules[bottom_idx];
+        for top_idx in (0..bottom_idx).rev() {
+            let top_rule = rules[top_idx];
+            if top_rule + 1 >= bottom_rule {
+                continue;
+            }
+            if agy_composer_prompt_glyph_byte(lines[top_rule + 1]).is_none()
+                || is_highlighted_numbered_option_line(lines[top_rule + 1])
+            {
+                continue;
+            }
+            // When crossing an internal pure rule, do not mistake a scrollback
+            // composer above + a pure rule typed inside a write-in answer below
+            // for one giant composer box.
+            if top_idx + 1 < bottom_idx {
+                let inner_rule = rules[bottom_idx - 1];
+                if slice_has_write_in_option_pair(&lines[inner_rule + 1..bottom_rule]) {
+                    continue;
+                }
+            }
+            return Some((top_rule, bottom_rule));
+        }
+    }
+    None
+}
+
 /// True when `screen` has an active `agy` ask-question write-in editor at the
-/// bottom interactive region (outside any bordered composer):
-/// - Strictly after the last horizontal rule (so draft text inside a bordered
-///   composer or old scrollback above a composer never matches),
+/// bottom interactive region (outside any genuine bordered composer):
+/// - No genuine bordered composer occupies the bottom of `screen` (so draft
+///   text inside a bordered composer or old scrollback above a composer never
+///   matches),
 /// - Shows a `Your answer:` line near the bottom (at most 8 non-empty lines
-///   below it), AND
-/// - Has evidence of a highlighted numbered option block (`> N. ...`) above
-///   `Your answer:` in the same bottom dialog.
+///   below it, even when wrapped answer lines start with `─── details`), AND
+/// - Has a highlighted numbered option row (`> N. ...`) above `Your answer:`
+///   without crossing a pure horizontal rule.
 pub(crate) fn screen_has_active_write_in_dialog(screen: &str) -> bool {
     let lines: Vec<&str> = screen.lines().collect();
-    let tail_start = lines
-        .iter()
-        .rposition(|line| is_horizontal_rule_line(line))
-        .map_or(0, |idx| idx + 1);
-    let tail = &lines[tail_start..];
+    if bottom_genuine_composer_bounds(&lines).is_some() {
+        return false;
+    }
 
-    let Some(write_in_idx) = tail.iter().rposition(|line| is_write_in_prompt_line(line)) else {
+    let Some(write_in_idx) = lines.iter().rposition(|line| is_write_in_prompt_line(line)) else {
         return false;
     };
 
-    let trailing_non_empty = tail[write_in_idx + 1..]
+    let trailing_non_empty = lines[write_in_idx + 1..]
         .iter()
         .filter(|line| !strip_panel_edges(line).is_empty())
         .count();
@@ -126,9 +269,15 @@ pub(crate) fn screen_has_active_write_in_dialog(screen: &str) -> bool {
     }
 
     let search_start = write_in_idx.saturating_sub(16);
-    tail[search_start..write_in_idx]
-        .iter()
-        .any(|line| is_highlighted_numbered_option_line(line))
+    for line in lines[search_start..write_in_idx].iter().rev() {
+        if is_pure_horizontal_rule(line) {
+            break;
+        }
+        if is_highlighted_numbered_option_line(line) {
+            return true;
+        }
+    }
+    false
 }
 
 struct BackwardLineTokens<'a, I> {

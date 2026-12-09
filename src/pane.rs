@@ -1693,11 +1693,67 @@ fn next_pane_epoch() -> u64 {
     NEXT_PANE_EPOCH.fetch_add(1, Ordering::Relaxed)
 }
 
+#[cfg(test)]
+struct TestChannelSubmission {
+    text: Bytes,
+    enter: Bytes,
+    delay: std::time::Duration,
+    deadline: Option<std::time::Instant>,
+    guard: Option<crate::pty::SubmissionGuard>,
+    reply: std::sync::mpsc::Sender<crate::pty::SubmissionAck>,
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+struct TestChannelIo {
+    sender: mpsc::Sender<Bytes>,
+    submission_tx: std::sync::mpsc::Sender<TestChannelSubmission>,
+}
+
+#[cfg(test)]
+impl TestChannelIo {
+    fn new(sender: mpsc::Sender<Bytes>) -> Self {
+        let (submission_tx, submission_rx) = std::sync::mpsc::channel::<TestChannelSubmission>();
+        let worker_sender = sender.clone();
+        std::thread::spawn(move || {
+            for submission in submission_rx {
+                run_test_channel_submission(&worker_sender, submission);
+            }
+        });
+        Self {
+            sender,
+            submission_tx,
+        }
+    }
+
+    fn queue_submission(
+        &self,
+        text: Bytes,
+        enter: Bytes,
+        delay: std::time::Duration,
+        deadline: Option<std::time::Instant>,
+        guard: Option<crate::pty::SubmissionGuard>,
+    ) -> std::io::Result<std::sync::mpsc::Receiver<crate::pty::SubmissionAck>> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        self.submission_tx
+            .send(TestChannelSubmission {
+                text,
+                enter,
+                delay,
+                deadline,
+                guard,
+                reply: reply_tx,
+            })
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pty actor closed"))?;
+        Ok(reply_rx)
+    }
+}
+
 #[derive(Clone)]
 enum DirectInputIo {
     Actor(PtyIoActorHandle),
     #[cfg(test)]
-    TestChannel(mpsc::Sender<Bytes>),
+    TestChannel(TestChannelIo),
 }
 
 /// Thread-safe handle allowing API connection threads to push raw bytes
@@ -1741,7 +1797,7 @@ impl DirectInputHandle {
         let result = match &self.io {
             DirectInputIo::Actor(actor) => actor.try_write_user_input(bytes),
             #[cfg(test)]
-            DirectInputIo::TestChannel(sender) => sender.try_send(bytes),
+            DirectInputIo::TestChannel(channel) => channel.sender.try_send(bytes),
         };
         if result.is_ok() {
             self.user_input_seq.fetch_add(1, Ordering::AcqRel);
@@ -1756,7 +1812,7 @@ impl DirectInputHandle {
         delay: std::time::Duration,
         deadline: Option<std::time::Instant>,
         guard: Option<crate::pty::SubmissionGuard>,
-    ) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<()>>> {
+    ) -> std::io::Result<std::sync::mpsc::Receiver<crate::pty::SubmissionAck>> {
         if !self.is_alive() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
@@ -1766,7 +1822,7 @@ impl DirectInputHandle {
         let target = match &self.io {
             DirectInputIo::Actor(actor) => SubmissionTarget::Actor(actor),
             #[cfg(test)]
-            DirectInputIo::TestChannel(sender) => SubmissionTarget::TestChannel(sender),
+            DirectInputIo::TestChannel(channel) => SubmissionTarget::TestChannel(channel),
         };
         let rx = dispatch_user_input_submission(target, text, enter, delay, deadline, guard)?;
         self.user_input_seq.fetch_add(1, Ordering::AcqRel);
@@ -1785,7 +1841,7 @@ impl DirectInputHandle {
         detection_content_seq: Arc<AtomicU64>,
     ) -> Self {
         Self {
-            io: DirectInputIo::TestChannel(sender),
+            io: DirectInputIo::TestChannel(TestChannelIo::new(sender)),
             user_input_seq: Arc::new(AtomicU64::new(0)),
             detection_content_seq,
             alive,
@@ -1797,7 +1853,7 @@ enum PaneRuntimeIo {
     Actor(PtyIoActorHandle),
     #[cfg(test)]
     TestChannel {
-        sender: mpsc::Sender<Bytes>,
+        channel: TestChannelIo,
         resize_tx: watch::Sender<(u16, u16, u32, u32)>,
     },
 }
@@ -1910,7 +1966,7 @@ impl PaneRuntimeIo {
         match self {
             PaneRuntimeIo::Actor(actor) => actor.try_write_user_input(bytes),
             #[cfg(test)]
-            PaneRuntimeIo::TestChannel { sender, .. } => sender.try_send(bytes),
+            PaneRuntimeIo::TestChannel { channel, .. } => channel.sender.try_send(bytes),
         }
     }
 
@@ -1918,9 +1974,9 @@ impl PaneRuntimeIo {
         match self {
             PaneRuntimeIo::Actor(actor) => actor.write_terminal_response(response),
             #[cfg(test)]
-            PaneRuntimeIo::TestChannel { sender, .. } => {
+            PaneRuntimeIo::TestChannel { channel, .. } => {
                 if let Some(bytes) = response() {
-                    let _ = sender.try_send(bytes);
+                    let _ = channel.sender.try_send(bytes);
                 }
             }
         }
@@ -1933,11 +1989,11 @@ impl PaneRuntimeIo {
         delay: std::time::Duration,
         deadline: Option<std::time::Instant>,
         guard: Option<crate::pty::SubmissionGuard>,
-    ) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<()>>> {
+    ) -> std::io::Result<std::sync::mpsc::Receiver<crate::pty::SubmissionAck>> {
         let target = match self {
             PaneRuntimeIo::Actor(actor) => SubmissionTarget::Actor(actor),
             #[cfg(test)]
-            PaneRuntimeIo::TestChannel { sender, .. } => SubmissionTarget::TestChannel(sender),
+            PaneRuntimeIo::TestChannel { channel, .. } => SubmissionTarget::TestChannel(channel),
         };
         dispatch_user_input_submission(target, text, enter, delay, deadline, guard)
     }
@@ -1946,7 +2002,7 @@ impl PaneRuntimeIo {
 enum SubmissionTarget<'a> {
     Actor(&'a PtyIoActorHandle),
     #[cfg(test)]
-    TestChannel(&'a mpsc::Sender<Bytes>),
+    TestChannel(&'a TestChannelIo),
 }
 
 fn dispatch_user_input_submission(
@@ -1956,99 +2012,124 @@ fn dispatch_user_input_submission(
     delay: std::time::Duration,
     deadline: Option<std::time::Instant>,
     guard: Option<crate::pty::SubmissionGuard>,
-) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<()>>> {
+) -> std::io::Result<std::sync::mpsc::Receiver<crate::pty::SubmissionAck>> {
     match target {
         SubmissionTarget::Actor(actor) => {
-            #[cfg(windows)]
-            return actor.queue_user_input_submission_guarded(text, enter, delay, deadline, guard);
-            #[cfg(unix)]
-            {
-                let _ = deadline;
-                actor.queue_user_input_submission_guarded(text, enter, delay, guard)
-            }
+            actor.queue_user_input_submission_guarded(text, enter, delay, deadline, guard)
         }
         #[cfg(test)]
-        SubmissionTarget::TestChannel(sender) => {
-            let _ = deadline;
-            queue_test_channel_submission(sender.clone(), text, enter, delay, guard)
+        SubmissionTarget::TestChannel(channel) => {
+            channel.queue_submission(text, enter, delay, deadline, guard)
         }
     }
 }
 
 #[cfg(test)]
-fn queue_test_channel_submission(
-    sender: mpsc::Sender<Bytes>,
-    text: Bytes,
-    enter: Bytes,
-    delay: std::time::Duration,
-    guard: Option<crate::pty::SubmissionGuard>,
-) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<()>>> {
-    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        if guard
-            .as_ref()
-            .and_then(|guard| guard.before_text.as_ref())
-            .is_some_and(|check| !check())
-        {
+fn run_test_channel_submission(sender: &mpsc::Sender<Bytes>, submission: TestChannelSubmission) {
+    let TestChannelSubmission {
+        text,
+        enter,
+        delay,
+        deadline,
+        mut guard,
+        reply,
+    } = submission;
+    if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+        if let Some(watch) = guard.as_ref().and_then(|g| g.watch.as_ref()) {
+            watch
+                .abandoned
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let _ = reply.send(crate::pty::SubmissionAck::unwritten(
+            crate::pty::actor::input_submission_timed_out(),
+        ));
+        return;
+    }
+    if guard
+        .as_ref()
+        .and_then(|guard| guard.before_text.as_ref())
+        .is_some_and(|check| !check())
+    {
+        if let Some(watch) = guard.as_ref().and_then(|g| g.watch.as_ref()) {
+            watch
+                .abandoned
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let _ = reply.send(crate::pty::SubmissionAck::unwritten(
+            crate::pty::actor::submission_text_unwritten(&std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "pane state changed before prompt text write",
+            )),
+        ));
+        return;
+    }
+    let (text_written, write_seq) = if text.is_empty() {
+        (false, None)
+    } else if let Err(err) = sender.try_send(text) {
+        if let Some(watch) = guard.as_ref().and_then(|g| g.watch.as_ref()) {
+            watch
+                .abandoned
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let _ = reply.send(crate::pty::SubmissionAck::unwritten(std::io::Error::other(
+            err,
+        )));
+        return;
+    } else {
+        let seq = crate::pty::actor::next_pty_write_seq();
+        if let Some(hook) = guard.as_mut().and_then(|g| g.on_first_byte_written.take()) {
+            hook(seq);
+        }
+        (true, Some(seq))
+    };
+
+    let result = if enter.is_empty() && delay.is_zero() {
+        Ok(())
+    } else {
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        if let Some(guard) = guard.as_ref() {
+            if !(guard.occupant_unchanged)() {
+                if let Some(watch) = guard.watch.as_ref() {
+                    watch
+                        .abandoned
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                let _ = reply.send(crate::pty::SubmissionAck {
+                    text_written,
+                    write_seq,
+                    result: Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "pane occupant changed before prompt submission",
+                    )),
+                });
+                return;
+            }
+        }
+        if enter.is_empty() {
+            Ok(())
+        } else if let Err(err) = sender.try_send(enter) {
             if let Some(watch) = guard.as_ref().and_then(|g| g.watch.as_ref()) {
                 watch
                     .abandoned
                     .store(true, std::sync::atomic::Ordering::SeqCst);
             }
-            let _ = reply_tx.send(Err(crate::pty::actor::submission_text_unwritten(
-                &std::io::Error::new(
-                    std::io::ErrorKind::Interrupted,
-                    "pane state changed before prompt text write",
-                ),
-            )));
-            return;
-        }
-        let result = if text.is_empty() {
-            Ok(())
+            Err(std::io::Error::other(err))
         } else {
-            sender.try_send(text).map_err(|err| {
-                crate::pty::actor::submission_text_unwritten(&std::io::Error::other(err))
-            })
-        }
-        .and_then(|()| {
-            if enter.is_empty() && delay.is_zero() {
-                return Ok(());
-            }
-            std::thread::sleep(delay);
-            if let Some(guard) = guard.as_ref() {
-                if !(guard.occupant_unchanged)() {
-                    if let Some(watch) = guard.watch.as_ref() {
-                        watch
-                            .abandoned
-                            .store(true, std::sync::atomic::Ordering::SeqCst);
-                    }
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Interrupted,
-                        "pane occupant changed before prompt submission",
-                    ));
-                }
-            }
-            if enter.is_empty() {
-                return Ok(());
-            }
-            if let Err(err) = sender.try_send(enter) {
-                if let Some(watch) = guard.as_ref().and_then(|g| g.watch.as_ref()) {
-                    watch
-                        .abandoned
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                }
-                return Err(std::io::Error::other(err));
-            }
             if let Some(watch) = guard.as_ref().and_then(|g| g.watch.as_ref()) {
                 watch
                     .submitted
                     .store(true, std::sync::atomic::Ordering::SeqCst);
             }
             Ok(())
-        });
-        let _ = reply_tx.send(result);
+        }
+    };
+    let _ = reply.send(crate::pty::SubmissionAck {
+        text_written,
+        write_seq,
+        result,
     });
-    Ok(reply_rx)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4213,7 +4294,9 @@ impl PaneRuntime {
         let io = match &self.io {
             PaneRuntimeIo::Actor(actor) => DirectInputIo::Actor(actor.clone()),
             #[cfg(test)]
-            PaneRuntimeIo::TestChannel { sender, .. } => DirectInputIo::TestChannel(sender.clone()),
+            PaneRuntimeIo::TestChannel { channel, .. } => {
+                DirectInputIo::TestChannel(channel.clone())
+            }
         };
         DirectInputHandle {
             io,
@@ -4254,7 +4337,7 @@ impl PaneRuntime {
         delay: std::time::Duration,
         deadline: Option<std::time::Instant>,
         guard: Option<crate::pty::SubmissionGuard>,
-    ) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<()>>> {
+    ) -> std::io::Result<std::sync::mpsc::Receiver<crate::pty::SubmissionAck>> {
         self.user_input_seq.fetch_add(1, Ordering::AcqRel);
         self.io
             .queue_user_input_submission_guarded(text, enter, delay, deadline, guard)
@@ -4628,7 +4711,7 @@ impl PaneRuntime {
                 pane_id,
                 terminal,
                 io: PaneRuntimeIo::TestChannel {
-                    sender: tx,
+                    channel: TestChannelIo::new(tx),
                     resize_tx,
                 },
                 current_size: Cell::new((rows, cols, 0, 0)),
@@ -6148,7 +6231,7 @@ mod tests {
             pane_id,
             terminal,
             io: PaneRuntimeIo::TestChannel {
-                sender: tx,
+                channel: TestChannelIo::new(tx),
                 resize_tx,
             },
             current_size: Cell::new((80, 24, 0, 0)),
@@ -6191,7 +6274,7 @@ mod tests {
             pane_id,
             terminal,
             io: PaneRuntimeIo::TestChannel {
-                sender: tx,
+                channel: TestChannelIo::new(tx),
                 resize_tx,
             },
             current_size: Cell::new((80, 24, 0, 0)),

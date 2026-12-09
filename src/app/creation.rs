@@ -83,6 +83,47 @@ fn composer_info_from_assessment(
     }
 }
 
+/// Build a fresh [`crate::api::schema::ComposerInfo`] for a newly committed
+/// `agent.prompt` write from the live composer frame, its committed
+/// [`crate::terminal::ComposerWrite`], and its active [`crate::terminal::PromptSubmitWatch`].
+/// Never patches onto a stale pre-write snapshot.
+pub(crate) fn composer_info_for_committed_prompt(
+    agent: crate::detect::Agent,
+    frame: &crate::pane::TerminalComposerFrame,
+    content_seq: u64,
+    write: &crate::terminal::ComposerWrite,
+    watch: &crate::terminal::PromptSubmitWatch,
+    displaced_submit_unknown: bool,
+) -> crate::api::schema::ComposerInfo {
+    use std::sync::atomic::Ordering;
+
+    let assessment = crate::terminal::assess_composer(
+        Some(write),
+        crate::detect::manifest::composer_visual_observation(
+            agent,
+            &frame.screen,
+            frame.cursor,
+            frame.frame_stable,
+            content_seq,
+        ),
+    );
+    let mut composer = composer_info_from_assessment(assessment);
+    composer.submit_abandoned = displaced_submit_unknown || watch.abandoned.load(Ordering::SeqCst);
+    if !composer.submit_abandoned
+        && composer.evidence.provenance == crate::api::schema::ComposerProvenance::AgentPrompt
+    {
+        if composer.state == crate::api::schema::ComposerState::DraftPresent {
+            watch.draft_observed.store(true, Ordering::SeqCst);
+        } else if watch.submitted.load(Ordering::SeqCst)
+            && watch.draft_observed.load(Ordering::SeqCst)
+            && composer.evidence.is_stable_empty()
+        {
+            composer.state = crate::api::schema::ComposerState::Empty;
+        }
+    }
+    composer
+}
+
 pub(super) fn launch_cwd_for_terminal(
     terminal_id: &crate::terminal::TerminalId,
     terminals: &std::collections::HashMap<
@@ -146,6 +187,7 @@ impl App {
         origin: crate::terminal::TurnOrigin,
     ) {
         if let Some(terminal) = self.state.terminals.get_mut(terminal_id) {
+            terminal.advance_prompt_write_seq_fence();
             terminal.record_input_origin(origin);
         }
     }
@@ -213,28 +255,6 @@ impl App {
         )
     }
 
-    /// Remember the flag a delayed submission will raise if its guard refuses to
-    /// write, so `agent get` can report that the prompt never submitted.
-    pub(crate) fn record_pane_prompt_submit_watch(
-        &mut self,
-        ws_idx: usize,
-        pane_id: crate::layout::PaneId,
-        flag: std::sync::Arc<crate::terminal::PromptSubmitWatch>,
-    ) {
-        let Some(terminal_id) = self
-            .state
-            .workspaces
-            .get(ws_idx)
-            .and_then(|workspace| workspace.terminal_id(pane_id))
-            .cloned()
-        else {
-            return;
-        };
-        if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
-            terminal.record_prompt_submit_watch(flag);
-        }
-    }
-
     pub(crate) fn record_terminal_composer_write(
         &mut self,
         terminal_id: &crate::terminal::TerminalId,
@@ -248,6 +268,7 @@ impl App {
             return None;
         }
         terminal.is_agent_terminal().then(|| {
+            terminal.advance_prompt_write_seq_fence();
             terminal.record_composer_write(source, baseline_content_seq, force_new_attempt)
         })
     }

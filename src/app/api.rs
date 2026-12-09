@@ -94,15 +94,17 @@ impl App {
                 // Only the saved snapshot changes; nothing on screen does.
                 false
             }
-            AppEvent::DeferredPromptAttributionCommitted {
+            AppEvent::PromptAttributionCommitted {
                 terminal_id,
+                write_seq,
                 attempt_id,
                 baseline_content_seq,
                 origin,
                 submit_watch,
             } => {
-                self.handle_deferred_prompt_attribution_committed(
+                self.handle_prompt_attribution_committed(
                     &terminal_id,
+                    write_seq,
                     attempt_id,
                     baseline_content_seq,
                     origin,
@@ -487,16 +489,18 @@ impl App {
             return Vec::new();
         }
 
-        if let AppEvent::DeferredPromptAttributionCommitted {
+        if let AppEvent::PromptAttributionCommitted {
             terminal_id,
+            write_seq,
             attempt_id,
             baseline_content_seq,
             origin,
             submit_watch,
         } = ev
         {
-            self.handle_deferred_prompt_attribution_committed(
+            self.handle_prompt_attribution_committed(
                 &terminal_id,
+                write_seq,
                 attempt_id,
                 baseline_content_seq,
                 origin,

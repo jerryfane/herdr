@@ -865,7 +865,9 @@ fn agy_composer_visual_observation(
         ComposerStyleObservation as Style, ComposerVisualObservation,
     };
 
-    let Some((start_row, end_row, prompt_glyph_byte)) = agy_composer_rows(screen, cursor) else {
+    let Some((start_row, end_row, prompt_glyph_byte, rule_width)) =
+        agy_composer_rows(screen, cursor)
+    else {
         return ComposerVisualObservation {
             region: Region::Missing,
             cursor: Cursor::Unavailable,
@@ -887,7 +889,14 @@ fn agy_composer_visual_observation(
         });
 
     if !has_text
-        || agy_composer_shows_placeholder(screen, start_row, end_row, prompt_glyph_byte, cursor)
+        || agy_composer_shows_placeholder(
+            screen,
+            start_row,
+            end_row,
+            prompt_glyph_byte,
+            rule_width,
+            cursor,
+        )
     {
         return ComposerVisualObservation {
             region: Region::Empty,
@@ -914,14 +923,16 @@ fn agy_composer_visual_observation(
 }
 
 /// True when the bordered `agy` composer holds only one of `agy`'s verified
-/// mode placeholder strings (exact or narrow-pane ellipsis-truncated) on the
-/// prompt row, with no text on later rows and (when cursor is visible) the
-/// cursor sitting at the exact start of the placeholder body.
+/// mode placeholder strings (exact, or narrow-pane ellipsis-truncated to the
+/// composer's actual rule width) on the prompt row, with no text on later rows
+/// and (when cursor is visible) the cursor sitting at the exact start of the
+/// placeholder body.
 fn agy_composer_shows_placeholder(
     screen: &str,
     start_row: usize,
     end_row: usize,
     prompt_glyph_byte: usize,
+    rule_width: usize,
     cursor: Option<crate::pane::TerminalCursorState>,
 ) -> bool {
     let mut lines = screen.lines().skip(start_row).take(end_row - start_row);
@@ -942,14 +953,15 @@ fn agy_composer_shows_placeholder(
     else {
         return false;
     };
+    let body_start_byte = after_glyph_byte + rel_first_non_ws;
+    let body_start_col = unicode_width::UnicodeWidthStr::width(&first_line[..body_start_byte]);
+    let available_width = rule_width.saturating_sub(body_start_col);
     let body = after_glyph[rel_first_non_ws..].trim_end();
-    if !is_verified_agy_placeholder(body) {
+    if !is_verified_agy_placeholder(body, available_width) {
         return false;
     }
 
     if let Some(cursor) = cursor.filter(|cursor| cursor.visible) {
-        let body_start_byte = after_glyph_byte + rel_first_non_ws;
-        let body_start_col = unicode_width::UnicodeWidthStr::width(&first_line[..body_start_byte]);
         if usize::from(cursor.y) != start_row || usize::from(cursor.x) != body_start_col {
             return false;
         }
@@ -957,7 +969,7 @@ fn agy_composer_shows_placeholder(
     true
 }
 
-fn is_verified_agy_placeholder(body: &str) -> bool {
+fn is_verified_agy_placeholder(body: &str, available_width: usize) -> bool {
     if AGY_COMPOSER_PLACEHOLDERS.contains(&body) {
         return true;
     }
@@ -968,16 +980,42 @@ fn is_verified_agy_placeholder(body: &str) -> bool {
     let Some(prefix) = truncated_prefix else {
         return false;
     };
-    prefix.contains("mode:")
-        && AGY_COMPOSER_PLACEHOLDERS
-            .iter()
-            .any(|placeholder| placeholder.starts_with(prefix))
+    if !prefix.contains("mode:") {
+        return false;
+    }
+    let body_width = unicode_width::UnicodeWidthStr::width(body);
+    if body_width > available_width {
+        return false;
+    }
+    AGY_COMPOSER_PLACEHOLDERS.iter().any(|placeholder| {
+        if !placeholder.starts_with(prefix) {
+            return false;
+        }
+        let full_width = unicode_width::UnicodeWidthStr::width(*placeholder);
+        // Only accept ellipsis truncation when the composer's actual rule width
+        // is strictly narrower than the full placeholder AND the truncated text
+        // fills the available width (one more non-whitespace char from the
+        // placeholder would exceed `available_width`).
+        if available_width >= full_width {
+            return false;
+        }
+        let rest = &placeholder[prefix.len()..];
+        let rest_after_ws = rest.trim_start();
+        let ws_skipped =
+            unicode_width::UnicodeWidthStr::width(&rest[..rest.len() - rest_after_ws.len()]);
+        let next_width = rest_after_ws
+            .chars()
+            .next()
+            .and_then(unicode_width::UnicodeWidthChar::width)
+            .unwrap_or(0);
+        body_width + ws_skipped + next_width > available_width
+    })
 }
 
 fn agy_composer_rows(
     screen: &str,
     cursor: Option<crate::pane::TerminalCursorState>,
-) -> Option<(usize, usize, usize)> {
+) -> Option<(usize, usize, usize, usize)> {
     if crate::detect::agy_screen::screen_has_proactive_feedback_survey(screen)
         || agy_screen_has_modal_dialog(screen)
     {
@@ -985,16 +1023,18 @@ fn agy_composer_rows(
     }
 
     let lines: Vec<&str> = screen.lines().collect();
-    let rules: Vec<usize> = lines
+    let rules: Vec<(usize, usize)> = lines
         .iter()
         .enumerate()
-        .filter_map(|(idx, line)| is_horizontal_rule(line).then_some(idx))
+        .filter_map(|(idx, line)| {
+            crate::detect::agy_screen::pure_horizontal_rule_width(line).map(|width| (idx, width))
+        })
         .collect();
     if rules.len() < 2 {
         return None;
     }
 
-    let last_rule = *rules.last().unwrap();
+    let (last_rule, _) = *rules.last().unwrap();
     let tail_non_empty: Vec<&str> = lines[last_rule + 1..]
         .iter()
         .copied()
@@ -1002,8 +1042,8 @@ fn agy_composer_rows(
         .collect();
 
     let tail_is_footer = tail_non_empty.len() <= 4;
-    let tail_is_dropdown =
-        tail_non_empty.len() <= 20 && agy_tail_has_completion_dropdown(&tail_non_empty);
+    let tail_is_dropdown = tail_non_empty.len() <= 20
+        && crate::detect::agy_screen::agy_tail_has_completion_dropdown(&tail_non_empty);
     if !tail_is_footer && !tail_is_dropdown {
         return None;
     }
@@ -1014,14 +1054,17 @@ fn agy_composer_rows(
 
     // When agy renders its active-items tray between horizontal rules directly
     // below the composer (`───\n> ...\n───\n  ● [...] running\n───\n? for shortcuts`),
-    // recognize the tray by its actual task/subagent markers (and verify the
-    // cursor is not editing inside it), then anchor the composer's bottom border
-    // immediately above the tray.
+    // recognize the tray by its actual task/subagent markers (including clipped
+    // narrow-pane rows like `● [07:44:5…`, while verifying the cursor is not
+    // editing inside it), then anchor the composer's bottom border immediately
+    // above the tray.
     let composer_bottom_idx = if rules.len() >= 3 && tail_is_footer {
-        let tray_top = rules[rules.len() - 2];
+        let (tray_top, tray_rule_width) = rules[rules.len() - 2];
         let tray_end = last_rule;
         let cursor_in_tray = visible_cursor_row.is_some_and(|row| row > tray_top && row < tray_end);
-        if !cursor_in_tray && agy_slice_is_task_tray(&lines[tray_top + 1..tray_end]) {
+        if !cursor_in_tray
+            && agy_slice_is_task_tray(&lines[tray_top + 1..tray_end], tray_rule_width)
+        {
             rules.len() - 2
         } else {
             rules.len() - 1
@@ -1030,7 +1073,7 @@ fn agy_composer_rows(
         rules.len() - 1
     };
 
-    let composer_bottom = rules[composer_bottom_idx];
+    let (composer_bottom, _) = rules[composer_bottom_idx];
 
     // Scan upward from `composer_bottom` to find the nearest horizontal rule
     // whose following line starts with the composer prompt glyph (`> `).
@@ -1038,7 +1081,7 @@ fn agy_composer_rows(
     // horizontal-rule-looking continuation line (both with and without a task
     // tray below the composer).
     for top_idx in (0..composer_bottom_idx).rev() {
-        let top_rule = rules[top_idx];
+        let (top_rule, top_rule_width) = rules[top_idx];
         let Some(prompt_glyph_byte) =
             agy_composer_box_prompt_byte(&lines, top_rule, composer_bottom)
         else {
@@ -1062,7 +1105,12 @@ fn agy_composer_rows(
                 }
             }
         }
-        return Some((top_rule + 1, composer_bottom, prompt_glyph_byte));
+        return Some((
+            top_rule + 1,
+            composer_bottom,
+            prompt_glyph_byte,
+            top_rule_width,
+        ));
     }
 
     None
@@ -1084,7 +1132,71 @@ fn has_bracketed_clock_timestamp(text: &str) -> bool {
     })
 }
 
-fn agy_line_is_task_tray_item(line: &str) -> bool {
+/// True when `text` starts with a narrow-pane clipped `[HH:MM:SS]` clock
+/// timestamp prefix such as `[07:44:5…`, `[07:44…`, `[07:…`, or `[07…`.
+fn starts_with_clipped_clock_timestamp(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix('[') else {
+        return false;
+    };
+    let rest = rest
+        .strip_suffix("...")
+        .or_else(|| rest.strip_suffix('…'))
+        .unwrap_or(rest);
+    if rest.len() < 2 {
+        return false;
+    }
+    const PATTERN: [u8; 9] = [b'D', b'D', b':', b'D', b'D', b':', b'D', b'D', b']'];
+    if rest.len() > PATTERN.len() {
+        return false;
+    }
+    rest.bytes().zip(PATTERN).all(|(b, pat)| match pat {
+        b'D' => b.is_ascii_digit(),
+        lit => b == lit,
+    })
+}
+
+fn is_clipped_narrow_tray_status(after_marker: &str, rule_width: usize) -> bool {
+    if rule_width > 24 {
+        return false;
+    }
+    let Some(prefix) = after_marker
+        .strip_suffix("...")
+        .or_else(|| after_marker.strip_suffix('…'))
+        .map(str::trim_end)
+    else {
+        return false;
+    };
+    let lower = prefix.to_lowercase();
+    if lower.len() < 3 {
+        return false;
+    }
+    const TRAY_STATUS_WORDS: &[&str] = &[
+        "running",
+        "working",
+        "completed",
+        "failed",
+        "queued",
+        "pending",
+        "subagent",
+        "task",
+    ];
+    if TRAY_STATUS_WORDS
+        .iter()
+        .any(|word| word.starts_with(&lower))
+    {
+        return true;
+    }
+    // Clipped count header like `· 2 task…` or `· 1 suba…`.
+    if let Some((digits, word)) = lower.split_once(' ') {
+        return !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && !word.is_empty()
+            && ("tasks".starts_with(word) || "subagents".starts_with(word));
+    }
+    false
+}
+
+fn agy_line_is_task_tray_item(line: &str, rule_width: usize) -> bool {
     let trimmed = line.trim();
     let Some(first) = trimmed.chars().next() else {
         return false;
@@ -1096,6 +1208,7 @@ fn agy_line_is_task_tray_item(line: &str) -> bool {
     if !has_marker {
         return false;
     }
+    let after_marker = trimmed[first.len_utf8()..].trim_start();
     let lower = trimmed.to_lowercase();
     lower.contains("running")
         || lower.contains("working")
@@ -1107,6 +1220,8 @@ fn agy_line_is_task_tray_item(line: &str) -> bool {
         || lower.contains("task")
         || lower.contains("subagent")
         || has_bracketed_clock_timestamp(trimmed)
+        || starts_with_clipped_clock_timestamp(after_marker)
+        || is_clipped_narrow_tray_status(after_marker, rule_width)
 }
 
 fn agy_line_is_task_tray_overflow(line: &str) -> bool {
@@ -1115,11 +1230,11 @@ fn agy_line_is_task_tray_overflow(line: &str) -> bool {
         && trimmed.to_lowercase().contains("more")
 }
 
-fn agy_slice_is_task_tray(slice: &[&str]) -> bool {
+fn agy_slice_is_task_tray(slice: &[&str], rule_width: usize) -> bool {
     if !(1..=8).contains(&slice.len()) {
         return false;
     }
-    if agy_composer_prompt_glyph_byte(slice[0]).is_some() {
+    if crate::detect::agy_screen::agy_composer_prompt_glyph_byte(slice[0]).is_some() {
         return false;
     }
     let mut saw_item = false;
@@ -1127,7 +1242,7 @@ fn agy_slice_is_task_tray(slice: &[&str]) -> bool {
         if line.trim().is_empty() {
             continue;
         }
-        if agy_line_is_task_tray_item(line) {
+        if agy_line_is_task_tray_item(line, rule_width) {
             saw_item = true;
         } else if !agy_line_is_task_tray_overflow(line) {
             return false;
@@ -1144,32 +1259,7 @@ fn agy_composer_box_prompt_byte(
     if top_rule + 1 >= bottom_rule {
         return None;
     }
-    agy_composer_prompt_glyph_byte(lines[top_rule + 1])
-}
-
-fn agy_composer_prompt_glyph_byte(line: &str) -> Option<usize> {
-    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
-    if leading_spaces > 2 {
-        return None;
-    }
-    let rest = &line[leading_spaces..];
-    let after_glyph = rest.strip_prefix('>')?;
-    if after_glyph.is_empty() || after_glyph.starts_with(' ') || after_glyph.starts_with('\u{a0}') {
-        Some(leading_spaces)
-    } else {
-        None
-    }
-}
-
-fn agy_tail_has_completion_dropdown(tail_non_empty: &[&str]) -> bool {
-    tail_non_empty.iter().rev().take(3).any(|line| {
-        let lower = line.to_lowercase();
-        (lower.contains("navigate")
-            && lower.contains("enter select")
-            && lower.contains("tab complete"))
-            || lower.contains("fetching matches for")
-            || lower.trim() == "esc cancel"
-    })
+    crate::detect::agy_screen::agy_composer_prompt_glyph_byte(lines[top_rule + 1])
 }
 
 fn agy_screen_has_modal_dialog(screen: &str) -> bool {

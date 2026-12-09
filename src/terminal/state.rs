@@ -380,6 +380,11 @@ pub struct TerminalState {
     /// the author of composer text. Durable because the fact is only observable
     /// at the moment the watch is discarded.
     pub(crate) prompt_claim_retired: bool,
+    /// Monotonic write sequence of the latest prompt or direct write whose
+    /// composer/turn attribution has been committed to this terminal. Stale
+    /// asynchronous attribution events carrying a lower-or-equal sequence are
+    /// ignored so late events can never clobber a newer write.
+    pub(crate) last_prompt_write_seq: u64,
     /// Coordinated state for auto-dismissing `agy`'s proactive feedback survey
     /// with `0`: prevents duplicate concurrent `0` writes and starts the 1.5s
     /// cooldown only after acknowledged delivery at the PTY actor boundary.
@@ -518,6 +523,7 @@ impl TerminalState {
             prompt_submit_abandoned: None,
             displaced_submit_unknown: false,
             prompt_claim_retired: false,
+            last_prompt_write_seq: 0,
             agy_survey_dismiss: std::sync::Arc::new(std::sync::Mutex::new(
                 AgySurveyDismissState::default(),
             )),
@@ -607,6 +613,43 @@ impl TerminalState {
             self.agent_process_acquisition_pending = false;
         }
         suppress_completion
+    }
+
+    /// Advance the attribution write-order fence when a direct main-loop write
+    /// (keyboard, `pane.write`, `agent.send_keys`) mutates composer/turn state,
+    /// so an older in-flight async prompt attribution cannot clobber it later.
+    pub(crate) fn advance_prompt_write_seq_fence(&mut self) {
+        self.last_prompt_write_seq = self
+            .last_prompt_write_seq
+            .max(crate::pty::actor::next_pty_write_seq());
+    }
+
+    /// Commit positive-write prompt attribution (submit watch, composer write,
+    /// and turn origin) stamped with the serialized PTY writer's byte-0
+    /// `write_seq`. Returns `false` and leaves terminal state untouched when
+    /// `write_seq <= self.last_prompt_write_seq`.
+    pub(crate) fn commit_prompt_attribution(
+        &mut self,
+        write_seq: u64,
+        attempt_id: String,
+        baseline_content_seq: u64,
+        origin: TurnOrigin,
+        submit_watch: std::sync::Arc<super::PromptSubmitWatch>,
+    ) -> bool {
+        if write_seq <= self.last_prompt_write_seq {
+            return false;
+        }
+        self.last_prompt_write_seq = write_seq;
+        self.record_prompt_submit_watch(submit_watch);
+        if self.is_agent_terminal() {
+            self.record_composer_write_with_attempt_id(
+                super::ComposerInputSource::AgentPrompt,
+                baseline_content_seq,
+                attempt_id,
+            );
+        }
+        self.record_input_origin(origin);
+        true
     }
 
     pub(crate) fn record_composer_write(

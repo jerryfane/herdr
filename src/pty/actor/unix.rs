@@ -77,8 +77,9 @@ enum PtyIoDataCommand {
         text: Bytes,
         enter: Bytes,
         delay: Duration,
+        deadline: Option<Instant>,
         guard: Option<super::SubmissionGuard>,
-        reply: std_mpsc::Sender<std::io::Result<()>>,
+        reply: std_mpsc::Sender<super::SubmissionAck>,
     },
 }
 
@@ -152,8 +153,8 @@ impl PtyIoActorHandle {
         text: Bytes,
         enter: Bytes,
         delay: Duration,
-    ) -> std::io::Result<std_mpsc::Receiver<std::io::Result<()>>> {
-        self.queue_user_input_submission_guarded(text, enter, delay, None)
+    ) -> std::io::Result<std_mpsc::Receiver<super::SubmissionAck>> {
+        self.queue_user_input_submission_guarded(text, enter, delay, None, None)
     }
 
     pub(crate) fn queue_user_input_submission_guarded(
@@ -161,8 +162,9 @@ impl PtyIoActorHandle {
         text: Bytes,
         enter: Bytes,
         delay: Duration,
+        deadline: Option<Instant>,
         guard: Option<super::SubmissionGuard>,
-    ) -> std::io::Result<std_mpsc::Receiver<std::io::Result<()>>> {
+    ) -> std::io::Result<std_mpsc::Receiver<super::SubmissionAck>> {
         let user_writes = self
             .user_writes
             .lock()
@@ -179,6 +181,7 @@ impl PtyIoActorHandle {
                 text,
                 enter,
                 delay,
+                deadline,
                 guard,
                 reply: reply_tx,
             })
@@ -481,9 +484,19 @@ struct PtyIoActorRunner {
 struct ActiveSubmission {
     enter: Bytes,
     delay: Duration,
+    deadline: Option<Instant>,
+    text_written: bool,
+    write_seq: Option<u64>,
     phase: SubmissionPhase,
     guard: Option<super::SubmissionGuard>,
-    reply: std_mpsc::Sender<std::io::Result<()>>,
+    reply: std_mpsc::Sender<super::SubmissionAck>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlushOutcome {
+    Pending,
+    CompletedBoundary(SubmissionBoundary),
+    SubmissionAborted,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -515,7 +528,7 @@ impl PtyIoActorRunner {
     }
 
     fn enqueue_submission_write(&mut self, bytes: Bytes, boundary: SubmissionBoundary) {
-        if !bytes.is_empty() {
+        if !bytes.is_empty() || boundary == SubmissionBoundary::Text {
             self.pending_writes.push_back(PendingWrite {
                 bytes,
                 boundary: Some(boundary),
@@ -528,6 +541,41 @@ impl PtyIoActorRunner {
         self.fail_active_submission(std::io::Error::new(kind, message));
     }
 
+    fn expire_active_submission_if_deadline_passed(&mut self) -> bool {
+        let expired = self.active_submission.as_ref().is_some_and(|submission| {
+            !submission.text_written
+                && submission
+                    .deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+        });
+        if !expired {
+            return false;
+        }
+        if let Some(pos) = self
+            .pending_writes
+            .iter()
+            .position(|write| write.boundary == Some(SubmissionBoundary::Text))
+        {
+            debug_assert!(pos > 0 || self.current_write_offset == 0);
+            self.pending_writes.remove(pos);
+        }
+        if let Some(submission) = self.active_submission.take() {
+            if let Some(watch) = submission
+                .guard
+                .as_ref()
+                .and_then(|guard| guard.watch.as_ref())
+            {
+                watch
+                    .abandoned
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let _ = submission.reply.send(super::SubmissionAck::unwritten(
+                super::input_submission_timed_out(),
+            ));
+        }
+        true
+    }
+
     fn run(&mut self) {
         let mut should_exit = false;
         while !should_exit {
@@ -537,11 +585,18 @@ impl PtyIoActorRunner {
             }
 
             self.apply_pending_controls();
+            let mut submission_finished = self.expire_active_submission_if_deadline_passed();
 
             if !self.pending_writes.is_empty() {
                 match self.flush_pending_writes_once() {
-                    Ok(Some(boundary)) => self.complete_submission_boundary(boundary),
-                    Ok(None) => {}
+                    Ok(FlushOutcome::CompletedBoundary(boundary)) => {
+                        self.complete_submission_boundary(boundary);
+                        submission_finished = self.active_submission.is_none();
+                    }
+                    Ok(FlushOutcome::SubmissionAborted) => {
+                        submission_finished = true;
+                    }
+                    Ok(FlushOutcome::Pending) => {}
                     Err(err) => {
                         self.fail_active_submission(err);
                         break;
@@ -549,7 +604,10 @@ impl PtyIoActorRunner {
                 }
             }
             self.schedule_submission_enter();
-            if self.active_submission.is_none() && self.pending_handoff.is_some() {
+            if self.active_submission.is_none()
+                && (self.pending_handoff.is_some()
+                    || (submission_finished && !self.data_rx.is_empty()))
+            {
                 continue;
             }
 
@@ -578,10 +636,13 @@ impl PtyIoActorRunner {
                     {
                         break;
                     }
+                    self.expire_active_submission_if_deadline_passed();
                     if readiness.pty_write_ready && !self.pending_writes.is_empty() {
                         match self.flush_pending_writes_once() {
-                            Ok(Some(boundary)) => self.complete_submission_boundary(boundary),
-                            Ok(None) => {}
+                            Ok(FlushOutcome::CompletedBoundary(boundary)) => {
+                                self.complete_submission_boundary(boundary);
+                            }
+                            Ok(FlushOutcome::SubmissionAborted) | Ok(FlushOutcome::Pending) => {}
                             Err(err) => {
                                 self.fail_active_submission(err);
                                 break;
@@ -671,48 +732,32 @@ impl PtyIoActorRunner {
                 text,
                 enter,
                 delay,
+                deadline,
                 guard,
                 reply,
             } => {
                 if self.state == ActorState::Running {
-                    if guard
-                        .as_ref()
-                        .and_then(|guard| guard.before_text.as_ref())
-                        .is_some_and(|check| !check())
-                    {
-                        if let Some(watch) = guard.as_ref().and_then(|guard| guard.watch.as_ref()) {
-                            watch
-                                .abandoned
-                                .store(true, std::sync::atomic::Ordering::SeqCst);
-                        }
-                        tracing::warn!(
-                            event = "pty.submission.text_withheld",
-                            subsystem = "pty",
-                            "PTY input text withheld at actor boundary: pre-write guard failed"
-                        );
-                        let _ = reply.send(Err(super::submission_text_unwritten(
-                            &std::io::Error::new(
-                                std::io::ErrorKind::Interrupted,
-                                "pane state changed before prompt text write",
-                            ),
-                        )));
-                        return false;
-                    }
-                    let phase = if text.is_empty() {
-                        SubmissionPhase::WaitingUntil(Instant::now() + delay)
-                    } else {
-                        self.enqueue_submission_write(text, SubmissionBoundary::Text);
-                        SubmissionPhase::WritingText
-                    };
+                    // Never evaluate `before_text` or `deadline` at dequeue time:
+                    // prior buffered writes may still be ahead in `pending_writes`.
+                    // Both are enforced right before writing byte 0 in the writer loop.
+                    self.enqueue_submission_write(text, SubmissionBoundary::Text);
                     self.active_submission = Some(ActiveSubmission {
                         enter,
                         delay,
-                        phase,
+                        deadline,
+                        text_written: false,
+                        write_seq: None,
+                        phase: SubmissionPhase::WritingText,
                         guard,
                         reply,
                     });
                 } else {
-                    let _ = reply.send(Err(std::io::Error::new(
+                    if let Some(watch) = guard.as_ref().and_then(|guard| guard.watch.as_ref()) {
+                        watch
+                            .abandoned
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    let _ = reply.send(super::SubmissionAck::unwritten(std::io::Error::new(
                         std::io::ErrorKind::BrokenPipe,
                         "pty actor is not accepting input",
                     )));
@@ -920,7 +965,11 @@ impl PtyIoActorRunner {
                 if complete_now {
                     if let Some(submission) = self.active_submission.take() {
                         debug_assert!(matches!(submission.phase, SubmissionPhase::WritingText));
-                        let _ = submission.reply.send(Ok(()));
+                        let _ = submission.reply.send(super::SubmissionAck {
+                            text_written: submission.text_written,
+                            write_seq: submission.write_seq,
+                            result: Ok(()),
+                        });
                     }
                     return;
                 }
@@ -944,7 +993,11 @@ impl PtyIoActorRunner {
                         .submitted
                         .store(true, std::sync::atomic::Ordering::SeqCst);
                 }
-                let _ = submission.reply.send(Ok(()));
+                let _ = submission.reply.send(super::SubmissionAck {
+                    text_written: submission.text_written,
+                    write_seq: submission.write_seq,
+                    result: Ok(()),
+                });
             }
         }
     }
@@ -981,15 +1034,23 @@ impl PtyIoActorRunner {
                     subsystem = "pty",
                     "delayed PTY input withheld: pane occupant changed during the submit delay"
                 );
-                let _ = submission.reply.send(Err(std::io::Error::new(
-                    std::io::ErrorKind::Interrupted,
-                    "pane occupant changed before prompt submission",
-                )));
+                let _ = submission.reply.send(super::SubmissionAck {
+                    text_written: submission.text_written,
+                    write_seq: submission.write_seq,
+                    result: Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "pane occupant changed before prompt submission",
+                    )),
+                });
                 return;
             }
             if enter.is_empty() {
                 let submission = self.active_submission.take().unwrap();
-                let _ = submission.reply.send(Ok(()));
+                let _ = submission.reply.send(super::SubmissionAck {
+                    text_written: submission.text_written,
+                    write_seq: submission.write_seq,
+                    result: Ok(()),
+                });
             } else {
                 self.active_submission.as_mut().unwrap().phase = SubmissionPhase::WritingEnter;
                 self.enqueue_submission_write(enter, SubmissionBoundary::Enter);
@@ -998,11 +1059,15 @@ impl PtyIoActorRunner {
     }
 
     fn poll_timeout_ms(&self) -> i32 {
-        let Some(ActiveSubmission {
-            phase: SubmissionPhase::WaitingUntil(deadline),
-            ..
-        }) = self.active_submission.as_ref()
-        else {
+        let Some(submission) = self.active_submission.as_ref() else {
+            return ACTOR_IDLE_POLL_MS;
+        };
+        let wake_at = match submission.phase {
+            SubmissionPhase::WaitingUntil(enter_at) => Some(enter_at),
+            SubmissionPhase::WritingText if !submission.text_written => submission.deadline,
+            SubmissionPhase::WritingText | SubmissionPhase::WritingEnter => None,
+        };
+        let Some(deadline) = wake_at else {
             return ACTOR_IDLE_POLL_MS;
         };
         deadline
@@ -1014,13 +1079,6 @@ impl PtyIoActorRunner {
 
     fn fail_active_submission(&mut self, err: std::io::Error) {
         if let Some(submission) = self.active_submission.take() {
-            let err = if matches!(submission.phase, SubmissionPhase::WritingText)
-                && err.kind() != std::io::ErrorKind::TimedOut
-            {
-                super::submission_text_unwritten(&err)
-            } else {
-                err
-            };
             if let Some(watch) = submission
                 .guard
                 .as_ref()
@@ -1030,7 +1088,11 @@ impl PtyIoActorRunner {
                     .abandoned
                     .store(true, std::sync::atomic::Ordering::SeqCst);
             }
-            let _ = submission.reply.send(Err(err));
+            let _ = submission.reply.send(super::SubmissionAck {
+                text_written: submission.text_written,
+                write_seq: submission.write_seq,
+                result: Err(err),
+            });
         }
     }
 
@@ -1038,14 +1100,69 @@ impl PtyIoActorRunner {
         self.data_rx.close();
         self.fail_active_submission(input_submission_closed_error());
         while let Some(command) = self.data_rx.blocking_recv() {
-            if let PtyIoDataCommand::SubmitUserInput { reply, .. } = command {
-                let _ = reply.send(Err(input_submission_closed_error()));
+            if let PtyIoDataCommand::SubmitUserInput { guard, reply, .. } = command {
+                if let Some(watch) = guard.as_ref().and_then(|guard| guard.watch.as_ref()) {
+                    watch
+                        .abandoned
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                let _ = reply.send(super::SubmissionAck::unwritten(
+                    input_submission_closed_error(),
+                ));
             }
         }
     }
 
-    fn flush_pending_writes_once(&mut self) -> std::io::Result<Option<SubmissionBoundary>> {
-        while let Some(write) = self.pending_writes.front() {
+    fn flush_pending_writes_once(&mut self) -> std::io::Result<FlushOutcome> {
+        while let Some(front_boundary) = self.pending_writes.front().map(|write| write.boundary) {
+            let is_text_byte_zero =
+                front_boundary == Some(SubmissionBoundary::Text) && self.current_write_offset == 0;
+            if is_text_byte_zero {
+                if self.expire_active_submission_if_deadline_passed() {
+                    return Ok(FlushOutcome::SubmissionAborted);
+                }
+                let guard_refused = self
+                    .active_submission
+                    .as_ref()
+                    .and_then(|submission| submission.guard.as_ref())
+                    .and_then(|guard| guard.before_text.as_ref())
+                    .is_some_and(|check| !check());
+                if guard_refused {
+                    self.pending_writes.pop_front();
+                    if let Some(submission) = self.active_submission.take() {
+                        if let Some(watch) = submission
+                            .guard
+                            .as_ref()
+                            .and_then(|guard| guard.watch.as_ref())
+                        {
+                            watch
+                                .abandoned
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        tracing::warn!(
+                            event = "pty.submission.text_withheld",
+                            subsystem = "pty",
+                            "PTY input text withheld at actor byte-0 boundary: pre-write guard failed"
+                        );
+                        let _ = submission.reply.send(super::SubmissionAck::unwritten(
+                            super::submission_text_unwritten(&std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "pane state changed before prompt text write",
+                            )),
+                        ));
+                    }
+                    return Ok(FlushOutcome::SubmissionAborted);
+                }
+                if self
+                    .pending_writes
+                    .front()
+                    .is_some_and(|write| write.bytes.is_empty())
+                {
+                    self.pending_writes.pop_front();
+                    return Ok(FlushOutcome::CompletedBoundary(SubmissionBoundary::Text));
+                }
+            }
+            let write = self.pending_writes.front().unwrap();
             let chunk = &write.bytes[self.current_write_offset..];
             match self.file.as_ref().write(chunk) {
                 Ok(0) => {
@@ -1055,18 +1172,36 @@ impl PtyIoActorRunner {
                     ));
                 }
                 Ok(written) => {
+                    if is_text_byte_zero {
+                        if let Some(submission) = self.active_submission.as_mut() {
+                            let seq = super::next_pty_write_seq();
+                            submission.text_written = true;
+                            submission.write_seq = Some(seq);
+                            if let Some(hook) = submission
+                                .guard
+                                .as_mut()
+                                .and_then(|guard| guard.on_first_byte_written.take())
+                            {
+                                hook(seq);
+                            }
+                        }
+                    }
                     self.current_write_offset += written;
                     if self.current_write_offset >= write.bytes.len() {
                         let completed = self.pending_writes.pop_front().unwrap();
                         self.current_write_offset = 0;
                         if let Some(boundary) = completed.boundary {
                             self.file.as_ref().flush()?;
-                            return Ok(Some(boundary));
+                            return Ok(FlushOutcome::CompletedBoundary(boundary));
                         }
                     }
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => return Ok(None),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    return Ok(FlushOutcome::Pending);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                    return Ok(FlushOutcome::Pending);
+                }
                 Err(err) => {
                     warn!(pane = self.pane_id, err = %err, "PTY actor write failed");
                     self.pending_writes.clear();
@@ -1076,7 +1211,7 @@ impl PtyIoActorRunner {
             }
         }
         self.file.as_ref().flush()?;
-        Ok(None)
+        Ok(FlushOutcome::Pending)
     }
 
     fn resize(&self, resize: PtyResize) {
@@ -1249,7 +1384,7 @@ mod tests {
 
         assert_eq!(
             runner.flush_pending_writes_once().unwrap(),
-            Some(SubmissionBoundary::Text)
+            FlushOutcome::CompletedBoundary(SubmissionBoundary::Text)
         );
         assert_eq!(
             runner.pending_writes[0].bytes,
@@ -1298,10 +1433,10 @@ mod tests {
         handle
             .try_write_user_input(Bytes::from_static(b"user"))
             .expect("ordinary input queues behind submission");
-        completion
-            .recv()
-            .expect("actor reports submission")
-            .expect("submission completes");
+        let ack = completion.recv().expect("actor reports submission");
+        assert!(ack.text_written);
+        assert!(ack.write_seq.is_some());
+        ack.result.expect("submission completes");
         let (prompt_completed, enter_received, enter, user) = reader.join().expect("reader joins");
 
         assert_eq!(enter, *b"\r");
@@ -1313,10 +1448,12 @@ mod tests {
             Bytes::from_static(b"\r"),
             Duration::ZERO,
         ) {
-            Ok(completion) => completion
-                .recv()
-                .expect("actor reports submission")
-                .expect_err("closed PTY rejects submission"),
+            Ok(completion) => {
+                let ack = completion.recv().expect("actor reports submission");
+                assert!(!ack.text_written);
+                assert!(ack.write_seq.is_none());
+                ack.result.expect_err("closed PTY rejects submission")
+            }
             Err(err) => err,
         };
 
@@ -1342,10 +1479,11 @@ mod tests {
         peer.read_exact(&mut enter)
             .expect("peer receives enter for empty prompt");
         assert_eq!(enter, *b"\r");
-        completion
+        let empty_ack = completion
             .recv_timeout(Duration::from_secs(1))
-            .expect("actor reports empty prompt submission")
-            .expect("empty prompt submission completes");
+            .expect("actor reports empty prompt submission");
+        assert!(!empty_ack.text_written);
+        empty_ack.result.expect("empty prompt submission completes");
 
         let completion = handle
             .queue_user_input_submission(
@@ -1361,10 +1499,12 @@ mod tests {
         peer.read_exact(&mut prompt)
             .expect("peer receives prompt before empty enter");
         assert_eq!(&prompt, b"prompt");
-        completion
+        let enter_ack = completion
             .recv_timeout(Duration::from_secs(1))
-            .expect("actor reports empty enter submission")
-            .expect("empty enter submission completes");
+            .expect("actor reports empty enter submission");
+        assert!(enter_ack.text_written);
+        assert!(enter_ack.write_seq.is_some());
+        enter_ack.result.expect("empty enter submission completes");
         handoff
             .join()
             .expect("handoff thread joins")
@@ -1386,9 +1526,13 @@ mod tests {
         peer.read_exact(&mut prompt).expect("peer receives prompt");
         drop(peer);
 
-        let err = completion
+        let ack = completion
             .recv_timeout(Duration::from_secs(1))
-            .expect("actor reports peer closure")
+            .expect("actor reports peer closure");
+        assert!(ack.text_written);
+        assert!(ack.write_seq.is_some());
+        let err = ack
+            .result
             .expect_err("peer closure fails the active submission");
         assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
     }
@@ -1414,13 +1558,20 @@ mod tests {
             .expect("second submission queues");
 
         drop(peer);
-        let active_err = active
+        let active_ack = active
             .recv_timeout(Duration::from_secs(1))
-            .expect("actor reports active submission")
+            .expect("actor reports active submission");
+        assert!(active_ack.text_written);
+        let active_err = active_ack
+            .result
             .expect_err("peer closure fails active submission");
-        let buffered_err = buffered
+        let buffered_ack = buffered
             .recv_timeout(Duration::from_secs(1))
-            .expect("actor reports buffered submission")
+            .expect("actor reports buffered submission");
+        assert!(!buffered_ack.text_written);
+        assert!(buffered_ack.write_seq.is_none());
+        let buffered_err = buffered_ack
+            .result
             .expect_err("peer closure fails buffered submission");
 
         assert_eq!(active_err.kind(), std::io::ErrorKind::BrokenPipe);
@@ -1469,10 +1620,13 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .expect("reader exit callback attempts submission")
         {
-            Ok(completion) => completion
-                .recv_timeout(Duration::from_secs(1))
-                .expect("actor reports submission")
-                .expect_err("closed actor rejects submission"),
+            Ok(completion) => {
+                let ack = completion
+                    .recv_timeout(Duration::from_secs(1))
+                    .expect("actor reports submission");
+                assert!(!ack.text_written);
+                ack.result.expect_err("closed actor rejects submission")
+            }
             Err(err) => err,
         };
 
@@ -1584,10 +1738,11 @@ mod tests {
             marker.as_ref()
         );
         assert_eq!(received_input.last(), Some(&b'\r'));
-        completion
+        let ack = completion
             .recv_timeout(Duration::from_secs(1))
-            .expect("actor reports submission")
-            .expect("submission completes");
+            .expect("actor reports submission");
+        assert!(ack.text_written);
+        ack.result.expect("submission completes");
         handoff
             .join()
             .expect("handoff thread joins")
@@ -1984,5 +2139,220 @@ mod tests {
 
         let _ = peer.write_all(b"ignored");
         assert!(read_rx.recv_timeout(Duration::from_millis(150)).is_err());
+    }
+
+    #[test]
+    fn blocked_unix_writer_rechecks_before_text_right_before_byte_0() {
+        let (handle, mut peer, _read_rx) = actor_with_socket_pair(false);
+        // Fill socket buffer so the writer blocks behind buffered bytes.
+        let filler = Bytes::from(vec![b'X'; 64 * 1024]);
+        let mut total_filler = 0usize;
+        for _ in 0..32 {
+            handle
+                .try_write_user_input(filler.clone())
+                .expect("queue filler");
+            total_filler += filler.len();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+
+        // Guard is TRUE at dequeue time, then turns FALSE while blocked before byte 0.
+        let allowed = Arc::new(AtomicBool::new(true));
+        let guard_flag = Arc::clone(&allowed);
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        let hook_flag = Arc::clone(&hook_fired);
+        let reply_rx = handle
+            .queue_user_input_submission_guarded(
+                Bytes::from_static(b"0"),
+                Bytes::new(),
+                Duration::ZERO,
+                None,
+                Some(super::super::SubmissionGuard {
+                    before_text: Some(Arc::new(move || guard_flag.load(Ordering::SeqCst))),
+                    on_first_byte_written: Some(Box::new(move |_| {
+                        hook_flag.store(true, Ordering::SeqCst);
+                    })),
+                    occupant_unchanged: Arc::new(|| true),
+                    watch: None,
+                }),
+            )
+            .expect("queue guarded 0");
+
+        std::thread::sleep(Duration::from_millis(50));
+        allowed.store(false, Ordering::SeqCst);
+
+        peer.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut received = Vec::new();
+        let mut buf = [0u8; 16384];
+        loop {
+            match peer.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => received.extend_from_slice(&buf[..n]),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    break
+                }
+                Err(e) => panic!("peer read error: {e}"),
+            }
+        }
+
+        let ack = reply_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reply");
+        assert_eq!(
+            received.len(),
+            total_filler,
+            "stale 0 byte must not leak into blocked socket"
+        );
+        assert!(!ack.text_written);
+        assert!(ack.write_seq.is_none());
+        assert!(!hook_fired.load(Ordering::SeqCst));
+        assert_eq!(
+            ack.result.unwrap_err().kind(),
+            super::super::SUBMISSION_TEXT_UNWRITTEN
+        );
+
+        // Subsequent writes still succeed on the live actor.
+        let next_rx = handle
+            .queue_user_input_submission(
+                Bytes::from_static(b"ok"),
+                Bytes::from_static(b"\r"),
+                Duration::ZERO,
+            )
+            .expect("next submission queues");
+        let mut tail = [0u8; 3];
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        peer.read_exact(&mut tail)
+            .expect("peer reads next submission");
+        assert_eq!(&tail, b"ok\r");
+        let next_ack = next_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("next ack");
+        assert!(next_ack.text_written);
+        assert!(next_ack.write_seq.is_some());
+        next_ack.result.expect("next submission succeeds");
+        handle.shutdown();
+    }
+
+    #[test]
+    fn blocked_unix_writer_expires_submission_at_deadline_without_writing() {
+        let (handle, mut peer, _read_rx) = actor_with_socket_pair(false);
+        let filler = Bytes::from(vec![b'Y'; 64 * 1024]);
+        let mut total_filler = 0usize;
+        for _ in 0..32 {
+            handle
+                .try_write_user_input(filler.clone())
+                .expect("queue filler");
+            total_filler += filler.len();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        let hook_flag = Arc::clone(&hook_fired);
+        let started = Instant::now();
+        let reply_rx = handle
+            .queue_user_input_submission_guarded(
+                Bytes::from_static(b"0"),
+                Bytes::new(),
+                Duration::ZERO,
+                Some(started + Duration::from_millis(80)),
+                Some(super::super::SubmissionGuard {
+                    before_text: Some(Arc::new(|| true)),
+                    on_first_byte_written: Some(Box::new(move |_| {
+                        hook_flag.store(true, Ordering::SeqCst);
+                    })),
+                    occupant_unchanged: Arc::new(|| true),
+                    watch: None,
+                }),
+            )
+            .expect("queue deadline-bound 0");
+
+        // Do NOT drain peer yet: actor must wake on the deadline and time out promptly.
+        let ack = reply_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("deadline expires promptly while writer is blocked");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "must wake on deadline rather than idle poll"
+        );
+        assert!(!ack.text_written);
+        assert!(ack.write_seq.is_none());
+        assert!(!hook_fired.load(Ordering::SeqCst));
+        assert_eq!(ack.result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+
+        // Drain peer after timeout: zero bytes of `0` may ever arrive.
+        peer.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut received = Vec::new();
+        let mut buf = [0u8; 16384];
+        loop {
+            match peer.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => received.extend_from_slice(&buf[..n]),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    break
+                }
+                Err(e) => panic!("peer read error: {e}"),
+            }
+        }
+        assert_eq!(
+            received.len(),
+            total_filler,
+            "expired 0 must never be written after socket drains"
+        );
+        handle.shutdown();
+    }
+
+    #[test]
+    fn shutdown_with_blocked_queued_submission_reports_text_unwritten() {
+        let (handle, _peer, _read_rx) = actor_with_socket_pair(false);
+        let filler = Bytes::from(vec![b'Z'; 64 * 1024]);
+        for _ in 0..32 {
+            handle
+                .try_write_user_input(filler.clone())
+                .expect("queue filler");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        let hook_flag = Arc::clone(&hook_fired);
+        let reply_rx = handle
+            .queue_user_input_submission_guarded(
+                Bytes::from_static(b"never-written"),
+                Bytes::from_static(b"\r"),
+                Duration::ZERO,
+                None,
+                Some(super::super::SubmissionGuard {
+                    before_text: Some(Arc::new(|| true)),
+                    on_first_byte_written: Some(Box::new(move |_| {
+                        hook_flag.store(true, Ordering::SeqCst);
+                    })),
+                    occupant_unchanged: Arc::new(|| true),
+                    watch: None,
+                }),
+            )
+            .expect("queue submission");
+
+        std::thread::sleep(Duration::from_millis(30));
+        handle.shutdown();
+
+        let ack = reply_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("shutdown replies to queued submission");
+        assert!(
+            !ack.text_written,
+            "shutdown before byte 0 must report text_written=false"
+        );
+        assert!(ack.write_seq.is_none());
+        assert!(!hook_fired.load(Ordering::SeqCst));
+        assert_eq!(
+            ack.result.unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
     }
 }
