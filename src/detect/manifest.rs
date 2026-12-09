@@ -873,7 +873,7 @@ fn agy_composer_visual_observation(
         .skip(start_row)
         .any(|(row, line)| {
             line.char_indices().any(|(byte_idx, ch)| {
-                !(row == start_row && byte_idx == prompt_glyph_byte) && !ch.is_whitespace()
+                !(ch.is_whitespace() || (row == start_row && byte_idx == prompt_glyph_byte))
             })
         });
 
@@ -1030,7 +1030,7 @@ fn agy_composer_cursor_observation(
         let mut col = 0usize;
         for (byte_idx, ch) in line.char_indices() {
             let width = ch.width().unwrap_or(0);
-            if !(row == start_row && byte_idx == prompt_glyph_byte) && !ch.is_whitespace() {
+            if !(ch.is_whitespace() || (row == start_row && byte_idx == prompt_glyph_byte)) {
                 if row < cursor_row || (row == cursor_row && col < usize::from(cursor.x)) {
                     left = true;
                 } else if row == cursor_row && col == usize::from(cursor.x) {

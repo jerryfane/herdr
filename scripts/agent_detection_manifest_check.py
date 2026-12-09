@@ -59,6 +59,12 @@ MAX_MATCHER_CHARS = 512
 # bundled manifest's engine ships. Maps agent id to (bundled version, published
 # version, published sha256). Remove an entry once the bundled manifest ships.
 STAGED_PUBLISHED_MANIFESTS: dict[str, tuple[str, str, str]] = {
+    # Keep engine-1 agy clients on the published manifest until engine-5 composer verification ships.
+    "agy": (
+        "2026.12.09.1",
+        "2026.12.01.2",
+        "b99c5e8520f6111473b37330fbb5a68d7dfbead44f1a60145be445504172f507",
+    ),
     # Keep engine-2 Claude clients on the published manifest until engine-5 input rules ship.
     "claude": (
         "2026.10.21.1",
