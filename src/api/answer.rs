@@ -34,18 +34,6 @@ use crate::api::ApiRequestSender;
 /// is still writing its tool result cannot press Enter a second time.
 const CLAIM_TTL: Duration = Duration::from_secs(60);
 
-/// Minimum visible PTY height before screen-driving `agent.answer*` /
-/// `agent.dismiss_ask` acquires a temporary viewport lease so the agent's Ask
-/// UI is not clipped.
-const MIN_ASK_ROWS: u16 = 32;
-/// Temporary PTY dimensions requested while driving an Ask UI on a short pane.
-const TARGET_ASK_ROWS: u16 = 40;
-const TARGET_ASK_COLS: u16 = 100;
-/// Generous abandonment backstop TTL (5 minutes, matching
-/// `DEFAULT_PTY_LEASE_TTL`) so a valid multi-field form never shrinks mid-drive
-/// while still ensuring cleanup if release is somehow never delivered.
-const ASK_VIEWPORT_LEASE_TTL_MS: u64 = crate::app::state::DEFAULT_PTY_LEASE_TTL.as_millis() as u64;
-
 /// Server-owned monotonic identity for temporary Ask viewport leases.
 static NEXT_ASK_LEASE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -825,7 +813,7 @@ impl Drop for Claim {
 }
 
 /// Scoped temporary PTY size lease held while driving an Ask UI on a short
-/// pane (`rows < MIN_ASK_ROWS`).
+/// pane (`rows < ASK_VIEWPORT_MIN_ROWS`).
 ///
 /// Always best-effort: query or resize failures never fail the ask itself.
 /// Uses a server-owned monotonic `lease_id` in the internal `pty_ask_leases`
@@ -849,10 +837,6 @@ impl<'a> AskViewportLease<'a> {
             method: Method::PaneAskLeaseAcquire(PaneAskLeaseAcquireParams {
                 pane_id: pane.pane_id.to_owned(),
                 lease_id,
-                min_rows: MIN_ASK_ROWS,
-                target_cols: TARGET_ASK_COLS,
-                target_rows: TARGET_ASK_ROWS,
-                ttl_ms: ASK_VIEWPORT_LEASE_TTL_MS,
             }),
         };
         let guard = || Self {
@@ -863,8 +847,8 @@ impl<'a> AskViewportLease<'a> {
             timeout,
         };
         match dispatch_to_app_outcome(request, pane.api_tx, Some(timeout)) {
-            DispatchOutcome::NotSent => None,
-            DispatchOutcome::Uncertain => {
+            DispatchOutcome::NotSent(_) => None,
+            DispatchOutcome::TimedOut(_) | DispatchOutcome::Disconnected => {
                 // Acquire was already enqueued on `api_tx` before the wait
                 // timed out or disconnected. Keep the guard so `Drop` enqueues
                 // a matching release behind it in FIFO order if it lands late.
@@ -873,11 +857,11 @@ impl<'a> AskViewportLease<'a> {
             DispatchOutcome::Response(raw) => {
                 if let Ok(success) = serde_json::from_str::<SuccessResponse>(&raw) {
                     return match success.result {
-                        ResponseResult::PanePtySize { rows, locked, .. } => {
+                        ResponseResult::PanePtySize { locked, .. } => {
                             if !locked {
                                 return None;
                             }
-                            if rows >= MIN_ASK_ROWS && !resize_settle.is_zero() {
+                            if !resize_settle.is_zero() {
                                 std::thread::sleep(resize_settle);
                             }
                             Some(guard())
@@ -887,10 +871,10 @@ impl<'a> AskViewportLease<'a> {
                         _ => Some(guard()),
                     };
                 }
-                if let Ok(err) = serde_json::from_str::<ErrorResponse>(&raw) {
+                if serde_json::from_str::<ErrorResponse>(&raw).is_ok() {
                     // Explicit app rejection (`pane_not_found`, etc.) installed
-                    // no lease; only treat a timeout error as uncertain.
-                    return (err.error.code == "timeout").then(guard);
+                    // no lease.
+                    return None;
                 }
                 // Unparseable response after the app ran: err on the side of
                 // sending a release on Drop (a no-op if no lease was installed).

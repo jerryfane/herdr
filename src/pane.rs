@@ -3714,6 +3714,10 @@ impl PaneRuntime {
         (rows, cols)
     }
 
+    pub(crate) fn current_geometry(&self) -> (u16, u16, u32, u32) {
+        self.current_size.get()
+    }
+
     pub(crate) fn content_seq(&self) -> u64 {
         self.content_seq.load(Ordering::Acquire)
     }

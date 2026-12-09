@@ -383,14 +383,6 @@ pub struct PaneAskLeaseAcquireParams {
     pub pane_id: String,
     /// Server-owned monotonic lease id, disjoint from caller `viewer_id`s.
     pub lease_id: u64,
-    /// Minimum visible PTY rows before an Ask lease is acquired.
-    pub min_rows: u16,
-    /// Minimum columns requested when expanding a short pane.
-    pub target_cols: u16,
-    /// Target rows requested when expanding a short pane.
-    pub target_rows: u16,
-    /// Abandonment backstop TTL in milliseconds.
-    pub ttl_ms: u64,
 }
 
 /// Internal: release a scoped temporary Ask viewport lease by its server-owned
