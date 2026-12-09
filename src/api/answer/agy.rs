@@ -273,24 +273,16 @@ impl<'a, I: Iterator<Item = &'a str>> BackwardLineTokens<'a, I> {
         if let Some(tok) = self.cur_tokens.as_mut().and_then(Iterator::next) {
             return Some(tok);
         }
-        let Some(line) = self.lines.next() else {
-            self.stopped = true;
-            self.cur_tokens = None;
-            return None;
-        };
-        if line.is_empty() {
-            self.stopped = true;
-            self.cur_tokens = None;
-            return None;
-        }
-        let mut iter = line.split_whitespace().rev();
-        let Some(first) = iter.next() else {
+        let Some((first, rest)) = self.lines.next().and_then(|line| {
+            let mut iter = line.split_whitespace().rev();
+            iter.next().map(|tok| (tok, iter))
+        }) else {
             self.stopped = true;
             self.cur_tokens = None;
             return None;
         };
         self.lines_consumed += 1;
-        self.cur_tokens = Some(iter);
+        self.cur_tokens = Some(rest);
         Some(first)
     }
 
@@ -433,6 +425,153 @@ fn check_expected_question_header(
     }
 }
 
+enum PollLocate {
+    /// Unambiguously located `questions[q_idx]`.
+    Ready(AgyQuestionView),
+    /// Definite wrong question visible on screen.
+    WrongQuestion { found: usize, expected: usize },
+    /// Frame is not ready for the next key, optionally carrying checkbox
+    /// evidence from `questions[q_idx]`:
+    /// - `definitive_checked`: unambiguously belongs to `questions[q_idx]`
+    ///   (contradictions abort immediately).
+    /// - `ambiguous_checked`: headerless frame matching both `questions[q_idx]`
+    ///   and another question (contradictions mark pending doubt that must be
+    ///   visibly reverified before submitting).
+    NotReady {
+        err: AgyScreenError,
+        definitive_checked: Option<Vec<Option<bool>>>,
+        ambiguous_checked: Option<Vec<Option<bool>>>,
+    },
+}
+
+fn inspect_question_in_ask(
+    screen: &str,
+    questions: &[AskQuestion],
+    question_idx: usize,
+) -> PollLocate {
+    let not_ready = |err| PollLocate::NotReady {
+        err,
+        definitive_checked: None,
+        ambiguous_checked: None,
+    };
+    let Some(question) = questions.get(question_idx) else {
+        return not_ready(AgyScreenError::NotFound);
+    };
+    let expected_num = question_idx + 1;
+    let header_missing = match check_expected_question_header(screen, questions.len(), question_idx)
+    {
+        Ok(ExpectedQuestionHeader::Matched) => false,
+        Ok(ExpectedQuestionHeader::Missing) => true,
+        Err(AgyScreenError::WrongQuestion { found, expected }) => {
+            return PollLocate::WrongQuestion { found, expected };
+        }
+        Err(err) => return not_ready(err),
+    };
+
+    let body = scan_question_body(screen, question);
+    if !header_missing {
+        return match body {
+            QuestionBodyScan::Verified(view) => PollLocate::Ready(view),
+            QuestionBodyScan::PlausiblyClipped(checked) => PollLocate::NotReady {
+                err: AgyScreenError::NotFound,
+                definitive_checked: Some(checked),
+                ambiguous_checked: None,
+            },
+            QuestionBodyScan::Ambiguous => not_ready(AgyScreenError::Ambiguous),
+            QuestionBodyScan::UnclearOrder => not_ready(AgyScreenError::UnclearOrder),
+            QuestionBodyScan::NotFound => not_ready(AgyScreenError::NotFound),
+        };
+    }
+
+    match body {
+        QuestionBodyScan::Verified(view) => {
+            for (other_idx, other_q) in questions.iter().enumerate() {
+                if other_idx == question_idx {
+                    continue;
+                }
+                match scan_question_body(screen, other_q) {
+                    QuestionBodyScan::NotFound => {}
+                    QuestionBodyScan::PlausiblyClipped(_) => {
+                        return PollLocate::NotReady {
+                            err: AgyScreenError::NotFound,
+                            definitive_checked: None,
+                            ambiguous_checked: Some(view.checked),
+                        };
+                    }
+                    QuestionBodyScan::Verified(_)
+                    | QuestionBodyScan::Ambiguous
+                    | QuestionBodyScan::UnclearOrder => {
+                        return PollLocate::NotReady {
+                            err: AgyScreenError::Ambiguous,
+                            definitive_checked: None,
+                            ambiguous_checked: Some(view.checked),
+                        };
+                    }
+                }
+            }
+            PollLocate::Ready(view)
+        }
+        QuestionBodyScan::PlausiblyClipped(checked) => {
+            let another_matches = questions
+                .iter()
+                .enumerate()
+                .filter(|(other_idx, _)| *other_idx != question_idx)
+                .any(|(_, other_q)| {
+                    !matches!(
+                        scan_question_body(screen, other_q),
+                        QuestionBodyScan::NotFound
+                    )
+                });
+            if another_matches {
+                PollLocate::NotReady {
+                    err: AgyScreenError::NotFound,
+                    definitive_checked: None,
+                    ambiguous_checked: Some(checked),
+                }
+            } else {
+                PollLocate::NotReady {
+                    err: AgyScreenError::NotFound,
+                    definitive_checked: Some(checked),
+                    ambiguous_checked: None,
+                }
+            }
+        }
+        QuestionBodyScan::NotFound => {
+            let mut matched_other = None;
+            for (other_idx, other_q) in questions.iter().enumerate() {
+                if other_idx == question_idx {
+                    continue;
+                }
+                match scan_question_body(screen, other_q) {
+                    QuestionBodyScan::Verified(_) => {
+                        if matched_other.is_some() {
+                            return not_ready(AgyScreenError::Ambiguous);
+                        }
+                        matched_other = Some(other_idx + 1);
+                    }
+                    QuestionBodyScan::PlausiblyClipped(_) => {
+                        return not_ready(AgyScreenError::NotFound);
+                    }
+                    QuestionBodyScan::Ambiguous | QuestionBodyScan::UnclearOrder => {
+                        return not_ready(AgyScreenError::Ambiguous);
+                    }
+                    QuestionBodyScan::NotFound => {}
+                }
+            }
+            if let Some(found) = matched_other {
+                PollLocate::WrongQuestion {
+                    found,
+                    expected: expected_num,
+                }
+            } else {
+                not_ready(AgyScreenError::NotFound)
+            }
+        }
+        QuestionBodyScan::Ambiguous => not_ready(AgyScreenError::Ambiguous),
+        QuestionBodyScan::UnclearOrder => not_ready(AgyScreenError::UnclearOrder),
+    }
+}
+
 /// Locate `questions[question_idx]` on `screen` with full ask context.
 ///
 /// For multi-question asks, a visible `Question <k>/<total>:` header for a
@@ -446,75 +585,12 @@ pub(crate) fn locate_question_in_ask(
     questions: &[AskQuestion],
     question_idx: usize,
 ) -> Result<AgyQuestionView, AgyScreenError> {
-    let Some(question) = questions.get(question_idx) else {
-        return Err(AgyScreenError::NotFound);
-    };
-    let expected_num = question_idx + 1;
-    let header_missing = matches!(
-        check_expected_question_header(screen, questions.len(), question_idx)?,
-        ExpectedQuestionHeader::Missing
-    );
-
-    let body = scan_question_body(screen, question);
-    if !header_missing {
-        return match body {
-            QuestionBodyScan::Verified(view) => Ok(view),
-            QuestionBodyScan::Ambiguous => Err(AgyScreenError::Ambiguous),
-            QuestionBodyScan::UnclearOrder => Err(AgyScreenError::UnclearOrder),
-            QuestionBodyScan::PlausiblyClipped(_) | QuestionBodyScan::NotFound => {
-                Err(AgyScreenError::NotFound)
-            }
-        };
-    }
-
-    match body {
-        QuestionBodyScan::Verified(view) => {
-            for (other_idx, other_q) in questions.iter().enumerate() {
-                if other_idx == question_idx {
-                    continue;
-                }
-                match scan_question_body(screen, other_q) {
-                    QuestionBodyScan::NotFound => {}
-                    QuestionBodyScan::PlausiblyClipped(_) => return Err(AgyScreenError::NotFound),
-                    QuestionBodyScan::Verified(_)
-                    | QuestionBodyScan::Ambiguous
-                    | QuestionBodyScan::UnclearOrder => return Err(AgyScreenError::Ambiguous),
-                }
-            }
-            Ok(view)
+    match inspect_question_in_ask(screen, questions, question_idx) {
+        PollLocate::Ready(view) => Ok(view),
+        PollLocate::WrongQuestion { found, expected } => {
+            Err(AgyScreenError::WrongQuestion { found, expected })
         }
-        QuestionBodyScan::PlausiblyClipped(_) => Err(AgyScreenError::NotFound),
-        QuestionBodyScan::NotFound => {
-            let mut matched_other = None;
-            for (other_idx, other_q) in questions.iter().enumerate() {
-                if other_idx == question_idx {
-                    continue;
-                }
-                match scan_question_body(screen, other_q) {
-                    QuestionBodyScan::Verified(_) => {
-                        if matched_other.is_some() {
-                            return Err(AgyScreenError::Ambiguous);
-                        }
-                        matched_other = Some(other_idx + 1);
-                    }
-                    QuestionBodyScan::PlausiblyClipped(_) => return Err(AgyScreenError::NotFound),
-                    QuestionBodyScan::Ambiguous | QuestionBodyScan::UnclearOrder => {
-                        return Err(AgyScreenError::Ambiguous);
-                    }
-                    QuestionBodyScan::NotFound => {}
-                }
-            }
-            if let Some(found) = matched_other {
-                Err(AgyScreenError::WrongQuestion {
-                    found,
-                    expected: expected_num,
-                })
-            } else {
-                Err(AgyScreenError::NotFound)
-            }
-        }
-        QuestionBodyScan::Ambiguous => Err(AgyScreenError::Ambiguous),
-        QuestionBodyScan::UnclearOrder => Err(AgyScreenError::UnclearOrder),
+        PollLocate::NotReady { err, .. } => Err(err),
     }
 }
 
@@ -579,9 +655,10 @@ fn classify_block(
         if !row_shows_label(&row.label, expected_label) {
             if is_bottom_edge_row && row_shows_label_prefix(&row.label, expected_label) {
                 used_bottom_prefix = true;
-                // Only strictly verified option rows carry checkbox evidence.
+                // Only strictly verified option rows carry checkbox/order evidence.
                 if row_idx < checked.len() {
                     checked[row_idx] = None;
+                    visible_opt_rows[row_idx] = None;
                 }
             } else {
                 return BlockMatch::NonMatching;
@@ -589,11 +666,11 @@ fn classify_block(
         }
     }
 
-    if used_bottom_prefix {
-        return BlockMatch::PlausiblyClipped(checked);
-    }
     if rows_fit_another_order(&visible_opt_rows, expected_labels, &question.options) {
         return BlockMatch::UnclearOrder;
+    }
+    if used_bottom_prefix {
+        return BlockMatch::PlausiblyClipped(checked);
     }
     // Detect write-in editor focus strictly below the matched option block so
     // wrapped option text starting with `Your answer:` never triggers a false positive.
@@ -1073,42 +1150,39 @@ enum SettleOutcome {
     },
 }
 
-/// Check whether a partially clipped poll (`NotFound` from `locate_question_in_ask`)
-/// still contains strictly verified rows of `questions[q_idx]` that contradict
-/// `verified_checkboxes`. Preserves visible contradiction evidence before
-/// discarding the poll for retry.
-fn check_clipped_checkbox_drift(
-    screen: &str,
-    questions: &[AskQuestion],
-    q_idx: usize,
-    verified_checkboxes: &[Option<bool>],
-) -> Result<(), ErrorBody> {
-    if verified_checkboxes.is_empty() {
-        return Ok(());
-    }
-    let Ok(header) = check_expected_question_header(screen, questions.len(), q_idx) else {
-        return Ok(());
-    };
-    let QuestionBodyScan::PlausiblyClipped(checked) = scan_question_body(screen, &questions[q_idx])
-    else {
-        return Ok(());
-    };
-    if header == ExpectedQuestionHeader::Missing {
-        let another_matches = questions
-            .iter()
-            .enumerate()
-            .filter(|(idx, _)| *idx != q_idx)
-            .any(|(_, other)| {
-                !matches!(
-                    scan_question_body(screen, other),
-                    QuestionBodyScan::NotFound
-                )
-            });
-        if another_matches {
-            return Ok(());
+fn clear_reverified_doubt(
+    observed_checked: &[Option<bool>],
+    verified: &[Option<bool>],
+    pending_doubt: &mut [bool],
+) {
+    for (idx, doubted) in pending_doubt.iter_mut().enumerate() {
+        if *doubted {
+            if let (Some(want), Some(observed)) = (
+                verified.get(idx).copied().flatten(),
+                observed_checked.get(idx).copied().flatten(),
+            ) {
+                if observed == want {
+                    *doubted = false;
+                }
+            }
         }
     }
-    assert_verified_checkboxes_slice(&checked, verified_checkboxes)
+}
+
+fn record_ambiguous_doubt(
+    observed_checked: &[Option<bool>],
+    verified: &[Option<bool>],
+    pending_doubt: &mut [bool],
+) {
+    for (idx, expected) in verified.iter().enumerate() {
+        if let (Some(want), Some(observed)) =
+            (*expected, observed_checked.get(idx).copied().flatten())
+        {
+            if observed != want {
+                pending_doubt[idx] = true;
+            }
+        }
+    }
 }
 
 fn settle_question_raw(
@@ -1116,37 +1190,52 @@ fn settle_question_raw(
     questions: &[AskQuestion],
     q_idx: usize,
     verified_checkboxes: &[Option<bool>],
-    check: impl Fn(&AgyQuestionView) -> Result<bool, ErrorBody>,
+    predicate: impl Fn(&AgyQuestionView) -> bool,
 ) -> Result<SettleOutcome, ErrorBody> {
     let mut last_err = Some(AgyScreenError::NotFound);
     let mut last_screen = None;
+    let mut pending_doubt = vec![false; verified_checkboxes.len()];
+
     for poll in 0..SETTLE_POLLS {
         if poll > 0 {
             pane.pause();
         }
         let screen = pane.read_screen()?;
-        let outcome = locate_question_in_ask(&screen, questions, q_idx);
+        let outcome = inspect_question_in_ask(&screen, questions, q_idx);
         match outcome {
-            Ok(view) => {
+            PollLocate::Ready(view) => {
                 assert_verified_checkboxes_slice(&view.checked, verified_checkboxes)?;
+                clear_reverified_doubt(&view.checked, verified_checkboxes, &mut pending_doubt);
                 last_screen = Some(screen);
-                match check(&view)? {
-                    true => return Ok(SettleOutcome::Found(view)),
-                    false => last_err = None,
+                if predicate(&view) {
+                    if let Some(idx) = pending_doubt.iter().position(|&d| d) {
+                        return Err(ui_error(format!(
+                            "checkbox {} may have changed in the terminal and could not be reverified; answer in the terminal",
+                            idx + 1
+                        )));
+                    }
+                    return Ok(SettleOutcome::Found(view));
                 }
+                last_err = None;
             }
-            Err(err @ AgyScreenError::WrongQuestion { .. }) => {
+            PollLocate::WrongQuestion { found, expected } => {
                 return Ok(SettleOutcome::Failed {
-                    err: Some(err),
+                    err: Some(AgyScreenError::WrongQuestion { found, expected }),
                     last_screen: Some(screen),
                 });
             }
-            Err(AgyScreenError::NotFound) => {
-                check_clipped_checkbox_drift(&screen, questions, q_idx, verified_checkboxes)?;
-                last_screen = Some(screen);
-                last_err = Some(AgyScreenError::NotFound);
-            }
-            Err(err) => {
+            PollLocate::NotReady {
+                err,
+                definitive_checked,
+                ambiguous_checked,
+            } => {
+                if let Some(checked) = definitive_checked {
+                    assert_verified_checkboxes_slice(&checked, verified_checkboxes)?;
+                    clear_reverified_doubt(&checked, verified_checkboxes, &mut pending_doubt);
+                }
+                if let Some(checked) = ambiguous_checked {
+                    record_ambiguous_doubt(&checked, verified_checkboxes, &mut pending_doubt);
+                }
                 last_screen = Some(screen);
                 last_err = Some(err);
             }
@@ -1163,9 +1252,9 @@ fn settle_question(
     questions: &[AskQuestion],
     q_idx: usize,
     verified_checkboxes: &[Option<bool>],
-    check: impl Fn(&AgyQuestionView) -> Result<bool, ErrorBody>,
+    predicate: impl Fn(&AgyQuestionView) -> bool,
 ) -> Result<Result<AgyQuestionView, Option<AgyScreenError>>, ErrorBody> {
-    match settle_question_raw(pane, questions, q_idx, verified_checkboxes, check)? {
+    match settle_question_raw(pane, questions, q_idx, verified_checkboxes, predicate)? {
         SettleOutcome::Found(view) => Ok(Ok(view)),
         SettleOutcome::Failed { err, .. } => Ok(Err(err)),
     }
@@ -1188,7 +1277,7 @@ fn settle_question_or_dismiss_survey(
     } else {
         "answer in the terminal"
     };
-    match settle_question_raw(pane, questions, q_idx, &[], |_| Ok(true))? {
+    match settle_question_raw(pane, questions, q_idx, &[], |_| true)? {
         SettleOutcome::Found(view) => Ok(view),
         SettleOutcome::Failed {
             err: Some(AgyScreenError::NotFound),
@@ -1199,7 +1288,7 @@ fn settle_question_or_dismiss_survey(
         {
             *survey_dismissed = true;
             pane.send(&Action::Keys(vec!["0"]))?;
-            match settle_question_raw(pane, questions, q_idx, &[], |_| Ok(true))? {
+            match settle_question_raw(pane, questions, q_idx, &[], |_| true)? {
                 SettleOutcome::Found(view) => Ok(view),
                 SettleOutcome::Failed {
                     err: Some(AgyScreenError::NotFound),
@@ -1242,11 +1331,9 @@ fn move_cursor(
     verified_checkboxes: &[Option<bool>],
 ) -> Result<AgyQuestionView, ErrorBody> {
     let total_q = questions.len();
-    let check_poll = |v: &AgyQuestionView| -> Result<bool, ErrorBody> {
-        Ok(!v.write_in_focused && v.highlighted == target)
-    };
+    let predicate = |v: &AgyQuestionView| !v.write_in_focused && v.highlighted == target;
     if current == target {
-        return match settle_question(pane, questions, q_idx, verified_checkboxes, check_poll)? {
+        return match settle_question(pane, questions, q_idx, verified_checkboxes, predicate)? {
             Ok(view) => Ok(view),
             Err(Some(err)) => Err(screen_error_body(&err, total_q)),
             Err(None) => Err(ui_error("ask dialog highlight moved unexpectedly")),
@@ -1255,7 +1342,7 @@ fn move_cursor(
     let presses = target.abs_diff(current);
     let key = if target > current { "down" } else { "up" };
     pane.send(&Action::Keys(vec![key; presses]))?;
-    match settle_question(pane, questions, q_idx, verified_checkboxes, check_poll)? {
+    match settle_question(pane, questions, q_idx, verified_checkboxes, predicate)? {
         Ok(view) => Ok(view),
         Err(Some(err)) => Err(screen_error_body(&err, total_q)),
         Err(None) => Err(ui_error(format!(
@@ -1450,9 +1537,9 @@ pub(crate) fn drive_form(
                     mark_mutated();
                     pane.send(&Action::Keys(vec!["space"]))?;
                     view = match settle_question(pane, questions, q_idx, &verified, |v| {
-                        Ok(!v.write_in_focused
+                        !v.write_in_focused
                             && v.highlighted == opt_idx
-                            && v.checked.get(opt_idx) == Some(&Some(want)))
+                            && v.checked.get(opt_idx) == Some(&Some(want))
                     })? {
                         Ok(v) => v,
                         Err(Some(err)) => return Err(screen_error_body(&err, total)),
@@ -3141,6 +3228,136 @@ How's the CLI experience so far? Help us improve:
             vec![
                 Action::Keys(vec!["enter"]),
                 Action::Text("Custom".into()),
+                Action::Keys(vec!["enter"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn multi_select_refuses_after_overlapping_headerless_clipped_move_drift() {
+        let q1 = question(&["Alpha", "Beta", "Keep backup in staging"], true);
+        let q2 = question(&["Alpha", "Beta", "Keep backup in prod"], true);
+        let ask = [q1, q2];
+        let plan = AgyPlan {
+            targets: vec![
+                QuestionTarget {
+                    checked: vec![1],
+                    other: None,
+                },
+                QuestionTarget {
+                    checked: vec![0],
+                    other: None,
+                },
+            ],
+            expected: vec![(1, "Beta".into()), (2, "Alpha".into())],
+        };
+        // Initial: Q1 with Alpha=[ ], Beta=[ ], hi=Alpha. Driver sends `down` to Beta.
+        // Move poll 1: headerless clipped frame overlapping Q1 & Q2 shows Alpha=[x] (`Keep backup`).
+        // Move poll 2: Q1 identified uniquely (`Keep backup in staging`), but Alpha scrolled off-screen.
+        // Driver must NOT submit without visibly reverifying Alpha == [ ].
+        let mut pane = SequencePane::new([
+            "Question 1/2: First?\n> 1. [ ] Alpha\n  2. [ ] Beta\n  3. [ ] Keep backup in staging\n  4. Write-in...\n",
+            "> 1. [x] Alpha\n  2. [ ] Beta\n  3. [ ] Keep backup\nesc to cancel\n",
+            "> 2. [ ] Beta\n  3. [ ] Keep backup in staging\n  4. Write-in...\n",
+        ]);
+        let err = drive_form(&mut pane, &ask, &plan, || {
+            panic!("unresolved overlapping headerless drift must refuse before Space or Enter")
+        })
+        .expect_err("must refuse when Alpha scrolled off without reverifying pending doubt");
+        assert_eq!(err.code, "ask_ui_not_found");
+        assert_eq!(
+            pane.actions,
+            vec![Action::Keys(vec!["down"])],
+            "must send only down, never Space or Enter: {:?}",
+            pane.actions
+        );
+
+        // If a subsequent unambiguous Q1 frame visibly reverifies Alpha=[ ], doubt clears and succeeds.
+        let mut recovered_pane = SequencePane::new([
+            "Question 1/2: First?\n> 1. [ ] Alpha\n  2. [ ] Beta\n  3. [ ] Keep backup in staging\n  4. Write-in...\n",
+            "> 1. [x] Alpha\n  2. [ ] Beta\n  3. [ ] Keep backup\nesc to cancel\n",
+            "Question 1/2: First?\n  1. [ ] Alpha\n> 2. [ ] Beta\n  3. [ ] Keep backup in staging\n  4. Write-in...\n",
+            "Question 1/2: First?\n  1. [ ] Alpha\n> 2. [x] Beta\n  3. [ ] Keep backup in staging\n  4. Write-in...\n",
+            "Question 2/2: Second?\n> 1. [x] Alpha\n  2. [ ] Beta\n  3. [ ] Keep backup in prod\n  4. Write-in...\n",
+        ]);
+        drive_form(&mut recovered_pane, &ask, &plan, || {})
+            .expect("visibly reverifying Alpha=[ ] on Q1 clears pending doubt");
+    }
+
+    #[test]
+    fn multi_select_refuses_after_overlapping_headerless_clipped_toggle_drift() {
+        let q1 = question(&["Alpha", "Beta", "Keep backup in staging"], true);
+        let q2 = question(&["Alpha", "Beta", "Keep backup in prod"], true);
+        let ask = [q1, q2];
+        let plan = AgyPlan {
+            targets: vec![
+                QuestionTarget {
+                    checked: vec![1],
+                    other: None,
+                },
+                QuestionTarget {
+                    checked: vec![0],
+                    other: None,
+                },
+            ],
+            expected: vec![(1, "Beta".into()), (2, "Alpha".into())],
+        };
+        // Initial: Q1 Alpha=[ ], Beta=[ ], hi=Beta. Same-row settle sees Alpha=[ ], Beta=[ ].
+        // Driver sends `space` on Beta.
+        // Toggle poll 1: headerless clipped frame overlapping Q1 & Q2 shows Alpha=[x] (`Keep backup`).
+        // Toggle poll 2: Q1 identified uniquely (`Keep backup in staging`), Alpha scrolled off-screen.
+        // Driver must NOT send Enter.
+        let mut pane = SequencePane::new([
+            "Question 1/2: First?\n  1. [ ] Alpha\n> 2. [ ] Beta\n  3. [ ] Keep backup in staging\n  4. Write-in...\n",
+            "Question 1/2: First?\n  1. [ ] Alpha\n> 2. [ ] Beta\n  3. [ ] Keep backup in staging\n  4. Write-in...\n",
+            "  1. [x] Alpha\n> 2. [x] Beta\n  3. [ ] Keep backup\nesc to cancel\n",
+            "> 2. [x] Beta\n  3. [ ] Keep backup in staging\n  4. Write-in...\n",
+        ]);
+        let err = drive_form(&mut pane, &ask, &plan, || {})
+            .expect_err("must refuse Enter after overlapping headerless toggle drift");
+        assert_eq!(err.code, "ask_ui_not_found");
+        assert_eq!(
+            pane.actions,
+            vec![Action::Keys(vec!["space"])],
+            "must stop after space without sending Enter: {:?}",
+            pane.actions
+        );
+    }
+
+    #[test]
+    fn order_ambiguous_rows_above_clipped_bottom_row_do_not_trigger_false_checkbox_drift() {
+        let q = question(
+            &[
+                "Use read only mode",
+                "Use readonly mode",
+                "Gamma option with a long wrapped tail",
+            ],
+            true,
+        );
+        let plan = AgyPlan {
+            targets: vec![QuestionTarget {
+                checked: vec![2],
+                other: None,
+            }],
+            expected: vec![(1, "Gamma option with a long wrapped tail".into())],
+        };
+        // Initial: all 3 unchecked, hi=row 1. Driver verifies row 1 & 2 unchecked, moves `down down` to row 3.
+        // Move poll 1: rows 1 & 2 both wrap identically as `Use read\nonly mode` (ambiguous order!)
+        // with row 1 `[x]` and row 3 clipped (`Gamma option`). Must NOT treat order-ambiguous row 1 as
+        // definitive drift; waits for poll 2 where all rows are unambiguous and unchecked, then toggles row 3.
+        let mut pane = SequencePane::new([
+            "? Pick\n> 1. [ ] Use read only mode\n  2. [ ] Use readonly mode\n  3. [ ] Gamma option with a long wrapped tail\n  4. Write-in...\n",
+            "? Pick\n  1. [x] Use read\nonly mode\n  2. [ ] Use read\nonly mode\n> 3. [ ] Gamma option\nesc to cancel\n",
+            "? Pick\n  1. [ ] Use read only mode\n  2. [ ] Use readonly mode\n> 3. [ ] Gamma option with a long wrapped tail\n  4. Write-in...\n",
+            "? Pick\n  1. [ ] Use read only mode\n  2. [ ] Use readonly mode\n> 3. [x] Gamma option with a long wrapped tail\n  4. Write-in...\n",
+        ]);
+        drive_form(&mut pane, std::slice::from_ref(&q), &plan, || {})
+            .expect("order-ambiguous clipped poll must not abort before unambiguous frame arrives");
+        assert_eq!(
+            pane.actions,
+            vec![
+                Action::Keys(vec!["down", "down"]),
+                Action::Keys(vec!["space"]),
                 Action::Keys(vec!["enter"]),
             ]
         );
