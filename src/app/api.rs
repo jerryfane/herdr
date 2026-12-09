@@ -2063,6 +2063,12 @@ impl App {
             Method::PanePtyLeaseRelease(params) => {
                 return self.handle_pane_pty_lease_release(request.id, params);
             }
+            Method::PaneAskLeaseAcquire(params) => {
+                return self.handle_pane_ask_lease_acquire(request.id, params);
+            }
+            Method::PaneAskLeaseRelease(params) => {
+                return self.handle_pane_ask_lease_release(request.id, params);
+            }
             Method::PaneInputStream(_) => {
                 return responses::encode_error(
                     request.id,

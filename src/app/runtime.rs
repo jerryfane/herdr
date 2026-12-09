@@ -95,7 +95,10 @@ impl App {
     /// a resize was applied or a lease was evicted (both warrant a render — an
     /// evicted last lease lets the TUI reclaim the layout width via the gate).
     pub(crate) fn expire_pty_leases_and_apply_shrinks(&mut self, now: Instant) -> bool {
-        if self.state.pty_width_leases.is_empty() && self.state.pty_pending_shrinks.is_empty() {
+        if self.state.pty_width_leases.is_empty()
+            && self.state.pty_ask_leases.is_empty()
+            && self.state.pty_pending_shrinks.is_empty()
+        {
             return false;
         }
 
@@ -112,6 +115,20 @@ impl App {
             }
             !viewers.is_empty()
         });
+        let mut ask_restores: std::collections::HashMap<crate::terminal::TerminalId, (u16, u16)> =
+            std::collections::HashMap::new();
+        self.state.pty_ask_leases.retain(|terminal_id, ask| {
+            let before = ask.leases.len();
+            ask.leases.retain(|_, lease| lease.expires_at > now);
+            if ask.leases.len() != before {
+                evicted_any = true;
+                dirty.insert(terminal_id.clone());
+                if ask.leases.is_empty() {
+                    ask_restores.insert(terminal_id.clone(), ask.restore_size);
+                }
+            }
+            !ask.leases.is_empty()
+        });
 
         // 2. Terminals whose scheduled shrink's debounce has elapsed also need a
         //    reconcile to apply it.
@@ -125,6 +142,24 @@ impl App {
         let mut applied = false;
         if !dirty.is_empty() {
             for (ws_idx, pane_id, terminal_id) in self.state.pane_locations_for_terminals(&dirty) {
+                if !self.state.has_any_pty_lease(&terminal_id) {
+                    if let Some((restore_rows, restore_cols)) =
+                        ask_restores.get(&terminal_id).copied()
+                    {
+                        // The last Ask lease expired on a headless pane with no
+                        // remaining viewer lease: restore the pre-Ask geometry.
+                        self.state.pty_pending_shrinks.remove(&terminal_id);
+                        let prev = self
+                            .state
+                            .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
+                            .map(|runtime| runtime.current_size());
+                        self.resize_pane_runtime(ws_idx, pane_id, restore_rows, restore_cols, 0, 0);
+                        if prev != Some((restore_rows, restore_cols)) {
+                            applied = true;
+                        }
+                        continue;
+                    }
+                }
                 // The sweep only ever applies debounced shrinks (or grows that
                 // race in), never an immediate shrink.
                 applied |= self.reconcile_pty_lease_size(ws_idx, pane_id, &terminal_id, now, false);
@@ -134,8 +169,13 @@ impl App {
         // 4. Drop pending shrinks for terminals that no longer have any lease
         //    (all leases expired, or the pane vanished) — nothing to shrink to.
         if !self.state.pty_pending_shrinks.is_empty() {
-            let leased: std::collections::HashSet<crate::terminal::TerminalId> =
-                self.state.pty_width_leases.keys().cloned().collect();
+            let leased: std::collections::HashSet<crate::terminal::TerminalId> = self
+                .state
+                .pty_width_leases
+                .keys()
+                .chain(self.state.pty_ask_leases.keys())
+                .cloned()
+                .collect();
             self.state
                 .pty_pending_shrinks
                 .retain(|terminal_id, _| leased.contains(terminal_id));
@@ -230,7 +270,7 @@ impl App {
     /// Drive a pane's PTY winsize through the same runtime call the TUI uses.
     /// `PaneRuntime::resize` clamps to its minimums (rows >= 2, cols >= 4) and
     /// early-returns when unchanged, so no-op resizes dedup.
-    fn resize_pane_runtime(
+    pub(crate) fn resize_pane_runtime(
         &self,
         ws_idx: usize,
         pane_id: crate::layout::PaneId,

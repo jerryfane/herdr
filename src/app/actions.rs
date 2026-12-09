@@ -675,6 +675,7 @@ impl AppState {
                 self.prompt_log
                     .mark_terminal_gone(terminal_id.as_str(), current_unix_ms());
                 self.pty_stream_viewers.remove(&terminal_id);
+                self.pty_ask_leases.remove(&terminal_id);
                 // A grant may now follow its agent recreated elsewhere.
                 self.agents_changed = true;
                 if !self.terminal_runtime_shutdowns.contains(&terminal_id) {

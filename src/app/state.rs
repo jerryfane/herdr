@@ -809,6 +809,39 @@ pub struct WidthLease {
     pub expires_at: std::time::Instant,
 }
 
+/// One internal temporary viewport lease held while driving an Ask UI on a
+/// short pane. Kept separate from external [`AppState::pty_width_leases`] so no
+/// caller-supplied `viewer_id` can ever collide with, overwrite, or release an
+/// Ask lease (and vice versa).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AskViewportLeaseEntry {
+    pub cols: u16,
+    pub rows: u16,
+    pub expires_at: std::time::Instant,
+}
+
+/// Active internal Ask viewport leases for one terminal, together with the
+/// exact pre-Ask `(rows, cols)` captured before the first Ask lease expanded
+/// the pane so releasing (or expiring) the last Ask lease restores that exact
+/// geometry on headless panes when no external viewer lease remains.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TerminalAskLeases {
+    pub restore_size: (u16, u16),
+    pub leases: std::collections::HashMap<u64, AskViewportLeaseEntry>,
+}
+
+/// Outcome of removing one internal Ask viewport lease from a terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AskLeaseRemoval {
+    /// No Ask lease with that `lease_id` existed on the terminal.
+    NotFound,
+    /// Removed `lease_id`, and at least one other Ask lease remains active.
+    RemovedStillActive,
+    /// Removed the last Ask lease on the terminal; carries the pre-Ask
+    /// `(rows, cols)` to restore when no external viewer lease remains.
+    RemovedLast { restore_size: (u16, u16) },
+}
+
 /// A per-terminal shrink waiting out the debounce window before it is applied, so
 /// a wider viewer leaving does not immediately thrash the PTY with a SIGWINCH.
 /// Recorded when the arbiter's effective size drops below the current winsize and
@@ -867,6 +900,12 @@ pub struct AppState {
         crate::terminal::TerminalId,
         std::collections::HashMap<ViewerId, WidthLease>,
     >,
+    /// Internal scoped viewport leases owned by `agent.answer*` /
+    /// `agent.dismiss_ask` while driving an Ask UI on a short pane. Disjoint
+    /// from [`Self::pty_width_leases`] so external `viewer_id` strings cannot
+    /// collide with Ask leases.
+    pub(crate) pty_ask_leases:
+        std::collections::HashMap<crate::terminal::TerminalId, TerminalAskLeases>,
     /// Per-terminal shrink awaiting its debounce deadline. At most one entry per
     /// terminal; swept alongside lease TTL expiry off the render path.
     pub pty_pending_shrinks:
@@ -1073,6 +1112,72 @@ impl AppState {
                 .pty_width_leases
                 .get(terminal_id)
                 .is_some_and(|viewers| !viewers.is_empty())
+            || (!self.pty_ask_leases.is_empty() && self.pty_ask_leases.contains_key(terminal_id))
+    }
+
+    /// Whether `terminal_id` currently holds any external width lease or
+    /// internal Ask viewport lease.
+    pub(crate) fn has_any_pty_lease(&self, terminal_id: &crate::terminal::TerminalId) -> bool {
+        self.pty_width_leases
+            .get(terminal_id)
+            .is_some_and(|viewers| !viewers.is_empty())
+            || self
+                .pty_ask_leases
+                .get(terminal_id)
+                .is_some_and(|ask| !ask.leases.is_empty())
+    }
+
+    /// Insert one internal Ask viewport lease for a terminal, recording
+    /// `restore_size` when this is the first active Ask lease on `terminal_id`.
+    pub(crate) fn insert_pty_ask_lease(
+        &mut self,
+        terminal_id: &crate::terminal::TerminalId,
+        lease_id: u64,
+        restore_size: (u16, u16),
+        lease: AskViewportLeaseEntry,
+    ) {
+        self.pty_ask_leases
+            .entry(terminal_id.clone())
+            .or_insert_with(|| TerminalAskLeases {
+                restore_size,
+                leases: std::collections::HashMap::new(),
+            })
+            .leases
+            .insert(lease_id, lease);
+    }
+
+    /// Remove one internal Ask viewport lease by server-owned `lease_id`,
+    /// pruning empty terminal entries so
+    /// [`AppState::pty_geometry_externally_owned`] stays O(1).
+    pub(crate) fn remove_pty_ask_lease(
+        &mut self,
+        terminal_id: &crate::terminal::TerminalId,
+        lease_id: u64,
+    ) -> AskLeaseRemoval {
+        let Some(ask) = self.pty_ask_leases.get_mut(terminal_id) else {
+            return AskLeaseRemoval::NotFound;
+        };
+        if ask.leases.remove(&lease_id).is_none() {
+            return AskLeaseRemoval::NotFound;
+        }
+        if ask.leases.is_empty() {
+            let restore_size = ask.restore_size;
+            self.pty_ask_leases.remove(terminal_id);
+            AskLeaseRemoval::RemovedLast { restore_size }
+        } else {
+            AskLeaseRemoval::RemovedStillActive
+        }
+    }
+
+    /// Locate the terminal currently holding an internal Ask lease `lease_id`.
+    pub(crate) fn terminal_id_for_ask_lease(
+        &self,
+        lease_id: u64,
+    ) -> Option<crate::terminal::TerminalId> {
+        self.pty_ask_leases
+            .iter()
+            .find(|(_, ask)| ask.leases.contains_key(&lease_id))
+            .map(|(terminal_id, _)| terminal_id.clone())
     }
 
     /// Resolve a caller's optional `viewer_id` to a lease map key, substituting
@@ -1194,22 +1299,35 @@ impl AppState {
         terminal_id: &crate::terminal::TerminalId,
     ) -> Option<(u16, u16, u32, u32)> {
         let now = std::time::Instant::now();
-        self.pty_width_leases
-            .get(terminal_id)?
-            .values()
-            .filter(|lease| lease.expires_at > now)
-            .map(|lease| {
-                (
-                    lease.cols,
-                    lease.rows,
-                    lease.cell_width_px,
-                    lease.cell_height_px,
-                )
-            })
-            .max()
-            .map(|(cols, rows, cell_width_px, cell_height_px)| {
-                (rows, cols, cell_width_px, cell_height_px)
-            })
+        let viewer_eff = self.pty_width_leases.get(terminal_id).and_then(|viewers| {
+            viewers
+                .values()
+                .filter(|lease| lease.expires_at > now)
+                .map(|lease| {
+                    (
+                        lease.cols,
+                        lease.rows,
+                        lease.cell_width_px,
+                        lease.cell_height_px,
+                    )
+                })
+                .max()
+        });
+        let ask_eff = self.pty_ask_leases.get(terminal_id).and_then(|ask| {
+            ask.leases
+                .values()
+                .filter(|lease| lease.expires_at > now)
+                .map(|lease| (lease.cols, lease.rows))
+                .reduce(|(c1, r1), (c2, r2)| (c1.max(c2), r1.max(r2)))
+        });
+        match (viewer_eff, ask_eff) {
+            (Some((v_cols, v_rows, cw, ch)), Some((a_cols, a_rows))) => {
+                Some((v_rows.max(a_rows), v_cols.max(a_cols), cw, ch))
+            }
+            (Some((v_cols, v_rows, cw, ch)), None) => Some((v_rows, v_cols, cw, ch)),
+            (None, Some((a_cols, a_rows))) => Some((a_rows, a_cols, 0, 0)),
+            (None, None) => None,
+        }
     }
 
     /// Locate the `(workspace, pane)` currently hosting each of the given
@@ -1328,6 +1446,7 @@ impl AppState {
             terminals: std::collections::HashMap::new(),
             direct_attach_resize_locks: std::collections::HashSet::new(),
             pty_width_leases: std::collections::HashMap::new(),
+            pty_ask_leases: std::collections::HashMap::new(),
             pty_stream_viewers: std::collections::HashMap::new(),
             pty_stream_attachments: std::collections::HashMap::new(),
             pty_pending_shrinks: std::collections::HashMap::new(),
@@ -1492,6 +1611,10 @@ impl AppState {
                 "empty app state must not keep pty width leases"
             );
             assert!(
+                self.pty_ask_leases.is_empty(),
+                "empty app state must not keep pty ask leases"
+            );
+            assert!(
                 self.pty_pending_shrinks.is_empty(),
                 "empty app state must not keep pending pty shrinks"
             );
@@ -1600,12 +1723,16 @@ impl AppState {
                 "terminal {terminal_id} keeps an empty width-lease map instead of being pruned"
             );
         }
+        for (terminal_id, ask) in &self.pty_ask_leases {
+            assert!(
+                !ask.leases.is_empty(),
+                "terminal {terminal_id} keeps an empty ask-lease map instead of being pruned"
+            );
+        }
         for terminal_id in self.pty_pending_shrinks.keys() {
             assert!(
-                self.pty_width_leases
-                    .get(terminal_id)
-                    .is_some_and(|viewers| !viewers.is_empty()),
-                "terminal {terminal_id} has a pending pty shrink but no live width lease"
+                self.has_any_pty_lease(terminal_id),
+                "terminal {terminal_id} has a pending pty shrink but no live lease"
             );
         }
         if let Some(popup) = &self.popup_pane {

@@ -951,15 +951,25 @@ impl App {
                 && !released_lease
                 && !self.state.has_stream_viewer(&terminal_id, &viewer);
             if !skip_parting {
-                if self
-                    .state
-                    .pty_width_leases
-                    .get(&terminal_id)
-                    .is_some_and(|viewers| !viewers.is_empty())
-                {
-                    // Other viewers remain: apply the widest remaining immediately. A
-                    // narrow viewer releasing must NOT shrink a pane a wider viewer
-                    // still holds (the arbiter keeps the widest).
+                if self.state.has_any_pty_lease(&terminal_id) {
+                    // If the last external viewer just released with an explicit
+                    // parting handoff while an internal Ask lease is active,
+                    // remember that parting geometry so releasing the Ask lease
+                    // restores it instead of an older pre-Ask size.
+                    if self
+                        .state
+                        .pty_width_leases
+                        .get(&terminal_id)
+                        .is_none_or(std::collections::HashMap::is_empty)
+                    {
+                        if let Some(ask) = self.state.pty_ask_leases.get_mut(&terminal_id) {
+                            ask.restore_size = (params.rows.max(2), params.cols.max(4));
+                        }
+                    }
+                    // Other viewers (or an active Ask lease) remain: apply the
+                    // arbiter's effective size immediately. A narrow viewer
+                    // releasing must NOT shrink a pane a wider viewer or active
+                    // Ask lease still holds.
                     self.reconcile_pty_lease_size(ws_idx, pane_id, &terminal_id, now, true);
                 } else {
                     // No lease remains: apply the caller's requested size once as the
@@ -1173,6 +1183,156 @@ impl App {
         let now = std::time::Instant::now();
         for (ws_idx, pane_id, terminal_id) in self.state.pane_locations_for_terminals(&released) {
             self.reconcile_pty_lease_size(ws_idx, pane_id, &terminal_id, now, false);
+        }
+        encode_success(id, ResponseResult::Ok {})
+    }
+
+    /// Internal: atomically acquire a temporary Ask viewport lease on a short
+    /// pane (`rows < min_rows`), computing the target width from the current
+    /// effective size in one app-loop turn and capturing the exact pre-lease
+    /// `(rows, cols)` for headless restore on release.
+    pub(super) fn handle_pane_ask_lease_acquire(
+        &mut self,
+        id: String,
+        params: crate::api::schema::PaneAskLeaseAcquireParams,
+    ) -> String {
+        let Some((ws_idx, pane_id)) = self.resolve_optional_pane(Some(params.pane_id.as_str()))
+        else {
+            return encode_error(id, "pane_not_found", "pane not found");
+        };
+        let Some(pane_public_id) = self.public_pane_id(ws_idx, pane_id) else {
+            return encode_error(id, "pane_not_found", "pane not found");
+        };
+        let Some(terminal_id) = self.state.terminal_id_for_pane(ws_idx, pane_id) else {
+            return pane_not_found(id, &pane_public_id);
+        };
+        let Some((cur_rows, cur_cols)) = self
+            .state
+            .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
+            .map(|runtime| runtime.current_size())
+        else {
+            return pane_not_found(id, &pane_public_id);
+        };
+
+        let effective = self.state.effective_pty_size(&terminal_id);
+        let effective_rows = effective.map(|(rows, _, _, _)| rows).unwrap_or(cur_rows);
+        let pending_shrink_rows = self
+            .state
+            .pty_pending_shrinks
+            .get(&terminal_id)
+            .map(|pending| pending.target.0)
+            .unwrap_or(cur_rows);
+
+        if cur_rows >= params.min_rows
+            && effective_rows >= params.min_rows
+            && pending_shrink_rows >= params.min_rows
+        {
+            return encode_success(
+                id,
+                ResponseResult::PanePtySize {
+                    pane_id: pane_public_id,
+                    cols: cur_cols,
+                    rows: cur_rows,
+                    locked: false,
+                },
+            );
+        }
+
+        let now = std::time::Instant::now();
+        let ttl = std::time::Duration::from_millis(params.ttl_ms.clamp(
+            crate::app::state::PTY_LEASE_TTL_MIN_MS,
+            crate::app::state::PTY_LEASE_TTL_MAX_MS,
+        ));
+        let expires_at = now.checked_add(ttl).unwrap_or(now);
+
+        let effective_cols = effective.map(|(_, cols, _, _)| cols).unwrap_or(cur_cols);
+        let target_cols = effective_cols.max(cur_cols).max(params.target_cols);
+        let target_rows = cur_rows.max(params.target_rows);
+
+        self.state.insert_pty_ask_lease(
+            &terminal_id,
+            params.lease_id,
+            (cur_rows, cur_cols),
+            crate::app::state::AskViewportLeaseEntry {
+                cols: target_cols,
+                rows: target_rows,
+                expires_at,
+            },
+        );
+        self.reconcile_pty_lease_size(ws_idx, pane_id, &terminal_id, now, true);
+
+        let (applied_rows, applied_cols) = self
+            .state
+            .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
+            .map(|runtime| runtime.current_size())
+            .unwrap_or((target_rows.max(2), target_cols.max(4)));
+
+        encode_success(
+            id,
+            ResponseResult::PanePtySize {
+                pane_id: pane_public_id,
+                cols: applied_cols,
+                rows: applied_rows,
+                locked: true,
+            },
+        )
+    }
+
+    /// Internal: release one temporary Ask viewport lease by its server-owned
+    /// `lease_id`. Restores the widest remaining external viewer immediately, or
+    /// the exact pre-lease `(rows, cols)` when no external viewer remains.
+    pub(super) fn handle_pane_ask_lease_release(
+        &mut self,
+        id: String,
+        params: crate::api::schema::PaneAskLeaseReleaseParams,
+    ) -> String {
+        let terminal_id = self
+            .resolve_optional_pane(Some(params.pane_id.as_str()))
+            .and_then(|(ws_idx, pane_id)| self.state.terminal_id_for_pane(ws_idx, pane_id))
+            .filter(|tid| {
+                self.state
+                    .pty_ask_leases
+                    .get(tid)
+                    .is_some_and(|ask| ask.leases.contains_key(&params.lease_id))
+            })
+            .or_else(|| self.state.terminal_id_for_ask_lease(params.lease_id));
+
+        let Some(terminal_id) = terminal_id else {
+            return encode_success(id, ResponseResult::Ok {});
+        };
+
+        let now = std::time::Instant::now();
+        match self
+            .state
+            .remove_pty_ask_lease(&terminal_id, params.lease_id)
+        {
+            crate::app::state::AskLeaseRemoval::NotFound => {}
+            crate::app::state::AskLeaseRemoval::RemovedStillActive => {
+                if let Some((ws_idx, pane_id)) = self.state.pane_location_for_terminal(&terminal_id)
+                {
+                    self.reconcile_pty_lease_size(ws_idx, pane_id, &terminal_id, now, true);
+                }
+            }
+            crate::app::state::AskLeaseRemoval::RemovedLast {
+                restore_size: (restore_rows, restore_cols),
+            } => {
+                if let Some((ws_idx, pane_id)) = self.state.pane_location_for_terminal(&terminal_id)
+                {
+                    if self.state.effective_pty_size(&terminal_id).is_some() {
+                        // Another live viewer lease remains: immediately restore
+                        // the widest remaining viewer's geometry wholesale.
+                        self.reconcile_pty_lease_size(ws_idx, pane_id, &terminal_id, now, true);
+                    } else {
+                        // No live viewer lease remains (e.g. headless pane):
+                        // restore the exact pre-lease geometry immediately and
+                        // leave no persisted lock behind.
+                        self.state.pty_pending_shrinks.remove(&terminal_id);
+                        self.resize_pane_runtime(ws_idx, pane_id, restore_rows, restore_cols, 0, 0);
+                    }
+                } else {
+                    self.state.pty_pending_shrinks.remove(&terminal_id);
+                }
+            }
         }
         encode_success(id, ResponseResult::Ok {})
     }
@@ -3618,6 +3778,237 @@ mod tests {
                 .map(|m| m.len()),
             Some(1)
         );
+    }
+
+    #[tokio::test]
+    async fn pty_size_lease_ask_headless_restores_exact_geometry_and_leaves_no_lock() {
+        let (mut app, public_pane_id) = app_with_test_workspace();
+        app.state.active = Some(0);
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.terminal_id_for_pane(0, pane_id).unwrap();
+        let (runtime, _rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(160, 8, 64);
+        app.state.insert_test_runtime(pane_id, runtime);
+        assert_eq!(pty_size(&app, pane_id), (8, 160));
+        assert!(!app.state.pty_geometry_externally_owned(&terminal_id));
+
+        // Atomic acquire on headless 160x8 pane expands to 160x40 in one call.
+        let acquire = app.handle_pane_ask_lease_acquire(
+            "ask-acq".into(),
+            crate::api::schema::PaneAskLeaseAcquireParams {
+                pane_id: public_pane_id.clone(),
+                lease_id: 42,
+                min_rows: 32,
+                target_cols: 100,
+                target_rows: 40,
+                ttl_ms: 300_000,
+            },
+        );
+        let acquire: SuccessResponse = serde_json::from_str(&acquire).unwrap();
+        let ResponseResult::PanePtySize {
+            cols, rows, locked, ..
+        } = acquire.result
+        else {
+            panic!("expected pane pty size response");
+        };
+        assert_eq!((cols, rows, locked), (160, 40, true));
+        assert_eq!(pty_size(&app, pane_id), (40, 160));
+        assert!(app.state.pty_geometry_externally_owned(&terminal_id));
+
+        // Release restores exact pre-lease 160x8 geometry and drops all ownership.
+        app.handle_pane_ask_lease_release(
+            "ask-rel".into(),
+            crate::api::schema::PaneAskLeaseReleaseParams {
+                pane_id: public_pane_id.clone(),
+                lease_id: 42,
+            },
+        );
+        assert_eq!(pty_size(&app, pane_id), (8, 160));
+        assert!(!app.state.pty_geometry_externally_owned(&terminal_id));
+        assert_eq!(app.state.effective_pty_size(&terminal_id), None);
+        assert!(app.state.pty_ask_leases.is_empty());
+
+        // Canary: a narrower viewer taking a lease is NOT blocked by any lingering
+        // 160x40 lock.
+        app.handle_pane_set_pty_size(
+            "canary".into(),
+            set_pty_params(&public_pane_id, 90, 20, true, Some("canary")),
+        );
+        assert_eq!(pty_size(&app, pane_id), (20, 90));
+        app.handle_pane_set_pty_size(
+            "canary-rel".into(),
+            set_pty_params(&public_pane_id, 90, 20, false, Some("canary")),
+        );
+        assert!(!app.state.pty_geometry_externally_owned(&terminal_id));
+        app.state.assert_invariants_for_test();
+    }
+
+    #[tokio::test]
+    async fn pty_size_lease_ask_atomic_expand_with_wide_short_viewer_and_restore() {
+        let (mut app, public_pane_id, _rx) = app_with_send_key_runtime(64);
+        app.state.active = Some(0);
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.terminal_id_for_pane(0, pane_id).unwrap();
+
+        let mut wide_short = set_pty_params(&public_pane_id, 200, 8, true, Some("viewer-wide"));
+        wide_short.cell_width_px = Some(9);
+        wide_short.cell_height_px = Some(18);
+        app.handle_pane_set_pty_size("wide".into(), wide_short);
+        assert_eq!(pty_size(&app, pane_id), (8, 200));
+
+        // One atomic call expands 200x8 -> 200x40 while preserving cell metrics.
+        let acquire = app.handle_pane_ask_lease_acquire(
+            "ask-acq".into(),
+            crate::api::schema::PaneAskLeaseAcquireParams {
+                pane_id: public_pane_id.clone(),
+                lease_id: 7,
+                min_rows: 32,
+                target_cols: 100,
+                target_rows: 40,
+                ttl_ms: 300_000,
+            },
+        );
+        let acquire: SuccessResponse = serde_json::from_str(&acquire).unwrap();
+        let ResponseResult::PanePtySize {
+            cols, rows, locked, ..
+        } = acquire.result
+        else {
+            panic!("expected pane pty size response");
+        };
+        assert_eq!((cols, rows, locked), (200, 40, true));
+        assert_eq!(pty_size(&app, pane_id), (40, 200));
+        assert_eq!(
+            app.state.effective_pty_size(&terminal_id),
+            Some((40, 200, 9, 18))
+        );
+
+        // Even if a wider-but-short viewer joins mid-ask, rows stay >= 40.
+        let mut wider_short = set_pty_params(&public_pane_id, 240, 8, true, Some("viewer-wider"));
+        wider_short.cell_width_px = Some(10);
+        wider_short.cell_height_px = Some(20);
+        app.handle_pane_set_pty_size("wider".into(), wider_short);
+        assert_eq!(pty_size(&app, pane_id), (40, 240));
+        app.handle_pane_set_pty_size(
+            "wider-rel".into(),
+            set_pty_params(&public_pane_id, 240, 8, false, Some("viewer-wider")),
+        );
+        assert_eq!(pty_size(&app, pane_id), (40, 200));
+
+        // Releasing the Ask lease restores viewer-wide's 200x8 geometry wholesale.
+        app.handle_pane_ask_lease_release(
+            "ask-rel".into(),
+            crate::api::schema::PaneAskLeaseReleaseParams {
+                pane_id: public_pane_id.clone(),
+                lease_id: 7,
+            },
+        );
+        assert_eq!(pty_size(&app, pane_id), (8, 200));
+        assert_eq!(
+            app.state.effective_pty_size(&terminal_id),
+            Some((8, 200, 9, 18))
+        );
+        assert!(app.state.pty_ask_leases.is_empty());
+        app.state.assert_invariants_for_test();
+    }
+
+    #[tokio::test]
+    async fn pty_size_lease_ask_ttl_expiry_on_headless_pane_restores_exact_geometry() {
+        let (mut app, public_pane_id) = app_with_test_workspace();
+        app.state.active = Some(0);
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.terminal_id_for_pane(0, pane_id).unwrap();
+        let (runtime, _rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(160, 8, 64);
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        app.handle_pane_ask_lease_acquire(
+            "ask-ttl".into(),
+            crate::api::schema::PaneAskLeaseAcquireParams {
+                pane_id: public_pane_id,
+                lease_id: 99,
+                min_rows: 32,
+                target_cols: 100,
+                target_rows: 40,
+                ttl_ms: 1,
+            },
+        );
+        assert_eq!(pty_size(&app, pane_id), (40, 160));
+        assert!(app.state.pty_geometry_externally_owned(&terminal_id));
+
+        let changed = app.expire_pty_leases_and_apply_shrinks(
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+        );
+        assert!(changed);
+        assert_eq!(pty_size(&app, pane_id), (8, 160));
+        assert!(!app.state.pty_geometry_externally_owned(&terminal_id));
+        assert!(app.state.pty_ask_leases.is_empty());
+        app.state.assert_invariants_for_test();
+    }
+
+    #[tokio::test]
+    async fn pty_size_lease_ask_holds_height_against_pending_shrink_and_viewer_parting_release() {
+        let (mut app, public_pane_id, _rx) = app_with_send_key_runtime(64);
+        app.state.active = Some(0);
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.terminal_id_for_pane(0, pane_id).unwrap();
+
+        // Wide tall viewer A (250x40) + short viewer B (200x8).
+        app.handle_pane_set_pty_size(
+            "a".into(),
+            set_pty_params(&public_pane_id, 250, 40, true, Some("A")),
+        );
+        app.handle_pane_set_pty_size(
+            "b".into(),
+            set_pty_params(&public_pane_id, 200, 8, true, Some("B")),
+        );
+        // A's stream closes, arming a debounced shrink to 200x8 while runtime is still 250x40.
+        app.handle_pane_stream_close("close-a".into(), stream_params(&public_pane_id, Some("A")));
+        assert_eq!(pty_size(&app, pane_id), (40, 250));
+
+        // Ask sees the pending shrink to 8 rows and acquires a lease to prevent mid-ask shrink.
+        let acquire = app.handle_pane_ask_lease_acquire(
+            "ask-acq".into(),
+            crate::api::schema::PaneAskLeaseAcquireParams {
+                pane_id: public_pane_id.clone(),
+                lease_id: 101,
+                min_rows: 32,
+                target_cols: 100,
+                target_rows: 40,
+                ttl_ms: 300_000,
+            },
+        );
+        let acquire: SuccessResponse = serde_json::from_str(&acquire).unwrap();
+        let ResponseResult::PanePtySize { locked, .. } = acquire.result else {
+            panic!("expected pane pty size response");
+        };
+        assert!(locked);
+
+        // Even past the shrink debounce, rows stay 40 while Ask is active.
+        app.expire_pty_leases_and_apply_shrinks(
+            std::time::Instant::now()
+                + crate::app::state::PTY_SHRINK_DEBOUNCE
+                + std::time::Duration::from_secs(1),
+        );
+        assert_eq!(pty_size(&app, pane_id).0, 40);
+
+        // If viewer B explicitly releases with a parting size 120x24 while Ask is active,
+        // Ask keeps 40 rows until release, then restores parting 120x24.
+        app.handle_pane_set_pty_size(
+            "b-rel".into(),
+            set_pty_params(&public_pane_id, 120, 24, false, Some("B")),
+        );
+        assert_eq!(pty_size(&app, pane_id).0, 40);
+
+        app.handle_pane_ask_lease_release(
+            "ask-rel".into(),
+            crate::api::schema::PaneAskLeaseReleaseParams {
+                pane_id: public_pane_id,
+                lease_id: 101,
+            },
+        );
+        assert_eq!(pty_size(&app, pane_id), (24, 120));
+        assert!(!app.state.pty_geometry_externally_owned(&terminal_id));
+        app.state.assert_invariants_for_test();
     }
 
     #[tokio::test]
