@@ -9,10 +9,10 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
 
 /// How long a read waits for omp's writer before giving up on the recap.
-const BUSY_TIMEOUT: Duration = Duration::from_millis(100);
+pub(super) const BUSY_TIMEOUT: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone)]
 pub(super) struct HistoryRecap {
@@ -31,34 +31,25 @@ pub(super) fn history_db(session_file: &Path) -> Option<PathBuf> {
         .filter(|db| db.is_file())
 }
 
-/// The newest recap omp saved for `session_id` inside `db`.
-pub(super) fn latest_recap_from_db(db: &Path, session_id: &str) -> Option<HistoryRecap> {
-    let read = || -> rusqlite::Result<Option<HistoryRecap>> {
-        let connection = Connection::open_with_flags(
-            db,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        connection.busy_timeout(BUSY_TIMEOUT)?;
-        connection
-            .query_row(
-                "SELECT recap, created_at FROM session_recaps \
-                 WHERE session_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 1",
-                [session_id],
-                |row| {
-                    let seconds: i64 = row.get(1)?;
-                    Ok(HistoryRecap {
-                        text: row.get(0)?,
-                        created_at_ms: u64::try_from(seconds).unwrap_or(0).saturating_mul(1000),
-                    })
-                },
-            )
-            .optional()
-    };
-    match read() {
-        Ok(recap) => recap,
-        Err(error) => {
-            tracing::debug!(db = %db.display(), %error, "omp history recap unavailable");
-            None
-        }
-    }
+/// The newest recap omp saved for `session_id` on an open `history.db`
+/// connection. Returns `Err` on transient SQLite failures (such as
+/// `SQLITE_BUSY`) so callers never cache a read error as a confirmed absence.
+pub(super) fn query_latest_recap(
+    connection: &Connection,
+    session_id: &str,
+) -> rusqlite::Result<Option<HistoryRecap>> {
+    connection
+        .query_row(
+            "SELECT recap, created_at FROM session_recaps \
+             WHERE session_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 1",
+            [session_id],
+            |row| {
+                let seconds: i64 = row.get(1)?;
+                Ok(HistoryRecap {
+                    text: row.get(0)?,
+                    created_at_ms: u64::try_from(seconds).unwrap_or(0).saturating_mul(1000),
+                })
+            },
+        )
+        .optional()
 }

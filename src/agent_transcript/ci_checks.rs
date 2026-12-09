@@ -2831,78 +2831,95 @@ impl View<'_> {
                 .insert(record, extracted);
         }
 
-        // Fold the delta into the branch accumulator.
-        let (is_empty, existing_ts) = {
-            let mut cache = self.index.ci_cache.borrow_mut();
-            if need_reset {
-                cache.prefix = super::index::BranchPrefix::default();
-                cache.newest_prompt = None;
-                cache.max_mention_ms = 0;
-                cache.deduped.clear();
-                cache.latest_branch_ts = None;
-            }
-            for (offset, &record) in self.branch[start..].iter().enumerate() {
-                let position = start + offset;
+        // Determine whether the folded branch will contain any mentions and
+        // complete the fallible timestamp read BEFORE mutating the branch
+        // accumulator or publishing the new `BranchPrefix`.
+        let (will_have_mentions, existing_ts) = {
+            let cache = self.index.ci_cache.borrow();
+            let had_mentions = !need_reset && !cache.deduped.is_empty();
+            let delta_has_mentions = self.branch[start..].iter().any(|&record| {
                 let meta = self.index.record(record);
-                if meta.kind == Kind::User {
-                    cache.newest_prompt = Some(position);
-                    continue;
-                }
-                if !meta.has_ci_hint {
-                    continue;
-                }
-                let Some(rec) = cache.by_record.get(&record).cloned() else {
-                    continue;
-                };
-                for seed in rec.seeds {
-                    cache.max_mention_ms = cache.max_mention_ms.max(rec.ts_ms);
-                    insert_dedup_mention(
-                        &mut cache.deduped,
-                        Mention {
-                            key: seed.key,
-                            head_sha: seed.head_sha,
-                            updated_ms: rec.ts_ms,
-                            position,
-                        },
-                    );
-                }
-            }
-            cache.prefix = super::index::BranchPrefix::of(self.branch);
-            if cache.deduped.is_empty() {
-                cache.latest_branch_ts = None;
-                return Ok((Vec::new(), cache.newest_prompt, 0));
-            }
-            (false, cache.latest_branch_ts)
+                meta.kind != Kind::User
+                    && meta.has_ci_hint
+                    && cache
+                        .by_record
+                        .get(&record)
+                        .is_some_and(|rec| !rec.seeds.is_empty())
+            });
+            let existing_ts = (!need_reset).then_some(cache.latest_branch_ts).flatten();
+            (had_mentions || delta_has_mentions, existing_ts)
         };
-        let _ = is_empty;
 
         // Conversation newest record timestamp (record clock, not wall clock):
-        // scan only newly appended records when extending an already-timestamped branch.
-        let scan_slice = if need_reset || existing_ts.is_none() {
-            self.branch
+        // scan only newly appended records when extending an already-timestamped
+        // branch. Run this fallible I/O before publishing `prefix` so any read
+        // error leaves the cached prefix and accumulator untouched.
+        let latest_branch_ts = if will_have_mentions {
+            let scan_slice = if existing_ts.is_none() {
+                self.branch
+            } else {
+                &self.branch[start..]
+            };
+            let mut newest_ts = existing_ts.unwrap_or(0);
+            for &record in scan_slice.iter().rev() {
+                let ts = self.parse::<CiStampLine>(record)?.map(|line| {
+                    normalize::ts_ms(
+                        line.message.and_then(|message| message.timestamp),
+                        line.timestamp.as_deref(),
+                    )
+                });
+                if let Some(ms) = ts.filter(|&ms| ms > 0) {
+                    newest_ts = ms;
+                    break;
+                }
+            }
+            Some(newest_ts)
         } else {
-            &self.branch[start..]
+            None
         };
-        let mut newest_ts = existing_ts.unwrap_or(0);
-        if need_reset || existing_ts.is_none() {
-            newest_ts = 0;
+
+        // All fallible reads succeeded; fold the delta and publish the new
+        // prefix atomically in one infallible critical section.
+        let mut cache = self.index.ci_cache.borrow_mut();
+        if need_reset {
+            cache.prefix = super::index::BranchPrefix::default();
+            cache.newest_prompt = None;
+            cache.max_mention_ms = 0;
+            cache.deduped.clear();
+            cache.latest_branch_ts = None;
         }
-        for &record in scan_slice.iter().rev() {
-            let ts = self.parse::<CiStampLine>(record)?.map(|line| {
-                normalize::ts_ms(
-                    line.message.and_then(|message| message.timestamp),
-                    line.timestamp.as_deref(),
-                )
-            });
-            if let Some(ms) = ts.filter(|&ms| ms > 0) {
-                newest_ts = ms;
-                break;
+        for (offset, &record) in self.branch[start..].iter().enumerate() {
+            let position = start + offset;
+            let meta = self.index.record(record);
+            if meta.kind == Kind::User {
+                cache.newest_prompt = Some(position);
+                continue;
+            }
+            if !meta.has_ci_hint {
+                continue;
+            }
+            let Some(rec) = cache.by_record.get(&record).cloned() else {
+                continue;
+            };
+            for seed in rec.seeds {
+                cache.max_mention_ms = cache.max_mention_ms.max(rec.ts_ms);
+                insert_dedup_mention(
+                    &mut cache.deduped,
+                    Mention {
+                        key: seed.key,
+                        head_sha: seed.head_sha,
+                        updated_ms: rec.ts_ms,
+                        position,
+                    },
+                );
             }
         }
-
-        let mut cache = self.index.ci_cache.borrow_mut();
-        cache.latest_branch_ts = Some(newest_ts);
-        let newest_record_ms = cache.max_mention_ms.max(newest_ts);
+        cache.latest_branch_ts = latest_branch_ts;
+        cache.prefix = super::index::BranchPrefix::of(self.branch);
+        if cache.deduped.is_empty() {
+            return Ok((Vec::new(), cache.newest_prompt, 0));
+        }
+        let newest_record_ms = cache.max_mention_ms.max(latest_branch_ts.unwrap_or(0));
         Ok((
             cache.deduped.values().cloned().collect(),
             cache.newest_prompt,

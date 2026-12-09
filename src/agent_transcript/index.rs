@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use serde::Deserialize;
 
@@ -108,34 +109,6 @@ pub(super) struct Record {
     pub(super) id: Box<str>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileIdentity {
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-}
-
-impl FileIdentity {
-    fn of(meta: &std::fs::Metadata) -> Self {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            Self {
-                dev: meta.dev(),
-                ino: meta.ino(),
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            // Windows has no stable inode in std; a replaced file is caught by
-            // the last-record check in `refresh` instead.
-            let _ = meta;
-            Self {}
-        }
-    }
-}
-
 /// Identifies a previously scanned prefix of the visible active branch.
 ///
 /// Because every record's `parent` is fixed at scan time and `branch` is the
@@ -194,19 +167,24 @@ pub(super) struct CiIndexCache {
     pub(super) latest_branch_ts: Option<u64>,
 }
 
-/// Per-`(review_result, assistant)` extracted review requests.
+/// Immutable per-assistant extracted `gitmoot review request` bash calls.
 #[derive(Debug, Clone)]
-pub(super) struct CachedReviewItem {
-    pub(super) run_id: String,
-    pub(super) args: super::gitmoot_reviews::RequestArgs,
+pub(super) struct CachedAssistantReviewCalls {
     pub(super) requested_ms: u64,
+    /// `(tool_call_id, command)` pairs in content order.
+    pub(super) calls: Vec<(String, String)>,
 }
 
 /// Incremental gitmoot review requests cache stored inside `SessionIndex`.
 #[derive(Debug, Default)]
 pub(super) struct ReviewIndexCache {
-    pub(super) by_pair: HashMap<(u32, u32), Vec<CachedReviewItem>>,
+    /// Immutable per-`ReviewResult` extracted run ids.
+    pub(super) by_result: HashMap<u32, Vec<String>>,
+    /// Immutable per-`Assistant` extracted review-request bash calls.
+    pub(super) by_assistant: HashMap<u32, CachedAssistantReviewCalls>,
     pub(super) prefix: BranchPrefix,
+    /// `SessionIndex::results_overwrite_epoch` observed when `requests` was folded.
+    pub(super) results_epoch: u64,
     pub(super) last_assistant: Option<u32>,
     pub(super) requests: Vec<super::gitmoot_reviews::Request>,
     pub(super) last_stamp: Option<(u32, u64)>,
@@ -238,19 +216,23 @@ pub(super) struct SubagentIndexCache {
     pub(super) by_id: HashMap<String, usize>,
 }
 
-/// Cached `history.db` recap keyed by DB path, session id, and SQLite stamp.
+/// Cached `history.db` recap backed by the shared SQLite change detector.
 #[derive(Debug)]
 pub(super) struct CachedHistoryRecap {
-    pub(super) db_path: PathBuf,
+    pub(super) db: super::sqlite_cache::SqliteReadCache,
     pub(super) session_id: String,
-    pub(super) stamp: super::agy::SqliteDbStamp,
-    pub(super) recap: Option<super::history::HistoryRecap>,
+    /// `None` when uncached or after a transient read error; `Some(opt)` when
+    /// a query succeeded and confirmed either `Some(recap)` or `None`.
+    pub(super) recap: Option<Option<super::history::HistoryRecap>>,
 }
 
 #[derive(Debug)]
 pub(super) struct SessionIndex {
     path: PathBuf,
-    identity: Option<FileIdentity>,
+    has_refreshed: bool,
+    identity: Option<super::sqlite_cache::FileIdentity>,
+    last_meta_len: u64,
+    last_modified: Option<SystemTime>,
     /// Bytes consumed; always just past a newline.
     scanned: u64,
     pub(super) session_id: Option<String>,
@@ -258,6 +240,9 @@ pub(super) struct SessionIndex {
     by_id: HashMap<Box<str>, u32>,
     /// `toolCallId` → its tool result record.
     results: HashMap<Box<str>, u32>,
+    /// Incremented whenever an existing `toolCallId` entry in `results` is
+    /// overwritten by a later `toolResult` record (e.g. on a sibling branch).
+    pub(super) results_overwrite_epoch: u64,
     /// Suggestion id → its `topic-suggestion` record.
     suggestions: HashMap<Box<str>, u32>,
     /// Suggestion id → its `topic-suggestion-state` records, in file order.
@@ -343,12 +328,16 @@ impl SessionIndex {
     pub(super) fn new(path: &Path) -> Self {
         Self {
             path: path.to_path_buf(),
+            has_refreshed: false,
             identity: None,
+            last_meta_len: 0,
+            last_modified: None,
             scanned: 0,
             session_id: None,
             records: Vec::new(),
             by_id: HashMap::new(),
             results: HashMap::new(),
+            results_overwrite_epoch: 0,
             suggestions: HashMap::new(),
             suggestion_states: HashMap::new(),
             malformed: 0,
@@ -420,18 +409,43 @@ impl SessionIndex {
     pub(super) fn refresh(&mut self) -> std::io::Result<File> {
         let mut file = File::open(&self.path)?;
         let meta = file.metadata()?;
-        let identity = FileIdentity::of(&meta);
-        let rewritten = self.identity.is_some_and(|known| known != identity)
-            || meta.len() < self.scanned
-            || !self.last_record_intact(&mut file)?;
+        let meta_len = meta.len();
+        let modified = meta.modified().ok();
+        let identity = super::sqlite_cache::file_identity_of_file(&file);
+        let rewritten = if self.has_refreshed {
+            let identity_changed = match (self.identity, identity) {
+                (Some(known), Some(curr)) => known != curr,
+                (None, None) => false,
+                _ => true,
+            };
+            let shrunk = meta_len < self.scanned || meta_len < self.last_meta_len;
+            // Same-length in-place rewrite (mtime changed without the file
+            // growing) must reset all cached records even if the last record's
+            // id still matches.
+            let same_len_modified = meta_len == self.last_meta_len
+                && (modified.is_none() || self.last_modified != modified);
+            identity_changed
+                || shrunk
+                || same_len_modified
+                || !self.last_record_intact(&mut file)?
+        } else {
+            false
+        };
         if rewritten {
             *self = Self::new(&self.path);
         }
-        self.identity = Some(identity);
-        if meta.len() > self.scanned {
+        self.has_refreshed = true;
+        self.identity = identity;
+        if meta_len > self.scanned {
             let before = self.records.len();
             self.scan(&mut file)?;
             self.extend_branch(before);
+            let after_meta = file.metadata()?;
+            self.last_meta_len = after_meta.len();
+            self.last_modified = after_meta.modified().ok();
+        } else {
+            self.last_meta_len = meta_len;
+            self.last_modified = modified;
         }
         Ok(file)
     }
@@ -515,7 +529,14 @@ impl SessionIndex {
                     Some("assistant") => Kind::Assistant,
                     Some("toolResult") => {
                         if let Some(call_id) = message.and_then(|m| m.tool_call_id.as_deref()) {
-                            self.results.insert(call_id.into(), index);
+                            if self
+                                .results
+                                .insert(call_id.into(), index)
+                                .is_some_and(|prev| prev != index)
+                            {
+                                self.results_overwrite_epoch =
+                                    self.results_overwrite_epoch.wrapping_add(1);
+                            }
                         }
                         match message.and_then(|m| m.tool_name.as_deref()) {
                             Some("todo") => Kind::TodoResult,

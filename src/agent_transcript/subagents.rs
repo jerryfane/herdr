@@ -1179,18 +1179,19 @@ impl View<'_> {
                 .insert(record, stamp);
         }
 
-        // Reset accumulator cleanly before folding so any mid-loop I/O error
-        // leaves `prefix` invalidated rather than half-applied.
-        {
-            let mut cache = self.index.subagent_cache.borrow_mut();
-            cache.prefix = super::index::BranchPrefix::default();
-            if need_reset {
-                cache.spawns.clear();
-                cache.by_id.clear();
-                cache.saw_session_exit = false;
-            }
-            cache.cached_newest_prompt = newest_prompt;
-        }
+        // Fold into local staging copies so any fallible `WaitResult` read
+        // mid-loop leaves the cached prefix and accumulator completely
+        // untouched rather than half-applied.
+        let (mut spawns, mut by_id, mut saw_session_exit) = if need_reset {
+            (Vec::new(), HashMap::new(), false)
+        } else {
+            let cache = self.index.subagent_cache.borrow();
+            (
+                cache.spawns.clone(),
+                cache.by_id.clone(),
+                cache.saw_session_exit,
+            )
+        };
 
         let in_newest_turn = |position: usize| newest_prompt.is_none_or(|prompt| position > prompt);
 
@@ -1198,8 +1199,14 @@ impl View<'_> {
             let position = start + offset;
             match self.index.record(record).kind {
                 Kind::TaskResult => {
-                    let mut cache = self.index.subagent_cache.borrow_mut();
-                    let Some(items) = cache.task_results.get(&record).cloned() else {
+                    let items = self
+                        .index
+                        .subagent_cache
+                        .borrow()
+                        .task_results
+                        .get(&record)
+                        .cloned();
+                    let Some(items) = items else {
                         continue;
                     };
                     for subagent in items {
@@ -1208,26 +1215,32 @@ impl View<'_> {
                             position,
                             exited_ms: None,
                         };
-                        match cache.by_id.get(&spawn.subagent.id).copied() {
-                            Some(slot) => cache.spawns[slot] = spawn,
+                        match by_id.get(&spawn.subagent.id).copied() {
+                            Some(slot) => spawns[slot] = spawn,
                             None => {
-                                let slot = cache.spawns.len();
-                                cache.by_id.insert(spawn.subagent.id.clone(), slot);
-                                cache.spawns.push(spawn);
+                                let slot = spawns.len();
+                                by_id.insert(spawn.subagent.id.clone(), slot);
+                                spawns.push(spawn);
                             }
                         }
                     }
                 }
                 Kind::AsyncResult => {
-                    let mut cache = self.index.subagent_cache.borrow_mut();
-                    let Some(jobs) = cache.async_results.get(&record).cloned() else {
+                    let jobs = self
+                        .index
+                        .subagent_cache
+                        .borrow()
+                        .async_results
+                        .get(&record)
+                        .cloned();
+                    let Some(jobs) = jobs else {
                         continue;
                     };
                     for job in jobs {
-                        let Some(&slot) = cache.by_id.get(&job.job_id) else {
+                        let Some(&slot) = by_id.get(&job.job_id) else {
                             continue;
                         };
-                        let spawn = &mut cache.spawns[slot];
+                        let spawn = &mut spawns[slot];
                         if spawn.subagent.status != TranscriptSubagentStatus::Running {
                             continue;
                         }
@@ -1238,19 +1251,18 @@ impl View<'_> {
                     }
                 }
                 Kind::WaitResult => {
-                    let (any_running, has_cached) = {
-                        let cache = self.index.subagent_cache.borrow();
-                        (
-                            cache
-                                .spawns
-                                .iter()
-                                .any(|s| s.subagent.status == TranscriptSubagentStatus::Running),
-                            cache.wait_results.contains_key(&record),
-                        )
-                    };
+                    let any_running = spawns
+                        .iter()
+                        .any(|s| s.subagent.status == TranscriptSubagentStatus::Running);
                     if !any_running {
                         continue;
                     }
+                    let has_cached = self
+                        .index
+                        .subagent_cache
+                        .borrow()
+                        .wait_results
+                        .contains_key(&record);
                     if !has_cached {
                         let raw = self.read_record_bytes(record)?;
                         let decoded = decode_wait_result_line(&raw);
@@ -1260,17 +1272,21 @@ impl View<'_> {
                             .wait_results
                             .insert(record, decoded);
                     }
-                    let mut cache = self.index.subagent_cache.borrow_mut();
-                    let Some((fallback_ms, jobs)) =
-                        cache.wait_results.get(&record).and_then(Clone::clone)
-                    else {
+                    let wait_entry = self
+                        .index
+                        .subagent_cache
+                        .borrow()
+                        .wait_results
+                        .get(&record)
+                        .and_then(Clone::clone);
+                    let Some((fallback_ms, jobs)) = wait_entry else {
                         continue;
                     };
                     for job in jobs {
-                        let Some(&slot) = cache.by_id.get(&job.target_id) else {
+                        let Some(&slot) = by_id.get(&job.target_id) else {
                             continue;
                         };
-                        let spawn = &mut cache.spawns[slot];
+                        let spawn = &mut spawns[slot];
                         if spawn.subagent.status != TranscriptSubagentStatus::Running {
                             continue;
                         }
@@ -1282,10 +1298,16 @@ impl View<'_> {
                     }
                 }
                 Kind::SessionExit => {
-                    let mut cache = self.index.subagent_cache.borrow_mut();
-                    cache.saw_session_exit = true;
-                    let at_ms = cache.session_exits.get(&record).copied().flatten();
-                    for spawn in &mut cache.spawns {
+                    saw_session_exit = true;
+                    let at_ms = self
+                        .index
+                        .subagent_cache
+                        .borrow()
+                        .session_exits
+                        .get(&record)
+                        .copied()
+                        .flatten();
+                    for spawn in &mut spawns {
                         if spawn.subagent.status != TranscriptSubagentStatus::Running {
                             continue;
                         }
@@ -1306,7 +1328,13 @@ impl View<'_> {
             }
         }
 
+        // All fallible reads succeeded; publish the staged accumulator and
+        // prefix atomically.
         let mut cache = self.index.subagent_cache.borrow_mut();
+        cache.spawns = spawns;
+        cache.by_id = by_id;
+        cache.saw_session_exit = saw_session_exit;
+        cache.cached_newest_prompt = newest_prompt;
         cache.prefix = super::index::BranchPrefix::of(self.branch);
         Ok(())
     }
