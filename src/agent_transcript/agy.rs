@@ -8,16 +8,15 @@
 //! arguments or a reported session id).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::File;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 
 use crate::api::schema::{
     AskForm, AskFormAnswer, AskFormField, AskFormFieldKind, AskFormOption, AskFormStatus,
@@ -29,6 +28,7 @@ use crate::api::schema::{
 use super::normalize::{self, DETAIL_MAX_CHARS, NOTE_BODY_MAX_CHARS};
 use super::origin::{self, BrokeredPrompt};
 use super::origin_updates::{HeldOrigins, HeldUsers, OwedUpdates};
+use super::sqlite_cache::{CacheCheck, SqliteReadCache};
 use super::{
     json_len, mark_origins, user_entry, MarkedTurn, Page, PageRequest, TranscriptError,
     DEFAULT_TURNS, MAX_TURNS, PAGE_RECORD_BUDGET,
@@ -55,11 +55,6 @@ const MAX_SUBAGENTS: usize = 20;
 const CACHED_CHILD_DBS: usize = 256;
 /// Bounded warm `agy` conversation cache size.
 const CACHED_CONVERSATIONS: usize = 64;
-/// Bounded PID -> conversation `.db` path cache size.
-const CACHED_RESOLVED_DBS: usize = 64;
-/// How long a positive PID -> `.db` resolution stays warm before re-checking
-/// `/proc/<pid>/fd` so in-process conversation switches are detected promptly.
-const RESOLVED_DB_TTL: Duration = Duration::from_secs(2);
 /// Server restart notice emitted by `agy` when prior subagents were stopped.
 const SERVER_RESTART_NOTICE: &str =
     "All your subagents and background tasks have been stopped due to server restart.";
@@ -98,128 +93,19 @@ const AGY_DETAIL_KEYS: &[&str] = &[
 // Pane process -> conversation .db resolution
 // ---------------------------------------------------------------------------
 
-type ResolvedDbKey = (u32, Option<String>, Option<PathBuf>);
-
-struct ResolvedDbEntry {
-    path: PathBuf,
-    shell_start_token: Option<u64>,
-    owner_pid: Option<(u32, Option<u64>)>,
-    resolved_at: Instant,
-}
-
-static RESOLVED_DB_CACHE: LazyLock<Mutex<HashMap<ResolvedDbKey, ResolvedDbEntry>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn process_matches_identity(pid: u32, start_token: Option<u64>) -> bool {
-    match start_token {
-        Some(expected) => crate::platform::process_start_token(pid) == Some(expected),
-        None => false,
-    }
-}
-
-fn find_owner_pid(per_pid_files: &[(u32, Vec<PathBuf>)], chosen_path: &Path) -> Option<u32> {
-    let chosen_id = conversation_id_from_db_path(chosen_path);
-    for (pid, files) in per_pid_files {
-        if files.iter().any(|p| p == chosen_path) {
-            return Some(*pid);
-        }
-        if let Some(id) = chosen_id.as_deref() {
-            let lock_name = format!("{id}.lock");
-            if files.iter().any(|p| {
-                p.parent()
-                    .and_then(Path::file_name)
-                    .and_then(|s| s.to_str())
-                    == Some("presence")
-                    && p.file_name().and_then(|s| s.to_str()) == Some(lock_name.as_str())
-            }) {
-                return Some(*pid);
-            }
-        }
-    }
-    None
-}
-
 /// Resolve the live Antigravity conversation `.db` path for a pane.
 ///
-/// Inspects the pane's foreground processes (and session processes as a
-/// fallback) for an open `.../conversations/<id>.db` or `.../presence/<id>.lock`
-/// file descriptor. Falls back to `--conversation`/`--resume`/`-r` CLI flags or
-/// a reported session id under the default Antigravity app data directory.
+/// Always inspects the pane's live foreground processes (and session processes
+/// as a fallback) for an open `.../conversations/<id>.db` or
+/// `.../presence/<id>.lock` file descriptor so an in-process conversation
+/// switch is observed immediately. Falls back to `--conversation`/`--resume`/`-r`
+/// CLI flags or a reported session id under the default Antigravity app data
+/// directory.
 pub(crate) fn resolve_db_path(
     shell_pid: Option<u32>,
     reported_session_id: Option<&str>,
     reported_session_path: Option<&Path>,
 ) -> Option<PathBuf> {
-    let cache_key = shell_pid.map(|pid| {
-        (
-            pid,
-            reported_session_id.map(str::to_owned),
-            reported_session_path.map(Path::to_path_buf),
-        )
-    });
-    if let Some(key) = cache_key.as_ref() {
-        let now = Instant::now();
-        let cached = {
-            let cache = RESOLVED_DB_CACHE
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            cache.get(key).and_then(|entry| {
-                (now.duration_since(entry.resolved_at) < RESOLVED_DB_TTL)
-                    .then(|| (entry.path.clone(), entry.shell_start_token, entry.owner_pid))
-            })
-        };
-        if let Some((path, shell_tok, owner)) = cached {
-            let pid = key.0;
-            let owner_ok = owner
-                .map(|(opid, otok)| process_matches_identity(opid, otok))
-                .unwrap_or(true);
-            if path.is_file() && process_matches_identity(pid, shell_tok) && owner_ok {
-                return Some(path);
-            }
-        }
-    }
-
-    let (resolved, owner_pid) =
-        resolve_db_path_uncached(shell_pid, reported_session_id, reported_session_path);
-
-    if let Some(key) = cache_key {
-        let mut cache = RESOLVED_DB_CACHE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match resolved.as_ref().filter(|path| path.is_file()) {
-            Some(path) => {
-                let shell_start_token = crate::platform::process_start_token(key.0);
-                let owner_pid =
-                    owner_pid.map(|opid| (opid, crate::platform::process_start_token(opid)));
-                if cache.len() >= CACHED_RESOLVED_DBS && !cache.contains_key(&key) {
-                    cache.clear();
-                }
-                cache.insert(
-                    key,
-                    ResolvedDbEntry {
-                        path: path.clone(),
-                        shell_start_token,
-                        owner_pid,
-                        resolved_at: Instant::now(),
-                    },
-                );
-            }
-            None => {
-                // Never negative-cache misses so newly opened/rebound fds are
-                // observed immediately.
-                cache.remove(&key);
-            }
-        }
-    }
-
-    resolved
-}
-
-fn resolve_db_path_uncached(
-    shell_pid: Option<u32>,
-    reported_session_id: Option<&str>,
-    reported_session_path: Option<&Path>,
-) -> (Option<PathBuf>, Option<u32>) {
     let mut preferred_id = reported_session_id
         .map(str::trim)
         .filter(|id| !id.is_empty())
@@ -254,32 +140,24 @@ fn resolve_db_path_uncached(
         }
 
         let mut open_files = Vec::new();
-        let mut fg_per_pid = Vec::new();
         for &proc_pid in &fg_pids {
-            let files = crate::platform::process_open_files(proc_pid);
-            open_files.extend(files.iter().cloned());
-            fg_per_pid.push((proc_pid, files));
+            open_files.extend(crate::platform::process_open_files(proc_pid));
         }
         if let Some(path) = extract_db_from_open_files(&open_files, preferred_id.as_deref()) {
-            let owner = find_owner_pid(&fg_per_pid, &path);
-            return (Some(path), owner);
+            return Some(path);
         }
 
         // Fallback: check other processes in the pane's session (e.g. a child
         // language server or wrapper holding the conversation DB).
         let seen: HashSet<u32> = fg_pids.iter().copied().collect();
         let mut session_files = Vec::new();
-        let mut session_per_pid = Vec::new();
         for proc_pid in crate::platform::session_processes(pid) {
             if !seen.contains(&proc_pid) {
-                let files = crate::platform::process_open_files(proc_pid);
-                session_files.extend(files.iter().cloned());
-                session_per_pid.push((proc_pid, files));
+                session_files.extend(crate::platform::process_open_files(proc_pid));
             }
         }
         if let Some(path) = extract_db_from_open_files(&session_files, preferred_id.as_deref()) {
-            let owner = find_owner_pid(&session_per_pid, &path);
-            return (Some(path), owner);
+            return Some(path);
         }
     }
 
@@ -287,7 +165,7 @@ fn resolve_db_path_uncached(
         if let Some(path) = conversation_db_from_brain_path(reported_path, preferred_id.as_deref())
         {
             if path.is_file() || path.parent().is_some_and(Path::is_dir) {
-                return (Some(path), None);
+                return Some(path);
             }
         }
     }
@@ -295,12 +173,12 @@ fn resolve_db_path_uncached(
     if let Some(id) = preferred_id.as_deref() {
         if let Some(path) = default_conversation_db_path(id) {
             if path.is_file() || path.parent().is_some_and(Path::is_dir) {
-                return (Some(path), None);
+                return Some(path);
             }
         }
     }
 
-    (None, None)
+    None
 }
 
 /// Resolve the live Antigravity conversation ID for a pane from its open
@@ -1182,173 +1060,78 @@ fn empty_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptErro
 }
 
 // ---------------------------------------------------------------------------
-// SQLite change-detection stamp & incremental conversation cache
+// Incremental conversation cache (shared SQLite change detection + per-row
+// fingerprint merge + snapshot Arc released outside per-DB mutex)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FileMetaStamp {
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-    len: u64,
-    modified: Option<SystemTime>,
+/// Exact per-row content fingerprint for a `step_format = 0` row in `steps`.
+///
+/// Compared during incremental refreshes inside a single `BEGIN DEFERRED`
+/// snapshot so unchanged rows skip protobuf decoding while any mutation —
+/// balanced delete+backfill, same-status same-length payload rewrite, metadata
+/// edit, compaction, or format change — is detected with 100% fidelity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StepRowFingerprint {
+    idx: u32,
+    step_type: i64,
+    status: i64,
+    meta_len: usize,
+    err_len: usize,
+    payload_len: usize,
+    digest: [u8; 32],
 }
 
-impl FileMetaStamp {
-    fn of(meta: &std::fs::Metadata) -> Self {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            Self {
-                dev: meta.dev(),
-                ino: meta.ino(),
-                len: meta.len(),
-                modified: meta.modified().ok(),
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            Self {
-                len: meta.len(),
-                modified: meta.modified().ok(),
-            }
-        }
+fn blob_ref<'a>(row: &'a rusqlite::Row<'_>, col: usize) -> rusqlite::Result<Option<&'a [u8]>> {
+    match row.get_ref(col)? {
+        rusqlite::types::ValueRef::Null => Ok(None),
+        rusqlite::types::ValueRef::Blob(bytes) => Ok(Some(bytes)),
+        rusqlite::types::ValueRef::Text(bytes) => Ok(Some(bytes)),
+        _ => Ok(None),
     }
 }
 
-/// Fast, zero-SQLite-connection change stamp for a SQLite database (main file
-/// header change counter + WAL header + SHM writer-owned WAL-index header).
-/// Returns `None` when a rollback journal is active, the file is uninitialized,
-/// or a WAL-index header update is visibly in flight so callers fall back to
-/// opening SQLite.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct SqliteDbStamp {
-    db_meta: FileMetaStamp,
-    /// SQLite header bytes `[24..28]` (file change counter), `[28..32]`
-    /// (db size in pages), and `[92..96]` (version-valid-for).
-    db_hdr: [u8; 12],
-    wal: Option<(FileMetaStamp, Option<[u8; 32]>)>,
-    /// Writer/checkpointer-owned bytes from `-shm`: `WalIndexHdr` `[0..48]`
-    /// and `nBackfill` `[96..100]`. Excludes reader-mutated `aReadMark` bytes
-    /// and `-shm` mtime/inode so read-only queries never invalidate the stamp.
-    shm: Option<([u8; 48], [u8; 4])>,
-}
-
-fn sidecar_path_for(db_path: &Path, suffix: &str) -> PathBuf {
-    let mut os = db_path.as_os_str().to_os_string();
-    os.push(suffix);
-    PathBuf::from(os)
-}
-
-pub(super) fn sqlite_db_stamp(db_path: &Path) -> Option<SqliteDbStamp> {
-    let journal_path = sidecar_path_for(db_path, "-journal");
-    if std::fs::metadata(&journal_path).is_ok_and(|m| m.len() > 0) {
-        return None;
-    }
-
-    let db_meta = FileMetaStamp::of(&std::fs::metadata(db_path).ok()?);
-    if db_meta.len < 100 {
-        return None;
-    }
-    let mut hdr_buf = [0u8; 100];
-    File::open(db_path).ok()?.read_exact(&mut hdr_buf).ok()?;
-    let mut db_hdr = [0u8; 12];
-    db_hdr[0..4].copy_from_slice(&hdr_buf[24..28]);
-    db_hdr[4..8].copy_from_slice(&hdr_buf[28..32]);
-    db_hdr[8..12].copy_from_slice(&hdr_buf[92..96]);
-
-    let wal_path = wal_path_for(db_path);
-    let wal = match std::fs::metadata(&wal_path) {
-        Ok(meta) => {
-            let wal_meta = FileMetaStamp::of(&meta);
-            let wal_hdr = if wal_meta.len >= 32 {
-                let mut buf = [0u8; 32];
-                match File::open(&wal_path).and_then(|mut f| f.read_exact(&mut buf)) {
-                    Ok(()) => Some(buf),
-                    Err(_) => return None,
-                }
-            } else {
-                None
-            };
-            Some((wal_meta, wal_hdr))
-        }
-        Err(_) => None,
-    };
-
-    let shm_path = sidecar_path_for(db_path, "-shm");
-    let shm = match File::open(&shm_path) {
-        Ok(file) => {
-            let mut buf = Vec::new();
-            match file.take(100).read_to_end(&mut buf) {
-                Ok(_) if buf.len() >= 100 => {
-                    // SQLite writes two copies of WalIndexHdr at [0..48] and
-                    // [48..96]. If they differ, a commit is mid-flight.
-                    if buf[0..48] != buf[48..96] {
-                        return None;
-                    }
-                    let mut wal_hdr = [0u8; 48];
-                    wal_hdr.copy_from_slice(&buf[0..48]);
-                    let mut n_backfill = [0u8; 4];
-                    n_backfill.copy_from_slice(&buf[96..100]);
-                    Some((wal_hdr, n_backfill))
-                }
-                Ok(_) => return None,
-                Err(_) => return None,
+fn step_row_fingerprint(
+    idx: u32,
+    step_type: i64,
+    status: i64,
+    metadata: Option<&[u8]>,
+    error_details: Option<&[u8]>,
+    step_payload: Option<&[u8]>,
+) -> StepRowFingerprint {
+    let mut hasher = Sha256::new();
+    hasher.update(idx.to_le_bytes());
+    hasher.update(step_type.to_le_bytes());
+    hasher.update(status.to_le_bytes());
+    for field in [metadata, error_details, step_payload] {
+        match field {
+            Some(bytes) => {
+                hasher.update([1u8]);
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(bytes);
+            }
+            None => {
+                hasher.update([0u8]);
             }
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => return None,
-    };
-
-    Some(SqliteDbStamp {
-        db_meta,
-        db_hdr,
-        wal,
-        shm,
-    })
-}
-
-#[cfg(unix)]
-fn db_file_identity(path: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt as _;
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.dev(), meta.ino()))
-}
-
-fn is_mutable_step_status(status: i64) -> bool {
-    matches!(
+    }
+    StepRowFingerprint {
+        idx,
+        step_type,
         status,
-        0 | STATUS_PENDING | STATUS_RUNNING | STATUS_GENERATING | STATUS_WAITING
-    )
+        meta_len: metadata.map_or(0, <[u8]>::len),
+        err_len: error_details.map_or(0, <[u8]>::len),
+        payload_len: step_payload.map_or(0, <[u8]>::len),
+        digest: hasher.finalize().into(),
+    }
 }
-
-type RawStepRow = (
-    i64,
-    i64,
-    i64,
-    i64,
-    Option<Vec<u8>>,
-    Option<Vec<u8>>,
-    Option<Vec<u8>>,
-);
 
 struct CachedConversation {
-    stamp: Option<SqliteDbStamp>,
-    #[cfg(unix)]
-    file_id: Option<(u64, u64)>,
     session_id: String,
     model: Option<TranscriptModel>,
-    /// Total rows in `steps` (across all `step_format` values).
-    total_rows: i64,
-    min_idx: Option<i64>,
-    max_idx: Option<i64>,
-    /// Exact `status -> COUNT(*)` histogram across all rows in `steps`.
-    status_counts: BTreeMap<i64, i64>,
     /// Decoded `step_format = 0` steps with valid `u32` idx, sorted by `idx`.
     steps: Vec<DecodedStep>,
-    /// Rows with non-terminal status that may mutate in place: `idx -> (status, step_format)`.
-    in_progress: BTreeMap<i64, (i64, i64)>,
+    /// Exact row fingerprints parallel to `steps` (same length and `idx` order).
+    fingerprints: Vec<StepRowFingerprint>,
     /// Pre-extracted CI seeds per step idx: `(output_seeds, command_seeds)`.
     ci_seeds_by_idx: BTreeMap<
         u32,
@@ -1420,9 +1203,9 @@ impl CachedConversation {
     }
 }
 
-#[derive(Default)]
 struct AgyCacheEntry {
-    state: Option<CachedConversation>,
+    db: SqliteReadCache,
+    state: Option<Arc<CachedConversation>>,
 }
 
 struct AgyCacheSlot {
@@ -1443,7 +1226,10 @@ fn cached_conversation_slot(path: &Path) -> Arc<Mutex<AgyCacheEntry>> {
         Some(pos) => cache.remove(pos),
         None => AgyCacheSlot {
             path: path.to_path_buf(),
-            entry: Arc::new(Mutex::new(AgyCacheEntry::default())),
+            entry: Arc::new(Mutex::new(AgyCacheEntry {
+                db: SqliteReadCache::new(path.to_path_buf(), Duration::from_millis(250)),
+                state: None,
+            })),
         },
     };
     let entry = slot.entry.clone();
@@ -1454,86 +1240,55 @@ fn cached_conversation_slot(path: &Path) -> Arc<Mutex<AgyCacheEntry>> {
     entry
 }
 
-fn with_conversation<T>(
-    path: &Path,
-    read: impl FnOnce(&CachedConversation) -> Result<T, TranscriptError>,
-) -> Result<T, TranscriptError> {
+/// Refresh the cached conversation under its per-DB mutex, then drop the mutex
+/// and return an immutable `Arc<CachedConversation>` snapshot so page assembly
+/// and child subagent DB I/O never stall concurrent `pending_ask`/`ask_outcome`
+/// reads on the same parent conversation.
+fn load_conversation_snapshot(path: &Path) -> Result<Arc<CachedConversation>, TranscriptError> {
     let slot = cached_conversation_slot(path);
     let mut entry = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Err(err) = refresh_cached_conversation(path, &mut entry) {
         entry.state = None;
+        entry.db.invalidate();
         return Err(err);
     }
-    let Some(conv) = entry.state.as_ref() else {
-        return Err(TranscriptError::Unavailable(std::io::Error::other(
+    entry.state.clone().ok_or_else(|| {
+        TranscriptError::Unavailable(std::io::Error::other(
             "agy conversation state missing after refresh",
-        )));
-    };
-    read(conv)
+        ))
+    })
+}
+
+fn with_conversation<T>(
+    path: &Path,
+    read: impl FnOnce(&CachedConversation) -> Result<T, TranscriptError>,
+) -> Result<T, TranscriptError> {
+    let conv = load_conversation_snapshot(path)?;
+    read(&conv)
 }
 
 fn refresh_cached_conversation(
     path: &Path,
     entry: &mut AgyCacheEntry,
 ) -> Result<(), TranscriptError> {
-    let stamp_before = sqlite_db_stamp(path);
-    if let (Some(cached), Some(stamp)) = (entry.state.as_ref(), stamp_before.as_ref()) {
-        if cached.stamp.as_ref() == Some(stamp) {
-            return Ok(());
-        }
-    }
-
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = Connection::open_with_flags(path, flags)
-        .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
-    let _ = conn.busy_timeout(Duration::from_millis(250));
-
-    let session_id = load_session_id(&conn, path);
-    let model = load_conversation_model(&conn);
-    #[cfg(unix)]
-    let file_id = db_file_identity(path);
-
-    let can_try_incremental = entry.state.as_ref().is_some_and(|cached| {
-        #[cfg(unix)]
-        let same_file = cached.file_id.is_some() && cached.file_id == file_id;
-        #[cfg(not(unix))]
-        let same_file = true;
-        same_file && cached.session_id == session_id && cached.total_rows > 0
-    });
-
-    let updated = if can_try_incremental {
-        if let Some(cached) = entry.state.as_mut() {
-            match try_incremental_update(&conn, cached)? {
-                true => {
-                    cached.model = model.clone();
-                    true
-                }
-                false => false,
-            }
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-
-    if !updated {
-        let full = full_load_conversation(
-            &conn,
-            session_id,
-            model,
-            #[cfg(unix)]
-            file_id,
-        )?;
-        entry.state = Some(full);
-    }
-
-    // Only pin `stamp_before` if no concurrent write changed the files while we
-    // queried SQLite; otherwise leave `stamp = None` so the next call re-checks.
-    let verified_stamp =
-        stamp_before.filter(|before| sqlite_db_stamp(path).as_ref() == Some(before));
-    if let Some(cached) = entry.state.as_mut() {
-        cached.stamp = verified_stamp;
+    let has_cached = entry.state.is_some();
+    let prev_state = entry.state.clone();
+    let check = entry.db.read_if_changed(
+        has_cached,
+        |conn, file_replaced| {
+            let session_id = load_session_id(conn, path);
+            let model = load_conversation_model(conn);
+            let reuse = (!file_replaced)
+                .then_some(prev_state.as_deref())
+                .flatten()
+                .filter(|prev| prev.session_id == session_id);
+            load_conversation_from_conn(conn, session_id, model, reuse)
+        },
+        |err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())),
+        TranscriptError::Unavailable,
+    )?;
+    if let CacheCheck::Reloaded(conv) = check {
+        entry.state = Some(Arc::new(conv));
     }
     Ok(())
 }
@@ -1554,298 +1309,90 @@ fn load_session_id(conn: &Connection, path: &Path) -> String {
     .unwrap_or(fallback_session)
 }
 
-fn read_raw_step_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawStepRow> {
-    Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-        row.get(5)?,
-        row.get(6)?,
-    ))
-}
-
-fn load_status_counts(conn: &Connection) -> Result<BTreeMap<i64, i64>, TranscriptError> {
-    let mut stmt = conn
-        .prepare("SELECT status, COUNT(*) FROM steps GROUP BY status")
-        .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
-    let rows = stmt
-        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
-        .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
-    let mut counts = BTreeMap::new();
-    for row in rows {
-        let (status, count) = row
-            .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
-        if count > 0 {
-            counts.insert(status, count);
-        }
-    }
-    Ok(counts)
-}
-
-fn adjust_status_count(counts: &mut BTreeMap<i64, i64>, status: i64, delta: i64) -> bool {
-    let next = counts.get(&status).copied().unwrap_or(0) + delta;
-    if next < 0 {
-        return false;
-    }
-    if next == 0 {
-        counts.remove(&status);
-    } else {
-        counts.insert(status, next);
-    }
-    true
-}
-
-fn try_incremental_update(
-    conn: &Connection,
-    cached: &mut CachedConversation,
-) -> Result<bool, TranscriptError> {
-    let (live_count, live_min, live_max): (i64, Option<i64>, Option<i64>) = conn
-        .query_row(
-            "SELECT COUNT(*), MIN(idx), MAX(idx) FROM steps",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
-
-    if live_count == 0 {
-        cached.total_rows = 0;
-        cached.min_idx = None;
-        cached.max_idx = None;
-        cached.status_counts.clear();
-        cached.steps.clear();
-        cached.in_progress.clear();
-        cached.ci_seeds_by_idx.clear();
-        return Ok(true);
-    }
-
-    let Some(old_max) = cached.max_idx else {
-        return Ok(false);
-    };
-    if live_count < cached.total_rows
-        || live_min != cached.min_idx
-        || live_max.is_none_or(|m| m < old_max)
-    {
-        return Ok(false);
-    }
-
-    let live_status_counts = load_status_counts(conn)?;
-
-    // Fetch all rows appended strictly after `old_max` using the PRIMARY KEY index.
-    let mut append_stmt = conn
-        .prepare(
-            "SELECT idx, step_type, status, step_format, \
-                    CASE WHEN step_format = 0 THEN metadata END, \
-                    CASE WHEN step_format = 0 THEN error_details END, \
-                    CASE WHEN step_format = 0 THEN step_payload END \
-             FROM steps WHERE idx > ?1 ORDER BY idx ASC",
-        )
-        .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
-    let appended_iter = append_stmt
-        .query_map([old_max], read_raw_step_row)
-        .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
-    let mut appended_rows = Vec::new();
-    for row in appended_iter {
-        appended_rows.push(
-            row.map_err(|err| {
-                TranscriptError::Unavailable(std::io::Error::other(err.to_string()))
-            })?,
-        );
-    }
-
-    // Exact partition check: if `appended_rows.len() != live_count - cached.total_rows`,
-    // then rows were inserted or deleted at `idx <= old_max`.
-    if appended_rows.len() as i64 != live_count - cached.total_rows {
-        return Ok(false);
-    }
-
-    // Re-fetch every previously non-terminal row via PRIMARY KEY point lookup.
-    let mut point_stmt = conn
-        .prepare(
-            "SELECT idx, step_type, status, step_format, \
-                    CASE WHEN step_format = 0 THEN metadata END, \
-                    CASE WHEN step_format = 0 THEN error_details END, \
-                    CASE WHEN step_format = 0 THEN step_payload END \
-             FROM steps WHERE idx = ?1",
-        )
-        .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
-    let mut updated_in_progress = Vec::with_capacity(cached.in_progress.len());
-    for (&idx_i64, &(old_status, old_format)) in &cached.in_progress {
-        let mut rows = point_stmt
-            .query_map([idx_i64], read_raw_step_row)
-            .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
-        let Some(row) = rows.next() else {
-            // Tracked row was deleted -> fall back to full reload.
-            return Ok(false);
-        };
-        let raw = row
-            .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
-        if raw.3 != old_format {
-            return Ok(false);
-        }
-        updated_in_progress.push((old_status, raw));
-    }
-
-    // Verify no earlier terminal row changed status (e.g. compaction 3 -> 5).
-    let mut expected_counts = cached.status_counts.clone();
-    for (old_status, raw) in &updated_in_progress {
-        if !adjust_status_count(&mut expected_counts, *old_status, -1) {
-            return Ok(false);
-        }
-        adjust_status_count(&mut expected_counts, raw.2, 1);
-    }
-    for raw in &appended_rows {
-        adjust_status_count(&mut expected_counts, raw.2, 1);
-    }
-    if expected_counts != live_status_counts {
-        return Ok(false);
-    }
-
-    // Decode updated in-progress rows and validate positions before mutating `cached`.
-    let mut decoded_updates = Vec::new();
-    for (_, (idx_i64, step_type, status, step_format, metadata, error_details, step_payload)) in
-        updated_in_progress
-    {
-        if step_format == 0 {
-            let Ok(idx) = u32::try_from(idx_i64) else {
-                return Ok(false);
-            };
-            let Ok(pos) = cached.steps.binary_search_by_key(&idx, |s| s.idx) else {
-                return Ok(false);
-            };
-            let (step, seeds) = decode_step_row_with_ci(
-                idx,
-                step_type,
-                status,
-                metadata.as_deref(),
-                error_details.as_deref(),
-                step_payload.as_deref(),
-            );
-            decoded_updates.push((idx_i64, status, step_format, Some((pos, idx, step, seeds))));
-        } else {
-            decoded_updates.push((idx_i64, status, step_format, None));
-        }
-    }
-
-    let mut decoded_appends = Vec::new();
-    let mut prev_step_idx = cached.steps.last().map(|s| s.idx);
-    for (idx_i64, step_type, status, step_format, metadata, error_details, step_payload) in
-        appended_rows
-    {
-        if step_format == 0 {
-            if let Ok(idx) = u32::try_from(idx_i64) {
-                if prev_step_idx.is_some_and(|prev| idx <= prev) {
-                    return Ok(false);
-                }
-                prev_step_idx = Some(idx);
-                let (step, seeds) = decode_step_row_with_ci(
-                    idx,
-                    step_type,
-                    status,
-                    metadata.as_deref(),
-                    error_details.as_deref(),
-                    step_payload.as_deref(),
-                );
-                decoded_appends.push((idx_i64, status, step_format, Some((idx, step, seeds))));
-                continue;
-            }
-        }
-        decoded_appends.push((idx_i64, status, step_format, None));
-    }
-
-    // Apply all updates atomically to `cached`.
-    for (idx_i64, status, step_format, decoded) in decoded_updates {
-        if is_mutable_step_status(status) {
-            cached.in_progress.insert(idx_i64, (status, step_format));
-        } else {
-            cached.in_progress.remove(&idx_i64);
-        }
-        if let Some((pos, idx, step, output_seeds)) = decoded {
-            cached.record_step_ci(idx, output_seeds, &step);
-            cached.steps[pos] = step;
-        }
-    }
-    for (idx_i64, status, step_format, decoded) in decoded_appends {
-        if is_mutable_step_status(status) {
-            cached.in_progress.insert(idx_i64, (status, step_format));
-        }
-        if let Some((idx, step, output_seeds)) = decoded {
-            cached.record_step_ci(idx, output_seeds, &step);
-            cached.steps.push(step);
-        }
-    }
-
-    cached.total_rows = live_count;
-    cached.min_idx = live_min;
-    cached.max_idx = live_max;
-    cached.status_counts = live_status_counts;
-    Ok(true)
-}
-
-fn full_load_conversation(
+fn load_conversation_from_conn(
     conn: &Connection,
     session_id: String,
     model: Option<TranscriptModel>,
-    #[cfg(unix)] file_id: Option<(u64, u64)>,
+    prev: Option<&CachedConversation>,
 ) -> Result<CachedConversation, TranscriptError> {
     let mut stmt = conn
         .prepare(
-            "SELECT idx, step_type, status, step_format, \
-                    CASE WHEN step_format = 0 THEN metadata END, \
-                    CASE WHEN step_format = 0 THEN error_details END, \
-                    CASE WHEN step_format = 0 THEN step_payload END \
-             FROM steps ORDER BY idx ASC",
+            "SELECT idx, step_type, status, metadata, error_details, step_payload \
+             FROM steps WHERE step_format = 0 ORDER BY idx ASC",
         )
         .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
 
-    let rows = stmt
-        .query_map([], read_raw_step_row)
-        .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
-
+    let initial_cap = prev.map_or(0, |p| p.steps.len());
     let mut conv = CachedConversation {
-        stamp: None,
-        #[cfg(unix)]
-        file_id,
         session_id,
         model,
-        total_rows: 0,
-        min_idx: None,
-        max_idx: None,
-        status_counts: BTreeMap::new(),
-        steps: Vec::new(),
-        in_progress: BTreeMap::new(),
+        steps: Vec::with_capacity(initial_cap),
+        fingerprints: Vec::with_capacity(initial_cap),
         ci_seeds_by_idx: BTreeMap::new(),
     };
 
-    for row in rows {
-        let (idx_i64, step_type, status, step_format, metadata, error_details, step_payload) = row
+    let mut prev_cursor = 0usize;
+    let mut rows = stmt
+        .query([])
+        .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?
+    {
+        let idx_i64: i64 = row
+            .get(0)
             .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
-        conv.total_rows += 1;
-        if conv.min_idx.is_none() {
-            conv.min_idx = Some(idx_i64);
-        }
-        conv.max_idx = Some(idx_i64);
-        adjust_status_count(&mut conv.status_counts, status, 1);
-        if is_mutable_step_status(status) {
-            conv.in_progress.insert(idx_i64, (status, step_format));
-        }
-        if step_format != 0 {
-            continue;
-        }
         let Ok(idx) = u32::try_from(idx_i64) else {
             continue;
         };
+        let step_type: i64 = row
+            .get(1)
+            .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
+        let status: i64 = row
+            .get(2)
+            .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
+        let metadata = blob_ref(row, 3)
+            .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
+        let error_details = blob_ref(row, 4)
+            .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
+        let step_payload = blob_ref(row, 5)
+            .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
+
+        let fp = step_row_fingerprint(
+            idx,
+            step_type,
+            status,
+            metadata,
+            error_details,
+            step_payload,
+        );
+
+        if let Some(old) = prev {
+            while prev_cursor < old.fingerprints.len() && old.fingerprints[prev_cursor].idx < idx {
+                prev_cursor += 1;
+            }
+            if prev_cursor < old.fingerprints.len() && old.fingerprints[prev_cursor] == fp {
+                conv.steps.push(old.steps[prev_cursor].clone());
+                conv.fingerprints.push(fp);
+                if let Some(seeds) = old.ci_seeds_by_idx.get(&idx) {
+                    conv.ci_seeds_by_idx.insert(idx, seeds.clone());
+                }
+                prev_cursor += 1;
+                continue;
+            }
+        }
+
         let (step, output_seeds) = decode_step_row_with_ci(
             idx,
             step_type,
             status,
-            metadata.as_deref(),
-            error_details.as_deref(),
-            step_payload.as_deref(),
+            metadata,
+            error_details,
+            step_payload,
         );
         conv.record_step_ci(idx, output_seeds, &step);
         conv.steps.push(step);
+        conv.fingerprints.push(fp);
     }
 
     Ok(conv)
@@ -1860,13 +1407,7 @@ fn read_page_uncached(path: &Path, request: &PageRequest) -> Result<Page, Transc
     let _ = conn.busy_timeout(Duration::from_millis(250));
     let session_id = load_session_id(&conn, path);
     let model = load_conversation_model(&conn);
-    let conv = full_load_conversation(
-        &conn,
-        session_id,
-        model,
-        #[cfg(unix)]
-        db_file_identity(path),
-    )?;
+    let conv = load_conversation_from_conn(&conn, session_id, model, None)?;
     let include_ci = !request.guest;
     let precomputed_ci = include_ci.then(|| conv.collect_ci_mentions());
     page_steps_with_db(
@@ -7685,6 +7226,388 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resolve_conversation_id_detects_live_process_switch_immediately() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        let unique = format!(
+            "herdr-agy-fd-switch-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let conv_dir = root.join("conversations");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        let conv_a = "aaaaaaaa-1111-2222-3333-444444444444";
+        let conv_b = "bbbbbbbb-1111-2222-3333-444444444444";
+        let db_a = conv_dir.join(format!("{conv_a}.db"));
+        let db_b = conv_dir.join(format!("{conv_b}.db"));
+        std::fs::write(&db_a, b"").unwrap();
+        std::fs::write(&db_b, b"").unwrap();
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg("exec 3< \"$1\"; echo OPENED_A; read line; exec 3< \"$2\"; echo OPENED_B; read line")
+            .arg("sh")
+            .arg(&db_a)
+            .arg(&db_b)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().expect("spawn sh child");
+        let child_pid = child.id();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "OPENED_A");
+
+        assert_eq!(
+            resolve_conversation_id(Some(child_pid), None, None).as_deref(),
+            Some(conv_a)
+        );
+
+        // Same live process closes A and opens B on fd 3.
+        writeln!(stdin, "switch").unwrap();
+        stdin.flush().unwrap();
+        line.clear();
+        stdout.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "OPENED_B");
+
+        let resolved_b = resolve_conversation_id(Some(child_pid), None, None);
+
+        let _ = writeln!(stdin, "exit");
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(
+            resolved_b.as_deref(),
+            Some(conv_b),
+            "same live process switching from DB A to DB B must resolve B immediately"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_cache_read_preserves_posix_fcntl_locks_on_db_and_shm() {
+        use std::process::Command;
+
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-agy-posix-lock-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make_user = |txt: &str| pb_len_delim(19, &pb_len_delim(2, txt.as_bytes()));
+
+        // 1) Rollback journal (DELETE) mode: active reader holds POSIX fcntl lock on .db.
+        let db_del = dir.join("delete-mode.db");
+        let writer_del = Connection::open(&db_del).unwrap();
+        writer_del
+            .execute_batch(
+                "PRAGMA journal_mode=DELETE;
+                 CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT);
+                 CREATE TABLE steps (
+                     idx INTEGER PRIMARY KEY,
+                     step_type INTEGER NOT NULL DEFAULT 0,
+                     status INTEGER NOT NULL DEFAULT 0,
+                     metadata BLOB,
+                     error_details BLOB,
+                     step_payload BLOB,
+                     step_format INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+                 INSERT INTO trajectory_meta (trajectory_id, cascade_id) VALUES ('t1', 'del');",
+            )
+            .unwrap();
+        writer_del
+            .execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (0, ?1, ?2, ?3, 0)",
+                rusqlite::params![STEP_TYPE_USER_INPUT, STATUS_DONE, make_user("hello")],
+            )
+            .unwrap();
+        drop(writer_del);
+
+        // Warm cache first, then hold an active read transaction on a second connection.
+        let req = PageRequest {
+            guest: true,
+            ..PageRequest::default()
+        };
+        let _ = read_page(&db_del, &req).unwrap();
+        let reader_del = Connection::open_with_flags(
+            &db_del,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        reader_del
+            .execute_batch("BEGIN; SELECT COUNT(*) FROM steps;")
+            .unwrap();
+
+        let try_exclusive = |path: &Path| -> bool {
+            Command::new("python3")
+                .args([
+                    "-c",
+                    "import sqlite3, sys; c=sqlite3.connect(sys.argv[1], timeout=0, isolation_level=None); c.execute('BEGIN EXCLUSIVE')",
+                ])
+                .arg(path)
+                .status()
+                .expect("python3 must run")
+                .success()
+        };
+        assert!(
+            !try_exclusive(&db_del),
+            "baseline: active read transaction must hold POSIX lock on .db"
+        );
+        // Perform a warm read_page through the cache: must NOT drop reader_del's POSIX lock!
+        let _ = read_page(&db_del, &req).unwrap();
+        assert!(
+            !try_exclusive(&db_del),
+            "agy cache check must NOT release another connection's POSIX fcntl lock on .db"
+        );
+        drop(reader_del);
+
+        // 2) WAL mode: active reader holds POSIX fcntl read-mark lock on -shm.
+        let db_wal = dir.join("wal-mode.db");
+        let writer_wal = Connection::open(&db_wal).unwrap();
+        writer_wal
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT);
+                 CREATE TABLE steps (
+                     idx INTEGER PRIMARY KEY,
+                     step_type INTEGER NOT NULL DEFAULT 0,
+                     status INTEGER NOT NULL DEFAULT 0,
+                     metadata BLOB,
+                     error_details BLOB,
+                     step_payload BLOB,
+                     step_format INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+                 INSERT INTO trajectory_meta (trajectory_id, cascade_id) VALUES ('t1', 'wal');",
+            )
+            .unwrap();
+        writer_wal
+            .execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (0, ?1, ?2, ?3, 0)",
+                rusqlite::params![STEP_TYPE_USER_INPUT, STATUS_DONE, make_user("wal hello")],
+            )
+            .unwrap();
+
+        let _ = read_page(&db_wal, &req).unwrap();
+        let reader_wal = Connection::open_with_flags(
+            &db_wal,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        reader_wal
+            .execute_batch("BEGIN; SELECT COUNT(*) FROM steps;")
+            .unwrap();
+
+        let try_truncate_checkpoint = |path: &Path| -> bool {
+            Command::new("python3")
+                .args([
+                    "-c",
+                    "import sqlite3, sys; c=sqlite3.connect(sys.argv[1], timeout=0, isolation_level=None); r=c.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone(); sys.exit(0 if r[0]==0 else 1)",
+                ])
+                .arg(path)
+                .status()
+                .expect("python3 must run")
+                .success()
+        };
+        assert!(
+            !try_truncate_checkpoint(&db_wal),
+            "baseline: active WAL reader must block external wal_checkpoint(TRUNCATE)"
+        );
+        let _ = read_page(&db_wal, &req).unwrap();
+        assert!(
+            !try_truncate_checkpoint(&db_wal),
+            "agy cache check must NOT release another connection's POSIX fcntl lock on -shm"
+        );
+
+        drop(reader_wal);
+        drop(writer_wal);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_cache_detects_balanced_delete_backfill_and_same_status_rewrite() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-agy-backfill-rewrite-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("conv-backfill.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT);
+             CREATE TABLE steps (
+                 idx INTEGER PRIMARY KEY,
+                 step_type INTEGER NOT NULL DEFAULT 0,
+                 status INTEGER NOT NULL DEFAULT 0,
+                 metadata BLOB,
+                 error_details BLOB,
+                 step_payload BLOB,
+                 step_format INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+             CREATE INDEX idx_steps_status ON steps(status);
+             INSERT INTO trajectory_meta (trajectory_id, cascade_id) VALUES ('t1', 'conv-backfill');",
+        )
+        .unwrap();
+
+        let make_user = |txt: &str| pb_len_delim(19, &pb_len_delim(2, txt.as_bytes()));
+        let make_planner = |txt: &str| pb_len_delim(20, &pb_len_delim(8, txt.as_bytes()));
+
+        // Seed rows at idx = 0, 1, 3 (all STATUS_DONE).
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (0, ?1, ?2, ?3, 0)",
+            rusqlite::params![STEP_TYPE_USER_INPUT, STATUS_DONE, make_user("user-AAAA")],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (1, ?1, ?2, ?3, 0)",
+            rusqlite::params![STEP_TYPE_PLANNER_RESPONSE, STATUS_DONE, make_planner("reply-one")],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (3, ?1, ?2, ?3, 0)",
+            rusqlite::params![STEP_TYPE_PLANNER_RESPONSE, STATUS_DONE, make_planner("reply-three")],
+        )
+        .unwrap();
+
+        let req = PageRequest {
+            guest: true,
+            ..PageRequest::default()
+        };
+        let _ = read_page(&db_path, &req).unwrap();
+
+        // 1) Balanced delete + backfill in one transaction: delete idx=1, insert idx=2 with same status.
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        conn.execute("DELETE FROM steps WHERE idx = 1", []).unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (2, ?1, ?2, ?3, 0)",
+            rusqlite::params![STEP_TYPE_PLANNER_RESPONSE, STATUS_DONE, make_planner("reply-two")],
+        )
+        .unwrap();
+        conn.execute_batch("COMMIT;").unwrap();
+
+        let warm_after_backfill = read_page(&db_path, &req).unwrap();
+        let fresh_after_backfill = read_page_uncached(&db_path, &req).unwrap();
+        assert_eq!(
+            warm_after_backfill, fresh_after_backfill,
+            "balanced delete+backfill (delete idx=1, insert idx=2) must match fresh load"
+        );
+
+        // 2) Same-status, same-length payload rewrite on a completed row (idx=0).
+        conn.execute(
+            "UPDATE steps SET step_payload = ?1 WHERE idx = 0",
+            rusqlite::params![make_user("user-BBBB")],
+        )
+        .unwrap();
+
+        let warm_after_rewrite = read_page(&db_path, &req).unwrap();
+        let fresh_after_rewrite = read_page_uncached(&db_path, &req).unwrap();
+        assert_eq!(
+            warm_after_rewrite, fresh_after_rewrite,
+            "same-status same-length payload rewrite on completed row must match fresh load"
+        );
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_parent_pending_ask_not_blocked_while_page_snapshot_in_use() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-agy-unlock-snapshot-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("conv-unlock.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT);
+             CREATE TABLE steps (
+                 idx INTEGER PRIMARY KEY,
+                 step_type INTEGER NOT NULL DEFAULT 0,
+                 status INTEGER NOT NULL DEFAULT 0,
+                 metadata BLOB,
+                 error_details BLOB,
+                 step_payload BLOB,
+                 step_format INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+             INSERT INTO trajectory_meta (trajectory_id, cascade_id) VALUES ('t1', 'conv-unlock');",
+        )
+        .unwrap();
+        let make_user = |txt: &str| pb_len_delim(19, &pb_len_delim(2, txt.as_bytes()));
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (0, ?1, ?2, ?3, 0)",
+            rusqlite::params![STEP_TYPE_USER_INPUT, STATUS_DONE, make_user("hello")],
+        )
+        .unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let db_for_holder = db_path.clone();
+        let holder = std::thread::spawn(move || {
+            with_conversation(&db_for_holder, |_conv| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(3));
+                Ok(())
+            })
+            .unwrap();
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("holder thread should enter with_conversation callback");
+
+        // While holder is parked inside the read callback (simulating slow page
+        // assembly + child DB I/O), pending_ask on the SAME parent DB must NOT block!
+        let db_for_ask = db_path.clone();
+        let (ask_tx, ask_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = ask_tx.send(pending_ask(&db_for_ask));
+        });
+        let ask_res = ask_rx.recv_timeout(Duration::from_millis(500));
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        ask_res
+            .expect("pending_ask must not block while another reader holds a conversation snapshot")
+            .expect("pending_ask should succeed");
+    }
+
     #[test]
     fn warm_and_incremental_agy_reads_avoid_full_redecode() {
         let dir = std::env::temp_dir().join(format!(
@@ -7896,7 +7819,9 @@ mod tests {
             .unwrap();
         drop(conn_repl);
         let _ = std::fs::remove_file(wal_path_for(&db_a));
-        let _ = std::fs::remove_file(sidecar_path_for(&db_a, "-shm"));
+        let mut shm_os = db_a.as_os_str().to_os_string();
+        shm_os.push("-shm");
+        let _ = std::fs::remove_file(PathBuf::from(shm_os));
         std::fs::rename(&db_repl, &db_a).unwrap();
         let p_replaced = read_page(&db_a, &PageRequest::default()).unwrap();
         let p_replaced_fresh = read_page_uncached(&db_a, &PageRequest::default()).unwrap();
@@ -7964,6 +7889,12 @@ mod tests {
             rng
         };
 
+        let is_mutable_step_status = |status: i64| {
+            matches!(
+                status,
+                0 | STATUS_PENDING | STATUS_RUNNING | STATUS_GENERATING | STATUS_WAITING
+            )
+        };
         let mut next_idx: i64 = 0;
         let mut live_running: Vec<(i64, i64)> = Vec::new();
         let mut model_idx: i64 = 0;
@@ -8110,14 +8041,7 @@ mod tests {
                 let ro = Connection::open_with_flags(&db_path, flags).unwrap();
                 let sid = load_session_id(&ro, &db_path);
                 let model = load_conversation_model(&ro);
-                let conv = full_load_conversation(
-                    &ro,
-                    sid,
-                    model,
-                    #[cfg(unix)]
-                    db_file_identity(&db_path),
-                )
-                .unwrap();
+                let conv = load_conversation_from_conn(&ro, sid, model, None).unwrap();
                 conv.collect_ci_mentions()
             };
             assert_eq!(
@@ -8143,6 +8067,7 @@ mod tests {
     #[test]
     #[ignore = "manual perf benchmark; run with --ignored --nocapture"]
     fn bench_agy_read_page_cold_warm_incremental() {
+        use std::time::Instant;
         if let Ok(real_path) = std::env::var("HERDR_BENCH_AGY_DB") {
             let path = PathBuf::from(real_path);
             let req = PageRequest {

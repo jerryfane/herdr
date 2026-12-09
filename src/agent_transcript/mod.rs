@@ -15,6 +15,7 @@ mod index;
 mod normalize;
 mod origin;
 mod origin_updates;
+mod sqlite_cache;
 mod subagents;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -1301,33 +1302,41 @@ impl View<'_> {
             return Ok(None);
         };
         let session_id = self.session_id();
-        let stamp_before = agy::sqlite_db_stamp(&db);
-        let recap = if let Some(stamp) = stamp_before.as_ref() {
-            let cached = {
-                let guard = self.index.history_recap_cache.borrow();
-                guard
-                    .as_ref()
-                    .filter(|c| c.db_path == db && c.session_id == session_id && c.stamp == *stamp)
-                    .map(|c| c.recap.clone())
+        let recap = {
+            let mut slot = self.index.history_recap_cache.borrow_mut();
+            let cache = match slot.as_mut() {
+                Some(existing)
+                    if existing.db.path() == db.as_path() && existing.session_id == session_id =>
+                {
+                    existing
+                }
+                _ => slot.insert(index::CachedHistoryRecap {
+                    db: sqlite_cache::SqliteReadCache::new(db.clone(), history::BUSY_TIMEOUT),
+                    session_id: session_id.to_owned(),
+                    recap: None,
+                }),
             };
-            match cached {
-                Some(recap) => recap,
-                None => {
-                    let fetched = history::latest_recap_from_db(&db, session_id);
-                    if agy::sqlite_db_stamp(&db).as_ref() == Some(stamp) {
-                        *self.index.history_recap_cache.borrow_mut() =
-                            Some(index::CachedHistoryRecap {
-                                db_path: db,
-                                session_id: session_id.to_owned(),
-                                stamp: stamp.clone(),
-                                recap: fetched.clone(),
-                            });
-                    }
+            let has_cached = cache.recap.is_some();
+            match cache.db.read_if_changed(
+                has_cached,
+                |conn, _replaced| {
+                    history::query_latest_recap(conn, session_id).map_err(|err| err.to_string())
+                },
+                |err| err.to_string(),
+                |err| err.to_string(),
+            ) {
+                Ok(sqlite_cache::CacheCheck::Unchanged) => cache.recap.clone().flatten(),
+                Ok(sqlite_cache::CacheCheck::Reloaded(fetched)) => {
+                    cache.recap = Some(fetched.clone());
                     fetched
                 }
+                Err(error) => {
+                    tracing::debug!(db = %db.display(), %error, "omp history recap unavailable");
+                    // Never cache transient SQLite/IO failures as confirmed `None`.
+                    cache.recap = None;
+                    None
+                }
             }
-        } else {
-            history::latest_recap_from_db(&db, session_id)
         };
         let Some(recap) = recap else {
             return Ok(None);

@@ -4825,6 +4825,284 @@ fn history_recap_cache_hits_when_unchanged_and_updates_when_db_changes() {
 }
 
 #[test]
+fn history_recap_transient_sqlite_busy_not_cached_as_none() {
+    let mut session = Fixture::in_agent_dir("history-recap-busy");
+    session.user("question");
+    let turn = session.assistant(vec![text("answer")], "stop");
+    let db = session.dir.join("history.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE session_recaps (id INTEGER PRIMARY KEY, session_id TEXT, recap TEXT, created_at INTEGER);",
+    )
+    .unwrap();
+    let recap_ts = (T0_MS / 1000) as i64 + 600;
+    conn.execute(
+        "INSERT INTO session_recaps (session_id, recap, created_at) VALUES ('sess-1', 'real recap', ?1)",
+        [recap_ts],
+    )
+    .unwrap();
+
+    // Hold an EXCLUSIVE lock so history::latest_recap_from_db hits SQLITE_BUSY.
+    conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+    let while_locked = session.newest();
+    assert_eq!(while_locked.recap, None);
+
+    // Release the lock without modifying the database -> next read must NOT
+    // serve a cached None; it must fetch the real recap!
+    conn.execute_batch("ROLLBACK;").unwrap();
+    let after_unlock = session.newest();
+    assert_eq!(
+        after_unlock.recap,
+        Some(TranscriptRecap {
+            turn_id: turn,
+            text: "real recap".into(),
+        }),
+        "transient SQLITE_BUSY error must not be cached as confirmed no-recap"
+    );
+    drop(conn);
+}
+
+#[test]
+fn review_requests_invalidated_when_sibling_branch_overwrites_tool_result() {
+    let mut session = Fixture::new("review-sibling-overwrite");
+    let root = session.user("start");
+    let aid = session.assistant(
+        vec![call(
+            "shared-call-1",
+            "bash",
+            Some("Review"),
+            json!({"command": "gitmoot review request --repo o/r --pr 42"}),
+        )],
+        "toolUse",
+    );
+    let _r1 = session.push(json!({"type": "message", "message": {
+        "role": "toolResult", "toolCallId": "shared-call-1", "toolName": "bash", "isError": false,
+        "content": [{"type": "text", "text": "run: run-old (queued)\n"}],
+        "timestamp": session.ms(10),
+    }}));
+    let branch1_tip = session.assistant(vec![text("branch1 done")], "stop");
+
+    // Warm the cached SessionIndex on branch 1.
+    let warm_before = with_index(&session.path, |view| view.review_requests()).unwrap();
+    assert_eq!(warm_before.len(), 1);
+    assert_eq!(warm_before[0].run_id, "run-old");
+
+    // Append a sibling branch (parent = root) with a second toolResult for the
+    // SAME toolCallId, then append one more message back on branch 1 so branch 1
+    // remains the active branch.
+    session.last = Some(root);
+    let _sibling_r2 = session.push(json!({"type": "message", "message": {
+        "role": "toolResult", "toolCallId": "shared-call-1", "toolName": "bash", "isError": false,
+        "content": [{"type": "text", "text": "overwritten sibling result"}],
+        "timestamp": session.ms(20),
+    }}));
+    session.last = Some(branch1_tip);
+    let _ = aid;
+    session.assistant(vec![text("branch1 continued")], "stop");
+
+    let warm_after = with_index(&session.path, |view| view.review_requests()).unwrap();
+    let fresh_after = with_fresh_index(&session.path, |view| view.review_requests()).unwrap();
+    assert_eq!(
+        warm_after, fresh_after,
+        "warm review_requests must match fresh index when a sibling branch overwrites result_for"
+    );
+}
+
+#[test]
+fn session_index_resets_on_same_length_in_place_rewrite_preserving_last_id() {
+    let mut session = Fixture::new("same-len-in-place-rewrite");
+    session.user("user-AAAA");
+    session.assistant(vec![text("reply-1111")], "stop");
+
+    let prompts = vec![BrokeredPrompt {
+        submitted_unix_ms: session.ms(0).saturating_sub(100),
+        sha256: origin::text_digest("user-BBBB"),
+        origin: crate::terminal::TurnOrigin::Mine,
+    }];
+
+    // Warm SessionIndex and user_turn_cache.
+    let before = with_index(&session.path, |view| view.marked_user_turns(&prompts)).unwrap();
+    assert!(before.is_empty());
+
+    // Rewrite the JSONL file IN PLACE (same inode, same exact byte length, same
+    // last record ID) changing "user-AAAA" -> "user-BBBB" and bumping mtime.
+    let original = std::fs::read_to_string(&session.path).unwrap();
+    let rewritten = original.replacen("user-AAAA", "user-BBBB", 1);
+    assert_eq!(original.len(), rewritten.len());
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&session.path)
+            .unwrap();
+        f.write_all(rewritten.as_bytes()).unwrap();
+        f.sync_all().unwrap();
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        f.set_modified(future).unwrap();
+    }
+
+    let after_warm = with_index(&session.path, |view| view.marked_user_turns(&prompts)).unwrap();
+    let after_fresh =
+        with_fresh_index(&session.path, |view| view.marked_user_turns(&prompts)).unwrap();
+    assert_eq!(after_fresh.len(), 1);
+    assert_eq!(
+        after_warm, after_fresh,
+        "same-length in-place JSONL rewrite preserving last record ID must reset SessionIndex caches"
+    );
+}
+
+#[test]
+fn ci_mentions_mid_scan_read_error_does_not_publish_stale_prefix() {
+    let mut session = Fixture::new("ci-mid-scan-error");
+    session.user("check pr");
+    session.assistant(
+        vec![call(
+            "c1",
+            "bash",
+            Some("CI"),
+            json!({"command": "gh pr checks 7 --repo o/r"}),
+        )],
+        "toolUse",
+    );
+    session.push(json!({"type": "message", "message": {
+        "role": "toolResult", "toolCallId": "c1", "toolName": "bash", "isError": false,
+        "content": [{"type": "text", "text": "https://github.com/o/r/pull/7"}],
+        "timestamp": session.ms(10),
+    }}));
+
+    let mut idx = index::SessionIndex::new(&session.path);
+    let file = idx.refresh().unwrap();
+    let view = View {
+        index: &idx,
+        branch: idx.branch(),
+        file: std::sync::Mutex::new(file),
+        relays: Relays::None,
+    };
+    let (_, _, ts_before) = view.ci_mentions().unwrap();
+    drop(view);
+
+    // Append a newer non-CI assistant reply with a strictly later timestamp
+    // (so only the fallible CiStampLine scan reads it).
+    session.push(json!({"type": "message", "message": {
+        "role": "assistant",
+        "content": [text("later update")],
+        "stopReason": "stop",
+        "timestamp": session.ms(50),
+    }}));
+    let full_bytes = std::fs::read(&session.path).unwrap();
+    let file = idx.refresh().unwrap();
+    let last_offset = idx.records.last().unwrap().offset;
+
+    // Truncate just before the last record so CiStampLine read fails mid-scan.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&session.path)
+        .unwrap()
+        .set_len(last_offset)
+        .unwrap();
+    let view = View {
+        index: &idx,
+        branch: idx.branch(),
+        file: std::sync::Mutex::new(file),
+        relays: Relays::None,
+    };
+    assert!(
+        view.ci_mentions().is_err(),
+        "truncated last record must cause ci_mentions to return Err"
+    );
+    drop(view);
+
+    // Restore full bytes and retry on the SAME SessionIndex.
+    std::fs::write(&session.path, &full_bytes).unwrap();
+    let restored_file = std::fs::File::open(&session.path).unwrap();
+    let view = View {
+        index: &idx,
+        branch: idx.branch(),
+        file: std::sync::Mutex::new(restored_file),
+        relays: Relays::None,
+    };
+    let (_, _, ts_after_retry) = view.ci_mentions().unwrap();
+    drop(view);
+
+    let (_, _, ts_fresh) = with_fresh_index(&session.path, |v| v.ci_mentions()).unwrap();
+    assert!(ts_fresh > ts_before);
+    assert_eq!(
+        ts_after_retry, ts_fresh,
+        "failed CiStampLine read must not publish BranchPrefix with stale latest_branch_ts"
+    );
+}
+
+#[test]
+fn subagents_mid_scan_read_error_does_not_pollute_cache_across_branches() {
+    let mut session = Fixture::new("subagents-mid-scan-error");
+    let root = session.user("go");
+    session.assistant(
+        vec![call("t1", "task", Some("Spawn"), json!({}))],
+        "toolUse",
+    );
+    session.result(
+        "t1",
+        "task",
+        false,
+        spawn_details(&[("sub_pollute", "Work", None)]),
+    );
+    session.assistant(vec![call("w1", "wait", Some("Wait"), json!({}))], "toolUse");
+    session.result(
+        "w1",
+        "wait",
+        false,
+        json!({
+            "jobs": [{"id": "sub_pollute", "type": "task", "status": "completed", "durationMs": 50}]
+        }),
+    );
+
+    let mut idx = index::SessionIndex::new(&session.path);
+    let full_bytes = std::fs::read(&session.path).unwrap();
+    let file = idx.refresh().unwrap();
+    let last_offset = idx.records.last().unwrap().offset;
+
+    // Truncate right before WaitResult so TaskResult succeeds and WaitResult fails.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&session.path)
+        .unwrap()
+        .set_len(last_offset)
+        .unwrap();
+    let view = View {
+        index: &idx,
+        branch: idx.branch(),
+        file: std::sync::Mutex::new(file),
+        relays: Relays::None,
+    };
+    assert!(
+        view.current_subagents().is_err(),
+        "truncated WaitResult must cause current_subagents to return Err"
+    );
+    drop(view);
+
+    // Restore the file, then switch to a sibling branch with NO subagents at all.
+    std::fs::write(&session.path, &full_bytes).unwrap();
+    session.last = Some(root);
+    session.assistant(vec![text("clean sibling branch")], "stop");
+    let file2 = idx.refresh().unwrap();
+    let view2 = View {
+        index: &idx,
+        branch: idx.branch(),
+        file: std::sync::Mutex::new(file2),
+        relays: Relays::None,
+    };
+    let subs_warm = view2.current_subagents().unwrap();
+    drop(view2);
+    let subs_fresh = with_fresh_index(&session.path, |v| v.current_subagents()).unwrap();
+    assert_eq!(subs_fresh, None);
+    assert_eq!(
+        subs_warm, subs_fresh,
+        "failed WaitResult read must not leave stale spawns in cache for another branch"
+    );
+}
+
+#[test]
 fn omp_incremental_caches_match_uncached_across_appends_branches_clears_and_property_fuzz() {
     let mut session = Fixture::new("omp-incr-fuzz");
     let mut rng: u64 = 0x5eed_cafe_1234_9876;

@@ -1389,9 +1389,10 @@ impl View<'_> {
     /// `/clear`), oldest first; a run requested twice counts once, where it
     /// was last requested.
     pub(super) fn review_requests(&self) -> Result<Vec<Request>, TranscriptError> {
+        let live_results_epoch = self.index.results_overwrite_epoch;
         let (need_reset, start, mut last_assistant) = {
             let cache = self.index.review_cache.borrow();
-            if cache.prefix.matches(self.branch) {
+            if cache.prefix.matches(self.branch) && cache.results_epoch == live_results_epoch {
                 let start = cache.prefix.scanned_len;
                 if start == self.branch.len() {
                     return Ok(cache.requests.clone());
@@ -1402,20 +1403,54 @@ impl View<'_> {
             }
         };
 
-        // Pre-populate immutable per-(review_result, assistant) extracted items
-        // with no RefCell borrow held across disk I/O.
-        let mut missing_pairs = Vec::new();
+        // Pre-populate immutable per-record `ReviewResult` runs with no RefCell
+        // borrow held across disk I/O.
+        let mut missing_results = Vec::new();
         {
             let cache = self.index.review_cache.borrow();
             let mut cursor_assistant = last_assistant;
             for &record in &self.branch[start..] {
                 match self.index.record(record).kind {
                     Kind::Assistant => cursor_assistant = Some(record),
+                    Kind::ReviewResult
+                        if cursor_assistant.is_some() && !cache.by_result.contains_key(&record) =>
+                    {
+                        missing_results.push(record);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for result_record in missing_results {
+            let runs = self.extract_review_runs(result_record)?;
+            self.index
+                .review_cache
+                .borrow_mut()
+                .by_result
+                .insert(result_record, runs);
+        }
+
+        // Pre-populate immutable per-record `Assistant` bash review calls only
+        // for assistants paired with a `ReviewResult` that reported run ids.
+        let mut missing_assistants = Vec::new();
+        {
+            let cache = self.index.review_cache.borrow();
+            let mut seen_missing = std::collections::HashSet::new();
+            let mut cursor_assistant = last_assistant;
+            for &record in &self.branch[start..] {
+                match self.index.record(record).kind {
+                    Kind::Assistant => cursor_assistant = Some(record),
                     Kind::ReviewResult => {
                         if let Some(assistant) = cursor_assistant {
-                            let pair = (record, assistant);
-                            if !cache.by_pair.contains_key(&pair) {
-                                missing_pairs.push(pair);
+                            let has_runs = cache
+                                .by_result
+                                .get(&record)
+                                .is_some_and(|runs| !runs.is_empty());
+                            if has_runs
+                                && !cache.by_assistant.contains_key(&assistant)
+                                && seen_missing.insert(assistant)
+                            {
+                                missing_assistants.push(assistant);
                             }
                         }
                     }
@@ -1423,15 +1458,18 @@ impl View<'_> {
                 }
             }
         }
-        for (result_record, assistant_record) in missing_pairs {
-            let extracted = self.extract_review_items(result_record, assistant_record)?;
+        for assistant_record in missing_assistants {
+            let calls = self.extract_assistant_review_calls(assistant_record)?;
             self.index
                 .review_cache
                 .borrow_mut()
-                .by_pair
-                .insert((result_record, assistant_record), extracted);
+                .by_assistant
+                .insert(assistant_record, calls);
         }
 
+        // Fold infallibly, resolving `self.index.result_for` dynamically so any
+        // overwrite of `results` by a later toolResult on another branch is
+        // always reflected accurately.
         let mut cache = self.index.review_cache.borrow_mut();
         if need_reset {
             cache.prefix = super::index::BranchPrefix::default();
@@ -1449,17 +1487,39 @@ impl View<'_> {
                     let Some(assistant) = last_assistant else {
                         continue;
                     };
-                    let Some(items) = cache.by_pair.get(&(record, assistant)).cloned() else {
+                    let Some(runs) = cache.by_result.get(&record) else {
                         continue;
                     };
-                    for item in items {
-                        cache
-                            .requests
-                            .retain(|request| request.run_id != item.run_id);
+                    if runs.is_empty() {
+                        continue;
+                    }
+                    let Some(assistant_calls) = cache.by_assistant.get(&assistant) else {
+                        continue;
+                    };
+                    let Some((_, command)) = assistant_calls
+                        .calls
+                        .iter()
+                        .find(|(call_id, _)| self.index.result_for(call_id) == Some(record))
+                    else {
+                        continue;
+                    };
+                    // The command line fills in what gitmoot has not said yet,
+                    // but which of several requests it names is not known: with
+                    // more than one run, each waits for its own `run show`.
+                    let single = runs.len() == 1;
+                    let requested_ms = assistant_calls.requested_ms;
+                    let parsed_args = if single {
+                        RequestArgs::parse(command)
+                    } else {
+                        RequestArgs::default()
+                    };
+                    let run_ids: Vec<String> = runs.clone();
+                    for run_id in run_ids {
+                        cache.requests.retain(|request| request.run_id != run_id);
                         cache.requests.push(Request {
-                            run_id: item.run_id,
-                            args: item.args,
-                            requested_ms: item.requested_ms,
+                            run_id,
+                            args: parsed_args.clone(),
+                            requested_ms,
                             position,
                         });
                     }
@@ -1468,68 +1528,52 @@ impl View<'_> {
             }
         }
         cache.last_assistant = last_assistant;
+        cache.results_epoch = live_results_epoch;
         cache.prefix = super::index::BranchPrefix::of(self.branch);
         Ok(cache.requests.clone())
     }
 
-    fn extract_review_items(
-        &self,
-        result_record: u32,
-        assistant_record: u32,
-    ) -> Result<Vec<super::index::CachedReviewItem>, TranscriptError> {
+    fn extract_review_runs(&self, result_record: u32) -> Result<Vec<String>, TranscriptError> {
         let Some(line) = self.parse::<ResultLine>(result_record)? else {
             return Ok(Vec::new());
         };
-        let runs = requested_runs(&normalize::content_text(&line.message.content));
-        if runs.is_empty() {
-            return Ok(Vec::new());
-        }
-        let Some((command, requested_ms)) =
-            self.request_call_for_assistant(assistant_record, result_record)?
-        else {
-            return Ok(Vec::new());
-        };
-        // The command line fills in what gitmoot has not said yet, but
-        // which of several requests it names is not known: with more
-        // than one run, each waits for its own `run show`.
-        let single = runs.len() == 1;
-        Ok(runs
-            .into_iter()
-            .map(|run_id| super::index::CachedReviewItem {
-                run_id,
-                args: if single {
-                    RequestArgs::parse(&command)
-                } else {
-                    RequestArgs::default()
-                },
-                requested_ms,
-            })
-            .collect())
+        Ok(requested_runs(&normalize::content_text(
+            &line.message.content,
+        )))
     }
 
-    /// The command of the `bash` call in `assistant` whose result is `result`
-    /// and when it was made, when it requested a gitmoot review.
-    fn request_call_for_assistant(
+    /// Extract immutable `(tool_call_id, command)` pairs for every `bash` call
+    /// in `assistant` whose command contains `gitmoot review request`.
+    fn extract_assistant_review_calls(
         &self,
         assistant: u32,
-        result: u32,
-    ) -> Result<Option<(String, u64)>, TranscriptError> {
+    ) -> Result<super::index::CachedAssistantReviewCalls, TranscriptError> {
         let Some(line) = self.parse::<AssistantLine>(assistant)? else {
-            return Ok(None);
+            return Ok(super::index::CachedAssistantReviewCalls {
+                requested_ms: 0,
+                calls: Vec::new(),
+            });
         };
         let requested_ms = normalize::ts_ms(line.message.timestamp, line.timestamp.as_deref());
-        Ok(line.message.content.iter().find_map(|part| {
-            if part.kind != "toolCall" || part.name.as_deref() != Some("bash") {
-                return None;
-            }
-            if self.index.result_for(part.id.as_deref()?) != Some(result) {
-                return None;
-            }
-            let command = part.arguments.as_ref()?.get("command")?.as_str()?;
-            command
-                .contains(REQUEST_COMMAND)
-                .then(|| (command.to_owned(), requested_ms))
-        }))
+        let calls = line
+            .message
+            .content
+            .iter()
+            .filter_map(|part| {
+                if part.kind != "toolCall" || part.name.as_deref() != Some("bash") {
+                    return None;
+                }
+                let call_id = part.id.as_deref()?;
+                let command = part.arguments.as_ref()?.get("command")?.as_str()?;
+                command
+                    .contains(REQUEST_COMMAND)
+                    .then(|| (call_id.to_owned(), command.to_owned()))
+            })
+            .collect();
+        Ok(super::index::CachedAssistantReviewCalls {
+            requested_ms,
+            calls,
+        })
     }
 
     /// The reviews requested since the newest `/clear` that a page lists:
