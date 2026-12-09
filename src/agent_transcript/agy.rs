@@ -113,7 +113,7 @@ static RESOLVED_DB_CACHE: LazyLock<Mutex<HashMap<ResolvedDbKey, ResolvedDbEntry>
 fn process_matches_identity(pid: u32, start_token: Option<u64>) -> bool {
     match start_token {
         Some(expected) => crate::platform::process_start_token(pid) == Some(expected),
-        None => crate::platform::process_alive(pid),
+        None => false,
     }
 }
 
