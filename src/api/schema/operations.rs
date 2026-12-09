@@ -115,6 +115,8 @@ mod tests {
         "pane.stream.open",
         "pane.stream.close",
         "pane.pty_lease.release",
+        "pane.ask_lease.acquire",
+        "pane.ask_lease.release",
         "pane.input.stream",
         "pane.input.stream.open",
         "gram.upload.stream",

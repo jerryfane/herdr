@@ -235,6 +235,17 @@ operations::define_operations! {
     #[serde(skip)]
     #[schemars(skip)]
     PanePtyLeaseRelease(PanePtyLeaseReleaseParams) => "pane.pty_lease.release", false, false, cfg(unix);
+    /// Internal only: atomically acquire a temporary Ask viewport lease when a
+    /// pane is shorter than `min_rows`, capturing pre-lease geometry for
+    /// headless restore.
+    #[serde(skip)]
+    #[schemars(skip)]
+    PaneAskLeaseAcquire(PaneAskLeaseAcquireParams) => "pane.ask_lease.acquire", false, false;
+    /// Internal only: release a temporary Ask viewport lease and restore either
+    /// the widest remaining viewer or the pre-lease headless geometry.
+    #[serde(skip)]
+    #[schemars(skip)]
+    PaneAskLeaseRelease(PaneAskLeaseReleaseParams) => "pane.ask_lease.release", false, false;
     #[schemars(skip)]
     PaneInputStream(PaneInputStreamParams) => "pane.input.stream", false, false;
     #[serde(skip)]

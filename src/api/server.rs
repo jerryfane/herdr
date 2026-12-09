@@ -3585,6 +3585,42 @@ pub(super) fn should_stop_connection(
     stream.peer_closed()
 }
 
+pub(super) enum DispatchOutcome {
+    /// App loop processed the request and returned a JSON response.
+    Response(String),
+    /// Request could not be enqueued on `api_tx` (app never saw it).
+    NotSent,
+    /// Request was enqueued on `api_tx`, then waiting for the reply timed out
+    /// or the reply channel disconnected before a reply arrived.
+    Uncertain,
+}
+
+pub(super) fn dispatch_to_app_outcome(
+    request: Request,
+    api_tx: &ApiRequestSender,
+    timeout: Option<Duration>,
+) -> DispatchOutcome {
+    let (respond_to, response_rx) = std::sync::mpsc::channel();
+    if api_tx
+        .send(ApiRequestMessage {
+            request,
+            respond_to,
+            response_write_complete: None,
+        })
+        .is_err()
+    {
+        return DispatchOutcome::NotSent;
+    }
+    let received = match timeout {
+        Some(timeout) => response_rx.recv_timeout(timeout).ok(),
+        None => response_rx.recv().ok(),
+    };
+    match received {
+        Some(response) => DispatchOutcome::Response(response),
+        None => DispatchOutcome::Uncertain,
+    }
+}
+
 pub(super) fn dispatch_to_app_with_timeout(
     request: Request,
     api_tx: &ApiRequestSender,

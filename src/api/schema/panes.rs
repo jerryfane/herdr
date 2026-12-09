@@ -376,6 +376,31 @@ pub struct PanePtyLeaseReleaseParams {
     pub viewer_id: String,
 }
 
+/// Internal: atomically acquire a scoped temporary viewport lease while
+/// `agent.answer*` / `agent.dismiss_ask` drives an Ask UI on a short pane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneAskLeaseAcquireParams {
+    pub pane_id: String,
+    /// Server-owned monotonic lease id, disjoint from caller `viewer_id`s.
+    pub lease_id: u64,
+    /// Minimum visible PTY rows before an Ask lease is acquired.
+    pub min_rows: u16,
+    /// Minimum columns requested when expanding a short pane.
+    pub target_cols: u16,
+    /// Target rows requested when expanding a short pane.
+    pub target_rows: u16,
+    /// Abandonment backstop TTL in milliseconds.
+    pub ttl_ms: u64,
+}
+
+/// Internal: release a scoped temporary Ask viewport lease by its server-owned
+/// `lease_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneAskLeaseReleaseParams {
+    pub pane_id: String,
+    pub lease_id: u64,
+}
+
 crate::cli::projection::cli_params! {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default)]
     pub struct PaneListParams => PaneListProjection {
