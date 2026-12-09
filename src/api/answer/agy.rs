@@ -580,6 +580,7 @@ fn inspect_question_in_ask(
 /// question, the screen is accepted only if it matches `questions[question_idx]`
 /// uniquely and cannot be a (possibly edge-clipped) view of any other question
 /// in `questions`.
+#[cfg(test)]
 pub(crate) fn locate_question_in_ask(
     screen: &str,
     questions: &[AskQuestion],
