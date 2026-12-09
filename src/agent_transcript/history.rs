@@ -14,6 +14,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 /// How long a read waits for omp's writer before giving up on the recap.
 const BUSY_TIMEOUT: Duration = Duration::from_millis(100);
 
+#[derive(Debug, Clone)]
 pub(super) struct HistoryRecap {
     pub(super) text: String,
     /// Creation time rounded down to the second, in epoch milliseconds.
@@ -21,7 +22,7 @@ pub(super) struct HistoryRecap {
 }
 
 /// `history.db` beside the `sessions` directory that holds `session_file`.
-fn history_db(session_file: &Path) -> Option<PathBuf> {
+pub(super) fn history_db(session_file: &Path) -> Option<PathBuf> {
     session_file
         .ancestors()
         .find(|dir| dir.file_name().is_some_and(|name| name == "sessions"))
@@ -30,12 +31,11 @@ fn history_db(session_file: &Path) -> Option<PathBuf> {
         .filter(|db| db.is_file())
 }
 
-/// The newest recap omp saved for `session_id`, if its history database has one.
-pub(super) fn latest_recap(session_file: &Path, session_id: &str) -> Option<HistoryRecap> {
-    let db = history_db(session_file)?;
+/// The newest recap omp saved for `session_id` inside `db`.
+pub(super) fn latest_recap_from_db(db: &Path, session_id: &str) -> Option<HistoryRecap> {
     let read = || -> rusqlite::Result<Option<HistoryRecap>> {
         let connection = Connection::open_with_flags(
-            &db,
+            db,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         connection.busy_timeout(BUSY_TIMEOUT)?;

@@ -510,6 +510,7 @@ struct WaitJob {
 }
 
 /// One valid terminal `task` job extracted from a `wait` tool result line.
+#[derive(Debug, Clone)]
 pub(super) struct SettledWaitJob {
     pub(super) target_id: String,
     pub(super) status: TranscriptSubagentStatus,
@@ -1034,7 +1035,8 @@ fn wait_job_status(job: &WaitJob, target_id: &str) -> Option<TranscriptSubagentS
     })
 }
 
-struct Spawn {
+#[derive(Debug, Clone)]
+pub(super) struct Spawn {
     subagent: TranscriptSubagent,
     /// Branch position of the `task` result that spawned it.
     position: usize,
@@ -1059,89 +1061,216 @@ fn settle(subagent: &mut TranscriptSubagent, status: TranscriptSubagentStatus, a
 }
 
 impl View<'_> {
-    /// Every subagent still running, then those spawned since the newest
-    /// prompt; running first, newest first, at most `MAX_SUBAGENTS`. A `/clear`
-    /// forgets them all; an exit of the agent aborts the running ones.
-    pub(super) fn current_subagents(
+    fn extract_task_result(&self, record: u32) -> Result<Vec<TranscriptSubagent>, TranscriptError> {
+        let failed = self.index.record(record).failed;
+        let Some(line) = self.parse::<ResultLine>(record)? else {
+            return Ok(Vec::new());
+        };
+        let at_ms = normalize::ts_ms(line.message.timestamp, line.timestamp.as_deref());
+        Ok(spawned(line.message.details.as_ref(), failed, at_ms))
+    }
+
+    fn extract_async_result(
         &self,
-    ) -> Result<Option<Vec<TranscriptSubagent>>, TranscriptError> {
-        let newest_prompt = self
-            .branch
-            .iter()
-            .rposition(|&record| self.index.record(record).kind == Kind::User);
+        record: u32,
+    ) -> Result<Vec<super::index::CachedAsyncJob>, TranscriptError> {
+        let Some(line) = self.parse::<NoteLine>(record)? else {
+            return Ok(Vec::new());
+        };
+        let jobs = line
+            .details
+            .as_ref()
+            .and_then(|details| details.get("jobs"))
+            .and_then(|jobs| Vec::<Job>::deserialize(jobs).ok())
+            .unwrap_or_default();
+        let at_ms = normalize::ts_ms(None, line.timestamp.as_deref());
+        let text = normalize::content_text(&line.content);
+        Ok(jobs
+            .into_iter()
+            .filter(|job| job.kind.as_deref() == Some("task"))
+            .map(|job| {
+                let status = normalize::task_result_status(&text, &job.job_id)
+                    .unwrap_or(TranscriptSubagentStatus::Unknown);
+                super::index::CachedAsyncJob {
+                    job_id: job.job_id,
+                    status,
+                    at_ms,
+                    duration_ms: job.duration_ms,
+                }
+            })
+            .collect())
+    }
+
+    fn extract_stamp_ms(&self, record: u32) -> Result<Option<u64>, TranscriptError> {
+        Ok(self
+            .parse::<StampLine>(record)?
+            .and_then(|line| line.timestamp)
+            .and_then(|stamp| normalize::parse_iso8601_ms(&stamp)))
+    }
+
+    fn update_subagent_branch_cache(
+        &self,
+        newest_prompt: Option<usize>,
+    ) -> Result<(), TranscriptError> {
+        let (need_reset, start) = {
+            let cache = self.index.subagent_cache.borrow();
+            let branch_ok = cache.prefix.matches(self.branch);
+            // A SessionExit's effect on a running spawn depends on whether that
+            // spawn was in the newest turn. If a SessionExit occurred and a new
+            // User turn later changed `newest_prompt`, replay from per-record
+            // caches (zero disk I/O) to guarantee exact equivalence.
+            let exit_turn_changed =
+                cache.saw_session_exit && cache.cached_newest_prompt != newest_prompt;
+            if branch_ok && !exit_turn_changed {
+                let start = cache.prefix.scanned_len;
+                if start == self.branch.len() {
+                    return Ok(());
+                }
+                (false, start)
+            } else {
+                (true, 0)
+            }
+        };
+
+        // Pre-populate immutable per-record caches for TaskResult, AsyncResult,
+        // and SessionExit with no RefCell borrow held across disk I/O.
+        let mut missing_tasks = Vec::new();
+        let mut missing_asyncs = Vec::new();
+        let mut missing_exits = Vec::new();
+        {
+            let cache = self.index.subagent_cache.borrow();
+            for &record in &self.branch[start..] {
+                match self.index.record(record).kind {
+                    Kind::TaskResult if !cache.task_results.contains_key(&record) => {
+                        missing_tasks.push(record);
+                    }
+                    Kind::AsyncResult if !cache.async_results.contains_key(&record) => {
+                        missing_asyncs.push(record);
+                    }
+                    Kind::SessionExit if !cache.session_exits.contains_key(&record) => {
+                        missing_exits.push(record);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for record in missing_tasks {
+            let items = self.extract_task_result(record)?;
+            self.index
+                .subagent_cache
+                .borrow_mut()
+                .task_results
+                .insert(record, items);
+        }
+        for record in missing_asyncs {
+            let items = self.extract_async_result(record)?;
+            self.index
+                .subagent_cache
+                .borrow_mut()
+                .async_results
+                .insert(record, items);
+        }
+        for record in missing_exits {
+            let stamp = self.extract_stamp_ms(record)?;
+            self.index
+                .subagent_cache
+                .borrow_mut()
+                .session_exits
+                .insert(record, stamp);
+        }
+
+        // Reset accumulator cleanly before folding so any mid-loop I/O error
+        // leaves `prefix` invalidated rather than half-applied.
+        {
+            let mut cache = self.index.subagent_cache.borrow_mut();
+            cache.prefix = super::index::BranchPrefix::default();
+            if need_reset {
+                cache.spawns.clear();
+                cache.by_id.clear();
+                cache.saw_session_exit = false;
+            }
+            cache.cached_newest_prompt = newest_prompt;
+        }
+
         let in_newest_turn = |position: usize| newest_prompt.is_none_or(|prompt| position > prompt);
-        let mut spawns: Vec<Spawn> = Vec::new();
-        let mut by_id: HashMap<String, usize> = HashMap::new();
-        for (position, &record) in self.branch.iter().enumerate() {
+
+        for (offset, &record) in self.branch[start..].iter().enumerate() {
+            let position = start + offset;
             match self.index.record(record).kind {
                 Kind::TaskResult => {
-                    let failed = self.index.record(record).failed;
-                    let Some(line) = self.parse::<ResultLine>(record)? else {
+                    let mut cache = self.index.subagent_cache.borrow_mut();
+                    let Some(items) = cache.task_results.get(&record).cloned() else {
                         continue;
                     };
-                    let at_ms = normalize::ts_ms(line.message.timestamp, line.timestamp.as_deref());
-                    for subagent in spawned(line.message.details.as_ref(), failed, at_ms) {
+                    for subagent in items {
                         let spawn = Spawn {
                             subagent,
                             position,
                             exited_ms: None,
                         };
-                        match by_id.get(&spawn.subagent.id) {
-                            Some(&slot) => spawns[slot] = spawn,
+                        match cache.by_id.get(&spawn.subagent.id).copied() {
+                            Some(slot) => cache.spawns[slot] = spawn,
                             None => {
-                                by_id.insert(spawn.subagent.id.clone(), spawns.len());
-                                spawns.push(spawn);
+                                let slot = cache.spawns.len();
+                                cache.by_id.insert(spawn.subagent.id.clone(), slot);
+                                cache.spawns.push(spawn);
                             }
                         }
                     }
                 }
                 Kind::AsyncResult => {
-                    let Some(line) = self.parse::<NoteLine>(record)? else {
+                    let mut cache = self.index.subagent_cache.borrow_mut();
+                    let Some(jobs) = cache.async_results.get(&record).cloned() else {
                         continue;
                     };
-                    let jobs = line
-                        .details
-                        .as_ref()
-                        .and_then(|details| details.get("jobs"))
-                        .and_then(|jobs| Vec::<Job>::deserialize(jobs).ok())
-                        .unwrap_or_default();
-                    let at_ms = normalize::ts_ms(None, line.timestamp.as_deref());
-                    let text = normalize::content_text(&line.content);
-                    for job in jobs
-                        .iter()
-                        .filter(|job| job.kind.as_deref() == Some("task"))
-                    {
-                        let Some(&slot) = by_id.get(&job.job_id) else {
+                    for job in jobs {
+                        let Some(&slot) = cache.by_id.get(&job.job_id) else {
                             continue;
                         };
-                        let spawn = &mut spawns[slot];
+                        let spawn = &mut cache.spawns[slot];
                         if spawn.subagent.status != TranscriptSubagentStatus::Running {
                             continue;
                         }
-                        let status = normalize::task_result_status(&text, &job.job_id)
-                            .unwrap_or(TranscriptSubagentStatus::Unknown);
-                        settle(&mut spawn.subagent, status, at_ms);
+                        settle(&mut spawn.subagent, job.status, job.at_ms);
                         if let Some(duration) = job.duration_ms {
                             spawn.subagent.duration_ms = Some(duration);
                         }
                     }
                 }
                 Kind::WaitResult => {
-                    if !spawns
-                        .iter()
-                        .any(|spawn| spawn.subagent.status == TranscriptSubagentStatus::Running)
-                    {
+                    let (any_running, has_cached) = {
+                        let cache = self.index.subagent_cache.borrow();
+                        (
+                            cache
+                                .spawns
+                                .iter()
+                                .any(|s| s.subagent.status == TranscriptSubagentStatus::Running),
+                            cache.wait_results.contains_key(&record),
+                        )
+                    };
+                    if !any_running {
                         continue;
                     }
-                    let raw = self.read_record_bytes(record)?;
-                    let Some((fallback_ms, jobs)) = decode_wait_result_line(&raw) else {
+                    if !has_cached {
+                        let raw = self.read_record_bytes(record)?;
+                        let decoded = decode_wait_result_line(&raw);
+                        self.index
+                            .subagent_cache
+                            .borrow_mut()
+                            .wait_results
+                            .insert(record, decoded);
+                    }
+                    let mut cache = self.index.subagent_cache.borrow_mut();
+                    let Some((fallback_ms, jobs)) =
+                        cache.wait_results.get(&record).and_then(Clone::clone)
+                    else {
                         continue;
                     };
                     for job in jobs {
-                        let Some(&slot) = by_id.get(&job.target_id) else {
+                        let Some(&slot) = cache.by_id.get(&job.target_id) else {
                             continue;
                         };
-                        let spawn = &mut spawns[slot];
+                        let spawn = &mut cache.spawns[slot];
                         if spawn.subagent.status != TranscriptSubagentStatus::Running {
                             continue;
                         }
@@ -1153,11 +1282,10 @@ impl View<'_> {
                     }
                 }
                 Kind::SessionExit => {
-                    let at_ms = self
-                        .parse::<StampLine>(record)?
-                        .and_then(|line| line.timestamp)
-                        .and_then(|stamp| normalize::parse_iso8601_ms(&stamp));
-                    for spawn in &mut spawns {
+                    let mut cache = self.index.subagent_cache.borrow_mut();
+                    cache.saw_session_exit = true;
+                    let at_ms = cache.session_exits.get(&record).copied().flatten();
+                    for spawn in &mut cache.spawns {
                         if spawn.subagent.status != TranscriptSubagentStatus::Running {
                             continue;
                         }
@@ -1177,10 +1305,38 @@ impl View<'_> {
                 _ => {}
             }
         }
-        spawns.retain(|spawn| {
-            spawn.subagent.status == TranscriptSubagentStatus::Running
-                || in_newest_turn(spawn.position)
-        });
+
+        let mut cache = self.index.subagent_cache.borrow_mut();
+        cache.prefix = super::index::BranchPrefix::of(self.branch);
+        Ok(())
+    }
+
+    /// Every subagent still running, then those spawned since the newest
+    /// prompt; running first, newest first, at most `MAX_SUBAGENTS`. A `/clear`
+    /// forgets them all; an exit of the agent aborts the running ones.
+    pub(super) fn current_subagents(
+        &self,
+    ) -> Result<Option<Vec<TranscriptSubagent>>, TranscriptError> {
+        let newest_prompt = self
+            .branch
+            .iter()
+            .rposition(|&record| self.index.record(record).kind == Kind::User);
+        let in_newest_turn = |position: usize| newest_prompt.is_none_or(|prompt| position > prompt);
+
+        self.update_subagent_branch_cache(newest_prompt)?;
+
+        let mut spawns: Vec<Spawn> = {
+            let cache = self.index.subagent_cache.borrow();
+            cache
+                .spawns
+                .iter()
+                .filter(|spawn| {
+                    spawn.subagent.status == TranscriptSubagentStatus::Running
+                        || in_newest_turn(spawn.position)
+                })
+                .cloned()
+                .collect()
+        };
 
         let parent = self.index.path();
         for spawn in &mut spawns {
@@ -1211,13 +1367,33 @@ impl View<'_> {
         // `/clear` without a readable time lists none.
         let since_ms = match self.index.reset() {
             None => Some(0),
-            Some(reset) => self
-                .parse::<StampLine>(reset)?
-                .and_then(|line| line.timestamp)
-                .and_then(|stamp| normalize::parse_iso8601_ms(&stamp)),
+            Some(reset) => {
+                let cached = self
+                    .index
+                    .subagent_cache
+                    .borrow()
+                    .reset_stamps
+                    .get(&reset)
+                    .copied();
+                match cached {
+                    Some(stamp) => stamp,
+                    None => {
+                        let stamp = self.extract_stamp_ms(reset)?;
+                        self.index
+                            .subagent_cache
+                            .borrow_mut()
+                            .reset_stamps
+                            .insert(reset, stamp);
+                        stamp
+                    }
+                }
+            }
         };
         if let Some(since_ms) = since_ms {
-            let mut active = active_children(parent, &by_id, since_ms, SystemTime::now());
+            let mut active = {
+                let cache = self.index.subagent_cache.borrow();
+                active_children(parent, &cache.by_id, since_ms, SystemTime::now())
+            };
             if !active.is_empty() {
                 // A `task` record off the visible branch still owns its subagent.
                 let spawned = self.spawned_ids()?;
@@ -1246,21 +1422,41 @@ impl View<'_> {
 
     /// Every subagent a `task` record in this session spawned, on any branch.
     fn spawned_ids(&self) -> Result<HashSet<String>, TranscriptError> {
-        let mut ids = HashSet::new();
-        for (record, entry) in (0u32..).zip(&self.index.records) {
-            if entry.kind != Kind::TaskResult {
-                continue;
+        let start = self.index.subagent_cache.borrow().spawned_ids_scanned;
+        let total = self.index.records.len();
+        if start < total {
+            let mut missing_tasks = Vec::new();
+            {
+                let cache = self.index.subagent_cache.borrow();
+                for record in start..total {
+                    if self.index.records[record].kind == Kind::TaskResult {
+                        let rec = record as u32;
+                        if !cache.task_results.contains_key(&rec) {
+                            missing_tasks.push(rec);
+                        }
+                    }
+                }
             }
-            let Some(line) = self.parse::<ResultLine>(record)? else {
-                continue;
-            };
-            ids.extend(
-                spawned(line.message.details.as_ref(), false, 0)
-                    .into_iter()
-                    .map(|subagent| subagent.id),
-            );
+            for rec in missing_tasks {
+                let items = self.extract_task_result(rec)?;
+                self.index
+                    .subagent_cache
+                    .borrow_mut()
+                    .task_results
+                    .insert(rec, items);
+            }
+            let mut cache = self.index.subagent_cache.borrow_mut();
+            for record in start..total {
+                if self.index.records[record].kind == Kind::TaskResult {
+                    let rec = record as u32;
+                    if let Some(items) = cache.task_results.get(&rec).cloned() {
+                        cache.spawned_ids.extend(items.into_iter().map(|s| s.id));
+                    }
+                }
+            }
+            cache.spawned_ids_scanned = total;
         }
-        Ok(ids)
+        Ok(self.index.subagent_cache.borrow().spawned_ids.clone())
     }
 }
 

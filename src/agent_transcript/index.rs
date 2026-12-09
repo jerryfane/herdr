@@ -3,12 +3,15 @@
 //! by tailing the appended bytes. Pages read only the lines they render.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+
+use crate::api::schema::{TranscriptSubagent, TranscriptSubagentStatus};
 
 pub(super) const NO_PARENT: u32 = u32::MAX;
 
@@ -133,6 +136,117 @@ impl FileIdentity {
     }
 }
 
+/// Identifies a previously scanned prefix of the visible active branch.
+///
+/// Because every record's `parent` is fixed at scan time and `branch` is the
+/// ancestor chain from `branch[0]` (after any `/clear`) up to its tip, matching
+/// `(scanned_len, first_record, tip_record)` proves `branch[..scanned_len]` is
+/// identical to the prefix already folded into an incremental cache.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BranchPrefix {
+    pub(super) scanned_len: usize,
+    pub(super) first_record: u32,
+    pub(super) tip_record: u32,
+}
+
+impl BranchPrefix {
+    pub(super) fn matches(self, branch: &[u32]) -> bool {
+        self.scanned_len <= branch.len()
+            && (self.scanned_len == 0
+                || (branch[0] == self.first_record
+                    && branch[self.scanned_len - 1] == self.tip_record))
+    }
+
+    pub(super) fn of(branch: &[u32]) -> Self {
+        match (branch.first(), branch.last()) {
+            (Some(&first_record), Some(&tip_record)) => Self {
+                scanned_len: branch.len(),
+                first_record,
+                tip_record,
+            },
+            _ => Self::default(),
+        }
+    }
+}
+
+/// Per-record parsed user turn metadata for `marked_user_turns`.
+#[derive(Debug, Clone)]
+pub(super) enum CachedUserTurn {
+    Unparseable,
+    Parsed { ts_ms: u64, sha256: Option<String> },
+}
+
+/// Per-record extracted CI mentions (immutable until `SessionIndex` resets).
+#[derive(Debug, Clone)]
+pub(super) struct RecordCiMentions {
+    pub(super) ts_ms: u64,
+    pub(super) seeds: Vec<super::ci_checks::MentionSeed>,
+}
+
+/// Incremental CI mentions cache stored inside `SessionIndex`.
+#[derive(Debug, Default)]
+pub(super) struct CiIndexCache {
+    pub(super) by_record: HashMap<u32, RecordCiMentions>,
+    pub(super) prefix: BranchPrefix,
+    pub(super) newest_prompt: Option<usize>,
+    pub(super) max_mention_ms: u64,
+    pub(super) deduped: HashMap<super::ci_checks::CheckKey, super::ci_checks::Mention>,
+    pub(super) latest_branch_ts: Option<u64>,
+}
+
+/// Per-`(review_result, assistant)` extracted review requests.
+#[derive(Debug, Clone)]
+pub(super) struct CachedReviewItem {
+    pub(super) run_id: String,
+    pub(super) args: super::gitmoot_reviews::RequestArgs,
+    pub(super) requested_ms: u64,
+}
+
+/// Incremental gitmoot review requests cache stored inside `SessionIndex`.
+#[derive(Debug, Default)]
+pub(super) struct ReviewIndexCache {
+    pub(super) by_pair: HashMap<(u32, u32), Vec<CachedReviewItem>>,
+    pub(super) prefix: BranchPrefix,
+    pub(super) last_assistant: Option<u32>,
+    pub(super) requests: Vec<super::gitmoot_reviews::Request>,
+    pub(super) last_stamp: Option<(u32, u64)>,
+}
+
+/// Per-record extracted `async-result` task settlement entry.
+#[derive(Debug, Clone)]
+pub(super) struct CachedAsyncJob {
+    pub(super) job_id: String,
+    pub(super) status: TranscriptSubagentStatus,
+    pub(super) at_ms: u64,
+    pub(super) duration_ms: Option<u64>,
+}
+
+/// Incremental subagent tracking cache stored inside `SessionIndex`.
+#[derive(Debug, Default)]
+pub(super) struct SubagentIndexCache {
+    pub(super) task_results: HashMap<u32, Vec<TranscriptSubagent>>,
+    pub(super) async_results: HashMap<u32, Vec<CachedAsyncJob>>,
+    pub(super) wait_results: HashMap<u32, Option<(u64, Vec<super::subagents::SettledWaitJob>)>>,
+    pub(super) session_exits: HashMap<u32, Option<u64>>,
+    pub(super) reset_stamps: HashMap<u32, Option<u64>>,
+    pub(super) spawned_ids_scanned: usize,
+    pub(super) spawned_ids: HashSet<String>,
+    pub(super) prefix: BranchPrefix,
+    pub(super) cached_newest_prompt: Option<usize>,
+    pub(super) saw_session_exit: bool,
+    pub(super) spawns: Vec<super::subagents::Spawn>,
+    pub(super) by_id: HashMap<String, usize>,
+}
+
+/// Cached `history.db` recap keyed by DB path, session id, and SQLite stamp.
+#[derive(Debug)]
+pub(super) struct CachedHistoryRecap {
+    pub(super) db_path: PathBuf,
+    pub(super) session_id: String,
+    pub(super) stamp: super::agy::SqliteDbStamp,
+    pub(super) recap: Option<super::history::HistoryRecap>,
+}
+
 #[derive(Debug)]
 pub(super) struct SessionIndex {
     path: PathBuf,
@@ -154,6 +268,16 @@ pub(super) struct SessionIndex {
     branch: Vec<u32>,
     /// Where the visible conversation starts in `branch` (after a `/clear`).
     branch_start: usize,
+    /// Per-record parsed user turn cache for `marked_user_turns`.
+    pub(super) user_turn_cache: RefCell<HashMap<u32, CachedUserTurn>>,
+    /// Incremental CI mentions cache.
+    pub(super) ci_cache: RefCell<CiIndexCache>,
+    /// Incremental gitmoot review requests cache.
+    pub(super) review_cache: RefCell<ReviewIndexCache>,
+    /// Incremental subagent tracking cache.
+    pub(super) subagent_cache: RefCell<SubagentIndexCache>,
+    /// Cached `history.db` recap lookup.
+    pub(super) history_recap_cache: RefCell<Option<CachedHistoryRecap>>,
 }
 
 #[derive(Deserialize)]
@@ -230,6 +354,11 @@ impl SessionIndex {
             malformed: 0,
             branch: Vec::new(),
             branch_start: 0,
+            user_turn_cache: RefCell::new(HashMap::new()),
+            ci_cache: RefCell::new(CiIndexCache::default()),
+            review_cache: RefCell::new(ReviewIndexCache::default()),
+            subagent_cache: RefCell::new(SubagentIndexCache::default()),
+            history_recap_cache: RefCell::new(None),
         }
     }
 

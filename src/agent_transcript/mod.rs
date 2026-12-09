@@ -22,7 +22,7 @@ pub(crate) mod topics;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use base64::Engine as _;
@@ -55,6 +55,9 @@ thread_local! {
     /// Records rendered on this thread, so tests can see sizing render each
     /// record once.
     pub(crate) static RECORD_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Record disk reads on this thread, so tests can verify warm polls do not
+    /// re-read old JSONL records.
+    pub(crate) static RECORD_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(crate) const DEFAULT_TURNS: u32 = 20;
@@ -68,7 +71,7 @@ const PAGE_RECORD_BUDGET: usize = 1500;
 /// unknown origin takes the room left. A [`ReplyLimit`] can admit fewer.
 pub(crate) const ORIGIN_UPDATE_LIMIT: usize = 1024;
 /// Session indexes kept warm; each is a few MB for a very long session.
-const CACHED_SESSIONS: usize = 8;
+const CACHED_SESSIONS: usize = 64;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PageRequest {
@@ -238,26 +241,30 @@ impl From<std::io::Error> for TranscriptError {
     }
 }
 
-static CACHE: LazyLock<Mutex<Vec<Arc<Mutex<SessionIndex>>>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
+struct CacheSlot {
+    path: PathBuf,
+    index: Arc<Mutex<SessionIndex>>,
+}
+
+static CACHE: LazyLock<Mutex<Vec<CacheSlot>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
 /// The warm index for `path`, most recently used last.
+///
+/// Keyed by `PathBuf` outside the per-session mutex so looking up or paging
+/// session B never blocks behind an active scan or read on session A.
 fn cached_index(path: &Path) -> Arc<Mutex<SessionIndex>> {
     let mut cache = CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let found = cache.iter().position(|index| {
-        index
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .path()
-            == path
-    });
-    let index = match found {
+    let slot = match cache.iter().position(|slot| slot.path == path) {
         Some(position) => cache.remove(position),
-        None => Arc::new(Mutex::new(SessionIndex::new(path))),
+        None => CacheSlot {
+            path: path.to_path_buf(),
+            index: Arc::new(Mutex::new(SessionIndex::new(path))),
+        },
     };
-    cache.push(index.clone());
+    let index = slot.index.clone();
+    cache.push(slot);
     if cache.len() > CACHED_SESSIONS {
         cache.remove(0);
     }
@@ -294,6 +301,22 @@ fn with_index_relaying<T>(
         branch: index.branch(),
         file: Mutex::new(file),
         relays,
+    };
+    read(&view)
+}
+
+#[cfg(test)]
+fn with_fresh_index<T>(
+    path: &Path,
+    read: impl FnOnce(&View<'_>) -> Result<T, TranscriptError>,
+) -> Result<T, TranscriptError> {
+    let mut index = SessionIndex::new(path);
+    let file = index.refresh()?;
+    let view = View {
+        index: &index,
+        branch: index.branch(),
+        file: Mutex::new(file),
+        relays: Relays::None,
     };
     read(&view)
 }
@@ -853,6 +876,8 @@ impl View<'_> {
 
     /// Read one record's raw JSONL bytes (without trailing newline).
     fn read_record_bytes(&self, record: u32) -> Result<Vec<u8>, TranscriptError> {
+        #[cfg(test)]
+        RECORD_READS.with(|reads| reads.set(reads.get() + 1));
         let mut file = self
             .file
             .lock()
@@ -878,23 +903,45 @@ impl View<'_> {
                 continue;
             }
             let record = self.branch[position];
-            let Some(line) = self.parse::<UserLine>(record)? else {
-                continue;
+            let cached = self.index.user_turn_cache.borrow().get(&record).cloned();
+            let entry = match cached {
+                Some(entry) => entry,
+                None => {
+                    let computed = match self.parse::<UserLine>(record)? {
+                        None => index::CachedUserTurn::Unparseable,
+                        Some(line) => {
+                            let ts_ms =
+                                normalize::ts_ms(line.message.timestamp, line.timestamp.as_deref());
+                            let text = normalize::content_text(&line.message.content);
+                            let sha256 =
+                                (!text.trim().is_empty()).then(|| origin::text_digest(&text));
+                            index::CachedUserTurn::Parsed { ts_ms, sha256 }
+                        }
+                    };
+                    self.index
+                        .user_turn_cache
+                        .borrow_mut()
+                        .insert(record, computed.clone());
+                    computed
+                }
             };
-            let ts_ms = normalize::ts_ms(line.message.timestamp, line.timestamp.as_deref());
-            if ts_ms < earliest_ms {
-                break;
+            match entry {
+                index::CachedUserTurn::Unparseable => continue,
+                index::CachedUserTurn::Parsed { ts_ms, sha256 } => {
+                    if ts_ms < earliest_ms {
+                        break;
+                    }
+                    let Some(sha256) = sha256 else {
+                        continue;
+                    };
+                    positions.push(position);
+                    turns.push(origin::UserTurn {
+                        id: self.index.record(record).id.to_string(),
+                        ts_ms,
+                        sha256,
+                    });
+                }
             }
-            let text = normalize::content_text(&line.message.content);
-            if text.trim().is_empty() {
-                continue;
-            }
-            positions.push(position);
-            turns.push(origin::UserTurn {
-                id: self.index.record(record).id.to_string(),
-                ts_ms,
-                sha256: origin::text_digest(&text),
-            });
         }
         positions.reverse();
         turns.reverse();
@@ -1249,7 +1296,40 @@ impl View<'_> {
         else {
             return Ok(None);
         };
-        let Some(recap) = history::latest_recap(self.index.path(), self.session_id()) else {
+        let Some(db) = history::history_db(self.index.path()) else {
+            *self.index.history_recap_cache.borrow_mut() = None;
+            return Ok(None);
+        };
+        let session_id = self.session_id();
+        let stamp_before = agy::sqlite_db_stamp(&db);
+        let recap = if let Some(stamp) = stamp_before.as_ref() {
+            let cached = {
+                let guard = self.index.history_recap_cache.borrow();
+                guard
+                    .as_ref()
+                    .filter(|c| c.db_path == db && c.session_id == session_id && c.stamp == *stamp)
+                    .map(|c| c.recap.clone())
+            };
+            match cached {
+                Some(recap) => recap,
+                None => {
+                    let fetched = history::latest_recap_from_db(&db, session_id);
+                    if agy::sqlite_db_stamp(&db).as_ref() == Some(stamp) {
+                        *self.index.history_recap_cache.borrow_mut() =
+                            Some(index::CachedHistoryRecap {
+                                db_path: db,
+                                session_id: session_id.to_owned(),
+                                stamp: stamp.clone(),
+                                recap: fetched.clone(),
+                            });
+                    }
+                    fetched
+                }
+            }
+        } else {
+            history::latest_recap_from_db(&db, session_id)
+        };
+        let Some(recap) = recap else {
             return Ok(None);
         };
         let text = recap.text.trim();

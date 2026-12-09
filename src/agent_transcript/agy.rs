@@ -7,10 +7,12 @@
 //! process file descriptors (falling back to `--conversation` / `--resume`
 //! arguments or a reported session id).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
 use rusqlite::{Connection, OpenFlags};
@@ -51,11 +53,25 @@ const CURSOR_VERSION: &str = "agy1";
 const MAX_SUBAGENTS: usize = 20;
 /// Bounded child `.db` inspection cache size.
 const CACHED_CHILD_DBS: usize = 256;
+/// Bounded warm `agy` conversation cache size.
+const CACHED_CONVERSATIONS: usize = 64;
+/// Bounded PID -> conversation `.db` path cache size.
+const CACHED_RESOLVED_DBS: usize = 64;
+/// How long a positive PID -> `.db` resolution stays warm before re-checking
+/// `/proc/<pid>/fd` so in-process conversation switches are detected promptly.
+const RESOLVED_DB_TTL: Duration = Duration::from_secs(2);
 /// Server restart notice emitted by `agy` when prior subagents were stopped.
 const SERVER_RESTART_NOTICE: &str =
     "All your subagents and background tasks have been stopped due to server restart.";
 /// Value `agy` records when a question is skipped with Esc.
 pub(crate) const AGY_USER_SKIPPED: &str = "User Skipped";
+
+#[cfg(test)]
+thread_local! {
+    /// Step rows decoded on this thread, so tests can prove warm / incremental
+    /// reads do not re-decode unchanged rows.
+    static AGY_STEP_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 const AGY_DETAIL_KEYS: &[&str] = &[
     "CommandLine",
@@ -82,6 +98,47 @@ const AGY_DETAIL_KEYS: &[&str] = &[
 // Pane process -> conversation .db resolution
 // ---------------------------------------------------------------------------
 
+type ResolvedDbKey = (u32, Option<String>, Option<PathBuf>);
+
+struct ResolvedDbEntry {
+    path: PathBuf,
+    shell_start_token: Option<u64>,
+    owner_pid: Option<(u32, Option<u64>)>,
+    resolved_at: Instant,
+}
+
+static RESOLVED_DB_CACHE: LazyLock<Mutex<HashMap<ResolvedDbKey, ResolvedDbEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn process_matches_identity(pid: u32, start_token: Option<u64>) -> bool {
+    match start_token {
+        Some(expected) => crate::platform::process_start_token(pid) == Some(expected),
+        None => crate::platform::process_alive(pid),
+    }
+}
+
+fn find_owner_pid(per_pid_files: &[(u32, Vec<PathBuf>)], chosen_path: &Path) -> Option<u32> {
+    let chosen_id = conversation_id_from_db_path(chosen_path);
+    for (pid, files) in per_pid_files {
+        if files.iter().any(|p| p == chosen_path) {
+            return Some(*pid);
+        }
+        if let Some(id) = chosen_id.as_deref() {
+            let lock_name = format!("{id}.lock");
+            if files.iter().any(|p| {
+                p.parent()
+                    .and_then(Path::file_name)
+                    .and_then(|s| s.to_str())
+                    == Some("presence")
+                    && p.file_name().and_then(|s| s.to_str()) == Some(lock_name.as_str())
+            }) {
+                return Some(*pid);
+            }
+        }
+    }
+    None
+}
+
 /// Resolve the live Antigravity conversation `.db` path for a pane.
 ///
 /// Inspects the pane's foreground processes (and session processes as a
@@ -93,6 +150,76 @@ pub(crate) fn resolve_db_path(
     reported_session_id: Option<&str>,
     reported_session_path: Option<&Path>,
 ) -> Option<PathBuf> {
+    let cache_key = shell_pid.map(|pid| {
+        (
+            pid,
+            reported_session_id.map(str::to_owned),
+            reported_session_path.map(Path::to_path_buf),
+        )
+    });
+    if let Some(key) = cache_key.as_ref() {
+        let now = Instant::now();
+        let cached = {
+            let cache = RESOLVED_DB_CACHE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.get(key).and_then(|entry| {
+                (now.duration_since(entry.resolved_at) < RESOLVED_DB_TTL)
+                    .then(|| (entry.path.clone(), entry.shell_start_token, entry.owner_pid))
+            })
+        };
+        if let Some((path, shell_tok, owner)) = cached {
+            let pid = key.0;
+            let owner_ok = owner
+                .map(|(opid, otok)| process_matches_identity(opid, otok))
+                .unwrap_or(true);
+            if path.is_file() && process_matches_identity(pid, shell_tok) && owner_ok {
+                return Some(path);
+            }
+        }
+    }
+
+    let (resolved, owner_pid) =
+        resolve_db_path_uncached(shell_pid, reported_session_id, reported_session_path);
+
+    if let Some(key) = cache_key {
+        let mut cache = RESOLVED_DB_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match resolved.as_ref().filter(|path| path.is_file()) {
+            Some(path) => {
+                let shell_start_token = crate::platform::process_start_token(key.0);
+                let owner_pid =
+                    owner_pid.map(|opid| (opid, crate::platform::process_start_token(opid)));
+                if cache.len() >= CACHED_RESOLVED_DBS && !cache.contains_key(&key) {
+                    cache.clear();
+                }
+                cache.insert(
+                    key,
+                    ResolvedDbEntry {
+                        path: path.clone(),
+                        shell_start_token,
+                        owner_pid,
+                        resolved_at: Instant::now(),
+                    },
+                );
+            }
+            None => {
+                // Never negative-cache misses so newly opened/rebound fds are
+                // observed immediately.
+                cache.remove(&key);
+            }
+        }
+    }
+
+    resolved
+}
+
+fn resolve_db_path_uncached(
+    shell_pid: Option<u32>,
+    reported_session_id: Option<&str>,
+    reported_session_path: Option<&Path>,
+) -> (Option<PathBuf>, Option<u32>) {
     let mut preferred_id = reported_session_id
         .map(str::trim)
         .filter(|id| !id.is_empty())
@@ -127,24 +254,32 @@ pub(crate) fn resolve_db_path(
         }
 
         let mut open_files = Vec::new();
-        for proc_pid in &fg_pids {
-            open_files.extend(crate::platform::process_open_files(*proc_pid));
+        let mut fg_per_pid = Vec::new();
+        for &proc_pid in &fg_pids {
+            let files = crate::platform::process_open_files(proc_pid);
+            open_files.extend(files.iter().cloned());
+            fg_per_pid.push((proc_pid, files));
         }
         if let Some(path) = extract_db_from_open_files(&open_files, preferred_id.as_deref()) {
-            return Some(path);
+            let owner = find_owner_pid(&fg_per_pid, &path);
+            return (Some(path), owner);
         }
 
         // Fallback: check other processes in the pane's session (e.g. a child
         // language server or wrapper holding the conversation DB).
         let seen: HashSet<u32> = fg_pids.iter().copied().collect();
         let mut session_files = Vec::new();
+        let mut session_per_pid = Vec::new();
         for proc_pid in crate::platform::session_processes(pid) {
             if !seen.contains(&proc_pid) {
-                session_files.extend(crate::platform::process_open_files(proc_pid));
+                let files = crate::platform::process_open_files(proc_pid);
+                session_files.extend(files.iter().cloned());
+                session_per_pid.push((proc_pid, files));
             }
         }
         if let Some(path) = extract_db_from_open_files(&session_files, preferred_id.as_deref()) {
-            return Some(path);
+            let owner = find_owner_pid(&session_per_pid, &path);
+            return (Some(path), owner);
         }
     }
 
@@ -152,7 +287,7 @@ pub(crate) fn resolve_db_path(
         if let Some(path) = conversation_db_from_brain_path(reported_path, preferred_id.as_deref())
         {
             if path.is_file() || path.parent().is_some_and(Path::is_dir) {
-                return Some(path);
+                return (Some(path), None);
             }
         }
     }
@@ -160,12 +295,12 @@ pub(crate) fn resolve_db_path(
     if let Some(id) = preferred_id.as_deref() {
         if let Some(path) = default_conversation_db_path(id) {
             if path.is_file() || path.parent().is_some_and(Path::is_dir) {
-                return Some(path);
+                return (Some(path), None);
             }
         }
     }
 
-    None
+    (None, None)
 }
 
 /// Resolve the live Antigravity conversation ID for a pane from its open
@@ -654,6 +789,8 @@ fn decode_step_row_with_ci(
     error_blob: Option<&[u8]>,
     payload_blob: Option<&[u8]>,
 ) -> (DecodedStep, Vec<super::ci_checks::MentionSeed>) {
+    #[cfg(test)]
+    AGY_STEP_DECODES.with(|decodes| decodes.set(decodes.get() + 1));
     let payload_fields = payload_blob.and_then(decode_pb).unwrap_or_default();
     let meta = metadata_blob
         .or_else(|| pb_bytes(&payload_fields, 5))
@@ -903,8 +1040,10 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
         if !is_valid_subagent_id(sub_id) || !path.exists() {
             return Err(TranscriptError::SubagentNotFound);
         }
-        let (parent_session_id, parent_steps, _, _) = load_conversation(path)?;
-        if sub_id == parent_session_id || !has_spawned_subagent(&parent_steps, sub_id) {
+        let allowed = with_conversation(path, |parent| {
+            Ok(sub_id != parent.session_id && has_spawned_subagent(&parent.steps, sub_id))
+        })?;
+        if !allowed {
             return Err(TranscriptError::SubagentNotFound);
         }
         let child_path = child_db_path(path, sub_id).ok_or(TranscriptError::SubagentNotFound)?;
@@ -913,17 +1052,18 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
             brokered_prompts: Vec::new(),
             ..request.clone()
         };
-        let (child_session_id, child_steps, child_model, _) = load_conversation(&child_path)?;
-        return page_steps_with_db(
-            &child_session_id,
-            &child_steps,
-            &child_request,
-            limit,
-            Some(&child_path),
-            child_model,
-            &[],
-            false,
-        );
+        return with_conversation(&child_path, |child| {
+            page_steps_with_db(
+                &child.session_id,
+                &child.steps,
+                &child_request,
+                limit,
+                Some(&child_path),
+                child.model.clone(),
+                None,
+                false,
+            )
+        });
     }
 
     if !path.exists() {
@@ -936,28 +1076,31 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
         )));
     }
 
-    let (session_id, steps, model, ci_output_mentions) = load_conversation(path)?;
-    // The model goes in before the page admits origin updates, so the reply
-    // it measures is the reply sent.
-    page_steps_with_db(
-        &session_id,
-        &steps,
-        request,
-        limit,
-        Some(path),
-        model,
-        &ci_output_mentions,
-        !request.guest,
-    )
+    with_conversation(path, |conv| {
+        let include_ci = !request.guest;
+        let precomputed_ci = include_ci.then(|| conv.collect_ci_mentions());
+        // The model goes in before the page admits origin updates, so the reply
+        // it measures is the reply sent.
+        page_steps_with_db(
+            &conv.session_id,
+            &conv.steps,
+            request,
+            limit,
+            Some(path),
+            conv.model.clone(),
+            precomputed_ci,
+            include_ci,
+        )
+    })
 }
 
 /// The newest pending `ask_question` in an `agy` conversation `.db`.
 pub(crate) fn pending_ask(db_path: &Path) -> std::io::Result<Option<PendingAsk>> {
-    let (_, steps, _, _) = load_conversation(db_path).map_err(|err| match err {
+    with_conversation(db_path, |conv| Ok(current_pending_ask(&conv.steps))).map_err(|err| match err
+    {
         TranscriptError::Unavailable(io) => io,
         other => std::io::Error::other(other.message()),
-    })?;
-    Ok(current_pending_ask(&steps))
+    })
 }
 
 /// Recorded outcome of an `agy` `ask_question` call once it settles.
@@ -973,11 +1116,12 @@ pub(crate) enum AgyAskOutcome {
 /// The settled outcome of `ask_id` in an `agy` conversation `.db`; `None` while
 /// the step is still pending/running or not present.
 pub(crate) fn ask_outcome(db_path: &Path, ask_id: &str) -> std::io::Result<Option<AgyAskOutcome>> {
-    let (_, steps, _, _) = load_conversation(db_path).map_err(|err| match err {
-        TranscriptError::Unavailable(io) => io,
-        other => std::io::Error::other(other.message()),
-    })?;
-    Ok(step_ask_outcome(&steps, ask_id))
+    with_conversation(db_path, |conv| Ok(step_ask_outcome(&conv.steps, ask_id))).map_err(|err| {
+        match err {
+            TranscriptError::Unavailable(io) => io,
+            other => std::io::Error::other(other.message()),
+        }
+    })
 }
 
 /// Whether `ask_id` in an `agy` conversation `.db` settled as cancelled/skipped
@@ -1037,69 +1181,662 @@ fn empty_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptErro
     })
 }
 
-type LoadedConversation = (
-    String,
-    Vec<DecodedStep>,
-    Option<TranscriptModel>,
-    Vec<super::ci_checks::Mention>,
+// ---------------------------------------------------------------------------
+// SQLite change-detection stamp & incremental conversation cache
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileMetaStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl FileMetaStamp {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+    }
+}
+
+/// Fast, zero-SQLite-connection change stamp for a SQLite database (main file
+/// header change counter + WAL header + SHM writer-owned WAL-index header).
+/// Returns `None` when a rollback journal is active, the file is uninitialized,
+/// or a WAL-index header update is visibly in flight so callers fall back to
+/// opening SQLite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SqliteDbStamp {
+    db_meta: FileMetaStamp,
+    /// SQLite header bytes `[24..28]` (file change counter), `[28..32]`
+    /// (db size in pages), and `[92..96]` (version-valid-for).
+    db_hdr: [u8; 12],
+    wal: Option<(FileMetaStamp, Option<[u8; 32]>)>,
+    /// Writer/checkpointer-owned bytes from `-shm`: `WalIndexHdr` `[0..48]`
+    /// and `nBackfill` `[96..100]`. Excludes reader-mutated `aReadMark` bytes
+    /// and `-shm` mtime/inode so read-only queries never invalidate the stamp.
+    shm: Option<([u8; 48], [u8; 4])>,
+}
+
+fn sidecar_path_for(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+pub(super) fn sqlite_db_stamp(db_path: &Path) -> Option<SqliteDbStamp> {
+    let journal_path = sidecar_path_for(db_path, "-journal");
+    if std::fs::metadata(&journal_path).is_ok_and(|m| m.len() > 0) {
+        return None;
+    }
+
+    let db_meta = FileMetaStamp::of(&std::fs::metadata(db_path).ok()?);
+    if db_meta.len < 100 {
+        return None;
+    }
+    let mut hdr_buf = [0u8; 100];
+    File::open(db_path).ok()?.read_exact(&mut hdr_buf).ok()?;
+    let mut db_hdr = [0u8; 12];
+    db_hdr[0..4].copy_from_slice(&hdr_buf[24..28]);
+    db_hdr[4..8].copy_from_slice(&hdr_buf[28..32]);
+    db_hdr[8..12].copy_from_slice(&hdr_buf[92..96]);
+
+    let wal_path = wal_path_for(db_path);
+    let wal = match std::fs::metadata(&wal_path) {
+        Ok(meta) => {
+            let wal_meta = FileMetaStamp::of(&meta);
+            let wal_hdr = if wal_meta.len >= 32 {
+                let mut buf = [0u8; 32];
+                match File::open(&wal_path).and_then(|mut f| f.read_exact(&mut buf)) {
+                    Ok(()) => Some(buf),
+                    Err(_) => return None,
+                }
+            } else {
+                None
+            };
+            Some((wal_meta, wal_hdr))
+        }
+        Err(_) => None,
+    };
+
+    let shm_path = sidecar_path_for(db_path, "-shm");
+    let shm = match File::open(&shm_path) {
+        Ok(file) => {
+            let mut buf = Vec::new();
+            match file.take(100).read_to_end(&mut buf) {
+                Ok(_) if buf.len() >= 100 => {
+                    // SQLite writes two copies of WalIndexHdr at [0..48] and
+                    // [48..96]. If they differ, a commit is mid-flight.
+                    if buf[0..48] != buf[48..96] {
+                        return None;
+                    }
+                    let mut wal_hdr = [0u8; 48];
+                    wal_hdr.copy_from_slice(&buf[0..48]);
+                    let mut n_backfill = [0u8; 4];
+                    n_backfill.copy_from_slice(&buf[96..100]);
+                    Some((wal_hdr, n_backfill))
+                }
+                Ok(_) => return None,
+                Err(_) => return None,
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
+
+    Some(SqliteDbStamp {
+        db_meta,
+        db_hdr,
+        wal,
+        shm,
+    })
+}
+
+#[cfg(unix)]
+fn db_file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+fn is_mutable_step_status(status: i64) -> bool {
+    matches!(
+        status,
+        0 | STATUS_PENDING | STATUS_RUNNING | STATUS_GENERATING | STATUS_WAITING
+    )
+}
+
+type RawStepRow = (
+    i64,
+    i64,
+    i64,
+    i64,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
 );
 
-fn load_conversation(path: &Path) -> Result<LoadedConversation, TranscriptError> {
+struct CachedConversation {
+    stamp: Option<SqliteDbStamp>,
+    #[cfg(unix)]
+    file_id: Option<(u64, u64)>,
+    session_id: String,
+    model: Option<TranscriptModel>,
+    /// Total rows in `steps` (across all `step_format` values).
+    total_rows: i64,
+    min_idx: Option<i64>,
+    max_idx: Option<i64>,
+    /// Exact `status -> COUNT(*)` histogram across all rows in `steps`.
+    status_counts: BTreeMap<i64, i64>,
+    /// Decoded `step_format = 0` steps with valid `u32` idx, sorted by `idx`.
+    steps: Vec<DecodedStep>,
+    /// Rows with non-terminal status that may mutate in place: `idx -> (status, step_format)`.
+    in_progress: BTreeMap<i64, (i64, i64)>,
+    /// Pre-extracted CI seeds per step idx: `(output_seeds, command_seeds)`.
+    ci_seeds_by_idx: BTreeMap<
+        u32,
+        (
+            Vec<super::ci_checks::MentionSeed>,
+            Vec<super::ci_checks::MentionSeed>,
+        ),
+    >,
+}
+
+impl CachedConversation {
+    fn collect_ci_mentions(&self) -> (Vec<super::ci_checks::Mention>, Option<usize>, u64) {
+        if self.ci_seeds_by_idx.is_empty() {
+            return (Vec::new(), None, 0);
+        }
+        let mut mentions = Vec::new();
+        for (&idx, (output_seeds, _)) in &self.ci_seeds_by_idx {
+            let Ok(pos) = self.steps.binary_search_by_key(&idx, |s| s.idx) else {
+                continue;
+            };
+            let step = &self.steps[pos];
+            let ts_ms = step.completed_ms.unwrap_or(step.created_ms);
+            for seed in output_seeds {
+                mentions.push(super::ci_checks::Mention {
+                    key: seed.key.clone(),
+                    head_sha: seed.head_sha.clone(),
+                    updated_ms: ts_ms,
+                    position: pos,
+                });
+            }
+        }
+        for (&idx, (_, cmd_seeds)) in &self.ci_seeds_by_idx {
+            let Ok(pos) = self.steps.binary_search_by_key(&idx, |s| s.idx) else {
+                continue;
+            };
+            let step = &self.steps[pos];
+            let ts_ms = step.completed_ms.unwrap_or(step.created_ms);
+            for seed in cmd_seeds {
+                mentions.push(super::ci_checks::Mention {
+                    key: seed.key.clone(),
+                    head_sha: seed.head_sha.clone(),
+                    updated_ms: ts_ms,
+                    position: pos,
+                });
+            }
+        }
+        let newest_prompt = self.steps.iter().rposition(DecodedStep::is_user);
+        let newest_record_ms = self
+            .steps
+            .iter()
+            .map(|s| s.completed_ms.unwrap_or(s.created_ms))
+            .max()
+            .unwrap_or(0);
+        (mentions, newest_prompt, newest_record_ms)
+    }
+
+    fn record_step_ci(
+        &mut self,
+        idx: u32,
+        output_seeds: Vec<super::ci_checks::MentionSeed>,
+        step: &DecodedStep,
+    ) {
+        let cmd_seeds = extract_step_command_ci_seeds(step);
+        if output_seeds.is_empty() && cmd_seeds.is_empty() {
+            self.ci_seeds_by_idx.remove(&idx);
+        } else {
+            self.ci_seeds_by_idx.insert(idx, (output_seeds, cmd_seeds));
+        }
+    }
+}
+
+#[derive(Default)]
+struct AgyCacheEntry {
+    state: Option<CachedConversation>,
+}
+
+struct AgyCacheSlot {
+    path: PathBuf,
+    entry: Arc<Mutex<AgyCacheEntry>>,
+}
+
+static AGY_CONVERSATION_CACHE: LazyLock<Mutex<Vec<AgyCacheSlot>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Bounded LRU lookup keyed by `PathBuf` outside the per-DB mutex so concurrent
+/// reads on two different `agy` DBs never block each other.
+fn cached_conversation_slot(path: &Path) -> Arc<Mutex<AgyCacheEntry>> {
+    let mut cache = AGY_CONVERSATION_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let slot = match cache.iter().position(|slot| slot.path == path) {
+        Some(pos) => cache.remove(pos),
+        None => AgyCacheSlot {
+            path: path.to_path_buf(),
+            entry: Arc::new(Mutex::new(AgyCacheEntry::default())),
+        },
+    };
+    let entry = slot.entry.clone();
+    cache.push(slot);
+    if cache.len() > CACHED_CONVERSATIONS {
+        cache.remove(0);
+    }
+    entry
+}
+
+fn with_conversation<T>(
+    path: &Path,
+    read: impl FnOnce(&CachedConversation) -> Result<T, TranscriptError>,
+) -> Result<T, TranscriptError> {
+    let slot = cached_conversation_slot(path);
+    let mut entry = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Err(err) = refresh_cached_conversation(path, &mut entry) {
+        entry.state = None;
+        return Err(err);
+    }
+    let Some(conv) = entry.state.as_ref() else {
+        return Err(TranscriptError::Unavailable(std::io::Error::other(
+            "agy conversation state missing after refresh",
+        )));
+    };
+    read(conv)
+}
+
+fn refresh_cached_conversation(
+    path: &Path,
+    entry: &mut AgyCacheEntry,
+) -> Result<(), TranscriptError> {
+    let stamp_before = sqlite_db_stamp(path);
+    if let (Some(cached), Some(stamp)) = (entry.state.as_ref(), stamp_before.as_ref()) {
+        if cached.stamp.as_ref() == Some(stamp) {
+            return Ok(());
+        }
+    }
+
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags)
         .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
     let _ = conn.busy_timeout(Duration::from_millis(250));
 
+    let session_id = load_session_id(&conn, path);
+    let model = load_conversation_model(&conn);
+    #[cfg(unix)]
+    let file_id = db_file_identity(path);
+
+    let can_try_incremental = entry.state.as_ref().is_some_and(|cached| {
+        #[cfg(unix)]
+        let same_file = cached.file_id.is_some() && cached.file_id == file_id;
+        #[cfg(not(unix))]
+        let same_file = true;
+        same_file && cached.session_id == session_id && cached.total_rows > 0
+    });
+
+    let updated = if can_try_incremental {
+        if let Some(cached) = entry.state.as_mut() {
+            match try_incremental_update(&conn, cached)? {
+                true => {
+                    cached.model = model.clone();
+                    true
+                }
+                false => false,
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if !updated {
+        let full = full_load_conversation(
+            &conn,
+            session_id,
+            model,
+            #[cfg(unix)]
+            file_id,
+        )?;
+        entry.state = Some(full);
+    }
+
+    // Only pin `stamp_before` if no concurrent write changed the files while we
+    // queried SQLite; otherwise leave `stamp = None` so the next call re-checks.
+    let verified_stamp =
+        stamp_before.filter(|before| sqlite_db_stamp(path).as_ref() == Some(before));
+    if let Some(cached) = entry.state.as_mut() {
+        cached.stamp = verified_stamp;
+    }
+    Ok(())
+}
+
+fn load_session_id(conn: &Connection, path: &Path) -> String {
     let fallback_session = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_owned();
-    let session_id = conn
-        .query_row(
-            "SELECT cascade_id FROM trajectory_meta LIMIT 1",
-            [],
-            |row| row.get::<_, String>(0),
-        )
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(fallback_session);
+    conn.query_row(
+        "SELECT cascade_id FROM trajectory_meta LIMIT 1",
+        [],
+        |row| row.get::<_, String>(0),
+    )
+    .ok()
+    .filter(|s| !s.is_empty())
+    .unwrap_or(fallback_session)
+}
 
+fn read_raw_step_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawStepRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+    ))
+}
+
+fn load_status_counts(conn: &Connection) -> Result<BTreeMap<i64, i64>, TranscriptError> {
+    let mut stmt = conn
+        .prepare("SELECT status, COUNT(*) FROM steps GROUP BY status")
+        .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+        .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
+    let mut counts = BTreeMap::new();
+    for row in rows {
+        let (status, count) = row
+            .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
+        if count > 0 {
+            counts.insert(status, count);
+        }
+    }
+    Ok(counts)
+}
+
+fn adjust_status_count(counts: &mut BTreeMap<i64, i64>, status: i64, delta: i64) -> bool {
+    let next = counts.get(&status).copied().unwrap_or(0) + delta;
+    if next < 0 {
+        return false;
+    }
+    if next == 0 {
+        counts.remove(&status);
+    } else {
+        counts.insert(status, next);
+    }
+    true
+}
+
+fn try_incremental_update(
+    conn: &Connection,
+    cached: &mut CachedConversation,
+) -> Result<bool, TranscriptError> {
+    let (live_count, live_min, live_max): (i64, Option<i64>, Option<i64>) = conn
+        .query_row(
+            "SELECT COUNT(*), MIN(idx), MAX(idx) FROM steps",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
+
+    if live_count == 0 {
+        cached.total_rows = 0;
+        cached.min_idx = None;
+        cached.max_idx = None;
+        cached.status_counts.clear();
+        cached.steps.clear();
+        cached.in_progress.clear();
+        cached.ci_seeds_by_idx.clear();
+        return Ok(true);
+    }
+
+    let Some(old_max) = cached.max_idx else {
+        return Ok(false);
+    };
+    if live_count < cached.total_rows
+        || live_min != cached.min_idx
+        || live_max.is_none_or(|m| m < old_max)
+    {
+        return Ok(false);
+    }
+
+    let live_status_counts = load_status_counts(conn)?;
+
+    // Fetch all rows appended strictly after `old_max` using the PRIMARY KEY index.
+    let mut append_stmt = conn
+        .prepare(
+            "SELECT idx, step_type, status, step_format, \
+                    CASE WHEN step_format = 0 THEN metadata END, \
+                    CASE WHEN step_format = 0 THEN error_details END, \
+                    CASE WHEN step_format = 0 THEN step_payload END \
+             FROM steps WHERE idx > ?1 ORDER BY idx ASC",
+        )
+        .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
+    let appended_iter = append_stmt
+        .query_map([old_max], read_raw_step_row)
+        .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
+    let mut appended_rows = Vec::new();
+    for row in appended_iter {
+        appended_rows.push(
+            row.map_err(|err| {
+                TranscriptError::Unavailable(std::io::Error::other(err.to_string()))
+            })?,
+        );
+    }
+
+    // Exact partition check: if `appended_rows.len() != live_count - cached.total_rows`,
+    // then rows were inserted or deleted at `idx <= old_max`.
+    if appended_rows.len() as i64 != live_count - cached.total_rows {
+        return Ok(false);
+    }
+
+    // Re-fetch every previously non-terminal row via PRIMARY KEY point lookup.
+    let mut point_stmt = conn
+        .prepare(
+            "SELECT idx, step_type, status, step_format, \
+                    CASE WHEN step_format = 0 THEN metadata END, \
+                    CASE WHEN step_format = 0 THEN error_details END, \
+                    CASE WHEN step_format = 0 THEN step_payload END \
+             FROM steps WHERE idx = ?1",
+        )
+        .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
+    let mut updated_in_progress = Vec::with_capacity(cached.in_progress.len());
+    for (&idx_i64, &(old_status, old_format)) in &cached.in_progress {
+        let mut rows = point_stmt
+            .query_map([idx_i64], read_raw_step_row)
+            .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
+        let Some(row) = rows.next() else {
+            // Tracked row was deleted -> fall back to full reload.
+            return Ok(false);
+        };
+        let raw = row
+            .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
+        if raw.3 != old_format {
+            return Ok(false);
+        }
+        updated_in_progress.push((old_status, raw));
+    }
+
+    // Verify no earlier terminal row changed status (e.g. compaction 3 -> 5).
+    let mut expected_counts = cached.status_counts.clone();
+    for (old_status, raw) in &updated_in_progress {
+        if !adjust_status_count(&mut expected_counts, *old_status, -1) {
+            return Ok(false);
+        }
+        adjust_status_count(&mut expected_counts, raw.2, 1);
+    }
+    for raw in &appended_rows {
+        adjust_status_count(&mut expected_counts, raw.2, 1);
+    }
+    if expected_counts != live_status_counts {
+        return Ok(false);
+    }
+
+    // Decode updated in-progress rows and validate positions before mutating `cached`.
+    let mut decoded_updates = Vec::new();
+    for (_, (idx_i64, step_type, status, step_format, metadata, error_details, step_payload)) in
+        updated_in_progress
+    {
+        if step_format == 0 {
+            let Ok(idx) = u32::try_from(idx_i64) else {
+                return Ok(false);
+            };
+            let Ok(pos) = cached.steps.binary_search_by_key(&idx, |s| s.idx) else {
+                return Ok(false);
+            };
+            let (step, seeds) = decode_step_row_with_ci(
+                idx,
+                step_type,
+                status,
+                metadata.as_deref(),
+                error_details.as_deref(),
+                step_payload.as_deref(),
+            );
+            decoded_updates.push((idx_i64, status, step_format, Some((pos, idx, step, seeds))));
+        } else {
+            decoded_updates.push((idx_i64, status, step_format, None));
+        }
+    }
+
+    let mut decoded_appends = Vec::new();
+    let mut prev_step_idx = cached.steps.last().map(|s| s.idx);
+    for (idx_i64, step_type, status, step_format, metadata, error_details, step_payload) in
+        appended_rows
+    {
+        if step_format == 0 {
+            if let Ok(idx) = u32::try_from(idx_i64) {
+                if prev_step_idx.is_some_and(|prev| idx <= prev) {
+                    return Ok(false);
+                }
+                prev_step_idx = Some(idx);
+                let (step, seeds) = decode_step_row_with_ci(
+                    idx,
+                    step_type,
+                    status,
+                    metadata.as_deref(),
+                    error_details.as_deref(),
+                    step_payload.as_deref(),
+                );
+                decoded_appends.push((idx_i64, status, step_format, Some((idx, step, seeds))));
+                continue;
+            }
+        }
+        decoded_appends.push((idx_i64, status, step_format, None));
+    }
+
+    // Apply all updates atomically to `cached`.
+    for (idx_i64, status, step_format, decoded) in decoded_updates {
+        if is_mutable_step_status(status) {
+            cached.in_progress.insert(idx_i64, (status, step_format));
+        } else {
+            cached.in_progress.remove(&idx_i64);
+        }
+        if let Some((pos, idx, step, output_seeds)) = decoded {
+            cached.record_step_ci(idx, output_seeds, &step);
+            cached.steps[pos] = step;
+        }
+    }
+    for (idx_i64, status, step_format, decoded) in decoded_appends {
+        if is_mutable_step_status(status) {
+            cached.in_progress.insert(idx_i64, (status, step_format));
+        }
+        if let Some((idx, step, output_seeds)) = decoded {
+            cached.record_step_ci(idx, output_seeds, &step);
+            cached.steps.push(step);
+        }
+    }
+
+    cached.total_rows = live_count;
+    cached.min_idx = live_min;
+    cached.max_idx = live_max;
+    cached.status_counts = live_status_counts;
+    Ok(true)
+}
+
+fn full_load_conversation(
+    conn: &Connection,
+    session_id: String,
+    model: Option<TranscriptModel>,
+    #[cfg(unix)] file_id: Option<(u64, u64)>,
+) -> Result<CachedConversation, TranscriptError> {
     let mut stmt = conn
         .prepare(
-            "SELECT idx, step_type, status, metadata, error_details, step_payload \
-             FROM steps WHERE step_format = 0 ORDER BY idx ASC",
+            "SELECT idx, step_type, status, step_format, \
+                    CASE WHEN step_format = 0 THEN metadata END, \
+                    CASE WHEN step_format = 0 THEN error_details END, \
+                    CASE WHEN step_format = 0 THEN step_payload END \
+             FROM steps ORDER BY idx ASC",
         )
         .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
 
     let rows = stmt
-        .query_map([], |row| {
-            let idx: i64 = row.get(0)?;
-            let step_type: i64 = row.get(1)?;
-            let status: i64 = row.get(2)?;
-            let metadata: Option<Vec<u8>> = row.get(3)?;
-            let error_details: Option<Vec<u8>> = row.get(4)?;
-            let step_payload: Option<Vec<u8>> = row.get(5)?;
-            Ok((
-                idx,
-                step_type,
-                status,
-                metadata,
-                error_details,
-                step_payload,
-            ))
-        })
+        .query_map([], read_raw_step_row)
         .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
 
-    let mut steps = Vec::new();
-    let mut ci_output_mentions = Vec::new();
+    let mut conv = CachedConversation {
+        stamp: None,
+        #[cfg(unix)]
+        file_id,
+        session_id,
+        model,
+        total_rows: 0,
+        min_idx: None,
+        max_idx: None,
+        status_counts: BTreeMap::new(),
+        steps: Vec::new(),
+        in_progress: BTreeMap::new(),
+        ci_seeds_by_idx: BTreeMap::new(),
+    };
+
     for row in rows {
-        let (idx_i64, step_type, status, metadata, error_details, step_payload) = row
+        let (idx_i64, step_type, status, step_format, metadata, error_details, step_payload) = row
             .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
+        conv.total_rows += 1;
+        if conv.min_idx.is_none() {
+            conv.min_idx = Some(idx_i64);
+        }
+        conv.max_idx = Some(idx_i64);
+        adjust_status_count(&mut conv.status_counts, status, 1);
+        if is_mutable_step_status(status) {
+            conv.in_progress.insert(idx_i64, (status, step_format));
+        }
+        if step_format != 0 {
+            continue;
+        }
         let Ok(idx) = u32::try_from(idx_i64) else {
             continue;
         };
-        let (step, seeds) = decode_step_row_with_ci(
+        let (step, output_seeds) = decode_step_row_with_ci(
             idx,
             step_type,
             status,
@@ -1107,20 +1844,41 @@ fn load_conversation(path: &Path) -> Result<LoadedConversation, TranscriptError>
             error_details.as_deref(),
             step_payload.as_deref(),
         );
-        let pos = steps.len();
-        let ts_ms = step.completed_ms.unwrap_or(step.created_ms);
-        for seed in seeds {
-            ci_output_mentions.push(super::ci_checks::Mention {
-                key: seed.key,
-                head_sha: seed.head_sha,
-                updated_ms: ts_ms,
-                position: pos,
-            });
-        }
-        steps.push(step);
+        conv.record_step_ci(idx, output_seeds, &step);
+        conv.steps.push(step);
     }
+
+    Ok(conv)
+}
+
+#[cfg(test)]
+fn read_page_uncached(path: &Path, request: &PageRequest) -> Result<Page, TranscriptError> {
+    let limit = request.limit.unwrap_or(DEFAULT_TURNS).clamp(1, MAX_TURNS) as usize;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)
+        .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
+    let _ = conn.busy_timeout(Duration::from_millis(250));
+    let session_id = load_session_id(&conn, path);
     let model = load_conversation_model(&conn);
-    Ok((session_id, steps, model, ci_output_mentions))
+    let conv = full_load_conversation(
+        &conn,
+        session_id,
+        model,
+        #[cfg(unix)]
+        db_file_identity(path),
+    )?;
+    let include_ci = !request.guest;
+    let precomputed_ci = include_ci.then(|| conv.collect_ci_mentions());
+    page_steps_with_db(
+        &conv.session_id,
+        &conv.steps,
+        request,
+        limit,
+        Some(path),
+        conv.model.clone(),
+        precomputed_ci,
+        include_ci,
+    )
 }
 
 /// Extract the active model from the conversation's `gen_metadata` table:
@@ -1230,7 +1988,7 @@ fn page_steps(
     request: &PageRequest,
     limit: usize,
 ) -> Result<Page, TranscriptError> {
-    page_steps_with_db(session_id, steps, request, limit, None, None, &[], false)
+    page_steps_with_db(session_id, steps, request, limit, None, None, None, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1241,7 +1999,7 @@ fn page_steps_with_db(
     limit: usize,
     db_path: Option<&Path>,
     model: Option<TranscriptModel>,
-    ci_output_mentions: &[super::ci_checks::Mention],
+    precomputed_ci: Option<(Vec<super::ci_checks::Mention>, Option<usize>, u64)>,
     include_ci_checks: bool,
 ) -> Result<Page, TranscriptError> {
     let brokered_prompts = request.brokered_prompts.as_slice();
@@ -1617,7 +2375,7 @@ fn page_steps_with_db(
         && request.review.is_none()
     {
         let (mentions, newest_prompt, newest_record_ms) =
-            collect_agy_ci_mentions(steps, ci_output_mentions);
+            precomputed_ci.unwrap_or_else(|| collect_agy_ci_mentions(steps, &[]));
         super::ci_checks::current_agy_checks(mentions, newest_prompt, newest_record_ms)
     } else {
         Vec::new()
@@ -1658,6 +2416,36 @@ fn page_steps_with_db(
     Ok(page)
 }
 
+fn extract_step_command_ci_seeds(step: &DecodedStep) -> Vec<super::ci_checks::MentionSeed> {
+    let StepPayload::Tool {
+        tool,
+        args_json,
+        kv_args,
+        ..
+    } = &step.payload
+    else {
+        return Vec::new();
+    };
+    if !super::ci_checks::is_shell_tool(tool) {
+        return Vec::new();
+    }
+    let cmd = args_json
+        .as_ref()
+        .and_then(|v| {
+            v.get("CommandLine")
+                .or_else(|| v.get("command"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            kv_args
+                .iter()
+                .find(|(k, _)| k == "CommandLine" || k == "command")
+                .map(|(_, v)| v.as_str())
+        });
+    cmd.map(super::ci_checks::extract_from_command)
+        .unwrap_or_default()
+}
+
 fn collect_agy_ci_mentions(
     steps: &[DecodedStep],
     output_mentions: &[super::ci_checks::Mention],
@@ -1672,39 +2460,13 @@ fn collect_agy_ci_mentions(
             newest_prompt = Some(pos);
             continue;
         }
-        if let StepPayload::Tool {
-            tool,
-            args_json,
-            kv_args,
-            ..
-        } = &step.payload
-        {
-            if !super::ci_checks::is_shell_tool(tool) {
-                continue;
-            }
-            let cmd = args_json
-                .as_ref()
-                .and_then(|v| {
-                    v.get("CommandLine")
-                        .or_else(|| v.get("command"))
-                        .and_then(Value::as_str)
-                })
-                .or_else(|| {
-                    kv_args
-                        .iter()
-                        .find(|(k, _)| k == "CommandLine" || k == "command")
-                        .map(|(_, v)| v.as_str())
-                });
-            if let Some(cmd) = cmd {
-                for seed in super::ci_checks::extract_from_command(cmd) {
-                    mentions.push(super::ci_checks::Mention {
-                        key: seed.key,
-                        head_sha: seed.head_sha,
-                        updated_ms: ts_ms,
-                        position: pos,
-                    });
-                }
-            }
+        for seed in extract_step_command_ci_seeds(step) {
+            mentions.push(super::ci_checks::Mention {
+                key: seed.key,
+                head_sha: seed.head_sha,
+                updated_ms: ts_ms,
+                position: pos,
+            });
         }
     }
     (mentions, newest_prompt, newest_record_ms)
@@ -6719,7 +7481,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({"provider": "google", "id": "gemini-3-pro"}))
                 .unwrap();
         let page =
-            page_steps_with_db("s1", &steps, &request, 20, None, Some(model), &[], false).unwrap();
+            page_steps_with_db("s1", &steps, &request, 20, None, Some(model), None, false).unwrap();
         assert!(page.model.is_some());
         assert_eq!(page.origin_updates.len(), 1, "{:?}", page.origin_updates);
         assert!((limit.measure)(&page) <= limit.max_bytes);
@@ -6921,5 +7683,491 @@ mod tests {
             Some(conv_id),
             "resolve_conversation_id must immediately pick up fd 3 rebound to a pre-existing DB"
         );
+    }
+
+    #[test]
+    fn warm_and_incremental_agy_reads_avoid_full_redecode() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-agy-incr-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("conv-incr-1.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT);
+             CREATE TABLE steps (
+                 idx INTEGER PRIMARY KEY,
+                 step_type INTEGER NOT NULL DEFAULT 0,
+                 status INTEGER NOT NULL DEFAULT 0,
+                 metadata BLOB,
+                 error_details BLOB,
+                 step_payload BLOB,
+                 step_format INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+             CREATE INDEX idx_steps_status ON steps(status);
+             INSERT INTO trajectory_meta (trajectory_id, cascade_id) VALUES ('t1', 'conv-incr-1');",
+        )
+        .unwrap();
+
+        let make_user_payload = |txt: &str| pb_len_delim(19, &pb_len_delim(2, txt.as_bytes()));
+        let make_planner_payload = |txt: &str| pb_len_delim(20, &pb_len_delim(8, txt.as_bytes()));
+        for i in 0..10i64 {
+            let payload = if i % 2 == 0 {
+                make_user_payload(&format!("user {i}"))
+            } else {
+                make_planner_payload(&format!("reply {i}"))
+            };
+            let step_type = if i % 2 == 0 {
+                STEP_TYPE_USER_INPUT
+            } else {
+                STEP_TYPE_PLANNER_RESPONSE
+            };
+            conn.execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (?1, ?2, ?3, ?4, 0)",
+                rusqlite::params![i, step_type, STATUS_DONE, payload],
+            )
+            .unwrap();
+        }
+        // Step 10: a running planner step that will transition to DONE later.
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (10, ?1, ?2, ?3, 0)",
+            rusqlite::params![STEP_TYPE_PLANNER_RESPONSE, STATUS_RUNNING, make_planner_payload("working...")],
+        )
+        .unwrap();
+
+        // 1) Cold read decodes all 11 steps.
+        AGY_STEP_DECODES.with(|d| d.set(0));
+        let p1 = read_page(&db_path, &PageRequest::default()).unwrap();
+        let cold_decodes = AGY_STEP_DECODES.with(|d| d.get());
+        assert_eq!(cold_decodes, 11);
+
+        // 2) Warm unchanged read must decode 0 steps.
+        AGY_STEP_DECODES.with(|d| d.set(0));
+        let p2 = read_page(&db_path, &PageRequest::default()).unwrap();
+        let warm_decodes = AGY_STEP_DECODES.with(|d| d.get());
+        assert_eq!(p1, p2);
+        assert_eq!(
+            warm_decodes, 0,
+            "unchanged agy DB must hit cache with 0 step decodes, got {warm_decodes}"
+        );
+
+        // 3) Update step 10 to DONE and append step 11 -> incremental read must decode <= 2 steps.
+        conn.execute(
+            "UPDATE steps SET status = ?1, step_payload = ?2 WHERE idx = 10",
+            rusqlite::params![STATUS_DONE, make_planner_payload("finished step 10")],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (11, ?1, ?2, ?3, 0)",
+            rusqlite::params![STEP_TYPE_USER_INPUT, STATUS_DONE, make_user_payload("follow up")],
+        )
+        .unwrap();
+
+        AGY_STEP_DECODES.with(|d| d.set(0));
+        let p3 = read_page(&db_path, &PageRequest::default()).unwrap();
+        let incr_decodes = AGY_STEP_DECODES.with(|d| d.get());
+        assert!(
+            incr_decodes <= 2,
+            "incremental agy update must decode only changed/new steps (<= 2), got {incr_decodes}"
+        );
+        assert!(p3.entries.iter().any(
+            |e| matches!(e, TranscriptEntry::Reply { text, .. } if text == "finished step 10")
+        ));
+        assert!(p3
+            .entries
+            .iter()
+            .any(|e| matches!(e, TranscriptEntry::User { text, .. } if text == "follow up")));
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_incremental_cache_handles_compaction_deletes_replacement_and_concurrency() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-agy-edge-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_a = dir.join("conv-a.db");
+        let db_b = dir.join("conv-b.db");
+
+        let init_db = |path: &Path, cid: &str| {
+            let conn = Connection::open(path).unwrap();
+            conn.execute_batch(&format!(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT);
+                 CREATE TABLE steps (
+                     idx INTEGER PRIMARY KEY,
+                     step_type INTEGER NOT NULL DEFAULT 0,
+                     status INTEGER NOT NULL DEFAULT 0,
+                     metadata BLOB,
+                     error_details BLOB,
+                     step_payload BLOB,
+                     step_format INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+                 CREATE INDEX idx_steps_status ON steps(status);
+                 INSERT INTO trajectory_meta (trajectory_id, cascade_id) VALUES ('t1', '{cid}');"
+            ))
+            .unwrap();
+            conn
+        };
+
+        let make_user = |txt: &str| pb_len_delim(19, &pb_len_delim(2, txt.as_bytes()));
+        let make_planner = |txt: &str| pb_len_delim(20, &pb_len_delim(8, txt.as_bytes()));
+
+        let conn_a = init_db(&db_a, "conv-a");
+        for i in 0..6i64 {
+            let (st, payload) = if i % 2 == 0 {
+                (STEP_TYPE_USER_INPUT, make_user(&format!("u{i}")))
+            } else {
+                (STEP_TYPE_PLANNER_RESPONSE, make_planner(&format!("p{i}")))
+            };
+            conn_a
+                .execute(
+                    "INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (?1, ?2, ?3, ?4, 0)",
+                    rusqlite::params![i, st, STATUS_DONE, payload],
+                )
+                .unwrap();
+        }
+        let conn_b = init_db(&db_b, "conv-b");
+        conn_b
+            .execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (0, ?1, ?2, ?3, 0)",
+                rusqlite::params![STEP_TYPE_USER_INPUT, STATUS_DONE, make_user("hello b")],
+            )
+            .unwrap();
+
+        // 1) Concurrency: holding db_a's per-DB mutex must NOT block reading db_b.
+        let _ = read_page(&db_a, &PageRequest::default()).unwrap();
+        let slot_a = cached_conversation_slot(&db_a);
+        let guard_a = slot_a.lock().unwrap();
+        let db_b_clone = db_b.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = read_page(&db_b_clone, &PageRequest::default());
+            let _ = tx.send(res.map(|p| p.entries.len()));
+        });
+        let count_b = rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("reading agy DB B must not block while DB A's slot mutex is held")
+            .expect("DB B read should succeed");
+        assert_eq!(count_b, 1);
+        drop(guard_a);
+
+        // 2) Compaction (status 3 -> 5 on earlier rows) falls back cleanly to full reload.
+        conn_a
+            .execute("UPDATE steps SET status = 5 WHERE idx <= 3", [])
+            .unwrap();
+        let p_compacted = read_page(&db_a, &PageRequest::default()).unwrap();
+        let p_fresh = read_page_uncached(&db_a, &PageRequest::default()).unwrap();
+        assert_eq!(p_compacted, p_fresh);
+
+        // 3) Row deletion falls back cleanly to full reload.
+        conn_a
+            .execute("DELETE FROM steps WHERE idx = 5", [])
+            .unwrap();
+        let p_deleted = read_page(&db_a, &PageRequest::default()).unwrap();
+        let p_deleted_fresh = read_page_uncached(&db_a, &PageRequest::default()).unwrap();
+        assert_eq!(p_deleted, p_deleted_fresh);
+
+        // 4) DB file replacement (atomic rename / new inode) reloads cleanly.
+        drop(conn_a);
+        drop(conn_b);
+        let db_repl = dir.join("conv-a-new.db");
+        let conn_repl = init_db(&db_repl, "conv-a");
+        conn_repl
+            .execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (0, ?1, ?2, ?3, 0)",
+                rusqlite::params![STEP_TYPE_USER_INPUT, STATUS_DONE, make_user("replaced db")],
+            )
+            .unwrap();
+        drop(conn_repl);
+        let _ = std::fs::remove_file(wal_path_for(&db_a));
+        let _ = std::fs::remove_file(sidecar_path_for(&db_a, "-shm"));
+        std::fs::rename(&db_repl, &db_a).unwrap();
+        let p_replaced = read_page(&db_a, &PageRequest::default()).unwrap();
+        let p_replaced_fresh = read_page_uncached(&db_a, &PageRequest::default()).unwrap();
+        assert_eq!(p_replaced, p_replaced_fresh);
+        assert!(p_replaced
+            .entries
+            .iter()
+            .any(|e| matches!(e, TranscriptEntry::User { text, .. } if text == "replaced db")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_incremental_cache_seeded_property_fuzz() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-agy-fuzz-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("conv-fuzz.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT);
+             CREATE TABLE steps (
+                 idx INTEGER PRIMARY KEY,
+                 step_type INTEGER NOT NULL DEFAULT 0,
+                 status INTEGER NOT NULL DEFAULT 0,
+                 metadata BLOB,
+                 error_details BLOB,
+                 step_payload BLOB,
+                 step_format INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+             CREATE INDEX idx_steps_status ON steps(status);
+             INSERT INTO trajectory_meta (trajectory_id, cascade_id) VALUES ('t1', 'conv-fuzz');",
+        )
+        .unwrap();
+
+        let make_user = |txt: &str| pb_len_delim(19, &pb_len_delim(2, txt.as_bytes()));
+        let make_planner = |txt: &str| pb_len_delim(20, &pb_len_delim(8, txt.as_bytes()));
+        let make_shell_tool = |cmd: &str, out: &str| {
+            let mut kv = pb_len_delim(1, b"CommandLine");
+            kv.extend(pb_len_delim(2, cmd.as_bytes()));
+            let mut generic = pb_len_delim(1, &kv);
+            if !out.is_empty() {
+                let res = pb_len_delim(1, out.as_bytes());
+                generic.extend(pb_len_delim(2, &res));
+            }
+            let mut tc = pb_len_delim(1, b"call-1");
+            tc.extend(pb_len_delim(2, b"run_command"));
+            let meta = pb_len_delim(4, &tc);
+            (meta, pb_len_delim(140, &generic))
+        };
+
+        let mut rng: u64 = 0xdead_beef_c0ff_ee01;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let mut next_idx: i64 = 0;
+        let mut live_running: Vec<(i64, i64)> = Vec::new();
+        let mut model_idx: i64 = 0;
+
+        for iter in 0..250u32 {
+            let op = next_u64() % 100;
+            if op < 55 {
+                // Append a new step (user, planner, or shell tool; sometimes running/generating).
+                let kind = next_u64() % 4;
+                let idx = next_idx;
+                next_idx += 1;
+                match kind {
+                    0 => {
+                        conn.execute(
+                            "INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (?1, ?2, ?3, ?4, 0)",
+                            rusqlite::params![idx, STEP_TYPE_USER_INPUT, STATUS_DONE, make_user(&format!("prompt {iter}"))],
+                        )
+                        .unwrap();
+                    }
+                    1 => {
+                        let status = if next_u64() % 2 == 0 {
+                            STATUS_GENERATING
+                        } else {
+                            STATUS_DONE
+                        };
+                        conn.execute(
+                            "INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (?1, ?2, ?3, ?4, 0)",
+                            rusqlite::params![idx, STEP_TYPE_PLANNER_RESPONSE, status, make_planner(&format!("reply {iter}"))],
+                        )
+                        .unwrap();
+                        if is_mutable_step_status(status) {
+                            live_running.push((idx, STEP_TYPE_PLANNER_RESPONSE));
+                        }
+                    }
+                    2 => {
+                        let status = if next_u64() % 2 == 0 {
+                            STATUS_RUNNING
+                        } else {
+                            STATUS_DONE
+                        };
+                        let pr = (next_u64() % 8) + 1;
+                        let out_text = if status == STATUS_DONE {
+                            format!("https://github.com/o/r/pull/{pr}")
+                        } else {
+                            String::new()
+                        };
+                        let (meta, payload) =
+                            make_shell_tool(&format!("gh pr checks {pr} --repo o/r"), &out_text);
+                        conn.execute(
+                            "INSERT INTO steps (idx, step_type, status, metadata, step_payload, step_format) VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+                            rusqlite::params![idx, STEP_TYPE_GENERIC, status, meta, payload],
+                        )
+                        .unwrap();
+                        if is_mutable_step_status(status) {
+                            live_running.push((idx, STEP_TYPE_GENERIC));
+                        }
+                    }
+                    _ => {
+                        conn.execute(
+                            "INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (?1, ?2, ?3, ?4, 1)",
+                            rusqlite::params![idx, STEP_TYPE_EPHEMERAL, STATUS_DONE, Vec::<u8>::new()],
+                        )
+                        .unwrap();
+                    }
+                }
+            } else if op < 80 && !live_running.is_empty() {
+                // Transition an in-progress step to terminal (or updated running payload).
+                let pick = (next_u64() as usize) % live_running.len();
+                let (idx, stype) = live_running[pick];
+                let new_status = match next_u64() % 4 {
+                    0 => STATUS_DONE,
+                    1 => STATUS_ERROR,
+                    2 => STATUS_CANCELED,
+                    _ => STATUS_WAITING,
+                };
+                if stype == STEP_TYPE_PLANNER_RESPONSE {
+                    conn.execute(
+                        "UPDATE steps SET status = ?1, step_payload = ?2 WHERE idx = ?3",
+                        rusqlite::params![
+                            new_status,
+                            make_planner(&format!("updated {iter}")),
+                            idx
+                        ],
+                    )
+                    .unwrap();
+                } else {
+                    let pr = (next_u64() % 8) + 1;
+                    let (meta, payload) = make_shell_tool(
+                        &format!("gh pr checks {pr} --repo o/r"),
+                        &format!("https://github.com/o/r/pull/{pr}"),
+                    );
+                    conn.execute(
+                        "UPDATE steps SET status = ?1, metadata = ?2, step_payload = ?3 WHERE idx = ?4",
+                        rusqlite::params![new_status, meta, payload, idx],
+                    )
+                    .unwrap();
+                }
+                if !is_mutable_step_status(new_status) {
+                    live_running.swap_remove(pick);
+                }
+            } else if op < 90 && next_idx > 2 {
+                // Compaction: archive older DONE steps to status 5.
+                let cutoff = (next_u64() as i64) % next_idx;
+                conn.execute(
+                    "UPDATE steps SET status = 5 WHERE idx <= ?1 AND status = ?2",
+                    rusqlite::params![cutoff, STATUS_DONE],
+                )
+                .unwrap();
+            } else if op < 95 && next_idx > 2 {
+                // Occasional row deletion (must fail-safe to full reload).
+                let victim = (next_u64() as i64) % next_idx;
+                conn.execute("DELETE FROM steps WHERE idx = ?1", [victim])
+                    .unwrap();
+                live_running.retain(|(i, _)| *i != victim);
+            } else {
+                // Model switch in gen_metadata.
+                let label = format!("Gemini Model {} (High)", iter % 5);
+                let f1 = pb_len_delim(21, label.as_bytes());
+                conn.execute(
+                    "INSERT INTO gen_metadata (idx, data) VALUES (?1, ?2)",
+                    rusqlite::params![model_idx, pb_len_delim(1, &f1)],
+                )
+                .unwrap();
+                model_idx += 1;
+            }
+
+            // Use `guest: true` on `read_page` so the 250-iteration fuzz test
+            // never spawns live GitHub API requests, and compare `collect_ci_mentions`
+            // directly against an uncached full load.
+            let req = PageRequest {
+                guest: true,
+                ..PageRequest::default()
+            };
+            let cached_page = read_page(&db_path, &req).unwrap();
+            let fresh_page = read_page_uncached(&db_path, &req).unwrap();
+            assert_eq!(
+                cached_page, fresh_page,
+                "iter {iter}: cached vs uncached Page mismatch"
+            );
+
+            let cached_ci = with_conversation(&db_path, |c| Ok(c.collect_ci_mentions())).unwrap();
+            let fresh_ci = {
+                let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+                let ro = Connection::open_with_flags(&db_path, flags).unwrap();
+                let sid = load_session_id(&ro, &db_path);
+                let model = load_conversation_model(&ro);
+                let conv = full_load_conversation(
+                    &ro,
+                    sid,
+                    model,
+                    #[cfg(unix)]
+                    db_file_identity(&db_path),
+                )
+                .unwrap();
+                conv.collect_ci_mentions()
+            };
+            assert_eq!(
+                cached_ci, fresh_ci,
+                "iter {iter}: cached vs uncached agy CI mentions mismatch"
+            );
+
+            // Immediate warm re-read with no DB changes must decode 0 steps!
+            AGY_STEP_DECODES.with(|d| d.set(0));
+            let warm_page = read_page(&db_path, &req).unwrap();
+            let warm_decodes = AGY_STEP_DECODES.with(|d| d.get());
+            assert_eq!(
+                warm_decodes, 0,
+                "iter {iter}: warm agy read decoded {warm_decodes} steps"
+            );
+            assert_eq!(warm_page, cached_page);
+        }
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "manual perf benchmark; run with --ignored --nocapture"]
+    fn bench_agy_read_page_cold_warm_incremental() {
+        if let Ok(real_path) = std::env::var("HERDR_BENCH_AGY_DB") {
+            let path = PathBuf::from(real_path);
+            let req = PageRequest {
+                guest: true,
+                ..PageRequest::default()
+            };
+            let t0 = Instant::now();
+            let p_uncached = read_page_uncached(&path, &req).unwrap();
+            let uncached_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let t1 = Instant::now();
+            let p_cold = read_page(&path, &req).unwrap();
+            let cold_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+            let t2 = Instant::now();
+            let p_warm = read_page(&path, &req).unwrap();
+            let warm_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+            assert_eq!(p_uncached, p_cold);
+            assert_eq!(p_cold, p_warm);
+            eprintln!(
+                "AGY REAL DB ({}): uncached={uncached_ms:.2}ms cold={cold_ms:.2}ms warm={warm_ms:.2}ms entries={}",
+                path.display(),
+                p_warm.entries.len()
+            );
+        }
     }
 }
