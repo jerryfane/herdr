@@ -34,6 +34,7 @@ use crate::api::schema::{
     TranscriptCiCheck, TranscriptCiCheckKind, TranscriptCiCheckStatus, TranscriptCiJob,
 };
 
+use super::background_work::Tally;
 use super::index::Kind;
 use super::normalize::{self, AssistantLine, ResultLine};
 use super::{TranscriptError, View};
@@ -1103,6 +1104,20 @@ impl CheckSlot {
         }
     }
 
+    /// The status a page shows: unknown once an unfinished answer no longer
+    /// holds.
+    fn wire_status(&self, now: Instant) -> TranscriptCiCheckStatus {
+        let stale = !self.finished
+            && self
+                .confirmed
+                .is_none_or(|at| now.duration_since(at) >= STALE_ANSWER);
+        if stale {
+            TranscriptCiCheckStatus::Unknown
+        } else {
+            self.raw_status()
+        }
+    }
+
     fn is_permanently_closed(&self) -> bool {
         match &self.kind {
             SlotKind::PullRequest { pr_meta, .. } => pr_meta
@@ -1241,10 +1256,7 @@ impl CheckSlot {
         now: Instant,
         rate_limited: bool,
     ) -> TranscriptCiCheck {
-        let stale = !self.finished
-            && self
-                .confirmed
-                .is_none_or(|at| now.duration_since(at) >= STALE_ANSWER);
+        let status = self.wire_status(now);
         let show_rate_limited = rate_limited && !self.finished;
 
         match (key, &self.kind) {
@@ -1259,12 +1271,6 @@ impl CheckSlot {
             ) => {
                 let meta = pr_meta.data.as_ref();
                 let runs = check_runs.data.as_ref();
-                let raw_status = runs.map_or(TranscriptCiCheckStatus::Unknown, |r| r.status);
-                let status = if stale {
-                    TranscriptCiCheckStatus::Unknown
-                } else {
-                    raw_status
-                };
                 let updated_ms = [
                     Some(mention.updated_ms),
                     meta.and_then(|m| m.updated_ms),
@@ -1309,15 +1315,6 @@ impl CheckSlot {
             ) => {
                 let meta = run_meta.data.as_ref();
                 let jobs_snap = run_jobs.data.as_ref();
-                let raw_status = jobs_snap
-                    .map(|j| j.status)
-                    .or_else(|| meta.map(|m| m.status))
-                    .unwrap_or(TranscriptCiCheckStatus::Unknown);
-                let status = if stale {
-                    TranscriptCiCheckStatus::Unknown
-                } else {
-                    raw_status
-                };
                 let updated_ms = [
                     Some(mention.updated_ms),
                     meta.and_then(|m| m.updated_ms),
@@ -1496,14 +1493,28 @@ impl CiPoller {
         }
     }
 
+    /// [`Self::select_tallied`] without the tally.
+    #[cfg(test)]
     fn select_and_build(
         self: &Arc<Self>,
         mentions: Vec<Mention>,
         newest_prompt: Option<usize>,
         newest_record_ms: u64,
     ) -> Vec<TranscriptCiCheck> {
+        self.select_tallied(mentions, newest_prompt, newest_record_ms)
+            .0
+    }
+
+    /// The page's checks, at most `MAX_CI_CHECKS`, and the tally of every
+    /// check kept by the same rules, before that cap.
+    fn select_tallied(
+        self: &Arc<Self>,
+        mentions: Vec<Mention>,
+        newest_prompt: Option<usize>,
+        newest_record_ms: u64,
+    ) -> (Vec<TranscriptCiCheck>, Tally) {
         if mentions.is_empty() {
-            return Vec::new();
+            return Default::default();
         }
         let mut candidates = mentions;
         candidates.sort_by_key(|m| {
@@ -1525,7 +1536,7 @@ impl CiPoller {
 
         self.list(&candidates, &keep, false);
         self.refresh();
-        let listed = self.list(&candidates, &keep, true);
+        let (listed, mut tally) = self.list(&candidates, &keep, true);
         self.refresh();
 
         let now = self.clock.now();
@@ -1547,7 +1558,7 @@ impl CiPoller {
             }
         }
 
-        selected
+        let checks = selected
             .into_iter()
             .filter(|(mention, item)| {
                 !item
@@ -1558,15 +1569,21 @@ impl CiPoller {
                 item.slot
                     .to_wire(&mention.key, mention, now, item.rate_limited)
             })
-            .collect()
+            .inspect(|check| tally.note_ci_check(check.status))
+            .collect();
+        (checks, tally)
     }
 
+    /// One pass of `select_tallied` under one lock: marks each kept check
+    /// wanted, including those past `MAX_CI_CHECKS` (counted, not listed).
+    /// With `snapshot`, returns the listed ones in order and the tally of
+    /// those past `MAX_CI_CHECKS`.
     fn list(
         &self,
         candidates: &[Mention],
         keep: &impl Fn(&Mention, Held) -> bool,
         snapshot: bool,
-    ) -> Vec<ListedCheck> {
+    ) -> (Vec<ListedCheck>, Tally) {
         let now = self.clock.now();
         let mut state = lock(&self.state);
         let rate_limited = state.is_rate_limited(now);
@@ -1594,10 +1611,8 @@ impl CiPoller {
 
         let mut kept = 0usize;
         let mut listed = Vec::new();
+        let mut beyond = Tally::default();
         for (index, mention) in candidates.iter().enumerate() {
-            if kept == MAX_CI_CHECKS {
-                break;
-            }
             if let Some(slot) = state.slots.get_mut(&mention.key) {
                 slot.used = now;
                 slot.note_mention(mention);
@@ -1609,13 +1624,19 @@ impl CiPoller {
             if !keep(mention, held) {
                 continue;
             }
-            kept += 1;
             let slot = state
                 .slots
                 .entry(mention.key.clone())
                 .or_insert_with(|| CheckSlot::new(&mention.key, mention, now));
             slot.used = now;
             slot.wanted = now;
+            if kept == MAX_CI_CHECKS {
+                if snapshot {
+                    beyond.note_ci_check(slot.wire_status(now));
+                }
+                continue;
+            }
+            kept += 1;
             if snapshot {
                 listed.push(ListedCheck {
                     index,
@@ -1626,7 +1647,7 @@ impl CiPoller {
         }
         // Eviction runs only when a fetch settles so newly registered
         // never-asked slots and in-flight slots are never dropped.
-        listed
+        (listed, beyond)
     }
 
     fn refresh(self: &Arc<Self>) {
@@ -2709,20 +2730,23 @@ struct CiStampMessage {
 
 impl View<'_> {
     /// Owner-only CI checks referenced in shell tool calls/outputs on the
-    /// visible active branch.
-    pub(super) fn current_ci_checks(&self) -> Result<Vec<TranscriptCiCheck>, TranscriptError> {
+    /// visible active branch, with the tally of every one kept, before the
+    /// display cap.
+    pub(super) fn current_ci_checks(
+        &self,
+    ) -> Result<(Vec<TranscriptCiCheck>, Tally), TranscriptError> {
         self.ci_checks_with(&CI_POLLER)
     }
 
     fn ci_checks_with(
         &self,
         poller: &Arc<CiPoller>,
-    ) -> Result<Vec<TranscriptCiCheck>, TranscriptError> {
+    ) -> Result<(Vec<TranscriptCiCheck>, Tally), TranscriptError> {
         let (mentions, newest_prompt, newest_record_ms) = self.ci_mentions()?;
         if mentions.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Default::default());
         }
-        Ok(poller.select_and_build(mentions, newest_prompt, newest_record_ms))
+        Ok(poller.select_tallied(mentions, newest_prompt, newest_record_ms))
     }
 
     fn extract_record_ci_mentions(
@@ -2928,16 +2952,17 @@ impl View<'_> {
     }
 }
 
-/// Evaluates CI checks for an `agy` conversation's pre-extracted mentions.
+/// Evaluates CI checks for an `agy` conversation's pre-extracted mentions,
+/// with the tally of every one kept, before the display cap.
 pub(super) fn current_agy_checks(
     mentions: Vec<Mention>,
     newest_prompt: Option<usize>,
     newest_record_ms: u64,
-) -> Vec<TranscriptCiCheck> {
+) -> (Vec<TranscriptCiCheck>, Tally) {
     if mentions.is_empty() {
-        return Vec::new();
+        return Default::default();
     }
-    CI_POLLER.select_and_build(dedup_mentions(mentions), newest_prompt, newest_record_ms)
+    CI_POLLER.select_tallied(dedup_mentions(mentions), newest_prompt, newest_record_ms)
 }
 
 #[cfg(test)]
@@ -3509,6 +3534,83 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), initial_calls);
     }
 
+    fn pr_mentions(count: u64) -> Vec<Mention> {
+        (1..=count)
+            .map(|number| Mention {
+                key: CheckKey::PullRequest {
+                    repo: "o/r".into(),
+                    number,
+                },
+                head_sha: None,
+                updated_ms: 1_765_000_000_000 + number,
+                position: usize::try_from(number).unwrap(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_running_check_counts_though_the_page_lists_at_most_max_ci_checks() {
+        let clock = FakeClock::new(1_765_000_000_000);
+        let (client, _, _, _) = MockGitHub::build(|path, _, _| {
+            if let Some(number) = path.strip_prefix("/repos/o/r/pulls/") {
+                return ok_json(
+                    "\"p\"",
+                    4900,
+                    pr_body("Open PR", "open", false, &format!("aaaa{number:0>4}")),
+                );
+            }
+            if path.starts_with("/repos/o/r/commits/aaaa") && path.contains("/check-runs") {
+                return ok_json(
+                    "\"c\"",
+                    4900,
+                    json!({"check_runs": [{"name": "ci", "status": "in_progress", "conclusion": null}]}),
+                );
+            }
+            panic!("unexpected path: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock, false));
+        let mentions = pr_mentions(MAX_CI_CHECKS as u64 + 2);
+        // `MAX_FETCHES` workers resolve a few checks per read; the probe keeps
+        // reading while some stay unresolved.
+        let read = || poller.select_tallied(mentions.clone(), Some(0), 1_765_000_001_000);
+        let (mut cards, mut tally) = read();
+        for _ in 0..MAX_CI_CHECKS + 2 {
+            if tally.unresolved == 0 {
+                break;
+            }
+            (cards, tally) = read();
+        }
+        assert_eq!(cards.len(), MAX_CI_CHECKS);
+        assert!(cards
+            .iter()
+            .all(|card| card.status == TranscriptCiCheckStatus::Running));
+        assert_eq!(tally.running, MAX_CI_CHECKS as u32 + 2);
+        assert_eq!(tally.unresolved, 0);
+    }
+
+    #[test]
+    fn checks_a_rate_limit_leaves_unanswered_stay_unresolved() {
+        let clock = FakeClock::new(1_765_000_000_000);
+        let (client, _, _, _) = MockGitHub::build(|_, _, _| {
+            Ok(HttpResponse {
+                status: 429,
+                etag: None,
+                rate_limit_remaining: Some(0),
+                rate_limit_reset_secs: Some(1_765_000_000 + 180),
+                retry_after_secs: Some(60),
+                body: b"{}".to_vec(),
+            })
+        });
+        let poller = Arc::new(CiPoller::new(client, clock, false));
+        let mentions = pr_mentions(MAX_CI_CHECKS as u64 + 1);
+        let (cards, tally) = poller.select_tallied(mentions, Some(0), 1_765_000_001_000);
+        assert!(cards
+            .iter()
+            .all(|card| card.status == TranscriptCiCheckStatus::Unknown));
+        assert_eq!(tally.running, 0);
+        assert_eq!(tally.unresolved, MAX_CI_CHECKS as u32 + 1);
+    }
+
     #[test]
     fn workflow_run_extracts_active_and_failed_steps_and_dedups_against_listed_pr() {
         let clock = FakeClock::new(1_765_000_000_000);
@@ -3944,7 +4046,7 @@ mod tests {
             panic!("should not poll >24h old unanswered PR: {path}");
         });
         let poller = Arc::new(CiPoller::new(client, clock, false));
-        let cards = with_index(&session.path, |view| view.ci_checks_with(&poller)).unwrap();
+        let (cards, _) = with_index(&session.path, |view| view.ci_checks_with(&poller)).unwrap();
         assert!(
             cards.is_empty(),
             "expected aged-out PR to drop, got {cards:?}"

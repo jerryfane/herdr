@@ -28,6 +28,7 @@ use serde_json::{json, Value};
 
 use crate::api::schema::{TranscriptReview, TranscriptReviewLocation, TranscriptReviewStatus};
 
+use super::background_work::Tally;
 use super::index::Kind;
 use super::normalize::{self, AssistantLine, ResultLine};
 use super::{with_index, Page, PageRequest, TranscriptError, View};
@@ -657,20 +658,20 @@ impl Gitmoot {
     /// again, from one snapshot, with what gitmoot has answered since: a
     /// review that just finished in an earlier turn leaves, and the next
     /// candidate takes its place. That replacement is asked about behind
-    /// the page.
+    /// the page. Also the tally of the ones `pick` shows past `MAX_REVIEWS`.
     fn select(
         self: &Arc<Self>,
         candidates: Vec<Request>,
         pick: impl Fn(&Request, Held) -> Pick,
-    ) -> impl Iterator<Item = (Request, Listed)> {
+    ) -> (impl Iterator<Item = (Request, Listed)>, Tally) {
         self.list(&candidates, &pick, false);
         self.refresh();
-        let listed = self.list(&candidates, &pick, true);
+        let (listed, beyond) = self.list(&candidates, &pick, true);
         self.refresh();
         // `list` walks the candidates in order: its snapshot's indices rise.
         let count = listed.len();
         let mut listed = listed.into_iter().peekable();
-        candidates
+        let listed = candidates
             .into_iter()
             .enumerate()
             .filter_map(move |(index, request)| {
@@ -678,27 +679,29 @@ impl Gitmoot {
                     .next_if(|listed| listed.index == index)
                     .map(|listed| (request, listed))
             })
-            .take(count)
+            .take(count);
+        (listed, beyond)
     }
 
-    /// One pass of `select` under one lock: marks each listed run, and up to
+    /// One pass of `select` under one lock: marks each listed run, each one
+    /// `pick` shows past `MAX_REVIEWS` (counted, not listed), and up to
     /// `ASKED_BEHIND` asked ones, wanted, and every answer consulted as
-    /// used. With `snapshot`, returns the listed ones in order.
+    /// used. With `snapshot`, returns the listed ones in order and the tally
+    /// of those past `MAX_REVIEWS`.
     fn list(
         &self,
         candidates: &[Request],
         pick: impl Fn(&Request, Held) -> Pick,
         snapshot: bool,
-    ) -> Vec<Listed> {
+    ) -> (Vec<Listed>, Tally) {
         let now = Instant::now();
         let mut runs = lock(&self.runs);
         let mut kept = 0;
         let mut asked = 0;
         let mut listed = Vec::new();
+        let mut beyond = Tally::default();
         for (index, request) in candidates.iter().enumerate() {
-            if kept == MAX_REVIEWS {
-                break;
-            }
+            let full = kept == MAX_REVIEWS;
             let slot_held = runs.slots.get_mut(&request.run_id).map(|slot| {
                 slot.used = now;
                 (slot.held(now), slot.askable(now))
@@ -713,7 +716,7 @@ impl Gitmoot {
             let askable = slot_held.is_none_or(|(_, askable)| askable);
             let show = match pick(request, held) {
                 Pick::Show => true,
-                Pick::Ask if asked < ASKED_BEHIND && askable => false,
+                Pick::Ask if !full && asked < ASKED_BEHIND && askable => false,
                 Pick::Ask | Pick::Skip => continue,
             };
             let slot = runs
@@ -727,6 +730,12 @@ impl Gitmoot {
                 continue;
             }
             slot.shown = Some(now);
+            if full {
+                if snapshot {
+                    note_review(&mut beyond, &slot.answer, slot.stale(now));
+                }
+                continue;
+            }
             kept += 1;
             if snapshot {
                 listed.push(Listed {
@@ -737,7 +746,7 @@ impl Gitmoot {
             }
         }
         evict(&mut runs.slots, CACHED_RUNS, "", RunSlot::evictable);
-        listed
+        (listed, beyond)
     }
 
     /// What gitmoot says about run `id`, asking it again when that is due:
@@ -1326,6 +1335,24 @@ pub(super) struct Request {
     pub(super) position: usize,
 }
 
+/// The status `answer` gives a review; unknown when the answer no longer
+/// holds (`stale`), since then it says nothing about where the run stands.
+fn review_status(answer: &Answer, stale: bool) -> TranscriptReviewStatus {
+    match answer {
+        Answer::Run(info) if !stale => info.status,
+        _ => TranscriptReviewStatus::Unknown,
+    }
+}
+
+/// Counts the review `answer` describes into `tally`: unresolved while its
+/// status is unknown and gitmoot may still answer.
+fn note_review(tally: &mut Tally, answer: &Answer, stale: bool) {
+    tally.note_review(
+        review_status(answer, stale),
+        matches!(answer, Answer::Missing),
+    );
+}
+
 /// `request` as gitmoot's `answer` describes it, the command line filling in
 /// what gitmoot has not said; `stale`: that answer no longer holds, so its
 /// status shows unknown. `conversation`: what exports showed of its
@@ -1343,11 +1370,7 @@ fn review(
     };
     let location = info.map_or(TranscriptReviewLocation::Unknown, |info| info.location);
     let finished = info.filter(|info| info.finished);
-    // An answer no longer current says nothing about where the run stands.
-    let status = match info {
-        Some(info) if !stale => info.status,
-        _ => TranscriptReviewStatus::Unknown,
-    };
+    let status = review_status(answer, stale);
     TranscriptReview {
         run_id: request.run_id,
         repo: info
@@ -1588,8 +1611,11 @@ impl View<'_> {
     /// The reviews requested since the newest `/clear` that a page lists:
     /// the newest turn's whatever their status, earlier ones gitmoot confirms
     /// unfinished, and recent earlier ones whose status is not in hand;
-    /// newest first, at most `MAX_REVIEWS`.
-    pub(super) fn current_reviews(&self) -> Result<Option<Vec<TranscriptReview>>, TranscriptError> {
+    /// newest first, at most `MAX_REVIEWS`; and the tally of every one listed
+    /// by those rules, before that cap.
+    pub(super) fn current_reviews(
+        &self,
+    ) -> Result<(Option<Vec<TranscriptReview>>, Tally), TranscriptError> {
         self.reviews_with(&GITMOOT)
     }
 
@@ -1617,10 +1643,10 @@ impl View<'_> {
     fn reviews_with(
         &self,
         gitmoot: &Arc<Gitmoot>,
-    ) -> Result<Option<Vec<TranscriptReview>>, TranscriptError> {
+    ) -> Result<(Option<Vec<TranscriptReview>>, Tally), TranscriptError> {
         let requests = self.review_requests()?;
         if requests.is_empty() {
-            return Ok(None);
+            return Ok((None, Tally::default()));
         }
         let newest_prompt = self
             .branch
@@ -1661,9 +1687,10 @@ impl View<'_> {
                 Held::Unknown => Pick::Ask,
             }
         };
-        let reviews: Vec<TranscriptReview> = gitmoot
-            .select(candidates, pick)
+        let (listed, mut tally) = gitmoot.select(candidates, pick);
+        let reviews: Vec<TranscriptReview> = listed
             .map(|(request, Listed { answer, stale, .. })| {
+                note_review(&mut tally, &answer, stale);
                 if answer.finished() {
                     gitmoot.probe(&request.run_id);
                 }
@@ -1677,7 +1704,7 @@ impl View<'_> {
                 )
             })
             .collect();
-        Ok((!reviews.is_empty()).then_some(reviews))
+        Ok(((!reviews.is_empty()).then_some(reviews), tally))
     }
 }
 
@@ -2067,6 +2094,7 @@ mod tests {
     fn reviews(session: &Fixture, gitmoot: &Arc<Gitmoot>) -> Vec<TranscriptReview> {
         with_index(&session.path, |view| view.reviews_with(gitmoot))
             .unwrap()
+            .0
             .unwrap_or_default()
     }
 
@@ -2304,22 +2332,20 @@ mod tests {
     }
 
     #[test]
-    fn a_read_asks_gitmoot_only_about_the_reviews_it_lists() {
+    fn a_read_asks_gitmoot_about_every_review_it_counts() {
         let mut session = Fixture::new("review-history");
         session.user("review them all");
         for n in 0..40 {
             request(&mut session, &format!("c{n}"), &format!("run-{n}"));
         }
         let gate = Gate::new("history", show("running", json!({})));
-        let listed: Vec<String> = reviews(&session, &gate.gitmoot)
-            .into_iter()
-            .map(|review| review.run_id)
-            .collect();
+        let listed = reviews(&session, &gate.gitmoot).len();
         gate.release();
+        assert_eq!(listed, MAX_REVIEWS);
         assert_eq!(
             gate.asked(),
-            sorted(listed),
-            "only the listed reviews are asked about"
+            sorted((0..40).map(|n| format!("run-{n}")).collect()),
+            "reviews beyond the listed ones are asked about too, to count them"
         );
     }
 
@@ -2542,7 +2568,7 @@ mod tests {
             }
         };
         gitmoot.list(&candidates, pick, false);
-        let listed = gitmoot.list(&candidates, pick, true);
+        let (listed, _) = gitmoot.list(&candidates, pick, true);
         assert_eq!(listed.first().map(|listed| listed.index), Some(0));
         let runs = lock(&gitmoot.runs);
         assert!(runs.slots.get("new").is_some_and(|slot| slot.due(now)));
@@ -2595,6 +2621,47 @@ mod tests {
         let asked = calls.load(Ordering::Relaxed);
         reviews(&session, &gitmoot);
         assert_eq!(calls.load(Ordering::Relaxed), asked);
+    }
+
+    #[test]
+    fn every_running_review_counts_though_the_page_lists_at_most_max_reviews() {
+        let mut session = Fixture::new("review-cap-tally");
+        session.user("review them all");
+        let runs: Vec<String> = (0..MAX_REVIEWS + 3)
+            .map(|n| format!("run-{n:02}"))
+            .collect();
+        for (n, run) in runs.iter().enumerate() {
+            request(&mut session, &format!("c{n}"), run);
+        }
+        let running = show("running", json!({"exec_backend": "local"}));
+        let shows: Vec<(&str, Value)> = runs
+            .iter()
+            .map(|run| (run.as_str(), running.clone()))
+            .collect();
+        let (runner, _) = fake(&shows, &message("verdict"));
+        let gitmoot = gitmoot(runner, "cap-tally");
+        let (listed, tally) =
+            with_index(&session.path, |view| view.reviews_with(&gitmoot)).unwrap();
+        assert_eq!(listed.map_or(0, |listed| listed.len()), MAX_REVIEWS);
+        assert_eq!(tally.running, u32::try_from(runs.len()).unwrap());
+        assert_eq!(tally.unresolved, 0);
+        let _ = std::fs::remove_dir_all(&gitmoot.dir);
+    }
+
+    #[test]
+    fn reviews_gitmoot_cannot_answer_yet_stay_unresolved_unless_it_is_missing() {
+        let mut session = Fixture::new("review-unresolved");
+        session.user("review it");
+        request(&mut session, "c1", "run-a");
+        let (runner, _) = fake(&[], &message("verdict"));
+        let erring = gitmoot(runner, "unresolved-erring");
+        let (_, tally) = with_index(&session.path, |view| view.reviews_with(&erring)).unwrap();
+        assert_eq!(tally.unresolved, 1, "an unanswered review may still run");
+        let missing = gitmoot(Box::new(Missing), "unresolved-missing");
+        let (_, tally) = with_index(&session.path, |view| view.reviews_with(&missing)).unwrap();
+        assert_eq!(tally.unresolved, 0, "without gitmoot it never resolves");
+        let _ = std::fs::remove_dir_all(&erring.dir);
+        let _ = std::fs::remove_dir_all(&missing.dir);
     }
 
     #[test]

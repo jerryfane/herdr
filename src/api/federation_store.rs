@@ -486,6 +486,27 @@ impl FederationStore {
         self.touch();
     }
 
+    /// Record the background work `alias` reported for its (qualified)
+    /// `pane_id`, so cached `agent.list` answers carry it until the next poll.
+    pub fn relay_background_work(
+        &mut self,
+        alias: &str,
+        pane_id: &str,
+        background_work: Option<crate::api::schema::AgentBackgroundWork>,
+    ) {
+        let Some(agent) = self
+            .peers
+            .get_mut(alias)
+            .and_then(|entry| entry.agents.iter_mut().find(|a| a.pane_id == pane_id))
+        else {
+            return;
+        };
+        if agent.background_work != background_work {
+            agent.background_work = background_work;
+            self.touch();
+        }
+    }
+
     /// Take every queued remote pane lifecycle event, oldest first.
     pub fn take_pane_events(&mut self) -> Vec<(String, RemotePaneEvent)> {
         self.pane_events.drain(..).collect()

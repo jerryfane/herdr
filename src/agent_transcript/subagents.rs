@@ -1350,12 +1350,27 @@ impl View<'_> {
         Ok(())
     }
 
-    /// Every subagent still running, then those spawned since the newest
-    /// prompt; running first, newest first, at most `MAX_SUBAGENTS`. A `/clear`
-    /// forgets them all; an exit of the agent aborts the running ones.
+    /// [`Self::current_subagents_tallied`] without the tally.
+    #[cfg(test)]
     pub(super) fn current_subagents(
         &self,
     ) -> Result<Option<Vec<TranscriptSubagent>>, TranscriptError> {
+        Ok(self.current_subagents_tallied()?.0)
+    }
+
+    /// Every subagent still running, then those spawned since the newest
+    /// prompt; running first, newest first, at most `MAX_SUBAGENTS`; and the
+    /// tally of every running one, before that cap. A `/clear` forgets them
+    /// all; an exit of the agent aborts the running ones.
+    pub(super) fn current_subagents_tallied(
+        &self,
+    ) -> Result<
+        (
+            Option<Vec<TranscriptSubagent>>,
+            super::background_work::Tally,
+        ),
+        TranscriptError,
+    > {
         let newest_prompt = self
             .branch
             .iter()
@@ -1455,8 +1470,14 @@ impl View<'_> {
                 .then(b.subagent.started_ms.cmp(&a.subagent.started_ms))
                 .then(b.position.cmp(&a.position))
         });
+        let mut tally = super::background_work::Tally::default();
+        for spawn in &spawns {
+            tally.note_subagent(spawn.subagent.status);
+        }
         spawns.truncate(MAX_SUBAGENTS);
-        Ok((!spawns.is_empty()).then(|| spawns.into_iter().map(|spawn| spawn.subagent).collect()))
+        let subagents =
+            (!spawns.is_empty()).then(|| spawns.into_iter().map(|spawn| spawn.subagent).collect());
+        Ok((subagents, tally))
     }
 
     /// Every subagent a `task` record in this session spawned, on any branch.

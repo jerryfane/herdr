@@ -3,10 +3,12 @@
 //! CI checks (`AgentInfo.background_work`).
 //!
 //! Counts come from the same lists a transcript page carries, so they share
-//! the page's caches, caps and pollers. Every owner page read records its
-//! counts for free ([`record_page`]); a [`BackgroundWorkProbe`] recounts a
-//! session only when it changed, when forced, or while work still runs or may
-//! just have started.
+//! the page's caches and pollers, but each list is tallied over its whole
+//! running set before the page caps what it shows ([`Tally`]). Every owner
+//! page read records its counts for free ([`record_page`]); a
+//! [`BackgroundWorkProbe`] recounts a session only when it changed, when
+//! forced, or while work still runs, may just have started, or is of a status
+//! not known yet.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -14,8 +16,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 use crate::api::schema::{
-    AgentBackgroundWork, TranscriptCiCheck, TranscriptCiCheckStatus, TranscriptReview,
-    TranscriptReviewStatus, TranscriptSubagent, TranscriptSubagentStatus,
+    AgentBackgroundWork, TranscriptCiCheckStatus, TranscriptReviewStatus, TranscriptSubagentStatus,
 };
 
 use super::{Page, PageRequest, TranscriptError};
@@ -49,41 +50,92 @@ pub(crate) fn counts_ci_check(status: TranscriptCiCheckStatus) -> bool {
     )
 }
 
-/// The running work among a page's lists.
-pub(super) fn count(
-    subagents: &[TranscriptSubagent],
-    reviews: &[TranscriptReview],
-    ci_checks: &[TranscriptCiCheck],
-) -> AgentBackgroundWork {
-    fn running<T>(items: &[T], counts: impl Fn(&T) -> bool) -> u32 {
-        u32::try_from(items.iter().filter(|item| counts(item)).count()).unwrap_or(u32::MAX)
+/// One list's work, tallied over every item it would show before a page
+/// caps it: how many run, and how many have a status not known yet (a
+/// poller has not answered, or backs off).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Tally {
+    pub(crate) running: u32,
+    pub(crate) unresolved: u32,
+}
+
+impl Tally {
+    fn note(&mut self, running: bool, unresolved: bool) {
+        if running {
+            self.running = self.running.saturating_add(1);
+        }
+        if unresolved {
+            self.unresolved = self.unresolved.saturating_add(1);
+        }
     }
-    AgentBackgroundWork {
-        subagents: running(subagents, |subagent| counts_subagent(subagent.status)),
-        reviews: running(reviews, |review| counts_review(review.status)),
-        ci_checks: running(ci_checks, |check| counts_ci_check(check.status)),
+
+    pub(crate) fn note_subagent(&mut self, status: TranscriptSubagentStatus) {
+        self.note(counts_subagent(status), false);
+    }
+
+    /// `gitmoot_missing`: gitmoot is not installed, so an unknown status never
+    /// resolves.
+    pub(crate) fn note_review(&mut self, status: TranscriptReviewStatus, gitmoot_missing: bool) {
+        self.note(
+            counts_review(status),
+            status == TranscriptReviewStatus::Unknown && !gitmoot_missing,
+        );
+    }
+
+    pub(crate) fn note_ci_check(&mut self, status: TranscriptCiCheckStatus) {
+        self.note(
+            counts_ci_check(status),
+            status == TranscriptCiCheckStatus::Unknown,
+        );
+    }
+}
+
+/// An agent's background work, and whether some of it is still of unknown
+/// status (then the count may rise once a poller answers).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct BackgroundCount {
+    pub(crate) work: AgentBackgroundWork,
+    pub(crate) unresolved: bool,
+}
+
+impl BackgroundCount {
+    pub(crate) fn of(subagents: Tally, reviews: Tally, ci_checks: Tally) -> Self {
+        Self {
+            work: AgentBackgroundWork {
+                subagents: subagents.running,
+                reviews: reviews.running,
+                ci_checks: ci_checks.running,
+            },
+            unresolved: subagents.unresolved > 0
+                || reviews.unresolved > 0
+                || ci_checks.unresolved > 0,
+        }
+    }
+
+    /// Keep recounting: work runs, or may once its status is known.
+    fn watch(&self) -> bool {
+        self.unresolved || self.work.total() > 0
     }
 }
 
 /// The background work the omp session at `path` still runs; nothing for a
 /// session omp named but has not written yet.
-pub(crate) fn omp_background_work(path: &Path) -> Result<AgentBackgroundWork, TranscriptError> {
+pub(crate) fn omp_background_work(path: &Path) -> Result<BackgroundCount, TranscriptError> {
     let counted = super::with_index(path, |view| {
-        Ok(count(
-            view.current_subagents()?.as_deref().unwrap_or_default(),
-            view.current_reviews()?.as_deref().unwrap_or_default(),
-            &view.current_ci_checks()?,
-        ))
+        let (_, subagents) = view.current_subagents_tallied()?;
+        let (_, reviews) = view.current_reviews()?;
+        let (_, ci_checks) = view.current_ci_checks()?;
+        Ok(BackgroundCount::of(subagents, reviews, ci_checks))
     });
     match counted {
         Err(TranscriptError::Unavailable(error)) if super::not_written_yet(path, &error) => {
-            Ok(AgentBackgroundWork::default())
+            Ok(BackgroundCount::default())
         }
         counted => counted,
     }
 }
 
-type Summaries = Mutex<HashMap<PathBuf, (SystemTime, AgentBackgroundWork)>>;
+type Summaries = Mutex<HashMap<PathBuf, (SystemTime, BackgroundCount)>>;
 
 /// The counts each session's newest owner page showed, and when it was read.
 static SUMMARIES_BY_PATH: LazyLock<Summaries> = LazyLock::new(Default::default);
@@ -102,11 +154,7 @@ pub(super) fn record_page(path: &Path, request: &PageRequest, page: &Page) {
     {
         return;
     }
-    let work = count(
-        page.subagents.as_deref().unwrap_or_default(),
-        page.reviews.as_deref().unwrap_or_default(),
-        &page.ci_checks,
-    );
+    let work = page.background_work;
     let mut summaries = summaries()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -123,12 +171,21 @@ pub(super) fn record_page(path: &Path, request: &PageRequest, page: &Page) {
 }
 
 /// When the newest owner page of `path` was read, and the counts it showed.
-pub(crate) fn page_summary(path: &Path) -> Option<(SystemTime, AgentBackgroundWork)> {
+pub(crate) fn page_summary(path: &Path) -> Option<(SystemTime, BackgroundCount)> {
     summaries()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(path)
         .copied()
+}
+
+/// Records `count` as the newest owner page of `path`, read at `read_at`.
+#[cfg(test)]
+pub(crate) fn record_summary(path: &Path, read_at: SystemTime, count: BackgroundCount) {
+    summaries()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(path.to_path_buf(), (read_at, count));
 }
 
 /// Where an agent's session lives.
@@ -168,7 +225,7 @@ impl SessionSource {
         }
     }
 
-    fn count(&self) -> Result<AgentBackgroundWork, TranscriptError> {
+    fn count(&self) -> Result<BackgroundCount, TranscriptError> {
         match self {
             Self::Omp(path) => omp_background_work(path),
             Self::Agy(path) => super::agy::background_work(path),
@@ -199,15 +256,17 @@ pub(crate) struct BackgroundWorkProbe {
     counted_at: Option<SystemTime>,
     /// When the session last changed or a recount was forced.
     changed_at: Option<SystemTime>,
-    work: Option<AgentBackgroundWork>,
+    work: Option<BackgroundCount>,
     computations: u64,
 }
 
 impl BackgroundWorkProbe {
-    /// The agent's background work now: the last count while the session is
-    /// unchanged, nothing runs at it and it settled, a page's newer count when
-    /// one was read since, and otherwise a recount. `force` recounts regardless
-    /// (the agent's status changed). `None` when the session cannot be read.
+    /// The agent's background work now: a page's count when one was read
+    /// since the session last changed and since the last count; the last
+    /// count while the session is unchanged and nothing runs, is of unknown
+    /// status, or just changed; otherwise a recount. `force` recounts unless
+    /// such a page counted it (the agent's status changed). `None` when the
+    /// session cannot be read.
     pub(crate) fn refresh(
         &mut self,
         source: &SessionSource,
@@ -225,15 +284,6 @@ impl BackgroundWorkProbe {
         if force || !unchanged {
             self.changed_at = Some(SystemTime::now());
         }
-        let older_than = |at: Option<SystemTime>, age: Duration| {
-            at.is_none_or(|at| at.elapsed().map_or(true, |elapsed| elapsed >= age))
-        };
-        let watching = self.work.is_some_and(|work| work.total() > 0)
-            || !older_than(self.changed_at, SETTLE_WATCH);
-        let recount_due = watching && older_than(self.counted_at, RUNNING_RECOUNT);
-        if !force && unchanged && !recount_due {
-            return self.work;
-        }
 
         // A page read after the session last changed, and after the last
         // count, already counted it.
@@ -246,6 +296,15 @@ impl BackgroundWorkProbe {
         let (counted_at, work) = match page {
             Some((read_at, work)) => (read_at, Some(work)),
             None => {
+                let older_than = |at: Option<SystemTime>, age: Duration| {
+                    at.is_none_or(|at| at.elapsed().map_or(true, |elapsed| elapsed >= age))
+                };
+                let watching = self.work.is_some_and(|work| work.watch())
+                    || !older_than(self.changed_at, SETTLE_WATCH);
+                let recount_due = watching && older_than(self.counted_at, RUNNING_RECOUNT);
+                if !force && unchanged && !recount_due {
+                    return self.work.map(|work| work.work);
+                }
                 self.computations += 1;
                 let work = match source.count() {
                     Ok(work) => Some(work),
@@ -264,12 +323,18 @@ impl BackgroundWorkProbe {
         self.signature = Some(signature);
         self.counted_at = Some(counted_at);
         self.work = work;
-        work
+        work.map(|work| work.work)
     }
 
     /// How many times this probe counted a session itself.
     #[cfg(test)]
     pub(crate) fn computations(&self) -> u64 {
         self.computations
+    }
+
+    /// Lets the settle window after the session's last change pass.
+    #[cfg(test)]
+    pub(crate) fn forget_change(&mut self) {
+        self.changed_at = None;
     }
 }

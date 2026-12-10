@@ -187,6 +187,9 @@ pub(crate) struct Page {
     pub(crate) origin_updates: Vec<TranscriptOriginUpdate>,
     /// The page shows Inbox↔topic handovers as `relay` entries.
     pub(crate) relay_entries: bool,
+    /// The agent's background work, tallied before the lists above were
+    /// capped; empty on pages that list none of it.
+    pub(crate) background_work: background_work::BackgroundCount,
 }
 
 #[derive(Debug)]
@@ -535,6 +538,7 @@ fn unwritten_page(path: &Path, request: &PageRequest) -> Result<Page, Transcript
         resent: request.after.as_ref().map(|_| Vec::new()),
         origin_updates: Vec::new(),
         relay_entries: false,
+        background_work: background_work::BackgroundCount::default(),
     })
 }
 
@@ -1135,6 +1139,20 @@ impl View<'_> {
             working,
             form_html: _,
         } = self.live_state()?;
+        let (subagents, subagent_tally) = self.current_subagents_tallied()?;
+        // A subagent's or a review's page lists no reviews of its own.
+        let (reviews, review_tally) = if request.subagent.is_none() && request.review.is_none() {
+            self.current_reviews()?
+        } else {
+            Default::default()
+        };
+        // Owner only; omitted on guest, subagent, and review pages.
+        let (ci_checks, ci_tally) =
+            if !request.guest && request.subagent.is_none() && request.review.is_none() {
+                self.current_ci_checks()?
+            } else {
+                Default::default()
+            };
         let mut page = Page {
             session_id: session_id.clone(),
             entries,
@@ -1145,22 +1163,17 @@ impl View<'_> {
             model: self.current_model()?,
             plan: self.current_plan()?,
             recap: self.current_recap()?,
-            subagents: self.current_subagents()?,
-            // A subagent's or a review's page lists no reviews of its own.
-            reviews: if request.subagent.is_none() && request.review.is_none() {
-                self.current_reviews()?
-            } else {
-                None
-            },
-            // Owner only; omitted on guest, subagent, and review pages.
-            ci_checks: if !request.guest && request.subagent.is_none() && request.review.is_none() {
-                self.current_ci_checks()?
-            } else {
-                Vec::new()
-            },
+            subagents,
+            reviews,
+            ci_checks,
             resent,
             origin_updates: Vec::new(),
             relay_entries: !matches!(self.relays, Relays::None),
+            background_work: background_work::BackgroundCount::of(
+                subagent_tally,
+                review_tally,
+                ci_tally,
+            ),
         };
         owed.fill(&mut page, request.reply.as_ref(), |mut held| {
             if let Some(from) = delivered_from {
