@@ -772,8 +772,101 @@ fn has_review_result_hint(body: &[u8]) -> bool {
         || (contains(body, b"gitmoot") && contains(body, b"watch"))
         || contains(body, b"run_id")
         || contains(body, b"watch_command")
-        || ((contains(body, b"\\u001b") || contains(body, b"\\u001B"))
-            && (contains(body, b"run") || contains(body, b"watch") || contains(body, b"next")))
+        || ((body.contains(&0x1b) || contains(body, b"\\u001b") || contains(body, b"\\u001B"))
+            && contains_ansi_stripped_review_marker(body))
+}
+
+fn match_ansi_esc(body: &[u8], i: usize) -> Option<usize> {
+    if body[i] == 0x1b {
+        return Some(i + 1);
+    }
+    if i + 6 <= body.len() && &body[i..i + 5] == b"\\u001" && matches!(body[i + 5], b'b' | b'B') {
+        return Some(i + 6);
+    }
+    None
+}
+
+/// Streaming zero-allocation ANSI-stripping prefilter over raw JSONL bytes.
+/// Guarantees any ANSI-styled `run: `, `watch: `, or `next: ` line accepted by
+/// `gitmoot_reviews::extract_requested_runs` (even when styled one character
+/// at a time) is indexed as `Kind::ReviewResult`, without forcing unrelated
+/// colored bash output through JSON decoding.
+fn contains_ansi_stripped_review_marker(body: &[u8]) -> bool {
+    let mut win = [0u8; 7];
+    let mut win_len = 0usize;
+    let mut i = 0usize;
+    while i < body.len() {
+        if let Some(after_esc) = match_ansi_esc(body, i) {
+            if after_esc >= body.len() {
+                break;
+            }
+            match body[after_esc] {
+                b'[' => {
+                    i = after_esc + 1;
+                    while i < body.len() && !(0x40..=0x7e).contains(&body[i]) {
+                        i += 1;
+                    }
+                    if i < body.len() {
+                        i += 1;
+                    }
+                }
+                b']' => {
+                    i = after_esc + 1;
+                    while i < body.len() {
+                        if body[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if i + 6 <= body.len() && &body[i..i + 6] == b"\\u0007" {
+                            i += 6;
+                            break;
+                        }
+                        if let Some(st_after) = match_ansi_esc(body, i) {
+                            if st_after < body.len() && body[st_after] == b'\\' {
+                                i = if st_after + 1 < body.len() && body[st_after + 1] == b'\\' {
+                                    st_after + 2
+                                } else {
+                                    st_after + 1
+                                };
+                                break;
+                            }
+                        }
+                        if body[i] == b'"' {
+                            break;
+                        }
+                        if body[i] == b'\\' && i + 1 < body.len() && body[i + 1] == b'n' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                _ => {
+                    i = after_esc + 1;
+                    while i < body.len() && (body[i] & 0xc0) == 0x80 {
+                        i += 1;
+                    }
+                }
+            }
+            continue;
+        }
+        let b = body[i];
+        i += 1;
+        if win_len < win.len() {
+            win[win_len] = b;
+            win_len += 1;
+        } else {
+            win.copy_within(1.., 0);
+            win[win.len() - 1] = b;
+        }
+        if (win_len >= 5 && &win[win_len - 5..win_len] == b"run: ")
+            || (win_len >= 6 && &win[win_len - 6..win_len] == b"next: ")
+            || (win_len >= 7 && &win[win_len - 7..win_len] == b"watch: ")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn has_async_shell_launch_hint(body: &[u8]) -> bool {
@@ -784,4 +877,24 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_review_result_hint;
+
+    #[test]
+    fn ansi_prefilter_admits_per_char_colored_markers_and_skips_unrelated_ansi_output() {
+        let per_char_run = br#"{"text":"\u001b[32mr\u001b[0m\u001b[32mu\u001b[0m\u001b[32mn\u001b[0m\u001b[32m:\u001b[0m local-review-1"}"#;
+        assert!(has_review_result_hint(per_char_run));
+
+        let osc_wrapped_run = br#"{"text":"\u001b]8;;https://example.test\u0007run:\u001b]8;;\u0007 local-review-2"}"#;
+        assert!(has_review_result_hint(osc_wrapped_run));
+
+        let osc_st_wrapped_watch = br#"{"text":"\u001b]8;;https://example.test\u001b\\watch:\u001b]8;;\u001b\\ gitmoot run watch local-review-3"}"#;
+        assert!(has_review_result_hint(osc_st_wrapped_watch));
+
+        let ordinary_cargo = br#"{"text":"\u001b[32m   Compiling\u001b[0m herdr v0.9.5\n\u001b[32m    Finished\u001b[0m dev target(s)"}"#;
+        assert!(!has_review_result_hint(ordinary_cargo));
+    }
 }

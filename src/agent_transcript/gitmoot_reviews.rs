@@ -1375,23 +1375,139 @@ fn push_unique_run(runs: &mut Vec<String>, id: &str) {
     }
 }
 
-/// Which output formats a shell call's `gitmoot review request` invocation(s)
-/// asked gitmoot to emit.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct RequestOutputFormat {
-    /// At least one `gitmoot review request` invocation did NOT pass `--json`.
-    pub(super) plain: bool,
-    /// At least one `gitmoot review request` invocation passed `--json`.
-    pub(super) json: bool,
+/// Output format requested by a single `gitmoot review request` invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DispatchFormat {
+    Plain,
+    Json,
+}
+
+/// One parsed `gitmoot review request` invocation within a shell command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RequestDispatch {
+    pub(super) args: RequestArgs,
+    pub(super) format: DispatchFormat,
+}
+
+/// A validated `--json` dispatch receipt extracted from stdout, carrying its
+/// run id and any optional target metadata emitted by gitmoot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct JsonDispatchReceipt {
+    pub(super) run_id: String,
+    pub(super) repo: Option<String>,
+    pub(super) pull_request: Option<u64>,
+    pub(super) head_sha: Option<String>,
 }
 
 /// Run ids extracted separately from plain-text dispatch lines and `--json`
-/// response objects, so callers only admit formats matching the originating
-/// `gitmoot review request` command.
+/// response objects, so callers only admit receipts that match the
+/// originating `gitmoot review request` dispatch(es).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct ExtractedRuns {
     pub(super) plain: Vec<String>,
-    pub(super) json: Vec<String>,
+    pub(super) json: Vec<JsonDispatchReceipt>,
+}
+
+fn push_unique_json_receipt(receipts: &mut Vec<JsonDispatchReceipt>, receipt: JsonDispatchReceipt) {
+    if !is_run_id(&receipt.run_id) {
+        return;
+    }
+    if let Some(existing) = receipts.iter_mut().find(|r| r.run_id == receipt.run_id) {
+        if existing.repo.is_none() {
+            existing.repo = receipt.repo;
+        }
+        if existing.pull_request.is_none() {
+            existing.pull_request = receipt.pull_request;
+        }
+        if existing.head_sha.is_none() {
+            existing.head_sha = receipt.head_sha;
+        }
+        return;
+    }
+    receipts.push(receipt);
+}
+
+fn json_receipt_matches_dispatch(
+    receipt: &JsonDispatchReceipt,
+    dispatch: &RequestDispatch,
+) -> bool {
+    if let (Some(d_repo), Some(r_repo)) = (&dispatch.args.repo, &receipt.repo) {
+        if !d_repo.eq_ignore_ascii_case(r_repo) {
+            return false;
+        }
+    }
+    if let (Some(d_pr), Some(r_pr)) = (dispatch.args.pull_request, receipt.pull_request) {
+        if d_pr != r_pr {
+            return false;
+        }
+    }
+    if let (Some(d_sha), Some(r_sha)) = (&dispatch.args.head_sha, &receipt.head_sha) {
+        let d_lo = d_sha.to_ascii_lowercase();
+        let r_lo = r_sha.to_ascii_lowercase();
+        if !(d_lo.starts_with(&r_lo) || r_lo.starts_with(&d_lo)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn merge_dispatch_args(dispatch: &RequestArgs, receipt: &JsonDispatchReceipt) -> RequestArgs {
+    RequestArgs {
+        repo: dispatch.repo.clone().or_else(|| receipt.repo.clone()),
+        pull_request: dispatch.pull_request.or(receipt.pull_request),
+        head_sha: dispatch
+            .head_sha
+            .clone()
+            .or_else(|| receipt.head_sha.clone()),
+    }
+}
+
+fn receipt_only_args(receipt: &JsonDispatchReceipt) -> RequestArgs {
+    RequestArgs {
+        repo: receipt.repo.clone(),
+        pull_request: receipt.pull_request,
+        head_sha: receipt.head_sha.clone(),
+    }
+}
+
+/// Checks whether every receipt in `compat_edges` can be assigned to a
+/// distinct compatible dispatch (maximum bipartite matching covers all left
+/// vertices). Used to fail closed when combined stdout holds more receipts for
+/// a subset of dispatches than that subset could have produced.
+fn has_distinct_dispatch_assignment(compat_edges: &[Vec<usize>], num_dispatches: usize) -> bool {
+    fn try_match(
+        left: usize,
+        compat_edges: &[Vec<usize>],
+        right_owner: &mut [Option<usize>],
+        visited: &mut [bool],
+    ) -> bool {
+        for &right in &compat_edges[left] {
+            if visited[right] {
+                continue;
+            }
+            visited[right] = true;
+            if right_owner[right].is_none()
+                || right_owner[right]
+                    .is_some_and(|prev| try_match(prev, compat_edges, right_owner, visited))
+            {
+                right_owner[right] = Some(left);
+                return true;
+            }
+        }
+        false
+    }
+
+    if compat_edges.len() > num_dispatches {
+        return false;
+    }
+    let mut right_owner = vec![None; num_dispatches];
+    for left in 0..compat_edges.len() {
+        let mut visited = vec![false; num_dispatches];
+        if !try_match(left, compat_edges, &mut right_owner, &mut visited) {
+            return false;
+        }
+    }
+    true
 }
 
 impl ExtractedRuns {
@@ -1399,25 +1515,113 @@ impl ExtractedRuns {
         self.plain.is_empty() && self.json.is_empty()
     }
 
-    pub(super) fn select(&self, format: RequestOutputFormat) -> Vec<String> {
-        let mut runs = Vec::new();
-        if format.plain {
+    /// Selects run ids and fallback command metadata matching `command`'s
+    /// dispatches, enforcing format matching and JSON dispatch-to-receipt
+    /// provenance (failing closed on ambiguous combined JSON output).
+    pub(super) fn select(&self, command: &RequestCommand) -> Vec<(String, RequestArgs)> {
+        let plain_dispatches: Vec<&RequestDispatch> = command
+            .dispatches
+            .iter()
+            .filter(|d| d.format == DispatchFormat::Plain)
+            .collect();
+        let json_dispatches: Vec<&RequestDispatch> = command
+            .dispatches
+            .iter()
+            .filter(|d| d.format == DispatchFormat::Json)
+            .collect();
+
+        let mut selected: Vec<(String, RequestArgs)> = Vec::new();
+        let mut push_selected = |run_id: String, args: RequestArgs| {
+            if is_run_id(&run_id) && !selected.iter().any(|(existing, _)| existing == &run_id) {
+                selected.push((run_id, args));
+            }
+        };
+
+        if !plain_dispatches.is_empty() && !self.plain.is_empty() {
+            // The command line fills in what gitmoot has not said yet, but
+            // when a shell call emits more than one plain run or invokes more
+            // than one plain request, which run matches which CLI is unknown.
+            let parsed_args = if self.plain.len() == 1 && plain_dispatches.len() == 1 {
+                plain_dispatches[0].args.clone()
+            } else {
+                RequestArgs::default()
+            };
             for id in &self.plain {
-                push_unique_run(&mut runs, id);
+                push_selected(id.clone(), parsed_args.clone());
             }
         }
-        if format.json {
-            for id in &self.json {
-                push_unique_run(&mut runs, id);
+
+        if !json_dispatches.is_empty() && !self.json.is_empty() {
+            let compatible: Vec<(&JsonDispatchReceipt, Vec<usize>)> = self
+                .json
+                .iter()
+                .filter_map(|receipt| {
+                    let matching: Vec<usize> = json_dispatches
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, dispatch)| {
+                            json_receipt_matches_dispatch(receipt, dispatch).then_some(idx)
+                        })
+                        .collect();
+                    (!matching.is_empty()).then_some((receipt, matching))
+                })
+                .collect();
+
+            if !compatible.is_empty() && compatible.len() <= json_dispatches.len() {
+                let edges: Vec<Vec<usize>> = compatible.iter().map(|(_, m)| m.clone()).collect();
+                if has_distinct_dispatch_assignment(&edges, json_dispatches.len()) {
+                    for (receipt, matching) in compatible {
+                        let args = if matching.len() == 1 {
+                            merge_dispatch_args(&json_dispatches[matching[0]].args, receipt)
+                        } else {
+                            receipt_only_args(receipt)
+                        };
+                        push_selected(receipt.run_id.clone(), args);
+                    }
+                }
             }
         }
-        runs
+
+        selected
     }
 }
 
+fn json_field_str<'a>(map: &'a serde_json::Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    let lookup = |obj: &'a serde_json::Map<String, Value>| {
+        keys.iter().find_map(|key| {
+            obj.get(*key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+    };
+    lookup(map).or_else(|| {
+        map.get("payload")
+            .and_then(Value::as_object)
+            .and_then(lookup)
+    })
+}
+
+fn json_field_u64(map: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<u64> {
+    let lookup = |obj: &serde_json::Map<String, Value>| {
+        keys.iter().find_map(|key| {
+            let v = obj.get(*key)?;
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        })
+    };
+    lookup(map).or_else(|| {
+        map.get("payload")
+            .and_then(Value::as_object)
+            .and_then(lookup)
+    })
+}
+
 /// Validates that a JSON object matches a `gitmoot review request --json`
-/// dispatch response and returns its run id.
-fn extract_json_dispatch_run_id(map: &serde_json::Map<String, Value>) -> Option<&str> {
+/// dispatch response and returns its run id and optional target metadata.
+fn extract_json_dispatch_receipt(
+    map: &serde_json::Map<String, Value>,
+) -> Option<JsonDispatchReceipt> {
     if let Some(kind) = map.get("type").and_then(Value::as_str) {
         if kind != "review" {
             return None;
@@ -1454,7 +1658,18 @@ fn extract_json_dispatch_run_id(map: &serde_json::Map<String, Value>) -> Option<
             return None;
         }
     }
-    run_id.or(watch_id)
+    let id = run_id.or(watch_id)?;
+    let repo = json_field_str(map, &["repo"]).map(str::to_owned);
+    let pull_request = json_field_u64(map, &["pull_request", "pr"]);
+    let head_sha = json_field_str(map, &["head_sha", "head"])
+        .filter(|sha| sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned);
+    Some(JsonDispatchReceipt {
+        run_id: id.to_owned(),
+        repo,
+        pull_request,
+        head_sha,
+    })
 }
 
 /// Extracts candidate run ids from a shell command's output, separating
@@ -1462,8 +1677,8 @@ fn extract_json_dispatch_run_id(map: &serde_json::Map<String, Value>) -> Option<
 /// response objects (`"run_id"` / `"watch_command"`).
 ///
 /// Callers must filter via [`ExtractedRuns::select`] using the originating
-/// command's [`RequestOutputFormat`] so a plain-text dispatch never admits
-/// unrelated JSON printed earlier in the same shell call.
+/// [`RequestCommand`] so unrelated output printed earlier in the same shell
+/// call cannot be misattributed to this session.
 pub(super) fn extract_requested_runs(output: &str) -> ExtractedRuns {
     let mut plain: Vec<String> = Vec::new();
     for raw_line in output.lines() {
@@ -1486,7 +1701,7 @@ pub(super) fn extract_requested_runs(output: &str) -> ExtractedRuns {
         }
     }
 
-    let mut json: Vec<String> = Vec::new();
+    let mut json: Vec<JsonDispatchReceipt> = Vec::new();
     if output.contains("\"run_id\"") || output.contains("\"watch_command\"") {
         let bytes = output.as_bytes();
         let mut cursor = 0usize;
@@ -1506,8 +1721,8 @@ pub(super) fn extract_requested_runs(output: &str) -> ExtractedRuns {
                     let mut stream =
                         serde_json::Deserializer::from_str(&output[start..]).into_iter::<Value>();
                     if let Some(Ok(Value::Object(map))) = stream.next() {
-                        if let Some(id) = extract_json_dispatch_run_id(&map) {
-                            push_unique_run(&mut json, id);
+                        if let Some(receipt) = extract_json_dispatch_receipt(&map) {
+                            push_unique_json_receipt(&mut json, receipt);
                         }
                         let advanced = stream.byte_offset();
                         if advanced > 0 {
@@ -1524,9 +1739,12 @@ pub(super) fn extract_requested_runs(output: &str) -> ExtractedRuns {
 }
 
 /// Tokenizes a shell command string into statement segments split on unquoted
-/// separators (`;`, `&&`, `||`, `|`, `\n`, `(`, `)`, standalone `&`),
-/// preserving empty quoted arguments (`''`, `""`) so value-taking flags cannot
-/// swallow the following flag.
+/// separators (`;`, `&&`, `||`, `|`, `|&`, `\n`, `(`, `)`, standalone `&`),
+/// stripping unquoted `#` shell comments, redirection operators and their
+/// target words (`>`, `>>`, `<`, `2>&1`, `&>`, etc.), and leading shell
+/// control keywords (`if`, `then`, `elif`, `else`, `do`, `while`, `until`,
+/// `!`, `{`), while preserving empty quoted arguments (`''`, `""`) so
+/// value-taking flags cannot swallow the following flag.
 fn tokenize_shell_segments(command: &str) -> Vec<Vec<String>> {
     let mut segments: Vec<Vec<String>> = Vec::new();
     let mut words: Vec<String> = Vec::new();
@@ -1534,20 +1752,39 @@ fn tokenize_shell_segments(command: &str) -> Vec<Vec<String>> {
     let mut saw_quote = false;
     let mut in_single = false;
     let mut in_double = false;
-    let mut prev_char: Option<char> = None;
+    let mut skip_next_word = false;
     let mut chars = command.chars().peekable();
 
-    let flush_word = |words: &mut Vec<String>, current: &mut String, saw_quote: &mut bool| {
+    let flush_word = |words: &mut Vec<String>,
+                      current: &mut String,
+                      saw_quote: &mut bool,
+                      skip_next_word: &mut bool| {
         if !current.is_empty() || *saw_quote {
-            words.push(std::mem::take(current));
-            *saw_quote = false;
+            let word = std::mem::take(current);
+            let quoted = std::mem::replace(saw_quote, false);
+            if *skip_next_word {
+                *skip_next_word = false;
+                return;
+            }
+            if words.is_empty()
+                && !quoted
+                && matches!(
+                    word.as_str(),
+                    "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!" | "{"
+                )
+            {
+                return;
+            }
+            words.push(word);
         }
     };
     let flush_segment = |segments: &mut Vec<Vec<String>>,
                          words: &mut Vec<String>,
                          current: &mut String,
-                         saw_quote: &mut bool| {
-        flush_word(words, current, saw_quote);
+                         saw_quote: &mut bool,
+                         skip_next_word: &mut bool| {
+        flush_word(words, current, saw_quote, skip_next_word);
+        *skip_next_word = false;
         if !words.is_empty() {
             segments.push(std::mem::take(words));
         }
@@ -1556,58 +1793,147 @@ fn tokenize_shell_segments(command: &str) -> Vec<Vec<String>> {
     while let Some(ch) = chars.next() {
         if !in_single && ch == '\\' {
             if let Some(next) = chars.next() {
+                if next == '\n' {
+                    continue;
+                }
+                if next == '\r' && chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                    continue;
+                }
                 current.push(next);
-                prev_char = Some(next);
-            } else {
-                prev_char = Some(ch);
+                saw_quote = true;
             }
             continue;
         }
         if !in_double && ch == '\'' {
             in_single = !in_single;
             saw_quote = true;
-            prev_char = Some(ch);
             continue;
         }
         if !in_single && ch == '"' {
             in_double = !in_double;
             saw_quote = true;
-            prev_char = Some(ch);
             continue;
         }
         if !in_single && !in_double {
+            if ch == '#' && current.is_empty() && !saw_quote {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+                flush_segment(
+                    &mut segments,
+                    &mut words,
+                    &mut current,
+                    &mut saw_quote,
+                    &mut skip_next_word,
+                );
+                continue;
+            }
             if matches!(ch, ';' | '|' | '\n' | '(' | ')') {
-                if ch == '|' && chars.peek() == Some(&'|') {
+                if ch == '|' && matches!(chars.peek(), Some(&'|' | &'&')) {
                     let _ = chars.next();
                 }
-                flush_segment(&mut segments, &mut words, &mut current, &mut saw_quote);
-                prev_char = Some(ch);
+                flush_segment(
+                    &mut segments,
+                    &mut words,
+                    &mut current,
+                    &mut saw_quote,
+                    &mut skip_next_word,
+                );
                 continue;
             }
             if ch == '&' {
                 if chars.peek() == Some(&'&') {
                     let _ = chars.next();
-                    flush_segment(&mut segments, &mut words, &mut current, &mut saw_quote);
-                    prev_char = Some('&');
+                    flush_segment(
+                        &mut segments,
+                        &mut words,
+                        &mut current,
+                        &mut saw_quote,
+                        &mut skip_next_word,
+                    );
                     continue;
                 }
-                // Preserve redirections like `2>&1` or `&>` inside the current token.
-                if prev_char != Some('>') && chars.peek() != Some(&'>') {
-                    flush_segment(&mut segments, &mut words, &mut current, &mut saw_quote);
-                    prev_char = Some('&');
+                if chars.peek() == Some(&'>') {
+                    flush_word(
+                        &mut words,
+                        &mut current,
+                        &mut saw_quote,
+                        &mut skip_next_word,
+                    );
+                    let _ = chars.next();
+                    if chars.peek() == Some(&'>') {
+                        let _ = chars.next();
+                    }
+                    skip_next_word = true;
                     continue;
                 }
+                flush_segment(
+                    &mut segments,
+                    &mut words,
+                    &mut current,
+                    &mut saw_quote,
+                    &mut skip_next_word,
+                );
+                continue;
+            }
+            if matches!(ch, '<' | '>') {
+                if skip_next_word {
+                    flush_word(
+                        &mut words,
+                        &mut current,
+                        &mut saw_quote,
+                        &mut skip_next_word,
+                    );
+                } else if !current.is_empty()
+                    && !saw_quote
+                    && current.bytes().all(|b| b.is_ascii_digit())
+                {
+                    current.clear();
+                } else {
+                    flush_word(
+                        &mut words,
+                        &mut current,
+                        &mut saw_quote,
+                        &mut skip_next_word,
+                    );
+                }
+                match (ch, chars.peek().copied()) {
+                    ('>', Some('>' | '|' | '&')) | ('<', Some('>' | '&')) => {
+                        let _ = chars.next();
+                    }
+                    ('<', Some('<')) => {
+                        let _ = chars.next();
+                        if matches!(chars.peek(), Some(&'<' | &'-')) {
+                            let _ = chars.next();
+                        }
+                    }
+                    _ => {}
+                }
+                skip_next_word = true;
+                continue;
             }
             if ch.is_whitespace() {
-                flush_word(&mut words, &mut current, &mut saw_quote);
-                prev_char = Some(ch);
+                flush_word(
+                    &mut words,
+                    &mut current,
+                    &mut saw_quote,
+                    &mut skip_next_word,
+                );
                 continue;
             }
         }
         current.push(ch);
-        prev_char = Some(ch);
     }
-    flush_segment(&mut segments, &mut words, &mut current, &mut saw_quote);
+    flush_segment(
+        &mut segments,
+        &mut words,
+        &mut current,
+        &mut saw_quote,
+        &mut skip_next_word,
+    );
     segments
 }
 
@@ -1696,21 +2022,17 @@ pub(super) struct RequestArgs {
     pub(super) head_sha: Option<String>,
 }
 
-/// Parsed `gitmoot review request` command metadata (fallback args + requested
-/// output format(s)).
+/// Parsed `gitmoot review request` invocations within a single shell command.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct RequestCommand {
-    pub(super) args: RequestArgs,
-    pub(super) output: RequestOutputFormat,
+    pub(super) dispatches: Vec<RequestDispatch>,
 }
 
 impl RequestCommand {
     /// Parses all `gitmoot review request` invocations in `command`. Returns
     /// `None` if no segment actually invokes `gitmoot review request`.
     pub(super) fn parse(command: &str) -> Option<Self> {
-        let mut found = false;
-        let mut first_args = RequestArgs::default();
-        let mut output = RequestOutputFormat::default();
+        let mut dispatches = Vec::new();
 
         for segment in tokenize_shell_segments(command) {
             let Some(arg_words) = review_request_arg_slice(&segment) else {
@@ -1791,21 +2113,17 @@ impl RequestCommand {
                     _ => {}
                 }
             }
-            if !found {
-                first_args = args;
-                found = true;
-            }
-            if is_json {
-                output.json = true;
-            } else {
-                output.plain = true;
-            }
+            dispatches.push(RequestDispatch {
+                args,
+                format: if is_json {
+                    DispatchFormat::Json
+                } else {
+                    DispatchFormat::Plain
+                },
+            });
         }
 
-        found.then_some(Self {
-            args: first_args,
-            output,
-        })
+        (!dispatches.is_empty()).then_some(Self { dispatches })
     }
 }
 
@@ -1813,7 +2131,7 @@ impl RequestArgs {
     #[cfg(test)]
     pub(super) fn parse(command: &str) -> Self {
         RequestCommand::parse(command)
-            .map(|cmd| cmd.args)
+            .and_then(|cmd| cmd.dispatches.into_iter().next().map(|d| d.args))
             .unwrap_or_default()
     }
 }
@@ -1974,41 +2292,10 @@ fn parse_async_job_sections(text: &str, details_jobs: &[AsyncReviewJob]) -> Vec<
         return Vec::new();
     }
 
-    // Multi-job format: `── Job <jobId> (...) ──` sections.
-    let mut sections: Vec<(String, String)> = Vec::new();
-    let mut current_job: Option<String> = None;
-    let mut current_buf = String::new();
-    for line in body.lines() {
-        if let Some(rest) = line.strip_prefix("── Job ") {
-            if let Some(job_id) = current_job.take() {
-                sections.push((job_id, std::mem::take(&mut current_buf)));
-            }
-            let id = rest
-                .split(|c: char| c.is_whitespace() || c == '(' || c == '─')
-                .find(|part| !part.is_empty());
-            if let Some(id) = id {
-                current_job = Some(id.to_owned());
-            }
-            continue;
-        }
-        if current_job.is_some() {
-            if !current_buf.is_empty() {
-                current_buf.push('\n');
-            }
-            current_buf.push_str(line);
-        }
-    }
-    if let Some(job_id) = current_job {
-        sections.push((job_id, current_buf));
-    }
-    if !sections.is_empty() {
-        if has_details {
-            sections.retain(|(id, _)| bash_job_ids.contains(&id.as_str()));
-        }
-        return sections;
-    }
-
-    // Single-job format: `Background job <jobId> (...) has completed.`
+    // Determine single-job vs multi-job batch from the outer envelope FIRST,
+    // before scanning stdout body, so a single-job completion whose stdout
+    // happens to include a saved `── Job <id>` batch log is never misparsed as
+    // a batch.
     let mut lines = body.lines();
     if let Some(first) = lines.next() {
         if let Some(rest) = first.strip_prefix("Background job ") {
@@ -2031,12 +2318,49 @@ fn parse_async_job_sections(text: &str, details_jobs: &[AsyncReviewJob]) -> Vec<
         }
     }
 
-    // Single bash job without a boilerplate header.
+    // Single bash job without a boilerplate header: outer `details.jobs`
+    // confirms this is a single-job completion, so do not split stdout on
+    // embedded `── Job` markers.
     if details_jobs.len() == 1 && bash_job_ids.len() == 1 {
         return vec![(bash_job_ids[0].to_owned(), body.to_owned())];
     }
 
-    Vec::new()
+    // Multi-job batch format: `── Job <jobId> (...) ──` sections. When
+    // `details_jobs` is present, only treat `── Job <id>` lines whose `<id>`
+    // belongs to this batch as section boundaries so saved batch logs printed
+    // inside a job's stdout stay inside that job's body.
+    let mut sections: Vec<(String, String)> = Vec::new();
+    let mut current_job: Option<String> = None;
+    let mut current_buf = String::new();
+    for line in body.lines() {
+        if let Some(rest) = line.strip_prefix("── Job ") {
+            let id = rest
+                .split(|c: char| c.is_whitespace() || c == '(' || c == '─')
+                .find(|part| !part.is_empty());
+            if let Some(id) = id {
+                if !has_details || details_jobs.iter().any(|job| job.job_id == id) {
+                    if let Some(job_id) = current_job.take() {
+                        sections.push((job_id, std::mem::take(&mut current_buf)));
+                    }
+                    current_job = Some(id.to_owned());
+                    continue;
+                }
+            }
+        }
+        if current_job.is_some() {
+            if !current_buf.is_empty() {
+                current_buf.push('\n');
+            }
+            current_buf.push_str(line);
+        }
+    }
+    if let Some(job_id) = current_job {
+        sections.push((job_id, current_buf));
+    }
+    if has_details {
+        sections.retain(|(id, _)| bash_job_ids.contains(&id.as_str()));
+    }
+    sections
 }
 
 impl View<'_> {
@@ -2121,67 +2445,21 @@ impl View<'_> {
                 .insert(assistant_record, calls);
         }
 
-        // Only parse `Kind::AsyncResult` records when there is at least one
-        // pending or newly launched backgrounded `gitmoot review request` job on
-        // the active branch.
-        let mut missing_asyncs = Vec::new();
-        {
-            let cache = self.index.review_cache.borrow();
-            let mut has_async_review = !need_reset && !cache.pending_async_jobs.is_empty();
-            let mut cursor_assistant = last_assistant;
-            for &record in &self.branch[start..] {
-                match self.index.record(record).kind {
-                    Kind::Assistant => cursor_assistant = Some(record),
-                    Kind::ReviewResult => {
-                        if !has_async_review {
-                            if let (Some(assistant), Some(res)) =
-                                (cursor_assistant, cache.by_result.get(&record))
-                            {
-                                if res.async_job_id.is_some() {
-                                    if let (Some(call_id), Some(assistant_calls)) = (
-                                        res.tool_call_id.as_deref(),
-                                        cache.by_assistant.get(&assistant),
-                                    ) {
-                                        if assistant_calls.calls.iter().any(|(id, _)| id == call_id)
-                                        {
-                                            has_async_review = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Kind::AsyncResult
-                        if has_async_review && !cache.by_async_result.contains_key(&record) =>
-                    {
-                        missing_asyncs.push(record);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        for async_record in missing_asyncs {
-            let outputs = self.extract_async_review_outputs(async_record)?;
-            self.index
-                .review_cache
-                .borrow_mut()
-                .by_async_result
-                .insert(async_record, outputs);
-        }
-
-        // Fold infallibly on the active branch: match each visible `ReviewResult`
-        // directly to its preceding active-branch `Assistant` `ToolCall` by
-        // `toolCallId` (never consulting session-wide `result_for`, which an
-        // off-branch sibling can overwrite), and correlate `AsyncResult` bash
-        // completions by their `jobId` against pending backgrounded requests.
-        let mut cache = self.index.review_cache.borrow_mut();
-        if need_reset {
-            cache.prefix = super::index::BranchPrefix::default();
-            cache.last_assistant = None;
-            cache.pending_async_jobs.clear();
-            cache.requests.clear();
+        // Fold on the active branch: match each visible `ReviewResult` directly
+        // to its preceding active-branch `Assistant` `ToolCall` by `toolCallId`
+        // (never consulting session-wide `result_for`, which an off-branch
+        // sibling can overwrite), and decode `Kind::AsyncResult` completions
+        // lazily ONLY while `pending_async_jobs` is non-empty (so historical
+        // review launches that already settled never force decoding of later
+        // unrelated async notices).
+        let (mut pending_async_jobs, mut requests) = if need_reset {
             last_assistant = None;
-        }
+            (std::collections::HashMap::new(), Vec::new())
+        } else {
+            let cache = self.index.review_cache.borrow();
+            (cache.pending_async_jobs.clone(), cache.requests.clone())
+        };
+
         for (offset, &record) in self.branch[start..].iter().enumerate() {
             let position = start + offset;
             match self.index.record(record).kind {
@@ -2192,33 +2470,32 @@ impl View<'_> {
                     let Some(assistant) = last_assistant else {
                         continue;
                     };
-                    let (tool_call_id, runs, async_job_id) = match cache.by_result.get(&record) {
-                        Some(res) => (
-                            res.tool_call_id.clone(),
-                            res.runs.clone(),
-                            res.async_job_id.clone(),
-                        ),
-                        None => continue,
-                    };
-                    let Some(result_call_id) = tool_call_id.as_deref() else {
-                        continue;
-                    };
-                    let Some((requested_ms, command)) = cache
-                        .by_assistant
-                        .get(&assistant)
-                        .and_then(|assistant_calls| {
-                            assistant_calls
-                                .calls
-                                .iter()
-                                .find(|(call_id, _)| call_id == result_call_id)
-                                .map(|(_, cmd)| (assistant_calls.requested_ms, cmd.clone()))
+                    let matched = {
+                        let cache = self.index.review_cache.borrow();
+                        cache.by_result.get(&record).and_then(|res| {
+                            let call_id = res.tool_call_id.as_deref()?;
+                            let (requested_ms, command) =
+                                cache.by_assistant.get(&assistant).and_then(|calls| {
+                                    calls
+                                        .calls
+                                        .iter()
+                                        .find(|(id, _)| id == call_id)
+                                        .map(|(_, cmd)| (calls.requested_ms, cmd.clone()))
+                                })?;
+                            Some((
+                                requested_ms,
+                                command,
+                                res.runs.clone(),
+                                res.async_job_id.clone(),
+                            ))
                         })
-                    else {
+                    };
+                    let Some((requested_ms, command, runs, async_job_id)) = matched else {
                         continue;
                     };
 
                     if let Some(job_id) = async_job_id {
-                        cache.pending_async_jobs.insert(
+                        pending_async_jobs.insert(
                             job_id,
                             super::index::PendingAsyncReview {
                                 command: command.clone(),
@@ -2227,55 +2504,48 @@ impl View<'_> {
                         );
                     }
 
-                    let selected_runs = runs.select(command.output);
-                    if selected_runs.is_empty() {
-                        continue;
-                    }
-                    // The command line fills in what gitmoot has not said yet,
-                    // but which of several requests it names is not known: with
-                    // more than one run, each waits for its own `run show`.
-                    let single = selected_runs.len() == 1;
-                    let parsed_args = if single {
-                        command.args
-                    } else {
-                        RequestArgs::default()
-                    };
-                    for run_id in selected_runs {
-                        cache.requests.retain(|request| request.run_id != run_id);
-                        cache.requests.push(Request {
+                    for (run_id, parsed_args) in runs.select(&command) {
+                        requests.retain(|request| request.run_id != run_id);
+                        requests.push(Request {
                             run_id,
-                            args: parsed_args.clone(),
+                            args: parsed_args,
                             requested_ms,
                             position,
                         });
                     }
                 }
                 Kind::AsyncResult => {
-                    if cache.pending_async_jobs.is_empty() {
+                    if pending_async_jobs.is_empty() {
                         continue;
                     }
-                    let Some(outputs) = cache.by_async_result.get(&record).cloned() else {
-                        continue;
+                    let cached_outputs = self
+                        .index
+                        .review_cache
+                        .borrow()
+                        .by_async_result
+                        .get(&record)
+                        .cloned();
+                    let outputs = match cached_outputs {
+                        Some(outputs) => outputs,
+                        None => {
+                            let decoded = self.extract_async_review_outputs(record)?;
+                            self.index
+                                .review_cache
+                                .borrow_mut()
+                                .by_async_result
+                                .insert(record, decoded.clone());
+                            decoded
+                        }
                     };
                     for output in outputs {
-                        let Some(pending) = cache.pending_async_jobs.remove(&output.job_id) else {
+                        let Some(pending) = pending_async_jobs.remove(&output.job_id) else {
                             continue;
                         };
-                        let selected_runs = output.runs.select(pending.command.output);
-                        if selected_runs.is_empty() {
-                            continue;
-                        }
-                        let single = selected_runs.len() == 1;
-                        let parsed_args = if single {
-                            pending.command.args
-                        } else {
-                            RequestArgs::default()
-                        };
-                        for run_id in selected_runs {
-                            cache.requests.retain(|request| request.run_id != run_id);
-                            cache.requests.push(Request {
+                        for (run_id, parsed_args) in output.runs.select(&pending.command) {
+                            requests.retain(|request| request.run_id != run_id);
+                            requests.push(Request {
                                 run_id,
-                                args: parsed_args.clone(),
+                                args: parsed_args,
                                 requested_ms: pending.requested_ms,
                                 position,
                             });
@@ -2285,7 +2555,11 @@ impl View<'_> {
                 _ => {}
             }
         }
+
+        let mut cache = self.index.review_cache.borrow_mut();
         cache.last_assistant = last_assistant;
+        cache.pending_async_jobs = pending_async_jobs;
+        cache.requests = requests;
         cache.prefix = super::index::BranchPrefix::of(self.branch);
         Ok(cache.requests.clone())
     }
@@ -2424,16 +2698,6 @@ impl View<'_> {
             newest_ms,
         ))
     }
-}
-
-/// Evaluates gitmoot review requests for an `agy` conversation's pre-extracted
-/// requests, with the tally of every one kept, before the display cap.
-pub(super) fn current_agy_reviews(
-    requests: Vec<Request>,
-    newest_prompt: Option<usize>,
-    newest_record_ms: u64,
-) -> (Option<Vec<TranscriptReview>>, Tally) {
-    select_reviews_with(&GITMOOT, requests, newest_prompt, newest_record_ms)
 }
 
 pub(super) fn select_reviews_with(
@@ -4020,12 +4284,21 @@ mod tests {
                 out.push_str(output_frags[(next_u64() as usize) % output_frags.len()]);
             }
             let extracted = extract_requested_runs(&out);
-            let runs = extracted.select(RequestOutputFormat {
-                plain: true,
-                json: true,
-            });
+            let cmd_both = RequestCommand {
+                dispatches: vec![
+                    RequestDispatch {
+                        args: RequestArgs::default(),
+                        format: DispatchFormat::Plain,
+                    },
+                    RequestDispatch {
+                        args: RequestArgs::default(),
+                        format: DispatchFormat::Json,
+                    },
+                ],
+            };
+            let runs = extracted.select(&cmd_both);
             let mut seen = std::collections::HashSet::new();
-            for id in &runs {
+            for (id, _) in &runs {
                 assert!(is_run_id(id), "invalid run id {id:?} from {out:?}");
                 assert!(seen.insert(id.as_str()), "duplicate run id {id:?}");
             }
@@ -4359,5 +4632,288 @@ mod tests {
             vec!["local-review-ansi-watch-2", "local-review-ws-json-1"]
         );
         let _ = std::fs::remove_dir_all(&gm.dir);
+    }
+
+    #[test]
+    fn shell_lexer_handles_redirections_comments_and_control_keywords() {
+        let mut session = Fixture::new("review-shell-lexer-boundaries");
+        session.user("dispatch reviews using redirections, comments, and control flow");
+        // 1) Inline redirection directly attached to `--json`: `--json>"$out"`.
+        bash(
+            &mut session,
+            "c1",
+            "gitmoot review request --repo owner/repo --pr 42 --head-sha deadbeef --json>\"$out\"; cat \"$out\"",
+            "{\"state\":\"dispatched\",\"run_id\":\"local-review-redir-1\",\"watch_command\":\"gitmoot run watch local-review-redir-1\"}\n",
+        );
+        // 2) Shell comment containing `# --json` must NOT flip a plain request to JSON.
+        bash(
+            &mut session,
+            "c2",
+            "gitmoot review request --repo owner/repo --pr 43 --head-sha cafe0123 # --json",
+            "{\"state\":\"dispatched\",\"run_id\":\"local-review-comment-json-ignored\"}\nrun: local-review-comment-plain-2 (queued)\n",
+        );
+        // 3) Leading shell control keyword `then` in `if ...; then gitmoot ...; fi`.
+        bash(
+            &mut session,
+            "c3",
+            "if true; then gitmoot review request --repo owner/repo --pr 44 --head-sha 1234abcd --json; fi",
+            "{\"state\":\"dispatched\",\"run_id\":\"local-review-ifthen-3\",\"watch_command\":\"gitmoot run watch local-review-ifthen-3\"}\n",
+        );
+
+        let (runner, _) = fake(&[], "");
+        let gm = gitmoot(runner, "shell-lexer-boundaries");
+        let listed = reviews(&session, &gm);
+        assert_eq!(
+            ids(&listed),
+            vec![
+                "local-review-ifthen-3",
+                "local-review-comment-plain-2",
+                "local-review-redir-1",
+            ]
+        );
+        let r1 = listed
+            .iter()
+            .find(|r| r.run_id == "local-review-redir-1")
+            .unwrap();
+        assert_eq!(r1.repo.as_deref(), Some("owner/repo"));
+        assert_eq!(r1.pull_request, Some(42));
+        assert_eq!(r1.head_sha.as_deref(), Some("deadbeef"));
+
+        let r2 = listed
+            .iter()
+            .find(|r| r.run_id == "local-review-comment-plain-2")
+            .unwrap();
+        assert_eq!(r2.repo.as_deref(), Some("owner/repo"));
+        assert_eq!(r2.pull_request, Some(43));
+        assert_eq!(r2.head_sha.as_deref(), Some("cafe0123"));
+
+        let r3 = listed
+            .iter()
+            .find(|r| r.run_id == "local-review-ifthen-3")
+            .unwrap();
+        assert_eq!(r3.repo.as_deref(), Some("owner/repo"));
+        assert_eq!(r3.pull_request, Some(44));
+        assert_eq!(r3.head_sha.as_deref(), Some("1234abcd"));
+
+        let _ = std::fs::remove_dir_all(&gm.dir);
+    }
+
+    #[test]
+    fn json_review_request_enforces_dispatch_provenance_on_combined_stdout() {
+        let mut session = Fixture::new("review-json-provenance");
+        session.user("inspect prior saved json then request new json reviews");
+        // Case A: prior saved JSON is for a different PR -> unique 1:1 match selects
+        // only the new run with its full command metadata and rejects the prior run.
+        bash(
+            &mut session,
+            "c1",
+            "cat /tmp/prior.json; gitmoot review request --repo owner/repo --pr 42 --head-sha deadbeef --json",
+            "{\"state\":\"dispatched\",\"run_id\":\"local-review-prior-other-pr\",\"repo\":\"owner/repo\",\"pull_request\":10,\"head_sha\":\"11111111\"}\n{\"state\":\"dispatched\",\"run_id\":\"local-review-fresh-pr42\",\"repo\":\"owner/repo\",\"pull_request\":42,\"head_sha\":\"deadbeef\"}\n",
+        );
+        // Case B: prior saved JSON has no contradicting metadata -> 2 compatible JSON
+        // receipts for 1 `--json` dispatch -> fail closed, never granting ownership to
+        // the prior session's run.
+        bash(
+            &mut session,
+            "c2",
+            "cat /tmp/prior-bare.json; gitmoot review request --repo owner/repo --pr 43 --json",
+            "{\"state\":\"dispatched\",\"run_id\":\"local-review-prior-ambig-1\",\"watch_command\":\"gitmoot run watch local-review-prior-ambig-1\"}\n{\"state\":\"dispatched\",\"run_id\":\"local-review-fresh-ambig-2\",\"watch_command\":\"gitmoot run watch local-review-fresh-ambig-2\"}\n",
+        );
+
+        // Case C: `tee` + `cat` printing the same JSON receipt twice deduplicates
+        // to one unique receipt for one dispatch and retains full metadata.
+        bash(
+            &mut session,
+            "c3",
+            "gitmoot review request --repo owner/repo --pr 45 --head-sha feedface --json | tee /tmp/r.json; cat /tmp/r.json",
+            "{\"state\":\"dispatched\",\"run_id\":\"local-review-tee-dup-45\",\"watch_command\":\"gitmoot run watch local-review-tee-dup-45\"}\n{\"state\":\"dispatched\",\"run_id\":\"local-review-tee-dup-45\",\"watch_command\":\"gitmoot run watch local-review-tee-dup-45\"}\n",
+        );
+        // Case D: two `--json` dispatches where dispatch 1 (pr 46) produced no
+        // receipt and dispatch 2 (pr 47) has two receipts -> bipartite matching
+        // fails closed (neither admitted).
+        bash(
+            &mut session,
+            "c4",
+            "cat /tmp/prior47.json; gitmoot review request --repo owner/repo --pr 46 --json; gitmoot review request --repo owner/repo --pr 47 --json",
+            "{\"state\":\"dispatched\",\"run_id\":\"local-review-prior-47\",\"repo\":\"owner/repo\",\"pull_request\":47}\n{\"state\":\"dispatched\",\"run_id\":\"local-review-fresh-47\",\"repo\":\"owner/repo\",\"pull_request\":47}\n",
+        );
+
+        let (runner, _) = fake(&[], "");
+        let gm = gitmoot(runner, "json-provenance");
+        let listed = reviews(&session, &gm);
+        assert_eq!(
+            ids(&listed),
+            vec!["local-review-tee-dup-45", "local-review-fresh-pr42"]
+        );
+        let r42 = listed
+            .iter()
+            .find(|r| r.run_id == "local-review-fresh-pr42")
+            .unwrap();
+        assert_eq!(r42.repo.as_deref(), Some("owner/repo"));
+        assert_eq!(r42.pull_request, Some(42));
+        assert_eq!(r42.head_sha.as_deref(), Some("deadbeef"));
+
+        let r45 = listed
+            .iter()
+            .find(|r| r.run_id == "local-review-tee-dup-45")
+            .unwrap();
+        assert_eq!(r45.repo.as_deref(), Some("owner/repo"));
+        assert_eq!(r45.pull_request, Some(45));
+        assert_eq!(r45.head_sha.as_deref(), Some("feedface"));
+
+        for rejected in [
+            "local-review-prior-other-pr",
+            "local-review-prior-ambig-1",
+            "local-review-fresh-ambig-2",
+            "local-review-prior-47",
+            "local-review-fresh-47",
+        ] {
+            let err = review_page_with(&gm, &session.path, rejected, &PageRequest::default(), 10)
+                .unwrap_err();
+            assert!(
+                matches!(err, TranscriptError::ReviewNotFound),
+                "unexpectedly authorized {rejected}: {err:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&gm.dir);
+    }
+
+    #[test]
+    fn omp_single_async_result_with_saved_batch_log_in_stdout_recovers_review() {
+        let mut session = Fixture::new("review-omp-single-async-with-batch-stdout");
+        session.user("run background review whose stdout also prints a saved batch notice");
+        session.assistant(
+            vec![call(
+                "c1",
+                "bash",
+                None,
+                json!({"command": "cat /tmp/old-batch.txt; gitmoot review request --repo owner/repo --pr 77 --head-sha 7777aaaa"}),
+            )],
+            "toolUse",
+        );
+        let ms1 = session.ms(1);
+        session.push(json!({
+            "type": "message",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": "c1",
+                "toolName": "bash",
+                "isError": false,
+                "content": [text("[backgrounded as bg_single_1, killed at 3600s total; result arrives as follow-up; never poll]")],
+                "details": {"async": {"state": "running", "jobId": "bg_single_1", "type": "bash"}},
+                "timestamp": ms1,
+            }
+        }));
+        session.push(json!({
+            "type": "custom_message",
+            "customType": "async-result",
+            "display": true,
+            "content": "<system-notice>\nBackground job bg_single_1 (cat /tmp/old-batch.txt; gitmoot review request ...) has completed.\nResume your work using the result below.\n2 background jobs have completed.\n\n── Job old_1 (echo a) ──\ndone a\n── Job old_2 (echo b) ──\ndone b\nwatch: gitmoot run watch local-review-single-after-batch-77\n</system-notice>",
+            "details": {"jobs": [{"jobId": "bg_single_1", "type": "bash", "status": "completed", "durationMs": 450}]},
+        }));
+
+        let (runner, _) = fake(&[], "");
+        let gm = gitmoot(runner, "omp-single-async-with-batch-stdout");
+        let listed = reviews(&session, &gm);
+        assert_eq!(ids(&listed), vec!["local-review-single-after-batch-77"]);
+        assert_eq!(listed[0].repo.as_deref(), Some("owner/repo"));
+        assert_eq!(listed[0].pull_request, Some(77));
+        assert_eq!(listed[0].head_sha.as_deref(), Some("7777aaaa"));
+        let _ = std::fs::remove_dir_all(&gm.dir);
+    }
+
+    #[test]
+    fn omp_index_prefilter_admits_per_char_ansi_colored_run_line() {
+        let mut session = Fixture::new("review-prefilter-per-char-ansi");
+        session.user("request reviews with per-character ansi coloring");
+        bash(
+            &mut session,
+            "c1",
+            "gitmoot review request --repo owner/repo --pr 88 --head-sha 8888bbbb",
+            "\x1b[32mr\x1b[0m\x1b[32mu\x1b[0m\x1b[32mn\x1b[0m\x1b[32m:\x1b[0m local-review-per-char-ansi-88 (queued)\n",
+        );
+        bash(
+            &mut session,
+            "c2",
+            "gitmoot review request --repo owner/repo --pr 89 --head-sha 9999cccc",
+            "\x1b[36mw\x1b[0m\x1b[36ma\x1b[0m\x1b[36mt\x1b[0m\x1b[36mc\x1b[0m\x1b[36mh\x1b[0m\x1b[36m:\x1b[0m \x1b[33mg\x1b[0mitmoot run \x1b[33mw\x1b[0match local-review-per-char-watch-89\n",
+        );
+        bash(
+            &mut session,
+            "c3",
+            "gitmoot review request --repo owner/repo --pr 90 --head-sha aaaabbbb",
+            "\x1b[35mn\x1b[0m\x1b[35me\x1b[0m\x1b[35mx\x1b[0m\x1b[35mt\x1b[0m\x1b[35m:\x1b[0m \x1b[33mg\x1b[0mitmoot run \x1b[33mw\x1b[0match local-review-per-char-next-90\n",
+        );
+
+        let (runner, _) = fake(&[], "");
+        let gm = gitmoot(runner, "prefilter-per-char-ansi");
+        let listed = reviews(&session, &gm);
+        assert_eq!(
+            ids(&listed),
+            vec![
+                "local-review-per-char-next-90",
+                "local-review-per-char-watch-89",
+                "local-review-per-char-ansi-88",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&gm.dir);
+    }
+
+    #[test]
+    fn settled_historical_async_review_does_not_decode_later_unrelated_async_notices() {
+        let mut session = Fixture::new("review-async-lazy-decode");
+        session.user("launch one background review that settles, then unrelated async jobs");
+        session.assistant(
+            vec![call(
+                "c1",
+                "bash",
+                None,
+                json!({"command": "gitmoot review request --repo owner/repo --pr 91 --head-sha 12345678"}),
+            )],
+            "toolUse",
+        );
+        let ms1 = session.ms(1);
+        session.push(json!({
+            "type": "message",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": "c1",
+                "toolName": "bash",
+                "isError": false,
+                "content": [text("[backgrounded as bg_rev_1, killed at 3600s total]")],
+                "details": {"async": {"state": "running", "jobId": "bg_rev_1", "type": "bash"}},
+                "timestamp": ms1,
+            }
+        }));
+        session.push(json!({
+            "type": "custom_message",
+            "customType": "async-result",
+            "display": true,
+            "content": "<system-notice>\nBackground job bg_rev_1 (gitmoot review request ...) has completed.\nResume your work using the result below.\nrun: local-review-settled-91 (queued)\n</system-notice>",
+            "details": {"jobs": [{"jobId": "bg_rev_1", "type": "bash", "status": "completed", "durationMs": 200}]},
+        }));
+        // Later unrelated subagent/bash async notices after bg_rev_1 settled.
+        for i in 0..5 {
+            session.push(json!({
+                "type": "custom_message",
+                "customType": "async-result",
+                "display": true,
+                "content": format!("<system-notice>\nBackground job sub_{i} (task) has completed.\nResume your work using the result below.\nok\n</system-notice>"),
+                "details": {"jobs": [{"jobId": format!("sub_{i}"), "type": "task", "status": "completed", "durationMs": 50}]},
+            }));
+        }
+
+        let (reqs, cached_async_count) = with_index(&session.path, |view| {
+            let reqs = view.review_requests()?;
+            let cached = view.index.review_cache.borrow().by_async_result.len();
+            Ok((reqs, cached))
+        })
+        .unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].run_id, "local-review-settled-91");
+        assert_eq!(
+            cached_async_count, 1,
+            "cold scan must decode only the async notice while a review job was pending"
+        );
     }
 }
