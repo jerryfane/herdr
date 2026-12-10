@@ -117,7 +117,7 @@ pub(crate) fn resolve_db_path(
         });
 
     if let Some(pid) = shell_pid {
-        let (fg_pids, argv_id) = foreground_processes(pid);
+        let (fg_pids, argv_id) = foreground_processes(pid, preferred_id.is_none());
         if preferred_id.is_none() {
             preferred_id = argv_id;
         }
@@ -126,54 +126,68 @@ pub(crate) fn resolve_db_path(
         }
     }
 
-    if let Some(reported_path) = reported_session_path {
-        if let Some(path) = conversation_db_from_brain_path(reported_path, preferred_id.as_deref())
-        {
-            if path.is_file() || path.parent().is_some_and(Path::is_dir) {
-                return Some(path);
-            }
+    reported_conversation_db(
+        preferred_id.as_deref(),
+        reported_session_path,
+        antigravity_app_data_dir,
+    )
+}
+
+/// The conversation `.db` of the session `id` (else the one
+/// `reported_path` lies under) found on disk without open-file evidence:
+/// next to the reported `brain/<id>/...` path, else under the app data
+/// directory `app_data_dir` yields, asked only when needed.
+fn reported_conversation_db<P: AsRef<Path>>(
+    id: Option<&str>,
+    reported_path: Option<&Path>,
+    app_data_dir: impl FnOnce() -> Option<P>,
+) -> Option<PathBuf> {
+    let exists = |path: &Path| path.is_file() || path.parent().is_some_and(Path::is_dir);
+    if let Some(path) = reported_path.and_then(|path| conversation_db_from_brain_path(path, id)) {
+        if exists(&path) {
+            return Some(path);
         }
     }
-
-    if let Some(id) = preferred_id.as_deref() {
-        if let Some(path) = default_conversation_db_path(id) {
-            if path.is_file() || path.parent().is_some_and(Path::is_dir) {
-                return Some(path);
-            }
-        }
-    }
-
-    None
+    let id = id.filter(|id| is_valid_conversation_id(id))?;
+    let path = app_data_dir()?
+        .as_ref()
+        .join("conversations")
+        .join(format!("{id}.db"));
+    exists(&path).then_some(path)
 }
 
 /// The conversation `.db` a pane's agy runs now, from live evidence only:
 /// the session its hook reported (`hook_session_id`, or the conversation
 /// `hook_session_path` lies under), else the database the pane's processes
 /// have open (or hold the presence lock of), whichever conversation that is.
-/// `None` when neither exists: unlike [`resolve_db_path`], no remembered id
-/// or launch flag stands in, since agy may have switched conversations in
-/// the same process since. Scans open files: call it off the app thread.
+/// A hook-reported session missing from the open files is looked up on disk,
+/// next to its reported path or under `app_data_dir`. `None` when neither
+/// exists: unlike [`resolve_db_path`], no remembered id or launch flag stands
+/// in, since agy may have switched conversations in the same process since.
+/// Scans open files: call it off the app thread.
 pub(crate) fn resolve_live_db_path(
     shell_pid: Option<u32>,
     hook_session_id: Option<&str>,
     hook_session_path: Option<&Path>,
+    app_data_dir: Option<&Path>,
 ) -> Option<PathBuf> {
     let hook_id = hook_session_id
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .or_else(|| hook_session_path.and_then(conversation_id_from_brain_path));
-    if let Some(hook_id) = hook_id {
-        return resolve_db_path(shell_pid, Some(hook_id), hook_session_path);
+    if let Some(pid) = shell_pid {
+        let (fg_pids, _) = foreground_processes(pid, false);
+        if let Some(path) = open_conversation_db(pid, &fg_pids, hook_id) {
+            return Some(path);
+        }
     }
-    let pid = shell_pid?;
-    let (fg_pids, _) = foreground_processes(pid);
-    open_conversation_db(pid, &fg_pids, None)
+    reported_conversation_db(Some(hook_id?), hook_session_path, || app_data_dir)
 }
 
-/// The pane's foreground processes, agy-looking ones first, and the
-/// conversation the first `--conversation`/`--resume`/`-r` flag among their
-/// command lines names.
-fn foreground_processes(shell_pid: u32) -> (Vec<u32>, Option<String>) {
+/// The pane's foreground processes, agy-looking ones first, and, with
+/// `find_argv_id`, the conversation the first `--conversation`/`--resume`/`-r`
+/// flag among their command lines names.
+fn foreground_processes(shell_pid: u32, find_argv_id: bool) -> (Vec<u32>, Option<String>) {
     let Some(job) = crate::detect::foreground_job(shell_pid) else {
         return (Vec::new(), None);
     };
@@ -181,7 +195,7 @@ fn foreground_processes(shell_pid: u32) -> (Vec<u32>, Option<String>) {
     let mut agy_procs = Vec::new();
     let mut other_procs = Vec::new();
     for proc_info in job.processes {
-        if argv_id.is_none() {
+        if find_argv_id && argv_id.is_none() {
             argv_id = proc_info
                 .argv
                 .as_deref()
@@ -397,7 +411,9 @@ pub(crate) fn extract_db_from_open_files(
     db_candidates.into_iter().next().map(|(_, path)| path)
 }
 
-fn antigravity_app_data_dir() -> Option<PathBuf> {
+/// The Antigravity app data directory: `ANTIGRAVITY_APP_DATA_DIR`, else
+/// `~/.gemini/antigravity-cli`.
+pub(crate) fn antigravity_app_data_dir() -> Option<PathBuf> {
     if let Ok(app_dir) = std::env::var("ANTIGRAVITY_APP_DATA_DIR") {
         let trimmed = app_dir.trim();
         if !trimmed.is_empty() {
@@ -408,17 +424,6 @@ fn antigravity_app_data_dir() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)?;
     Some(home.join(".gemini").join("antigravity-cli"))
-}
-
-fn default_conversation_db_path(id: &str) -> Option<PathBuf> {
-    if !is_valid_conversation_id(id) {
-        return None;
-    }
-    Some(
-        antigravity_app_data_dir()?
-            .join("conversations")
-            .join(format!("{id}.db")),
-    )
 }
 
 // ---------------------------------------------------------------------------

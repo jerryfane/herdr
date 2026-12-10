@@ -320,10 +320,9 @@ async fn an_agy_count_follows_only_the_conversation_agy_has_open() {
         Some("cccccccc-0000-0000-0000-000000000003"),
     );
     crate::agent_transcript::agy::write_test_conversation_db(&db_b, conv_b, None);
-    // A's database also sits where a remembered id resolves to, so a count
-    // that fell back to the remembered conversation would read A's work.
-    let previous_app_dir = std::env::var_os("ANTIGRAVITY_APP_DATA_DIR");
-    std::env::set_var("ANTIGRAVITY_APP_DATA_DIR", &root);
+    // A's database also sits where a remembered id resolves to (the app data
+    // directory the worker is given), so a count that fell back to the
+    // remembered conversation would read A's work.
 
     // The pane runs a real shell standing in for agy: whatever descriptors
     // it holds are what the worker finds.
@@ -397,7 +396,7 @@ async fn an_agy_count_follows_only_the_conversation_agy_has_open() {
             kind,
             force: false,
         };
-        let work = count_item(&mut probe, &item);
+        let work = count_item(&mut probe, &item, Some(&root));
         app.handle_internal_event(AppEvent::AgentBackgroundWorkRefreshed {
             batch: BackgroundWorkBatch::Counted(vec![BackgroundWorkResult {
                 terminal_id: item.terminal_id,
@@ -422,10 +421,6 @@ async fn an_agy_count_follows_only_the_conversation_agy_has_open() {
     let closed = listed(&mut app);
 
     app.shutdown_terminal_runtime(terminal_id.clone());
-    match previous_app_dir {
-        Some(dir) => std::env::set_var("ANTIGRAVITY_APP_DATA_DIR", dir),
-        None => std::env::remove_var("ANTIGRAVITY_APP_DATA_DIR"),
-    }
     let _ = std::fs::remove_dir_all(&root);
 
     assert_eq!(cached, json!(conv_a), "{on_a}");
@@ -443,6 +438,111 @@ async fn an_agy_count_follows_only_the_conversation_agy_has_open() {
     assert!(
         closed.get("background_work").is_none(),
         "no open conversation: unknown, not the remembered one's: {closed}"
+    );
+}
+
+/// agy with its bundled session hook: the conversation the hook reported is
+/// live evidence even when herdr finds no descriptor agy holds open, while
+/// the same conversation herdr only restored from disk is not.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_agy_count_follows_the_conversation_its_session_hook_reported() {
+    let root = std::env::temp_dir().join(format!(
+        "herdr-bgwork-agy-hook-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let conversations = root.join("conversations");
+    std::fs::create_dir_all(&conversations).expect("conversations dir");
+    let conv = "dddddddd-0000-0000-0000-000000000004";
+    crate::agent_transcript::agy::write_test_conversation_db(
+        &conversations.join(format!("{conv}.db")),
+        conv,
+        Some("eeeeeeee-0000-0000-0000-000000000005"),
+    );
+
+    // No PTY: herdr has no agy process whose open files it could scan.
+    let (mut app, terminal_id) = app_with_agent(Agent::Antigravity);
+    let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+    let public_pane = app.public_pane_id(0, pane_id).expect("public pane id");
+    // One probe of the agent as the worker runs it, its answer delivered as
+    // the worker delivers it.
+    let mut probe = BackgroundWorkProbe::default();
+    let mut count = |app: &mut App| {
+        let terminal = app.state.terminals.get(&terminal_id).expect("terminal");
+        let kind = app
+            .background_work_session(0, pane_id, terminal)
+            .expect("an agy agent");
+        let item = ProbeItem {
+            terminal_id: terminal_id.clone(),
+            kind,
+            force: false,
+        };
+        let work = count_item(&mut probe, &item, Some(&root));
+        app.handle_internal_event(AppEvent::AgentBackgroundWorkRefreshed {
+            batch: BackgroundWorkBatch::Counted(vec![BackgroundWorkResult {
+                terminal_id: item.terminal_id,
+                kind: item.kind,
+                work,
+            }]),
+        });
+    };
+
+    // Restored from disk: herdr only remembers the conversation.
+    app.state
+        .terminals
+        .get_mut(&terminal_id)
+        .expect("terminal")
+        .set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+            source: "herdr:antigravity_cli".into(),
+            agent: "agy".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::id(conv).expect("session id"),
+        });
+    count(&mut app);
+    let restored = listed_agent(&mut app);
+    // The bundled PreInvocation hook reports it, as herdr-agent-state.sh does.
+    let report: Value = serde_json::from_str(&app.handle_api_request(Request {
+        id: "herdr:antigravity_cli:1".into(),
+        method: Method::PaneReportAgentSession(crate::api::schema::PaneReportAgentSessionParams {
+            pane_id: public_pane,
+            source: "herdr:antigravity_cli".into(),
+            agent: "agy".into(),
+            seq: Some(1),
+            agent_session_id: Some(conv.into()),
+            agent_session_path: None,
+            agent_session_cursor: None,
+            agent_process_pid: None,
+            session_start_source: None,
+            resume_argv: None,
+        }),
+    }))
+    .expect("pane.report_agent_session response");
+    count(&mut app);
+    let reported = listed_agent(&mut app);
+
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert_eq!(
+        restored["agent_session"]["value"],
+        json!(conv),
+        "{restored}"
+    );
+    assert!(
+        restored.get("background_work").is_none(),
+        "a restored conversation is not live evidence: {restored}"
+    );
+    assert!(report.get("error").is_none(), "{report}");
+    assert!(
+        app.state.terminals[&terminal_id].hook_authority.is_none(),
+        "the bundled agy hook reports the session only"
+    );
+    assert_eq!(
+        reported["background_work"],
+        json!({"subagents": 1, "reviews": 0, "ci_checks": 0}),
+        "{reported}"
     );
 }
 
