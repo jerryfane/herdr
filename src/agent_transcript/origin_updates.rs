@@ -588,6 +588,7 @@ mod tests {
                 resent: None,
                 origin_updates: Vec::new(),
                 relay_entries: false,
+                background_work: Default::default(),
             }
         }
         // Each mark the client's view holds takes 40 cursor bytes.

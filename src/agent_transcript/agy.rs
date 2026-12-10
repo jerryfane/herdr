@@ -913,17 +913,20 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
 /// subagents and CI checks (agy requests no gitmoot reviews).
 pub(super) fn background_work(
     path: &Path,
-) -> Result<crate::api::schema::AgentBackgroundWork, TranscriptError> {
+) -> Result<super::background_work::BackgroundCount, TranscriptError> {
     if !path.exists() {
-        return Ok(crate::api::schema::AgentBackgroundWork::default());
+        return Ok(super::background_work::BackgroundCount::default());
     }
     with_conversation(path, |conv| {
-        let subagents =
-            current_subagents(&conv.session_id, &conv.steps, Some(path)).unwrap_or_default();
+        let (_, subagents) = current_subagents(&conv.session_id, &conv.steps, Some(path));
         let (mentions, newest_prompt, newest_record_ms) = conv.collect_ci_mentions();
-        let ci_checks =
+        let (_, ci_checks) =
             super::ci_checks::current_agy_checks(mentions, newest_prompt, newest_record_ms);
-        Ok(super::background_work::count(&subagents, &[], &ci_checks))
+        Ok(super::background_work::BackgroundCount::of(
+            subagents,
+            super::background_work::Tally::default(),
+            ci_checks,
+        ))
     })
 }
 
@@ -1082,6 +1085,7 @@ fn empty_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptErro
         resent: request.after.as_ref().map(|_| Vec::new()),
         origin_updates: Vec::new(),
         relay_entries: false,
+        background_work: super::background_work::BackgroundCount::default(),
     })
 }
 
@@ -1958,12 +1962,13 @@ fn page_steps_with_db(
             None,
         ),
     };
-    let ci_checks = match precomputed_ci {
+    let (ci_checks, ci_tally) = match precomputed_ci {
         Some((mentions, newest_prompt, newest_record_ms)) => {
             super::ci_checks::current_agy_checks(mentions, newest_prompt, newest_record_ms)
         }
-        None => Vec::new(),
+        None => Default::default(),
     };
+    let (subagents, subagent_tally) = current_subagents(session_id, steps, db_path);
     let mut page = Page {
         session_id: session_id.to_owned(),
         entries,
@@ -1974,12 +1979,17 @@ fn page_steps_with_db(
         model,
         plan: current_plan(steps),
         recap: None,
-        subagents: current_subagents(session_id, steps, db_path),
+        subagents,
         reviews: None,
         ci_checks,
         resent,
         origin_updates: Vec::new(),
         relay_entries: false,
+        background_work: super::background_work::BackgroundCount::of(
+            subagent_tally,
+            super::background_work::Tally::default(),
+            ci_tally,
+        ),
     };
     owed.fill(&mut page, request.reply.as_ref(), |mut held| {
         if let Some(from) = delivered_from {
@@ -3127,12 +3137,16 @@ fn settle_agy_subagent(
 
 /// Subagents spawned by this `agy` conversation via `invoke_subagent`: every
 /// still-running subagent plus those spawned or settled in the newest turn,
-/// running first, newest first, capped at [`MAX_SUBAGENTS`].
+/// running first, newest first, capped at [`MAX_SUBAGENTS`]; and the tally of
+/// every running one, before the cap.
 fn current_subagents(
     session_id: &str,
     steps: &[Arc<CachedDecodedStep>],
     parent_db_path: Option<&Path>,
-) -> Option<Vec<TranscriptSubagent>> {
+) -> (
+    Option<Vec<TranscriptSubagent>>,
+    super::background_work::Tally,
+) {
     let newest_prompt = steps.iter().rposition(|s| s.is_user());
     let in_newest_turn = |pos: usize| newest_prompt.is_none_or(|prompt| pos > prompt);
 
@@ -3339,8 +3353,13 @@ fn current_subagents(
             .then(b.subagent.started_ms.cmp(&a.subagent.started_ms))
             .then(b.position.cmp(&a.position))
     });
+    let mut tally = super::background_work::Tally::default();
+    for spawn in &spawns {
+        tally.note_subagent(spawn.subagent.status);
+    }
     spawns.truncate(MAX_SUBAGENTS);
-    (!spawns.is_empty()).then(|| spawns.into_iter().map(|s| s.subagent).collect())
+    let subagents = (!spawns.is_empty()).then(|| spawns.into_iter().map(|s| s.subagent).collect());
+    (subagents, tally)
 }
 
 fn current_working(steps: &[Arc<CachedDecodedStep>]) -> Option<TranscriptWorking> {

@@ -19,6 +19,7 @@ pub(crate) use api::{gram_push_notification, registered_device};
 mod api_helpers;
 mod background_work;
 pub(crate) use api_helpers::{api_text_aborts_turn, limit_snapshot_lines};
+pub(crate) use background_work::BackgroundWorkResult;
 #[cfg(test)]
 mod background_work_tests;
 // Claude config-home layout, shared with the CLI so `herdr accounts prepare` writes the

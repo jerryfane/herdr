@@ -1,8 +1,12 @@
 //! An omp agent's background work as `agent.list` and
 //! `agent.background_work_changed` report it.
 
+use std::time::{Duration, Instant};
+
 use serde_json::{json, Value};
 
+use super::api::transcript::TranscriptKind;
+use super::BackgroundWorkResult;
 use crate::agent_transcript::tests::{call, spawn_details, text, Fixture};
 use crate::api::schema::{
     AgentBackgroundWork, AgentListParams, EventData, EventKind, Method, Request,
@@ -13,6 +17,43 @@ use crate::detect::{Agent, AgentState};
 use crate::events::AppEvent;
 use crate::terminal::TerminalId;
 use crate::workspace::Workspace;
+
+/// The worker's count of `work` for `terminal_id`'s omp session at `path`.
+fn refreshed(
+    terminal_id: &TerminalId,
+    path: &std::path::Path,
+    work: Option<AgentBackgroundWork>,
+) -> AppEvent {
+    AppEvent::AgentBackgroundWorkRefreshed {
+        results: vec![BackgroundWorkResult {
+            terminal_id: terminal_id.clone(),
+            kind: TranscriptKind::Omp {
+                path: path.to_path_buf(),
+            },
+            work,
+        }],
+    }
+}
+
+/// `terminal_id`'s agent now runs the omp session at `path`.
+fn switch_session(app: &mut App, terminal_id: &TerminalId, path: &std::path::Path) {
+    app.state
+        .terminals
+        .get_mut(terminal_id)
+        .expect("terminal")
+        .set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+            source: "herdr:omp".into(),
+            agent: "omp".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::path(path.display().to_string())
+                .expect("absolute session path"),
+        });
+}
+
+const ONE_SUBAGENT: AgentBackgroundWork = AgentBackgroundWork {
+    subagents: 1,
+    reviews: 0,
+    ci_checks: 0,
+};
 
 /// An app whose only pane runs an omp agent on `session`.
 fn app_with_omp_agent(session: &std::path::Path) -> (App, TerminalId) {
@@ -131,13 +172,8 @@ fn a_refresh_announces_background_work_only_when_it_changes() {
     let session = session_with_a_running_subagent("bgwork-event");
     let (mut app, terminal_id) = app_with_omp_agent(&session.path);
     let pane_id = listed_agent(&mut app)["pane_id"].clone();
-    let refreshed = |work: Option<AgentBackgroundWork>| AppEvent::AgentBackgroundWorkRefreshed {
-        results: vec![(terminal_id.clone(), work)],
-    };
-    let one = AgentBackgroundWork {
-        subagents: 1,
-        ..AgentBackgroundWork::default()
-    };
+    let refreshed = |work| refreshed(&terminal_id, &session.path, work);
+    let one = ONE_SUBAGENT;
 
     app.handle_internal_event(refreshed(Some(one)));
     app.handle_internal_event(refreshed(Some(one)));
@@ -166,4 +202,43 @@ fn a_refresh_announces_background_work_only_when_it_changes() {
     );
     assert_eq!(events[2]["background_work"], Value::Null);
     assert!(listed_agent(&mut app).get("background_work").is_none());
+}
+
+#[test]
+fn a_session_switch_forgets_the_old_sessions_count() {
+    let old = session_with_a_running_subagent("bgwork-switch-old");
+    let new = session_with_a_running_subagent("bgwork-switch-new");
+    let (mut app, terminal_id) = app_with_omp_agent(&old.path);
+    let _ = listed_agent(&mut app);
+    let now = Instant::now();
+    app.sync_background_work(now);
+    // The worker's own answer is never delivered here: this stands in for it.
+    app.handle_internal_event(refreshed(&terminal_id, &old.path, Some(ONE_SUBAGENT)));
+    assert_eq!(background_work_events(&app).len(), 1);
+
+    switch_session(&mut app, &terminal_id, &new.path);
+    app.sync_background_work(now + Duration::from_secs(10));
+
+    let events = background_work_events(&app);
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[1]["background_work"], Value::Null);
+    assert!(listed_agent(&mut app).get("background_work").is_none());
+}
+
+#[test]
+fn a_count_of_a_session_the_agent_left_is_dropped() {
+    let old = session_with_a_running_subagent("bgwork-stale-old");
+    let new = session_with_a_running_subagent("bgwork-stale-new");
+    let (mut app, terminal_id) = app_with_omp_agent(&new.path);
+
+    app.handle_internal_event(refreshed(&terminal_id, &old.path, Some(ONE_SUBAGENT)));
+
+    assert!(background_work_events(&app).is_empty());
+    assert!(listed_agent(&mut app).get("background_work").is_none());
+
+    app.handle_internal_event(refreshed(&terminal_id, &new.path, Some(ONE_SUBAGENT)));
+    assert_eq!(
+        listed_agent(&mut app)["background_work"],
+        json!({"subagents": 1, "reviews": 0, "ci_checks": 0})
+    );
 }

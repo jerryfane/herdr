@@ -41,12 +41,22 @@ struct ProbeItem {
     force: bool,
 }
 
+/// One agent's count, and the session it was taken from: a count of a
+/// session the terminal no longer runs is dropped.
+#[derive(Debug)]
+pub(crate) struct BackgroundWorkResult {
+    pub(super) terminal_id: TerminalId,
+    pub(super) kind: TranscriptKind,
+    pub(super) work: Option<AgentBackgroundWork>,
+}
+
 /// The main thread's side of the background work refresh.
 #[derive(Default)]
 pub(crate) struct BackgroundWorkRefresher {
     worker: Option<mpsc::Sender<Vec<ProbeItem>>>,
-    /// Followed omp/agy agents and the status each had at the last probe.
-    tracked: HashMap<TerminalId, AgentState>,
+    /// Followed omp/agy agents, with the status and session each had at the
+    /// last probe.
+    tracked: HashMap<TerminalId, (AgentState, TranscriptKind)>,
     in_flight: bool,
     /// An agent's status changed since the last probe.
     status_changed: bool,
@@ -93,7 +103,7 @@ impl BackgroundWorkRefresher {
         let (tx, rx) = mpsc::channel();
         let event_tx = event_tx.clone();
         let spawned = crate::thread_spawn::spawn_named("herdr-background-work", move || {
-            run_worker(rx, event_tx);
+            run_worker(rx, event_tx, count_item);
         });
         if let Err(err) = spawned {
             warn!(err = %err, "failed to spawn background work thread; retrying later");
@@ -148,6 +158,8 @@ impl App {
 
         let mut tracked = HashMap::new();
         let mut items = Vec::new();
+        // Agents now in another session: what they ran there no longer holds.
+        let mut switched = Vec::new();
         for (ws_idx, ws) in self.state.workspaces.iter().enumerate() {
             for tab in &ws.tabs {
                 for (pane_id, pane) in &tab.panes {
@@ -166,9 +178,15 @@ impl App {
                     ) else {
                         continue;
                     };
-                    let force =
-                        self.background_work.tracked.get(terminal_id) != Some(&terminal.state);
-                    tracked.insert(terminal_id.clone(), terminal.state);
+                    let force = match self.background_work.tracked.get(terminal_id) {
+                        Some((_, tracked_kind)) if *tracked_kind != kind => {
+                            switched.push(terminal_id.clone());
+                            true
+                        }
+                        Some((state, _)) => *state != terminal.state,
+                        None => true,
+                    };
+                    tracked.insert(terminal_id.clone(), (terminal.state, kind.clone()));
                     items.push(ProbeItem {
                         terminal_id: terminal_id.clone(),
                         kind,
@@ -176,6 +194,9 @@ impl App {
                     });
                 }
             }
+        }
+        for terminal_id in switched {
+            self.store_background_work(&terminal_id, None);
         }
 
         // Agents no longer followed (exited, now another kind) know no work.
@@ -202,21 +223,59 @@ impl App {
         refresher.in_flight = refresher.send(&event_tx, items);
     }
 
-    /// The worker counted these agents' background work.
+    /// The worker counted these agents' background work. A count of a session
+    /// its terminal no longer runs is dropped; that terminal forgets its
+    /// count and is recounted at the next probe.
     pub(crate) fn handle_agent_background_work_refreshed(
         &mut self,
-        results: Vec<(TerminalId, Option<AgentBackgroundWork>)>,
+        results: Vec<BackgroundWorkResult>,
     ) {
         self.background_work.in_flight = false;
-        for (terminal_id, work) in results {
-            let still_counted = self
-                .state
-                .terminals
-                .get(&terminal_id)
-                .is_some_and(|terminal| background_work_agent(terminal).is_some());
-            if still_counted {
-                self.store_background_work(&terminal_id, work);
+        if results.is_empty() {
+            return;
+        }
+        let mut pending: HashMap<TerminalId, BackgroundWorkResult> = results
+            .into_iter()
+            .map(|result| (result.terminal_id.clone(), result))
+            .collect();
+        // (terminal, where it shows, its count; `None` when it switched)
+        let mut accepted = Vec::new();
+        'panes: for (ws_idx, ws) in self.state.workspaces.iter().enumerate() {
+            for tab in &ws.tabs {
+                for (pane_id, pane) in &tab.panes {
+                    let terminal_id = &pane.attached_terminal_id;
+                    let Some(result) = pending.remove(terminal_id) else {
+                        continue;
+                    };
+                    let current = self.state.terminals.get(terminal_id).and_then(|terminal| {
+                        let agent = background_work_agent(terminal)?;
+                        self.transcript_kind(
+                            ws_idx,
+                            *pane_id,
+                            terminal,
+                            Some(crate::detect::agent_label(agent)),
+                        )
+                        .ok()
+                    });
+                    match current {
+                        Some(kind) if kind == result.kind => {
+                            accepted.push((result.terminal_id, ws_idx, *pane_id, result.work));
+                        }
+                        Some(_) => {
+                            accepted.push((result.terminal_id, ws_idx, *pane_id, None));
+                            self.background_work.status_changed = true;
+                        }
+                        // No longer an omp/agy agent: the next probe forgets it.
+                        None => {}
+                    }
+                    if pending.is_empty() {
+                        break 'panes;
+                    }
+                }
             }
+        }
+        for (terminal_id, ws_idx, pane_id, work) in accepted {
+            self.store_background_work_at(&terminal_id, Some((ws_idx, pane_id)), work);
         }
     }
 
@@ -224,6 +283,17 @@ impl App {
     fn store_background_work(
         &mut self,
         terminal_id: &TerminalId,
+        work: Option<AgentBackgroundWork>,
+    ) {
+        let location = self.state.pane_location_for_terminal(terminal_id);
+        self.store_background_work_at(terminal_id, location, work);
+    }
+
+    /// [`Self::store_background_work`] for the terminal shown at `location`.
+    fn store_background_work_at(
+        &mut self,
+        terminal_id: &TerminalId,
+        location: Option<(usize, crate::layout::PaneId)>,
         work: Option<AgentBackgroundWork>,
     ) {
         let Some(terminal) = self.state.terminals.get_mut(terminal_id) else {
@@ -234,10 +304,8 @@ impl App {
         }
         terminal.background_work = work;
         self.background_work.stored_any |= work.is_some();
-        let Some(pane_id) = self
-            .state
-            .pane_location_for_terminal(terminal_id)
-            .and_then(|(ws_idx, pane_id)| self.public_pane_id(ws_idx, pane_id))
+        let Some(pane_id) =
+            location.and_then(|(ws_idx, pane_id)| self.public_pane_id(ws_idx, pane_id))
         else {
             return;
         };
@@ -251,15 +319,29 @@ impl App {
     }
 }
 
-/// What the worker remembers of one agent between batches.
+/// What the worker remembers of one agent between batches, for the session
+/// it last counted.
 #[derive(Default)]
 struct WorkerMemory {
+    kind: Option<TranscriptKind>,
     probe: BackgroundWorkProbe,
     /// The agy conversation database resolved for the agent, and when.
     agy_db: Option<(Option<PathBuf>, Instant)>,
 }
 
 impl WorkerMemory {
+    /// The memory for `kind`: all of it is forgotten when the agent now runs
+    /// another session.
+    fn for_kind(&mut self, kind: &TranscriptKind) -> &mut Self {
+        if self.kind.as_ref() != Some(kind) {
+            *self = Self {
+                kind: Some(kind.clone()),
+                ..Self::default()
+            };
+        }
+        self
+    }
+
     fn source(&mut self, kind: &TranscriptKind, force: bool) -> Option<SessionSource> {
         match kind {
             TranscriptKind::Omp { path } => Some(SessionSource::Omp(path.clone())),
@@ -296,28 +378,127 @@ impl WorkerMemory {
     }
 }
 
-/// Counts each batch's agents, one batch at a time, until the app goes away.
-fn run_worker(batches: mpsc::Receiver<Vec<ProbeItem>>, event_tx: AppEventSender) {
+/// Counts one agent's background work, with what the worker remembers of it.
+fn count_item(agent: &mut WorkerMemory, item: &ProbeItem) -> Option<AgentBackgroundWork> {
+    let agent = agent.for_kind(&item.kind);
+    match agent.source(&item.kind, item.force) {
+        Some(source) => agent.probe.refresh(&source, item.force),
+        // An agy agent with no conversation open yet runs nothing.
+        None => Some(AgentBackgroundWork::default()),
+    }
+}
+
+/// Clears the main thread's in-flight batch if the worker stops before
+/// answering it (it panicked), so the next probe starts another worker.
+struct BatchGuard<'a> {
+    event_tx: &'a AppEventSender,
+    answered: bool,
+}
+
+impl Drop for BatchGuard<'_> {
+    fn drop(&mut self) {
+        if !self.answered {
+            let _ = self
+                .event_tx
+                .try_send(AppEvent::AgentBackgroundWorkRefreshed {
+                    results: Vec::new(),
+                });
+        }
+    }
+}
+
+/// Counts each batch's agents with `count`, one batch at a time, until the
+/// app goes away.
+fn run_worker(
+    batches: mpsc::Receiver<Vec<ProbeItem>>,
+    event_tx: AppEventSender,
+    mut count: impl FnMut(&mut WorkerMemory, &ProbeItem) -> Option<AgentBackgroundWork>,
+) {
     let mut memory: HashMap<TerminalId, WorkerMemory> = HashMap::new();
     while let Ok(items) = batches.recv() {
+        let mut guard = BatchGuard {
+            event_tx: &event_tx,
+            answered: false,
+        };
         memory.retain(|terminal_id, _| items.iter().any(|item| item.terminal_id == *terminal_id));
         let results = items
             .into_iter()
             .map(|item| {
-                let agent = memory.entry(item.terminal_id.clone()).or_default();
-                let work = match agent.source(&item.kind, item.force) {
-                    Some(source) => agent.probe.refresh(&source, item.force),
-                    // An agy agent with no conversation open yet runs nothing.
-                    None => Some(AgentBackgroundWork::default()),
-                };
-                (item.terminal_id, work)
+                let work = count(memory.entry(item.terminal_id.clone()).or_default(), &item);
+                BackgroundWorkResult {
+                    terminal_id: item.terminal_id,
+                    kind: item.kind,
+                    work,
+                }
             })
             .collect();
+        guard.answered = true;
         if event_tx
             .blocking_send(AppEvent::AgentBackgroundWorkRefreshed { results })
             .is_err()
         {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn omp(path: &str) -> TranscriptKind {
+        TranscriptKind::Omp { path: path.into() }
+    }
+
+    #[test]
+    fn a_worker_that_dies_mid_batch_still_answers_the_batch() {
+        let (event_tx, mut event_rx) = crate::events::app_event_channel(4);
+        let (batches, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            run_worker(rx, event_tx, |_, _| panic!("counting failed"));
+        });
+        batches
+            .send(vec![ProbeItem {
+                terminal_id: TerminalId::alloc(),
+                kind: omp("/tmp/herdr-bgwork-dies.jsonl"),
+                force: true,
+            }])
+            .expect("worker accepts the batch");
+        assert!(worker.join().is_err(), "the worker died");
+        match event_rx.try_recv() {
+            Ok(AppEvent::AgentBackgroundWorkRefreshed { results }) => assert!(results.is_empty()),
+            other => panic!("expected an empty refresh, got {other:?}"),
+        }
+        assert!(
+            batches.send(Vec::new()).is_err(),
+            "the next batch finds the worker gone and starts another"
+        );
+    }
+
+    #[test]
+    fn an_agent_in_another_session_forgets_what_the_worker_knew() {
+        let mut memory = WorkerMemory::default();
+        let first = TranscriptKind::Agy {
+            shell_pid: Some(41),
+            reported_session_id: Some("first".into()),
+            reported_session_path: None,
+            direct_path: None,
+        };
+        memory.for_kind(&first).agy_db = Some((Some("/tmp/first.db".into()), Instant::now()));
+        assert!(
+            memory.for_kind(&first).agy_db.is_some(),
+            "same session: kept"
+        );
+
+        let second = TranscriptKind::Agy {
+            shell_pid: Some(41),
+            reported_session_id: Some("second".into()),
+            reported_session_path: None,
+            direct_path: None,
+        };
+        assert!(
+            memory.for_kind(&second).agy_db.is_none(),
+            "another session resolves its own database"
+        );
     }
 }

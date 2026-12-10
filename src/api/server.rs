@@ -11183,6 +11183,85 @@ mod federation_tests {
         peer.shutdown();
     }
 
+    /// A peer advertising `agent_background_work` has its agents' background
+    /// work relayed like their status, under the qualified pane id.
+    #[test]
+    fn relay_forwards_remote_background_work_changes() {
+        let state = streaming_state(vec![peer_agent("w1:p1", AgentStatus::Idle)], "boot-1", true);
+        let peer = StreamingPeer::spawn(Arc::clone(&state));
+        let relay = start_relay(peer.addr);
+        assert!(wait_until(Duration::from_secs(5), || relay_baseline_has(
+            &relay.store,
+            "box/w1:p1"
+        )));
+        let work = crate::api::schema::AgentBackgroundWork {
+            subagents: 2,
+            reviews: 0,
+            ci_checks: 1,
+        };
+        peer.event_hub.push(EventEnvelope {
+            event: EventKind::AgentBackgroundWorkChanged,
+            data: EventData::AgentBackgroundWorkChanged {
+                pane_id: "w1:p1".into(),
+                background_work: Some(work),
+            },
+        });
+        assert!(wait_until(Duration::from_secs(5), || relay
+            .hub
+            .events_after(0)
+            .iter()
+            .any(|(_, event)| matches!(
+                &event.data,
+                EventData::AgentBackgroundWorkChanged { pane_id, background_work }
+                    if pane_id == "box/w1:p1" && *background_work == Some(work)
+            ))));
+
+        // The peer stops answering: the count it last reported is retracted.
+        relay
+            .store
+            .lock()
+            .unwrap()
+            .degrade_peer("box", Reachability::Degraded);
+        let retracted = |events: &[(u64, EventEnvelope)]| {
+            events.iter().find_map(|(seq, event)| {
+                matches!(
+                    &event.data,
+                    EventData::AgentBackgroundWorkChanged { pane_id, background_work: None }
+                        if pane_id == "box/w1:p1"
+                )
+                .then_some(*seq)
+            })
+        };
+        assert!(wait_until(Duration::from_secs(5), || retracted(
+            &relay.hub.events_after(0)
+        )
+        .is_some()));
+        let retracted_at = retracted(&relay.hub.events_after(0)).expect("retracted");
+
+        // It answers again: the count it reports is published anew.
+        let mut answering = peer_agent("box/w1:p1", AgentStatus::Idle);
+        answering.background_work = Some(work);
+        relay.store.lock().unwrap().set_peer(
+            "box",
+            crate::api::federation_store::PeerCacheEntry::reachable(
+                vec![answering],
+                Instant::now(),
+            ),
+        );
+        assert!(wait_until(Duration::from_secs(5), || relay
+            .hub
+            .events_after(retracted_at)
+            .iter()
+            .any(|(_, event)| matches!(
+                &event.data,
+                EventData::AgentBackgroundWorkChanged { pane_id, background_work }
+                    if pane_id == "box/w1:p1" && *background_work == Some(work)
+            ))));
+
+        relay.stop();
+        peer.shutdown();
+    }
+
     /// A poll that stops vouching for a pinned peer's identity ends its live
     /// stream: events the peer sends afterwards are neither published nor
     /// recorded, and the relay streams again only once the identity is

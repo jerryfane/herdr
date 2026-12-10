@@ -108,9 +108,10 @@ struct RelayState {
 }
 
 /// The entries a relay subscribes to: every pane's status and completed turns
-/// plus the lifecycle and label events a coordinator's clients render.
-fn relay_subscriptions() -> Vec<Subscription> {
-    vec![
+/// plus the lifecycle and label events a coordinator's clients render, and
+/// agents' background work when the peer reports it.
+fn relay_subscriptions(background_work: bool) -> Vec<Subscription> {
+    let mut subscriptions = vec![
         Subscription::PaneAgentStatusChanged {
             pane_id: None,
             agent_status: None,
@@ -126,7 +127,11 @@ fn relay_subscriptions() -> Vec<Subscription> {
         Subscription::TabCreated {},
         Subscription::TabRenamed {},
         Subscription::TabClosed {},
-    ]
+    ];
+    if background_work {
+        subscriptions.push(Subscription::AgentBackgroundWorkChanged {});
+    }
+    subscriptions
 }
 
 impl PeerRelay {
@@ -140,6 +145,7 @@ impl PeerRelay {
             connections: 0,
         };
         while !self.stopping() {
+            self.publish_work_corrections();
             if !self.eligible() {
                 sleep_interruptible(&self.running, &self.stop, self.timing.eligibility_step);
                 continue;
@@ -166,6 +172,27 @@ impl PeerRelay {
         debug!(alias = %self.alias, "federation event relay thread exiting");
     }
 
+    /// Publish the background work counts this relay owes after the peer's
+    /// reachability changed: `null` for every count it published once the peer
+    /// stops answering (herdr cannot confirm it), the fresh counts once it
+    /// answers again.
+    fn publish_work_corrections(&self) {
+        let corrections = self
+            .store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take_work_corrections(&self.alias);
+        for (pane_id, background_work) in corrections {
+            self.event_hub.push_relayed(EventEnvelope {
+                event: EventKind::AgentBackgroundWorkChanged,
+                data: EventData::AgentBackgroundWorkChanged {
+                    pane_id,
+                    background_work,
+                },
+            });
+        }
+    }
+
     fn stopping(&self) -> bool {
         !self.running.load(Ordering::Relaxed) || self.stop.load(Ordering::Relaxed)
     }
@@ -173,14 +200,20 @@ impl PeerRelay {
     /// Only an identity-validated peer whose last poll advertised `events_v2`
     /// is streamed; any other keeps the poll alone.
     fn eligible(&self) -> bool {
-        self.route.identity_validated()
-            && self
-                .store
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .peer(&self.alias)
-                .and_then(|entry| entry.observation.remote_capabilities.as_ref())
-                .is_some_and(|capabilities| capabilities.events_v2)
+        self.route.identity_validated() && self.capability(|capabilities| capabilities.events_v2)
+    }
+
+    /// Whether the peer's last poll advertised the capability `has` picks.
+    fn capability(
+        &self,
+        has: impl FnOnce(&crate::api::schema::ServerCapabilities) -> bool,
+    ) -> bool {
+        self.store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .peer(&self.alias)
+            .and_then(|entry| entry.observation.remote_capabilities.as_ref())
+            .is_some_and(has)
     }
 
     /// Whether the stream opened under `stamp` still talks to the current
@@ -212,7 +245,9 @@ impl PeerRelay {
         let request = Request {
             id: format!("federation:events.subscribe:{}", state.connections),
             method: Method::EventsSubscribe(EventsSubscribeParams {
-                subscriptions: relay_subscriptions(),
+                subscriptions: relay_subscriptions(
+                    self.capability(|capabilities| capabilities.agent_background_work),
+                ),
                 events_v2: true,
                 local_only: true,
             }),
@@ -266,6 +301,7 @@ impl PeerRelay {
     ) -> Result<String, SessionEnd> {
         let idle_deadline = Instant::now() + FEDERATION_STREAM_IDLE_TIMEOUT;
         loop {
+            self.publish_work_corrections();
             if self.stopping() {
                 return Err(SessionEnd::Stopped);
             }
@@ -480,6 +516,10 @@ impl PeerRelay {
                     store.relay_pane_event(&self.alias, pane_id, RemotePaneEvent::AgentReleased);
                     true
                 }
+                EventData::AgentBackgroundWorkChanged {
+                    pane_id,
+                    background_work,
+                } => store.relay_background_work(&self.alias, pane_id, *background_work),
                 _ => true,
             };
             if publish {
