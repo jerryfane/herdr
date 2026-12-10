@@ -7,8 +7,13 @@
 //! an agent status change) and hands the omp/agy agents to one long-lived
 //! worker thread. The worker stats each session and recounts only when it grew,
 //! when forced, or every `RUNNING_RECOUNT` while work runs; one
-//! `AppEvent::AgentBackgroundWorkRefreshed` per batch brings the counts back to
-//! the terminals. `agent.list` copies the stored counts and reads no file.
+//! `AppEvent::AgentBackgroundWorkRefreshed` per batch brings the counts back.
+//! `agent.list` copies the stored counts and reads no file.
+//!
+//! A stored count carries the session it was counted from
+//! ([`StoredBackgroundWork`]), and is reported only while its terminal still
+//! runs that session: a count herdr cannot tie to the current session is
+//! unknown (`null`), never a stale number.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -50,6 +55,13 @@ pub(crate) struct BackgroundWorkResult {
     pub(super) work: Option<AgentBackgroundWork>,
 }
 
+/// One terminal's count, and the session it was counted from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoredBackgroundWork {
+    kind: TranscriptKind,
+    work: AgentBackgroundWork,
+}
+
 /// The main thread's side of the background work refresh.
 #[derive(Default)]
 pub(crate) struct BackgroundWorkRefresher {
@@ -62,8 +74,8 @@ pub(crate) struct BackgroundWorkRefresher {
     status_changed: bool,
     next_probe: Option<Instant>,
     last_agent_list: Option<Instant>,
-    /// Some terminal may hold counts, to forget once nobody follows them.
-    stored_any: bool,
+    /// Each followed terminal's newest count, with its session.
+    counts: HashMap<TerminalId, StoredBackgroundWork>,
 }
 
 impl BackgroundWorkRefresher {
@@ -72,6 +84,26 @@ impl BackgroundWorkRefresher {
             || self
                 .last_agent_list
                 .is_some_and(|at| now.saturating_duration_since(at) < AGENT_LIST_INTEREST)
+    }
+
+    /// Whether `terminal_id` holds a count at all; cheap, before resolving
+    /// the session [`Self::count_for`] needs.
+    pub(crate) fn has_count(&self, terminal_id: &TerminalId) -> bool {
+        self.counts.contains_key(terminal_id)
+    }
+
+    /// The count stored for `terminal_id`, only when it was counted from
+    /// `current`, the session the terminal runs now (whatever the worker is
+    /// doing).
+    pub(crate) fn count_for(
+        &self,
+        terminal_id: &TerminalId,
+        current: &TranscriptKind,
+    ) -> Option<AgentBackgroundWork> {
+        self.counts
+            .get(terminal_id)
+            .filter(|stored| stored.kind == *current)
+            .map(|stored| stored.work)
     }
 
     /// An agent's status changed: probe soon, recounting that agent.
@@ -142,11 +174,7 @@ impl App {
             refresher.status_changed = false;
             refresher.next_probe = None;
             refresher.tracked.clear();
-            if std::mem::take(&mut refresher.stored_any) {
-                for terminal in self.state.terminals.values_mut() {
-                    terminal.background_work = None;
-                }
-            }
+            refresher.counts.clear();
             return;
         }
         let refresher = &self.background_work;
@@ -158,7 +186,8 @@ impl App {
 
         let mut tracked = HashMap::new();
         let mut items = Vec::new();
-        // Agents now in another session: what they ran there no longer holds.
+        // Agents now in another session, and where they show: what they ran
+        // there no longer holds.
         let mut switched = Vec::new();
         for (ws_idx, ws) in self.state.workspaces.iter().enumerate() {
             for tab in &ws.tabs {
@@ -180,7 +209,7 @@ impl App {
                     };
                     let force = match self.background_work.tracked.get(terminal_id) {
                         Some((_, tracked_kind)) if *tracked_kind != kind => {
-                            switched.push(terminal_id.clone());
+                            switched.push((terminal_id.clone(), ws_idx, *pane_id));
                             true
                         }
                         Some((state, _)) => *state != terminal.state,
@@ -195,8 +224,8 @@ impl App {
                 }
             }
         }
-        for terminal_id in switched {
-            self.store_background_work(&terminal_id, None);
+        for (terminal_id, ws_idx, pane_id) in switched {
+            self.store_background_work_at(&terminal_id, Some((ws_idx, pane_id)), None);
         }
 
         // Agents no longer followed (exited, now another kind) know no work.
@@ -259,7 +288,9 @@ impl App {
                     });
                     match current {
                         Some(kind) if kind == result.kind => {
-                            accepted.push((result.terminal_id, ws_idx, *pane_id, result.work));
+                            let stored =
+                                result.work.map(|work| StoredBackgroundWork { kind, work });
+                            accepted.push((result.terminal_id, ws_idx, *pane_id, stored));
                         }
                         Some(_) => {
                             accepted.push((result.terminal_id, ws_idx, *pane_id, None));
@@ -279,11 +310,11 @@ impl App {
         }
     }
 
-    /// Stores `work` on the terminal and announces it when it changed.
+    /// Stores `work` for the terminal and announces it when it changed.
     fn store_background_work(
         &mut self,
         terminal_id: &TerminalId,
-        work: Option<AgentBackgroundWork>,
+        work: Option<StoredBackgroundWork>,
     ) {
         let location = self.state.pane_location_for_terminal(terminal_id);
         self.store_background_work_at(terminal_id, location, work);
@@ -294,16 +325,22 @@ impl App {
         &mut self,
         terminal_id: &TerminalId,
         location: Option<(usize, crate::layout::PaneId)>,
-        work: Option<AgentBackgroundWork>,
+        stored: Option<StoredBackgroundWork>,
     ) {
-        let Some(terminal) = self.state.terminals.get_mut(terminal_id) else {
-            return;
+        let counts = &mut self.background_work.counts;
+        let previous = match stored {
+            Some(stored) => {
+                if !self.state.terminals.contains_key(terminal_id) {
+                    return;
+                }
+                counts.insert(terminal_id.clone(), stored)
+            }
+            None => counts.remove(terminal_id),
         };
-        if terminal.background_work == work {
+        let work = counts.get(terminal_id).map(|stored| stored.work);
+        if previous.map(|previous| previous.work) == work {
             return;
         }
-        terminal.background_work = work;
-        self.background_work.stored_any |= work.is_some();
         let Some(pane_id) =
             location.and_then(|(ws_idx, pane_id)| self.public_pane_id(ws_idx, pane_id))
         else {
@@ -397,10 +434,13 @@ struct BatchGuard<'a> {
 
 impl Drop for BatchGuard<'_> {
     fn drop(&mut self) {
+        // Waits for room rather than dropping the answer when the queue is
+        // full: an unanswered batch would keep the probes stopped for good.
+        // Fails only once the app is gone.
         if !self.answered {
             let _ = self
                 .event_tx
-                .try_send(AppEvent::AgentBackgroundWorkRefreshed {
+                .blocking_send(AppEvent::AgentBackgroundWorkRefreshed {
                     results: Vec::new(),
                 });
         }
@@ -473,6 +513,51 @@ mod tests {
             batches.send(Vec::new()).is_err(),
             "the next batch finds the worker gone and starts another"
         );
+    }
+
+    #[test]
+    fn a_worker_that_dies_with_the_queue_full_still_answers_the_batch() {
+        let (event_tx, mut event_rx) = crate::events::app_event_channel(1);
+        let filler = TerminalId::alloc();
+        event_tx
+            .try_send(AppEvent::AgentBackgroundWorkRefreshed {
+                results: vec![BackgroundWorkResult {
+                    terminal_id: filler.clone(),
+                    kind: omp("/tmp/herdr-bgwork-filler.jsonl"),
+                    work: None,
+                }],
+            })
+            .expect("the queue takes the filler");
+        let (batches, rx) = mpsc::channel();
+        let (dying_tx, dying) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            run_worker(rx, event_tx, move |_, _| {
+                let _ = dying_tx.send(());
+                panic!("counting failed")
+            });
+        });
+        batches
+            .send(vec![ProbeItem {
+                terminal_id: TerminalId::alloc(),
+                kind: omp("/tmp/herdr-bgwork-full.jsonl"),
+                force: true,
+            }])
+            .expect("worker accepts the batch");
+        dying.recv().expect("the worker starts counting");
+        // Let the dying worker find the queue full before it drains.
+        std::thread::sleep(Duration::from_millis(200));
+        match event_rx.try_recv() {
+            Ok(AppEvent::AgentBackgroundWorkRefreshed { results }) => {
+                assert_eq!(results.len(), 1);
+                assert_eq!(results[0].terminal_id, filler);
+            }
+            other => panic!("expected the filler, got {other:?}"),
+        }
+        assert!(worker.join().is_err(), "the worker died");
+        match event_rx.try_recv() {
+            Ok(AppEvent::AgentBackgroundWorkRefreshed { results }) => assert!(results.is_empty()),
+            other => panic!("expected the dead worker's empty refresh, got {other:?}"),
+        }
     }
 
     #[test]

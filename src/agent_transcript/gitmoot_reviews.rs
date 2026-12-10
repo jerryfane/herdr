@@ -729,13 +729,15 @@ impl Gitmoot {
                 asked += 1;
                 continue;
             }
-            slot.shown = Some(now);
             if full {
                 if snapshot {
                     note_review(&mut beyond, &slot.answer, slot.stale(now));
                 }
                 continue;
             }
+            // Only a card the page actually shows takes the visible runs'
+            // priority; one counted past the cap is merely wanted.
+            slot.shown = Some(now);
             kept += 1;
             if snapshot {
                 listed.push(Listed {
@@ -2484,6 +2486,26 @@ mod tests {
         let mut slot = RunSlot::new(now);
         slot.settle(Some(Answer::Missing), now);
         assert!(!shown_with(&slot, now, Some(true)).has_transcript);
+    }
+
+    #[test]
+    fn reviews_counted_past_the_cap_are_wanted_but_not_shown() {
+        let (runner, _) = fake(&[], "");
+        let gitmoot = gitmoot(runner, "count-only");
+        let candidates: Vec<Request> = (0..=MAX_REVIEWS)
+            .map(|n| request_for(&format!("run-{n:03}")))
+            .collect();
+        let now = Instant::now();
+        gitmoot.list(&candidates, |_, _| Pick::Show, true);
+        let runs = lock(&gitmoot.runs);
+        let first = runs.slots.get("run-000").expect("listed");
+        assert!(first.visible(now), "a shown card is visible");
+        let beyond = runs
+            .slots
+            .get(&format!("run-{MAX_REVIEWS:03}"))
+            .expect("counted");
+        assert!(beyond.due(now), "a counted review is still asked about");
+        assert!(!beyond.visible(now), "but it takes no visible priority");
     }
 
     #[test]

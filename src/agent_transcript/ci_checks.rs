@@ -1163,9 +1163,13 @@ impl CheckSlot {
         }
     }
 
-    /// Never evict an in-flight or never-asked slot.
-    fn evictable(&self) -> Option<Instant> {
-        (!self.fetching && self.attempted.is_some()).then_some(self.used)
+    /// Never evict an in-flight or never-asked slot, nor an unfinished one a
+    /// page or background count still wants: a count tallies every running
+    /// check it keeps, so the cache bound applies only to slots nobody
+    /// follows (or that settled for good).
+    fn evictable(&self, now: Instant) -> Option<Instant> {
+        let followed = !self.finished && now.saturating_duration_since(self.wanted) < WANTED_FOR;
+        (!self.fetching && self.attempted.is_some() && !followed).then_some(self.used)
     }
 
     /// Incorporates a newer transcript mention for an already-cached slot.
@@ -1764,7 +1768,7 @@ impl CiPoller {
                 .known_finished
                 .record(key.clone(), mention_ms, permanent);
         }
-        evict_slots(&mut state.slots, CACHED_CHECKS);
+        evict_slots(&mut state.slots, CACHED_CHECKS, settled_now);
     }
 
     fn fetch_pull_request(
@@ -2065,12 +2069,13 @@ impl CiPoller {
     }
 }
 
-/// LRU eviction of settled slots only; never drops in-flight or never-asked slots.
-fn evict_slots(map: &mut HashMap<CheckKey, CheckSlot>, bound: usize) {
+/// LRU eviction of settled slots only; never drops in-flight, never-asked or
+/// still-followed unfinished slots.
+fn evict_slots(map: &mut HashMap<CheckKey, CheckSlot>, bound: usize, now: Instant) {
     while map.len() > bound {
         let Some(oldest) = map
             .iter()
-            .filter_map(|(key, slot)| slot.evictable().map(|used| (used, key)))
+            .filter_map(|(key, slot)| slot.evictable(now).map(|used| (used, key)))
             .min_by_key(|(used, _)| *used)
             .map(|(_, key)| key.clone())
         else {
@@ -3589,6 +3594,37 @@ mod tests {
     }
 
     #[test]
+    fn every_running_check_counts_past_the_process_wide_cache_bound() {
+        let clock = FakeClock::new(1_765_000_000_000);
+        let (client, _, _, _) = MockGitHub::build(|path, _, _| {
+            if let Some(number) = path.strip_prefix("/repos/o/r/pulls/") {
+                return ok_json(
+                    "\"p\"",
+                    4900,
+                    pr_body("Open PR", "open", false, &format!("aaaa{number:0>4}")),
+                );
+            }
+            if path.starts_with("/repos/o/r/commits/aaaa") && path.contains("/check-runs") {
+                return ok_json(
+                    "\"c\"",
+                    4900,
+                    json!({"check_runs": [{"name": "ci", "status": "in_progress", "conclusion": null}]}),
+                );
+            }
+            panic!("unexpected path: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock, false));
+        let mentions = pr_mentions(CACHED_CHECKS as u64 + 1);
+        let read = || poller.select_tallied(mentions.clone(), Some(0), 1_765_000_001_000);
+        let (_, mut tally) = read();
+        for _ in 0..4 {
+            (_, tally) = read();
+        }
+        assert_eq!(tally.running, CACHED_CHECKS as u32 + 1);
+        assert_eq!(tally.unresolved, 0);
+    }
+
+    #[test]
     fn checks_a_rate_limit_leaves_unanswered_stay_unresolved() {
         let clock = FakeClock::new(1_765_000_000_000);
         let (client, _, _, _) = MockGitHub::build(|_, _, _| {
@@ -3950,7 +3986,11 @@ mod tests {
         );
         slots.insert(never_asked_key.clone(), never_asked);
 
-        evict_slots(&mut slots, CACHED_CHECKS);
+        evict_slots(
+            &mut slots,
+            CACHED_CHECKS,
+            now + Duration::from_secs(64) + WANTED_FOR,
+        );
         assert_eq!(slots.len(), CACHED_CHECKS);
         assert!(
             slots.contains_key(&inflight_key),
@@ -4612,17 +4652,21 @@ mod tests {
             let settled_slots = state
                 .slots
                 .values()
-                .filter(|s| s.evictable().is_some())
+                .filter(|s| s.evictable(now).is_some())
                 .count();
             assert!(
                 settled_slots <= CACHED_CHECKS,
                 "step {step}: settled cache grew to {settled_slots} > {CACHED_CHECKS}",
             );
             if !state.is_rate_limited(now) {
+                let unfollowed = state
+                    .slots
+                    .values()
+                    .filter(|s| s.finished || now.saturating_duration_since(s.wanted) >= WANTED_FOR)
+                    .count();
                 assert!(
-                    state.slots.len() <= CACHED_CHECKS,
-                    "step {step}: cache grew to {} > {CACHED_CHECKS} when not rate-limited",
-                    state.slots.len()
+                    unfollowed <= CACHED_CHECKS,
+                    "step {step}: unfollowed cache grew to {unfollowed} > {CACHED_CHECKS} when not rate-limited",
                 );
             }
             for card in &cards {
