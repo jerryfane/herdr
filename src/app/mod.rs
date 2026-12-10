@@ -18,6 +18,8 @@ pub(crate) use api::test_support::exiting_test_command;
 pub(crate) use api::{gram_push_notification, registered_device};
 mod api_helpers;
 pub(crate) use api_helpers::{api_text_aborts_turn, limit_snapshot_lines};
+#[cfg(test)]
+mod background_work_tests;
 // Claude config-home layout, shared with the CLI so `herdr accounts prepare` writes the
 // same file the readiness gate reads — including the default-config-home sibling rule
 // (issue #94), which must not be re-derived anywhere.

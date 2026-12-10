@@ -13,6 +13,8 @@ use crate::api::schema::{
     TranscriptStepStatus, TranscriptSubagentStatus, TranscriptTaskStatus, TranscriptTurnStatus,
 };
 
+mod background_work;
+
 const T0_MS: u64 = 1_792_749_600_000; // 2026-10-23T10:00:00Z
 
 /// A synthetic omp session file, appended to the way omp appends: one JSON
