@@ -1987,6 +1987,7 @@ impl CiPoller {
                         }
                         404 => {
                             slot.finished = true;
+                            slot.fetched_ms = Some(now_unix_ms);
                             slot.consecutive_errors = 0;
                             return;
                         }
@@ -2231,6 +2232,7 @@ impl CiPoller {
                     }
                     404 => {
                         slot.finished = true;
+                        slot.fetched_ms = Some(now_unix_ms);
                         slot.consecutive_errors = 0;
                         return;
                     }
@@ -5576,6 +5578,72 @@ mod tests {
         assert_eq!(warm[0].status, TranscriptCiCheckStatus::Passed);
         assert!(warm[0].fetched_ms.is_some());
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn terminal_404_stamps_fetched_ms_distinct_from_cold_unfetched_slot() {
+        let clock = FakeClock::new(1_765_000_000_000);
+        let (client, calls, _, _) = MockGitHub::build(|path, _, _| {
+            if path == "/repos/private/repo/pulls/404"
+                || path == "/repos/private/repo/actions/runs/4040"
+            {
+                return Ok(HttpResponse {
+                    status: 404,
+                    etag: None,
+                    rate_limit_remaining: Some(4900),
+                    rate_limit_reset_secs: Some(2_000_000_000),
+                    retry_after_secs: None,
+                    body: b"{\"message\":\"Not Found\"}".to_vec(),
+                });
+            }
+            panic!("unexpected path: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        let mentions = vec![
+            Mention {
+                key: CheckKey::PullRequest {
+                    repo: "private/repo".into(),
+                    number: 404,
+                },
+                head_sha: None,
+                updated_ms: 1_765_000_000_000,
+                position: 1,
+            },
+            Mention {
+                key: CheckKey::WorkflowRun {
+                    repo: "private/repo".into(),
+                    run_id: 4040,
+                },
+                head_sha: None,
+                updated_ms: 1_765_000_001_000,
+                position: 2,
+            },
+        ];
+
+        let cards = poller.select_and_build(mentions.clone(), Some(0), 1_765_000_001_000);
+        assert_eq!(cards.len(), 2);
+        for card in &cards {
+            assert_eq!(card.status, TranscriptCiCheckStatus::Unknown);
+            assert!(
+                !card.rate_limited,
+                "404 card must not claim rate_limited: {card:?}"
+            );
+            assert_eq!(
+                card.fetched_ms,
+                Some(1_765_000_000_000),
+                "settled terminal 404 must stamp fetched_ms so clients distinguish it from an unfetched cold slot: {card:?}"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Negative-cache TTL: subsequent polls never re-query GitHub for terminal 404.
+        clock.advance(Duration::from_secs(600));
+        let later = poller.select_and_build(mentions, Some(0), 1_765_000_001_000);
+        assert_eq!(later.len(), 2);
+        assert!(later
+            .iter()
+            .all(|c| c.fetched_ms == Some(1_765_000_000_000)));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
