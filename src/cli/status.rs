@@ -470,6 +470,7 @@ mod tests {
                 agent_transcript_ci: false,
                 agent_background_work: false,
                 gram_reply: false,
+                agent_prompt_expected_occupant: false,
             }),
         }
     }

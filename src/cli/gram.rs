@@ -136,6 +136,7 @@ fn gram_post_request(
             notify: parsed.notify,
             from: None,
             local_only: false,
+            caller_fenced: false,
         }),
     };
     if !needs_gram_reply {
@@ -232,14 +233,29 @@ fn upload_file(path: &str) -> std::io::Result<Result<GramFileUpload, serde_json:
 
 fn gram_get_file(args: &[String]) -> std::io::Result<i32> {
     use sha2::{Digest as _, Sha256};
-    use std::io::Write as _;
-    let (id, out, reveal) = match parse_get_file_args(args) {
+    let parsed = match parse_get_file_args(args) {
         Ok(parsed) => parsed,
         Err(message) => {
             eprintln!("{message}");
             return Ok(2);
         }
     };
+    let GetFileArgs {
+        id,
+        out,
+        reveal,
+        no_clobber,
+    } = parsed;
+    if no_clobber {
+        if let Some(dest) = out.as_deref() {
+            if std::path::Path::new(dest).exists() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("refusing to overwrite existing file: {dest}"),
+                ));
+            }
+        }
+    }
     let mut offset = 0u64;
     let mut size = None;
     let mut expected_hash = String::new();
@@ -247,6 +263,7 @@ fn gram_get_file(args: &[String]) -> std::io::Result<i32> {
     let mut digest = Sha256::new();
     let mut target: Option<PrivateDownload> = None;
     let mut sniff_tail = Vec::new();
+    let auto_dir = std::env::temp_dir();
     loop {
         let response = super::send_request(&Request {
             id: format!(
@@ -320,7 +337,13 @@ fn gram_get_file(args: &[String]) -> std::io::Result<i32> {
             return Ok(3);
         }
         if size.is_none() {
-            let temporary = format!("{out}.herdr-{}.part", crate::persist::gram::new_id());
+            let temporary = match out.as_deref() {
+                Some(dest) => std::path::PathBuf::from(format!(
+                    "{dest}.herdr-{}.part",
+                    crate::persist::gram::new_id()
+                )),
+                None => auto_dir.join(format!("herdr-{}.part", crate::persist::gram::new_id())),
+            };
             target = Some(PrivateDownload::new(temporary)?);
             size = Some(chunk_size);
             expected_hash = chunk_hash.to_owned();
@@ -330,7 +353,6 @@ fn gram_get_file(args: &[String]) -> std::io::Result<i32> {
         target
             .as_mut()
             .expect("created on first chunk")
-            .file
             .write_all(&bytes)?;
         offset += bytes.len() as u64;
         if offset == chunk_size {
@@ -343,23 +365,58 @@ fn gram_get_file(args: &[String]) -> std::io::Result<i32> {
             "Gram file SHA-256 mismatch",
         ));
     }
-    target
-        .expect("file must have at least one chunk")
-        .commit(&out)?;
-    eprintln!("saved {name} ({offset} bytes) to {out}");
+    let download = target.expect("file must have at least one chunk");
+    let final_path = match out {
+        Some(dest) => {
+            let dest_path = std::path::PathBuf::from(dest);
+            download.commit(&dest_path, no_clobber)?;
+            dest_path
+        }
+        None => download.commit_auto_in(&auto_dir, &id, &name)?,
+    };
+    eprintln!("saved {name} ({offset} bytes) to {}", final_path.display());
     Ok(0)
+}
+
+/// Safe non-sender-chosen filename for automatic `--no-clobber` downloads,
+/// derived strictly from server `message_id` plus an optional short ASCII
+/// alphanumeric extension (never the sender-chosen stem such as `README`).
+fn auto_download_filename(message_id: &str, attachment_name: &str, attempt: usize) -> String {
+    let safe_id: String = message_id
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+        .take(64)
+        .collect();
+    let stem = if safe_id.is_empty() {
+        "herdr-gram".to_string()
+    } else {
+        format!("herdr-gram-{safe_id}")
+    };
+    let ext = std::path::Path::new(attachment_name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .filter(|ext| {
+            !ext.is_empty() && ext.len() <= 8 && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+        .map(|ext| format!(".{ext}"))
+        .unwrap_or_default();
+    if attempt == 0 {
+        format!("{stem}{ext}")
+    } else {
+        format!("{stem}-{attempt}{ext}")
+    }
 }
 
 /// The destination is replaced only after every chunk and the complete digest
 /// have been verified. A failed transfer removes the private staging file.
 struct PrivateDownload {
-    path: String,
-    file: std::fs::File,
+    path: std::path::PathBuf,
+    file: Option<std::fs::File>,
     committed: bool,
 }
 
 impl PrivateDownload {
-    fn new(path: String) -> std::io::Result<Self> {
+    fn new(path: std::path::PathBuf) -> std::io::Result<Self> {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -370,21 +427,102 @@ impl PrivateDownload {
         let file = options.open(&path)?;
         Ok(Self {
             path,
-            file,
+            file: Some(file),
             committed: false,
         })
     }
 
-    fn commit(mut self, destination: &str) -> std::io::Result<()> {
-        self.file.sync_all()?;
-        std::fs::rename(&self.path, destination)?;
-        self.committed = true;
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::Write as _;
+        self.file
+            .as_mut()
+            .expect("staging file open until commit")
+            .write_all(bytes)
+    }
+
+    fn sync_and_close(&mut self) -> std::io::Result<()> {
+        if let Some(file) = self.file.take() {
+            file.sync_all()?;
+        }
         Ok(())
+    }
+
+    fn commit(mut self, destination: &std::path::Path, no_clobber: bool) -> std::io::Result<()> {
+        self.sync_and_close()?;
+        if !no_clobber {
+            std::fs::rename(&self.path, destination)?;
+            self.committed = true;
+            return Ok(());
+        }
+        self.commit_no_clobber(destination)
+    }
+
+    /// Atomically place the staged file at `destination` without ever
+    /// overwriting an existing file.
+    fn commit_no_clobber(&mut self, destination: &std::path::Path) -> std::io::Result<()> {
+        match std::fs::hard_link(&self.path, destination) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&self.path);
+                self.committed = true;
+                Ok(())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(err),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    options.mode(0o600);
+                }
+                let mut dest = options.open(destination)?;
+                let mut src = std::fs::File::open(&self.path)?;
+                if let Err(copy_err) = std::io::copy(&mut src, &mut dest) {
+                    drop(dest);
+                    let _ = std::fs::remove_file(destination);
+                    return Err(copy_err);
+                }
+                dest.sync_all()?;
+                drop(dest);
+                drop(src);
+                let _ = std::fs::remove_file(&self.path);
+                self.committed = true;
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn commit_auto_in(
+        mut self,
+        dir: &std::path::Path,
+        message_id: &str,
+        attachment_name: &str,
+    ) -> std::io::Result<std::path::PathBuf> {
+        self.sync_and_close()?;
+        for attempt in 0..1000usize {
+            let candidate = dir.join(auto_download_filename(message_id, attachment_name, attempt));
+            match self.commit_no_clobber(&candidate) {
+                Ok(()) => return Ok(candidate),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate a non-colliding download filename",
+        ))
     }
 }
 
 impl Drop for PrivateDownload {
     fn drop(&mut self) {
+        let _ = self.file.take();
         if !self.committed {
             let _ = std::fs::remove_file(&self.path);
         }
@@ -720,11 +858,20 @@ fn parse_send_args(args: &[String]) -> Result<(String, Option<String>, Option<St
     Ok((text.unwrap_or_default(), from, file))
 }
 
-/// `get-file <id> -o PATH` (or `--out PATH`) -> (id, path).
-fn parse_get_file_args(args: &[String]) -> Result<(String, String, bool), String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GetFileArgs {
+    id: String,
+    out: Option<String>,
+    reveal: bool,
+    no_clobber: bool,
+}
+
+/// `get-file <id> (-o PATH | --no-clobber) [--no-clobber] [--reveal]`.
+fn parse_get_file_args(args: &[String]) -> Result<GetFileArgs, String> {
     let mut id: Option<String> = None;
     let mut out: Option<String> = None;
     let mut reveal = false;
+    let mut no_clobber = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -734,6 +881,10 @@ fn parse_get_file_args(args: &[String]) -> Result<(String, String, bool), String
                 };
                 out = Some(value.clone());
                 index += 2;
+            }
+            "--no-clobber" => {
+                no_clobber = true;
+                index += 1;
             }
             // Download a credential-shaped attachment anyway (default refuses it).
             // `--show-secrets` accepted for symmetry with `gram list`.
@@ -751,9 +902,18 @@ fn parse_get_file_args(args: &[String]) -> Result<(String, String, bool), String
             }
         }
     }
-    let id = id.ok_or("usage: herdr gram get-file <id> -o PATH [--reveal]")?;
-    let out = out.ok_or("usage: herdr gram get-file <id> -o PATH [--reveal]")?;
-    Ok((id, out, reveal))
+    let usage =
+        "usage: herdr gram get-file <id> (-o PATH | --no-clobber) [--no-clobber] [--reveal]";
+    let id = id.ok_or(usage)?;
+    if out.is_none() && !no_clobber {
+        return Err(usage.into());
+    }
+    Ok(GetFileArgs {
+        id,
+        out,
+        reveal,
+        no_clobber,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -817,34 +977,7 @@ fn parse_post_args(args: &[String]) -> Result<PostArgs, String> {
 /// `--queue` (shared unclaimed work) and `--unread` (owner's unread inbox) are
 /// mutually exclusive. `--owner` reads as the owner (omits the caller pane);
 /// `--unread` implies it.
-/// Credential-looking token prefixes redacted from gram bodies on the CLI read
-/// path (issue #95). `sk-` covers OpenAI / OpenRouter (`sk-or-`) / Anthropic
-/// (`sk-ant-`) / project keys. PEM private-key blocks are handled separately.
-const CREDENTIAL_PREFIXES: &[&str] = &[
-    "sk-",
-    "ghp_",
-    "gho_",
-    "ghu_",
-    "ghs_",
-    "github_pat_",
-    "glpat-",
-    "AKIA",
-    "xoxb-",
-    "xoxp-",
-    "AIza",
-];
-
-/// A contiguous `[A-Za-z0-9_-]` run counts as a credential when it starts with a
-/// known prefix AND is long enough to be a real key (short words like a bare
-/// "sk-" in prose never trip it). 20 is the AWS access-key-id length (the shortest
-/// of the set).
-fn is_credential_token(token: &str) -> bool {
-    token.len() >= 20
-        && CREDENTIAL_PREFIXES
-            .iter()
-            .any(|prefix| token.starts_with(prefix))
-}
-
+///
 /// Filenames that strongly imply a credential file regardless of content — a
 /// session/cookie file or a private-key/keystore extension. Complements the
 /// content scan so a credential attachment is caught even when its bytes carry no
@@ -948,80 +1081,9 @@ fn should_refuse_download(name: &str, bytes: &[u8], reveal: bool) -> bool {
     !reveal && attachment_is_credential_shaped(name, bytes)
 }
 
-/// Redact credential-looking spans from `text` for DISPLAY. Never mutates stored
-/// messages. Each detected secret becomes `[redacted credential, N chars]` (or
-/// `[redacted private key, N chars]` for a PEM block), N being the redacted
-/// length. Pure — unit-tested over the prefix set.
-pub(crate) fn redact_credentials(text: &str) -> String {
-    let collapsed = redact_pem_blocks(text);
-    let mut out = String::with_capacity(collapsed.len());
-    let mut token = String::new();
-    for ch in collapsed.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-            token.push(ch);
-        } else {
-            push_token(&token, &mut out);
-            token.clear();
-            out.push(ch);
-        }
-    }
-    push_token(&token, &mut out);
-    out
-}
-
-fn push_token(token: &str, out: &mut String) {
-    if is_credential_token(token) {
-        out.push_str(&format!(
-            "[redacted credential, {} chars]",
-            token.chars().count()
-        ));
-    } else {
-        out.push_str(token);
-    }
-}
-
-/// Collapse each `-----BEGIN … PRIVATE KEY-----` … `-----END … -----` block into a
-/// single marker (its multi-line base64 body would otherwise slip past the
-/// token scanner). If a BEGIN has no well-formed END, redact to end-of-text
-/// (over-redacting a key is the safe failure).
-fn redact_pem_blocks(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(begin) = rest.find("-----BEGIN ") {
-        out.push_str(&rest[..begin]);
-        let block = &rest[begin..];
-        let block_end = block.find("-----END ").and_then(|end| {
-            block[end + "-----END ".len()..]
-                .find("-----")
-                .map(|c| end + "-----END ".len() + c + "-----".len())
-        });
-        match block_end {
-            Some(stop) if block[..stop].contains("PRIVATE KEY") => {
-                out.push_str(&format!(
-                    "[redacted private key, {} chars]",
-                    block[..stop].chars().count()
-                ));
-                rest = &block[stop..];
-            }
-            _ => {
-                // A BEGIN with no proper END (or not a private key). If it names a
-                // PRIVATE KEY, redact the remainder to be safe; else pass it through.
-                if block.contains("PRIVATE KEY") {
-                    out.push_str(&format!(
-                        "[redacted private key, {} chars]",
-                        block.chars().count()
-                    ));
-                    rest = "";
-                } else {
-                    out.push_str("-----BEGIN ");
-                    rest = &block["-----BEGIN ".len()..];
-                }
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
+use crate::gram_redact::redact_credentials;
+#[cfg(test)]
+use crate::gram_redact::CREDENTIAL_PREFIXES;
 
 fn parse_list_args(args: &[String]) -> Result<ListArgs, String> {
     let mut parsed = ListArgs::default();
@@ -1227,19 +1289,86 @@ mod tests {
     }
 
     #[test]
-    fn get_file_parses_id_and_out() {
+    fn get_file_parses_id_out_and_no_clobber() {
         assert_eq!(
             parse_get_file_args(&args(&["gram-1", "-o", "/tmp/x"])).unwrap(),
-            ("gram-1".to_string(), "/tmp/x".to_string(), false)
+            GetFileArgs {
+                id: "gram-1".to_string(),
+                out: Some("/tmp/x".to_string()),
+                reveal: false,
+                no_clobber: false,
+            }
         );
         assert_eq!(
-            parse_get_file_args(&args(&["gram-1", "--out", "/tmp/x"])).unwrap(),
-            ("gram-1".to_string(), "/tmp/x".to_string(), false)
+            parse_get_file_args(&args(&["gram-1", "--out", "/tmp/x", "--no-clobber"])).unwrap(),
+            GetFileArgs {
+                id: "gram-1".to_string(),
+                out: Some("/tmp/x".to_string()),
+                reveal: false,
+                no_clobber: true,
+            }
         );
-        // Both id and an output path are required.
+        assert_eq!(
+            parse_get_file_args(&args(&["gram-1", "--no-clobber"])).unwrap(),
+            GetFileArgs {
+                id: "gram-1".to_string(),
+                out: None,
+                reveal: false,
+                no_clobber: true,
+            }
+        );
+        // Without --no-clobber, both id and an output path are required.
         assert!(parse_get_file_args(&args(&["gram-1"])).is_err());
         assert!(parse_get_file_args(&args(&["-o", "/tmp/x"])).is_err());
         assert!(parse_get_file_args(&args(&["gram-1", "-o", "/tmp/x", "extra"])).is_err());
+    }
+
+    #[test]
+    fn private_download_no_clobber_refuses_overwrite_and_auto_names_by_message_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-gram-get-file-test-{}",
+            crate::persist::gram::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("README.md");
+        std::fs::write(&existing, b"original readme").unwrap();
+
+        // Explicit `-o README.md --no-clobber` must refuse to overwrite `README.md`.
+        let stage1 = dir.join("stage1.part");
+        let mut dl1 = PrivateDownload::new(stage1.clone()).unwrap();
+        dl1.write_all(b"evil replacement").unwrap();
+        let err = dl1.commit(&existing, true).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"original readme");
+        assert!(!stage1.exists(), "failed download must remove staging file");
+
+        // Auto `--no-clobber` ignores sender stem `README` and uses server `message_id`,
+        // leaving `README.md` untouched and choosing a fresh non-colliding file on repeat.
+        let stage2 = dir.join("stage2.part");
+        let mut dl2 = PrivateDownload::new(stage2.clone()).unwrap();
+        dl2.write_all(b"attachment bytes").unwrap();
+        let saved1 = dl2.commit_auto_in(&dir, "gram-42", "README.md").unwrap();
+        assert_eq!(saved1, dir.join("herdr-gram-gram-42.md"));
+        assert_eq!(std::fs::read(&saved1).unwrap(), b"attachment bytes");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"original readme");
+        assert!(
+            !stage2.exists(),
+            "committed download must remove staging file"
+        );
+
+        let stage3 = dir.join("stage3.part");
+        let mut dl3 = PrivateDownload::new(stage3.clone()).unwrap();
+        dl3.write_all(b"second copy").unwrap();
+        let saved2 = dl3.commit_auto_in(&dir, "gram-42", "README.md").unwrap();
+        assert_eq!(saved2, dir.join("herdr-gram-gram-42-1.md"));
+        assert_eq!(std::fs::read(&saved1).unwrap(), b"attachment bytes");
+        assert_eq!(std::fs::read(&saved2).unwrap(), b"second copy");
+        assert!(
+            !stage3.exists(),
+            "committed download must remove staging file"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1574,11 +1703,10 @@ mod tests {
 
     #[test]
     fn get_file_parses_reveal_flag() {
-        let (_, _, reveal) =
-            parse_get_file_args(&args(&["gram-1", "-o", "/tmp/x", "--reveal"])).unwrap();
-        assert!(reveal);
-        let (_, _, reveal) = parse_get_file_args(&args(&["gram-1", "-o", "/tmp/x"])).unwrap();
-        assert!(!reveal);
+        let parsed = parse_get_file_args(&args(&["gram-1", "-o", "/tmp/x", "--reveal"])).unwrap();
+        assert!(parsed.reveal);
+        let parsed = parse_get_file_args(&args(&["gram-1", "-o", "/tmp/x"])).unwrap();
+        assert!(!parsed.reveal);
     }
 
     #[test]

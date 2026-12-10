@@ -52,14 +52,62 @@ pub(crate) fn forward_local(request: &Request) -> Option<String> {
             .to_string()
         });
     }
-    Some(send_to_relay(&path, request))
+    let response = send_to_relay(&path, request);
+    Some(strip_reply_hints_from_relay_response(method, response))
+}
+
+/// Defense-in-depth: the restricted Gram relay never permits owner `gram.post`
+/// replies, so owner reply hints (`reply_target`) must never escape through it
+/// (even if talking to an older coordinator).
+fn strip_reply_hints_from_relay_response(method: &Method, response: String) -> String {
+    if !matches!(
+        method,
+        Method::GramList(_) | Method::GramSend(_) | Method::GramPost(_)
+    ) {
+        return response;
+    }
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&response) else {
+        return response;
+    };
+    let mut changed = false;
+    if let Some(result) = value.get_mut("result") {
+        if let Some(messages) = result
+            .get_mut("messages")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for msg in messages {
+                if let Some(obj) = msg.as_object_mut() {
+                    if obj.remove("reply_target").is_some() {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if let Some(msg) = result
+            .get_mut("message")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            if msg.remove("reply_target").is_some() {
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        value.to_string()
+    } else {
+        response
+    }
 }
 
 /// Send one Gram call to the coordinator, whatever method, for callers inside
 /// this daemon (the guest gate). `None` when this daemon keeps its own Gram.
 pub(crate) fn forward_relay(request: &Request) -> Option<String> {
     let path = crate::api::gram_relay::policy().remote_socket()?;
-    Some(send_to_relay(&path, request))
+    let response = send_to_relay(&path, request);
+    Some(strip_reply_hints_from_relay_response(
+        &request.method,
+        response,
+    ))
 }
 
 fn send_to_relay(path: &std::path::Path, request: &Request) -> String {
@@ -540,5 +588,51 @@ mod tests {
         let error = await_forward_ready(ChildGuard::new(child), Duration::from_secs(5), || false)
             .unwrap_err();
         assert!(error.to_string().contains("reverse bind failed"), "{error}");
+    }
+
+    #[test]
+    fn strip_reply_hints_removes_reply_target_from_relay_responses() {
+        let list_method = Method::GramList(Default::default());
+        let list_raw = serde_json::json!({
+            "id": "1",
+            "result": {
+                "type": "gram_list",
+                "messages": [
+                    {"id": "g1", "reply_target": "studio/alpha", "text": "hi"},
+                    {"id": "g2", "text": "plain"}
+                ]
+            }
+        })
+        .to_string();
+        let stripped_list: serde_json::Value = serde_json::from_str(
+            &strip_reply_hints_from_relay_response(&list_method, list_raw),
+        )
+        .unwrap();
+        assert!(stripped_list["result"]["messages"][0]
+            .get("reply_target")
+            .is_none());
+        assert_eq!(stripped_list["result"]["messages"][0]["id"], "g1");
+
+        let send_method = Method::GramSend(crate::api::schema::GramSendParams {
+            text: "hi".into(),
+            caller_pane_id: None,
+            from: None,
+            file: None,
+        });
+        let send_raw = serde_json::json!({
+            "id": "2",
+            "result": {
+                "type": "gram_sent",
+                "message": {"id": "g3", "reply_target": "studio/alpha", "text": "hi"}
+            }
+        })
+        .to_string();
+        let stripped_send: serde_json::Value = serde_json::from_str(
+            &strip_reply_hints_from_relay_response(&send_method, send_raw),
+        )
+        .unwrap();
+        assert!(stripped_send["result"]["message"]
+            .get("reply_target")
+            .is_none());
     }
 }

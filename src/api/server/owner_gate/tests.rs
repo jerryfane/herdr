@@ -1295,6 +1295,7 @@ fn owner_browser_gram_post_blocks_relayed_reply_and_disables_gitmoot_for_local_r
             agent: Some("claude".into()),
             session: None,
         }),
+        recipient_identity: None,
         reply_to: None,
         reply_preview: None,
         notification: None,
@@ -1396,9 +1397,10 @@ fn owner_browser_gram_post_blocks_relayed_reply_and_disables_gitmoot_for_local_r
         !jobs[0].allow_gitmoot,
         "owner browser reply must never invoke gitmoot"
     );
-    assert!(!jobs[0].target.is_remote);
-    assert_eq!(
-        jobs[0].target.prompt_target.as_deref(),
-        Some(harness.pane_ids[0].as_str())
-    );
+    match &jobs[0].target.route {
+        crate::app::NotifyRoute::Local { pane_id, .. } => {
+            assert_eq!(pane_id.as_deref(), Some(harness.pane_ids[0].as_str()));
+        }
+        other => panic!("expected Local route, got {other:?}"),
+    }
 }

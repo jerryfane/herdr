@@ -2163,6 +2163,17 @@
         },
         "AgentPromptParams": {
           "properties": {
+            "expected_occupant": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/OccupantIdentity"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional occupant pin enforced atomically at delivery time against\nthe target pane's live terminal id, agent kind, and harness session.\nRejects mismatches before writing to the PTY. Enforced when\n`capabilities.agent_prompt_expected_occupant` is true."
+            },
             "input_source": {
               "anyOf": [
                 {
@@ -2323,6 +2334,36 @@
             "keys"
           ],
           "type": "object"
+        },
+        "AgentSessionInfo": {
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/schemas/request/$defs/AgentSessionRefKind"
+            },
+            "source": {
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "agent",
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        "AgentSessionRefKind": {
+          "enum": [
+            "id",
+            "path"
+          ],
+          "type": "string"
         },
         "AgentSessionTransferHarness": {
           "enum": [
@@ -4474,6 +4515,32 @@
           "required": [
             "device_token"
           ],
+          "type": "object"
+        },
+        "OccupantIdentity": {
+          "description": "Runtime identity of the agent occupying a pane: its terminal's public id,\nthe agent kind running there at the time (for example `claude`), and the\nharness session observed then.\n\nShared across Gram persistence (`GramSender` / `recipient_identity`),\nreply/visibility checks, and `agent.prompt`'s `expected_occupant` delivery\npin so renaming an agent preserves identity while replacing the terminal,\nagent harness, or harness session fails closed everywhere.",
+          "properties": {
+            "agent": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "session": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/AgentSessionInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "terminal_id": {
+              "default": "",
+              "type": "string"
+            }
+          },
           "type": "object"
         },
         "OutputMatch": {
@@ -16017,6 +16084,7 @@
             "agent_offline",
             "no_target",
             "failed",
+            "uncertain",
             "unknown"
           ],
           "type": "string"
@@ -21830,6 +21898,11 @@
             "agent_groups": {
               "default": false,
               "description": "Supports `agent.groups.get`/`agent.groups.set` (owner folders and stars).",
+              "type": "boolean"
+            },
+            "agent_prompt_expected_occupant": {
+              "default": false,
+              "description": "`agent.prompt` enforces `expected_occupant` atomically at delivery time\nagainst the pane's live terminal id, agent kind, and harness session,\nrejecting mismatches before writing to the PTY. Coordinators must check\nthis before dispatching a pinned federated reply so older peers never\nignore `expected_occupant` and prompt a replacement occupant.",
               "type": "boolean"
             },
             "agent_session_transfer": {

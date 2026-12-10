@@ -1404,7 +1404,7 @@ mod tests {
             crate::api::schema::AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
-                expected_sender: None,
+                expected_occupant: None,
                 target: "reviewer".into(),
                 text: text.into(),
                 wait: Some(crate::api::schema::AgentPromptWaitOptions {
@@ -1881,7 +1881,7 @@ mod tests {
                 crate::api::schema::AgentPromptParams {
                     input_source: None,
                     guest_prompt: None,
-                    expected_sender: None,
+                    expected_occupant: None,
                     target: "reviewer".into(),
                     text: "follow-up prompt".into(),
                     wait: Some(crate::api::schema::AgentPromptWaitOptions {
@@ -1945,7 +1945,7 @@ mod tests {
             crate::api::schema::AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
-                expected_sender: None,
+                expected_occupant: None,
                 target: "reviewer".into(),
                 text: "slow ack".into(),
                 wait: Some(crate::api::schema::AgentPromptWaitOptions {
@@ -2025,7 +2025,7 @@ mod tests {
             crate::api::schema::AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
-                expected_sender: None,
+                expected_occupant: None,
                 target: "reviewer".into(),
                 text: "follow-up prompt".into(),
                 wait: Some(crate::api::schema::AgentPromptWaitOptions {
@@ -2117,7 +2117,7 @@ mod tests {
             crate::api::schema::AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
-                expected_sender: None,
+                expected_occupant: None,
                 target: "reviewer".into(),
                 text: "slow probe".into(),
                 wait: Some(crate::api::schema::AgentPromptWaitOptions {
@@ -2368,6 +2368,7 @@ mod tests {
             crate::api::schema::AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                expected_occupant: None,
                 target: "reviewer".into(),
                 text: "run tests".into(),
                 wait: Some(crate::api::schema::AgentPromptWaitOptions {
@@ -2519,6 +2520,7 @@ mod tests {
             crate::api::schema::AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                expected_occupant: None,
                 target: "reviewer".into(),
                 text: "run tests".into(),
                 wait: Some(crate::api::schema::AgentPromptWaitOptions {
@@ -2615,6 +2617,7 @@ mod tests {
                 crate::api::schema::AgentPromptParams {
                     input_source: None,
                     guest_prompt: None,
+                    expected_occupant: None,
                     target: "reviewer".into(),
                     text: "run tests".into(),
                     wait: Some(crate::api::schema::AgentPromptWaitOptions {
@@ -2689,6 +2692,7 @@ mod tests {
                 crate::api::schema::AgentPromptParams {
                     input_source: None,
                     guest_prompt: None,
+                    expected_occupant: None,
                     target: "reviewer".into(),
                     text: "run tests".into(),
                     wait: Some(crate::api::schema::AgentPromptWaitOptions {

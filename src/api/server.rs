@@ -197,6 +197,39 @@ const INTERNAL_AGENT_PROMPT_POLL_INTERVAL: Duration = Duration::from_millis(100)
 const INTERNAL_AGENT_PROMPT_SHUTDOWN_MESSAGE: &str =
     "server shutting down before prompt confirmation; delivery uncertain";
 
+/// Validate and rewrite `expected_occupant` before forwarding an `agent.prompt`
+/// to federation peer `alias`. Fails closed if the peer does not advertise
+/// `agent_prompt_expected_occupant` or if `terminal_id` names a different peer.
+fn prepare_federated_expected_occupant(
+    alias: &str,
+    peer_route: &PeerRoute,
+    expected: &crate::api::schema::OccupantIdentity,
+) -> Result<crate::api::schema::OccupantIdentity, (&'static str, String)> {
+    if !peer_route.agent_prompt_expected_occupant() {
+        return Err((
+            "precondition_unsupported",
+            format!(
+                "machine {alias} has not advertised agent_prompt_expected_occupant, so it cannot verify occupant identity at delivery; nothing was sent; update Herdr there"
+            ),
+        ));
+    }
+    expected
+        .strip_peer_prefix(alias)
+        .map_err(|msg| ("agent_not_found", msg.to_string()))
+}
+
+/// Typed `agent.prompt` destination passed to [`dispatch_internal_agent_prompt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PromptDestination<'a> {
+    Local {
+        target: &'a str,
+    },
+    Federated {
+        peer_alias: &'a str,
+        remote_target: &'a str,
+    },
+}
+
 /// Dispatch an internal owner-origin `agent.prompt` (used by Gram reply/direct
 /// notifications) to either a local pane or a federated peer, returning the raw
 /// JSON response line.
@@ -208,41 +241,78 @@ pub(crate) fn dispatch_internal_agent_prompt(
     api_tx: &ApiRequestSender,
     federation_manager: Option<&FederationPeerManager>,
     running: &Arc<AtomicBool>,
-    target: &str,
+    destination: PromptDestination<'_>,
     text: &str,
-    expected_sender: Option<crate::persist::gram::GramSender>,
+    expected_occupant: Option<crate::api::schema::OccupantIdentity>,
 ) -> String {
     let request_id = format!("gram-notify:{}", crate::persist::gram::new_id());
-    let remote = target.split_once('/');
-    let prompt_target = remote.map_or(target, |(_, remote_target)| remote_target);
-    let request = Request {
-        id: request_id.clone(),
-        method: Method::AgentPrompt(crate::api::schema::AgentPromptParams {
-            target: prompt_target.to_string(),
-            text: text.to_string(),
-            wait: None,
-            input_source: Some(crate::api::schema::InputSource::App),
-            guest_prompt: None,
-            expected_sender: if remote.is_some() {
-                None
-            } else {
-                expected_sender
-            },
-        }),
-    };
-    if let Some((alias, _)) = remote {
-        let peers = federation_manager.map(|manager| manager.registry_snapshot());
-        let Some(route) = peers.as_ref().and_then(|map| map.get(alias)).cloned() else {
-            return error_response_json(
-                request_id,
-                "peer_unreachable",
-                format!("federation peer '{alias}' is not connected"),
-            );
-        };
-        let stamp = route.stamp();
-        return proxy_federated_response(&route, &stamp, &request, running);
+    if !running.load(Ordering::Acquire) {
+        return error_response_json(
+            request_id,
+            "server_unavailable",
+            "server is shutting down; notification not sent".into(),
+        );
     }
-    dispatch_internal_local_request(request, api_tx, running)
+    match destination {
+        PromptDestination::Federated {
+            peer_alias,
+            remote_target,
+        } => {
+            let peers = federation_manager.map(|manager| manager.registry_snapshot());
+            let Some(route) = peers.as_ref().and_then(|map| map.get(peer_alias)).cloned() else {
+                return error_response_json(
+                    request_id,
+                    "peer_unreachable",
+                    format!("federation peer '{peer_alias}' is not connected"),
+                );
+            };
+            if !route.identity_validated() {
+                return error_response_json(
+                    request_id,
+                    "federation_identity_unverified",
+                    format!("federation peer '{peer_alias}' identity is not verified"),
+                );
+            }
+            let wire_expected = match expected_occupant.as_ref() {
+                Some(expected) => {
+                    match prepare_federated_expected_occupant(peer_alias, &route, expected) {
+                        Ok(normalized) => Some(normalized),
+                        Err((code, message)) => {
+                            return error_response_json(request_id, code, message);
+                        }
+                    }
+                }
+                None => None,
+            };
+            let request = Request {
+                id: request_id,
+                method: Method::AgentPrompt(crate::api::schema::AgentPromptParams {
+                    target: remote_target.to_string(),
+                    text: text.to_string(),
+                    wait: None,
+                    input_source: Some(crate::api::schema::InputSource::App),
+                    guest_prompt: None,
+                    expected_occupant: wire_expected,
+                }),
+            };
+            let stamp = route.stamp();
+            proxy_federated_response(&route, &stamp, &request, running)
+        }
+        PromptDestination::Local { target } => {
+            let request = Request {
+                id: request_id,
+                method: Method::AgentPrompt(crate::api::schema::AgentPromptParams {
+                    target: target.to_string(),
+                    text: text.to_string(),
+                    wait: None,
+                    input_source: Some(crate::api::schema::InputSource::App),
+                    guest_prompt: None,
+                    expected_occupant,
+                }),
+            };
+            dispatch_internal_local_request(request, api_tx, running)
+        }
+    }
 }
 
 fn dispatch_internal_local_request(
@@ -251,6 +321,13 @@ fn dispatch_internal_local_request(
     running: &Arc<AtomicBool>,
 ) -> String {
     let request_id = request.id.clone();
+    if !running.load(Ordering::Acquire) {
+        return error_response_json(
+            request_id,
+            "server_unavailable",
+            "server is shutting down; notification not sent".into(),
+        );
+    }
     let (respond_to, response_rx) = std::sync::mpsc::channel();
     if let Err(err) = api_tx.send(ApiRequestMessage {
         request,
@@ -269,8 +346,9 @@ fn dispatch_internal_local_request(
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 return error_response_json(
                     request_id,
-                    "server_unavailable",
-                    "request handling failed: app response channel closed".into(),
+                    "delivery_unknown",
+                    "app response channel closed before prompt confirmation; delivery uncertain"
+                        .into(),
                 );
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -280,7 +358,7 @@ fn dispatch_internal_local_request(
                     }
                     return error_response_json(
                         request_id,
-                        "server_unavailable",
+                        "delivery_unknown",
                         INTERNAL_AGENT_PROMPT_SHUTDOWN_MESSAGE.into(),
                     );
                 }
@@ -402,6 +480,7 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         // Counted off the main thread from omp and agy sessions.
         agent_background_work: true,
         gram_reply: true,
+        agent_prompt_expected_occupant: true,
     })
 }
 
@@ -2380,6 +2459,11 @@ fn fence_gate<T>(
     let name = api_method_name(&request.method);
     // `input_source: "app"` speaks for the owner.
     request.method.clear_input_source();
+    // Gram is allowed as mail for fenced panes, never as an owner-authorized
+    // local/federated prompt or `gitmoot --role owner` notification dispatch.
+    if let Method::GramPost(params) = &mut request.method {
+        params.caller_fenced = true;
+    }
     let remote = {
         let mut probe = request.method.clone();
         routable_target_mut(&mut probe)
@@ -2448,6 +2532,37 @@ fn maybe_route_to_peer(
     let peer_target = peer_route;
     // Federated: strip the `<alias>/` prefix so the peer sees its own local id.
     *target = rest;
+    // A peer that does not advertise `agent_prompt_expected_occupant` ignores
+    // `expected_occupant` and prompts unconditionally, so a pinned prompt must
+    // fail closed instead of landing on a replacement occupant.
+    if let Method::AgentPrompt(params) = &mut request.method {
+        if let Some(expected) = params.expected_occupant.as_ref() {
+            match prepare_federated_expected_occupant(&alias, &peer_target, expected) {
+                Ok(normalized) => {
+                    params.expected_occupant = Some(normalized);
+                }
+                Err((code, message)) => {
+                    let response = ErrorResponse {
+                        id: request_id.to_owned(),
+                        error: ErrorBody {
+                            code: code.into(),
+                            message,
+                        },
+                    };
+                    let result = write_json_line_allow_disconnect(stream, &response);
+                    match &result {
+                        Ok(()) => crate::logging::api_request_completed(
+                            request_id, method, code, changes_ui,
+                        ),
+                        Err(err) => {
+                            crate::logging::api_request_failed(request_id, method, &err.to_string())
+                        }
+                    }
+                    return Some(result);
+                }
+            }
+        }
+    }
     // A peer that does not advertise `rename_preconditions` ignores them and
     // renames unconditionally, so a guarded rename never reaches it.
     if matches!(&request.method, Method::AgentRename(params) if params.has_preconditions())
@@ -3804,7 +3919,7 @@ fn caller_timeout_dispatch_uses_timeout_error() {
             method: Method::AgentPrompt(crate::api::schema::AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
-                expected_sender: None,
+                expected_occupant: None,
                 target: "reviewer".into(),
                 text: "review this".into(),
                 wait: None,
@@ -3824,7 +3939,7 @@ fn internal_agent_prompt_waits_for_deferred_reply_and_exits_on_shutdown() {
     //    intervals is awaited cleanly without prematurely persisting `failed`.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ApiRequestMessage>();
     let running = Arc::new(AtomicBool::new(true));
-    let expected = crate::persist::gram::GramSender {
+    let expected = crate::api::schema::OccupantIdentity {
         terminal_id: "t_42".into(),
         agent: Some("claude".into()),
         session: None,
@@ -3835,7 +3950,7 @@ fn internal_agent_prompt_waits_for_deferred_reply_and_exits_on_shutdown() {
         match &msg.request.method {
             Method::AgentPrompt(params) => {
                 assert_eq!(params.target, "ws1:p1");
-                assert_eq!(params.expected_sender.as_ref(), Some(&expected_for_check));
+                assert_eq!(params.expected_occupant.as_ref(), Some(&expected_for_check));
             }
             other => panic!("unexpected method: {other:?}"),
         }
@@ -3848,14 +3963,20 @@ fn internal_agent_prompt_waits_for_deferred_reply_and_exits_on_shutdown() {
             .to_string(),
         );
     });
-    let ok_response =
-        dispatch_internal_agent_prompt(&tx, None, &running, "ws1:p1", "ping", Some(expected));
+    let ok_response = dispatch_internal_agent_prompt(
+        &tx,
+        None,
+        &running,
+        PromptDestination::Local { target: "ws1:p1" },
+        "ping",
+        Some(expected),
+    );
     responder.join().unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&ok_response).unwrap();
     assert_eq!(parsed["result"]["type"], "agent_prompted", "{parsed}");
 
     // 2. When `running` flips to false during shutdown before a reply arrives,
-    //    the waiter exits promptly with an honest uncertain-delivery error.
+    //    the waiter exits promptly with `delivery_unknown` (not definitive failure).
     let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel::<ApiRequestMessage>();
     let running2 = Arc::new(AtomicBool::new(true));
     let running2_flip = Arc::clone(&running2);
@@ -3866,11 +3987,17 @@ fn internal_agent_prompt_waits_for_deferred_reply_and_exits_on_shutdown() {
         // Keep `_held` alive long enough for the waiter to observe shutdown.
         std::thread::sleep(Duration::from_millis(250));
     });
-    let shutdown_response =
-        dispatch_internal_agent_prompt(&tx2, None, &running2, "ws1:p1", "ping", None);
+    let shutdown_response = dispatch_internal_agent_prompt(
+        &tx2,
+        None,
+        &running2,
+        PromptDestination::Local { target: "ws1:p1" },
+        "ping",
+        None,
+    );
     stopper.join().unwrap();
     let error: ErrorResponse = serde_json::from_str(&shutdown_response).unwrap();
-    assert_eq!(error.error.code, "server_unavailable");
+    assert_eq!(error.error.code, "delivery_unknown");
     assert_eq!(error.error.message, INTERNAL_AGENT_PROMPT_SHUTDOWN_MESSAGE);
 }
 
@@ -4480,6 +4607,7 @@ mod tests {
                 agent_transcript_ci: false,
                 agent_background_work: false,
                 gram_reply: false,
+                agent_prompt_expected_occupant: false,
             }),
             None,
             None,
@@ -5275,6 +5403,10 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&response).unwrap();
         assert_eq!(value["result"]["capabilities"]["events_v2"], true);
         assert_eq!(value["result"]["capabilities"]["gram_reply"], true);
+        assert_eq!(
+            value["result"]["capabilities"]["agent_prompt_expected_occupant"],
+            true
+        );
     }
 
     #[test]
@@ -6260,7 +6392,7 @@ mod federation_tests {
             Method::AgentPrompt(AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
-                expected_sender: None,
+                expected_occupant: None,
                 target: "a".into(),
                 text: "hi".into(),
                 wait: None,
@@ -6356,7 +6488,7 @@ mod federation_tests {
             Method::AgentPrompt(AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
-                expected_sender: None,
+                expected_occupant: None,
                 target: "a".into(),
                 text: "hi".into(),
                 wait: None,
@@ -8380,6 +8512,41 @@ mod federation_tests {
         ));
         assert!(matches!(read.method, Method::AgentGet(_)));
 
+        // `gram.post` passes as mail, but `fence_gate` stamps `caller_fenced = true`
+        // so it can never trigger owner-authorized local/federated prompt or gitmoot dispatch.
+        let mut gram_post = fence_request(
+            r#"{"id":"1","method":"gram.post","params":{"text":"hi","to":"w1/builder"}}"#,
+        );
+        assert!(matches!(
+            fence_gate(&mut gram_post, fenced, &peers),
+            FenceGate::Pass
+        ));
+        match gram_post.method {
+            Method::GramPost(params) => assert!(
+                params.caller_fenced,
+                "fenced gram.post must be marked caller_fenced=true"
+            ),
+            other => panic!("expected GramPost, got {other:?}"),
+        }
+        let mut unfenced_gram_post = fence_request(
+            r#"{"id":"2","method":"gram.post","params":{"text":"hi","to":"w1/builder"}}"#,
+        );
+        assert!(matches!(
+            fence_gate(
+                &mut unfenced_gram_post,
+                crate::platform::FencePeer::Unfenced,
+                &peers,
+            ),
+            FenceGate::Pass
+        ));
+        match unfenced_gram_post.method {
+            Method::GramPost(params) => assert!(
+                !params.caller_fenced,
+                "unfenced gram.post must leave caller_fenced=false"
+            ),
+            other => panic!("expected GramPost, got {other:?}"),
+        }
+
         // Talking to a local agent passes; to an agent on another machine it does not.
         let mut local_prompt = fence_request(
             r#"{"id":"1","method":"agent.prompt","params":{"target":"builder","text":"hi"}}"#,
@@ -8489,7 +8656,7 @@ mod federation_tests {
         let mut prompt = Method::AgentPrompt(AgentPromptParams {
             input_source: None,
             guest_prompt: None,
-            expected_sender: None,
+            expected_occupant: None,
             target: "remote/a".into(),
             text: "hi".into(),
             wait: None,
@@ -9062,6 +9229,105 @@ mod federation_tests {
             serde_json::json!({"target": "customer"})
         );
         assert!(home.api_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn proxy_forwards_expected_occupant_to_peer_and_refuses_peer_lacking_capability() {
+        let refusal = serde_json::json!({
+            "id": "p1",
+            "error": {"code": "agent_not_found", "message": "originating pane now hosts a different agent or session"},
+        })
+        .to_string();
+        let (peer, route) = polled_rename_peer(
+            default_capabilities().expect("capabilities"),
+            refusal.clone(),
+        );
+        let mut home = drive_home_routes(HashMap::from([("remote".to_string(), route)]));
+
+        // Peer advertising `agent_prompt_expected_occupant` receives `expected_occupant`
+        // with `<alias>/` stripped from `terminal_id`, and its mismatch rejection returns intact.
+        let response = home_roundtrip(
+            &mut home,
+            serde_json::json!({
+                "id": "p1",
+                "method": "agent.prompt",
+                "params": {
+                    "target": "remote/ws1:p7",
+                    "text": "for claude only",
+                    "expected_occupant": {
+                        "terminal_id": "remote/t_7",
+                        "agent": "claude",
+                        "session": {
+                            "source": "herdr",
+                            "agent": "claude",
+                            "kind": "id",
+                            "value": "sess-1"
+                        }
+                    }
+                },
+            }),
+        );
+        assert_eq!(response, refusal);
+        let seen = peer.seen.lock().expect("seen lock");
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        let forwarded: serde_json::Value = serde_json::from_str(&seen[1]).unwrap();
+        assert_eq!(forwarded["params"]["target"], "ws1:p7");
+        assert_eq!(
+            forwarded["params"]["expected_occupant"]["terminal_id"],
+            "t_7"
+        );
+        assert_eq!(forwarded["params"]["expected_occupant"]["agent"], "claude");
+        assert_eq!(
+            forwarded["params"]["expected_occupant"]["session"]["value"],
+            "sess-1"
+        );
+
+        // Older peer WITHOUT `agent_prompt_expected_occupant`: fail closed BEFORE
+        // sending anything over the wire (never drop the occupant pin!).
+        let accepted = serde_json::json!({
+            "id": "p2",
+            "result": {"type": "agent_prompted"}
+        })
+        .to_string();
+        let old_peer_caps = ServerCapabilities {
+            agent_prompt_expected_occupant: false,
+            ..default_capabilities().expect("capabilities")
+        };
+        let (old_peer, old_route) = polled_rename_peer(old_peer_caps, accepted);
+        let mut old_home =
+            drive_home_routes(HashMap::from([("remote".to_string(), old_route.clone())]));
+        let rejected = home_roundtrip(
+            &mut old_home,
+            serde_json::json!({
+                "id": "p2",
+                "method": "agent.prompt",
+                "params": {
+                    "target": "remote/ws1:p7",
+                    "text": "must not reach codex",
+                    "expected_occupant": {
+                        "terminal_id": "remote/t_7",
+                        "agent": "claude"
+                    }
+                },
+            }),
+        );
+        let rejected_val: serde_json::Value = serde_json::from_str(&rejected).unwrap();
+        assert_eq!(
+            rejected_val["error"]["code"], "precondition_unsupported",
+            "{rejected_val}"
+        );
+        // Only the initial capability poll reached `old_peer`; ZERO prompts were sent.
+        assert_eq!(old_peer.seen.lock().expect("seen lock").len(), 1);
+
+        // Same fail-closed check on `prepare_federated_expected_occupant` used by
+        // internal Gram notifications (`dispatch_internal_agent_prompt`).
+        let expected = crate::api::schema::OccupantIdentity {
+            terminal_id: "remote/t_7".into(),
+            agent: Some("claude".into()),
+            session: None,
+        };
+        let err = prepare_federated_expected_occupant("remote", &old_route, &expected).unwrap_err();
+        assert_eq!(err.0, "precondition_unsupported");
     }
 
     /// A bracketed `pane.send_text` reaches a peer that advertises

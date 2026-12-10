@@ -298,6 +298,10 @@ fn gram_command() -> Command {
                     option("out", "PATH")
                         .short('o')
                         .help("Write the file to PATH"),
+                )
+                .arg(
+                    flag("no-clobber")
+                        .help("Refuse to overwrite an existing file (or write to a fresh temp path when --out is omitted)"),
                 ),
         )
         .subcommand(

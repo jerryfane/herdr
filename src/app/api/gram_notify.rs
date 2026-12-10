@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,7 @@ use serde::Deserialize;
 use tracing::warn;
 
 use crate::api::federation_manager::FederationPeerManager;
+use crate::api::schema::OccupantIdentity;
 use crate::api::ApiRequestSender;
 use crate::persist::gram::{
     GramItem, GramNotificationState as StoredNotificationState,
@@ -41,28 +42,45 @@ const GITMOOT_MAX_OUTPUT_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_CONCURRENT_GRAM_NOTIFICATIONS: usize = 4;
 const MAX_QUEUED_GRAM_NOTIFICATIONS: usize = 64;
 
+/// Explicit notification delivery route: locality and authority are encoded in
+/// the variant rather than duplicated across booleans and slash-qualified names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NotifyRoute {
+    /// Live local agent pane: may try local Gitmoot inbox (only when
+    /// `allow_gitmoot` is true), then falls back to local `agent.prompt`
+    /// pinned to `expected_occupant`.
+    Local {
+        agent_name: Option<String>,
+        pane_id: Option<String>,
+        expected_occupant: Option<OccupantIdentity>,
+        missing_pane_detail: String,
+    },
+    /// Reachable federated remote agent pane: NEVER invokes local Gitmoot,
+    /// dispatches `agent.prompt` to `peer_alias` targeting `remote_target`
+    /// pinned to `expected_occupant`.
+    Federated {
+        peer_alias: String,
+        remote_target: String,
+        expected_occupant: Option<OccupantIdentity>,
+    },
+    /// Local Gitmoot-role-only target (no live pane): tries Gitmoot inbox
+    /// only, then settles with `missing_pane_state` / `missing_pane_detail`.
+    InboxOnly {
+        role: String,
+        missing_pane_state: StoredNotificationState,
+        missing_pane_detail: String,
+    },
+}
+
 /// Resolved delivery target embedded inside [`GramNotifyJob`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingNotifyTarget {
     /// Display target name reported in `notification.target`.
     pub display_target: String,
-    /// Whether the target lives on a federated remote peer (`<alias>/...`).
-    pub is_remote: bool,
-    /// Local agent name for Gitmoot org-chart matching.
-    pub local_agent_name: Option<String>,
-    /// Local public pane id (`wsN:pM`) for Gitmoot org-chart `pane` matching.
-    pub local_pane_id: Option<String>,
-    /// Verified local occupant (`terminal_id`, agent kind, harness session)
-    /// captured when the post was accepted, so a queued local `agent.prompt`
-    /// cannot land on a replacement occupant/session in the same pane.
-    pub expected_local_sender: Option<crate::persist::gram::GramSender>,
-    /// Concrete `agent.prompt` target (`pane_id` for local, `<alias>/<pane>`
-    /// for federated remote), or `None` when no live pane was found at post time.
-    pub prompt_target: Option<String>,
-    /// Terminal state recorded if Gitmoot does not match and `prompt_target` is `None`.
-    pub missing_pane_state: StoredNotificationState,
-    pub missing_pane_detail: String,
+    pub route: NotifyRoute,
 }
+
+pub(crate) use crate::api::PromptDestination;
 
 /// One persisted owner Gram post waiting for asynchronous agent notification.
 #[derive(Debug, Clone)]
@@ -114,15 +132,21 @@ pub(crate) trait GitmootClient: Send + Sync {
 pub(crate) trait AgentPromptClient: Send + Sync {
     fn prompt(
         &self,
-        target: &str,
+        destination: PromptDestination<'_>,
         text: &str,
-        expected_sender: Option<&crate::persist::gram::GramSender>,
+        expected_occupant: Option<&OccupantIdentity>,
     ) -> String;
 }
 
 /// Dispatcher for background Gram notifications. Production startup wires
 /// [`ProductionGramNotifyRunner`]; tests may inject a recording runner.
 pub(crate) trait GramNotifyRunner: Send + Sync {
+    /// Whether the daemon is still accepting new notification jobs (returns
+    /// `false` once shutdown has begun so post-shutdown posts do not enqueue
+    /// doomed jobs).
+    fn is_running(&self) -> bool {
+        true
+    }
     fn submit(&self, job: GramNotifyJob);
 }
 
@@ -148,6 +172,10 @@ impl ProductionGramNotifyRunner {
 }
 
 impl GramNotifyRunner for ProductionGramNotifyRunner {
+    fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+
     fn submit(&self, job: GramNotifyJob) {
         submit_production_notification(
             job,
@@ -224,7 +252,7 @@ pub(crate) fn truncate_reply_excerpt(text: &str) -> String {
 /// keys and truncation can never slice a secret mid-token so it escapes
 /// redaction.
 pub(crate) fn build_reply_preview(parent: &GramItem) -> StoredReplyPreview {
-    let redacted = crate::cli::gram::redact_credentials(&parent.text);
+    let redacted = crate::gram_redact::redact_credentials(&parent.text);
     StoredReplyPreview {
         id: parent.id.clone(),
         from: parent.from.clone(),
@@ -276,7 +304,7 @@ fn append_attachment_hint(msg: &mut String, message_id: &str, file_name: Option<
     if let Some(file_name) = file_name {
         let safe_name = sanitize_attachment_filename(file_name);
         msg.push_str(&format!(
-            "\nAttachment: {safe_name} — download with: herdr gram get-file {message_id} -o {safe_name}"
+            "\nAttachment: {safe_name} — download with: herdr gram get-file {message_id} --no-clobber"
         ));
     }
 }
@@ -386,6 +414,25 @@ fn truncate_detail(detail: &str) -> String {
     cleaned.replace('\n', " ")
 }
 
+fn settled_status(
+    status: StoredNotificationState,
+    target: Option<String>,
+    via: Option<&str>,
+    detail: Option<String>,
+    now_ms: u64,
+) -> StoredNotificationStatus {
+    StoredNotificationStatus {
+        status,
+        target,
+        via: via.map(str::to_string),
+        detail,
+        updated_unix_ms: now_ms,
+        owner_pid: None,
+        owner_socket: None,
+        owner_instance_id: None,
+    }
+}
+
 /// Map a raw `agent.prompt` JSON response line to a `GramNotificationStatus`.
 pub(crate) fn map_agent_prompt_response(
     raw: &str,
@@ -393,15 +440,13 @@ pub(crate) fn map_agent_prompt_response(
     now_ms: u64,
 ) -> StoredNotificationStatus {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return StoredNotificationStatus {
-            status: StoredNotificationState::Failed,
-            target: Some(display_target.to_string()),
-            via: Some("pane_prompt".to_string()),
-            detail: Some("unexpected response from agent.prompt".to_string()),
-            updated_unix_ms: now_ms,
-            owner_pid: None,
-            owner_socket: None,
-        };
+        return settled_status(
+            StoredNotificationState::Uncertain,
+            Some(display_target.to_string()),
+            Some("pane_prompt"),
+            Some("unexpected response from agent.prompt; delivery uncertain".to_string()),
+            now_ms,
+        );
     };
     if value
         .get("result")
@@ -409,15 +454,13 @@ pub(crate) fn map_agent_prompt_response(
         .and_then(serde_json::Value::as_str)
         == Some("agent_prompted")
     {
-        return StoredNotificationStatus {
-            status: StoredNotificationState::DeliveredPrompt,
-            target: Some(display_target.to_string()),
-            via: Some("pane_prompt".to_string()),
-            detail: None,
-            updated_unix_ms: now_ms,
-            owner_pid: None,
-            owner_socket: None,
-        };
+        return settled_status(
+            StoredNotificationState::DeliveredPrompt,
+            Some(display_target.to_string()),
+            Some("pane_prompt"),
+            None,
+            now_ms,
+        );
     }
     if let Some(error) = value.get("error") {
         let code = error
@@ -430,128 +473,161 @@ pub(crate) fn map_agent_prompt_response(
             .unwrap_or("");
         let status = match code {
             "agent_blocked" | "agent_input_pending" => StoredNotificationState::AgentBlocked,
-            "agent_not_found"
-            | "agent_not_ready"
-            | "pane_not_found"
-            | "peer_unreachable"
-            | "stale_peer_generation" => StoredNotificationState::AgentOffline,
+            "agent_not_found" | "agent_not_ready" | "pane_not_found" | "peer_unreachable" => {
+                StoredNotificationState::AgentOffline
+            }
+            "delivery_unknown" | "stale_peer_generation" => StoredNotificationState::Uncertain,
             _ => StoredNotificationState::Failed,
         };
         let detail = truncate_detail(message);
-        return StoredNotificationStatus {
+        return settled_status(
             status,
-            target: Some(display_target.to_string()),
-            via: Some("pane_prompt".to_string()),
-            detail: (!detail.is_empty()).then_some(detail),
-            updated_unix_ms: now_ms,
-            owner_pid: None,
-            owner_socket: None,
-        };
+            Some(display_target.to_string()),
+            Some("pane_prompt"),
+            (!detail.is_empty()).then_some(detail),
+            now_ms,
+        );
     }
-    StoredNotificationStatus {
-        status: StoredNotificationState::Failed,
-        target: Some(display_target.to_string()),
-        via: Some("pane_prompt".to_string()),
-        detail: Some("unexpected response from agent.prompt".to_string()),
-        updated_unix_ms: now_ms,
-        owner_pid: None,
-        owner_socket: None,
+    settled_status(
+        StoredNotificationState::Uncertain,
+        Some(display_target.to_string()),
+        Some("pane_prompt"),
+        Some("unexpected response from agent.prompt; delivery uncertain".to_string()),
+        now_ms,
+    )
+}
+
+/// Try delivering via Gitmoot inbox for a local role. Returns `Some(status)`
+/// when delivery succeeded or outcome was ambiguous (must NOT fall back to PTY
+/// prompt), or `None` when no role matched or `gitmoot` definitely did not run.
+fn try_gitmoot_delivery(
+    job: &GramNotifyJob,
+    gitmoot: &dyn GitmootClient,
+    local_agent_name: Option<&str>,
+    local_pane_id: Option<&str>,
+) -> Option<StoredNotificationStatus> {
+    if !job.allow_gitmoot || (local_agent_name.is_none() && local_pane_id.is_none()) {
+        return None;
+    }
+    let role = gitmoot.lookup_role(local_agent_name, local_pane_id)?;
+    if role == "owner" {
+        return None;
+    }
+    let gitmoot_text = format_gitmoot_notification_text(job);
+    match gitmoot.send_message(&role, &gitmoot_text) {
+        Ok(msg_id) => Some(settled_status(
+            StoredNotificationState::DeliveredInbox,
+            Some(role),
+            Some("gitmoot"),
+            msg_id.map(|id| format!("message {id}")),
+            super::unix_millis_now(),
+        )),
+        Err(GitmootSendError::DefiniteNotSent(err)) => {
+            warn!(
+                role = %role,
+                message_id = %job.message_id,
+                err = %err,
+                "gitmoot message send could not start; falling back to agent.prompt"
+            );
+            None
+        }
+        Err(GitmootSendError::Ambiguous(err)) => {
+            warn!(
+                role = %role,
+                message_id = %job.message_id,
+                err = %err,
+                "gitmoot message send outcome uncertain; skipping agent.prompt fallback"
+            );
+            Some(settled_status(
+                StoredNotificationState::Uncertain,
+                Some(role),
+                Some("gitmoot"),
+                Some(truncate_detail(&err)),
+                super::unix_millis_now(),
+            ))
+        }
     }
 }
 
 /// Execute the full notification delivery pipeline (Gitmoot inbox first for
 /// registered local fleet roles on owner posts, falling back to `agent.prompt`
-/// only when Gitmoot is not matched or definitely did not deliver).
+/// only when Gitmoot is not matched or definitely did not execute).
 pub(crate) fn execute_notification(
     job: &GramNotifyJob,
     gitmoot: &dyn GitmootClient,
     prompt: &dyn AgentPromptClient,
 ) -> StoredNotificationStatus {
     let now_ms = super::unix_millis_now();
-
-    // Step 1: Gitmoot inbox (authenticated owner posts targeting local fleet roles only).
-    if job.allow_gitmoot
-        && !job.target.is_remote
-        && (job.target.local_agent_name.is_some() || job.target.local_pane_id.is_some())
-    {
-        if let Some(role) = gitmoot.lookup_role(
-            job.target.local_agent_name.as_deref(),
-            job.target.local_pane_id.as_deref(),
-        ) {
-            if role != "owner" {
-                let gitmoot_text = format_gitmoot_notification_text(job);
-                match gitmoot.send_message(&role, &gitmoot_text) {
-                    Ok(msg_id) => {
-                        return StoredNotificationStatus {
-                            status: StoredNotificationState::DeliveredInbox,
-                            target: Some(role),
-                            via: Some("gitmoot".to_string()),
-                            detail: msg_id.map(|id| format!("message {id}")),
-                            updated_unix_ms: super::unix_millis_now(),
-                            owner_pid: None,
-                            owner_socket: None,
-                        };
-                    }
-                    Err(GitmootSendError::DefiniteNotSent(err)) => {
-                        warn!(
-                            role = %role,
-                            message_id = %job.message_id,
-                            err = %err,
-                            "gitmoot message send failed before delivery; falling back to agent.prompt"
-                        );
-                    }
-                    Err(GitmootSendError::Ambiguous(err)) => {
-                        warn!(
-                            role = %role,
-                            message_id = %job.message_id,
-                            err = %err,
-                            "gitmoot message send outcome uncertain; skipping agent.prompt fallback"
-                        );
-                        return StoredNotificationStatus {
-                            status: StoredNotificationState::Failed,
-                            target: Some(role),
-                            via: Some("gitmoot".to_string()),
-                            detail: Some(truncate_detail(&err)),
-                            updated_unix_ms: super::unix_millis_now(),
-                            owner_pid: None,
-                            owner_socket: None,
-                        };
-                    }
-                }
+    match &job.target.route {
+        NotifyRoute::Local {
+            agent_name,
+            pane_id,
+            expected_occupant,
+            missing_pane_detail,
+        } => {
+            if let Some(status) =
+                try_gitmoot_delivery(job, gitmoot, agent_name.as_deref(), pane_id.as_deref())
+            {
+                return status;
             }
+            if let Some(target) = pane_id.as_deref() {
+                let prompt_text = format_prompt_notification_text(job);
+                let raw = prompt.prompt(
+                    PromptDestination::Local { target },
+                    &prompt_text,
+                    expected_occupant.as_ref(),
+                );
+                return map_agent_prompt_response(
+                    &raw,
+                    &job.target.display_target,
+                    super::unix_millis_now(),
+                );
+            }
+            settled_status(
+                StoredNotificationState::AgentOffline,
+                Some(job.target.display_target.clone()),
+                None,
+                (!missing_pane_detail.is_empty()).then(|| missing_pane_detail.clone()),
+                now_ms,
+            )
         }
-    }
-
-    // Step 2: Fallback to Herdr `agent.prompt` (local or federated).
-    if let Some(target) = job.target.prompt_target.as_deref() {
-        let prompt_text = format_prompt_notification_text(job);
-        let raw = prompt.prompt(
-            target,
-            &prompt_text,
-            job.target.expected_local_sender.as_ref(),
-        );
-        return map_agent_prompt_response(
-            &raw,
-            &job.target.display_target,
-            super::unix_millis_now(),
-        );
-    }
-
-    // No Gitmoot role matched and no live pane existed at post time.
-    let target = if job.target.missing_pane_state == StoredNotificationState::NoTarget {
-        None
-    } else {
-        Some(job.target.display_target.clone())
-    };
-    StoredNotificationStatus {
-        status: job.target.missing_pane_state,
-        target,
-        via: None,
-        detail: (!job.target.missing_pane_detail.is_empty())
-            .then(|| job.target.missing_pane_detail.clone()),
-        updated_unix_ms: now_ms,
-        owner_pid: None,
-        owner_socket: None,
+        NotifyRoute::Federated {
+            peer_alias,
+            remote_target,
+            expected_occupant,
+        } => {
+            let prompt_text = format_prompt_notification_text(job);
+            let raw = prompt.prompt(
+                PromptDestination::Federated {
+                    peer_alias,
+                    remote_target,
+                },
+                &prompt_text,
+                expected_occupant.as_ref(),
+            );
+            map_agent_prompt_response(&raw, &job.target.display_target, super::unix_millis_now())
+        }
+        NotifyRoute::InboxOnly {
+            role,
+            missing_pane_state,
+            missing_pane_detail,
+        } => {
+            if let Some(status) = try_gitmoot_delivery(job, gitmoot, Some(role.as_str()), None) {
+                return status;
+            }
+            let target = if *missing_pane_state == StoredNotificationState::NoTarget {
+                None
+            } else {
+                Some(job.target.display_target.clone())
+            };
+            settled_status(
+                *missing_pane_state,
+                target,
+                None,
+                (!missing_pane_detail.is_empty()).then(|| missing_pane_detail.clone()),
+                now_ms,
+            )
+        }
     }
 }
 
@@ -809,9 +885,10 @@ fn run_gitmoot_command(
         } else {
             format!("gitmoot exited with {status}: {}", truncate_detail(detail))
         };
-        if status.code().is_some() {
-            return Err(GitmootCommandError::DefiniteNotSent(msg));
-        }
+        // Once `gitmoot` has spawned and executed, a nonzero exit is NOT proof
+        // that the message was not already persisted before an error/wake
+        // failure. Treat any post-spawn nonzero exit as ambiguous so callers
+        // never double-deliver via PTY prompt.
         return Err(GitmootCommandError::Ambiguous(format!(
             "{msg}; delivery uncertain"
         )));
@@ -859,17 +936,17 @@ impl HerdrPromptClient {
 impl AgentPromptClient for HerdrPromptClient {
     fn prompt(
         &self,
-        target: &str,
+        destination: PromptDestination<'_>,
         text: &str,
-        expected_sender: Option<&crate::persist::gram::GramSender>,
+        expected_occupant: Option<&OccupantIdentity>,
     ) -> String {
         crate::api::dispatch_internal_agent_prompt(
             &self.api_tx,
             self.federation_manager.as_deref(),
             &self.running,
-            target,
+            destination,
             text,
-            expected_sender.cloned(),
+            expected_occupant.cloned(),
         )
     }
 }
@@ -1015,25 +1092,24 @@ impl GramNotifyPool {
                     break;
                 };
                 let NotifyWorkItem { job, work } = item;
-                let status =
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&job))) {
-                        Ok(status) => status,
-                        Err(_) => {
-                            warn!(
-                                message_id = %job.message_id,
-                                "gram notification worker job panicked"
-                            );
-                            StoredNotificationStatus {
-                                status: StoredNotificationState::Failed,
-                                target: Some(job.target.display_target.clone()),
-                                via: None,
-                                detail: Some("notification worker panicked".to_string()),
-                                updated_unix_ms: super::unix_millis_now(),
-                                owner_pid: None,
-                                owner_socket: None,
-                            }
-                        }
-                    };
+                let status = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    work(&job)
+                })) {
+                    Ok(status) => status,
+                    Err(_) => {
+                        warn!(
+                            message_id = %job.message_id,
+                            "gram notification worker job panicked"
+                        );
+                        settled_status(
+                            StoredNotificationState::Uncertain,
+                            Some(job.target.display_target.clone()),
+                            None,
+                            Some("notification worker panicked; delivery uncertain".to_string()),
+                            super::unix_millis_now(),
+                        )
+                    }
+                };
                 if let Err(err) = crate::persist::gram::update_notification_in(
                     &job.store_dir,
                     &job.message_id,
@@ -1052,15 +1128,13 @@ impl GramNotifyPool {
 }
 
 fn persist_failed_notification(job: &GramNotifyJob, detail: String) {
-    let status = StoredNotificationStatus {
-        status: StoredNotificationState::Failed,
-        target: Some(job.target.display_target.clone()),
-        via: None,
-        detail: Some(truncate_detail(&detail)),
-        updated_unix_ms: super::unix_millis_now(),
-        owner_pid: None,
-        owner_socket: None,
-    };
+    let status = settled_status(
+        StoredNotificationState::Failed,
+        Some(job.target.display_target.clone()),
+        None,
+        Some(truncate_detail(&detail)),
+        super::unix_millis_now(),
+    );
     if let Err(err) =
         crate::persist::gram::update_notification_in(&job.store_dir, &job.message_id, status)
     {
@@ -1086,9 +1160,25 @@ pub(crate) fn submit_production_notification(
     federation_manager: Option<Arc<FederationPeerManager>>,
     running: Arc<AtomicBool>,
 ) {
+    if !running.load(Ordering::Acquire) {
+        persist_failed_notification(
+            &job,
+            "server is shutting down; notification not sent".to_string(),
+        );
+        return;
+    }
     GRAM_NOTIFY_POOL.submit(NotifyWorkItem {
         job,
         work: Box::new(move |job| {
+            if !running.load(Ordering::Acquire) {
+                return settled_status(
+                    StoredNotificationState::Failed,
+                    Some(job.target.display_target.clone()),
+                    None,
+                    Some("server shutting down before notification dispatch".to_string()),
+                    super::unix_millis_now(),
+                );
+            }
             let gitmoot = CliGitmootClient::default();
             let prompt = HerdrPromptClient::new(api_tx, federation_manager, running);
             execute_notification(job, &gitmoot, &prompt)
@@ -1147,7 +1237,13 @@ mod tests {
         }
     }
 
-    type PromptCall = (String, String, Option<crate::persist::gram::GramSender>);
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum RecordedDestination {
+        Local(String),
+        Federated { peer: String, target: String },
+    }
+
+    type PromptCall = (RecordedDestination, String, Option<OccupantIdentity>);
 
     struct FakePrompt {
         response: String,
@@ -1170,16 +1266,35 @@ mod tests {
     impl AgentPromptClient for FakePrompt {
         fn prompt(
             &self,
-            target: &str,
+            destination: PromptDestination<'_>,
             text: &str,
-            expected_sender: Option<&crate::persist::gram::GramSender>,
+            expected_occupant: Option<&OccupantIdentity>,
         ) -> String {
-            self.calls.lock().unwrap().push((
-                target.to_string(),
-                text.to_string(),
-                expected_sender.cloned(),
-            ));
+            let dest = match destination {
+                PromptDestination::Local { target } => {
+                    RecordedDestination::Local(target.to_string())
+                }
+                PromptDestination::Federated {
+                    peer_alias,
+                    remote_target,
+                } => RecordedDestination::Federated {
+                    peer: peer_alias.to_string(),
+                    target: remote_target.to_string(),
+                },
+            };
+            self.calls
+                .lock()
+                .unwrap()
+                .push((dest, text.to_string(), expected_occupant.cloned()));
             self.response.clone()
+        }
+    }
+
+    fn sample_occupant() -> OccupantIdentity {
+        OccupantIdentity {
+            terminal_id: "t_1".into(),
+            agent: Some("claude".into()),
+            session: None,
         }
     }
 
@@ -1193,17 +1308,12 @@ mod tests {
             allow_gitmoot: true,
             target: PendingNotifyTarget {
                 display_target: "enyo".into(),
-                is_remote: false,
-                local_agent_name: Some("enyo".into()),
-                local_pane_id: Some("ws1:p2".into()),
-                expected_local_sender: Some(crate::persist::gram::GramSender {
-                    terminal_id: "t_1".into(),
-                    agent: Some("claude".into()),
-                    session: None,
-                }),
-                prompt_target: Some("ws1:p2".into()),
-                missing_pane_state: StoredNotificationState::AgentOffline,
-                missing_pane_detail: "agent is offline".into(),
+                route: NotifyRoute::Local {
+                    agent_name: Some("enyo".into()),
+                    pane_id: Some("ws1:p2".into()),
+                    expected_occupant: Some(sample_occupant()),
+                    missing_pane_detail: "agent is offline".into(),
+                },
             },
         }
     }
@@ -1348,8 +1458,12 @@ mod tests {
             "{argv_text}"
         );
         assert!(
-            argv_text.contains("herdr gram get-file gram-new -o report.pdf"),
+            argv_text.contains("herdr gram get-file gram-new --no-clobber"),
             "{argv_text}"
+        );
+        assert!(
+            !argv_text.contains("-o report.pdf"),
+            "attachment hint must not suggest overwriting cwd file by sender name: {argv_text}"
         );
         assert!(
             !argv_text.contains("/tmp/"),
@@ -1375,12 +1489,15 @@ mod tests {
         assert_eq!(status.status, StoredNotificationState::DeliveredPrompt);
         assert_eq!(status.via.as_deref(), Some("pane_prompt"));
         assert_eq!(prompt_ok.calls().len(), 1);
-        assert_eq!(prompt_ok.calls()[0].0, "ws1:p2");
+        assert_eq!(
+            prompt_ok.calls()[0].0,
+            RecordedDestination::Local("ws1:p2".into())
+        );
         assert!(prompt_ok.calls()[0].1.contains("looks good, ship it"));
         assert_eq!(
             prompt_ok.calls()[0].2,
-            job.target.expected_local_sender,
-            "local prompt fallback must carry expected_local_sender"
+            Some(sample_occupant()),
+            "local prompt fallback must carry expected_occupant"
         );
 
         // Case 2: gitmoot matches role, but send definitely failed before delivery -> fallback.
@@ -1389,7 +1506,7 @@ mod tests {
                 role: "enyo".into(),
                 pane: Some("agent:enyo".into()),
             }],
-            GitmootSendError::DefiniteNotSent("unknown role".into()),
+            GitmootSendError::DefiniteNotSent("spawn failed".into()),
         );
         let prompt_ok2 = FakePrompt::returning(prompted_ok_json());
         let status = execute_notification(&job, &gitmoot_fail, &prompt_ok2);
@@ -1398,7 +1515,7 @@ mod tests {
         assert_eq!(gitmoot_fail.calls().len(), 1);
         assert_eq!(prompt_ok2.calls().len(), 1);
 
-        // Case 3: gitmoot timed out / outcome ambiguous -> do NOT double-deliver.
+        // Case 3: gitmoot timed out / nonzero exit / outcome ambiguous -> settle as Uncertain and do NOT double-deliver.
         let gitmoot_ambiguous = FakeGitmoot::err(
             vec![GitmootOrgEntry {
                 role: "enyo".into(),
@@ -1408,7 +1525,7 @@ mod tests {
         );
         let prompt_unused = FakePrompt::returning(prompted_ok_json());
         let status = execute_notification(&job, &gitmoot_ambiguous, &prompt_unused);
-        assert_eq!(status.status, StoredNotificationState::Failed);
+        assert_eq!(status.status, StoredNotificationState::Uncertain);
         assert_eq!(status.target.as_deref(), Some("enyo"));
         assert_eq!(status.via.as_deref(), Some("gitmoot"));
         assert_eq!(
@@ -1423,7 +1540,7 @@ mod tests {
     }
 
     #[test]
-    fn execute_notification_maps_blocked_offline_and_failed_prompt_outcomes() {
+    fn execute_notification_maps_blocked_offline_uncertain_and_failed_prompt_outcomes() {
         let gitmoot = FakeGitmoot::ok(Vec::new(), None);
         for (code, expected) in [
             ("agent_blocked", StoredNotificationState::AgentBlocked),
@@ -1431,6 +1548,9 @@ mod tests {
             ("agent_not_found", StoredNotificationState::AgentOffline),
             ("agent_not_ready", StoredNotificationState::AgentOffline),
             ("peer_unreachable", StoredNotificationState::AgentOffline),
+            ("delivery_unknown", StoredNotificationState::Uncertain),
+            ("stale_peer_generation", StoredNotificationState::Uncertain),
+            ("precondition_unsupported", StoredNotificationState::Failed),
             ("timeout", StoredNotificationState::Failed),
         ] {
             let err_json = serde_json::json!({
@@ -1467,14 +1587,31 @@ mod tests {
         assert!(gitmoot.calls().is_empty());
 
         let mut remote = sample_job();
-        remote.target.is_remote = true;
-        remote.target.prompt_target = Some("studio/ws1:p2".into());
-        remote.target.display_target = "studio/enyo".into();
+        let remote_occupant = OccupantIdentity {
+            terminal_id: "studio/t_99".into(),
+            agent: Some("claude".into()),
+            session: None,
+        };
+        remote.target = PendingNotifyTarget {
+            display_target: "studio/enyo".into(),
+            route: NotifyRoute::Federated {
+                peer_alias: "studio".into(),
+                remote_target: "ws1:p2".into(),
+                expected_occupant: Some(remote_occupant.clone()),
+            },
+        };
         let prompt2 = FakePrompt::returning(prompted_ok_json());
         let status = execute_notification(&remote, &gitmoot, &prompt2);
         assert_eq!(status.status, StoredNotificationState::DeliveredPrompt);
         assert!(gitmoot.calls().is_empty());
-        assert_eq!(prompt2.calls()[0].0, "studio/ws1:p2");
+        assert_eq!(
+            prompt2.calls()[0].0,
+            RecordedDestination::Federated {
+                peer: "studio".into(),
+                target: "ws1:p2".into(),
+            }
+        );
+        assert_eq!(prompt2.calls()[0].2, Some(remote_occupant));
     }
 
     #[test]
@@ -1497,6 +1634,7 @@ mod tests {
             relayed_from: None,
             relayed_pane_id: None,
             relayed_sender: None,
+            recipient_identity: None,
             reply_to: None,
             reply_preview: None,
             notification: None,
@@ -1553,8 +1691,8 @@ mod tests {
         assert_eq!(excerpt.chars().count(), MAX_REPLY_PREVIEW_CHARS);
         assert!(excerpt.ends_with('…'));
 
-        // NUL and control characters are stripped; attachment name is sanitized
-        // and uses a cross-platform relative filename (never `/tmp/...`).
+        // NUL and control characters are stripped; attachment hint uses
+        // `--no-clobber` without embedding the sender-chosen filename as `-o`.
         let mut job = sample_job();
         job.text = "hello\0\x07world\r\nline2".into();
         job.file_name = Some("../weird name;rm -rf.png".into());
@@ -1563,9 +1701,10 @@ mod tests {
         assert!(!formatted.contains('\x07'));
         assert!(formatted.contains("helloworld\nline2"), "{formatted}");
         assert!(
-            formatted.contains("herdr gram get-file gram-new -o _weird_name_rm_-rf.png"),
+            formatted.contains("Attachment: _weird_name_rm_-rf.png — download with: herdr gram get-file gram-new --no-clobber"),
             "{formatted}"
         );
+        assert!(!formatted.contains(" -o "), "{formatted}");
         assert!(!formatted.contains("/tmp/"), "{formatted}");
         assert!(!formatted.contains(";rm"), "{formatted}");
     }
@@ -1580,13 +1719,19 @@ mod tests {
         );
         assert!(matches!(missing, Err(GitmootCommandError::NotFound(_))));
 
+        // A post-spawn nonzero exit is NOT proof that no message was written,
+        // so it must classify as Ambiguous (never DefiniteNotSent).
         let nonzero = run_gitmoot_command(
             &PathBuf::from("/bin/sh"),
-            &["-c", "echo bad role >&2; exit 2"],
+            &["-c", "echo post-write wake failed >&2; exit 1"],
             Duration::from_secs(2),
         );
         assert!(
-            matches!(nonzero, Err(GitmootCommandError::DefiniteNotSent(ref msg)) if msg.contains("bad role")),
+            matches!(
+                nonzero,
+                Err(GitmootCommandError::Ambiguous(ref msg))
+                    if msg.contains("post-write wake failed") && msg.contains("delivery uncertain")
+            ),
             "{nonzero:?}"
         );
 

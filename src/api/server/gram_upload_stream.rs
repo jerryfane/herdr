@@ -935,6 +935,7 @@ mod tests {
                 notify: None,
                 from: None,
                 local_only: false,
+                caller_fenced: false,
             }),
         };
 

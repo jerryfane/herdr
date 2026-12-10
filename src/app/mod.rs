@@ -13,7 +13,7 @@ mod agents;
 pub(crate) use agents::{AGENT_START_SETTLE_DELAY, MAX_AGENT_START_TIMEOUT};
 mod api;
 #[cfg(test)]
-pub(crate) use api::gram_notify::{GramNotifyJob, GramNotifyRunner};
+pub(crate) use api::gram_notify::{GramNotifyJob, GramNotifyRunner, NotifyRoute};
 #[cfg(test)]
 pub(crate) use api::test_support::exiting_test_command;
 #[cfg(unix)]

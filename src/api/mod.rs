@@ -19,7 +19,7 @@ pub mod schema;
 mod server;
 pub(crate) use server::{
     advertise_topics_switch, default_capabilities, dispatch_internal_agent_prompt,
-    set_topics_switch_configured, UploadClaim,
+    set_topics_switch_configured, PromptDestination, UploadClaim,
 };
 mod status;
 mod subscriptions;

@@ -1255,6 +1255,7 @@ fn serve_request(
                             notify: Some(false),
                             from: Some(guest.post_from()),
                             local_only: false,
+                            caller_fenced: false,
                         }),
                     };
                     dispatch_to_app_with_timeout(request, api_tx, None)
@@ -1923,6 +1924,7 @@ fn mirror_relayed(
         relayed_from: None,
         relayed_pane_id: None,
         relayed_sender: None,
+        recipient_identity: None,
         reply_to: None,
         reply_preview: None,
         notification: None,
@@ -5392,6 +5394,7 @@ pub(super) mod tests {
             relayed_from: None,
             relayed_pane_id: None,
             relayed_sender: None,
+            recipient_identity: None,
             reply_to: None,
             reply_preview: None,
             notification: None,

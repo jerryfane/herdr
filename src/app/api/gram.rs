@@ -48,14 +48,14 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use base64::Engine as _;
 
-use super::gram_notify::{self, GramNotifyJob, PendingNotifyTarget};
+use super::gram_notify::{self, GramNotifyJob, NotifyRoute, PendingNotifyTarget};
 use super::responses::{encode_error, encode_error_body, encode_success};
 use crate::api::schema::{
     ErrorBody, GramDeleteParams, GramDirection, GramFileInfo, GramFileUpload,
     GramGetFileChunkParams, GramGetFileParams, GramGrabParams, GramListParams, GramMarkReadParams,
     GramMessageInfo, GramNotificationState, GramNotificationStatus, GramPostParams,
     GramReplyPreview, GramSendParams, GramUploadChunkParams, GramUploadDiscardParams,
-    GramUploadStreamParams, Method, Request, ResponseResult,
+    GramUploadStreamParams, Method, OccupantIdentity, Request, ResponseResult,
 };
 #[cfg(unix)]
 use crate::api::schema::{GramRelayCall, GramRelayParams};
@@ -321,11 +321,55 @@ fn socket_accepts(path: &std::path::Path) -> bool {
     }
 }
 
+#[derive(Debug, Clone)]
+struct OwnedAgentCaller {
+    identity: String,
+    occupant: Option<(OccupantIdentity, bool)>,
+}
+
+impl OwnedAgentCaller {
+    fn as_ref(&self) -> AgentCaller<'_> {
+        AgentCaller {
+            identity: &self.identity,
+            occupant: self
+                .occupant
+                .as_ref()
+                .map(|(occ, is_agent)| (occ, *is_agent)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AgentCaller<'a> {
+    identity: &'a str,
+    occupant: Option<(&'a OccupantIdentity, bool)>,
+}
+
+impl<'a> AgentCaller<'a> {
+    #[cfg(test)]
+    fn named(identity: &'a str) -> Self {
+        Self {
+            identity,
+            occupant: None,
+        }
+    }
+}
+
 #[cfg(unix)]
 struct RelayedIdentity {
     from: String,
     pane_id: String,
-    sender: crate::persist::gram::GramSender,
+    sender: OccupantIdentity,
+}
+
+#[cfg(unix)]
+impl RelayedIdentity {
+    fn into_caller(self) -> OwnedAgentCaller {
+        OwnedAgentCaller {
+            identity: self.from,
+            occupant: Some((self.sender, true)),
+        }
+    }
 }
 
 impl App {
@@ -459,14 +503,13 @@ impl App {
                             "relay delivery id was already used for different content",
                         );
                     }
-                    let reply_ctx = self.gram_reply_context();
                     return encode_success(
                         id,
                         ResponseResult::GramSent {
                             message: gram_item_to_info(
                                 item,
                                 &self.gram_machine_labels(),
-                                Some(&reply_ctx),
+                                None,
                                 false,
                             ),
                             store_id,
@@ -495,6 +538,7 @@ impl App {
                     relayed_from: Some(alias.clone()),
                     relayed_pane_id,
                     relayed_sender,
+                    recipient_identity: None,
                     reply_to: None,
                     reply_preview: None,
                     notification: None,
@@ -502,14 +546,13 @@ impl App {
                 match crate::persist::gram::append(item.clone()) {
                     Ok(_) => {
                         self.emit_apns_gram_message(&item);
-                        let reply_ctx = self.gram_reply_context();
                         encode_success(
                             id,
                             ResponseResult::GramSent {
                                 message: gram_item_to_info(
                                     item,
                                     &self.gram_machine_labels(),
-                                    Some(&reply_ctx),
+                                    None,
                                     false,
                                 ),
                                 store_id,
@@ -531,7 +574,8 @@ impl App {
                         "pane does not belong to this machine's live agent roster",
                     );
                 };
-                self.handle_gram_list_for(id, list, Some(&relayed.from))
+                let caller = relayed.into_caller();
+                self.handle_gram_list_for(id, list, Some(&caller), false)
             }
             GramRelayCall::GetFileChunk(file) => {
                 let Some(relayed) = self.relay_identity(&alias, file.caller_pane_id.as_deref())
@@ -542,7 +586,8 @@ impl App {
                         "pane does not belong to this machine's live agent roster",
                     );
                 };
-                self.read_gram_file_chunk(id, &file.id, file.offset, Some(&relayed.from))
+                let caller = relayed.into_caller();
+                self.read_gram_file_chunk(id, &file.id, file.offset, Some(&caller))
             }
             GramRelayCall::Delete(delete) => {
                 let Some(relayed) = self.relay_identity(&alias, delete.caller_pane_id.as_deref())
@@ -553,7 +598,7 @@ impl App {
                         "pane does not belong to this machine's live agent roster",
                     );
                 };
-                self.handle_gram_delete_for(id, delete.id, Some(relayed.from))
+                self.handle_gram_delete_for(id, delete.id, Some(relayed.into_caller()))
             }
             GramRelayCall::Post(post) => {
                 // Only a HerdrUp guest's post, and only to an agent of the
@@ -586,6 +631,7 @@ impl App {
                     notify: Some(false),
                     from: Some(crate::guest::post_from(&post.guest)),
                     local_only: false,
+                    caller_fenced: false,
                 };
                 self.store_gram_post(id, params, false)
             }
@@ -672,6 +718,7 @@ impl App {
             relayed_from: None,
             relayed_pane_id: None,
             relayed_sender: None,
+            recipient_identity: None,
             reply_to: None,
             reply_preview: None,
             notification: None,
@@ -827,18 +874,26 @@ impl App {
         }
 
         let now_ms = super::unix_millis_now();
-        let allow_gitmoot = is_owner_post && !params.local_only;
+        // Fenced panes may store Gram mail, never trigger owner-authorized
+        // local/federated prompts or `gitmoot --role owner` dispatch.
+        let allow_gitmoot = is_owner_post && !params.local_only && !params.caller_fenced;
         let should_notify = is_owner_post
+            && !params.caller_fenced
             && (parent.is_some() || explicit_to.is_some())
             && params.notify.unwrap_or(true);
         let reply_preview = parent.as_ref().map(gram_notify::build_reply_preview);
         let resolved_to = resolved_target.to_label();
+        let recipient_identity = resolved_target
+            .recipient_identity()
+            .filter(|occ| occ.has_verifiable_identity())
+            .cloned();
         let notify_runner = self.gram_notify_runner.clone();
+        let runner_ready = notify_runner.as_ref().map(|runner| runner.is_running());
         let notify_plan = plan_post_notification(
             resolved_target,
             should_notify,
             allow_gitmoot,
-            notify_runner.is_some(),
+            runner_ready,
             now_ms,
         );
 
@@ -853,6 +908,7 @@ impl App {
                 updated_unix_ms: now_ms,
                 owner_pid: Some(std::process::id()),
                 owner_socket: Some(crate::api::socket_path().to_string_lossy().into_owned()),
+                owner_instance_id: Some(crate::api::server_boot_id().to_owned()),
             }),
         };
 
@@ -863,12 +919,23 @@ impl App {
             Ok(file) => file,
             Err(err) => return err,
         };
+        // Persist `OWNER_ONLY_TO_SENTINEL` (`""`) on owner-only replies so an
+        // older named daemon sharing `gram.json` (which ignores `reply_to`)
+        // never treats them as unclaimed shared-queue work. Wire responses
+        // project `""` back to `None`.
+        let stored_to = match resolved_to {
+            Some(label) => Some(label),
+            None if reply_to.is_some() => {
+                Some(crate::persist::gram::OWNER_ONLY_TO_SENTINEL.to_string())
+            }
+            None => None,
+        };
         let item = GramItem {
             expired_file: None,
             id: message_id,
             direction: StoredDirection::OwnerToAgent,
             from: params.from.unwrap_or_else(|| "owner".to_string()),
-            to: resolved_to,
+            to: stored_to,
             text: text.to_string(),
             grabbed_by: None,
             grabbed_unix_ms: None,
@@ -881,6 +948,7 @@ impl App {
             relayed_from: None,
             relayed_pane_id: None,
             relayed_sender: None,
+            recipient_identity,
             reply_to,
             reply_preview,
             notification: initial_notification,
@@ -891,7 +959,11 @@ impl App {
                 if let (PostNotificationPlan::Dispatch(pending), Some(runner)) =
                     (notify_plan, notify_runner)
                 {
-                    debug_assert!(!(params.local_only && pending.is_remote));
+                    debug_assert!(
+                        !(params.local_only
+                            && matches!(pending.route, NotifyRoute::Federated { .. }))
+                    );
+                    debug_assert!(!params.caller_fenced);
                     runner.submit(GramNotifyJob {
                         store_dir,
                         message_id: item.id.clone(),
@@ -909,7 +981,7 @@ impl App {
                         message: gram_item_to_info(
                             item,
                             &MachineLabels::new(),
-                            Some(&reply_ctx),
+                            if check_live { Some(&reply_ctx) } else { None },
                             params.local_only,
                         ),
                         store_id,
@@ -924,14 +996,15 @@ impl App {
     }
 
     pub(super) fn handle_gram_list(&mut self, id: String, params: GramListParams) -> String {
-        self.handle_gram_list_for(id, params, None)
+        self.handle_gram_list_for(id, params, None, true)
     }
 
     fn handle_gram_list_for(
         &mut self,
         id: String,
         params: GramListParams,
-        forced_identity: Option<&str>,
+        forced_caller: Option<&OwnedAgentCaller>,
+        include_reply_target: bool,
     ) -> String {
         if self.no_session {
             return gram_unavailable(id);
@@ -954,7 +1027,7 @@ impl App {
         };
 
         let items = crate::persist::gram::load();
-        let filtered = match (forced_identity, params.caller_pane_id.as_deref()) {
+        let filtered = match (forced_caller, params.caller_pane_id.as_deref()) {
             // A supplied caller pane selects the agent view. Failing open to the
             // owner view (as an earlier version did) would silently drop
             // `only_queue` and return a state-dependent answer; mirror
@@ -970,17 +1043,17 @@ impl App {
                         "unread_only is only valid in the owner view; omit caller_pane_id",
                     );
                 }
-                let Some(identity) = self.caller_identity(pane) else {
+                let Some(caller) = self.caller_agent_context(pane) else {
                     return encode_error(
                         id,
                         "unknown_caller",
                         "caller_pane_id is not a known pane; omit it to read as the owner",
                     );
                 };
-                filter_agent_view(&items, &identity, params.only_queue)
+                filter_agent_view(&items, caller.as_ref(), params.only_queue)
             }
             (None, None) => filter_owner_view(&items, params.only_queue, params.unread_only),
-            (Some(identity), Some(_)) => {
+            (Some(caller), Some(_)) => {
                 if params.unread_only {
                     return encode_error(
                         id,
@@ -988,7 +1061,7 @@ impl App {
                         "unread_only is only valid in the owner view",
                     );
                 }
-                filter_agent_view(&items, identity, params.only_queue)
+                filter_agent_view(&items, caller.as_ref(), params.only_queue)
             }
             (Some(_), None) => {
                 return encode_error(id, "forbidden", "a remote caller must identify its pane")
@@ -999,13 +1072,14 @@ impl App {
         // to be holding.
         let unread_count = filtered.iter().filter(|item| is_unread(item)).count();
         let labels = self.gram_machine_labels();
-        let reply_ctx = self.gram_reply_context();
+        let is_owner_view = forced_caller.is_none() && params.caller_pane_id.is_none();
+        let reply_ctx = (include_reply_target && is_owner_view).then(|| self.gram_reply_context());
         let local_only = params.local_only;
         // Store order is oldest-first; clients want newest-first.
         let mut messages: Vec<GramMessageInfo> = filtered
             .into_iter()
             .rev()
-            .map(|item| gram_item_to_info(item, &labels, Some(&reply_ctx), local_only))
+            .map(|item| gram_item_to_info(item, &labels, reply_ctx.as_ref(), local_only))
             .collect();
         let store_id = crate::persist::machine::get_or_create();
         // Over the FULL list, not the page, so a paging client can keep polling the
@@ -1095,6 +1169,7 @@ impl App {
                 if item.direction != StoredDirection::OwnerToAgent
                     || item.to.is_some()
                     || item.reply_to.is_some()
+                    || item.recipient_identity.is_some()
                 {
                     return Err(GrabError::NotGrabbable);
                 }
@@ -1185,9 +1260,9 @@ impl App {
         // may delete anything; an agent supplies its pane and may delete only a
         // message it is involved in. A caller pane that names no live pane is an
         // error, mirroring `gram.list` — not a silent fall-through to owner power.
-        let identity = match params.caller_pane_id.as_deref() {
-            Some(pane) => match self.caller_identity(pane) {
-                Some(identity) => Some(identity),
+        let caller = match params.caller_pane_id.as_deref() {
+            Some(pane) => match self.caller_agent_context(pane) {
+                Some(caller) => Some(caller),
                 None => {
                     return encode_error(
                         id,
@@ -1199,17 +1274,18 @@ impl App {
             None => None,
         };
 
-        self.handle_gram_delete_for(id, params.id, identity)
+        self.handle_gram_delete_for(id, params.id, caller)
     }
 
     fn handle_gram_delete_for(
         &mut self,
         id: String,
         target_id: String,
-        identity: Option<String>,
+        caller: Option<OwnedAgentCaller>,
     ) -> String {
         let outcome = crate::persist::gram::update_if_changed(move |items| {
-            apply_delete(items, &target_id, identity.as_deref())
+            let caller_ref = caller.as_ref().map(OwnedAgentCaller::as_ref);
+            apply_delete(items, &target_id, caller_ref)
         });
 
         match outcome {
@@ -1310,11 +1386,11 @@ impl App {
     }
 
     pub(super) fn handle_gram_get_file(&mut self, id: String, params: GramGetFileParams) -> String {
-        let identity = match self.gram_download_caller_identity(&params) {
-            Ok(identity) => identity,
+        let caller = match self.gram_download_caller(&params) {
+            Ok(caller) => caller,
             Err(error) => return encode_error_body(id, error),
         };
-        gram_file_response(id, &params, identity.as_deref())
+        gram_file_response(id, &params, caller.as_ref().map(OwnedAgentCaller::as_ref))
     }
 
     /// Answers `gram.get_file` (both full attachments and thumbnails) through
@@ -1331,8 +1407,8 @@ impl App {
             return false;
         };
         let id = request.id;
-        let identity = match self.gram_download_caller_identity(&params) {
-            Ok(identity) => identity,
+        let caller = match self.gram_download_caller(&params) {
+            Ok(caller) => caller,
             Err(error) => {
                 let _ = respond_to.send(encode_error_body(id, error));
                 return true;
@@ -1359,7 +1435,13 @@ impl App {
         match pool.submit(FullDownloadJob {
             id: reply_id,
             reply,
-            work: Box::new(move || gram_file_response(work_id, &params, identity.as_deref())),
+            work: Box::new(move || {
+                gram_file_response(
+                    work_id,
+                    &params,
+                    caller.as_ref().map(OwnedAgentCaller::as_ref),
+                )
+            }),
         }) {
             Ok(()) => {}
             Err(FullDownloadSubmitError::Busy) => {
@@ -1379,10 +1461,10 @@ impl App {
 
     /// Resolve `no_session` and `caller_pane_id` on the app thread before
     /// handing the disk/base64/thumbnail work to a worker thread.
-    fn gram_download_caller_identity(
+    fn gram_download_caller(
         &self,
         params: &GramGetFileParams,
-    ) -> Result<Option<String>, ErrorBody> {
+    ) -> Result<Option<OwnedAgentCaller>, ErrorBody> {
         let error = |code: &str, message: &str| ErrorBody {
             code: code.into(),
             message: message.into(),
@@ -1391,7 +1473,7 @@ impl App {
             return Err(error("gram_unavailable", GRAM_UNAVAILABLE));
         }
         match params.caller_pane_id.as_deref() {
-            Some(pane) => Ok(Some(self.caller_identity(pane).ok_or_else(|| {
+            Some(pane) => Ok(Some(self.caller_agent_context(pane).ok_or_else(|| {
                 error(
                     "unknown_caller",
                     "caller_pane_id is not a known pane; omit it to read as the owner",
@@ -1408,16 +1490,16 @@ impl App {
         if self.no_session {
             return gram_unavailable(id);
         }
-        let identity = match params.caller_pane_id.as_deref() {
-            Some(pane) => match self.caller_identity(pane) {
-                Some(identity) => Some(identity),
+        let caller = match params.caller_pane_id.as_deref() {
+            Some(pane) => match self.caller_agent_context(pane) {
+                Some(caller) => Some(caller),
                 None => {
                     return encode_error(id, "unknown_caller", "caller_pane_id is not a known pane")
                 }
             },
             None => None,
         };
-        self.read_gram_file_chunk(id, &params.id, params.offset, identity.as_deref())
+        self.read_gram_file_chunk(id, &params.id, params.offset, caller.as_ref())
     }
 
     fn read_gram_file_chunk(
@@ -1425,7 +1507,7 @@ impl App {
         id: String,
         message_id: &str,
         offset: u64,
-        identity: Option<&str>,
+        caller: Option<&OwnedAgentCaller>,
     ) -> String {
         let Some(item) = crate::persist::gram::load()
             .into_iter()
@@ -1433,7 +1515,7 @@ impl App {
         else {
             return encode_error(id, "not_found", "no gram message with that id");
         };
-        if identity.is_some_and(|identity| !agent_can_see(&item, identity)) {
+        if caller.is_some_and(|caller| !agent_can_see(&item, caller.as_ref())) {
             return encode_error(
                 id,
                 "forbidden",
@@ -1495,15 +1577,38 @@ impl App {
             .or_else(|| self.public_pane_id(ws_idx, pane_id))
     }
 
+    /// Resolve a local caller pane to both its display identity and live
+    /// runtime [`OccupantIdentity`] (plus whether the pane is currently running
+    /// an agent) so pinned replies/direct posts can enforce occupant matching.
+    fn caller_agent_context(&self, caller_pane_id: &str) -> Option<OwnedAgentCaller> {
+        let (ws_idx, pane_id) = self.parse_pane_id(caller_pane_id)?;
+        let terminal_id = self.state.workspaces.get(ws_idx)?.terminal_id(pane_id)?;
+        let terminal = self.state.terminals.get(terminal_id)?;
+        let identity = terminal
+            .agent_name
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| self.public_pane_id(ws_idx, pane_id))?;
+        let occupant = OccupantIdentity {
+            terminal_id: terminal_id.to_string(),
+            agent: terminal.effective_agent_label().map(str::to_string),
+            session: crate::app::creation::terminal_agent_session_info(terminal),
+        };
+        Some(OwnedAgentCaller {
+            identity,
+            occupant: Some((occupant, terminal.is_agent_terminal())),
+        })
+    }
+
     /// The terminal, agent kind and harness session behind a caller pane,
     /// recorded on the Gram it sends so a guest's view follows the agent, not
     /// a reusable name. Attribution only (not authenticated to the connecting
     /// process on the local API socket); relayed sends always store `None`.
-    fn caller_sender(&self, caller_pane_id: &str) -> Option<crate::persist::gram::GramSender> {
+    fn caller_sender(&self, caller_pane_id: &str) -> Option<OccupantIdentity> {
         let (ws_idx, pane_id) = self.parse_pane_id(caller_pane_id)?;
         let terminal_id = self.state.workspaces.get(ws_idx)?.terminal_id(pane_id)?;
         let terminal = self.state.terminals.get(terminal_id)?;
-        Some(crate::persist::gram::GramSender {
+        Some(OccupantIdentity {
             terminal_id: terminal_id.to_string(),
             agent: terminal.effective_agent_label().map(str::to_string),
             session: crate::app::creation::terminal_agent_session_info(terminal),
@@ -1677,18 +1782,6 @@ fn is_relayed_gram(item: &GramItem) -> bool {
         || (item.sender.is_none() && item.id.starts_with("relay-"))
 }
 
-fn sender_has_verifiable_identity(sender: &crate::persist::gram::GramSender) -> bool {
-    !sender.terminal_id.trim().is_empty()
-        || sender
-            .agent
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty())
-        || sender
-            .session
-            .as_ref()
-            .is_some_and(|session| !session.value.trim().is_empty())
-}
-
 #[derive(Clone)]
 struct LocalAgentSnapshot {
     terminal_id: String,
@@ -1701,48 +1794,18 @@ struct LocalAgentSnapshot {
 }
 
 impl LocalAgentSnapshot {
-    fn to_gram_sender(&self) -> crate::persist::gram::GramSender {
-        crate::persist::gram::GramSender {
+    fn occupant(&self) -> OccupantIdentity {
+        OccupantIdentity {
             terminal_id: self.terminal_id.clone(),
             agent: self.agent_label.clone(),
             session: self.session.clone(),
         }
     }
 
-    /// Verify the pane still hosts the same agent kind and harness session as
-    /// recorded in `sender` when the parent Gram was sent. Renaming the agent
-    /// preserves both; switching harnesses or starting a new session fails the
-    /// check so replies do not prompt or leak to a new occupant.
-    fn matches_sender(&self, sender: &crate::persist::gram::GramSender) -> bool {
-        if !self.is_agent {
-            return false;
-        }
-        if let Some(expected_agent) = sender
-            .agent
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            if self.agent_label.as_deref().map(str::trim) != Some(expected_agent) {
-                return false;
-            }
-        }
-        if let Some(expected_session) = sender
-            .session
-            .as_ref()
-            .filter(|session| !session.value.trim().is_empty())
-        {
-            let Some(current) = self.session.as_ref() else {
-                return false;
-            };
-            if current.agent != expected_session.agent
-                || current.kind != expected_session.kind
-                || current.value != expected_session.value
-            {
-                return false;
-            }
-        }
-        true
+    /// Verify the pane still hosts the same terminal, agent kind, and harness
+    /// session via the single unified [`OccupantIdentity::matches_live`] rule.
+    fn matches_occupant(&self, expected: &OccupantIdentity) -> bool {
+        expected.matches_live(&self.occupant(), self.is_agent)
     }
 }
 
@@ -1757,44 +1820,26 @@ struct RemoteAgentSnapshot {
 }
 
 impl RemoteAgentSnapshot {
-    /// Verify the remote agent still matches the remote `terminal_id`, agent
-    /// kind, and harness session captured at `gram.relay` time. Renaming the
-    /// remote agent preserves all three; replacing Claude with Codex or
-    /// restarting the terminal/session fails closed.
-    fn matches_sender(&self, sender: &crate::persist::gram::GramSender) -> bool {
-        if !sender_has_verifiable_identity(sender) {
-            return false;
+    fn occupant(&self) -> OccupantIdentity {
+        OccupantIdentity {
+            terminal_id: self.terminal_id.clone(),
+            agent: self.agent_label.clone(),
+            session: self.session.clone(),
         }
-        let expected_terminal = sender.terminal_id.trim();
-        if !expected_terminal.is_empty() && self.terminal_id.trim() != expected_terminal {
-            return false;
+    }
+
+    /// Verify the remote pane still matches `expected` via the single unified
+    /// [`OccupantIdentity::matches_live`] rule.
+    fn matches_occupant(&self, expected: &OccupantIdentity) -> bool {
+        expected.matches_live(&self.occupant(), true)
+    }
+
+    fn peer_and_target(&self) -> Option<(String, String)> {
+        let (alias, target) = self.pane_id.split_once('/')?;
+        if alias.is_empty() || target.is_empty() {
+            return None;
         }
-        if let Some(expected_agent) = sender
-            .agent
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            if self.agent_label.as_deref().map(str::trim) != Some(expected_agent) {
-                return false;
-            }
-        }
-        if let Some(expected_session) = sender
-            .session
-            .as_ref()
-            .filter(|session| !session.value.trim().is_empty())
-        {
-            let Some(current) = self.session.as_ref() else {
-                return false;
-            };
-            if current.agent != expected_session.agent
-                || current.kind != expected_session.kind
-                || current.value != expected_session.value
-            {
-                return false;
-            }
-        }
-        true
+        Some((alias.to_string(), target.to_string()))
     }
 }
 
@@ -1804,11 +1849,16 @@ enum ResolvedPostTarget {
         display: String,
         agent_name: Option<String>,
         pane_id: Option<String>,
-        expected_sender: Option<crate::persist::gram::GramSender>,
+        expected_occupant: Option<OccupantIdentity>,
         missing_pane_detail: &'static str,
     },
     /// Reachable federated remote agent pane.
-    Remote { display: String, pane_id: String },
+    Remote {
+        display: String,
+        peer_alias: String,
+        remote_target: String,
+        expected_occupant: Option<OccupantIdentity>,
+    },
     /// No live local pane, but `role` looks like a Gitmoot role candidate.
     RoleCandidate {
         to: Option<String>,
@@ -1844,6 +1894,18 @@ impl ResolvedPostTarget {
         }
     }
 
+    fn recipient_identity(&self) -> Option<&OccupantIdentity> {
+        match self {
+            Self::Local {
+                expected_occupant, ..
+            }
+            | Self::Remote {
+                expected_occupant, ..
+            } => expected_occupant.as_ref(),
+            Self::RoleCandidate { .. } | Self::Offline { .. } | Self::NoTarget { .. } => None,
+        }
+    }
+
     fn is_remote(&self) -> bool {
         matches!(
             self,
@@ -1876,6 +1938,7 @@ fn notification_status(
         updated_unix_ms: now_ms,
         owner_pid: None,
         owner_socket: None,
+        owner_instance_id: None,
     }
 }
 
@@ -1883,53 +1946,56 @@ fn plan_post_notification(
     target: ResolvedPostTarget,
     should_notify: bool,
     allow_gitmoot: bool,
-    has_runner: bool,
+    runner_ready: Option<bool>,
     now_ms: u64,
 ) -> PostNotificationPlan {
     if !should_notify {
         return PostNotificationPlan::None;
     }
-    let dispatch_or_unavailable = |pending: PendingNotifyTarget| {
-        if has_runner {
-            PostNotificationPlan::Dispatch(pending)
-        } else {
-            PostNotificationPlan::Immediate(notification_status(
-                StoredNotificationState::Failed,
-                Some(pending.display_target),
-                Some("notification dispatcher unavailable"),
-                now_ms,
-            ))
-        }
+    let dispatch_or_unavailable = |pending: PendingNotifyTarget| match runner_ready {
+        Some(true) => PostNotificationPlan::Dispatch(pending),
+        Some(false) => PostNotificationPlan::Immediate(notification_status(
+            StoredNotificationState::Failed,
+            Some(pending.display_target),
+            Some("server is shutting down; notification not sent"),
+            now_ms,
+        )),
+        None => PostNotificationPlan::Immediate(notification_status(
+            StoredNotificationState::Failed,
+            Some(pending.display_target),
+            Some("notification dispatcher unavailable"),
+            now_ms,
+        )),
     };
     match target {
         ResolvedPostTarget::Local {
             display,
             agent_name,
             pane_id,
-            expected_sender,
+            expected_occupant,
             missing_pane_detail,
         } => dispatch_or_unavailable(PendingNotifyTarget {
             display_target: display,
-            is_remote: false,
-            local_agent_name: agent_name,
-            local_pane_id: pane_id.clone(),
-            expected_local_sender: expected_sender,
-            prompt_target: pane_id,
-            missing_pane_state: StoredNotificationState::AgentOffline,
-            missing_pane_detail: missing_pane_detail.to_string(),
+            route: NotifyRoute::Local {
+                agent_name,
+                pane_id,
+                expected_occupant,
+                missing_pane_detail: missing_pane_detail.to_string(),
+            },
         }),
-        ResolvedPostTarget::Remote { display, pane_id } => {
-            dispatch_or_unavailable(PendingNotifyTarget {
-                display_target: display,
-                is_remote: true,
-                local_agent_name: None,
-                local_pane_id: None,
-                expected_local_sender: None,
-                prompt_target: Some(pane_id),
-                missing_pane_state: StoredNotificationState::AgentOffline,
-                missing_pane_detail: "remote agent is offline or unreachable".to_string(),
-            })
-        }
+        ResolvedPostTarget::Remote {
+            display,
+            peer_alias,
+            remote_target,
+            expected_occupant,
+        } => dispatch_or_unavailable(PendingNotifyTarget {
+            display_target: display,
+            route: NotifyRoute::Federated {
+                peer_alias,
+                remote_target,
+                expected_occupant,
+            },
+        }),
         ResolvedPostTarget::RoleCandidate {
             role,
             missing_pane_state,
@@ -1939,13 +2005,11 @@ fn plan_post_notification(
             if allow_gitmoot {
                 dispatch_or_unavailable(PendingNotifyTarget {
                     display_target: role.clone(),
-                    is_remote: false,
-                    local_agent_name: Some(role),
-                    local_pane_id: None,
-                    expected_local_sender: None,
-                    prompt_target: None,
-                    missing_pane_state,
-                    missing_pane_detail: missing_pane_detail.to_string(),
+                    route: NotifyRoute::InboxOnly {
+                        role,
+                        missing_pane_state,
+                        missing_pane_detail: missing_pane_detail.to_string(),
+                    },
                 })
             } else {
                 let target =
@@ -2026,7 +2090,7 @@ impl GramReplyContext {
                 display: snap.display.clone(),
                 agent_name: snap.agent_name.clone(),
                 pane_id: snap.pane_id.clone().or_else(|| Some(target.to_string())),
-                expected_sender: Some(snap.to_gram_sender()),
+                expected_occupant: Some(snap.occupant()),
                 missing_pane_detail: "target agent is offline",
             };
         }
@@ -2034,10 +2098,17 @@ impl GramReplyContext {
         if target.contains('/') {
             if let Some(remote) = self.lookup_remote_agent(None, None, target) {
                 if remote.reachable {
-                    return ResolvedPostTarget::Remote {
-                        display: remote.display.clone(),
-                        pane_id: remote.pane_id.clone(),
-                    };
+                    if let Some((peer_alias, remote_target)) = remote.peer_and_target() {
+                        let occupant = remote.occupant();
+                        return ResolvedPostTarget::Remote {
+                            display: remote.display.clone(),
+                            peer_alias,
+                            remote_target,
+                            expected_occupant: occupant
+                                .has_verifiable_identity()
+                                .then_some(occupant),
+                        };
+                    }
                 }
                 return ResolvedPostTarget::Offline {
                     to: Some(remote.display.clone()),
@@ -2071,6 +2142,107 @@ impl GramReplyContext {
         }
     }
 
+    fn resolve_pinned_local_occupant(
+        &self,
+        expected: &OccupantIdentity,
+        display: Option<String>,
+    ) -> ResolvedPostTarget {
+        if let Some(snap) = self.terminals_by_id.get(expected.terminal_id.trim()) {
+            if !snap.is_agent {
+                return ResolvedPostTarget::Offline {
+                    to: None,
+                    notification_target: Some(snap.display.clone()),
+                    is_remote: false,
+                    detail: "originating pane is no longer running an agent",
+                };
+            }
+            if !snap.matches_occupant(expected) {
+                return ResolvedPostTarget::Offline {
+                    to: None,
+                    notification_target: display,
+                    is_remote: false,
+                    detail: "originating pane now hosts a different agent or session",
+                };
+            }
+            return ResolvedPostTarget::Local {
+                display: snap.display.clone(),
+                agent_name: snap.agent_name.clone(),
+                pane_id: snap.pane_id.clone(),
+                expected_occupant: Some(snap.occupant()),
+                missing_pane_detail: "originating pane is no longer running",
+            };
+        }
+        // Originating terminal is gone: do not set `to` to a name that a
+        // replacement session could reuse, and never guess another pane from
+        // caller-supplied `from`.
+        ResolvedPostTarget::Offline {
+            to: None,
+            notification_target: display,
+            is_remote: false,
+            detail: "originating pane is no longer running",
+        }
+    }
+
+    fn resolve_pinned_remote_occupant(
+        &self,
+        alias: &str,
+        expected: &OccupantIdentity,
+        pane_id_hint: Option<&str>,
+        display: Option<String>,
+    ) -> ResolvedPostTarget {
+        if !expected.has_verifiable_identity() {
+            return ResolvedPostTarget::Offline {
+                to: None,
+                notification_target: display,
+                is_remote: true,
+                detail: "originating remote pane now hosts a different agent or session",
+            };
+        }
+        let by_terminal = (!expected.terminal_id.trim().is_empty())
+            .then(|| {
+                self.remote_by_terminal
+                    .get(expected.terminal_id.trim())
+                    .filter(|snap| Self::remote_matches_alias(snap, alias))
+            })
+            .flatten();
+        let by_pane = pane_id_hint
+            .and_then(|pane| self.remote_by_pane.get(pane))
+            .filter(|snap| Self::remote_matches_alias(snap, alias));
+
+        if let Some(remote) = by_terminal.or(by_pane) {
+            if !remote.reachable {
+                return ResolvedPostTarget::Offline {
+                    to: None,
+                    notification_target: display,
+                    is_remote: true,
+                    detail: "remote agent is offline or unreachable",
+                };
+            }
+            if remote.matches_occupant(expected) {
+                if let Some((peer_alias, remote_target)) = remote.peer_and_target() {
+                    return ResolvedPostTarget::Remote {
+                        display: remote.display.clone(),
+                        peer_alias,
+                        remote_target,
+                        expected_occupant: Some(remote.occupant()),
+                    };
+                }
+            }
+            return ResolvedPostTarget::Offline {
+                to: None,
+                notification_target: display,
+                is_remote: true,
+                detail: "originating remote pane now hosts a different agent or session",
+            };
+        }
+        ResolvedPostTarget::Offline {
+            to: None,
+            notification_target: display,
+            is_remote: true,
+            detail: "remote agent is offline or unreachable",
+        }
+    }
+
     /// Resolve the reply target of `parent`.
     ///
     /// Priority for `agent_to_owner`:
@@ -2078,55 +2250,23 @@ impl GramReplyContext {
     /// 2. Relayed peer (`parent.relayed_from` + verified `parent.relayed_sender`)
     /// 3. Live local/federated agent (or candidate Gitmoot role) for `parent.from`
     /// 4. Fallback `no_target` / `agent_offline`
+    ///
+    /// For `owner_to_agent`:
+    /// 1. Persisted `parent.recipient_identity` (strict occupant match, never
+    ///    falling back to reusable display name `parent.to`)
+    /// 2. Legacy/unpinned `parent.effective_to().or(parent.grabbed_by)`
     fn resolve_parent_target(&self, parent: &GramItem) -> ResolvedPostTarget {
         match parent.direction {
             StoredDirection::AgentToOwner => {
                 if let Some(sender) = parent.sender.as_ref() {
                     let display = (!parent.from.is_empty() && parent.from != "owner")
                         .then(|| parent.from.clone());
-                    if let Some(snap) = self.terminals_by_id.get(&sender.terminal_id) {
-                        if !snap.is_agent {
-                            return ResolvedPostTarget::Offline {
-                                to: None,
-                                notification_target: Some(snap.display.clone()),
-                                is_remote: false,
-                                detail: "originating pane is no longer running an agent",
-                            };
-                        }
-                        if !snap.matches_sender(sender) {
-                            return ResolvedPostTarget::Offline {
-                                to: None,
-                                notification_target: display,
-                                is_remote: false,
-                                detail: "originating pane now hosts a different agent or session",
-                            };
-                        }
-                        return ResolvedPostTarget::Local {
-                            display: snap.display.clone(),
-                            agent_name: snap.agent_name.clone(),
-                            pane_id: snap.pane_id.clone(),
-                            expected_sender: Some(snap.to_gram_sender()),
-                            missing_pane_detail: "originating pane is no longer running",
-                        };
-                    }
-                    // Originating terminal is gone: do not set `to` to a name
-                    // that a replacement session could reuse, and never guess
-                    // another pane from caller-supplied `from`.
-                    return ResolvedPostTarget::Offline {
-                        to: None,
-                        notification_target: display,
-                        is_remote: false,
-                        detail: "originating pane is no longer running",
-                    };
+                    return self.resolve_pinned_local_occupant(sender, display);
                 }
 
                 if let Some(alias) = parent.relayed_from.as_deref() {
                     let display = (!parent.from.is_empty()).then(|| parent.from.clone());
-                    let Some(relayed_sender) = parent
-                        .relayed_sender
-                        .as_ref()
-                        .filter(|sender| sender_has_verifiable_identity(sender))
-                    else {
+                    let Some(relayed_sender) = parent.relayed_sender.as_ref() else {
                         return ResolvedPostTarget::Offline {
                             to: None,
                             notification_target: display,
@@ -2135,52 +2275,12 @@ impl GramReplyContext {
                                 "originating remote pane now hosts a different agent or session",
                         };
                     };
-
-                    // Prefer exact remote `terminal_id`, then fall back to the
-                    // relayed pane id so we detect a replacement occupant on
-                    // that pane and fail closed.
-                    let by_terminal = (!relayed_sender.terminal_id.trim().is_empty())
-                        .then(|| {
-                            self.remote_by_terminal
-                                .get(relayed_sender.terminal_id.trim())
-                                .filter(|snap| Self::remote_matches_alias(snap, alias))
-                        })
-                        .flatten();
-                    let by_pane = parent
-                        .relayed_pane_id
-                        .as_deref()
-                        .and_then(|pane| self.remote_by_pane.get(pane))
-                        .filter(|snap| Self::remote_matches_alias(snap, alias));
-
-                    if let Some(remote) = by_terminal.or(by_pane) {
-                        if !remote.reachable {
-                            return ResolvedPostTarget::Offline {
-                                to: None,
-                                notification_target: display,
-                                is_remote: true,
-                                detail: "remote agent is offline or unreachable",
-                            };
-                        }
-                        if remote.matches_sender(relayed_sender) {
-                            return ResolvedPostTarget::Remote {
-                                display: remote.display.clone(),
-                                pane_id: remote.pane_id.clone(),
-                            };
-                        }
-                        return ResolvedPostTarget::Offline {
-                            to: None,
-                            notification_target: display,
-                            is_remote: true,
-                            detail:
-                                "originating remote pane now hosts a different agent or session",
-                        };
-                    }
-                    return ResolvedPostTarget::Offline {
-                        to: None,
-                        notification_target: display,
-                        is_remote: true,
-                        detail: "remote agent is offline or unreachable",
-                    };
+                    return self.resolve_pinned_remote_occupant(
+                        alias,
+                        relayed_sender,
+                        parent.relayed_pane_id.as_deref(),
+                        display,
+                    );
                 }
 
                 if self.lookup_local_agent(&parent.from).is_some()
@@ -2206,7 +2306,24 @@ impl GramReplyContext {
                 }
             }
             StoredDirection::OwnerToAgent => {
-                if let Some(target) = parent.to.as_deref().or(parent.grabbed_by.as_deref()) {
+                if let Some(expected) = parent.recipient_identity.as_ref() {
+                    let display = parent.effective_to().map(str::to_string);
+                    let remote_alias = expected
+                        .terminal_id
+                        .trim()
+                        .split_once('/')
+                        .map(|(alias, _)| alias)
+                        .or_else(|| {
+                            parent
+                                .effective_to()
+                                .and_then(|to| to.split_once('/').map(|(alias, _)| alias))
+                        });
+                    if let Some(alias) = remote_alias {
+                        return self.resolve_pinned_remote_occupant(alias, expected, None, display);
+                    }
+                    return self.resolve_pinned_local_occupant(expected, display);
+                }
+                if let Some(target) = parent.effective_to().or(parent.grabbed_by.as_deref()) {
                     self.resolve_explicit_target(target)
                 } else {
                     ResolvedPostTarget::NoTarget {
@@ -2466,14 +2583,18 @@ const GRAM_UNAVAILABLE: &str = "gram requires the shared herdr server";
 /// The reply to `gram.get_file` (full attachment or thumbnail). Loads the gram
 /// store, checks agent visibility, and reads/encodes the attachment off the app
 /// thread.
-fn gram_file_response(id: String, params: &GramGetFileParams, identity: Option<&str>) -> String {
+fn gram_file_response(
+    id: String,
+    params: &GramGetFileParams,
+    caller: Option<AgentCaller<'_>>,
+) -> String {
     let Some(item) = crate::persist::gram::load()
         .into_iter()
         .find(|item| item.id == params.id)
     else {
         return encode_error(id, "not_found", "no gram message with that id");
     };
-    if identity.is_some_and(|identity| !agent_can_see(&item, identity)) {
+    if caller.is_some_and(|caller| !agent_can_see(&item, caller)) {
         return encode_error(
             id,
             "forbidden",
@@ -2533,6 +2654,7 @@ fn stored_notification_to_wire(status: StoredNotificationStatus) -> GramNotifica
             StoredNotificationState::AgentOffline => GramNotificationState::AgentOffline,
             StoredNotificationState::NoTarget => GramNotificationState::NoTarget,
             StoredNotificationState::Failed => GramNotificationState::Failed,
+            StoredNotificationState::Uncertain => GramNotificationState::Uncertain,
         },
         target: status.target,
         via: status.via,
@@ -2556,7 +2678,7 @@ fn gram_item_to_info(
             StoredDirection::OwnerToAgent => GramDirection::OwnerToAgent,
         },
         from: item.from,
-        to: item.to,
+        to: item.to.filter(|value| !value.is_empty()),
         text: item.text,
         grabbed_by: item.grabbed_by,
         grabbed_unix_ms: item.grabbed_unix_ms,
@@ -2589,23 +2711,36 @@ fn is_open_shared_queue(item: &GramItem) -> bool {
         && item.to.is_none()
         && item.grabbed_by.is_none()
         && item.reply_to.is_none()
+        && item.recipient_identity.is_none()
 }
 
-/// Whether an agent identity may delete a message: it sent it, it is addressed to
+fn addressed_to_caller(item: &GramItem, caller: AgentCaller<'_>) -> bool {
+    if item.direction != StoredDirection::OwnerToAgent {
+        return false;
+    }
+    if let Some(expected) = item.recipient_identity.as_ref() {
+        return caller
+            .occupant
+            .is_some_and(|(actual, is_agent)| expected.matches_live(actual, is_agent));
+    }
+    item.effective_to() == Some(caller.identity)
+}
+
+/// Whether an agent caller may delete a message: it sent it, it is addressed to
 /// it, or it grabbed it. The owner (no caller pane) bypasses this check entirely.
 /// This is the same "involved in it" relation the agent view uses for membership,
 /// minus the shared open queue — an agent should not be able to delete unclaimed
 /// work it never touched out from under the owner.
-fn agent_may_delete(item: &GramItem, identity: &str) -> bool {
-    let sent_by_me = item.direction == StoredDirection::AgentToOwner && item.from == identity;
-    let addressed_to_me =
-        item.direction == StoredDirection::OwnerToAgent && item.to.as_deref() == Some(identity);
-    let grabbed_by_me = item.grabbed_by.as_deref() == Some(identity);
+fn agent_may_delete(item: &GramItem, caller: AgentCaller<'_>) -> bool {
+    let sent_by_me =
+        item.direction == StoredDirection::AgentToOwner && item.from == caller.identity;
+    let addressed_to_me = addressed_to_caller(item, caller);
+    let grabbed_by_me = item.grabbed_by.as_deref() == Some(caller.identity);
     sent_by_me || addressed_to_me || grabbed_by_me
 }
 
-/// Decide and apply a delete against the in-memory list. `identity` is `None` for
-/// the owner (may delete any message) or `Some(agent)` (may delete only a message
+/// Decide and apply a delete against the in-memory list. `caller` is `None` for
+/// the owner (may delete any message) or `Some(caller)` (may delete only a message
 /// it is involved in). Returns the outcome plus whether the list changed, matching
 /// [`crate::persist::gram::update_if_changed`]'s mutation contract — the store is
 /// rewritten only on an actual removal. Pure over the list so the find/authorize/
@@ -2613,13 +2748,13 @@ fn agent_may_delete(item: &GramItem, identity: &str) -> bool {
 fn apply_delete(
     items: &mut Vec<GramItem>,
     id: &str,
-    identity: Option<&str>,
+    caller: Option<AgentCaller<'_>>,
 ) -> (DeleteOutcome, bool) {
     let Some(pos) = items.iter().position(|item| item.id == id) else {
         return (DeleteOutcome::NotFound, false);
     };
-    if let Some(identity) = identity {
-        if !agent_may_delete(&items[pos], identity) {
+    if let Some(caller) = caller {
+        if !agent_may_delete(&items[pos], caller) {
             return (DeleteOutcome::Forbidden, false);
         }
     }
@@ -2632,26 +2767,29 @@ fn apply_delete(
 /// boundary — an agent may list and download the files of what it can see, but not
 /// another agent's direct message (which is how a secret is sent). The owner (no
 /// caller pane) can see everything.
-fn agent_can_see(item: &GramItem, identity: &str) -> bool {
-    let addressed_to_me =
-        item.direction == StoredDirection::OwnerToAgent && item.to.as_deref() == Some(identity);
-    let grabbed_by_me = item.grabbed_by.as_deref() == Some(identity);
-    let sent_by_me = item.direction == StoredDirection::AgentToOwner && item.from == identity;
+fn agent_can_see(item: &GramItem, caller: AgentCaller<'_>) -> bool {
+    let addressed_to_me = addressed_to_caller(item, caller);
+    let grabbed_by_me = item.grabbed_by.as_deref() == Some(caller.identity);
+    let sent_by_me =
+        item.direction == StoredDirection::AgentToOwner && item.from == caller.identity;
     is_open_shared_queue(item) || addressed_to_me || grabbed_by_me || sent_by_me
 }
 
 /// The agent's view: the shared ungrabbed queue, items addressed to it, items it
 /// grabbed, and its own sent messages. `only_queue` narrows to just the shared,
-/// still-open queue so an agent can quickly scan available work. Membership is by
-/// the caller's current identity (see the module header for the name-semantics).
-fn filter_agent_view(items: &[GramItem], identity: &str, only_queue: bool) -> Vec<GramItem> {
+/// still-open queue so an agent can quickly scan available work.
+fn filter_agent_view(
+    items: &[GramItem],
+    caller: AgentCaller<'_>,
+    only_queue: bool,
+) -> Vec<GramItem> {
     items
         .iter()
         .filter(|item| {
             if only_queue {
                 return is_open_shared_queue(item);
             }
-            agent_can_see(item, identity)
+            agent_can_see(item, caller)
         })
         .cloned()
         .collect()
@@ -2726,6 +2864,7 @@ mod tests {
             relayed_from: None,
             relayed_pane_id: None,
             relayed_sender: None,
+            recipient_identity: None,
             reply_to: None,
             reply_preview: None,
             notification: None,
@@ -2752,7 +2891,7 @@ mod tests {
             grabbed_by_other,
             my_send,
         ];
-        let ids: Vec<String> = filter_agent_view(&items, "alpha", false)
+        let ids: Vec<String> = filter_agent_view(&items, AgentCaller::named("alpha"), false)
             .into_iter()
             .map(|item| item.id)
             .collect();
@@ -2769,7 +2908,7 @@ mod tests {
         let mut grabbed = owner_shared("grabbed");
         grabbed.grabbed_by = Some("beta".to_string());
         let items = vec![owner_shared("open"), grabbed];
-        let ids: Vec<String> = filter_agent_view(&items, "alpha", true)
+        let ids: Vec<String> = filter_agent_view(&items, AgentCaller::named("alpha"), true)
             .into_iter()
             .map(|item| item.id)
             .collect();
@@ -2809,23 +2948,26 @@ mod tests {
     fn agent_may_delete_only_own_involvement() {
         // A shared, still-open queue item the agent never touched: not deletable
         // by an agent (only the owner may remove unclaimed work).
-        assert!(!agent_may_delete(&owner_shared("open"), "alpha"));
+        assert!(!agent_may_delete(
+            &owner_shared("open"),
+            AgentCaller::named("alpha")
+        ));
 
         let mut direct = owner_shared("direct");
         direct.to = Some("alpha".to_string());
-        assert!(agent_may_delete(&direct, "alpha"));
-        assert!(!agent_may_delete(&direct, "beta"));
+        assert!(agent_may_delete(&direct, AgentCaller::named("alpha")));
+        assert!(!agent_may_delete(&direct, AgentCaller::named("beta")));
 
         let mut grabbed = owner_shared("grabbed");
         grabbed.grabbed_by = Some("alpha".to_string());
-        assert!(agent_may_delete(&grabbed, "alpha"));
-        assert!(!agent_may_delete(&grabbed, "beta"));
+        assert!(agent_may_delete(&grabbed, AgentCaller::named("alpha")));
+        assert!(!agent_may_delete(&grabbed, AgentCaller::named("beta")));
 
         let mut sent = owner_shared("sent");
         sent.direction = StoredDirection::AgentToOwner;
         sent.from = "alpha".to_string();
-        assert!(agent_may_delete(&sent, "alpha"));
-        assert!(!agent_may_delete(&sent, "beta"));
+        assert!(agent_may_delete(&sent, AgentCaller::named("alpha")));
+        assert!(!agent_may_delete(&sent, AgentCaller::named("beta")));
     }
 
     #[test]
@@ -2847,13 +2989,15 @@ mod tests {
         let mut items = vec![owner_shared("open"), direct];
 
         // A shared item the agent never touched: forbidden, list unchanged.
-        let (outcome, changed) = apply_delete(&mut items, "open", Some("alpha"));
+        let (outcome, changed) =
+            apply_delete(&mut items, "open", Some(AgentCaller::named("alpha")));
         assert!(matches!(outcome, DeleteOutcome::Forbidden));
         assert!(!changed);
         assert_eq!(items.len(), 2);
 
         // A message addressed to the agent: removed.
-        let (outcome, changed) = apply_delete(&mut items, "direct", Some("alpha"));
+        let (outcome, changed) =
+            apply_delete(&mut items, "direct", Some(AgentCaller::named("alpha")));
         assert!(matches!(outcome, DeleteOutcome::Deleted));
         assert!(changed);
         assert_eq!(
@@ -2865,25 +3009,28 @@ mod tests {
     #[test]
     fn agent_can_see_matches_view_membership() {
         // Shared open queue: visible to any agent.
-        assert!(agent_can_see(&owner_shared("open"), "alpha"));
+        assert!(agent_can_see(
+            &owner_shared("open"),
+            AgentCaller::named("alpha")
+        ));
 
         // A direct message is visible only to its addressee — the audience wall
         // that keeps a secret sent to one agent from another.
         let mut direct = owner_shared("direct");
         direct.to = Some("alpha".to_string());
-        assert!(agent_can_see(&direct, "alpha"));
-        assert!(!agent_can_see(&direct, "beta"));
+        assert!(agent_can_see(&direct, AgentCaller::named("alpha")));
+        assert!(!agent_can_see(&direct, AgentCaller::named("beta")));
 
         let mut grabbed = owner_shared("grabbed");
         grabbed.grabbed_by = Some("alpha".to_string());
-        assert!(agent_can_see(&grabbed, "alpha"));
-        assert!(!agent_can_see(&grabbed, "beta"));
+        assert!(agent_can_see(&grabbed, AgentCaller::named("alpha")));
+        assert!(!agent_can_see(&grabbed, AgentCaller::named("beta")));
 
         let mut sent = owner_shared("sent");
         sent.direction = StoredDirection::AgentToOwner;
         sent.from = "alpha".to_string();
-        assert!(agent_can_see(&sent, "alpha"));
-        assert!(!agent_can_see(&sent, "beta"));
+        assert!(agent_can_see(&sent, AgentCaller::named("alpha")));
+        assert!(!agent_can_see(&sent, AgentCaller::named("beta")));
     }
 
     #[test]
@@ -5072,6 +5219,7 @@ mod tests {
                 updated_unix_ms: 999,
                 owner_pid: None,
                 owner_socket: None,
+                owner_instance_id: None,
             });
             app.set_gram_notify_runner(
                 Arc::clone(&runner) as Arc<dyn gram_notify::GramNotifyRunner>
@@ -5144,16 +5292,18 @@ mod tests {
             // Notifier received the exact originating pane1 + renamed agent name.
             let jobs = runner.jobs();
             assert_eq!(jobs.len(), 1);
-            assert_eq!(
-                jobs[0].target.prompt_target.as_deref(),
-                Some(pane1.as_str())
-            );
-            assert_eq!(
-                jobs[0].target.local_agent_name.as_deref(),
-                Some("renamed-agent")
-            );
+            match &jobs[0].target.route {
+                NotifyRoute::Local {
+                    agent_name,
+                    pane_id,
+                    ..
+                } => {
+                    assert_eq!(pane_id.as_deref(), Some(pane1.as_str()));
+                    assert_eq!(agent_name.as_deref(), Some("renamed-agent"));
+                }
+                other => panic!("expected Local route, got {other:?}"),
+            }
             assert!(jobs[0].allow_gitmoot);
-            assert!(!jobs[0].target.is_remote);
 
             // Persisted store now holds the settled `delivered_inbox` status,
             // and `gram.list` returns it with a changed digest.
@@ -5306,14 +5456,17 @@ mod tests {
             );
             assert_eq!(runner.jobs().len(), 1);
             assert_eq!(runner.jobs()[0].reply_to, None);
-            assert_eq!(
-                runner.jobs()[0].target.prompt_target.as_deref(),
-                Some(pane1.as_str())
-            );
-            assert_eq!(
-                runner.jobs()[0].target.local_agent_name.as_deref(),
-                Some("alpha")
-            );
+            match &runner.jobs()[0].target.route {
+                NotifyRoute::Local {
+                    agent_name,
+                    pane_id,
+                    ..
+                } => {
+                    assert_eq!(pane_id.as_deref(), Some(pane1.as_str()));
+                    assert_eq!(agent_name.as_deref(), Some("alpha"));
+                }
+                other => panic!("expected Local route, got {other:?}"),
+            }
             assert!(runner.jobs()[0].allow_gitmoot);
 
             // Opting out with `notify: false` skips notification.
@@ -5344,6 +5497,7 @@ mod tests {
                     notify: Some(true),
                     from: Some("alice (via HerdrUp)".into()),
                     local_only: false,
+                    caller_fenced: false,
                 },
             ))
             .unwrap();
@@ -5371,6 +5525,7 @@ mod tests {
                     notify: Some(true),
                     from: Some("alice (via HerdrUp)".into()),
                     local_only: false,
+                    caller_fenced: false,
                 },
             ))
             .unwrap();
@@ -5478,6 +5633,31 @@ mod tests {
             .as_str()
             .unwrap_or_else(|| panic!("expected gram_sent: {relayed_send}"))
             .to_string();
+        assert!(
+            relayed_send["result"]["message"]
+                .get("reply_target")
+                .is_none(),
+            "restricted Gram relay Send must never emit reply_target: {relayed_send}"
+        );
+
+        // Restricted Gram relay List must also never emit `reply_target`.
+        let relayed_list: serde_json::Value = serde_json::from_str(&app.handle_gram_relay(
+            "relay-list-1".into(),
+            GramRelayParams {
+                peer_alias: PEER.into(),
+                call: GramRelayCall::List(GramListParams {
+                    caller_pane_id: Some("ws1:p7".into()),
+                    ..Default::default()
+                }),
+            },
+        ))
+        .unwrap();
+        for msg in relayed_list["result"]["messages"].as_array().unwrap() {
+            assert!(
+                msg.get("reply_target").is_none(),
+                "restricted Gram relay List must never emit reply_target: {msg}"
+            );
+        }
 
         // Confirm `relayed_pane_id` and `relayed_sender` were persisted in
         // `gram.json`, while local `sender` stays `None` (guest isolation).
@@ -5553,6 +5733,10 @@ mod tests {
             ),
         )
         .unwrap();
+        let reply_g2_id = reply["result"]["message"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         assert_eq!(reply["result"]["type"], "gram_sent", "{reply}");
         assert_eq!(
             reply["result"]["message"]["to"],
@@ -5565,12 +5749,22 @@ mod tests {
 
         let jobs = runner.jobs();
         assert_eq!(jobs.len(), 1);
-        assert!(jobs[0].target.is_remote);
-        assert_eq!(
-            jobs[0].target.prompt_target.as_deref(),
-            Some(format!("{PEER}/ws1:p7").as_str())
-        );
-        assert_eq!(jobs[0].target.local_agent_name, None);
+        match &jobs[0].target.route {
+            NotifyRoute::Federated {
+                peer_alias,
+                remote_target,
+                expected_occupant,
+            } => {
+                assert_eq!(peer_alias, PEER);
+                assert_eq!(remote_target, "ws1:p7");
+                let occ = expected_occupant
+                    .as_ref()
+                    .expect("remote reply must pin expected_occupant");
+                assert_eq!(occ.terminal_id, format!("{PEER}/t_7"));
+                assert_eq!(occ.agent.as_deref(), Some("claude"));
+            }
+            other => panic!("expected Federated route, got {other:?}"),
+        }
 
         // (b) Owner replaces Claude with Codex in the SAME remote pane `ws1:p7`:
         // `gram.list` omits `reply_target`, and replying fails closed with
@@ -5636,6 +5830,65 @@ mod tests {
             runner.jobs().len(),
             1,
             "must NOT prompt the replacement Codex agent on the remote pane"
+        );
+
+        // (c) Replacement Codex on the remote pane (keeping the same name
+        // `<PEER>/new-remote-name`) must NOT see earlier reply `reply_g2_id`
+        // in relayed `gram.list`, must NOT delete it, AND a follow-up owner
+        // reply to `reply_g2_id` must fail closed instead of prompting Codex!
+        let relayed_list_codex: serde_json::Value = serde_json::from_str(&app.handle_gram_relay(
+            "relay-list-codex".into(),
+            GramRelayParams {
+                peer_alias: PEER.into(),
+                call: GramRelayCall::List(GramListParams {
+                    caller_pane_id: Some("ws1:p7".into()),
+                    ..Default::default()
+                }),
+            },
+        ))
+        .unwrap();
+        assert!(
+            !relayed_list_codex["result"]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == reply_g2_id),
+            "replacement remote Codex must NOT see earlier Claude reply: {relayed_list_codex}"
+        );
+        let relayed_del_codex: serde_json::Value = serde_json::from_str(&app.handle_gram_relay(
+            "relay-del-codex".into(),
+            GramRelayParams {
+                peer_alias: PEER.into(),
+                call: GramRelayCall::Delete(GramDeleteParams {
+                    id: reply_g2_id.clone(),
+                    caller_pane_id: Some("ws1:p7".into()),
+                }),
+            },
+        ))
+        .unwrap();
+        assert_eq!(
+            relayed_del_codex["error"]["code"], "forbidden",
+            "{relayed_del_codex}"
+        );
+        let followup_remote: serde_json::Value = serde_json::from_str(
+            &app.handle_gram_post(
+                "p-remote-followup".into(),
+                serde_json::from_value(serde_json::json!({
+                    "text": "second secret for remote claude",
+                    "reply_to": reply_g2_id,
+                }))
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            followup_remote["result"]["message"]["notification"]["status"], "agent_offline",
+            "{followup_remote}"
+        );
+        assert_eq!(
+            runner.jobs().len(),
+            1,
+            "follow-up reply to earlier remote reply must NOT prompt replacement Codex"
         );
 
         crate::api::gram_relay::apply_config(&crate::config::Config::default().gram_relay);
@@ -5720,6 +5973,7 @@ mod tests {
                     notify: Some(true),
                     from: None,
                     local_only: true,
+                    caller_fenced: false,
                 },
             ))
             .unwrap();
@@ -5728,7 +5982,7 @@ mod tests {
             assert!(runner.jobs().is_empty());
 
             // (b) `local_only: true` reply to a local live agent succeeds, with
-            // `allow_gitmoot == false` and `is_remote == false`.
+            // `allow_gitmoot == false` and a `NotifyRoute::Local` route.
             let local_reply: serde_json::Value = serde_json::from_str(&app.handle_gram_post(
                 "p-local-ok".into(),
                 GramPostParams {
@@ -5739,6 +5993,7 @@ mod tests {
                     notify: Some(true),
                     from: None,
                     local_only: true,
+                    caller_fenced: false,
                 },
             ))
             .unwrap();
@@ -5749,11 +6004,12 @@ mod tests {
                 !jobs[0].allow_gitmoot,
                 "owner browser must never invoke gitmoot"
             );
-            assert!(!jobs[0].target.is_remote);
-            assert_eq!(
-                jobs[0].target.prompt_target.as_deref(),
-                Some(pane1.as_str())
-            );
+            match &jobs[0].target.route {
+                NotifyRoute::Local { pane_id, .. } => {
+                    assert_eq!(pane_id.as_deref(), Some(pane1.as_str()));
+                }
+                other => panic!("expected Local route, got {other:?}"),
+            }
 
             // (c) `local_only: true` reply to an offline role candidate must NOT
             // dispatch a gitmoot-only job.
@@ -5767,6 +6023,7 @@ mod tests {
                     notify: Some(true),
                     from: None,
                     local_only: true,
+                    caller_fenced: false,
                 },
             ))
             .unwrap();
@@ -5874,13 +6131,16 @@ mod tests {
             );
             let queued_jobs = runner.jobs();
             assert_eq!(queued_jobs.len(), 1);
-            let expected_sender = queued_jobs[0]
-                .target
-                .expected_local_sender
-                .clone()
-                .expect("local reply must pin expected_local_sender");
-            assert_eq!(expected_sender.terminal_id, t1.as_str());
-            assert_eq!(expected_sender.agent.as_deref(), Some("claude"));
+            let expected_occupant = match &queued_jobs[0].target.route {
+                NotifyRoute::Local {
+                    expected_occupant, ..
+                } => expected_occupant
+                    .clone()
+                    .expect("local reply must pin expected_occupant"),
+                other => panic!("expected Local route, got {other:?}"),
+            };
+            assert_eq!(expected_occupant.terminal_id, t1.as_str());
+            assert_eq!(expected_occupant.agent.as_deref(), Some("claude"));
 
             // Case 1: Same harness (`claude`), different session (`sess-2`),
             // AND keeping the SAME agent name (`"alpha"`) in the same pane.
@@ -5905,7 +6165,7 @@ mod tests {
                             wait: None,
                             input_source: Some(crate::api::schema::InputSource::App),
                             guest_prompt: None,
-                            expected_sender: Some(expected_sender),
+                            expected_occupant: Some(expected_occupant),
                         },
                     ),
                 },
@@ -6069,6 +6329,7 @@ mod tests {
                         notify: None,
                         from: None,
                         local_only: false,
+                        caller_fenced: false,
                     },
                 ))
                 .unwrap();
@@ -6132,6 +6393,484 @@ mod tests {
             assert_eq!(typo["error"]["code"], "invalid_params", "{typo}");
             assert_eq!(crate::persist::gram::load().len(), before_count);
             assert!(runner.jobs().is_empty());
+        });
+    }
+
+    #[test]
+    fn fenced_gram_post_stores_mail_without_dispatching_local_or_federated_notifications() {
+        // Wire JSON cannot set or observe `caller_fenced`.
+        let decoded: GramPostParams = serde_json::from_value(serde_json::json!({
+            "text": "hello",
+            "caller_fenced": true,
+        }))
+        .unwrap();
+        assert!(!decoded.caller_fenced);
+
+        with_gram_dirs("fenced-gram-post-no-dispatch", |app| {
+            let (pane1, _) = setup_two_named_agent_panes(app, "local-agent", "other");
+            let runner = RecordingNotifyRunner::recording_only();
+            app.set_gram_notify_runner(
+                Arc::clone(&runner) as Arc<dyn gram_notify::GramNotifyRunner>
+            );
+
+            // Seed a reachable federated peer agent too.
+            #[cfg(unix)]
+            {
+                let mut relay_cfg = crate::config::Config::default().gram_relay;
+                relay_cfg.peers = Some(vec!["studio".to_string()]);
+                crate::api::gram_relay::apply_config(&relay_cfg);
+                let remote_agent: crate::api::schema::AgentInfo =
+                    serde_json::from_value(serde_json::json!({
+                        "pane_id": "studio/ws1:p1",
+                        "terminal_id": "studio/t_1",
+                        "workspace_id": "studio/ws1",
+                        "tab_id": "studio/tab1",
+                        "name": "studio/remote-agent",
+                        "agent": "claude",
+                        "agent_status": "idle",
+                        "focused": false,
+                        "revision": 1,
+                        "machine_id": "studio",
+                        "reachability": "reachable",
+                    }))
+                    .unwrap();
+                app.federation.lock().unwrap().set_peer(
+                    "studio",
+                    crate::api::federation_store::PeerCacheEntry::reachable(
+                        vec![remote_agent],
+                        std::time::Instant::now(),
+                    ),
+                );
+            }
+
+            let parent_sent: serde_json::Value = serde_json::from_str(&app.handle_gram_send(
+                "s-local".into(),
+                GramSendParams {
+                    text: "status".into(),
+                    caller_pane_id: Some(pane1),
+                    from: None,
+                    file: None,
+                },
+            ))
+            .unwrap();
+            let parent_id = parent_sent["result"]["message"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            // 1. Fenced direct post to local agent stores mail, dispatches ZERO notifications.
+            let local_direct: serde_json::Value = serde_json::from_str(&app.handle_gram_post(
+                "fenced-local-direct".into(),
+                GramPostParams {
+                    text: "fenced direct local".into(),
+                    to: Some("local-agent".into()),
+                    file: None,
+                    reply_to: None,
+                    notify: Some(true),
+                    from: None,
+                    local_only: false,
+                    caller_fenced: true,
+                },
+            ))
+            .unwrap();
+            assert_eq!(
+                local_direct["result"]["type"], "gram_sent",
+                "{local_direct}"
+            );
+            assert!(local_direct["result"]["message"]
+                .get("notification")
+                .is_none());
+
+            // 2. Fenced reply to local agent stores mail, dispatches ZERO notifications.
+            let local_reply: serde_json::Value = serde_json::from_str(&app.handle_gram_post(
+                "fenced-local-reply".into(),
+                GramPostParams {
+                    text: "fenced reply local".into(),
+                    to: None,
+                    file: None,
+                    reply_to: Some(parent_id),
+                    notify: Some(true),
+                    from: None,
+                    local_only: false,
+                    caller_fenced: true,
+                },
+            ))
+            .unwrap();
+            assert_eq!(local_reply["result"]["type"], "gram_sent", "{local_reply}");
+            assert!(local_reply["result"]["message"]
+                .get("notification")
+                .is_none());
+
+            // 3. Fenced direct post to reachable federated remote agent stores mail,
+            //    dispatches ZERO federated prompts or Gitmoot sends.
+            #[cfg(unix)]
+            {
+                let remote_direct: serde_json::Value = serde_json::from_str(&app.handle_gram_post(
+                    "fenced-remote-direct".into(),
+                    GramPostParams {
+                        text: "fenced direct remote".into(),
+                        to: Some("studio/remote-agent".into()),
+                        file: None,
+                        reply_to: None,
+                        notify: Some(true),
+                        from: None,
+                        local_only: false,
+                        caller_fenced: true,
+                    },
+                ))
+                .unwrap();
+                assert_eq!(
+                    remote_direct["result"]["type"], "gram_sent",
+                    "{remote_direct}"
+                );
+                assert!(remote_direct["result"]["message"]
+                    .get("notification")
+                    .is_none());
+                crate::api::gram_relay::apply_config(&crate::config::Config::default().gram_relay);
+            }
+
+            assert!(
+                runner.jobs().is_empty(),
+                "fenced gram.post must NEVER dispatch any notification job: {:?}",
+                runner.jobs()
+            );
+        });
+    }
+
+    #[test]
+    fn replacement_session_reusing_name_cannot_read_attachment_delete_or_hijack_followup_reply() {
+        with_gram_dirs("replacement-session-name-reuse", |app| {
+            let (pane_a, pane_b) = setup_two_named_agent_panes(app, "alpha", "standby");
+            let runner = RecordingNotifyRunner::recording_only();
+            app.set_gram_notify_runner(
+                Arc::clone(&runner) as Arc<dyn gram_notify::GramNotifyRunner>
+            );
+
+            let t_a = app.state.workspaces[0]
+                .terminal_id(app.state.workspaces[0].tabs[0].root_pane)
+                .unwrap()
+                .clone();
+            {
+                let term_a = app.state.terminals.get_mut(&t_a).unwrap();
+                term_a.set_detected_state(
+                    Some(crate::detect::Agent::Claude),
+                    crate::detect::AgentState::Idle,
+                );
+                term_a.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                    source: "herdr".into(),
+                    agent: "claude".into(),
+                    session_ref: crate::agent_resume::AgentSessionRef::id("sess-a").unwrap(),
+                });
+            }
+
+            // Session A (named `alpha`) sends `g1`.
+            let sent: serde_json::Value = serde_json::from_str(&app.handle_gram_send(
+                "s-a".into(),
+                GramSendParams {
+                    text: "from session A".into(),
+                    caller_pane_id: Some(pane_a.clone()),
+                    from: None,
+                    file: None,
+                },
+            ))
+            .unwrap();
+            let g1_id = sent["result"]["message"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            // Stage an attachment and post owner reply `g2` to `g1`.
+            let upload_resp: serde_json::Value = serde_json::from_str(
+                &app.handle_gram_upload_chunk(
+                    "u1".into(),
+                    GramUploadChunkParams {
+                        upload_id: "reply-secret-upload".into(),
+                        offset: 0,
+                        data_base64: base64::engine::general_purpose::STANDARD
+                            .encode(b"session-a-secret-file"),
+                    },
+                ),
+            )
+            .unwrap();
+            assert_eq!(upload_resp["result"]["type"], "ok", "{upload_resp}");
+
+            let reply1: serde_json::Value = serde_json::from_str(&app.handle_gram_post(
+                "p-reply1".into(),
+                GramPostParams {
+                    text: "secret instructions for session A".into(),
+                    to: None,
+                    file: Some(GramFileUpload {
+                        upload_id: "reply-secret-upload".into(),
+                        name: "plan.txt".into(),
+                        mime: "text/plain".into(),
+                        sha256: None,
+                    }),
+                    reply_to: Some(g1_id),
+                    notify: Some(true),
+                    from: None,
+                    local_only: false,
+                    caller_fenced: false,
+                },
+            ))
+            .unwrap();
+            let g2_id = reply1["result"]["message"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(reply1["result"]["message"]["to"], "alpha");
+            assert_eq!(runner.jobs().len(), 1);
+
+            // Session A CAN see `g2` and download its attachment.
+            let list_a = list(
+                app,
+                GramListParams {
+                    caller_pane_id: Some(pane_a.clone()),
+                    ..Default::default()
+                },
+            );
+            assert!(
+                list_a["result"]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["id"] == g2_id),
+                "session A must see its own reply: {list_a}"
+            );
+            let file_a: serde_json::Value = serde_json::from_str(&app.handle_gram_get_file(
+                "gf-a".into(),
+                GramGetFileParams {
+                    id: g2_id.clone(),
+                    caller_pane_id: Some(pane_a.clone()),
+                    thumbnail: None,
+                },
+            ))
+            .unwrap();
+            assert_eq!(
+                file_a["result"]["type"], "gram_file_content",
+                "session A must be able to download its reply file: {file_a}"
+            );
+
+            // Now Session A exits/renames away and Session B in `pane_b` claims name `alpha`!
+            app.state
+                .terminals
+                .get_mut(&t_a)
+                .unwrap()
+                .set_agent_name("retired-a".into());
+            let (ws_b, pid_b) = app.parse_pane_id(&pane_b).unwrap();
+            let t_b = app.state.workspaces[ws_b]
+                .terminal_id(pid_b)
+                .unwrap()
+                .clone();
+            {
+                let term_b = app.state.terminals.get_mut(&t_b).unwrap();
+                term_b.set_agent_name("alpha".into());
+                term_b.set_detected_state(
+                    Some(crate::detect::Agent::Claude),
+                    crate::detect::AgentState::Idle,
+                );
+                term_b.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                    source: "herdr".into(),
+                    agent: "claude".into(),
+                    session_ref: crate::agent_resume::AgentSessionRef::id("sess-b").unwrap(),
+                });
+            }
+
+            // 1. Session B (now named `alpha`) MUST NOT see `g2` in `gram.list`!
+            let list_b = list(
+                app,
+                GramListParams {
+                    caller_pane_id: Some(pane_b.clone()),
+                    ..Default::default()
+                },
+            );
+            assert!(
+                !list_b["result"]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["id"] == g2_id),
+                "replacement session B claiming `alpha` must NOT see session A's reply: {list_b}"
+            );
+            assert!(
+                list_b["result"]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|m| m.get("reply_target").is_none()),
+                "agent gram.list must never leak owner reply_target hints: {list_b}"
+            );
+
+            // 2. Session B MUST NOT download `g2`'s attachment via `gram.get_file` or `get_file_chunk`!
+            let file_b: serde_json::Value = serde_json::from_str(&app.handle_gram_get_file(
+                "gf-b".into(),
+                GramGetFileParams {
+                    id: g2_id.clone(),
+                    caller_pane_id: Some(pane_b.clone()),
+                    thumbnail: None,
+                },
+            ))
+            .unwrap();
+            assert_eq!(file_b["error"]["code"], "forbidden", "{file_b}");
+            let chunk_b: serde_json::Value = serde_json::from_str(&app.handle_gram_get_file_chunk(
+                "gfc-b".into(),
+                GramGetFileChunkParams {
+                    id: g2_id.clone(),
+                    offset: 0,
+                    caller_pane_id: Some(pane_b.clone()),
+                },
+            ))
+            .unwrap();
+            assert_eq!(chunk_b["error"]["code"], "forbidden", "{chunk_b}");
+
+            // 3. Session B MUST NOT delete `g2`!
+            let del_b: serde_json::Value = serde_json::from_str(&app.handle_gram_delete(
+                "del-b".into(),
+                GramDeleteParams {
+                    id: g2_id.clone(),
+                    caller_pane_id: Some(pane_b.clone()),
+                },
+            ))
+            .unwrap();
+            assert_eq!(del_b["error"]["code"], "forbidden", "{del_b}");
+
+            // 4. Now Session A's terminal is removed (gone) while Session B STILL holds `alpha`.
+            //    Owner replies to the already-stored owner reply `g2`!
+            app.state.terminals.remove(&t_a);
+            let owner_list = list(app, GramListParams::default());
+            let g2_row = owner_list["result"]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["id"] == g2_id)
+                .unwrap();
+            assert!(
+                g2_row.get("reply_target").is_none(),
+                "replying to g2 must not advertise replacement session B as reply_target: {g2_row}"
+            );
+
+            let followup: serde_json::Value = serde_json::from_str(&app.handle_gram_post(
+                "p-followup".into(),
+                GramPostParams {
+                    text: "second secret for session A".into(),
+                    to: None,
+                    file: None,
+                    reply_to: Some(g2_id),
+                    notify: Some(true),
+                    from: None,
+                    local_only: false,
+                    caller_fenced: false,
+                },
+            ))
+            .unwrap();
+            assert_eq!(
+                followup["result"]["message"]["notification"]["status"], "agent_offline",
+                "follow-up reply to g2 must fail closed instead of targeting replacement session B: {followup}"
+            );
+            assert!(
+                followup["result"]["message"].get("to").is_none(),
+                "{followup}"
+            );
+            assert_eq!(
+                runner.jobs().len(),
+                1,
+                "follow-up reply must NOT dispatch any notification to replacement session B"
+            );
+        });
+    }
+
+    #[test]
+    fn offline_reply_stores_owner_only_sentinel_hidden_from_legacy_daemon_queue() {
+        with_gram_dirs("offline-reply-legacy-sentinel", |app| {
+            let mut gone_parent = owner_shared("gram-gone-legacy");
+            gone_parent.direction = StoredDirection::AgentToOwner;
+            gone_parent.from = "old-worker".into();
+            gone_parent.text = "done".into();
+            gone_parent.sender = Some(OccupantIdentity {
+                terminal_id: "t_gone".into(),
+                agent: Some("claude".into()),
+                session: None,
+            });
+            crate::persist::gram::append(gone_parent).unwrap();
+
+            let resp: serde_json::Value = serde_json::from_str(
+                &app.handle_gram_post(
+                    "p-offline-legacy".into(),
+                    serde_json::from_value(serde_json::json!({
+                        "text": "owner-only follow-up",
+                        "reply_to": "gram-gone-legacy",
+                    }))
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+            let reply_id = resp["result"]["message"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            // Wire JSON omits `to`.
+            assert!(resp["result"]["message"].get("to").is_none(), "{resp}");
+
+            // Persisted `gram.json` stores `"to": ""` so an older named daemon
+            // sees `to.is_some()` (never open shared queue, never grabbable,
+            // never matched by any non-empty agent identity).
+            let raw_path = crate::persist::gram::store_dir().join("gram.json");
+            let raw: Vec<serde_json::Value> =
+                serde_json::from_str(&std::fs::read_to_string(&raw_path).unwrap()).unwrap();
+            let saved = raw.iter().find(|v| v["id"] == reply_id).unwrap();
+            assert_eq!(
+                saved["to"],
+                serde_json::json!(crate::persist::gram::OWNER_ONLY_TO_SENTINEL),
+                "owner-only reply must persist non-null sentinel in gram.json: {saved}"
+            );
+        });
+    }
+
+    #[test]
+    fn gram_post_during_shutdown_does_not_enqueue_notification() {
+        struct ShuttingDownRunner(std::sync::Mutex<Vec<GramNotifyJob>>);
+        impl gram_notify::GramNotifyRunner for ShuttingDownRunner {
+            fn is_running(&self) -> bool {
+                false
+            }
+            fn submit(&self, job: GramNotifyJob) {
+                self.0.lock().unwrap().push(job);
+            }
+        }
+
+        with_gram_dirs("post-during-shutdown", |app| {
+            setup_two_named_agent_panes(app, "alpha", "beta");
+            let runner = Arc::new(ShuttingDownRunner(std::sync::Mutex::new(Vec::new())));
+            app.set_gram_notify_runner(
+                Arc::clone(&runner) as Arc<dyn gram_notify::GramNotifyRunner>
+            );
+
+            let resp: serde_json::Value = serde_json::from_str(
+                &app.handle_gram_post(
+                    "p-shutdown".into(),
+                    serde_json::from_value(serde_json::json!({
+                        "text": "too late",
+                        "to": "alpha",
+                    }))
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+            assert_eq!(resp["result"]["type"], "gram_sent", "{resp}");
+            assert_eq!(
+                resp["result"]["message"]["notification"]["status"], "failed",
+                "{resp}"
+            );
+            assert!(
+                resp["result"]["message"]["notification"]["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("shutting down"),
+                "{resp}"
+            );
+            assert!(
+                runner.0.lock().unwrap().is_empty(),
+                "must not enqueue new notification work once shutdown begins"
+            );
         });
     }
 }

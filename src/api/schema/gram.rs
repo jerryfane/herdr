@@ -81,6 +81,7 @@ pub enum GramNotificationState {
     AgentOffline,
     NoTarget,
     Failed,
+    Uncertain,
     #[serde(other)]
     Unknown,
 }
@@ -133,6 +134,12 @@ pub struct GramPostParams {
     #[serde(skip)]
     #[schemars(skip)]
     pub local_only: bool,
+    /// Internal only: set by `fence_gate` when a fenced pane posts a Gram so
+    /// the post stays mail-only and never enqueues owner-authorized prompt or
+    /// `gitmoot` notification dispatch. Never read from the wire.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub caller_fenced: bool,
 }
 
 /// `gram.list` — read messages. The audience is chosen by `caller_pane_id`:

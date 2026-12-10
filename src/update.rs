@@ -2700,6 +2700,7 @@ mod tests {
                 agent_transcript_ci: false,
                 agent_background_work: false,
                 gram_reply: false,
+                agent_prompt_expected_occupant: false,
             }),
         };
         let missing_baseline = crate::api::RuntimeStatus {
@@ -2818,6 +2819,7 @@ mod tests {
                     agent_transcript_ci: false,
                     agent_background_work: false,
                     gram_reply: false,
+                    agent_prompt_expected_occupant: false,
                 }),
             },
         };
@@ -3123,6 +3125,7 @@ mod tests {
                     agent_transcript_ci: false,
                     agent_background_work: false,
                     gram_reply: false,
+                    agent_prompt_expected_occupant: false,
                 }),
             },
         };

@@ -146,6 +146,8 @@ struct PeerRouteState {
     transcript_relay_entries: AtomicBool,
     /// The peer's latest poll advertised `agent_transcript_review`.
     agent_transcript_review: AtomicBool,
+    /// The peer's latest poll advertised `agent_prompt_expected_occupant`.
+    agent_prompt_expected_occupant: AtomicBool,
 }
 impl PeerRoute {
     pub(crate) fn new(
@@ -176,6 +178,7 @@ impl PeerRoute {
                 pane_send_bracketed_text: AtomicBool::new(false),
                 transcript_relay_entries: AtomicBool::new(false),
                 agent_transcript_review: AtomicBool::new(false),
+                agent_prompt_expected_occupant: AtomicBool::new(false),
             }),
             presentation: None,
             peer_channel: None,
@@ -259,6 +262,10 @@ impl PeerRoute {
             capabilities.is_some_and(|capabilities| capabilities.agent_transcript_review),
             Ordering::Release,
         );
+        self.state.agent_prompt_expected_occupant.store(
+            capabilities.is_some_and(|capabilities| capabilities.agent_prompt_expected_occupant),
+            Ordering::Release,
+        );
     }
 
     /// Record whether the peer's latest poll advertised `api_bridge_multi`.
@@ -320,6 +327,14 @@ impl PeerRoute {
     /// Whether the peer is known to honour `review` on `agent.transcript`.
     pub(crate) fn agent_transcript_review(&self) -> bool {
         self.state.agent_transcript_review.load(Ordering::Acquire)
+    }
+
+    /// Whether the peer is known to enforce `expected_occupant` on `agent.prompt`.
+    /// An unpolled peer, or one whose boot changed since its last poll, is not.
+    pub(crate) fn agent_prompt_expected_occupant(&self) -> bool {
+        self.state
+            .agent_prompt_expected_occupant
+            .load(Ordering::Acquire)
     }
 
     /// Whether the peer is known to serve `agent.answer_form`. An unpolled
