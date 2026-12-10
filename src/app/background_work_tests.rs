@@ -6,8 +6,12 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::api::transcript::TranscriptKind;
-use super::background_work::{count_item, ProbeItem, WorkerMemory};
-use super::BackgroundWorkResult;
+use super::background_work::BackgroundWorkResult;
+#[cfg(target_os = "linux")]
+use super::background_work::{count_item, ProbeItem};
+use super::BackgroundWorkBatch;
+#[cfg(target_os = "linux")]
+use crate::agent_transcript::background_work::BackgroundWorkProbe;
 use crate::agent_transcript::tests::{call, spawn_details, text, Fixture};
 use crate::api::schema::{
     AgentBackgroundWork, AgentListParams, EventData, EventKind, Method, Request,
@@ -26,13 +30,13 @@ fn refreshed(
     work: Option<AgentBackgroundWork>,
 ) -> AppEvent {
     AppEvent::AgentBackgroundWorkRefreshed {
-        results: vec![BackgroundWorkResult {
+        batch: BackgroundWorkBatch::Counted(vec![BackgroundWorkResult {
             terminal_id: terminal_id.clone(),
             kind: TranscriptKind::Omp {
                 path: path.to_path_buf(),
             },
             work,
-        }],
+        }]),
     }
 }
 
@@ -290,77 +294,156 @@ fn a_session_switch_is_announced_while_the_worker_still_counts() {
     assert!(listed_agent(&mut app).get("background_work").is_none());
 }
 
-#[test]
-fn an_agy_count_follows_the_conversation_agy_has_open_at_every_probe() {
-    // agy without its session hook: herdr learns the conversation only from
-    // the database agy has open.
-    let (mut app, terminal_id) = app_with_agent(Agent::Antigravity);
-    let kind = TranscriptKind::Agy {
-        shell_pid: None,
-        reported_session_id: None,
-        reported_session_path: None,
-        direct_path: None,
-    };
-    let dir = std::env::temp_dir().join(format!(
-        "herdr-bgwork-agy-switch-{}-{:?}",
+/// agy without its session hook switches conversations in the same process:
+/// the count follows the database it has open, never the conversation herdr
+/// remembered, and is unknown once it has none open.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_agy_count_follows_only_the_conversation_agy_has_open() {
+    let root = std::env::temp_dir().join(format!(
+        "herdr-bgwork-agy-live-{}-{}",
         std::process::id(),
-        std::thread::current().id()
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
     ));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    // Conversation A has no database yet (nothing runs); B is unreadable.
-    let first = dir.join("a.db");
-    let second = dir.join("b.db");
-    std::fs::write(&second, b"not a database").expect("write b");
-    let mut memory = WorkerMemory::default();
-    // One probe of the agent, with nothing changed since the last unless
-    // `force`, its answer delivered as the worker delivers it.
-    let mut probe = |app: &mut App, resolved: Option<std::path::PathBuf>, force: bool| {
-        crate::agent_transcript::agy::set_resolved_db_for_test(Some(resolved));
+    let conversations = root.join("conversations");
+    std::fs::create_dir_all(&conversations).expect("conversations dir");
+    let conv_a = "aaaaaaaa-0000-0000-0000-000000000001";
+    let conv_b = "bbbbbbbb-0000-0000-0000-000000000002";
+    let db_a = conversations.join(format!("{conv_a}.db"));
+    let db_b = conversations.join(format!("{conv_b}.db"));
+    crate::agent_transcript::agy::write_test_conversation_db(
+        &db_a,
+        conv_a,
+        Some("cccccccc-0000-0000-0000-000000000003"),
+    );
+    crate::agent_transcript::agy::write_test_conversation_db(&db_b, conv_b, None);
+    // A's database also sits where a remembered id resolves to, so a count
+    // that fell back to the remembered conversation would read A's work.
+    let previous_app_dir = std::env::var_os("ANTIGRAVITY_APP_DATA_DIR");
+    std::env::set_var("ANTIGRAVITY_APP_DATA_DIR", &root);
+
+    // The pane runs a real shell standing in for agy: whatever descriptors
+    // it holds are what the worker finds.
+    let mut config = Config::default();
+    config.terminal.default_shell = "/bin/sh".to_string();
+    let mut app = App::new(
+        &config,
+        crate::app::AppPolicy::TEST,
+        None,
+        tokio::sync::mpsc::unbounded_channel().1,
+        crate::api::EventHub::default(),
+    );
+    let ws_idx = app
+        .create_workspace_with_options(root.clone(), true)
+        .expect("workspace");
+    let pane_id = app.state.workspaces[ws_idx].tabs[0].root_pane;
+    let terminal_id = app.state.workspaces[ws_idx]
+        .terminal_id(pane_id)
+        .expect("pane terminal")
+        .clone();
+    app.state
+        .terminals
+        .get_mut(&terminal_id)
+        .expect("terminal")
+        .set_detected_state(Some(Agent::Antigravity), AgentState::Idle);
+    let public_pane = app.public_pane_id(ws_idx, pane_id).expect("public pane id");
+
+    // Runs `command` in the pane's shell and waits until it ran.
+    let run = |app: &App, command: &str, step: &str| {
+        let marker = root.join(step);
+        app.terminal_runtimes
+            .get(&terminal_id)
+            .expect("pane runtime")
+            .try_send_bytes(bytes::Bytes::from(format!(
+                "{command} && : > '{}'\n",
+                marker.display()
+            )))
+            .expect("shell input");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(marker.exists(), "the shell ran {command}");
+    };
+    let listed = |app: &mut App| -> Value {
+        let list: Value = serde_json::from_str(&app.handle_api_request(Request {
+            id: "list".into(),
+            method: Method::AgentList(AgentListParams { local_only: true }),
+        }))
+        .expect("agent.list response");
+        list["result"]["agents"]
+            .as_array()
+            .and_then(|agents| {
+                agents
+                    .iter()
+                    .find(|agent| agent["pane_id"].as_str() == Some(public_pane.as_str()))
+            })
+            .cloned()
+            .expect("the agy pane is listed")
+    };
+    // One probe of the agent as the worker runs it, the real resolver
+    // included, its answer delivered as the worker delivers it.
+    let mut probe = BackgroundWorkProbe::default();
+    let mut count = |app: &mut App| {
+        let terminal = app.state.terminals.get(&terminal_id).expect("terminal");
+        let kind = app
+            .background_work_session(ws_idx, pane_id, terminal)
+            .expect("an agy agent");
         let item = ProbeItem {
             terminal_id: terminal_id.clone(),
-            kind: kind.clone(),
-            force,
+            kind,
+            force: false,
         };
-        let work = count_item(&mut memory, &item);
-        crate::agent_transcript::agy::set_resolved_db_for_test(None);
+        let work = count_item(&mut probe, &item);
         app.handle_internal_event(AppEvent::AgentBackgroundWorkRefreshed {
-            results: vec![BackgroundWorkResult {
-                terminal_id: terminal_id.clone(),
-                kind: kind.clone(),
+            batch: BackgroundWorkBatch::Counted(vec![BackgroundWorkResult {
+                terminal_id: item.terminal_id,
+                kind: item.kind,
                 work,
-            }],
+            }]),
         });
     };
-    let none = json!({"subagents": 0, "reviews": 0, "ci_checks": 0});
 
-    probe(&mut app, Some(first.clone()), true);
-    assert_eq!(listed_agent(&mut app)["background_work"], none);
+    // agy opens A; listing caches A as the pane's agent session.
+    run(&app, &format!("exec 3< '{}'", db_a.display()), "opened-a");
+    let cached = listed(&mut app)["agent_session"]["value"].clone();
+    count(&mut app);
+    let on_a = listed(&mut app);
+    // The same process leaves A for B: herdr still remembers A.
+    run(&app, &format!("exec 3< '{}'", db_b.display()), "opened-b");
+    count(&mut app);
+    let on_b = listed(&mut app);
+    // It closes B too: only the remembered id is left.
+    run(&app, "exec 3<&-", "closed");
+    count(&mut app);
+    let closed = listed(&mut app);
 
-    // agy switched to B in the same process; herdr's view of the pane did
-    // not change, yet the next probe counts B.
-    probe(&mut app, Some(second), false);
-    assert!(
-        listed_agent(&mut app).get("background_work").is_none(),
-        "B's work is unknown, not A's count"
-    );
+    app.shutdown_terminal_runtime(terminal_id.clone());
+    match previous_app_dir {
+        Some(dir) => std::env::set_var("ANTIGRAVITY_APP_DATA_DIR", dir),
+        None => std::env::remove_var("ANTIGRAVITY_APP_DATA_DIR"),
+    }
+    let _ = std::fs::remove_dir_all(&root);
 
-    probe(&mut app, Some(first), false);
-    assert_eq!(listed_agent(&mut app)["background_work"], none);
-
-    // No conversation herdr can find: unknown, not the last count.
-    probe(&mut app, None, false);
-    assert!(listed_agent(&mut app).get("background_work").is_none());
-
-    let events = background_work_events(&app);
+    assert_eq!(cached, json!(conv_a), "{on_a}");
     assert_eq!(
-        events
-            .iter()
-            .map(|event| event["background_work"].clone())
-            .collect::<Vec<_>>(),
-        vec![none.clone(), Value::Null, none, Value::Null],
-        "each change is announced at the probe that found it"
+        on_a["background_work"],
+        json!({"subagents": 1, "reviews": 0, "ci_checks": 0}),
+        "{on_a}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(on_b["agent_session"]["value"], json!(conv_a), "{on_b}");
+    assert_eq!(
+        on_b["background_work"],
+        json!({"subagents": 0, "reviews": 0, "ci_checks": 0}),
+        "B's work, not A's: {on_b}"
+    );
+    assert!(
+        closed.get("background_work").is_none(),
+        "no open conversation: unknown, not the remembered one's: {closed}"
+    );
 }
 
 #[test]
@@ -373,7 +456,7 @@ fn a_batch_after_a_worker_died_goes_to_a_new_worker() {
     let (dying, queue) = std::sync::mpsc::channel();
     app.background_work.worker = Some(dying);
     app.handle_internal_event(AppEvent::AgentBackgroundWorkRefreshed {
-        results: Vec::new(),
+        batch: BackgroundWorkBatch::WorkerDied,
     });
     app.sync_background_work(Instant::now());
     assert!(

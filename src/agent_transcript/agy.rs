@@ -93,21 +93,6 @@ const AGY_DETAIL_KEYS: &[&str] = &[
 // Pane process -> conversation .db resolution
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
-thread_local! {
-    /// What [`resolve_db_path`] answers on this thread, standing in for the
-    /// conversation a live agy process has open; `None` resolves for real.
-    static RESOLVED_DB_FOR_TEST: std::cell::RefCell<Option<Option<PathBuf>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Makes [`resolve_db_path`] answer `resolved` on this thread (`None`:
-/// resolve for real again).
-#[cfg(test)]
-pub(crate) fn set_resolved_db_for_test(resolved: Option<Option<PathBuf>>) {
-    RESOLVED_DB_FOR_TEST.with(|slot| *slot.borrow_mut() = resolved);
-}
-
 /// Resolve the live Antigravity conversation `.db` path for a pane.
 ///
 /// Always inspects the pane's live foreground processes (and session processes
@@ -121,10 +106,6 @@ pub(crate) fn resolve_db_path(
     reported_session_id: Option<&str>,
     reported_session_path: Option<&Path>,
 ) -> Option<PathBuf> {
-    #[cfg(test)]
-    if let Some(resolved) = RESOLVED_DB_FOR_TEST.with(|resolved| resolved.borrow().clone()) {
-        return resolved;
-    }
     let mut preferred_id = reported_session_id
         .map(str::trim)
         .filter(|id| !id.is_empty())
@@ -134,48 +115,13 @@ pub(crate) fn resolve_db_path(
                 .and_then(conversation_id_from_brain_path)
                 .map(str::to_owned)
         });
-    let mut fg_pids = Vec::new();
 
     if let Some(pid) = shell_pid {
-        if let Some(job) = crate::detect::foreground_job(pid) {
-            // Prefer processes whose name/argv0 looks like `agy`, then others.
-            let mut agy_procs = Vec::new();
-            let mut other_procs = Vec::new();
-            for proc_info in job.processes {
-                if preferred_id.is_none() {
-                    preferred_id = proc_info
-                        .argv
-                        .as_deref()
-                        .and_then(conversation_id_from_argv);
-                }
-                if is_agy_process(&proc_info.name, proc_info.argv0.as_deref()) {
-                    agy_procs.push(proc_info.pid);
-                } else {
-                    other_procs.push(proc_info.pid);
-                }
-            }
-            fg_pids.extend(agy_procs);
-            fg_pids.extend(other_procs);
+        let (fg_pids, argv_id) = foreground_processes(pid);
+        if preferred_id.is_none() {
+            preferred_id = argv_id;
         }
-
-        let mut open_files = Vec::new();
-        for &proc_pid in &fg_pids {
-            open_files.extend(crate::platform::process_open_files(proc_pid));
-        }
-        if let Some(path) = extract_db_from_open_files(&open_files, preferred_id.as_deref()) {
-            return Some(path);
-        }
-
-        // Fallback: check other processes in the pane's session (e.g. a child
-        // language server or wrapper holding the conversation DB).
-        let seen: HashSet<u32> = fg_pids.iter().copied().collect();
-        let mut session_files = Vec::new();
-        for proc_pid in crate::platform::session_processes(pid) {
-            if !seen.contains(&proc_pid) {
-                session_files.extend(crate::platform::process_open_files(proc_pid));
-            }
-        }
-        if let Some(path) = extract_db_from_open_files(&session_files, preferred_id.as_deref()) {
+        if let Some(path) = open_conversation_db(pid, &fg_pids, preferred_id.as_deref()) {
             return Some(path);
         }
     }
@@ -198,6 +144,84 @@ pub(crate) fn resolve_db_path(
     }
 
     None
+}
+
+/// The conversation `.db` a pane's agy runs now, from live evidence only:
+/// the session its hook reported (`hook_session_id`, or the conversation
+/// `hook_session_path` lies under), else the database the pane's processes
+/// have open (or hold the presence lock of), whichever conversation that is.
+/// `None` when neither exists: unlike [`resolve_db_path`], no remembered id
+/// or launch flag stands in, since agy may have switched conversations in
+/// the same process since. Scans open files: call it off the app thread.
+pub(crate) fn resolve_live_db_path(
+    shell_pid: Option<u32>,
+    hook_session_id: Option<&str>,
+    hook_session_path: Option<&Path>,
+) -> Option<PathBuf> {
+    let hook_id = hook_session_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .or_else(|| hook_session_path.and_then(conversation_id_from_brain_path));
+    if let Some(hook_id) = hook_id {
+        return resolve_db_path(shell_pid, Some(hook_id), hook_session_path);
+    }
+    let pid = shell_pid?;
+    let (fg_pids, _) = foreground_processes(pid);
+    open_conversation_db(pid, &fg_pids, None)
+}
+
+/// The pane's foreground processes, agy-looking ones first, and the
+/// conversation the first `--conversation`/`--resume`/`-r` flag among their
+/// command lines names.
+fn foreground_processes(shell_pid: u32) -> (Vec<u32>, Option<String>) {
+    let Some(job) = crate::detect::foreground_job(shell_pid) else {
+        return (Vec::new(), None);
+    };
+    let mut argv_id = None;
+    let mut agy_procs = Vec::new();
+    let mut other_procs = Vec::new();
+    for proc_info in job.processes {
+        if argv_id.is_none() {
+            argv_id = proc_info
+                .argv
+                .as_deref()
+                .and_then(conversation_id_from_argv);
+        }
+        if is_agy_process(&proc_info.name, proc_info.argv0.as_deref()) {
+            agy_procs.push(proc_info.pid);
+        } else {
+            other_procs.push(proc_info.pid);
+        }
+    }
+    agy_procs.extend(other_procs);
+    (agy_procs, argv_id)
+}
+
+/// The conversation `.db` the pane's foreground processes `fg_pids` have
+/// open, else one another process of the pane's session has open (e.g. a
+/// child language server or wrapper holding it). With `preferred_id`, only
+/// that conversation's.
+fn open_conversation_db(
+    shell_pid: u32,
+    fg_pids: &[u32],
+    preferred_id: Option<&str>,
+) -> Option<PathBuf> {
+    let mut open_files = Vec::new();
+    for &proc_pid in fg_pids {
+        open_files.extend(crate::platform::process_open_files(proc_pid));
+    }
+    if let Some(path) = extract_db_from_open_files(&open_files, preferred_id) {
+        return Some(path);
+    }
+
+    let seen: HashSet<u32> = fg_pids.iter().copied().collect();
+    let mut session_files = Vec::new();
+    for proc_pid in crate::platform::session_processes(shell_pid) {
+        if !seen.contains(&proc_pid) {
+            session_files.extend(crate::platform::process_open_files(proc_pid));
+        }
+    }
+    extract_db_from_open_files(&session_files, preferred_id)
 }
 
 /// Resolve the live Antigravity conversation ID for a pane from its open
@@ -3773,6 +3797,55 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     } else {
         text.to_owned()
     }
+}
+
+/// Writes conversation `cascade_id` at `path`. With `running_subagent`, the
+/// conversation spawned that subagent, whose own database (beside `path`)
+/// still runs a command: one running subagent. Without, no background work.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn write_test_conversation_db(
+    path: &Path,
+    cascade_id: &str,
+    running_subagent: Option<&str>,
+) {
+    let conn = tests::init_agy_db(path, cascade_id);
+    tests::insert_user_step(&conn, 0, "u0", 1_000, "Delegate the tests");
+    let Some(child_id) = running_subagent else {
+        return;
+    };
+    tests::insert_tool_step(
+        &conn,
+        1,
+        "g1",
+        "c1",
+        "invoke_subagent",
+        STATUS_DONE,
+        1_050,
+        Some(1_060),
+        &serde_json::json!({
+            "Role": "Test Runner",
+            "TypeName": "self",
+            "Prompt": "Run cargo test",
+        }),
+        Some(&format!(
+            "Created the following subagent:\n{{\"conversationId\":\"{child_id}\"}}"
+        )),
+    );
+    let child_path = path.with_file_name(format!("{child_id}.db"));
+    let child = tests::init_agy_db(&child_path, child_id);
+    tests::insert_user_step(&child, 0, "cu0", 1_100, "Run tests");
+    tests::insert_tool_step(
+        &child,
+        1,
+        "cg1",
+        "cc1",
+        "run_command",
+        STATUS_RUNNING,
+        1_200,
+        None,
+        &serde_json::json!({ "CommandLine": "cargo test" }),
+        None,
+    );
 }
 
 #[cfg(test)]

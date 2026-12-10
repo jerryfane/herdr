@@ -2332,12 +2332,16 @@ fn evict_slots(map: &mut HashMap<CheckKey, CheckSlot>, bound: usize, now: Instan
     if excess == 0 {
         return;
     }
-    let mut oldest: Vec<(Instant, CheckKey)> = map
+    let mut oldest: Vec<(Instant, &CheckKey)> = map
         .iter()
-        .filter_map(|(key, slot)| slot.evictable(now).map(|used| (used, key.clone())))
+        .filter_map(|(key, slot)| slot.evictable(now).map(|used| (used, key)))
         .collect();
     oldest.select_nth_unstable_by_key(excess - 1, |(used, _)| *used);
-    for (_, key) in oldest.drain(..excess) {
+    let doomed: Vec<CheckKey> = oldest[..excess]
+        .iter()
+        .map(|(_, key)| (*key).clone())
+        .collect();
+    for key in doomed {
         map.remove(&key);
     }
 }

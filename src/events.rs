@@ -664,11 +664,11 @@ pub enum AppEvent {
         account_id: String,
         usage: Option<(crate::api::schema::AccountUsage, bool)>,
     },
-    /// The background work worker counted these agents' running background
-    /// work (`App::sync_background_work`), each for the session it read. An
-    /// empty batch: the worker stopped before counting.
+    /// The background work worker answered a batch of agents
+    /// (`App::sync_background_work`): their counts, each for the session it
+    /// read, or that it died before counting them.
     AgentBackgroundWorkRefreshed {
-        results: Vec<crate::app::BackgroundWorkResult>,
+        batch: crate::app::BackgroundWorkBatch,
     },
     /// A background transcript read for a terminal-typed prompt finished.
     /// `page` is `None` when the transcript could not be read.
