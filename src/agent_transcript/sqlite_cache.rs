@@ -499,9 +499,12 @@ fn windows_path_is_symlink_or_alias(alias_path: &Path, canonical_path: &Path) ->
 }
 
 #[cfg(windows)]
-fn windows_has_sidecar(db_path: &Path) -> bool {
-    std::fs::metadata(sidecar_path_for(db_path, "-wal")).is_ok()
-        || std::fs::metadata(sidecar_path_for(db_path, "-journal")).is_ok()
+fn windows_has_active_sidecar(db_path: &Path) -> bool {
+    // Require `len() > 0` so an empty 0-byte `-wal` materialized by a prior
+    // read-only open never masks a live writer's non-empty `-wal` on the
+    // other spelling.
+    std::fs::metadata(sidecar_path_for(db_path, "-wal")).is_ok_and(|meta| meta.len() > 0)
+        || std::fs::metadata(sidecar_path_for(db_path, "-journal")).is_ok_and(|meta| meta.len() > 0)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -540,10 +543,16 @@ fn resolve_vfs_db_path(path: &Path) -> std::io::Result<ResolvedVfsPath> {
                 pin_allowed: true,
             });
         }
-        let chosen = if windows_has_sidecar(&canonical_path) && !windows_has_sidecar(&alias_path) {
-            canonical_path
-        } else {
+        // Prefer the spelling that has a live non-empty WAL/journal sidecar.
+        // When neither spelling has an active sidecar yet, default to the
+        // canonical target so a read-only open never materializes an empty
+        // `alias.db-wal` beside a symlink before a target writer starts.
+        let chosen = if windows_has_active_sidecar(&alias_path)
+            && !windows_has_active_sidecar(&canonical_path)
+        {
             alias_path
+        } else {
+            canonical_path
         };
         Ok(ResolvedVfsPath {
             path: chosen,
