@@ -33,8 +33,8 @@ use super::index::Kind;
 use super::normalize::{self, AssistantLine, ResultLine};
 use super::{with_index, Page, PageRequest, TranscriptError, View};
 
-/// What an agent's `bash` command runs to request a review.
-const REQUEST_COMMAND: &str = "gitmoot review request";
+/// What an agent's shell command runs to request a review.
+pub(super) const REQUEST_COMMAND: &str = "gitmoot review request";
 /// Reviews one page lists at most.
 const MAX_REVIEWS: usize = 10;
 /// How long before the conversation's newest record a review from an
@@ -1276,23 +1276,218 @@ fn session_lines(run_id: &str, export: &[u8]) -> (String, usize) {
     (out, messages.len())
 }
 
-/// The run ids in a `gitmoot review request`'s output: each `run: <id>`
-/// line, in order. One shell call can request several reviews.
-fn requested_runs(output: &str) -> Vec<String> {
+/// Strips ANSI CSI/OSC escape sequences from a single line when ESC is present.
+fn strip_ansi_line(line: &str) -> std::borrow::Cow<'_, str> {
+    if !line.as_bytes().contains(&0x1b) {
+        return std::borrow::Cow::Borrowed(line);
+    }
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                b'[' => {
+                    i += 1;
+                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                }
+                b']' => {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                _ => {
+                    let step = line[i..].chars().next().map_or(1, char::len_utf8);
+                    i += step;
+                }
+            }
+            continue;
+        }
+        if let Some(ch) = line[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            i += 1;
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Extracts `<id>` from a gitmoot watch command string such as
+/// `gitmoot run watch <id> [--home ...]` or `gitmoot review watch <id>`.
+fn run_id_from_watch_command(cmd: &str) -> Option<&str> {
+    let mut words = cmd.split_whitespace();
+    let bin = words.next()?.trim_matches(|c| c == '\'' || c == '"');
+    let bin_name = bin.rsplit('/').next().unwrap_or(bin);
+    if bin_name != "gitmoot" {
+        return None;
+    }
+    let group = words.next()?;
+    if !matches!(group, "run" | "review") {
+        return None;
+    }
+    if words.next()? != "watch" {
+        return None;
+    }
+    while let Some(word) = words.next() {
+        if word.starts_with("--") {
+            if !word.contains('=')
+                && matches!(
+                    word,
+                    "--home" | "--poll" | "--log-path" | "--runtime" | "--timeout"
+                )
+            {
+                let _ = words.next();
+            }
+            continue;
+        }
+        if word.starts_with('-') {
+            continue;
+        }
+        let id = word.trim_matches(|c| c == '\'' || c == '"');
+        return is_run_id(id).then_some(id);
+    }
+    None
+}
+
+fn push_unique_run(runs: &mut Vec<String>, id: &str) {
+    if is_run_id(id) && !runs.iter().any(|run| run == id) {
+        runs.push(id.to_owned());
+    }
+}
+
+/// The run ids in a `gitmoot review request`'s output, in order:
+/// - `run: <id> [...]`
+/// - `watch: gitmoot run watch <id> [...]` / `watch: gitmoot review watch <id>`
+///   / `next: gitmoot run watch <id>` (commonly left after `2>&1 | tail -2`)
+/// - `--json` output objects carrying `"run_id"` (or `"watch_command"`).
+///
+/// One shell call can request several reviews.
+pub(super) fn requested_runs(output: &str) -> Vec<String> {
     let mut runs: Vec<String> = Vec::new();
-    for line in output.lines() {
-        let Some(id) = line
-            .trim()
+    for raw_line in output.lines() {
+        let stripped = strip_ansi_line(raw_line);
+        let line = stripped.trim();
+        if let Some(id) = line
             .strip_prefix("run: ")
             .and_then(|rest| rest.split_whitespace().next())
-        else {
+        {
+            push_unique_run(&mut runs, id);
             continue;
-        };
-        if is_run_id(id) && !runs.iter().any(|run| run == id) {
-            runs.push(id.to_owned());
+        }
+        if let Some(cmd) = line
+            .strip_prefix("watch: ")
+            .or_else(|| line.strip_prefix("next: "))
+        {
+            if let Some(id) = run_id_from_watch_command(cmd) {
+                push_unique_run(&mut runs, id);
+            }
+        }
+    }
+
+    if output.contains("\"run_id\"") || output.contains("\"watch_command\"") {
+        let bytes = output.as_bytes();
+        let mut cursor = 0usize;
+        let mut attempts = 0usize;
+        while cursor < bytes.len() && attempts < 64 {
+            let line_end = bytes[cursor..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(bytes.len(), |rel| cursor + rel);
+            let trimmed_start = output[cursor..line_end]
+                .bytes()
+                .position(|b| !b.is_ascii_whitespace())
+                .map(|rel| cursor + rel);
+            if let Some(start) = trimmed_start {
+                if bytes[start] == b'{' {
+                    attempts += 1;
+                    let mut stream =
+                        serde_json::Deserializer::from_str(&output[start..]).into_iter::<Value>();
+                    if let Some(Ok(Value::Object(map))) = stream.next() {
+                        if let Some(id) = map.get("run_id").and_then(Value::as_str) {
+                            push_unique_run(&mut runs, id);
+                        } else if let Some(cmd) = map.get("watch_command").and_then(Value::as_str) {
+                            if let Some(id) = run_id_from_watch_command(cmd) {
+                                push_unique_run(&mut runs, id);
+                            }
+                        }
+                        let advanced = stream.byte_offset();
+                        if advanced > 0 {
+                            cursor = start + advanced;
+                            continue;
+                        }
+                    }
+                }
+            }
+            cursor = (line_end + 1).min(bytes.len());
         }
     }
     runs
+}
+
+/// Tokenizes the single shell command segment starting at `segment` up to the
+/// first unquoted command separator (`;`, `&&`, `||`, `|`, `\n`), preserving
+/// quoted flag values as single tokens so flags inside `--message "..."` do
+/// not collide with real CLI flags.
+fn tokenize_request_args(segment: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = segment.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if !in_single && ch == '\\' {
+            if let Some(next) = chars.next() {
+                current.push(next);
+            }
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            continue;
+        }
+        if !in_single && !in_double {
+            if matches!(ch, ';' | '|' | '\n') {
+                break;
+            }
+            if ch == '&' && chars.peek() == Some(&'&') {
+                break;
+            }
+            if ch.is_whitespace() {
+                if !current.is_empty() {
+                    words.push(std::mem::take(&mut current));
+                }
+                continue;
+            }
+        }
+        current.push(ch);
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
 }
 
 /// What a `gitmoot review request` command line names, for a review gitmoot
@@ -1305,23 +1500,40 @@ pub(super) struct RequestArgs {
 }
 
 impl RequestArgs {
-    fn parse(command: &str) -> Self {
+    pub(super) fn parse(command: &str) -> Self {
         let mut args = Self::default();
         let Some(start) = command.find(REQUEST_COMMAND) else {
             return args;
         };
-        let mut words = command[start + REQUEST_COMMAND.len()..]
-            .split_whitespace()
-            .take_while(|word| !matches!(*word, ";" | "&&" | "||" | "|") && !word.ends_with(';'));
-        while let Some(word) = words.next() {
+        let words = tokenize_request_args(&command[start + REQUEST_COMMAND.len()..]);
+        let mut iter = words.iter();
+        while let Some(word) = iter.next() {
             let (flag, inline) = match word.split_once('=') {
                 Some((flag, value)) => (flag, Some(value)),
-                None => (word, None),
+                None => (word.as_str(), None),
             };
-            if !matches!(flag, "--repo" | "--pr" | "--head-sha") {
+            if matches!(
+                flag,
+                "--message"
+                    | "-m"
+                    | "--reviewer"
+                    | "--org-role"
+                    | "--role"
+                    | "--model"
+                    | "--purpose"
+                    | "--branch"
+                    | "--ttl"
+                    | "--home"
+            ) {
+                if inline.is_none() {
+                    let _ = iter.next();
+                }
                 continue;
             }
-            let Some(value) = inline.or_else(|| words.next()) else {
+            if !matches!(flag, "--repo" | "--pr" | "--head-sha" | "--head") {
+                continue;
+            }
+            let Some(value) = inline.or_else(|| iter.next().map(String::as_str)) else {
                 break;
             };
             let value = value.trim_matches(|c| c == '"' || c == '\'');
@@ -1591,7 +1803,7 @@ impl View<'_> {
     }
 
     /// Extract immutable `(tool_call_id, RequestArgs)` pairs for every
-    /// `bash` call in `assistant` whose command contains `gitmoot review request`.
+    /// shell call in `assistant` whose command contains `gitmoot review request`.
     fn extract_assistant_review_calls(
         &self,
         assistant: u32,
@@ -1608,11 +1820,20 @@ impl View<'_> {
             .content
             .iter()
             .filter_map(|part| {
-                if part.kind != "toolCall" || part.name.as_deref() != Some("bash") {
+                if part.kind != "toolCall"
+                    || !part
+                        .name
+                        .as_deref()
+                        .is_some_and(super::ci_checks::is_shell_tool)
+                {
                     return None;
                 }
                 let call_id = part.id.as_deref()?;
-                let command = part.arguments.as_ref()?.get("command")?.as_str()?;
+                let command = part.arguments.as_ref().and_then(|args| {
+                    args.get("command")
+                        .or_else(|| args.get("CommandLine"))
+                        .and_then(Value::as_str)
+                })?;
                 command
                     .contains(REQUEST_COMMAND)
                     .then(|| (call_id.to_owned(), RequestArgs::parse(command)))
@@ -1668,60 +1889,85 @@ impl View<'_> {
             .branch
             .iter()
             .rposition(|&record| self.index.record(record).kind == Kind::User);
-        let in_newest_turn =
-            |request: &Request| newest_prompt.is_none_or(|prompt| request.position > prompt);
-        let candidates: Vec<Request> = {
-            let mut candidates: Vec<Request> = requests.into_iter().rev().collect();
-            candidates.sort_by_key(|request| std::cmp::Reverse(request.requested_ms));
-            candidates
-        };
-        // A review from the newest turn is listed whatever its status. One
-        // from an earlier turn while gitmoot currently confirms it is not
-        // finished; and, while its status is not in hand, only if it was
-        // requested within a day of the conversation's newest record (later
-        // turns age it even when they request no review). An older one whose
-        // status is not in hand is asked about, not shown: it shows once
-        // gitmoot confirms it unfinished, and leaves for good once finished.
-        let any_earlier = candidates.iter().any(|request| !in_newest_turn(request));
-        let newest_ms = if any_earlier {
-            self.newest_ms()?
-                .max(candidates.first().map_or(0, |request| request.requested_ms))
-        } else {
-            0
-        };
-        let recent = |request: &Request| {
-            newest_ms.saturating_sub(request.requested_ms) < UNHELD_LISTED_FOR_MS
-        };
-        let pick = |request: &Request, held: Held| {
-            if in_newest_turn(request) {
-                return Pick::Show;
-            }
-            match held {
-                Held::Finished => Pick::Skip,
-                Held::Current => Pick::Show,
-                Held::Unknown if recent(request) => Pick::Show,
-                Held::Unknown => Pick::Ask,
-            }
-        };
-        let (listed, mut tally) = gitmoot.select(candidates, pick);
-        let reviews: Vec<TranscriptReview> = listed
-            .map(|(request, Listed { answer, stale, .. })| {
-                note_review(&mut tally, &answer, stale);
-                if answer.finished() {
-                    gitmoot.probe(&request.run_id);
-                }
-                let conversation = gitmoot.conversation(&request.run_id);
-                review(
-                    request,
-                    &answer,
-                    stale,
-                    gitmoot.host.as_deref(),
-                    conversation,
-                )
-            })
-            .collect();
-        Ok(((!reviews.is_empty()).then_some(reviews), tally))
+        let any_earlier = requests
+            .iter()
+            .any(|request| newest_prompt.is_some_and(|prompt| request.position <= prompt));
+        let newest_ms = if any_earlier { self.newest_ms()? } else { 0 };
+        Ok(select_reviews_with(
+            gitmoot,
+            requests,
+            newest_prompt,
+            newest_ms,
+        ))
     }
+}
+
+/// Evaluates gitmoot review requests for an `agy` conversation's pre-extracted
+/// requests, with the tally of every one kept, before the display cap.
+pub(super) fn current_agy_reviews(
+    requests: Vec<Request>,
+    newest_prompt: Option<usize>,
+    newest_record_ms: u64,
+) -> (Option<Vec<TranscriptReview>>, Tally) {
+    select_reviews_with(&GITMOOT, requests, newest_prompt, newest_record_ms)
+}
+
+pub(super) fn select_reviews_with(
+    gitmoot: &Arc<Gitmoot>,
+    requests: Vec<Request>,
+    newest_prompt: Option<usize>,
+    newest_record_ms: u64,
+) -> (Option<Vec<TranscriptReview>>, Tally) {
+    if requests.is_empty() {
+        return (None, Tally::default());
+    }
+    let in_newest_turn =
+        |request: &Request| newest_prompt.is_none_or(|prompt| request.position > prompt);
+    let candidates: Vec<Request> = {
+        let mut candidates: Vec<Request> = requests.into_iter().rev().collect();
+        candidates.sort_by_key(|request| std::cmp::Reverse(request.requested_ms));
+        candidates
+    };
+    // A review from the newest turn is listed whatever its status. One
+    // from an earlier turn while gitmoot currently confirms it is not
+    // finished; and, while its status is not in hand, only if it was
+    // requested within a day of the conversation's newest record (later
+    // turns age it even when they request no review). An older one whose
+    // status is not in hand is asked about, not shown: it shows once
+    // gitmoot confirms it unfinished, and leaves for good once finished.
+    let newest_ms =
+        newest_record_ms.max(candidates.first().map_or(0, |request| request.requested_ms));
+    let recent =
+        |request: &Request| newest_ms.saturating_sub(request.requested_ms) < UNHELD_LISTED_FOR_MS;
+    let pick = |request: &Request, held: Held| {
+        if in_newest_turn(request) {
+            return Pick::Show;
+        }
+        match held {
+            Held::Finished => Pick::Skip,
+            Held::Current => Pick::Show,
+            Held::Unknown if recent(request) => Pick::Show,
+            Held::Unknown => Pick::Ask,
+        }
+    };
+    let (listed, mut tally) = gitmoot.select(candidates, pick);
+    let reviews: Vec<TranscriptReview> = listed
+        .map(|(request, Listed { answer, stale, .. })| {
+            note_review(&mut tally, &answer, stale);
+            if answer.finished() {
+                gitmoot.probe(&request.run_id);
+            }
+            let conversation = gitmoot.conversation(&request.run_id);
+            review(
+                request,
+                &answer,
+                stale,
+                gitmoot.host.as_deref(),
+                conversation,
+            )
+        })
+        .collect();
+    ((!reviews.is_empty()).then_some(reviews), tally)
 }
 
 /// A page of the conversation of review `run_id`, one the session at `path`
@@ -1733,6 +1979,36 @@ pub(super) fn review_page(
     limit: usize,
 ) -> Result<Page, TranscriptError> {
     review_page_with(&GITMOOT, path, run_id, request, limit)
+}
+
+/// A page of the conversation of review `run_id`, once the caller has verified
+/// that the owning session requested `run_id`.
+pub(super) fn review_page_for_run(
+    run_id: &str,
+    request: &PageRequest,
+    limit: usize,
+) -> Result<Page, TranscriptError> {
+    review_page_for_run_with(&GITMOOT, run_id, request, limit)
+}
+
+pub(super) fn review_page_for_run_with(
+    gitmoot: &Arc<Gitmoot>,
+    run_id: &str,
+    request: &PageRequest,
+    limit: usize,
+) -> Result<Page, TranscriptError> {
+    let answer = gitmoot.answer(run_id);
+    if answer == Answer::Missing {
+        return Err(TranscriptError::ReviewUnavailable(
+            "gitmoot is not installed".to_owned(),
+        ));
+    }
+    let file = gitmoot.session_file(run_id, answer.finished())?;
+    let mut page = with_index(&file, |view| view.page(request, limit, &[]))?;
+    // The reviewer's own subagents and questions are not this agent's.
+    page.subagents = None;
+    page.pending_ask = None;
+    Ok(page)
 }
 
 fn review_page_with(
@@ -1751,18 +2027,7 @@ fn review_page_with(
     if !requested {
         return Err(TranscriptError::ReviewNotFound);
     }
-    let answer = gitmoot.answer(run_id);
-    if answer == Answer::Missing {
-        return Err(TranscriptError::ReviewUnavailable(
-            "gitmoot is not installed".to_owned(),
-        ));
-    }
-    let file = gitmoot.session_file(run_id, answer.finished())?;
-    let mut page = with_index(&file, |view| view.page(request, limit, &[]))?;
-    // The reviewer's own subagents and questions are not this agent's.
-    page.subagents = None;
-    page.pending_ask = None;
-    Ok(page)
+    review_page_for_run_with(gitmoot, run_id, request, limit)
 }
 
 #[cfg(test)]
@@ -3074,5 +3339,184 @@ mod tests {
         assert!(file.contains("final verdict"), "{file}");
         assert!(lock(&gitmoot.exports)["run-a"].complete());
         let _ = std::fs::remove_dir_all(&gitmoot.dir);
+    }
+
+    #[test]
+    fn watch_command_output_when_run_line_trimmed_by_tail_is_listed() {
+        let mut session = Fixture::new("review-watch-tail");
+        session.user("request review");
+        // Exact phobos pattern: `2>&1 | tail -2` trims `run: <id>` and keeps only `watch: gitmoot run watch <id>`.
+        bash(
+            &mut session,
+            "c1",
+            "git commit -q -m 'r5' && H=$(git rev-parse HEAD); gitmoot review request --repo jerryfane/macserve-admin --pr 135 --head-sha $H --org-role phobos --message 'Round 5' 2>&1 | tail -2",
+            "6aa47d076068e4c6c423e3e5922144151259bf5b\nbody-ok\nnotify: awaited fact wake to phobos (awaited fact 15985)\nwatch: gitmoot run watch local-review-review-router-18efe97991c7fc5b-1\n",
+        );
+        // Also covers `watch: gitmoot review watch <id>` with shell-quoted id and `--home`, and `next:`.
+        bash(
+            &mut session,
+            "c2",
+            "gitmoot review request --repo o/r --pr 8 --head deadbeef 2>&1 | tail -1",
+            "watch: /usr/local/bin/gitmoot review watch 'local-review-quoted-2' --home '/tmp/gm'\n",
+        );
+        bash(
+            &mut session,
+            "c3",
+            "gitmoot review request --repo o/r --pr 9 2>&1 | tail -1",
+            "\x1b[32mnext: gitmoot run watch local-review-next-3\x1b[0m\n",
+        );
+        // Non-review command printing `watch: gitmoot run watch ...` must NOT be listed.
+        bash(
+            &mut session,
+            "c4",
+            "echo hi",
+            "watch: gitmoot run watch local-review-ignored-4\n",
+        );
+        let (runner, _) = fake(&[], "");
+        let gm = gitmoot(runner, "watch-tail");
+        let listed = reviews(&session, &gm);
+        assert_eq!(
+            ids(&listed),
+            vec![
+                "local-review-next-3",
+                "local-review-quoted-2",
+                "local-review-review-router-18efe97991c7fc5b-1",
+            ]
+        );
+        let phobos_rev = listed
+            .iter()
+            .find(|r| r.run_id == "local-review-review-router-18efe97991c7fc5b-1")
+            .unwrap();
+        assert_eq!(phobos_rev.repo.as_deref(), Some("jerryfane/macserve-admin"));
+        assert_eq!(phobos_rev.pull_request, Some(135));
+        let quoted_rev = listed
+            .iter()
+            .find(|r| r.run_id == "local-review-quoted-2")
+            .unwrap();
+        assert_eq!(quoted_rev.head_sha.as_deref(), Some("deadbeef"));
+        let _ = std::fs::remove_dir_all(&gm.dir);
+    }
+
+    #[test]
+    fn json_output_review_request_is_listed() {
+        let mut session = Fixture::new("review-json-out");
+        session.user("request json review");
+        bash(
+            &mut session,
+            "c1",
+            "echo body-ok; gitmoot review request --repo jerryfane/herdr --pr 810 --head-sha aabbccdd --json",
+            "body-ok\n{\n  \"state\": \"dispatched\",\n  \"run_id\": \"local-review-json-1\",\n  \"watch_command\": \"gitmoot run watch local-review-json-1\"\n}\n",
+        );
+        bash(
+            &mut session,
+            "c2",
+            "gitmoot review request --repo jerryfane/herdr --pr 811 --json",
+            "{\"run_id\":\"local-review-json-2\"}\n",
+        );
+        let (runner, _) = fake(&[], "");
+        let gm = gitmoot(runner, "json-out");
+        let listed = reviews(&session, &gm);
+        assert_eq!(
+            ids(&listed),
+            vec!["local-review-json-2", "local-review-json-1"]
+        );
+        let first = listed
+            .iter()
+            .find(|r| r.run_id == "local-review-json-1")
+            .unwrap();
+        assert_eq!(first.repo.as_deref(), Some("jerryfane/herdr"));
+        assert_eq!(first.pull_request, Some(810));
+        assert_eq!(first.head_sha.as_deref(), Some("aabbccdd"));
+        let _ = std::fs::remove_dir_all(&gm.dir);
+    }
+
+    #[test]
+    fn request_args_supports_head_flag_and_ignores_flags_inside_quoted_message() {
+        assert_eq!(
+            RequestArgs::parse(
+                "gitmoot review request --repo jerryfane/macserve-admin --pr 135 --head 6aa47d07 --message \"fixes --pr 999 --repo bad/repo --head deadbeef\""
+            ),
+            RequestArgs {
+                repo: Some("jerryfane/macserve-admin".to_owned()),
+                pull_request: Some(135),
+                head_sha: Some("6aa47d07".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn seeded_fuzz_review_output_and_args_parser_stay_safe_and_bounded() {
+        let mut seed: u64 = 0xc0ff_ee12_3456_789a;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let output_frags = [
+            "run: local-review-1 (queued)\n",
+            "run: ../traversal (queued)\n",
+            "watch: gitmoot run watch local-review-2\n",
+            "watch: gitmoot review watch 'local-review-3' --home /tmp/h\n",
+            "next: /usr/local/bin/gitmoot run watch local-review-4 --poll 1s\n",
+            "watch: gitmoot run watch <id>\n",
+            "watch: echo not-gitmoot\n",
+            "{\"run_id\":\"local-review-5\",\"watch_command\":\"gitmoot run watch local-review-5\"}\n",
+            "{\"run_id\":\"../bad\"}\n",
+            "{{{{unclosed json\n",
+            "\x1b[31mwatch: gitmoot run watch local-review-6\x1b[0m\n",
+            "\x1b]8;;https://example.test\x07link\x1b]8;;\x07\n",
+            "\x1b✓broken\n",
+            "notify: awaited fact wake to phobos (awaited fact 15985)\n",
+            "  gitmoot review watch <id> [--poll 1s]\n",
+            "plain text line\n",
+        ];
+
+        let cmd_frags = [
+            "gitmoot review request ",
+            "--repo jerryfane/herdr ",
+            "--repo=\"o/r\" ",
+            "--pr 135 ",
+            "--pr=42 ",
+            "--head 6aa47d07 ",
+            "--head-sha $H ",
+            "--head-sha nothex! ",
+            "--message \"fix --pr 999 --repo evil/x && echo hi\" ",
+            "-m 'single --pr 888' ",
+            "\"unclosed quote --pr 777 ",
+            "2>&1 | tail -2 ",
+            "&& echo --pr 123 ",
+            "; gitmoot review status --pr 555 ",
+            "--org-role phobos ",
+            "\\\"",
+        ];
+
+        for _ in 0..300 {
+            let out_len = (next_u64() % 12 + 1) as usize;
+            let mut out = String::new();
+            for _ in 0..out_len {
+                out.push_str(output_frags[(next_u64() as usize) % output_frags.len()]);
+            }
+            let runs = requested_runs(&out);
+            let mut seen = std::collections::HashSet::new();
+            for id in &runs {
+                assert!(is_run_id(id), "invalid run id {id:?} from {out:?}");
+                assert!(seen.insert(id.as_str()), "duplicate run id {id:?}");
+            }
+
+            let cmd_len = (next_u64() % 10 + 1) as usize;
+            let mut cmd = String::new();
+            for _ in 0..cmd_len {
+                cmd.push_str(cmd_frags[(next_u64() as usize) % cmd_frags.len()]);
+            }
+            let parsed = RequestArgs::parse(&cmd);
+            if let Some(repo) = &parsed.repo {
+                assert!(!repo.is_empty() && !repo.contains('$') && !repo.contains('`'));
+            }
+            if let Some(sha) = &parsed.head_sha {
+                assert!(!sha.is_empty() && sha.bytes().all(|b| b.is_ascii_hexdigit()));
+            }
+        }
     }
 }

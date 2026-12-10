@@ -685,7 +685,7 @@ fn decode_step_row_with_ci(
     metadata_blob: Option<&[u8]>,
     error_blob: Option<&[u8]>,
     payload_blob: Option<&[u8]>,
-) -> (DecodedStep, Vec<super::ci_checks::MentionSeed>) {
+) -> (DecodedStep, Vec<super::ci_checks::MentionSeed>, Vec<String>) {
     #[cfg(test)]
     AGY_STEP_DECODES.with(|decodes| decodes.set(decodes.get() + 1));
     let payload_fields = payload_blob.and_then(decode_pb).unwrap_or_default();
@@ -702,6 +702,7 @@ fn decode_step_row_with_ci(
         });
     let step_id = meta.step_id.unwrap_or_else(|| format!("agy-{idx}"));
     let mut ci_output_mentions = Vec::new();
+    let mut review_output_runs = Vec::new();
 
     let payload = match step_type {
         STEP_TYPE_USER_INPUT => {
@@ -783,6 +784,11 @@ fn decode_step_row_with_ci(
                                     if let Some(text) = pb_str(&res, 1) {
                                         ci_output_mentions
                                             .extend(super::ci_checks::extract_from_output(text));
+                                        for run_id in super::gitmoot_reviews::requested_runs(text) {
+                                            if !review_output_runs.contains(&run_id) {
+                                                review_output_runs.push(run_id);
+                                            }
+                                        }
                                     }
                                 }
                                 if let Some(ui) = pb_bytes(&res, 3).and_then(decode_pb) {
@@ -833,6 +839,7 @@ fn decode_step_row_with_ci(
             payload,
         },
         ci_output_mentions,
+        review_output_runs,
     )
 }
 
@@ -920,6 +927,10 @@ fn ci_checks_eligible(request: &PageRequest) -> bool {
     !request.guest && request.subagent.is_none() && request.review.is_none()
 }
 
+fn reviews_eligible(request: &PageRequest) -> bool {
+    request.subagent.is_none() && request.review.is_none()
+}
+
 /// Read one page of an `agy` conversation SQLite `.db`, matching the wire and
 /// paging contract of `agent_transcript::read_page`.
 pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptError> {
@@ -929,7 +940,7 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
 }
 
 /// The background work an `agy` conversation `.db` still runs: its running
-/// subagents and CI checks (agy requests no gitmoot reviews).
+/// subagents, gitmoot reviews, and CI checks.
 pub(super) fn background_work(
     path: &Path,
 ) -> Result<super::background_work::BackgroundCount, TranscriptError> {
@@ -938,13 +949,14 @@ pub(super) fn background_work(
     }
     with_conversation(path, |conv| {
         let (_, subagents) = current_subagents(&conv.session_id, &conv.steps, Some(path));
+        let (requests, review_prompt, review_ms) = conv.collect_review_requests();
+        let (_, reviews) =
+            super::gitmoot_reviews::current_agy_reviews(requests, review_prompt, review_ms);
         let (mentions, newest_prompt, newest_record_ms) = conv.collect_ci_mentions();
         let (_, ci_checks) =
             super::ci_checks::current_agy_checks(mentions, newest_prompt, newest_record_ms);
         Ok(super::background_work::BackgroundCount::of(
-            subagents,
-            super::background_work::Tally::default(),
-            ci_checks,
+            subagents, reviews, ci_checks,
         ))
     })
 }
@@ -959,12 +971,30 @@ fn read_page_uncounted(path: &Path, request: &PageRequest) -> Result<Page, Trans
     if request.topic.is_some() {
         return Err(TranscriptError::TopicNotFound);
     }
-    // gitmoot reviews are only read from omp sessions.
-    if request.review.is_some() {
-        return Err(TranscriptError::ReviewNotFound);
-    }
 
     let limit = request.limit.unwrap_or(DEFAULT_TURNS).clamp(1, MAX_TURNS) as usize;
+    if let Some(run_id) = request.review.as_deref() {
+        if request.subagent.is_some() {
+            return Err(TranscriptError::InvalidRequest(
+                "pass either subagent or review, not both",
+            ));
+        }
+        if !path.exists() {
+            return Err(TranscriptError::ReviewNotFound);
+        }
+        let requested = with_conversation(path, |conv| {
+            Ok(conv
+                .collect_review_requests()
+                .0
+                .iter()
+                .any(|req| req.run_id == run_id))
+        })?;
+        if !requested {
+            return Err(TranscriptError::ReviewNotFound);
+        }
+        return super::gitmoot_reviews::review_page_for_run(run_id, request, limit);
+    }
+
     if let Some(sub_id) = request.subagent.as_deref() {
         if !is_valid_subagent_id(sub_id) || !path.exists() {
             return Err(TranscriptError::SubagentNotFound);
@@ -989,7 +1019,7 @@ fn read_page_uncounted(path: &Path, request: &PageRequest) -> Result<Page, Trans
                 limit,
                 Some(&child_path),
                 child.model.clone(),
-                None,
+                PrecomputedPageData::default(),
             )
         });
     }
@@ -1005,7 +1035,10 @@ fn read_page_uncounted(path: &Path, request: &PageRequest) -> Result<Page, Trans
     }
 
     with_conversation(path, |conv| {
-        let precomputed_ci = ci_checks_eligible(request).then(|| conv.collect_ci_mentions());
+        let precomputed = PrecomputedPageData {
+            ci: ci_checks_eligible(request).then(|| conv.collect_ci_mentions()),
+            reviews: reviews_eligible(request).then(|| conv.collect_review_requests()),
+        };
         // The model goes in before the page admits origin updates, so the reply
         // it measures is the reply sent.
         page_steps_with_db(
@@ -1015,7 +1048,7 @@ fn read_page_uncounted(path: &Path, request: &PageRequest) -> Result<Page, Trans
             limit,
             Some(path),
             conv.model.clone(),
-            precomputed_ci,
+            precomputed,
         )
     })
 }
@@ -1174,18 +1207,31 @@ fn step_row_fingerprint(
     }
 }
 
-/// Immutable cached decoded step + pre-extracted CI seeds shared across
+/// Immutable cached decoded step + pre-extracted CI/review seeds shared across
 /// `CachedConversation` snapshots via `Arc` so unchanged rows on an incremental
-/// reload clone only an `Arc` pointer (zero payload or CI-seed deep clones).
+/// reload clone only an `Arc` pointer (zero payload or seed deep clones).
 struct CachedDecodedStep {
     step: DecodedStep,
     output_ci_seeds: Vec<super::ci_checks::MentionSeed>,
     command_ci_seeds: Vec<super::ci_checks::MentionSeed>,
+    /// Run ids extracted from this step's shell output (`Tool`) or background
+    /// task completion body (`Ephemeral` `task_notification`).
+    review_output_runs: Vec<String>,
+    /// Parsed `gitmoot review request` args when this step is a shell tool
+    /// invocation containing `gitmoot review request`.
+    review_request_args: Option<super::gitmoot_reviews::RequestArgs>,
+    /// Originating shell step `idx` referenced by a `task_notification`
+    /// ephemeral step (`.../task-<idx>`).
+    review_task_origin_idx: Option<u32>,
 }
 
 impl CachedDecodedStep {
     fn has_ci_seeds(&self) -> bool {
         !self.output_ci_seeds.is_empty() || !self.command_ci_seeds.is_empty()
+    }
+
+    fn has_review_output(&self) -> bool {
+        !self.review_output_runs.is_empty()
     }
 
     #[cfg(test)]
@@ -1198,6 +1244,9 @@ impl CachedDecodedStep {
                     step,
                     output_ci_seeds: Vec::new(),
                     command_ci_seeds: Vec::new(),
+                    review_output_runs: Vec::new(),
+                    review_request_args: None,
+                    review_task_origin_idx: None,
                 })
             })
             .collect()
@@ -1221,6 +1270,8 @@ struct CachedConversation {
     fingerprints: Vec<StepRowFingerprint>,
     /// Ascending positions in `steps` that have non-empty CI seeds.
     ci_step_positions: Vec<usize>,
+    /// Ascending positions in `steps` that have non-empty review output runs.
+    review_step_positions: Vec<usize>,
 }
 
 impl CachedConversation {
@@ -1261,6 +1312,74 @@ impl CachedConversation {
             .max()
             .unwrap_or(0);
         (mentions, newest_prompt, newest_record_ms)
+    }
+
+    fn collect_review_requests(
+        &self,
+    ) -> (Vec<super::gitmoot_reviews::Request>, Option<usize>, u64) {
+        if self.review_step_positions.is_empty() {
+            return (Vec::new(), None, 0);
+        }
+        let mut requests: Vec<super::gitmoot_reviews::Request> = Vec::new();
+        for &pos in &self.review_step_positions {
+            let cached = &self.steps[pos];
+            let (args_opt, requested_ms) = if let Some(args) = cached.review_request_args.as_ref() {
+                let ts = if cached.created_ms > 0 {
+                    cached.created_ms
+                } else {
+                    cached.completed_ms.unwrap_or(0)
+                };
+                (Some(args), ts)
+            } else if let Some(origin_idx) = cached.review_task_origin_idx {
+                let origin = self
+                    .steps
+                    .binary_search_by_key(&origin_idx, |s| s.idx)
+                    .ok()
+                    .map(|idx_pos| &self.steps[idx_pos]);
+                let args = origin.and_then(|o| o.review_request_args.as_ref());
+                let ts = origin
+                    .map(|o| {
+                        if o.created_ms > 0 {
+                            o.created_ms
+                        } else {
+                            cached.created_ms
+                        }
+                    })
+                    .unwrap_or(cached.created_ms);
+                (args, ts)
+            } else {
+                (None, 0)
+            };
+            let Some(args) = args_opt else {
+                continue;
+            };
+            let single = cached.review_output_runs.len() == 1;
+            let parsed_args = if single {
+                args.clone()
+            } else {
+                super::gitmoot_reviews::RequestArgs::default()
+            };
+            for run_id in &cached.review_output_runs {
+                requests.retain(|req| req.run_id != *run_id);
+                requests.push(super::gitmoot_reviews::Request {
+                    run_id: run_id.clone(),
+                    args: parsed_args.clone(),
+                    requested_ms,
+                    position: pos,
+                });
+            }
+        }
+        if requests.is_empty() {
+            return (Vec::new(), None, 0);
+        }
+        let newest_prompt = self.steps.iter().rposition(|s| s.is_user());
+        let newest_record_ms = self
+            .steps
+            .iter()
+            .map(|s| s.completed_ms.unwrap_or(s.created_ms))
+            .max()
+            .unwrap_or(0);
+        (requests, newest_prompt, newest_record_ms)
     }
 }
 
@@ -1390,6 +1509,7 @@ fn load_conversation_from_conn(
         steps: Vec::with_capacity(initial_cap),
         fingerprints: Vec::with_capacity(initial_cap),
         ci_step_positions: Vec::new(),
+        review_step_positions: Vec::new(),
     };
 
     let mut prev_cursor = 0usize;
@@ -1438,6 +1558,9 @@ fn load_conversation_from_conn(
                 if shared.has_ci_seeds() {
                     conv.ci_step_positions.push(pos);
                 }
+                if shared.has_review_output() {
+                    conv.review_step_positions.push(pos);
+                }
                 conv.steps.push(shared);
                 conv.fingerprints.push(fp);
                 prev_cursor += 1;
@@ -1445,7 +1568,7 @@ fn load_conversation_from_conn(
             }
         }
 
-        let (step, output_ci_seeds) = decode_step_row_with_ci(
+        let (step, output_ci_seeds, mut review_output_runs) = decode_step_row_with_ci(
             idx,
             step_type,
             status,
@@ -1454,14 +1577,31 @@ fn load_conversation_from_conn(
             step_payload,
         );
         let command_ci_seeds = extract_step_command_ci_seeds(&step);
+        let review_request_args = extract_step_review_request_args(&step);
+        let mut review_task_origin_idx = None;
+        if let StepPayload::Ephemeral { tag, body } = &step.payload {
+            if let Some(origin_idx) = extract_task_notification_origin_idx(tag, body) {
+                let runs = super::gitmoot_reviews::requested_runs(body);
+                if !runs.is_empty() {
+                    review_task_origin_idx = Some(origin_idx);
+                    review_output_runs = runs;
+                }
+            }
+        }
         let cached = Arc::new(CachedDecodedStep {
             step,
             output_ci_seeds,
             command_ci_seeds,
+            review_output_runs,
+            review_request_args,
+            review_task_origin_idx,
         });
         let pos = conv.steps.len();
         if cached.has_ci_seeds() {
             conv.ci_step_positions.push(pos);
+        }
+        if cached.has_review_output() {
+            conv.review_step_positions.push(pos);
         }
         conv.steps.push(cached);
         conv.fingerprints.push(fp);
@@ -1480,7 +1620,10 @@ fn read_page_uncached(path: &Path, request: &PageRequest) -> Result<Page, Transc
     let session_id = load_session_id(&conn, path);
     let model = load_conversation_model(&conn);
     let conv = load_conversation_from_conn(&conn, session_id, model, None)?;
-    let precomputed_ci = ci_checks_eligible(request).then(|| conv.collect_ci_mentions());
+    let precomputed = PrecomputedPageData {
+        ci: ci_checks_eligible(request).then(|| conv.collect_ci_mentions()),
+        reviews: reviews_eligible(request).then(|| conv.collect_review_requests()),
+    };
     page_steps_with_db(
         &conv.session_id,
         &conv.steps,
@@ -1488,7 +1631,7 @@ fn read_page_uncached(path: &Path, request: &PageRequest) -> Result<Page, Transc
         limit,
         Some(path),
         conv.model.clone(),
-        precomputed_ci,
+        precomputed,
     )
 }
 
@@ -1593,6 +1736,13 @@ fn parse_agy_model_slug(raw: &str) -> Option<(String, Option<String>)> {
 }
 
 type PrecomputedCiInputs = (Vec<super::ci_checks::Mention>, Option<usize>, u64);
+type PrecomputedReviewInputs = (Vec<super::gitmoot_reviews::Request>, Option<usize>, u64);
+
+#[derive(Default)]
+struct PrecomputedPageData {
+    ci: Option<PrecomputedCiInputs>,
+    reviews: Option<PrecomputedReviewInputs>,
+}
 
 #[cfg(test)]
 fn page_steps(
@@ -1602,7 +1752,15 @@ fn page_steps(
     limit: usize,
 ) -> Result<Page, TranscriptError> {
     let shared = CachedDecodedStep::wrap_steps(steps);
-    page_steps_with_db(session_id, &shared, request, limit, None, None, None)
+    page_steps_with_db(
+        session_id,
+        &shared,
+        request,
+        limit,
+        None,
+        None,
+        PrecomputedPageData::default(),
+    )
 }
 
 fn page_steps_with_db(
@@ -1612,7 +1770,7 @@ fn page_steps_with_db(
     limit: usize,
     db_path: Option<&Path>,
     model: Option<TranscriptModel>,
-    precomputed_ci: Option<PrecomputedCiInputs>,
+    precomputed: PrecomputedPageData,
 ) -> Result<Page, TranscriptError> {
     let brokered_prompts = request.brokered_prompts.as_slice();
     let origins = request.fingerprint(brokered_prompts);
@@ -1981,9 +2139,15 @@ fn page_steps_with_db(
             None,
         ),
     };
-    let (ci_checks, ci_tally) = match precomputed_ci {
+    let (ci_checks, ci_tally) = match precomputed.ci {
         Some((mentions, newest_prompt, newest_record_ms)) => {
             super::ci_checks::current_agy_checks(mentions, newest_prompt, newest_record_ms)
+        }
+        None => Default::default(),
+    };
+    let (reviews, review_tally) = match precomputed.reviews {
+        Some((requests, newest_prompt, newest_record_ms)) => {
+            super::gitmoot_reviews::current_agy_reviews(requests, newest_prompt, newest_record_ms)
         }
         None => Default::default(),
     };
@@ -1999,14 +2163,14 @@ fn page_steps_with_db(
         plan: current_plan(steps),
         recap: None,
         subagents,
-        reviews: None,
+        reviews,
         ci_checks,
         resent,
         origin_updates: Vec::new(),
         relay_entries: false,
         background_work: super::background_work::BackgroundCount::of(
             subagent_tally,
-            super::background_work::Tally::default(),
+            review_tally,
             ci_tally,
         ),
     };
@@ -2029,7 +2193,7 @@ fn page_steps_with_db(
     Ok(page)
 }
 
-fn extract_step_command_ci_seeds(step: &DecodedStep) -> Vec<super::ci_checks::MentionSeed> {
+fn extract_step_shell_command(step: &DecodedStep) -> Option<&str> {
     let StepPayload::Tool {
         tool,
         args_json,
@@ -2037,12 +2201,12 @@ fn extract_step_command_ci_seeds(step: &DecodedStep) -> Vec<super::ci_checks::Me
         ..
     } = &step.payload
     else {
-        return Vec::new();
+        return None;
     };
     if !super::ci_checks::is_shell_tool(tool) {
-        return Vec::new();
+        return None;
     }
-    let cmd = args_json
+    args_json
         .as_ref()
         .and_then(|v| {
             v.get("CommandLine")
@@ -2054,9 +2218,50 @@ fn extract_step_command_ci_seeds(step: &DecodedStep) -> Vec<super::ci_checks::Me
                 .iter()
                 .find(|(k, _)| k == "CommandLine" || k == "command")
                 .map(|(_, v)| v.as_str())
-        });
-    cmd.map(super::ci_checks::extract_from_command)
+        })
+}
+
+fn extract_step_command_ci_seeds(step: &DecodedStep) -> Vec<super::ci_checks::MentionSeed> {
+    extract_step_shell_command(step)
+        .map(super::ci_checks::extract_from_command)
         .unwrap_or_default()
+}
+
+fn extract_step_review_request_args(
+    step: &DecodedStep,
+) -> Option<super::gitmoot_reviews::RequestArgs> {
+    let cmd = extract_step_shell_command(step)?;
+    cmd.contains(super::gitmoot_reviews::REQUEST_COMMAND)
+        .then(|| super::gitmoot_reviews::RequestArgs::parse(cmd))
+}
+
+/// Extracts the originating `run_command` step index from an `agy`
+/// `task_notification` ephemeral step (`sender=<conv>/task-<idx>` or
+/// `Task id "<conv>/task-<idx>" finished with result:`).
+fn extract_task_notification_origin_idx(tag: &str, body: &str) -> Option<u32> {
+    if tag != "task_notification" && !body.contains("finished with result:") {
+        return None;
+    }
+    let marker = "/task-";
+    let mut search_from = 0usize;
+    while let Some(rel) = body[search_from..].find(marker) {
+        let start = search_from + rel + marker.len();
+        search_from = start;
+        let digits_end = body[start..].bytes().take_while(u8::is_ascii_digit).count();
+        if digits_end == 0 {
+            continue;
+        }
+        let after = body.as_bytes().get(start + digits_end).copied();
+        if matches!(
+            after,
+            None | Some(b' ' | b'"' | b'\'' | b'\n' | b'\r' | b')')
+        ) {
+            if let Ok(idx) = body[start..start + digits_end].parse::<u32>() {
+                return Some(idx);
+            }
+        }
+    }
+    None
 }
 
 /// The steps as origin updates walk them.
@@ -7095,7 +7300,7 @@ mod tests {
             20,
             None,
             Some(model),
-            None,
+            PrecomputedPageData::default(),
         )
         .unwrap();
         assert!(page.model.is_some());
@@ -7133,8 +7338,16 @@ mod tests {
 
         // 1) `page_steps_with_db` uses `precomputed_ci` as its sole switch:
         //    absent -> empty; present -> builds real CI card without re-checking request flags.
-        let without_ci =
-            page_steps_with_db("s-ci", &shared, &owner_req, 20, None, None, None).unwrap();
+        let without_ci = page_steps_with_db(
+            "s-ci",
+            &shared,
+            &owner_req,
+            20,
+            None,
+            None,
+            PrecomputedPageData::default(),
+        )
+        .unwrap();
         assert!(without_ci.ci_checks.is_empty());
 
         let with_ci = page_steps_with_db(
@@ -7144,7 +7357,10 @@ mod tests {
             20,
             None,
             None,
-            Some(precomputed),
+            PrecomputedPageData {
+                ci: Some(precomputed),
+                reviews: None,
+            },
         )
         .unwrap();
         assert_eq!(with_ci.ci_checks.len(), 1, "{:?}", with_ci.ci_checks);
@@ -8448,6 +8664,257 @@ mod tests {
         }
 
         drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_review_request_sync_and_async_watch_cmd_populates_reviews_and_background_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-agy-reviews-{}",
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conv_id = "35f5d122-ebc6-4972-aec6-011253f2bb08";
+        let db_path = dir.join(format!("{conv_id}.db"));
+        {
+            let conn = init_agy_db(&db_path, conv_id);
+            insert_user_step(&conn, 0, "u0", 1_000, "Open PR and request review");
+            // 1) Sync `run_command` like anysandbox-agy step 5819 (full output with both `run:` and `watch:`).
+            insert_tool_step(
+                &conn,
+                1,
+                "g1",
+                "c1",
+                "run_command",
+                STATUS_DONE,
+                2_000,
+                Some(2_500),
+                &serde_json::json!({
+                    "CommandLine": "gitmoot review request --repo jerryfane/anysandbox --pr 266 --head-sha a3b77a81703629d167e6f9befd4929e40310d39a --org-role anysandbox-agy"
+                }),
+                Some("Command exited with code 0.\n\nCommand output:\nstate: dispatched\r\nrun: local-review-agy-sync-test-1 (queued)\r\nwatch: gitmoot run watch local-review-agy-sync-test-1\r\n"),
+            );
+            // 2) Backgrounded `run_command` whose step result only says it was backgrounded,
+            //    while the `task_notification` ephemeral step carries only `watch: gitmoot run watch <id>`.
+            insert_tool_step(
+                &conn,
+                2,
+                "g2",
+                "c2",
+                "run_command",
+                STATUS_DONE,
+                3_000,
+                Some(3_100),
+                &serde_json::json!({
+                    "CommandLine": "gitmoot review request --repo jerryfane/anysandbox --pr 267 --head b4c88b92 2>&1 | tail -2"
+                }),
+                Some("Tool is running as a background task with task id: 35f5d122-ebc6-4972-aec6-011253f2bb08/task-2"),
+            );
+            let eph_meta = encode_meta("e3", 3_500, Some(3_500), None);
+            let mut f114 = Vec::new();
+            let eph_body = format!(
+                "[Message] timestamp=2026-12-10T14:31:21Z sender={conv_id}/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id \"{conv_id}/task-2\" finished with result:\nCommand exited with code 0.\n\nCommand output:\nnotify: awaited fact wake\nwatch: gitmoot run watch local-review-agy-async-test-2\n"
+            );
+            f114.extend(pb_len_delim(1, eph_body.as_bytes()));
+            f114.extend(pb_len_delim(3, b"task_notification"));
+            let mut eph_payload = pb_len_delim(5, &eph_meta);
+            eph_payload.extend(pb_len_delim(114, &f114));
+            conn.execute(
+                "INSERT INTO steps (idx, step_format, step_type, status, metadata, step_payload) \
+                 VALUES (?1, 0, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    3i64,
+                    STEP_TYPE_EPHEMERAL,
+                    STATUS_DONE,
+                    eph_meta,
+                    eph_payload
+                ],
+            )
+            .unwrap();
+            // 3) Unrelated `echo` command printing `watch: gitmoot run watch ...` must be ignored.
+            insert_tool_step(
+                &conn,
+                4,
+                "g4",
+                "c4",
+                "run_command",
+                STATUS_DONE,
+                4_000,
+                Some(4_100),
+                &serde_json::json!({ "CommandLine": "echo hi" }),
+                Some("watch: gitmoot run watch local-review-ignored-echo\n"),
+            );
+        }
+
+        let page = read_page(&db_path, &PageRequest::default()).unwrap();
+        let reviews = page
+            .reviews
+            .as_ref()
+            .expect("agy page must populate reviews");
+        let ids: Vec<&str> = reviews.iter().map(|r| r.run_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "local-review-agy-async-test-2",
+                "local-review-agy-sync-test-1"
+            ]
+        );
+        let sync_rev = reviews
+            .iter()
+            .find(|r| r.run_id == "local-review-agy-sync-test-1")
+            .unwrap();
+        assert_eq!(sync_rev.repo.as_deref(), Some("jerryfane/anysandbox"));
+        assert_eq!(sync_rev.pull_request, Some(266));
+        assert_eq!(
+            sync_rev.head_sha.as_deref(),
+            Some("a3b77a81703629d167e6f9befd4929e40310d39a")
+        );
+        let async_rev = reviews
+            .iter()
+            .find(|r| r.run_id == "local-review-agy-async-test-2")
+            .unwrap();
+        assert_eq!(async_rev.repo.as_deref(), Some("jerryfane/anysandbox"));
+        assert_eq!(async_rev.pull_request, Some(267));
+        assert_eq!(async_rev.head_sha.as_deref(), Some("b4c88b92"));
+
+        // `background_work` must also reflect the agy review requests (unresolved or running).
+        let bg = background_work(&db_path).unwrap();
+        assert!(
+            bg.unresolved || bg.work.reviews > 0,
+            "agy background_work must account for requested reviews: {bg:?}"
+        );
+
+        // Unrequested run_id is still rejected with ReviewNotFound.
+        let unrequested = read_page(
+            &db_path,
+            &PageRequest {
+                review: Some("local-review-not-ours".to_owned()),
+                ..PageRequest::default()
+            },
+        );
+        assert!(matches!(unrequested, Err(TranscriptError::ReviewNotFound)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_review_running_count_and_review_page_round_trip() {
+        struct FakeAgyReviewRunner;
+        impl super::super::gitmoot_reviews::Runner for FakeAgyReviewRunner {
+            fn run(&self, args: &[&str], _timeout: Duration) -> std::io::Result<Vec<u8>> {
+                match args {
+                    ["run", "show", "local-review-agy-live-1", "--json"] => Ok(serde_json::json!({
+                        "run": {
+                            "ID": "local-review-agy-live-1",
+                            "Type": "review",
+                            "State": "running",
+                            "Payload": serde_json::json!({
+                                "repo": "jerryfane/anysandbox",
+                                "pull_request": 266,
+                                "head_sha": "a3b77a81",
+                                "exec_backend": "local"
+                            })
+                            .to_string(),
+                            "Model": "openai-codex/gpt-6.2-sol",
+                            "Reviewer": "anysandbox-review-sol",
+                            "UpdatedAt": "2026-12-10 14:31:25"
+                        }
+                    })
+                    .to_string()
+                    .into_bytes()),
+                    ["run", "transcript", "local-review-agy-live-1", "--export", "jsonl"] => {
+                        let raw = serde_json::json!({
+                            "type": "message_end",
+                            "message": {
+                                "role": "assistant",
+                                "content": [{"type": "text", "text": "Reviewing PR #266 migration 0030"}],
+                                "timestamp": 1_796_913_085_000u64,
+                                "stopReason": "stop",
+                                "api": "x", "provider": "x", "model": "x",
+                                "usage": {"input": 1, "output": 1}
+                            }
+                        });
+                        let line = serde_json::json!({"kind": "raw", "text": raw.to_string()});
+                        Ok(format!("{line}\n").into_bytes())
+                    }
+                    _ => Err(std::io::Error::other("unexpected call")),
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-agy-review-live-{}",
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conv_id = "44444444-4444-4444-8444-444444444444";
+        let db_path = dir.join(format!("{conv_id}.db"));
+        {
+            let conn = init_agy_db(&db_path, conv_id);
+            insert_user_step(&conn, 0, "u0", 1_000, "Request L3 review");
+            insert_tool_step(
+                &conn,
+                1,
+                "g1",
+                "c1",
+                "run_command",
+                STATUS_DONE,
+                2_000,
+                Some(2_500),
+                &serde_json::json!({
+                    "CommandLine": "gitmoot review request --repo jerryfane/anysandbox --pr 266 --head-sha a3b77a81"
+                }),
+                Some("watch: gitmoot run watch local-review-agy-live-1\n"),
+            );
+        }
+
+        let gm = Arc::new(super::super::gitmoot_reviews::Gitmoot::new(
+            Box::new(FakeAgyReviewRunner),
+            dir.join("exports"),
+            Some("dev2306".to_owned()),
+            false,
+        ));
+        let (requests, newest_prompt, newest_ms) =
+            with_conversation(&db_path, |conv| Ok(conv.collect_review_requests())).unwrap();
+        let (listed, tally) = super::super::gitmoot_reviews::select_reviews_with(
+            &gm,
+            requests,
+            newest_prompt,
+            newest_ms,
+        );
+        let listed = listed.expect("running review must be listed");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].run_id, "local-review-agy-live-1");
+        assert_eq!(
+            listed[0].status,
+            crate::api::schema::TranscriptReviewStatus::Running
+        );
+        assert!(listed[0].has_transcript);
+        let bg = super::super::background_work::BackgroundCount::of(
+            super::super::background_work::Tally::default(),
+            tally,
+            super::super::background_work::Tally::default(),
+        );
+        assert_eq!(bg.work.reviews, 1);
+
+        // Opening the review conversation transcript works through `review_page_for_run_with`.
+        let rev_page = super::super::gitmoot_reviews::review_page_for_run_with(
+            &gm,
+            "local-review-agy-live-1",
+            &PageRequest::default(),
+            20,
+        )
+        .unwrap();
+        assert!(!rev_page.entries.is_empty());
+        assert!(rev_page.subagents.is_none());
+        assert!(rev_page.pending_ask.is_none());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
