@@ -16,6 +16,7 @@
 //! unknown (`null`), never a stale number.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -141,7 +142,12 @@ impl BackgroundWorkRefresher {
         let (tx, rx) = mpsc::channel();
         let event_tx = event_tx.clone();
         let spawned = crate::thread_spawn::spawn_named("herdr-background-work", move || {
-            run_worker(rx, event_tx, count_item);
+            // The app data directory comes from the environment herdr
+            // started with, which does not change while it runs.
+            let agy_app_data_dir = crate::agent_transcript::agy::antigravity_app_data_dir();
+            run_worker(rx, event_tx, |probe, item| {
+                count_item(probe, item, agy_app_data_dir.as_deref())
+            });
         });
         if let Err(err) = spawned {
             warn!(err = %err, "failed to spawn background work thread; retrying later");
@@ -170,10 +176,12 @@ impl App {
     /// share: a count is reported only for the session this returns.
     ///
     /// An agy agent's conversation comes from live evidence only: the
-    /// session its hook reported, else the database agy has open, found on
-    /// the worker. A persisted id (herdr's own discovery, or a restored
-    /// session) is dropped here: agy can switch conversations in the same
-    /// process without telling herdr, so it may name one agy left.
+    /// session its agent reported in this process (its hook's session
+    /// report, or the hook authority's session), else the database agy has
+    /// open, found on the worker. A session herdr only remembers (its own
+    /// discovery, a restored or transferred session) is dropped here: agy can
+    /// switch conversations in the same process without telling herdr, so it
+    /// may name one agy left.
     pub(crate) fn background_work_session(
         &self,
         ws_idx: usize,
@@ -195,11 +203,7 @@ impl App {
             ..
         } = &mut kind
         {
-            let hook_reported = terminal
-                .hook_authority
-                .as_ref()
-                .is_some_and(|authority| authority.session_ref.is_some());
-            if !hook_reported {
+            if !terminal.current_session_reported_live() {
                 *reported_session_id = None;
                 *reported_session_path = None;
             }
@@ -431,11 +435,13 @@ impl App {
 
 /// The session file whose work `kind` reports now, `None` when herdr cannot
 /// find it. An agy agent's conversation is looked up again on every probe,
-/// from live evidence only: the session its hook reported, else the
+/// from live evidence only: the session its agent reported, else the
 /// database agy has open now, whichever conversation that is (agy can
-/// switch conversations in the same process without telling herdr). This
-/// scans the agy process's open files, so it runs here, on the worker.
-fn session_source(kind: &TranscriptKind) -> Option<SessionSource> {
+/// switch conversations in the same process without telling herdr). A
+/// reported conversation agy has no descriptor open for is looked up under
+/// `agy_app_data_dir`. This scans the agy process's open files, so it runs
+/// here, on the worker.
+fn session_source(kind: &TranscriptKind, agy_app_data_dir: Option<&Path>) -> Option<SessionSource> {
     match kind {
         TranscriptKind::Omp { path } => Some(SessionSource::Omp(path.clone())),
         TranscriptKind::Agy {
@@ -453,6 +459,7 @@ fn session_source(kind: &TranscriptKind) -> Option<SessionSource> {
                 *shell_pid,
                 reported_session_id.as_deref(),
                 reported_session_path.as_deref(),
+                agy_app_data_dir,
             )
             .map(SessionSource::Agy)
         }
@@ -462,11 +469,13 @@ fn session_source(kind: &TranscriptKind) -> Option<SessionSource> {
 /// Counts one agent's background work with its probe, which remembers its
 /// last count: unknown when herdr cannot tell which session it runs. A
 /// session other than the one last counted is recounted from scratch.
+/// `agy_app_data_dir` is the Antigravity app data directory.
 pub(super) fn count_item(
     probe: &mut BackgroundWorkProbe,
     item: &ProbeItem,
+    agy_app_data_dir: Option<&Path>,
 ) -> Option<AgentBackgroundWork> {
-    let source = session_source(&item.kind)?;
+    let source = session_source(&item.kind, agy_app_data_dir)?;
     probe.refresh(&source, item.force)
 }
 
