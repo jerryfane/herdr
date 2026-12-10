@@ -435,7 +435,7 @@ impl HeadlessServer {
             .ok_or_else(|| io::Error::other("cannot restore api socket without api sender"))?;
         let loaded_config = crate::config::Config::load();
         let api_server = api::start_server_with_stop_control(
-            api_tx,
+            api_tx.clone(),
             self.app.event_hub.clone(),
             self.server_stop.clone(),
             &loaded_config.config,
@@ -451,6 +451,8 @@ impl HeadlessServer {
 
         self.app
             .set_federation_manager(api_server.federation_manager());
+        self.app
+            .set_api_server_channels(api_tx, api_server.running());
         self.app
             .set_direct_input_registry(api_server.direct_input_registry());
         self.api_server = Some(api_server);

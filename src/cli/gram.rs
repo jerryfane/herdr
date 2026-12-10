@@ -98,7 +98,7 @@ fn gram_send(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn gram_post(args: &[String]) -> std::io::Result<i32> {
-    let (text, to) = match parse_post_args(args) {
+    let parsed = match parse_post_args(args) {
         Ok(parsed) => parsed,
         Err(message) => {
             eprintln!("{message}");
@@ -109,9 +109,11 @@ fn gram_post(args: &[String]) -> std::io::Result<i32> {
     super::print_response(&super::send_request(&Request {
         id: "cli:gram:post".into(),
         method: Method::GramPost(GramPostParams {
-            text,
-            to,
+            text: parsed.text,
+            to: parsed.to,
             file: None,
+            reply_to: parsed.reply_to,
+            notify: parsed.notify,
             from: None,
         }),
     })?)
@@ -699,11 +701,22 @@ fn parse_get_file_args(args: &[String]) -> Result<(String, String, bool), String
     Ok((id, out, reveal))
 }
 
-/// `post <text> [--to AGENT]` -> (text, to). `--to` addresses one agent; omit it
-/// to post to the shared grab-queue.
-fn parse_post_args(args: &[String]) -> Result<(String, Option<String>), String> {
+#[derive(Debug, PartialEq, Eq)]
+struct PostArgs {
+    text: String,
+    to: Option<String>,
+    reply_to: Option<String>,
+    notify: Option<bool>,
+}
+
+/// `post <text> [--to AGENT] [--reply-to ID] [--no-notify]`. `--to` addresses
+/// one agent; `--reply-to` replies to an existing Gram message; omit both to
+/// post to the shared grab-queue.
+fn parse_post_args(args: &[String]) -> Result<PostArgs, String> {
     let mut text: Option<String> = None;
     let mut to: Option<String> = None;
+    let mut reply_to: Option<String> = None;
+    let mut notify: Option<bool> = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -713,6 +726,17 @@ fn parse_post_args(args: &[String]) -> Result<(String, Option<String>), String> 
                 };
                 to = Some(value.clone());
                 index += 2;
+            }
+            "--reply-to" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err("missing value for --reply-to".into());
+                };
+                reply_to = Some(value.clone());
+                index += 2;
+            }
+            "--no-notify" => {
+                notify = Some(false);
+                index += 1;
             }
             other if is_flag(other) => return Err(format!("unknown option: {other}")),
             other => {
@@ -724,8 +748,14 @@ fn parse_post_args(args: &[String]) -> Result<(String, Option<String>), String> 
             }
         }
     }
-    let text = text.ok_or("usage: herdr gram post <text> [--to AGENT]")?;
-    Ok((text, to))
+    let text =
+        text.ok_or("usage: herdr gram post <text> [--to AGENT] [--reply-to ID] [--no-notify]")?;
+    Ok(PostArgs {
+        text,
+        to,
+        reply_to,
+        notify,
+    })
 }
 
 /// `list [--queue] [--unread] [--owner]` -> (only_queue, unread_only, owner).
@@ -1071,7 +1101,7 @@ fn print_gram_help() {
     eprintln!("  herdr gram get-file <id> -o PATH         download a message's attached file");
     eprintln!("  herdr gram relay-path <COORDINATOR_MACHINE_ID>   remote SSH socket path");
     eprintln!("  herdr gram relay-status [--json]               effective relay consent and state");
-    eprintln!("  herdr gram post <text> [--to AGENT]      owner: post to the queue or one agent");
+    eprintln!("  herdr gram post <text> [--to AGENT] [--reply-to ID] [--no-notify]   owner: post or reply");
     eprintln!("  herdr gram mark-read <id>                owner: mark an agent message read");
     eprintln!(
         "  herdr gram delete <id> [--owner]         delete a message (and any file) for good"
@@ -1158,15 +1188,35 @@ mod tests {
     }
 
     #[test]
-    fn post_parses_to() {
+    fn post_parses_to_reply_to_and_no_notify() {
         assert_eq!(
             parse_post_args(&args(&["do this", "--to", "alpha"])).unwrap(),
-            ("do this".to_string(), Some("alpha".to_string()))
+            PostArgs {
+                text: "do this".to_string(),
+                to: Some("alpha".to_string()),
+                reply_to: None,
+                notify: None,
+            }
         );
         assert_eq!(
             parse_post_args(&args(&["shared work"])).unwrap(),
-            ("shared work".to_string(), None)
+            PostArgs {
+                text: "shared work".to_string(),
+                to: None,
+                reply_to: None,
+                notify: None,
+            }
         );
+        assert_eq!(
+            parse_post_args(&args(&["on it", "--reply-to", "gram-123", "--no-notify"])).unwrap(),
+            PostArgs {
+                text: "on it".to_string(),
+                to: None,
+                reply_to: Some("gram-123".to_string()),
+                notify: Some(false),
+            }
+        );
+        assert!(parse_post_args(&args(&["hi", "--reply-to"])).is_err());
     }
 
     #[test]

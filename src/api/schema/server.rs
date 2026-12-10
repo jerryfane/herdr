@@ -263,4 +263,10 @@ pub struct ServerCapabilities {
     /// clients show nothing.
     #[serde(default)]
     pub agent_background_work: bool,
+    /// `gram.post` accepts `reply_to` and `notify`, persists `reply_preview`
+    /// and `notification` delivery status, and `gram.list` computes
+    /// `reply_target`. Older servers ignore `reply_to` and post to the shared
+    /// queue, so clients must check this flag before sending `reply_to`.
+    #[serde(default)]
+    pub gram_reply: bool,
 }

@@ -1202,6 +1202,11 @@ fn serve_request(
             )
         }
         Method::GramPost(params) => {
+            // Guests never have owner-only Gram reply / Gitmoot notification
+            // privileges: reject `reply_to` and always disable owner notifications.
+            if params.reply_to.is_some() {
+                return forbidden(stream);
+            }
             let GrantState::Live(agent) = grant_state(guest, api_tx) else {
                 return paused(stream);
             };
@@ -1246,6 +1251,8 @@ fn serve_request(
                             text: params.text,
                             to: agent.name,
                             file,
+                            reply_to: None,
+                            notify: Some(false),
                             from: Some(guest.post_from()),
                         }),
                     };
@@ -1913,6 +1920,10 @@ fn mirror_relayed(
         origin_id: String::new(),
         sender,
         relayed_from: None,
+        relayed_pane_id: None,
+        reply_to: None,
+        reply_preview: None,
+        notification: None,
     };
     let guests = crate::guest::store::load_store(dir).ok()?.guests;
     // Witnessed for any guest the Gram is meant for, sharing or not, so a
@@ -5377,6 +5388,10 @@ pub(super) mod tests {
             origin_id: String::new(),
             sender: None,
             relayed_from: None,
+            relayed_pane_id: None,
+            reply_to: None,
+            reply_preview: None,
+            notification: None,
         })
         .unwrap();
         send_gram(&harness, "llm-opt", "the granted agent");
@@ -5759,6 +5774,12 @@ pub(super) mod tests {
             json!({"id": "g", "method": "gram.post", "params": {"text": "x", "to": "other-agent"}}),
         );
         assert_eq!(code(&other), "guest_forbidden", "{other:?}");
+        // Guests may never post Gram replies (which invoke owner notification paths).
+        let reply = harness.call(
+            &guest,
+            json!({"id": "g-reply", "method": "gram.post", "params": {"text": "x", "reply_to": "gram-1"}}),
+        );
+        assert_eq!(code(&reply), "guest_forbidden", "{reply:?}");
 
         // Another agent takes the old name: it gets nothing of the grant.
         rename(&harness, 1, "llm-opt");

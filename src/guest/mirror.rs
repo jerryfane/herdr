@@ -359,6 +359,10 @@ mod tests {
             origin_id: String::new(),
             sender: None,
             relayed_from: None,
+            relayed_pane_id: None,
+            reply_to: None,
+            reply_preview: None,
+            notification: None,
         }
     }
 

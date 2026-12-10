@@ -6,6 +6,7 @@ pub(super) mod agents;
 mod env;
 mod fence;
 mod gram;
+pub(crate) mod gram_notify;
 #[cfg(unix)]
 pub(crate) use gram::gram_push_notification;
 mod integrations;

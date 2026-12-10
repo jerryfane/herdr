@@ -1077,6 +1077,7 @@ fn ping_advertises_the_menu_flags_the_scope_allows_and_the_host_has() {
 
     crate::api::set_topics_switch_configured(true);
     let chat = pong(OwnerScope::Chat);
+    assert_eq!(chat["gram_reply"], true, "{chat}");
     assert_eq!(chat["agent_topics_switch"], true, "{chat}");
     assert_eq!(chat["agent_topics_switch_when_idle"], true, "{chat}");
     assert!(chat.get("agent_session_transfer").is_none(), "{chat}");

@@ -95,6 +95,45 @@ pub struct GramFile {
     pub sha256: String,
 }
 
+/// Snapshot of the message a reply refers to, stored on the reply itself so
+/// the quoted preview remains visible even if the original message ages out of
+/// the store ring or is deleted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GramReplyPreview {
+    pub id: String,
+    pub from: String,
+    pub text_excerpt: String,
+    #[serde(default)]
+    pub has_file: bool,
+}
+
+/// Delivery state for an owner-to-agent Gram notification (explicit reply or
+/// direct `@agent` post).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GramNotificationState {
+    Pending,
+    DeliveredInbox,
+    DeliveredPrompt,
+    AgentBlocked,
+    AgentOffline,
+    NoTarget,
+    Failed,
+}
+
+/// Durable notification status attached to an `owner_to_agent` Gram item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GramNotificationStatus {
+    pub status: GramNotificationState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub updated_unix_ms: u64,
+}
+
 /// One stored gram message. Field order is the wire/JSON order; new optional
 /// fields must carry `#[serde(default)]` so a store written by an older build
 /// still loads strictly.
@@ -166,6 +205,21 @@ pub struct GramItem {
     /// by older builds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relayed_from: Option<String>,
+    /// Qualified remote pane id (`<alias>/<caller_pane_id>`) recorded
+    /// server-side by `gram.relay` for relayed `agent_to_owner` sends, so
+    /// replying to a remote Gram still targets the exact remote pane after a
+    /// rename. Persisted only (never exposed on the wire).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relayed_pane_id: Option<String>,
+    /// ID of the Gram message this post replies to, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    /// Snapshot of the replied-to message taken when this reply was posted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_preview: Option<GramReplyPreview>,
+    /// Delivery status of the agent notification triggered by this post.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification: Option<GramNotificationStatus>,
 }
 
 /// Who sent a local agent's gram: its terminal's public id, the agent kind
@@ -417,6 +471,27 @@ pub fn append(item: GramItem) -> std::io::Result<Vec<GramItem>> {
     append_in(&config_base(), item)
 }
 
+/// Update a persisted message's notification status in `dir`. Returns `true`
+/// when the message existed and its notification status changed.
+pub(crate) fn update_notification_in(
+    dir: &Path,
+    message_id: &str,
+    notification: GramNotificationStatus,
+) -> std::io::Result<bool> {
+    let target_id = message_id.to_string();
+    let (updated, _) = update_in_checked(dir, move |items| {
+        let Some(item) = items.iter_mut().find(|item| item.id == target_id) else {
+            return (false, false);
+        };
+        if item.notification.as_ref() == Some(&notification) {
+            return (false, false);
+        }
+        item.notification = Some(notification);
+        (true, true)
+    })?;
+    Ok(updated)
+}
+
 fn try_load_in(dir: &Path) -> std::io::Result<Vec<GramItem>> {
     with_registry_lock_in(dir, || load_from_path_strict(&registry_path_in(dir)))
 }
@@ -488,6 +563,10 @@ mod tests {
             origin_id: String::new(),
             sender: None,
             relayed_from: None,
+            relayed_pane_id: None,
+            reply_to: None,
+            reply_preview: None,
+            notification: None,
         }
     }
 
@@ -720,6 +799,80 @@ mod tests {
         let persisted = try_load_in(&dir).unwrap();
         assert_eq!(persisted.len(), 1);
         assert!(persisted[0].grabbed_by.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reply_and_notification_fields_are_backwards_compatible_and_round_trip() {
+        let legacy = r#"[{"id":"gram-old","direction":"agent_to_owner","from":"alpha","text":"hi","created_unix_ms":1}]"#;
+        let items: Vec<GramItem> = serde_json::from_str(legacy).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].relayed_pane_id.is_none());
+        assert!(items[0].reply_to.is_none());
+        assert!(items[0].reply_preview.is_none());
+        assert!(items[0].notification.is_none());
+
+        let reserialized = serde_json::to_string(&items[0]).unwrap();
+        for absent in [
+            "relayed_pane_id",
+            "reply_to",
+            "reply_preview",
+            "notification",
+        ] {
+            assert!(
+                !reserialized.contains(absent),
+                "legacy record should omit {absent}: {reserialized}"
+            );
+        }
+
+        let mut reply = item("gram-reply", 2);
+        reply.to = Some("alpha".into());
+        reply.reply_to = Some("gram-old".into());
+        reply.reply_preview = Some(GramReplyPreview {
+            id: "gram-old".into(),
+            from: "alpha".into(),
+            text_excerpt: "hi".into(),
+            has_file: true,
+        });
+        reply.notification = Some(GramNotificationStatus {
+            status: GramNotificationState::DeliveredInbox,
+            target: Some("alpha".into()),
+            via: Some("gitmoot".into()),
+            detail: Some("message 7".into()),
+            updated_unix_ms: 99,
+        });
+        let round: GramItem =
+            serde_json::from_str(&serde_json::to_string(&reply).unwrap()).unwrap();
+        assert_eq!(round, reply);
+    }
+
+    #[test]
+    fn update_notification_in_updates_status_atomically() {
+        let dir = unique_temp_dir("notify-status");
+        let mut msg = item("gram-1", 10);
+        msg.notification = Some(GramNotificationStatus {
+            status: GramNotificationState::Pending,
+            target: Some("alpha".into()),
+            via: None,
+            detail: None,
+            updated_unix_ms: 10,
+        });
+        append_in(&dir, msg).unwrap();
+
+        let delivered = GramNotificationStatus {
+            status: GramNotificationState::DeliveredPrompt,
+            target: Some("alpha".into()),
+            via: Some("pane_prompt".into()),
+            detail: None,
+            updated_unix_ms: 20,
+        };
+        assert!(update_notification_in(&dir, "gram-1", delivered.clone()).unwrap());
+        // Idempotent repeat does not report a change.
+        assert!(!update_notification_in(&dir, "gram-1", delivered.clone()).unwrap());
+        assert!(!update_notification_in(&dir, "missing", delivered.clone()).unwrap());
+
+        let persisted = try_load_in(&dir).unwrap();
+        assert_eq!(persisted[0].notification, Some(delivered));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

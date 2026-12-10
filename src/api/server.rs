@@ -185,6 +185,56 @@ impl ServerHandle {
     ) -> Arc<crate::api::input_registry::DirectInputRegistry> {
         Arc::clone(&self.direct_input)
     }
+
+    pub(crate) fn running(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.running)
+    }
+}
+
+/// Dispatch an internal owner-origin `agent.prompt` (used by Gram reply/direct
+/// notifications) to either a local pane or a federated peer, returning the raw
+/// JSON response line.
+pub(crate) fn dispatch_internal_agent_prompt(
+    api_tx: &ApiRequestSender,
+    federation_manager: Option<&FederationPeerManager>,
+    running: &Arc<AtomicBool>,
+    target: &str,
+    text: &str,
+) -> String {
+    let request_id = format!("gram-notify:{}", crate::persist::gram::new_id());
+    if let Some((alias, remote_target)) = target.split_once('/') {
+        let peers = federation_manager.map(|manager| manager.registry_snapshot());
+        let Some(route) = peers.as_ref().and_then(|map| map.get(alias)).cloned() else {
+            return error_response_json(
+                request_id,
+                "peer_unreachable",
+                format!("federation peer '{alias}' is not connected"),
+            );
+        };
+        let stamp = route.stamp();
+        let request = Request {
+            id: request_id,
+            method: Method::AgentPrompt(crate::api::schema::AgentPromptParams {
+                target: remote_target.to_string(),
+                text: text.to_string(),
+                wait: None,
+                input_source: Some(crate::api::schema::InputSource::App),
+                guest_prompt: None,
+            }),
+        };
+        return proxy_federated_response(&route, &stamp, &request, running);
+    }
+    let request = Request {
+        id: request_id,
+        method: Method::AgentPrompt(crate::api::schema::AgentPromptParams {
+            target: target.to_string(),
+            text: text.to_string(),
+            wait: None,
+            input_source: Some(crate::api::schema::InputSource::App),
+            guest_prompt: None,
+        }),
+    };
+    dispatch_to_app_with_timeout(request, api_tx, Some(Duration::from_secs(15)))
 }
 
 pub(crate) fn start_server_with_stop_control(
@@ -299,6 +349,7 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         agent_transcript_ci: true,
         // Counted off the main thread from omp and agy sessions.
         agent_background_work: true,
+        gram_reply: true,
     })
 }
 
@@ -4318,6 +4369,7 @@ mod tests {
                 agent_transcript_review: false,
                 agent_transcript_ci: false,
                 agent_background_work: false,
+                gram_reply: false,
             }),
             None,
             None,
@@ -5112,6 +5164,7 @@ mod tests {
         );
         let value: serde_json::Value = serde_json::from_str(&response).unwrap();
         assert_eq!(value["result"]["capabilities"]["events_v2"], true);
+        assert_eq!(value["result"]["capabilities"]["gram_reply"], true);
     }
 
     #[test]

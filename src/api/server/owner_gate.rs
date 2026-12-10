@@ -169,6 +169,7 @@ const CHAT_CAPABILITIES: &[&str] = &[
     "agent_transcript_review",
     "agent_transcript_ci",
     "agent_background_work",
+    "gram_reply",
 ];
 const TERMINAL_CAPABILITIES: &[&str] = &[
     "pane_input_stream",

@@ -18,7 +18,8 @@ pub(crate) mod reverse_agents;
 pub mod schema;
 mod server;
 pub(crate) use server::{
-    advertise_topics_switch, default_capabilities, set_topics_switch_configured, UploadClaim,
+    advertise_topics_switch, default_capabilities, dispatch_internal_agent_prompt,
+    set_topics_switch_configured, UploadClaim,
 };
 mod status;
 mod subscriptions;

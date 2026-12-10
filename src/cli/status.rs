@@ -469,6 +469,7 @@ mod tests {
                 agent_transcript_review: false,
                 agent_transcript_ci: false,
                 agent_background_work: false,
+                gram_reply: false,
             }),
         }
     }
