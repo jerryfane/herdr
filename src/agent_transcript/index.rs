@@ -772,77 +772,108 @@ fn has_review_result_hint(body: &[u8]) -> bool {
         || (contains(body, b"gitmoot") && contains(body, b"watch"))
         || contains(body, b"run_id")
         || contains(body, b"watch_command")
-        || ((body.contains(&0x1b) || contains(body, b"\\u001b") || contains(body, b"\\u001B"))
+        || ((body.contains(&0x1b) || contains(body, b"\\u"))
             && contains_ansi_stripped_review_marker(body))
 }
 
-fn match_ansi_esc(body: &[u8], i: usize) -> Option<usize> {
-    if body[i] == 0x1b {
-        return Some(i + 1);
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
-    if i + 6 <= body.len() && &body[i..i + 5] == b"\\u001" && matches!(body[i + 5], b'b' | b'B') {
-        return Some(i + 6);
-    }
-    None
 }
 
-/// Streaming zero-allocation ANSI-stripping prefilter over raw JSONL bytes.
-/// Guarantees any ANSI-styled `run: `, `watch: `, or `next: ` line accepted by
+/// Decodes one byte from raw JSONL bytes, resolving JSON escapes (`\uHHHH`,
+/// `\\`, `\"`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`) without allocating.
+/// Returns `(decoded_byte, next_index, is_raw_quote)` where `is_raw_quote`
+/// is true only for an unescaped `"` JSON string delimiter.
+fn next_decoded_byte(body: &[u8], i: usize) -> Option<(u8, usize, bool)> {
+    let b = *body.get(i)?;
+    if b == b'\\' && i + 1 < body.len() {
+        match body[i + 1] {
+            b'\\' => return Some((b'\\', i + 2, false)),
+            b'"' => return Some((b'"', i + 2, false)),
+            b'/' => return Some((b'/', i + 2, false)),
+            b'b' => return Some((0x08, i + 2, false)),
+            b'f' => return Some((0x0c, i + 2, false)),
+            b'n' => return Some((b'\n', i + 2, false)),
+            b'r' => return Some((b'\r', i + 2, false)),
+            b't' => return Some((b'\t', i + 2, false)),
+            b'u' if i + 6 <= body.len() => {
+                if let (Some(h0), Some(h1), Some(h2), Some(h3)) = (
+                    hex_nibble(body[i + 2]),
+                    hex_nibble(body[i + 3]),
+                    hex_nibble(body[i + 4]),
+                    hex_nibble(body[i + 5]),
+                ) {
+                    let code = (u16::from(h0) << 12)
+                        | (u16::from(h1) << 8)
+                        | (u16::from(h2) << 4)
+                        | u16::from(h3);
+                    let byte = if code <= 0x7f { code as u8 } else { 0x80 };
+                    return Some((byte, i + 6, false));
+                }
+            }
+            _ => {}
+        }
+    }
+    Some((b, i + 1, b == b'"'))
+}
+
+/// Streaming zero-allocation JSON-unescaping + ANSI-stripping prefilter over
+/// raw JSONL bytes. Guarantees any ANSI-styled or JSON-unicode-escaped `run: `,
+/// `watch: `, `next: `, `run_id`, or `watch_command` marker accepted by
 /// `gitmoot_reviews::extract_requested_runs` (even when styled one character
-/// at a time) is indexed as `Kind::ReviewResult`, without forcing unrelated
-/// colored bash output through JSON decoding.
+/// at a time or encoded with `\u003a` / `\u0020` / `\u0072`) is indexed as
+/// `Kind::ReviewResult`, without forcing unrelated colored bash output through
+/// JSON decoding.
 fn contains_ansi_stripped_review_marker(body: &[u8]) -> bool {
-    let mut win = [0u8; 7];
+    let mut win = [0u8; 13];
     let mut win_len = 0usize;
     let mut i = 0usize;
-    while i < body.len() {
-        if let Some(after_esc) = match_ansi_esc(body, i) {
-            if after_esc >= body.len() {
+    while let Some((b, next_i, _)) = next_decoded_byte(body, i) {
+        if b == 0x1b {
+            let Some((esc_kind, after_kind, _)) = next_decoded_byte(body, next_i) else {
                 break;
-            }
-            match body[after_esc] {
+            };
+            match esc_kind {
                 b'[' => {
-                    i = after_esc + 1;
-                    while i < body.len() && !(0x40..=0x7e).contains(&body[i]) {
-                        i += 1;
-                    }
-                    if i < body.len() {
-                        i += 1;
+                    i = after_kind;
+                    while let Some((c, ni, is_raw_quote)) = next_decoded_byte(body, i) {
+                        if is_raw_quote {
+                            break;
+                        }
+                        i = ni;
+                        if (0x40..=0x7e).contains(&c) {
+                            break;
+                        }
                     }
                 }
                 b']' => {
-                    i = after_esc + 1;
-                    while i < body.len() {
-                        if body[i] == 0x07 {
-                            i += 1;
+                    i = after_kind;
+                    while let Some((c, ni, is_raw_quote)) = next_decoded_byte(body, i) {
+                        if is_raw_quote {
                             break;
                         }
-                        if i + 6 <= body.len() && &body[i..i + 6] == b"\\u0007" {
-                            i += 6;
+                        if c == 0x07 || c == b'\n' {
+                            i = ni;
                             break;
                         }
-                        if let Some(st_after) = match_ansi_esc(body, i) {
-                            if st_after < body.len() && body[st_after] == b'\\' {
-                                i = if st_after + 1 < body.len() && body[st_after + 1] == b'\\' {
-                                    st_after + 2
-                                } else {
-                                    st_after + 1
-                                };
-                                break;
+                        if c == 0x1b {
+                            if let Some((st, after_st, _)) = next_decoded_byte(body, ni) {
+                                if st == b'\\' {
+                                    i = after_st;
+                                    break;
+                                }
                             }
                         }
-                        if body[i] == b'"' {
-                            break;
-                        }
-                        if body[i] == b'\\' && i + 1 < body.len() && body[i + 1] == b'n' {
-                            i += 2;
-                            break;
-                        }
-                        i += 1;
+                        i = ni;
                     }
                 }
                 _ => {
-                    i = after_esc + 1;
+                    i = after_kind;
                     while i < body.len() && (body[i] & 0xc0) == 0x80 {
                         i += 1;
                     }
@@ -850,8 +881,7 @@ fn contains_ansi_stripped_review_marker(body: &[u8]) -> bool {
             }
             continue;
         }
-        let b = body[i];
-        i += 1;
+        i = next_i;
         if win_len < win.len() {
             win[win_len] = b;
             win_len += 1;
@@ -862,6 +892,8 @@ fn contains_ansi_stripped_review_marker(body: &[u8]) -> bool {
         if (win_len >= 5 && &win[win_len - 5..win_len] == b"run: ")
             || (win_len >= 6 && &win[win_len - 6..win_len] == b"next: ")
             || (win_len >= 7 && &win[win_len - 7..win_len] == b"watch: ")
+            || (win_len >= 6 && &win[win_len - 6..win_len] == b"run_id")
+            || (win_len >= 13 && &win[win_len - 13..win_len] == b"watch_command")
         {
             return true;
         }
@@ -896,5 +928,24 @@ mod tests {
 
         let ordinary_cargo = br#"{"text":"\u001b[32m   Compiling\u001b[0m herdr v0.9.5\n\u001b[32m    Finished\u001b[0m dev target(s)"}"#;
         assert!(!has_review_result_hint(ordinary_cargo));
+    }
+
+    #[test]
+    fn ansi_prefilter_admits_json_unicode_escaped_markers() {
+        let escaped_colon_ansi = br#"{"text":"\u001b[31mrun\u003a\u001b[0m fresh-escape"}"#;
+        assert!(has_review_result_hint(escaped_colon_ansi));
+
+        let escaped_colon_plain = br#"{"text":"run\u003a\u0020local-review-escaped-colon"}"#;
+        assert!(has_review_result_hint(escaped_colon_plain));
+
+        let escaped_watch_ansi =
+            br#"{"text":"\u001b[36mwatch\u003a\u001b[0m gitmoot run watch local-review-escaped-watch"}"#;
+        assert!(has_review_result_hint(escaped_watch_ansi));
+
+        let escaped_run_id = br#"{"text":"{\"run\u005fid\":\"local-review-escaped-json\"}"}"#;
+        assert!(has_review_result_hint(escaped_run_id));
+
+        let ordinary_unicode = br#"{"text":"\u001b[32m   Compiling\u001b[0m herdr \u2500 ok"}"#;
+        assert!(!has_review_result_hint(ordinary_unicode));
     }
 }

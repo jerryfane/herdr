@@ -14,7 +14,7 @@
 //! per export to an omp-shaped session file under the state directory and
 //! paged like a subagent's.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash as _, Hasher as _};
 use std::io::{self, Read, Write as _};
 use std::path::{Path, PathBuf};
@@ -1387,6 +1387,14 @@ pub(super) enum DispatchFormat {
 pub(super) struct RequestDispatch {
     pub(super) args: RequestArgs,
     pub(super) format: DispatchFormat,
+    /// True when this invocation appears inside a shell loop (`for`/`while`/`until`
+    /// `do ... done`), so one textual command site may legitimately emit multiple
+    /// receipts.
+    pub(super) in_loop: bool,
+    /// Enclosing non-loop `if`/`elif`/`else` `(group_id, branch_idx)` tags so
+    /// receipts cannot be attributed to two mutually exclusive branches of the
+    /// same conditional.
+    pub(super) branch_tags: Vec<(usize, usize)>,
 }
 
 /// A validated `--json` dispatch receipt extracted from stdout, carrying its
@@ -1510,14 +1518,100 @@ fn has_distinct_dispatch_assignment(compat_edges: &[Vec<usize>], num_dispatches:
     true
 }
 
+/// Checks whether every receipt in a non-loop connected component can be
+/// assigned to a distinct compatible dispatch without activating two mutually
+/// exclusive branches of the same `if`/`elif`/`else` conditional.
+fn component_has_valid_dispatch_assignment(
+    comp_lefts: &[usize],
+    comp_rights: &[usize],
+    compatible: &[(&JsonDispatchReceipt, Vec<usize>)],
+    json_dispatches: &[&RequestDispatch],
+) -> bool {
+    if comp_lefts.len() > comp_rights.len() {
+        return false;
+    }
+
+    // Collect any non-loop `if` groups that appear with >1 distinct branch in
+    // this component; at most one branch per group can execute in a single run.
+    let mut group_branches: Vec<(usize, Vec<usize>)> = Vec::new();
+    for &right in comp_rights {
+        for &(group_id, branch_idx) in &json_dispatches[right].branch_tags {
+            if let Some((_, branches)) = group_branches.iter_mut().find(|(g, _)| *g == group_id) {
+                if !branches.contains(&branch_idx) {
+                    branches.push(branch_idx);
+                }
+            } else {
+                group_branches.push((group_id, vec![branch_idx]));
+            }
+        }
+    }
+    group_branches.retain(|(_, branches)| branches.len() > 1);
+
+    let check_with_active_rights = |active_rights: &[usize]| -> bool {
+        if comp_lefts.len() > active_rights.len() {
+            return false;
+        }
+        let edges: Vec<Vec<usize>> = comp_lefts
+            .iter()
+            .map(|&left| {
+                compatible[left]
+                    .1
+                    .iter()
+                    .filter_map(|right| active_rights.iter().position(|r| r == right))
+                    .collect()
+            })
+            .collect();
+        has_distinct_dispatch_assignment(&edges, active_rights.len())
+    };
+
+    if group_branches.is_empty() {
+        return check_with_active_rights(comp_rights);
+    }
+
+    let combinations = group_branches
+        .iter()
+        .try_fold(1usize, |acc, (_, branches)| acc.checked_mul(branches.len()));
+    let Some(total_combos) = combinations.filter(|&c| c <= 64) else {
+        return false;
+    };
+
+    let mut chosen: Vec<(usize, usize)> = Vec::with_capacity(group_branches.len());
+    for mut combo in 0..total_combos {
+        chosen.clear();
+        for (group_id, branches) in &group_branches {
+            let pick = branches[combo % branches.len()];
+            combo /= branches.len();
+            chosen.push((*group_id, pick));
+        }
+        let active_rights: Vec<usize> = comp_rights
+            .iter()
+            .copied()
+            .filter(|&right| {
+                json_dispatches[right].branch_tags.iter().all(|&(g, b)| {
+                    chosen
+                        .iter()
+                        .find(|(cg, _)| *cg == g)
+                        .is_none_or(|&(_, cb)| cb == b)
+                })
+            })
+            .collect();
+        if check_with_active_rights(&active_rights) {
+            return true;
+        }
+    }
+    false
+}
+
 impl ExtractedRuns {
     pub(super) fn is_empty(&self) -> bool {
         self.plain.is_empty() && self.json.is_empty()
     }
 
     /// Selects run ids and fallback command metadata matching `command`'s
-    /// dispatches, enforcing format matching and JSON dispatch-to-receipt
-    /// provenance (failing closed on ambiguous combined JSON output).
+    /// stdout-producing dispatches, enforcing format matching and per-component
+    /// JSON dispatch-to-receipt provenance (admitting shell-loop multi-receipts
+    /// and rejecting only ambiguous components instead of dropping unrelated
+    /// valid receipts).
     pub(super) fn select(&self, command: &RequestCommand) -> Vec<(String, RequestArgs)> {
         let plain_dispatches: Vec<&RequestDispatch> = command
             .dispatches
@@ -1567,17 +1661,103 @@ impl ExtractedRuns {
                 })
                 .collect();
 
-            if !compatible.is_empty() && compatible.len() <= json_dispatches.len() {
-                let edges: Vec<Vec<usize>> = compatible.iter().map(|(_, m)| m.clone()).collect();
-                if has_distinct_dispatch_assignment(&edges, json_dispatches.len()) {
-                    for (receipt, matching) in compatible {
-                        let args = if matching.len() == 1 {
-                            merge_dispatch_args(&json_dispatches[matching[0]].args, receipt)
-                        } else {
-                            receipt_only_args(receipt)
-                        };
-                        push_selected(receipt.run_id.clone(), args);
+            if !compatible.is_empty() {
+                // Partition the receipt-to-dispatch compatibility graph into
+                // connected components so an ambiguous target never drops an
+                // independently attributable receipt in the same shell call.
+                let num_left = compatible.len();
+                let num_right = json_dispatches.len();
+                let mut right_to_lefts: Vec<Vec<usize>> = vec![Vec::new(); num_right];
+                for (left, (_, matching)) in compatible.iter().enumerate() {
+                    for &right in matching {
+                        right_to_lefts[right].push(left);
                     }
+                }
+                let mut group_to_rights: HashMap<usize, Vec<usize>> = HashMap::new();
+                for (right, dispatch) in json_dispatches.iter().enumerate() {
+                    if !dispatch.in_loop {
+                        for &(group_id, _) in &dispatch.branch_tags {
+                            group_to_rights.entry(group_id).or_default().push(right);
+                        }
+                    }
+                }
+
+                let mut visited_left = vec![false; num_left];
+                let mut visited_right = vec![false; num_right];
+                let mut admitted_left = vec![false; num_left];
+
+                for start_left in 0..num_left {
+                    if visited_left[start_left] {
+                        continue;
+                    }
+                    let mut comp_lefts = Vec::new();
+                    let mut comp_rights = Vec::new();
+                    let mut stack_left = vec![start_left];
+                    visited_left[start_left] = true;
+                    while let Some(left) = stack_left.pop() {
+                        comp_lefts.push(left);
+                        for &right in &compatible[left].1 {
+                            if !visited_right[right] {
+                                visited_right[right] = true;
+                                comp_rights.push(right);
+                                for &other_left in &right_to_lefts[right] {
+                                    if !visited_left[other_left] {
+                                        visited_left[other_left] = true;
+                                        stack_left.push(other_left);
+                                    }
+                                }
+                                if !json_dispatches[right].in_loop {
+                                    for &(group_id, _) in &json_dispatches[right].branch_tags {
+                                        if let Some(peers) = group_to_rights.get(&group_id) {
+                                            for &peer_right in peers {
+                                                if !visited_right[peer_right] {
+                                                    visited_right[peer_right] = true;
+                                                    comp_rights.push(peer_right);
+                                                    for &other_left in &right_to_lefts[peer_right] {
+                                                        if !visited_left[other_left] {
+                                                            visited_left[other_left] = true;
+                                                            stack_left.push(other_left);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let has_loop_dispatch = comp_rights
+                        .iter()
+                        .any(|&right| json_dispatches[right].in_loop);
+                    let admitted = if has_loop_dispatch {
+                        true
+                    } else {
+                        component_has_valid_dispatch_assignment(
+                            &comp_lefts,
+                            &comp_rights,
+                            &compatible,
+                            &json_dispatches,
+                        )
+                    };
+                    if admitted {
+                        for left in comp_lefts {
+                            admitted_left[left] = true;
+                        }
+                    }
+                }
+
+                for (left, (receipt, matching)) in compatible.into_iter().enumerate() {
+                    if !admitted_left[left] {
+                        continue;
+                    }
+                    let args = if matching.len() == 1 {
+                        merge_dispatch_args(&json_dispatches[matching[0]].args, receipt)
+                    } else {
+                        receipt_only_args(receipt)
+                    };
+                    push_selected(receipt.run_id.clone(), args);
                 }
             }
         }
@@ -1738,57 +1918,277 @@ pub(super) fn extract_requested_runs(output: &str) -> ExtractedRuns {
     ExtractedRuns { plain, json }
 }
 
+#[derive(Debug, Clone)]
+struct ShellSegment {
+    words: Vec<String>,
+    stdout_redirected: bool,
+    in_loop: bool,
+    branch_tags: Vec<(usize, usize)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingRedir {
+    SkipOnly,
+    StdoutDup,
+    StderrDup,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CompoundBlock {
+    Loop {
+        start_seg: usize,
+    },
+    If {
+        start_seg: usize,
+        group_id: usize,
+        branch_idx: usize,
+        in_condition: bool,
+    },
+    Group {
+        start_seg: usize,
+    },
+}
+
+#[derive(Default)]
+struct ShellLexer {
+    segments: Vec<ShellSegment>,
+    words: Vec<String>,
+    current: String,
+    saw_quote: bool,
+    pending_redir: Option<PendingRedir>,
+    stdout_redirected: bool,
+    stdout_to_stderr: bool,
+    stderr_redirected: bool,
+    block_stack: Vec<CompoundBlock>,
+    next_if_group: usize,
+    pending_close_paren: bool,
+    pipeline_start: Option<usize>,
+}
+
+impl ShellLexer {
+    fn flush_word(&mut self) {
+        if self.current.is_empty() && !self.saw_quote {
+            return;
+        }
+        let word = std::mem::take(&mut self.current);
+        let quoted = std::mem::replace(&mut self.saw_quote, false);
+        if let Some(redir) = self.pending_redir.take() {
+            match redir {
+                PendingRedir::SkipOnly => {}
+                PendingRedir::StdoutDup => {
+                    if word == "2" {
+                        self.stdout_to_stderr = true;
+                    } else if word != "1" {
+                        self.stdout_redirected = true;
+                    }
+                }
+                PendingRedir::StderrDup => {
+                    if word != "1" && word != "2" {
+                        self.stderr_redirected = true;
+                    }
+                }
+            }
+            return;
+        }
+        if self.words.is_empty() && !quoted {
+            match word.as_str() {
+                "if" => {
+                    self.block_stack.push(CompoundBlock::If {
+                        start_seg: self.segments.len(),
+                        group_id: self.next_if_group,
+                        branch_idx: 0,
+                        in_condition: true,
+                    });
+                    self.next_if_group += 1;
+                    return;
+                }
+                "then" => {
+                    if let Some(CompoundBlock::If { in_condition, .. }) = self
+                        .block_stack
+                        .iter_mut()
+                        .rev()
+                        .find(|b| matches!(b, CompoundBlock::If { .. }))
+                    {
+                        *in_condition = false;
+                    }
+                    return;
+                }
+                "elif" => {
+                    if let Some(CompoundBlock::If {
+                        branch_idx,
+                        in_condition,
+                        ..
+                    }) = self
+                        .block_stack
+                        .iter_mut()
+                        .rev()
+                        .find(|b| matches!(b, CompoundBlock::If { .. }))
+                    {
+                        *branch_idx += 1;
+                        *in_condition = true;
+                    }
+                    return;
+                }
+                "else" => {
+                    if let Some(CompoundBlock::If {
+                        branch_idx,
+                        in_condition,
+                        ..
+                    }) = self
+                        .block_stack
+                        .iter_mut()
+                        .rev()
+                        .find(|b| matches!(b, CompoundBlock::If { .. }))
+                    {
+                        *branch_idx += 1;
+                        *in_condition = false;
+                    }
+                    return;
+                }
+                "do" => {
+                    self.block_stack.push(CompoundBlock::Loop {
+                        start_seg: self.segments.len(),
+                    });
+                    return;
+                }
+                "{" => {
+                    self.block_stack.push(CompoundBlock::Group {
+                        start_seg: self.segments.len(),
+                    });
+                    return;
+                }
+                "while" | "until" | "!" => {
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.words.push(word);
+    }
+
+    fn flush_segment(&mut self, continues_pipeline: bool) {
+        self.flush_word();
+        self.pending_redir = None;
+        let eff_stdout_redir =
+            self.stdout_redirected || (self.stdout_to_stderr && self.stderr_redirected);
+        self.stdout_redirected = false;
+        self.stdout_to_stderr = false;
+        self.stderr_redirected = false;
+
+        if self.pending_close_paren {
+            self.pending_close_paren = false;
+            if let Some(pos) = self
+                .block_stack
+                .iter()
+                .rposition(|b| matches!(b, CompoundBlock::Group { .. }))
+            {
+                if let CompoundBlock::Group { start_seg } = self.block_stack.remove(pos) {
+                    if eff_stdout_redir {
+                        for seg in &mut self.segments[start_seg..] {
+                            seg.stdout_redirected = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let closing_block = match self.words.as_slice() {
+            [w] if w == "done" => self
+                .block_stack
+                .iter()
+                .rposition(|b| matches!(b, CompoundBlock::Loop { .. })),
+            [w] if w == "fi" => self
+                .block_stack
+                .iter()
+                .rposition(|b| matches!(b, CompoundBlock::If { .. })),
+            [w] if w == "}" => self
+                .block_stack
+                .iter()
+                .rposition(|b| matches!(b, CompoundBlock::Group { .. })),
+            _ => None,
+        };
+        if let Some(pos) = closing_block {
+            let start_seg = match self.block_stack.remove(pos) {
+                CompoundBlock::Loop { start_seg }
+                | CompoundBlock::If { start_seg, .. }
+                | CompoundBlock::Group { start_seg } => start_seg,
+            };
+            if eff_stdout_redir {
+                for seg in &mut self.segments[start_seg..] {
+                    seg.stdout_redirected = true;
+                }
+            }
+            self.words.clear();
+            if !continues_pipeline {
+                self.pipeline_start = None;
+            }
+            return;
+        }
+
+        if !self.words.is_empty() {
+            let in_loop = self
+                .block_stack
+                .iter()
+                .any(|b| matches!(b, CompoundBlock::Loop { .. }));
+            let branch_tags = if in_loop {
+                Vec::new()
+            } else {
+                self.block_stack
+                    .iter()
+                    .filter_map(|b| match *b {
+                        CompoundBlock::If {
+                            group_id,
+                            branch_idx,
+                            in_condition: false,
+                            ..
+                        } => Some((group_id, branch_idx)),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let pushed_idx = self.segments.len();
+            self.segments.push(ShellSegment {
+                words: std::mem::take(&mut self.words),
+                stdout_redirected: eff_stdout_redir,
+                in_loop,
+                branch_tags,
+            });
+            if continues_pipeline {
+                if self.pipeline_start.is_none() {
+                    self.pipeline_start = Some(pushed_idx);
+                }
+            } else if let Some(p_start) = self.pipeline_start.take() {
+                if eff_stdout_redir {
+                    for seg in &mut self.segments[p_start..] {
+                        seg.stdout_redirected = true;
+                    }
+                }
+            }
+        } else if !continues_pipeline {
+            if let Some(p_start) = self.pipeline_start.take() {
+                if eff_stdout_redir {
+                    for seg in &mut self.segments[p_start..] {
+                        seg.stdout_redirected = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Tokenizes a shell command string into statement segments split on unquoted
 /// separators (`;`, `&&`, `||`, `|`, `|&`, `\n`, `(`, `)`, standalone `&`),
 /// stripping unquoted `#` shell comments, redirection operators and their
 /// target words (`>`, `>>`, `<`, `2>&1`, `&>`, etc.), and leading shell
 /// control keywords (`if`, `then`, `elif`, `else`, `do`, `while`, `until`,
 /// `!`, `{`), while preserving empty quoted arguments (`''`, `""`) so
-/// value-taking flags cannot swallow the following flag.
-fn tokenize_shell_segments(command: &str) -> Vec<Vec<String>> {
-    let mut segments: Vec<Vec<String>> = Vec::new();
-    let mut words: Vec<String> = Vec::new();
-    let mut current = String::new();
-    let mut saw_quote = false;
+/// value-taking flags cannot swallow the following flag, and recording stdout
+/// redirection, loop nesting, and enclosing `if`/`elif`/`else` branch groups.
+fn tokenize_shell_segments(command: &str) -> Vec<ShellSegment> {
+    let mut lexer = ShellLexer::default();
     let mut in_single = false;
     let mut in_double = false;
-    let mut skip_next_word = false;
     let mut chars = command.chars().peekable();
-
-    let flush_word = |words: &mut Vec<String>,
-                      current: &mut String,
-                      saw_quote: &mut bool,
-                      skip_next_word: &mut bool| {
-        if !current.is_empty() || *saw_quote {
-            let word = std::mem::take(current);
-            let quoted = std::mem::replace(saw_quote, false);
-            if *skip_next_word {
-                *skip_next_word = false;
-                return;
-            }
-            if words.is_empty()
-                && !quoted
-                && matches!(
-                    word.as_str(),
-                    "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!" | "{"
-                )
-            {
-                return;
-            }
-            words.push(word);
-        }
-    };
-    let flush_segment = |segments: &mut Vec<Vec<String>>,
-                         words: &mut Vec<String>,
-                         current: &mut String,
-                         saw_quote: &mut bool,
-                         skip_next_word: &mut bool| {
-        flush_word(words, current, saw_quote, skip_next_word);
-        *skip_next_word = false;
-        if !words.is_empty() {
-            segments.push(std::mem::take(words));
-        }
-    };
 
     while let Some(ch) = chars.next() {
         if !in_single && ch == '\\' {
@@ -1800,141 +2200,151 @@ fn tokenize_shell_segments(command: &str) -> Vec<Vec<String>> {
                     let _ = chars.next();
                     continue;
                 }
-                current.push(next);
-                saw_quote = true;
+                lexer.current.push(next);
+                lexer.saw_quote = true;
             }
             continue;
         }
         if !in_double && ch == '\'' {
             in_single = !in_single;
-            saw_quote = true;
+            lexer.saw_quote = true;
             continue;
         }
         if !in_single && ch == '"' {
             in_double = !in_double;
-            saw_quote = true;
+            lexer.saw_quote = true;
             continue;
         }
         if !in_single && !in_double {
-            if ch == '#' && current.is_empty() && !saw_quote {
+            if ch == '#' && lexer.current.is_empty() && !lexer.saw_quote {
                 for c in chars.by_ref() {
                     if c == '\n' {
                         break;
                     }
                 }
-                flush_segment(
-                    &mut segments,
-                    &mut words,
-                    &mut current,
-                    &mut saw_quote,
-                    &mut skip_next_word,
-                );
+                lexer.flush_segment(false);
                 continue;
             }
             if matches!(ch, ';' | '|' | '\n' | '(' | ')') {
-                if ch == '|' && matches!(chars.peek(), Some(&'|' | &'&')) {
-                    let _ = chars.next();
+                let mut continues_pipeline = false;
+                if ch == '|' {
+                    match chars.peek() {
+                        Some(&'|') => {
+                            let _ = chars.next();
+                        }
+                        Some(&'&') => {
+                            let _ = chars.next();
+                            continues_pipeline = true;
+                        }
+                        _ => {
+                            continues_pipeline = true;
+                        }
+                    }
                 }
-                flush_segment(
-                    &mut segments,
-                    &mut words,
-                    &mut current,
-                    &mut saw_quote,
-                    &mut skip_next_word,
-                );
+                lexer.flush_segment(continues_pipeline);
+                if ch == '(' {
+                    lexer.block_stack.push(CompoundBlock::Group {
+                        start_seg: lexer.segments.len(),
+                    });
+                } else if ch == ')' {
+                    lexer.pending_close_paren = true;
+                }
                 continue;
             }
             if ch == '&' {
                 if chars.peek() == Some(&'&') {
                     let _ = chars.next();
-                    flush_segment(
-                        &mut segments,
-                        &mut words,
-                        &mut current,
-                        &mut saw_quote,
-                        &mut skip_next_word,
-                    );
+                    lexer.flush_segment(false);
                     continue;
                 }
                 if chars.peek() == Some(&'>') {
-                    flush_word(
-                        &mut words,
-                        &mut current,
-                        &mut saw_quote,
-                        &mut skip_next_word,
-                    );
+                    lexer.flush_word();
                     let _ = chars.next();
                     if chars.peek() == Some(&'>') {
                         let _ = chars.next();
                     }
-                    skip_next_word = true;
+                    lexer.stdout_redirected = true;
+                    lexer.stderr_redirected = true;
+                    lexer.pending_redir = Some(PendingRedir::SkipOnly);
                     continue;
                 }
-                flush_segment(
-                    &mut segments,
-                    &mut words,
-                    &mut current,
-                    &mut saw_quote,
-                    &mut skip_next_word,
-                );
+                lexer.flush_segment(false);
                 continue;
             }
             if matches!(ch, '<' | '>') {
-                if skip_next_word {
-                    flush_word(
-                        &mut words,
-                        &mut current,
-                        &mut saw_quote,
-                        &mut skip_next_word,
-                    );
-                } else if !current.is_empty()
-                    && !saw_quote
-                    && current.bytes().all(|b| b.is_ascii_digit())
+                let mut fd: Option<u32> = None;
+                if lexer.pending_redir.is_some() {
+                    lexer.flush_word();
+                } else if !lexer.current.is_empty()
+                    && !lexer.saw_quote
+                    && lexer.current.bytes().all(|b| b.is_ascii_digit())
                 {
-                    current.clear();
+                    fd = lexer.current.parse().ok();
+                    lexer.current.clear();
                 } else {
-                    flush_word(
-                        &mut words,
-                        &mut current,
-                        &mut saw_quote,
-                        &mut skip_next_word,
-                    );
+                    lexer.flush_word();
                 }
                 match (ch, chars.peek().copied()) {
-                    ('>', Some('>' | '|' | '&')) | ('<', Some('>' | '&')) => {
+                    ('>', Some('>' | '|')) => {
                         let _ = chars.next();
+                        match fd.unwrap_or(1) {
+                            1 => lexer.stdout_redirected = true,
+                            2 => lexer.stderr_redirected = true,
+                            _ => {}
+                        }
+                        lexer.pending_redir = Some(PendingRedir::SkipOnly);
+                    }
+                    ('>', Some('&')) => {
+                        let _ = chars.next();
+                        lexer.pending_redir = match fd.unwrap_or(1) {
+                            1 => Some(PendingRedir::StdoutDup),
+                            2 => Some(PendingRedir::StderrDup),
+                            _ => Some(PendingRedir::SkipOnly),
+                        };
+                    }
+                    ('>', _) => {
+                        match fd.unwrap_or(1) {
+                            1 => lexer.stdout_redirected = true,
+                            2 => lexer.stderr_redirected = true,
+                            _ => {}
+                        }
+                        lexer.pending_redir = Some(PendingRedir::SkipOnly);
+                    }
+                    ('<', Some('>')) => {
+                        let _ = chars.next();
+                        if fd == Some(1) {
+                            lexer.stdout_redirected = true;
+                        } else if fd == Some(2) {
+                            lexer.stderr_redirected = true;
+                        }
+                        lexer.pending_redir = Some(PendingRedir::SkipOnly);
+                    }
+                    ('<', Some('&')) => {
+                        let _ = chars.next();
+                        lexer.pending_redir = Some(PendingRedir::SkipOnly);
                     }
                     ('<', Some('<')) => {
                         let _ = chars.next();
                         if matches!(chars.peek(), Some(&'<' | &'-')) {
                             let _ = chars.next();
                         }
+                        lexer.pending_redir = Some(PendingRedir::SkipOnly);
                     }
-                    _ => {}
+                    _ => {
+                        lexer.pending_redir = Some(PendingRedir::SkipOnly);
+                    }
                 }
-                skip_next_word = true;
                 continue;
             }
             if ch.is_whitespace() {
-                flush_word(
-                    &mut words,
-                    &mut current,
-                    &mut saw_quote,
-                    &mut skip_next_word,
-                );
+                lexer.flush_word();
                 continue;
             }
         }
-        current.push(ch);
+        lexer.current.push(ch);
     }
-    flush_segment(
-        &mut segments,
-        &mut words,
-        &mut current,
-        &mut saw_quote,
-        &mut skip_next_word,
-    );
-    segments
+    lexer.flush_segment(false);
+    lexer.segments
 }
 
 fn is_env_assignment(word: &str) -> bool {
@@ -2035,7 +2445,10 @@ impl RequestCommand {
         let mut dispatches = Vec::new();
 
         for segment in tokenize_shell_segments(command) {
-            let Some(arg_words) = review_request_arg_slice(&segment) else {
+            if segment.stdout_redirected {
+                continue;
+            }
+            let Some(arg_words) = review_request_arg_slice(&segment.words) else {
                 continue;
             };
             let mut args = RequestArgs::default();
@@ -2120,6 +2533,8 @@ impl RequestCommand {
                 } else {
                     DispatchFormat::Plain
                 },
+                in_loop: segment.in_loop,
+                branch_tags: segment.branch_tags,
             });
         }
 
@@ -2325,11 +2740,13 @@ fn parse_async_job_sections(text: &str, details_jobs: &[AsyncReviewJob]) -> Vec<
         return vec![(bash_job_ids[0].to_owned(), body.to_owned())];
     }
 
-    // Multi-job batch format: `── Job <jobId> (...) ──` sections. When
-    // `details_jobs` is present, only treat `── Job <id>` lines whose `<id>`
-    // belongs to this batch as section boundaries so saved batch logs printed
-    // inside a job's stdout stay inside that job's body.
+    // Multi-job batch format: `── Job <jobId> (...) ──` sections. Any
+    // `── Job <id>` header ends the preceding job's section so a saved batch
+    // log printed inside a job's stdout cannot attach old receipts beneath an
+    // uncorrelated header to the preceding job. When `details_jobs` is present,
+    // only listed (and not yet seen) job IDs open a new section.
     let mut sections: Vec<(String, String)> = Vec::new();
+    let mut seen_jobs: HashSet<String> = HashSet::new();
     let mut current_job: Option<String> = None;
     let mut current_buf = String::new();
     for line in body.lines() {
@@ -2338,13 +2755,14 @@ fn parse_async_job_sections(text: &str, details_jobs: &[AsyncReviewJob]) -> Vec<
                 .split(|c: char| c.is_whitespace() || c == '(' || c == '─')
                 .find(|part| !part.is_empty());
             if let Some(id) = id {
-                if !has_details || details_jobs.iter().any(|job| job.job_id == id) {
-                    if let Some(job_id) = current_job.take() {
-                        sections.push((job_id, std::mem::take(&mut current_buf)));
-                    }
-                    current_job = Some(id.to_owned());
-                    continue;
+                if let Some(job_id) = current_job.take() {
+                    sections.push((job_id, std::mem::take(&mut current_buf)));
                 }
+                let allowed = !has_details || details_jobs.iter().any(|job| job.job_id == id);
+                if allowed && seen_jobs.insert(id.to_owned()) {
+                    current_job = Some(id.to_owned());
+                }
+                continue;
             }
         }
         if current_job.is_some() {
@@ -4289,10 +4707,14 @@ mod tests {
                     RequestDispatch {
                         args: RequestArgs::default(),
                         format: DispatchFormat::Plain,
+                        in_loop: false,
+                        branch_tags: Vec::new(),
                     },
                     RequestDispatch {
                         args: RequestArgs::default(),
                         format: DispatchFormat::Json,
+                        in_loop: false,
+                        branch_tags: Vec::new(),
                     },
                 ],
             };
@@ -4638,11 +5060,13 @@ mod tests {
     fn shell_lexer_handles_redirections_comments_and_control_keywords() {
         let mut session = Fixture::new("review-shell-lexer-boundaries");
         session.user("dispatch reviews using redirections, comments, and control flow");
-        // 1) Inline redirection directly attached to `--json`: `--json>"$out"`.
+        // 1) Inline redirection directly attached to `--json` (`--json</dev/null`
+        //    + stderr redirect `2>"$err"`) must still tokenize `--json` cleanly
+        //    without treating stderr/stdin redirection as hiding stdout.
         bash(
             &mut session,
             "c1",
-            "gitmoot review request --repo owner/repo --pr 42 --head-sha deadbeef --json>\"$out\"; cat \"$out\"",
+            "gitmoot review request --repo owner/repo --pr 42 --head-sha deadbeef --json</dev/null 2>\"$err\"",
             "{\"state\":\"dispatched\",\"run_id\":\"local-review-redir-1\",\"watch_command\":\"gitmoot run watch local-review-redir-1\"}\n",
         );
         // 2) Shell comment containing `# --json` must NOT flip a plain request to JSON.
@@ -4915,5 +5339,274 @@ mod tests {
             cached_async_count, 1,
             "cold scan must decode only the async notice while a review job was pending"
         );
+    }
+
+    #[test]
+    fn redirected_stdout_and_untaken_branch_never_supply_receipt_slot() {
+        let mut session = Fixture::new("review-redirect-and-branch");
+        session.user("verify stdout redirections and untaken if/else branches fail closed");
+
+        // Redirected stdout (`>`, `1>`, `&>`, `>>`) must never supply a matching
+        // stdout producer for a subsequent `cat old.json`.
+        for (idx, (call_id, cmd, run_id)) in [
+            (
+                "c1",
+                "gitmoot review request --repo owner/repo --pr 42 --head-sha deadbeef --json > /tmp/out; cat /tmp/old.json",
+                "local-review-redir-gt-42",
+            ),
+            (
+                "c2",
+                "gitmoot review request --repo owner/repo --pr 43 --json 1>/tmp/out; cat /tmp/old.json",
+                "local-review-redir-1gt-43",
+            ),
+            (
+                "c3",
+                "gitmoot review request --repo owner/repo --pr 44 --json &>/dev/null; cat /tmp/old.json",
+                "local-review-redir-amp-44",
+            ),
+            (
+                "c4",
+                "gitmoot review request --repo owner/repo --pr 45 --json >> /tmp/out; cat /tmp/old.json",
+                "local-review-redir-append-45",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pr = 42 + idx as u64;
+            bash(
+                &mut session,
+                call_id,
+                cmd,
+                &format!(
+                    "{{\"state\":\"dispatched\",\"run_id\":\"{run_id}\",\"repo\":\"owner/repo\",\"pull_request\":{pr}}}\n"
+                ),
+            );
+        }
+
+        // Untaken `else` branch must not supply a slot for a saved receipt when
+        // both mutually exclusive branches appear in stdout.
+        bash(
+            &mut session,
+            "c5",
+            "cat /tmp/prior47.json; if true; then gitmoot review request --repo owner/repo --pr 46 --json; else gitmoot review request --repo owner/repo --pr 47 --json; fi",
+            "{\"state\":\"dispatched\",\"run_id\":\"local-review-prior-branch-47\",\"repo\":\"owner/repo\",\"pull_request\":47}\n{\"state\":\"dispatched\",\"run_id\":\"local-review-fresh-branch-46\",\"repo\":\"owner/repo\",\"pull_request\":46}\n",
+        );
+
+        // Controls: stderr-only redirections (`2>&1`, `2>/dev/null`) and a
+        // single taken `if`/`else` branch MUST still be admitted.
+        bash(
+            &mut session,
+            "c6",
+            "gitmoot review request --repo owner/repo --pr 48 --head-sha 12345678 --json 2>&1",
+            "{\"state\":\"dispatched\",\"run_id\":\"local-review-stderr-2and1-48\",\"repo\":\"owner/repo\",\"pull_request\":48}\n",
+        );
+        bash(
+            &mut session,
+            "c7",
+            "gitmoot review request --repo owner/repo --pr 49 --head-sha 87654321 --json 2>/dev/null",
+            "{\"state\":\"dispatched\",\"run_id\":\"local-review-stderr-devnull-49\",\"repo\":\"owner/repo\",\"pull_request\":49}\n",
+        );
+        bash(
+            &mut session,
+            "c8",
+            "if true; then gitmoot review request --repo owner/repo --pr 50 --json; else gitmoot review request --repo owner/repo --pr 51 --json; fi",
+            "{\"state\":\"dispatched\",\"run_id\":\"local-review-single-branch-50\",\"repo\":\"owner/repo\",\"pull_request\":50}\n",
+        );
+
+        let (runner, _) = fake(&[], "");
+        let gm = gitmoot(runner, "redirect-and-branch");
+        let listed = reviews(&session, &gm);
+        assert_eq!(
+            ids(&listed),
+            vec![
+                "local-review-single-branch-50",
+                "local-review-stderr-devnull-49",
+                "local-review-stderr-2and1-48",
+            ]
+        );
+        for rejected in [
+            "local-review-redir-gt-42",
+            "local-review-redir-1gt-43",
+            "local-review-redir-amp-44",
+            "local-review-redir-append-45",
+            "local-review-prior-branch-47",
+            "local-review-fresh-branch-46",
+        ] {
+            let err = review_page_with(&gm, &session.path, rejected, &PageRequest::default(), 10)
+                .unwrap_err();
+            assert!(
+                matches!(err, TranscriptError::ReviewNotFound),
+                "unexpectedly authorized {rejected}: {err:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&gm.dir);
+    }
+
+    #[test]
+    fn shell_loop_json_review_request_keeps_all_emitted_receipts() {
+        let mut session = Fixture::new("review-shell-loop-json");
+        session.user("dispatch multiple reviews in a shell for loop");
+        bash(
+            &mut session,
+            "c1",
+            "for pr in 1 2 3; do gitmoot review request --pr $pr --json; done",
+            concat!(
+                "{\"state\":\"dispatched\",\"run_id\":\"local-review-loop-1\",\"repo\":\"owner/repo\",\"pull_request\":1}\n",
+                "{\"state\":\"dispatched\",\"run_id\":\"local-review-loop-2\",\"repo\":\"owner/repo\",\"pull_request\":2}\n",
+                "{\"state\":\"dispatched\",\"run_id\":\"local-review-loop-3\",\"repo\":\"owner/repo\",\"pull_request\":3}\n",
+            ),
+        );
+        bash(
+            &mut session,
+            "c2",
+            "for pr in 42 43; do\n  gitmoot review request --repo owner/repo --pr \"$pr\" --json\ndone",
+            concat!(
+                "{\"state\":\"dispatched\",\"run_id\":\"local-review-mloop-42\",\"pull_request\":42}\n",
+                "{\"state\":\"dispatched\",\"run_id\":\"local-review-mloop-43\",\"pull_request\":43}\n",
+            ),
+        );
+
+        let (runner, _) = fake(&[], "");
+        let gm = gitmoot(runner, "shell-loop-json");
+        let listed = reviews(&session, &gm);
+        assert_eq!(
+            ids(&listed),
+            vec![
+                "local-review-mloop-43",
+                "local-review-mloop-42",
+                "local-review-loop-3",
+                "local-review-loop-2",
+                "local-review-loop-1",
+            ]
+        );
+        let r42 = listed
+            .iter()
+            .find(|r| r.run_id == "local-review-mloop-42")
+            .unwrap();
+        assert_eq!(r42.repo.as_deref(), Some("owner/repo"));
+        assert_eq!(r42.pull_request, Some(42));
+        let r43 = listed
+            .iter()
+            .find(|r| r.run_id == "local-review-mloop-43")
+            .unwrap();
+        assert_eq!(r43.repo.as_deref(), Some("owner/repo"));
+        assert_eq!(r43.pull_request, Some(43));
+        let _ = std::fs::remove_dir_all(&gm.dir);
+    }
+
+    #[test]
+    fn ambiguous_json_target_does_not_drop_independent_valid_receipt() {
+        let mut session = Fixture::new("review-partial-ambiguity");
+        session.user("one ambiguous PR target must not drop an unrelated valid PR receipt");
+        bash(
+            &mut session,
+            "c1",
+            "cat /tmp/prior43.json; gitmoot review request --repo owner/repo --pr 43 --json; gitmoot review request --repo owner/repo --pr 42 --json",
+            concat!(
+                "{\"state\":\"dispatched\",\"run_id\":\"local-review-prior-43\",\"repo\":\"owner/repo\",\"pull_request\":43}\n",
+                "{\"state\":\"dispatched\",\"run_id\":\"local-review-fresh-43\",\"repo\":\"owner/repo\",\"pull_request\":43}\n",
+                "{\"state\":\"dispatched\",\"run_id\":\"local-review-fresh-42\",\"repo\":\"owner/repo\",\"pull_request\":42}\n",
+            ),
+        );
+
+        let (runner, _) = fake(&[], "");
+        let gm = gitmoot(runner, "partial-ambiguity");
+        let listed = reviews(&session, &gm);
+        assert_eq!(ids(&listed), vec!["local-review-fresh-42"]);
+        assert_eq!(listed[0].repo.as_deref(), Some("owner/repo"));
+        assert_eq!(listed[0].pull_request, Some(42));
+        for rejected in ["local-review-prior-43", "local-review-fresh-43"] {
+            let err = review_page_with(&gm, &session.path, rejected, &PageRequest::default(), 10)
+                .unwrap_err();
+            assert!(
+                matches!(err, TranscriptError::ReviewNotFound),
+                "unexpectedly authorized {rejected}: {err:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&gm.dir);
+    }
+
+    #[test]
+    fn omp_batch_async_result_stops_at_unlisted_job_header() {
+        let mut session = Fixture::new("review-omp-batch-unlisted-header");
+        session.user("batch async completion whose job stdout prints a saved batch header");
+        session.assistant(
+            vec![call(
+                "c1",
+                "bash",
+                None,
+                json!({"command": "gitmoot review request --repo owner/repo --pr 78 --head-sha 7878aaaa; cat /tmp/old-batch.txt"}),
+            )],
+            "toolUse",
+        );
+        let ms1 = session.ms(1);
+        session.push(json!({
+            "type": "message",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": "c1",
+                "toolName": "bash",
+                "isError": false,
+                "content": [text("[backgrounded as bg_batch_1, killed at 3600s total]")],
+                "details": {"async": {"state": "running", "jobId": "bg_batch_1", "type": "bash"}},
+                "timestamp": ms1,
+            }
+        }));
+        session.push(json!({
+            "type": "custom_message",
+            "customType": "async-result",
+            "display": true,
+            "content": "<system-notice>\n2 background jobs have completed.\n\n── Job bg_batch_1 (gitmoot review request ...; cat /tmp/old-batch.txt) ──\nrun: local-review-batch-fresh-78 (queued)\n── Job old_unlisted_99 (gitmoot review request --repo owner/repo --pr 99) ──\nwatch: gitmoot run watch local-review-unlisted-old-99\n── Job bg_batch_2 (echo ok) ──\nok\n</system-notice>",
+            "details": {
+                "jobs": [
+                    {"jobId": "bg_batch_1", "type": "bash", "status": "completed", "durationMs": 450},
+                    {"jobId": "bg_batch_2", "type": "bash", "status": "completed", "durationMs": 50}
+                ]
+            },
+        }));
+
+        let (runner, _) = fake(&[], "");
+        let gm = gitmoot(runner, "omp-batch-unlisted-header");
+        let listed = reviews(&session, &gm);
+        assert_eq!(ids(&listed), vec!["local-review-batch-fresh-78"]);
+        assert_eq!(listed[0].repo.as_deref(), Some("owner/repo"));
+        assert_eq!(listed[0].pull_request, Some(78));
+        assert_eq!(listed[0].head_sha.as_deref(), Some("7878aaaa"));
+        let err = review_page_with(
+            &gm,
+            &session.path,
+            "local-review-unlisted-old-99",
+            &PageRequest::default(),
+            10,
+        )
+        .unwrap_err();
+        assert!(matches!(err, TranscriptError::ReviewNotFound));
+        let _ = std::fs::remove_dir_all(&gm.dir);
+    }
+
+    #[test]
+    fn omp_index_prefilter_admits_json_unicode_escaped_run_marker() {
+        let mut session = Fixture::new("review-prefilter-json-escape");
+        session.user("request review whose JSONL encodes colon as unicode escape");
+        bash(
+            &mut session,
+            "c1",
+            "gitmoot review request --repo owner/repo --pr 92 --head-sha 9292abcd",
+            "\x1b[31mrun:\x1b[0m local-review-json-esc-92 (queued)\n",
+        );
+        // Rewrite the serialized JSONL so `:` in the colored `run:` marker is
+        // encoded as a valid JSON unicode escape (`\u003a`).
+        let raw = std::fs::read_to_string(&session.path).unwrap();
+        let rewritten = raw.replace("run:", "run\\u003a");
+        assert_ne!(raw, rewritten);
+        std::fs::write(&session.path, rewritten).unwrap();
+
+        let (runner, _) = fake(&[], "");
+        let gm = gitmoot(runner, "prefilter-json-escape");
+        let listed = reviews(&session, &gm);
+        assert_eq!(ids(&listed), vec!["local-review-json-esc-92"]);
+        assert_eq!(listed[0].pull_request, Some(92));
+        let _ = std::fs::remove_dir_all(&gm.dir);
     }
 }

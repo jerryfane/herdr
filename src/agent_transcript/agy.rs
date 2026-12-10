@@ -117,13 +117,13 @@ pub(crate) fn resolve_db_path(
         });
 
     if let Some(pid) = shell_pid {
-        let (fg_pids, argv_id) = foreground_processes(pid, preferred_id.is_none());
+        let (proc_ev, argv_id) = ProcessDbEvidence::collect_foreground(pid, preferred_id.is_none());
         if preferred_id.is_none() {
             preferred_id = argv_id;
         }
-        return resolve_db_with_process_evidence(
-            pid,
-            &fg_pids,
+        return rank_db_evidence(
+            &proc_ev.fg,
+            || proc_ev.collect_session(),
             preferred_id.as_deref(),
             reported_session_path,
             antigravity_app_data_dir,
@@ -171,26 +171,15 @@ fn reported_conversation_db<P: AsRef<Path>>(
 /// holds open now is trusted. Scans open files: call it off the app thread.
 pub(crate) fn resolve_live_db_path(shell_pid: Option<u32>) -> Option<PathBuf> {
     let pid = shell_pid?;
-    let (fg_pids, _) = foreground_processes(pid, false);
-    let mut fg_files = Vec::new();
-    for &proc_pid in &fg_pids {
-        fg_files.extend(crate::platform::process_open_files(proc_pid));
-    }
-    let fg = OpenDbEvidence::from_paths(&fg_files);
-    if let Some(found) = sole_locked_conversation(&fg) {
+    let (proc_ev, _) = ProcessDbEvidence::collect_foreground(pid, false);
+    if let Some(found) = sole_locked_conversation(&proc_ev.fg) {
         return found;
     }
-    let mut session_files = Vec::new();
-    for proc_pid in crate::platform::session_processes(pid) {
-        if !fg_pids.contains(&proc_pid) {
-            session_files.extend(crate::platform::process_open_files(proc_pid));
-        }
-    }
-    let session = OpenDbEvidence::from_paths(&session_files);
+    let session = proc_ev.collect_session();
     if let Some(found) = sole_locked_conversation(&session) {
         return found;
     }
-    if let Some(found) = sole_open_conversation(&fg) {
+    if let Some(found) = sole_open_conversation(&proc_ev.fg) {
         return found;
     }
     sole_open_conversation(&session).flatten()
@@ -249,71 +238,85 @@ fn foreground_processes(shell_pid: u32, find_argv_id: bool) -> (Vec<u32>, Option
     (agy_procs, argv_id)
 }
 
-/// Resolves the live conversation `.db` from process open-file descriptors and
-/// an optional reported root session, collecting each descriptor list once and
-/// ranking strictly:
+/// Lazily acquired open-file evidence for a pane's foreground process group
+/// and remaining session processes. Shared by [`resolve_db_path`] and
+/// [`resolve_live_db_path`] so descriptor collection is not duplicated while
+/// each resolver keeps its own selection policy.
+struct ProcessDbEvidence {
+    shell_pid: u32,
+    fg_pids: Vec<u32>,
+    fg: OpenDbEvidence,
+}
+
+impl ProcessDbEvidence {
+    fn collect_foreground(shell_pid: u32, find_argv_id: bool) -> (Self, Option<String>) {
+        let (fg_pids, argv_id) = foreground_processes(shell_pid, find_argv_id);
+        let mut fg_files = Vec::new();
+        for &proc_pid in &fg_pids {
+            fg_files.extend(crate::platform::process_open_files(proc_pid));
+        }
+        let fg = OpenDbEvidence::from_paths(&fg_files);
+        (
+            Self {
+                shell_pid,
+                fg_pids,
+                fg,
+            },
+            argv_id,
+        )
+    }
+
+    fn collect_session(&self) -> OpenDbEvidence {
+        let seen: HashSet<u32> = self.fg_pids.iter().copied().collect();
+        let mut session_files = Vec::new();
+        for proc_pid in crate::platform::session_processes(self.shell_pid) {
+            if !seen.contains(&proc_pid) {
+                session_files.extend(crate::platform::process_open_files(proc_pid));
+            }
+        }
+        OpenDbEvidence::from_paths(&session_files)
+    }
+}
+
+/// Ranks foreground and session open-file evidence alongside an optional
+/// reported root session, lazily collecting session descriptors only when no
+/// foreground presence lock already decides the conversation:
 /// 1. Confirmed live presence lock (foreground, then session) — beats a stale
 ///    reported ID.
-/// 2. Open `.db` descriptor matching the reported root ID (foreground, then
-///    session).
-/// 3. Reported root `.db` file existing on disk — outranks an unrelated
-///    unlocked child `.db` descriptor.
-/// 4. Unrelated unlocked open `.db` descriptor fallback (foreground, then
-///    session) when no existing reported root `.db` is on disk.
-/// 5. Directory-only reported root fallback for newly created conversations
-///    when no open `.db` descriptors exist.
-fn resolve_db_with_process_evidence<P: AsRef<Path>>(
-    shell_pid: u32,
-    fg_pids: &[u32],
+/// 2. Foreground open `.db` descriptor matching the reported root ID.
+/// 3. Sole foreground open conversation `.db` — foreground `agy` itself
+///    switched conversations, beating a stale reported root and agreeing with
+///    [`resolve_live_db_path`].
+/// 4. Session open `.db` matching the reported root ID, else reported root
+///    `.db` file existing on disk — outranks an unrelated unlocked `.db` held
+///    only by a child/descendant process (or ambiguous multi-DB foreground
+///    descriptors).
+/// 5. Unlocked open `.db` fallback (foreground, then session), else
+///    directory-only reported root fallback for newly created conversations.
+fn rank_db_evidence<P: AsRef<Path>>(
+    fg_evidence: &OpenDbEvidence,
+    session_evidence: impl FnOnce() -> OpenDbEvidence,
     preferred_id: Option<&str>,
     reported_path: Option<&Path>,
     app_data_dir: impl FnOnce() -> Option<P>,
 ) -> Option<PathBuf> {
-    let mut fg_files = Vec::new();
-    for &proc_pid in fg_pids {
-        fg_files.extend(crate::platform::process_open_files(proc_pid));
-    }
-    let fg_evidence = OpenDbEvidence::from_paths(&fg_files);
     if let Some(path) = fg_evidence.locked_db(preferred_id) {
         return Some(path);
     }
-
-    let seen: HashSet<u32> = fg_pids.iter().copied().collect();
-    let mut session_files = Vec::new();
-    for proc_pid in crate::platform::session_processes(shell_pid) {
-        if !seen.contains(&proc_pid) {
-            session_files.extend(crate::platform::process_open_files(proc_pid));
-        }
-    }
-    let session_evidence = OpenDbEvidence::from_paths(&session_files);
-
-    rank_db_evidence(
-        &fg_evidence,
-        &session_evidence,
-        preferred_id,
-        reported_path,
-        app_data_dir,
-    )
-}
-
-fn rank_db_evidence<P: AsRef<Path>>(
-    fg_evidence: &OpenDbEvidence,
-    session_evidence: &OpenDbEvidence,
-    preferred_id: Option<&str>,
-    reported_path: Option<&Path>,
-    app_data_dir: impl FnOnce() -> Option<P>,
-) -> Option<PathBuf> {
-    if let Some(path) = fg_evidence
-        .locked_db(preferred_id)
-        .or_else(|| session_evidence.locked_db(preferred_id))
-    {
+    let session = session_evidence();
+    if let Some(path) = session.locked_db(preferred_id) {
         return Some(path);
     }
     if let Some(pref) = preferred_id {
-        if let Some(path) = fg_evidence
-            .open_db_matching(pref)
-            .or_else(|| session_evidence.open_db_matching(pref))
-        {
+        if let Some(path) = fg_evidence.open_db_matching(pref) {
+            return Some(path);
+        }
+    }
+    if let Some(Some(path)) = sole_open_conversation(fg_evidence) {
+        return Some(path);
+    }
+    if let Some(pref) = preferred_id {
+        if let Some(path) = session.open_db_matching(pref) {
             return Some(path);
         }
     }
@@ -323,7 +326,7 @@ fn rank_db_evidence<P: AsRef<Path>>(
     }
     fg_evidence
         .any_open_db()
-        .or_else(|| session_evidence.any_open_db())
+        .or_else(|| session.any_open_db())
         .or(reported)
 }
 
@@ -1201,7 +1204,6 @@ fn read_page_uncounted_with(
                 Some(&child_path),
                 child.model.clone(),
                 PrecomputedPageData::default(),
-                gitmoot,
             )
         });
     }
@@ -1219,7 +1221,15 @@ fn read_page_uncounted_with(
     with_conversation(path, |conv| {
         let precomputed = PrecomputedPageData {
             ci: ci_checks_eligible(request).then(|| conv.collect_ci_mentions()),
-            reviews: reviews_eligible(request).then(|| conv.collect_review_requests()),
+            reviews: reviews_eligible(request).then(|| {
+                let (requests, newest_prompt, newest_record_ms) = conv.collect_review_requests();
+                PrecomputedReviewInputs {
+                    requests,
+                    newest_prompt,
+                    newest_record_ms,
+                    gitmoot,
+                }
+            }),
         };
         // The model goes in before the page admits origin updates, so the reply
         // it measures is the reply sent.
@@ -1231,7 +1241,6 @@ fn read_page_uncounted_with(
             Some(path),
             conv.model.clone(),
             precomputed,
-            gitmoot,
         )
     })
 }
@@ -1801,7 +1810,15 @@ fn read_page_uncached(path: &Path, request: &PageRequest) -> Result<Page, Transc
     let conv = load_conversation_from_conn(&conn, session_id, model, None)?;
     let precomputed = PrecomputedPageData {
         ci: ci_checks_eligible(request).then(|| conv.collect_ci_mentions()),
-        reviews: reviews_eligible(request).then(|| conv.collect_review_requests()),
+        reviews: reviews_eligible(request).then(|| {
+            let (requests, newest_prompt, newest_record_ms) = conv.collect_review_requests();
+            PrecomputedReviewInputs {
+                requests,
+                newest_prompt,
+                newest_record_ms,
+                gitmoot: super::gitmoot_reviews::default_gitmoot(),
+            }
+        }),
     };
     page_steps_with_db(
         &conv.session_id,
@@ -1811,7 +1828,6 @@ fn read_page_uncached(path: &Path, request: &PageRequest) -> Result<Page, Transc
         Some(path),
         conv.model.clone(),
         precomputed,
-        super::gitmoot_reviews::default_gitmoot(),
     )
 }
 
@@ -1916,12 +1932,18 @@ fn parse_agy_model_slug(raw: &str) -> Option<(String, Option<String>)> {
 }
 
 type PrecomputedCiInputs = (Vec<super::ci_checks::Mention>, Option<usize>, u64);
-type PrecomputedReviewInputs = (Vec<super::gitmoot_reviews::Request>, Option<usize>, u64);
+
+struct PrecomputedReviewInputs<'a> {
+    requests: Vec<super::gitmoot_reviews::Request>,
+    newest_prompt: Option<usize>,
+    newest_record_ms: u64,
+    gitmoot: &'a Arc<super::gitmoot_reviews::Gitmoot>,
+}
 
 #[derive(Default)]
-struct PrecomputedPageData {
+struct PrecomputedPageData<'a> {
     ci: Option<PrecomputedCiInputs>,
-    reviews: Option<PrecomputedReviewInputs>,
+    reviews: Option<PrecomputedReviewInputs<'a>>,
 }
 
 #[cfg(test)]
@@ -1940,11 +1962,9 @@ fn page_steps(
         None,
         None,
         PrecomputedPageData::default(),
-        super::gitmoot_reviews::default_gitmoot(),
     )
 }
 
-#[allow(clippy::too_many_arguments)] // Page assembly bundles precomputed step metadata with the injected Gitmoot runner.
 fn page_steps_with_db(
     session_id: &str,
     steps: &[Arc<CachedDecodedStep>],
@@ -1952,8 +1972,7 @@ fn page_steps_with_db(
     limit: usize,
     db_path: Option<&Path>,
     model: Option<TranscriptModel>,
-    precomputed: PrecomputedPageData,
-    gitmoot: &Arc<super::gitmoot_reviews::Gitmoot>,
+    precomputed: PrecomputedPageData<'_>,
 ) -> Result<Page, TranscriptError> {
     let brokered_prompts = request.brokered_prompts.as_slice();
     let origins = request.fingerprint(brokered_prompts);
@@ -2329,14 +2348,17 @@ fn page_steps_with_db(
         None => Default::default(),
     };
     let (reviews, review_tally) = match precomputed.reviews {
-        Some((requests, newest_prompt, newest_record_ms)) => {
-            super::gitmoot_reviews::select_reviews_with(
-                gitmoot,
-                requests,
-                newest_prompt,
-                newest_record_ms,
-            )
-        }
+        Some(PrecomputedReviewInputs {
+            requests,
+            newest_prompt,
+            newest_record_ms,
+            gitmoot,
+        }) => super::gitmoot_reviews::select_reviews_with(
+            gitmoot,
+            requests,
+            newest_prompt,
+            newest_record_ms,
+        ),
         None => Default::default(),
     };
     let (subagents, subagent_tally) = current_subagents(session_id, steps, db_path);
@@ -7584,7 +7606,6 @@ mod tests {
             None,
             Some(model),
             PrecomputedPageData::default(),
-            super::super::gitmoot_reviews::default_gitmoot(),
         )
         .unwrap();
         assert!(page.model.is_some());
@@ -7630,7 +7651,6 @@ mod tests {
             None,
             None,
             PrecomputedPageData::default(),
-            super::super::gitmoot_reviews::default_gitmoot(),
         )
         .unwrap();
         assert!(without_ci.ci_checks.is_empty());
@@ -7646,7 +7666,6 @@ mod tests {
                 ci: Some(precomputed),
                 reviews: None,
             },
-            super::super::gitmoot_reviews::default_gitmoot(),
         )
         .unwrap();
         assert_eq!(with_ci.ci_checks.len(), 1, "{:?}", with_ci.ci_checks);
@@ -9538,51 +9557,92 @@ mod tests {
 
         let empty = OpenDbEvidence::default();
 
-        // 1) Presence lock beats stale reported root AND unlocked child DB.
+        // 1) Presence lock beats stale reported root AND unlocked child DB
+        //    (and skips scanning session processes when foreground holds lock).
         let lock_ev = OpenDbEvidence::from_paths(&[child_db.clone(), live_lock.clone()]);
         assert_eq!(
-            rank_db_evidence(&lock_ev, &empty, Some(root_id), None, || Some(
-                root.as_path()
-            )),
+            rank_db_evidence(
+                &lock_ev,
+                || panic!("foreground lock must not scan session processes"),
+                Some(root_id),
+                None,
+                || Some(root.as_path()),
+            ),
             Some(live_db.clone())
         );
 
-        // 2) Open FD matching reported root beats unrelated unlocked child DB.
+        // 2) Foreground open FD matching reported root beats unrelated unlocked DB.
         let root_fd_ev = OpenDbEvidence::from_paths(&[child_db.clone(), root_db.clone()]);
         assert_eq!(
-            rank_db_evidence(&root_fd_ev, &empty, Some(root_id), None, || Some(
-                root.as_path()
-            )),
+            rank_db_evidence(
+                &root_fd_ev,
+                OpenDbEvidence::default,
+                Some(root_id),
+                None,
+                || Some(root.as_path()),
+            ),
             Some(root_db.clone())
         );
 
-        // 3) Reported root DB existing on disk beats unrelated unlocked child DB FD.
-        let child_only_ev = OpenDbEvidence::from_paths(std::slice::from_ref(&child_db));
+        // 3) Sole foreground open DB (foreground agy switched to B) beats stale
+        //    reported root A on disk.
+        let fg_switched_ev = OpenDbEvidence::from_paths(std::slice::from_ref(&live_db));
         assert_eq!(
-            rank_db_evidence(&child_only_ev, &empty, Some(root_id), None, || Some(
-                root.as_path()
-            )),
+            rank_db_evidence(
+                &fg_switched_ev,
+                OpenDbEvidence::default,
+                Some(root_id),
+                None,
+                || Some(root.as_path()),
+            ),
+            Some(live_db.clone())
+        );
+
+        // 4) Reported root DB existing on disk beats an unrelated unlocked DB
+        //    held only by a child/descendant process in the session (not foreground).
+        assert_eq!(
+            rank_db_evidence(
+                &empty,
+                || OpenDbEvidence::from_paths(std::slice::from_ref(&child_db)),
+                Some(root_id),
+                None,
+                || Some(root.as_path()),
+            ),
             Some(root_db.clone())
         );
 
-        // 4) Unrelated unlocked DB FD fallback works when no reported root exists on disk.
+        // 5) Unrelated unlocked child DB FD fallback works when no reported root exists on disk.
         let missing_id = "44444444-4444-4444-8444-444444444444";
         assert_eq!(
-            rank_db_evidence(&child_only_ev, &empty, Some(missing_id), None, || Some(
-                root.as_path()
-            )),
+            rank_db_evidence(
+                &empty,
+                || OpenDbEvidence::from_paths(std::slice::from_ref(&child_db)),
+                Some(missing_id),
+                None,
+                || Some(root.as_path()),
+            ),
             Some(child_db.clone())
         );
         assert_eq!(
-            rank_db_evidence(&child_only_ev, &empty, None, None, || Some(root.as_path())),
+            rank_db_evidence(
+                &empty,
+                || OpenDbEvidence::from_paths(std::slice::from_ref(&child_db)),
+                None,
+                None,
+                || Some(root.as_path()),
+            ),
             Some(child_db.clone())
         );
 
-        // 5) Dir-only fallback still works for a brand-new reported session when no DB FD is open.
+        // 6) Dir-only fallback still works for a brand-new reported session when no DB FD is open.
         assert_eq!(
-            rank_db_evidence(&empty, &empty, Some(missing_id), None, || Some(
-                root.as_path()
-            )),
+            rank_db_evidence(
+                &empty,
+                OpenDbEvidence::default,
+                Some(missing_id),
+                None,
+                || Some(root.as_path()),
+            ),
             Some(conv_dir.join(format!("{missing_id}.db")))
         );
 
@@ -9694,6 +9754,170 @@ mod tests {
         assert_eq!(requests[0].args.head_sha.as_deref(), Some("deadbeef"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn agy_resolve_db_path_foreground_sole_open_db_beats_stale_reported_root_while_child_only_loses(
+    ) {
+        use std::os::unix::process::CommandExt as _;
+        use std::process::Command;
+
+        let unique = format!(
+            "herdr-agy-fg-switch-vs-child-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let conv_dir = root.join("conversations");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+
+        let id_a = "aaaaaaaa-1111-4111-8111-111111111111";
+        let id_b = "bbbbbbbb-2222-4222-8222-222222222222";
+        let id_c = "cccccccc-3333-4333-8333-333333333333";
+        let db_a = conv_dir.join(format!("{id_a}.db"));
+        let db_b = conv_dir.join(format!("{id_b}.db"));
+        let db_c = conv_dir.join(format!("{id_c}.db"));
+        let brain_a = root
+            .join("brain")
+            .join(id_a)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+
+        for (db, id, msg) in [
+            (&db_a, id_a, "Stale reported conversation A"),
+            (&db_b, id_b, "Switched foreground conversation B"),
+            (&db_c, id_c, "Background child conversation C"),
+        ] {
+            let conn = init_agy_db(db, id);
+            insert_user_step(&conn, 0, "u0", 1_000, msg);
+        }
+
+        let ready1 = root.join("ready1");
+        let go2 = root.join("go2");
+        let ready2 = root.join("ready2");
+        let done = root.join("done");
+
+        let mut master: libc::c_int = -1;
+        let mut slave: libc::c_int = -1;
+        let rc = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0, "openpty failed");
+
+        // Phase 1: foreground process itself holds ONLY db_b open (no lock).
+        // Phase 2: foreground closes db_b; a background child process in the
+        // same session (different process group via `set -m`) holds db_c open.
+        let script = r#"
+set -m
+exec 3< "$1"
+: > "$3"
+while [ ! -f "$4" ]; do sleep 0.02; done
+exec 3<&-
+/bin/sh -c 'exec 4< "$1"; : > "$2"; while [ ! -f "$3" ]; do sleep 0.02; done' sh "$2" "$5" "$6" &
+bg_pid=$!
+while [ ! -f "$6" ]; do sleep 0.02; done
+kill "$bg_pid" 2>/dev/null || true
+wait "$bg_pid" 2>/dev/null || true
+"#;
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(script)
+            .arg("sh")
+            .arg(&db_b)
+            .arg(&db_c)
+            .arg(&ready1)
+            .arg(&go2)
+            .arg(&ready2)
+            .arg(&done);
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::ioctl(slave, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                libc::dup2(slave, 0);
+                libc::dup2(slave, 1);
+                libc::dup2(slave, 2);
+                if slave > 2 {
+                    libc::close(slave);
+                }
+                if master > 2 {
+                    libc::close(master);
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().expect("spawn pty shell");
+        unsafe {
+            libc::close(slave);
+        }
+        let shell_pid = child.id();
+
+        let wait_file = |path: &Path| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !path.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            path.exists()
+        };
+
+        let p1_ok = wait_file(&ready1);
+        let fg_resolved = if p1_ok {
+            resolve_db_path(Some(shell_pid), Some(id_a), Some(&brain_a))
+        } else {
+            None
+        };
+        let fg_live = if p1_ok {
+            resolve_live_db_path(Some(shell_pid))
+        } else {
+            None
+        };
+
+        std::fs::write(&go2, b"go").unwrap();
+        let p2_ok = wait_file(&ready2);
+        let child_only_resolved = if p2_ok {
+            resolve_db_path(Some(shell_pid), Some(id_a), Some(&brain_a))
+        } else {
+            None
+        };
+
+        let _ = std::fs::write(&done, b"done");
+        let _ = child.wait();
+        unsafe {
+            libc::close(master);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(p1_ok, "phase 1 foreground shell did not become ready");
+        assert!(p2_ok, "phase 2 background child did not become ready");
+        assert_eq!(
+            fg_resolved.as_deref(),
+            Some(db_b.as_path()),
+            "foreground sole open DB B must beat stale reported root A"
+        );
+        assert_eq!(
+            fg_live.as_deref(),
+            Some(db_b.as_path()),
+            "resolve_live_db_path must agree with resolve_db_path on foreground DB B"
+        );
+        assert_eq!(
+            child_only_resolved.as_deref(),
+            Some(db_a.as_path()),
+            "reported root A on disk must still beat an unlocked DB C open only in a child/descendant process"
+        );
     }
 
     #[test]
