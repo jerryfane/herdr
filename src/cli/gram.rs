@@ -89,6 +89,7 @@ fn gram_send(args: &[String]) -> std::io::Result<i32> {
             caller_pane_id: env_pane_id(),
             from,
             file,
+            caller_occupant: None,
         }),
     })?;
     // Redact the echoed body too, for symmetry with grab/list (the sender already
@@ -114,9 +115,9 @@ fn gram_post(args: &[String]) -> std::io::Result<i32> {
 
 type CapabilityCheck = fn(&crate::api::schema::ServerCapabilities) -> bool;
 
-/// Send `gram.post`. When `--reply-to` or `--no-notify` is used, require the
-/// server's `gram_reply` capability so an older daemon does not silently ignore
-/// those fields and post to the shared queue.
+/// Send `gram.post`. When `--reply-to`, `--notify`, or `--no-notify` is used,
+/// require the server's `gram_reply` capability so an older daemon does not
+/// silently ignore those fields and post to the shared queue.
 fn gram_post_request(
     parsed: PostArgs,
     send: impl FnOnce(&Request) -> std::io::Result<serde_json::Value>,
@@ -150,7 +151,7 @@ fn gram_post_request(
         error: crate::api::schema::ErrorBody {
             code: "gram_reply_unsupported".into(),
             message: format!(
-                "the server at {} does not support --reply-to/--no-notify; update it",
+                "the server at {} does not support --reply-to/--notify/--no-notify; update it",
                 super::target::socket_label()
             ),
         },
@@ -274,6 +275,7 @@ fn gram_get_file(args: &[String]) -> std::io::Result<i32> {
                 id: id.clone(),
                 offset,
                 caller_pane_id: env_pane_id(),
+                caller_occupant: None,
             }),
         })?;
         if response.get("error").is_some() {
@@ -473,23 +475,7 @@ impl PrivateDownload {
                     std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
                 ) =>
             {
-                let mut options = std::fs::OpenOptions::new();
-                options.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt as _;
-                    options.mode(0o600);
-                }
-                let mut dest = options.open(destination)?;
-                let mut src = std::fs::File::open(&self.path)?;
-                if let Err(copy_err) = std::io::copy(&mut src, &mut dest) {
-                    drop(dest);
-                    let _ = std::fs::remove_file(destination);
-                    return Err(copy_err);
-                }
-                dest.sync_all()?;
-                drop(dest);
-                drop(src);
+                copy_to_new_file_no_clobber(&self.path, destination)?;
                 let _ = std::fs::remove_file(&self.path);
                 self.committed = true;
                 Ok(())
@@ -527,6 +513,74 @@ impl Drop for PrivateDownload {
             let _ = std::fs::remove_file(&self.path);
         }
     }
+}
+
+/// Removes a freshly created destination file on drop unless disarmed after
+/// `sync_all()` succeeds.
+struct CreatedFileGuard {
+    path: Option<std::path::PathBuf>,
+}
+
+impl CreatedFileGuard {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for CreatedFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Non-atomic no-clobber fallback used only when the filesystem rejects
+/// `hard_link`. Opens the source first (so a missing/unreadable source never
+/// creates a destination file) and removes the created destination on any
+/// write, flush, or `sync_all` failure (closing the handle before removal so
+/// cleanup also succeeds on Windows).
+fn copy_to_new_file_no_clobber(
+    src_path: &std::path::Path,
+    destination: &std::path::Path,
+) -> std::io::Result<()> {
+    copy_to_new_file_no_clobber_with(src_path, destination, |dest| dest.sync_all())
+}
+
+fn copy_to_new_file_no_clobber_with(
+    src_path: &std::path::Path,
+    destination: &std::path::Path,
+    sync: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut src = std::fs::File::open(src_path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut dest_guard = {
+        let dest = options.open(destination)?;
+        let guard = CreatedFileGuard::new(destination.to_path_buf());
+        let write_result = (|| -> std::io::Result<()> {
+            let mut dest = dest;
+            std::io::copy(&mut src, &mut dest)?;
+            dest.flush()?;
+            sync(&mut dest)?;
+            Ok(())
+        })();
+        write_result?;
+        guard
+    };
+    dest_guard.disarm();
+    Ok(())
 }
 
 /// Best-effort MIME type from a file's extension. Advisory only — the server
@@ -585,6 +639,7 @@ fn gram_list(args: &[String]) -> std::io::Result<i32> {
             limit: parsed.limit,
             // One-shot read: nothing here scrolls, so there is no cursor to carry.
             before_id: None,
+            caller_occupant: None,
             local_only: false,
         }),
     })?;
@@ -813,7 +868,11 @@ fn gram_delete(args: &[String]) -> std::io::Result<i32> {
 
     super::print_response(&super::send_request(&Request {
         id: "cli:gram:delete".into(),
-        method: Method::GramDelete(GramDeleteParams { id, caller_pane_id }),
+        method: Method::GramDelete(GramDeleteParams {
+            id,
+            caller_pane_id,
+            caller_occupant: None,
+        }),
     })?)
 }
 
@@ -924,9 +983,9 @@ struct PostArgs {
     notify: Option<bool>,
 }
 
-/// `post <text> [--to AGENT] [--reply-to ID] [--no-notify]`. `--to` addresses
-/// one agent; `--reply-to` replies to an existing Gram message; omit both to
-/// post to the shared grab-queue.
+/// `post <text> [--to AGENT] [--reply-to ID] [--notify | --no-notify]`. `--to`
+/// addresses one agent; `--reply-to` replies to an existing Gram message; omit
+/// both to post to the shared grab-queue.
 fn parse_post_args(args: &[String]) -> Result<PostArgs, String> {
     let mut text: Option<String> = None;
     let mut to: Option<String> = None;
@@ -949,7 +1008,17 @@ fn parse_post_args(args: &[String]) -> Result<PostArgs, String> {
                 reply_to = Some(value.clone());
                 index += 2;
             }
+            "--notify" => {
+                if notify == Some(false) {
+                    return Err("cannot combine --notify and --no-notify".into());
+                }
+                notify = Some(true);
+                index += 1;
+            }
             "--no-notify" => {
+                if notify == Some(true) {
+                    return Err("cannot combine --notify and --no-notify".into());
+                }
                 notify = Some(false);
                 index += 1;
             }
@@ -963,8 +1032,9 @@ fn parse_post_args(args: &[String]) -> Result<PostArgs, String> {
             }
         }
     }
-    let text =
-        text.ok_or("usage: herdr gram post <text> [--to AGENT] [--reply-to ID] [--no-notify]")?;
+    let text = text.ok_or(
+        "usage: herdr gram post <text> [--to AGENT] [--reply-to ID] [--notify | --no-notify]",
+    )?;
     Ok(PostArgs {
         text,
         to,
@@ -1218,7 +1288,9 @@ fn print_gram_help() {
     eprintln!("  herdr gram get-file <id> -o PATH         download a message's attached file");
     eprintln!("  herdr gram relay-path <COORDINATOR_MACHINE_ID>   remote SSH socket path");
     eprintln!("  herdr gram relay-status [--json]               effective relay consent and state");
-    eprintln!("  herdr gram post <text> [--to AGENT] [--reply-to ID] [--no-notify]   owner: post or reply");
+    eprintln!(
+        "  herdr gram post <text> [--to AGENT] [--reply-to ID] [--notify | --no-notify]   owner: post or reply"
+    );
     eprintln!("  herdr gram mark-read <id>                owner: mark an agent message read");
     eprintln!(
         "  herdr gram delete <id> [--owner]         delete a message (and any file) for good"
@@ -1401,6 +1473,74 @@ mod tests {
             }
         );
         assert!(parse_post_args(&args(&["hi", "--reply-to"])).is_err());
+        assert_eq!(
+            parse_post_args(&args(&["wake up", "--to", "alpha", "--notify"])).unwrap(),
+            PostArgs {
+                text: "wake up".to_string(),
+                to: Some("alpha".to_string()),
+                reply_to: None,
+                notify: Some(true),
+            }
+        );
+        assert!(
+            parse_post_args(&args(&["bad", "--to", "alpha", "--notify", "--no-notify"])).is_err()
+        );
+    }
+
+    #[test]
+    fn copy_no_clobber_removes_destination_on_sync_failure_and_checks_source_first() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-gram-copy-fallback-test-{}",
+            crate::persist::gram::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Missing source must NOT create destination at all.
+        let missing_src = dir.join("does-not-exist.part");
+        let dest1 = dir.join("out1.bin");
+        let err = copy_to_new_file_no_clobber(&missing_src, &dest1).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            !dest1.exists(),
+            "missing source must not leave an empty destination file behind"
+        );
+
+        // 2. Sync failure after copy MUST remove the destination file.
+        let src = dir.join("stage.part");
+        std::fs::write(&src, b"payload bytes").unwrap();
+        let dest2 = dir.join("out2.bin");
+        let err = copy_to_new_file_no_clobber_with(&src, &dest2, |_| {
+            Err(std::io::Error::other("simulated sync_all failure"))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("sync_all"));
+        assert!(
+            !dest2.exists(),
+            "failed sync_all in copy fallback must remove destination file"
+        );
+
+        // 3. Successful copy writes destination and refuses overwrite on repeat.
+        copy_to_new_file_no_clobber(&src, &dest2).unwrap();
+        assert_eq!(std::fs::read(&dest2).unwrap(), b"payload bytes");
+        let exists_err = copy_to_new_file_no_clobber(&src, &dest2).unwrap_err();
+        assert_eq!(exists_err.kind(), std::io::ErrorKind::AlreadyExists);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_spec_gram_post_declares_reply_to_notify_and_no_notify() {
+        let root = crate::cli::spec::command();
+        let gram = root.find_subcommand("gram").expect("gram subcommand");
+        let post = gram.find_subcommand("post").expect("gram post subcommand");
+        let longs: Vec<&str> = post
+            .get_arguments()
+            .filter_map(|arg| arg.get_long())
+            .collect();
+        assert!(longs.contains(&"to"), "{longs:?}");
+        assert!(longs.contains(&"reply-to"), "{longs:?}");
+        assert!(longs.contains(&"notify"), "{longs:?}");
+        assert!(longs.contains(&"no-notify"), "{longs:?}");
     }
 
     #[test]

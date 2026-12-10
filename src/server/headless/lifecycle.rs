@@ -414,6 +414,7 @@ impl HeadlessServer {
 
     pub(super) fn finish_live_handoff_shutdown(&mut self) {
         self.shutting_down = true;
+        self.should_quit.store(true, Ordering::Release);
         self.app.state.should_quit = true;
         self.app.policy.persist_session = false;
         info!("live handoff completed; old server exiting");
@@ -455,6 +456,7 @@ impl HeadlessServer {
             api_tx,
             Some(api_server.federation_manager()),
             api_server.running(),
+            self.should_quit.clone(),
         );
         self.app
             .set_direct_input_registry(api_server.direct_input_registry());
@@ -514,6 +516,10 @@ impl HeadlessServer {
         };
         info!(%reason, "server shutdown initiated");
         self.shutting_down = true;
+        // Flip the shared shutdown signal immediately (before flushing clients)
+        // so background workers (such as Gram Gitmoot/prompt notifications)
+        // never start a new send after shutdown begins.
+        self.should_quit.store(true, Ordering::Release);
 
         // Clear client-local host graphics, then send ServerShutdown to all connected clients.
         let shutdown_msg = ServerMessage::ServerShutdown {
@@ -527,7 +533,6 @@ impl HeadlessServer {
         std::thread::sleep(Duration::from_millis(50));
 
         // Signal the main loop to exit.
-        self.should_quit.store(true, Ordering::Release);
         self.app.state.should_quit = true;
     }
 

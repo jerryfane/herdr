@@ -166,6 +166,7 @@ pub(crate) fn federation_method_policy(method_wire_name: &str) -> FederationMeth
         | "layout.export" => (AllowedAt(Observe), false),
         // Interact methods with an explicit remote-owned target.
         "agent.prompt"
+        | "agent.prompt_pinned"
         | "agent.send_keys"
         | "agent.topics.new"
         | "agent.topics.send"

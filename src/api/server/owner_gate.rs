@@ -762,6 +762,7 @@ fn project_pong(id: &str, response: &str, scope: OwnerScope) -> String {
                 version,
                 protocol,
                 capabilities,
+                ..
             },
         ..
     }) = serde_json::from_str::<SuccessResponse>(response)

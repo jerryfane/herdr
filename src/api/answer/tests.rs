@@ -208,6 +208,7 @@ fn harness(questions: Value) -> Harness {
             kind: AgentSessionRefKind::Path,
             value: session.display().to_string(),
         }),
+        agent_incarnation: None,
         last_completed_turn: None,
         turn: None,
         turn_epoch: None,

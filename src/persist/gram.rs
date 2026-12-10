@@ -272,27 +272,53 @@ pub type GramSender = crate::api::schema::OccupantIdentity;
 
 impl GramItem {
     /// Display `to` label, hiding [`OWNER_ONLY_TO_SENTINEL`] (which exists
-    /// only on disk so older named daemons do not expose owner-only replies as
-    /// shared-queue work).
+    /// only on disk so older named daemons do not expose owner-only or pinned
+    /// replies as shared-queue work or name-addressable mail).
     pub fn effective_to(&self) -> Option<&str> {
         self.to.as_deref().filter(|value| !value.is_empty())
     }
 
-    /// A shared, still-open queue item any agent may claim.
-    fn is_open_shared_queue(&self) -> bool {
+    /// Whether this item belongs to the shared grab-queue (owner-to-agent,
+    /// unaddressed, not a reply, and not pinned to a specific occupant).
+    /// Callers distinguish open vs already-claimed via `self.grabbed_by`.
+    pub fn is_shared_queue(&self) -> bool {
         self.direction == GramDirection::OwnerToAgent
             && self.to.is_none()
-            && self.grabbed_by.is_none()
             && self.reply_to.is_none()
             && self.recipient_identity.is_none()
+    }
+
+    /// A shared, still-open queue item any agent may claim.
+    pub fn is_open_shared_queue(&self) -> bool {
+        self.is_shared_queue() && self.grabbed_by.is_none()
+    }
+
+    /// Disk projection written to `gram.json`: any pinned item
+    /// (`recipient_identity.is_some()`) or owner-only reply (`reply_to.is_some()`
+    /// without a target) stores [`OWNER_ONLY_TO_SENTINEL`] (`""`) in `to` so an
+    /// older named daemon sharing `gram.json` treats it neither as shared-queue
+    /// work nor as name-addressable mail for another agent of the same name.
+    /// Updated daemons hydrate the real `to` from `gram-meta.json` (`pinned_to`).
+    fn disk_projection(&self) -> Self {
+        let mut projected = self.clone();
+        if projected.recipient_identity.is_some()
+            || (projected.reply_to.is_some() && projected.effective_to().is_none())
+        {
+            projected.to = Some(OWNER_ONLY_TO_SENTINEL.to_string());
+        }
+        projected
     }
 }
 
 /// Companion metadata persisted in `gram-meta.json` under `.gram.lock` so an
 /// older named daemon rewriting `gram.json` (and dropping unknown fields)
-/// cannot silently erase reply/pin/notification metadata.
+/// cannot silently erase reply/pin/notification metadata, and so pinned items
+/// can store [`OWNER_ONLY_TO_SENTINEL`] in `gram.json` while keeping their
+/// display/routing `to` label for updated daemons.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct GramItemMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pinned_to: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     relayed_pane_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -309,7 +335,13 @@ struct GramItemMeta {
 
 impl GramItemMeta {
     fn from_item(item: &GramItem) -> Option<Self> {
+        let pinned_to = item
+            .recipient_identity
+            .is_some()
+            .then(|| item.effective_to().map(str::to_string))
+            .flatten();
         let meta = Self {
+            pinned_to,
             relayed_pane_id: item.relayed_pane_id.clone(),
             relayed_sender: item.relayed_sender.clone(),
             recipient_identity: item.recipient_identity.clone(),
@@ -317,7 +349,8 @@ impl GramItemMeta {
             reply_preview: item.reply_preview.clone(),
             notification: item.notification.clone(),
         };
-        if meta.relayed_pane_id.is_none()
+        if meta.pinned_to.is_none()
+            && meta.relayed_pane_id.is_none()
             && meta.relayed_sender.is_none()
             && meta.recipient_identity.is_none()
             && meta.reply_to.is_none()
@@ -331,6 +364,11 @@ impl GramItemMeta {
     }
 
     fn hydrate_missing(&self, item: &mut GramItem) {
+        if item.effective_to().is_none() {
+            if let Some(pinned_to) = self.pinned_to.as_ref().filter(|value| !value.is_empty()) {
+                item.to = Some(pinned_to.clone());
+            }
+        }
         if item.relayed_pane_id.is_none() {
             item.relayed_pane_id = self.relayed_pane_id.clone();
         }
@@ -446,57 +484,111 @@ fn load_meta_map_lenient(dir: &Path) -> HashMap<String, GramItemMeta> {
     }
 }
 
-fn save_meta_map_in(dir: &Path, items: &[GramItem]) -> std::io::Result<()> {
-    let path = meta_path_in(dir);
+fn build_meta_map(items: &[GramItem]) -> HashMap<String, GramItemMeta> {
     let mut map = HashMap::new();
     for item in items {
         if let Some(meta) = GramItemMeta::from_item(item) {
             map.insert(item.id.clone(), meta);
         }
     }
-    if map.is_empty() {
-        if path.exists() {
-            let _ = std::fs::remove_file(&path);
-        }
-        return Ok(());
-    }
-    save_json_to_path(&path, &map)
+    map
 }
 
-fn load_from_dir_strict(dir: &Path) -> std::io::Result<Vec<GramItem>> {
+fn load_from_dir_with_meta(
+    dir: &Path,
+) -> std::io::Result<(Vec<GramItem>, HashMap<String, GramItemMeta>)> {
     let mut items = load_from_path_strict(&registry_path_in(dir))?;
-    if !items.is_empty() {
-        let meta = load_meta_map_lenient(dir);
-        if !meta.is_empty() {
-            for item in &mut items {
-                if let Some(saved) = meta.get(&item.id) {
-                    saved.hydrate_missing(item);
-                }
+    let meta = load_meta_map_lenient(dir);
+    if !items.is_empty() && !meta.is_empty() {
+        for item in &mut items {
+            if let Some(saved) = meta.get(&item.id) {
+                saved.hydrate_missing(item);
             }
         }
     }
-    Ok(items)
+    Ok((items, meta))
+}
+
+fn load_from_dir_strict(dir: &Path) -> std::io::Result<Vec<GramItem>> {
+    load_from_dir_with_meta(dir).map(|(items, _)| items)
 }
 
 /// Read-modify-write the store under the lock in `dir`. The mutation returns its
 /// result plus a `changed` flag; the list is normalized and rewritten only when
 /// `changed`, so a no-op (a lost grab race, a redundant mark-read) does not
-/// rewrite the file or evict messages via the caps. Tests pass a temp dir to
-/// exercise the real lock + disk.
+/// rewrite the file or evict messages via the caps.
+///
+/// Single atomic commit point: any new or modified `gram-meta.json` entries are
+/// persisted (merged with existing entries so a failed `gram.json` write never
+/// drops existing metadata) BEFORE atomically renaming `gram.json`. Ordinary
+/// shared/legacy mutations whose sidecar entries are unchanged do not touch
+/// `gram-meta.json` at all. Once `gram.json` is atomically renamed, the update
+/// is committed and never returns an error (pruning obsolete sidecar entries
+/// afterwards is best-effort), so callers never delete an attachment whose row
+/// was already published.
 fn update_in_checked<T>(
     dir: &Path,
     mutation: impl FnOnce(&mut Vec<GramItem>) -> (T, bool),
 ) -> std::io::Result<(T, Vec<GramItem>)> {
+    update_in_checked_with_meta_writer(dir, mutation, save_json_to_path)
+}
+
+fn update_in_checked_with_meta_writer<T>(
+    dir: &Path,
+    mutation: impl FnOnce(&mut Vec<GramItem>) -> (T, bool),
+    mut write_meta: impl FnMut(&Path, &HashMap<String, GramItemMeta>) -> std::io::Result<()>,
+) -> std::io::Result<(T, Vec<GramItem>)> {
     with_registry_lock_in(dir, || {
         let path = registry_path_in(dir);
-        let mut items = load_from_dir_strict(dir)?;
+        let meta_path = meta_path_in(dir);
+        let (mut items, existing_meta) = load_from_dir_with_meta(dir)?;
         let ids_before: HashSet<String> = items.iter().map(|item| item.id.clone()).collect();
         let held_before = attachment_hashes(&items);
         let (result, changed) = mutation(&mut items);
         if changed {
             let mut files_to_remove: HashSet<String> = normalize(&mut items).into_iter().collect();
-            save_json_to_path(&path, &items)?;
-            save_meta_map_in(dir, &items)?;
+            let meta_after = build_meta_map(&items);
+            // Determine whether any entry in `meta_after` is new or modified
+            // compared to what is already durable in `gram-meta.json`.
+            let needs_precommit_meta = meta_after
+                .iter()
+                .any(|(id, meta)| existing_meta.get(id) != Some(meta));
+            let mut written_meta_len = existing_meta.len();
+            if needs_precommit_meta {
+                // Merge existing entries with `meta_after` so if `gram.json`
+                // fails next, no prior item loses its metadata; any extra
+                // entry for an uncommitted new id is ignored on load and
+                // pruned on the next successful commit.
+                let mut precommit_meta = existing_meta.clone();
+                for (id, meta) in &meta_after {
+                    precommit_meta.insert(id.clone(), meta.clone());
+                }
+                write_meta(&meta_path, &precommit_meta)?;
+                written_meta_len = precommit_meta.len();
+            }
+
+            // Single atomic commit point: `gram.json`.
+            let disk_items: Vec<GramItem> = items.iter().map(GramItem::disk_projection).collect();
+            save_json_to_path(&path, &disk_items)?;
+
+            // Committed! Best-effort prune any obsolete sidecar entries; never
+            // return `Err` after `gram.json` is already visible on disk.
+            if meta_after.is_empty() {
+                if meta_path.exists() {
+                    if let Err(err) = std::fs::remove_file(&meta_path) {
+                        if err.kind() != std::io::ErrorKind::NotFound {
+                            warn!(path = %meta_path.display(), err = %err, "failed to remove empty gram metadata sidecar after commit");
+                        }
+                    }
+                }
+            } else if written_meta_len > meta_after.len()
+                || existing_meta.keys().any(|id| !meta_after.contains_key(id))
+            {
+                if let Err(err) = write_meta(&meta_path, &meta_after) {
+                    warn!(path = %meta_path.display(), err = %err, "failed to prune stale gram metadata sidecar entries after commit");
+                }
+            }
+
             // A message the mutation removed (a delete) takes its bytes along, under
             // this lock: a render let in before the delete that reads only after it
             // finds none.
@@ -662,35 +754,63 @@ pub(crate) fn update_notification_in(
 const STALE_PENDING_NOTIFICATION_DETAIL: &str =
     "notification interrupted by server restart; delivery uncertain";
 const PENDING_OWNER_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
-const PENDING_OWNER_PROBE_MAX_BYTES: usize = 512 * 1024;
+const PENDING_OWNER_PROBE_MAX_BYTES: usize = 64 * 1024;
 
-/// Probe another named daemon's API socket for its live `origin_boot_id`
-/// (`crate::api::server_boot_id()`), without touching federation.
-fn probe_daemon_instance_id(socket_path: &str) -> Option<String> {
+/// Outcome of probing another named daemon's API socket for its live `boot_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BootProbe {
+    /// Socket answered `ping` with this live per-process `boot_id`.
+    Alive(String),
+    /// Socket definitively has no listener (`NotFound` / `ConnectionRefused`).
+    Dead,
+    /// Probe timed out, hit a transient I/O or oversized response error, or the
+    /// responder did not advertise `boot_id`. Must NOT mark pending jobs stale.
+    Inconclusive,
+}
+
+/// Probe another named daemon's API socket for its live `boot_id` using the
+/// lightweight, app-loop-independent `ping` RPC.
+fn probe_daemon_instance_id(socket_path: &str) -> BootProbe {
     let client = crate::api::client::ApiClient::for_target(
         crate::api::client::ConnectionTarget::SocketPath(PathBuf::from(socket_path)),
     );
     let request = crate::api::schema::Request {
         id: format!("gram-reconcile:{}", new_id()),
-        method: crate::api::schema::Method::AgentList(crate::api::schema::AgentListParams {
-            local_only: true,
-        }),
+        method: crate::api::schema::Method::Ping(crate::api::schema::PingParams::default()),
     };
-    let value = client
-        .request_value_bounded(
-            &request,
-            PENDING_OWNER_PROBE_MAX_BYTES,
-            PENDING_OWNER_PROBE_TIMEOUT,
-            None,
-        )
-        .ok()?;
-    value
+    let stream = match client.open_proxy_request(&request) {
+        Ok(stream) => stream,
+        Err(crate::api::client::ProxyError::Connect(err))
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return BootProbe::Dead;
+        }
+        Err(_) => return BootProbe::Inconclusive,
+    };
+    let Ok(line) = crate::api::client::ApiClient::read_proxy_response_bounded(
+        stream,
+        PENDING_OWNER_PROBE_MAX_BYTES,
+        PENDING_OWNER_PROBE_TIMEOUT,
+        None,
+    ) else {
+        return BootProbe::Inconclusive;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+        return BootProbe::Inconclusive;
+    };
+    match value
         .get("result")
-        .and_then(|res| res.get("origin_boot_id"))
+        .and_then(|res| res.get("boot_id"))
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|id| !id.is_empty())
-        .map(str::to_string)
+    {
+        Some(boot_id) => BootProbe::Alive(boot_id.to_string()),
+        None => BootProbe::Inconclusive,
+    }
 }
 
 /// Decide whether a persisted `Pending` notification belongs to a dead or
@@ -698,15 +818,16 @@ fn probe_daemon_instance_id(socket_path: &str) -> Option<String> {
 ///
 /// Multiple named daemons share `config_dir` / `gram.json`, so starting daemon
 /// B on another socket must NEVER clobber a live pending job owned by daemon A.
-/// Ownership is verified by per-process `owner_instance_id` + live socket
-/// `origin_boot_id` probe, NEVER by PID liveness alone (which breaks when the
-/// OS reuses a crashed daemon's PID).
+/// Ownership is verified by per-process `owner_instance_id` + app-loop-free
+/// `ping` `boot_id` probe, NEVER by PID liveness alone (which breaks when the
+/// OS reuses a crashed daemon's PID). An [`BootProbe::Inconclusive`] probe
+/// leaves the pending status untouched.
 fn pending_notification_is_stale(
     notification: &GramNotificationStatus,
     current_instance_id: &str,
     current_socket: Option<&str>,
     predecessor_pid: Option<u32>,
-    probed_instances: &HashMap<String, Option<String>>,
+    probed_instances: &HashMap<String, BootProbe>,
 ) -> bool {
     if notification.status != GramNotificationState::Pending {
         return false;
@@ -735,21 +856,13 @@ fn pending_notification_is_stale(
     if current_socket == Some(owner_socket) {
         return true;
     }
-    let Some(expected_instance) = owner_instance else {
-        // Legacy pending record without an `owner_instance_id`: keep only if
-        // its foreign socket still responds as a live Herdr daemon.
-        return match probed_instances.get(owner_socket) {
-            Some(Some(_)) => false,
-            Some(None) => true,
-            // Socket appeared concurrently after our peek; do not clobber.
-            None => false,
-        };
-    };
     match probed_instances.get(owner_socket) {
-        Some(Some(live_instance)) => live_instance != expected_instance,
-        Some(None) => true,
-        // Socket appeared concurrently after our peek; do not clobber.
-        None => false,
+        Some(BootProbe::Dead) => true,
+        Some(BootProbe::Alive(live_instance)) => {
+            owner_instance.is_some_and(|expected| live_instance != expected)
+        }
+        // Inconclusive probe or socket appeared concurrently after peek: do not clobber.
+        Some(BootProbe::Inconclusive) | None => false,
     }
 }
 
@@ -759,7 +872,7 @@ pub(crate) fn reconcile_stale_pending_notifications_in_with(
     current_instance_id: &str,
     current_socket: Option<&str>,
     predecessor_pid: Option<u32>,
-    probe_socket_instance: impl Fn(&str) -> Option<String>,
+    probe_socket_instance: impl Fn(&str) -> BootProbe,
 ) -> std::io::Result<usize> {
     let current_socket = current_socket.map(str::to_string);
     // Step 1: Peek under the lock to see if any Pending notifications exist
@@ -794,7 +907,7 @@ pub(crate) fn reconcile_stale_pending_notifications_in_with(
     }
 
     // Step 2: Probe foreign daemon sockets without holding `.gram.lock`.
-    let probed_instances: HashMap<String, Option<String>> = foreign_sockets
+    let probed_instances: HashMap<String, BootProbe> = foreign_sockets
         .into_iter()
         .map(|sock| {
             let live = probe_socket_instance(&sock);
@@ -1258,9 +1371,10 @@ mod tests {
         let my_pid = std::process::id();
         let predecessor_pid = my_pid.wrapping_add(3000).max(3);
         let probe = |socket: &str| match socket {
-            "/tmp/herdr-a.sock" => Some("inst-live-a".to_string()),
-            "/tmp/herdr-restarted.sock" => Some("inst-new-after-restart".to_string()),
-            _ => None,
+            "/tmp/herdr-a.sock" => BootProbe::Alive("inst-live-a".to_string()),
+            "/tmp/herdr-restarted.sock" => BootProbe::Alive("inst-new-after-restart".to_string()),
+            "/tmp/herdr-slow.sock" => BootProbe::Inconclusive,
+            _ => BootProbe::Dead,
         };
 
         // No file yet: returns 0 and does not create `gram.json`.
@@ -1354,6 +1468,19 @@ mod tests {
             owner_socket: Some("/tmp/herdr-b.sock".into()),
             owner_instance_id: Some("inst-current".into()),
         });
+        // 6b. Pending record whose probe is `Inconclusive` (e.g. transient
+        //     timeout / I/O error on a busy live daemon) -> PRESERVED untouched.
+        let mut inconclusive_other = item("gram-inconclusive-other", 19);
+        inconclusive_other.notification = Some(GramNotificationStatus {
+            status: GramNotificationState::Pending,
+            target: Some("theta".into()),
+            via: None,
+            detail: None,
+            updated_unix_ms: 19,
+            owner_pid: Some(99998),
+            owner_socket: Some("/tmp/herdr-slow.sock".into()),
+            owner_instance_id: Some("inst-slow-live".into()),
+        });
         // 7. Already settled record -> untouched.
         let mut delivered = item("gram-delivered", 20);
         delivered.notification = Some(GramNotificationStatus {
@@ -1373,6 +1500,7 @@ mod tests {
         append_in(&dir, restarted_other_sock).unwrap();
         append_in(&dir, handoff_prev).unwrap();
         append_in(&dir, own_live.clone()).unwrap();
+        append_in(&dir, inconclusive_other.clone()).unwrap();
         append_in(&dir, delivered.clone()).unwrap();
         append_in(&dir, plain).unwrap();
 
@@ -1424,6 +1552,14 @@ mod tests {
             .find(|item| item.id == "gram-own-live")
             .unwrap();
         assert_eq!(kept_own.notification, own_live.notification);
+        let kept_inconclusive = persisted
+            .iter()
+            .find(|item| item.id == "gram-inconclusive-other")
+            .unwrap();
+        assert_eq!(
+            kept_inconclusive.notification, inconclusive_other.notification,
+            "inconclusive boot probe must NEVER rewrite a live daemon's pending status"
+        );
 
         // Settled and non-notified items remain untouched.
         let kept_delivered = persisted
@@ -1494,6 +1630,7 @@ mod tests {
             terminal_id: "t_alpha".into(),
             agent: Some("claude".into()),
             session: None,
+            agent_incarnation: Some("boot-1:1".into()),
         });
         append_in(&dir, offline_reply.clone()).unwrap();
         append_in(&dir, pinned_reply.clone()).unwrap();
@@ -1512,22 +1649,100 @@ mod tests {
             obj.remove("relayed_pane_id");
             obj.remove("relayed_sender");
         }
-        // Verify old daemon sees `to: ""` (non-null -> NOT shared queue!).
+        // Old daemon sees `to: ""` for BOTH owner-only AND addressed pinned
+        // replies: neither matches shared-queue (`to.is_none()`) nor matches
+        // any real agent name like `"alpha"`.
         assert_eq!(old_records[0]["to"], serde_json::json!(""));
+        assert_eq!(old_records[1]["to"], serde_json::json!(""));
+        assert_ne!(old_records[1]["to"], serde_json::json!("alpha"));
         std::fs::write(
             registry_path_in(&dir),
             serde_json::to_string_pretty(&old_records).unwrap(),
         )
         .unwrap();
 
-        // Updated daemon reloads `gram.json` and hydrates full metadata from
-        // `gram-meta.json`, so neither reply metadata nor `recipient_identity`
-        // is lost!
+        // Updated daemon reloads `gram.json` and hydrates full metadata AND
+        // `pinned_to` ("alpha") from `gram-meta.json`, so neither reply
+        // metadata nor `recipient_identity` nor the display `to` is lost!
         let reloaded = try_load_in(&dir).unwrap();
         assert_eq!(reloaded[0], offline_reply);
         assert_eq!(reloaded[0].effective_to(), None);
         assert!(!reloaded[0].is_open_shared_queue());
         assert_eq!(reloaded[1], pinned_reply);
+        assert_eq!(reloaded[1].effective_to(), Some("alpha"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_sidecar_write_never_publishes_gram_row_and_shared_gram_skips_unchanged_sidecar() {
+        let dir = unique_temp_dir("sidecar-atomic-commit");
+        // Seed store with one pinned reply so `gram-meta.json` exists.
+        let mut existing_reply = item("gram-existing-reply", 10);
+        existing_reply.to = Some("alpha".into());
+        existing_reply.reply_to = Some("gram-parent".into());
+        existing_reply.recipient_identity = Some(GramSender {
+            terminal_id: "t_alpha".into(),
+            agent: Some("claude".into()),
+            session: None,
+            agent_incarnation: Some("boot-1:1".into()),
+        });
+        append_in(&dir, existing_reply.clone()).unwrap();
+        assert!(meta_path_in(&dir).exists());
+
+        // 1. Fault injection: sidecar write fails (simulating ENOSPC) while
+        //    appending a new reply with metadata -> `gram.json` MUST NOT be
+        //    modified, so no published row can point to a deleted attachment!
+        let mut failed_reply = item("gram-failed-reply", 20);
+        failed_reply.to = Some("alpha".into());
+        failed_reply.reply_to = Some("gram-parent".into());
+        failed_reply.recipient_identity = existing_reply.recipient_identity.clone();
+        let err = update_in_checked_with_meta_writer(
+            &dir,
+            |items| {
+                items.push(failed_reply);
+                ((), true)
+            },
+            |_, _| Err(std::io::Error::other("simulated ENOSPC on gram-meta.json")),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("ENOSPC"));
+        let after_fail = try_load_in(&dir).unwrap();
+        assert_eq!(
+            after_fail.len(),
+            1,
+            "failed sidecar write must not commit row to gram.json"
+        );
+        assert_eq!(after_fail[0].id, "gram-existing-reply");
+
+        // 2. Ordinary shared Gram (no reply metadata) in a store that ALREADY
+        //    contains reply metadata: sidecar is unchanged, so `gram-meta.json`
+        //    is NOT touched and the append succeeds even if the sidecar writer
+        //    would fail!
+        let mut shared_with_file = item("gram-shared-with-file", 30);
+        shared_with_file.file = Some(GramFile {
+            name: "note.txt".into(),
+            size: 4,
+            mime: "text/plain".into(),
+            sha256: "0".repeat(64),
+        });
+        let mut meta_writes = 0usize;
+        update_in_checked_with_meta_writer(
+            &dir,
+            |items| {
+                items.push(shared_with_file.clone());
+                ((), true)
+            },
+            |_, _| {
+                meta_writes += 1;
+                Err(std::io::Error::other("sidecar must not be written"))
+            },
+        )
+        .expect("ordinary shared gram must succeed without touching unchanged sidecar");
+        assert_eq!(meta_writes, 0);
+        let after_shared = try_load_in(&dir).unwrap();
+        assert_eq!(after_shared.len(), 2);
+        assert_eq!(after_shared[1].id, "gram-shared-with-file");
+        assert_eq!(after_shared[0], existing_reply);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

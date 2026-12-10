@@ -541,8 +541,10 @@ impl App {
         request: crate::api::schema::Request,
         respond_to: std::sync::mpsc::Sender<String>,
     ) -> bool {
-        let crate::api::schema::Method::AgentPrompt(params) = request.method else {
-            return false;
+        let params = match request.method {
+            crate::api::schema::Method::AgentPrompt(params) => params,
+            crate::api::schema::Method::AgentPromptPinned(params) => params.into(),
+            _ => return false,
         };
         self.drain_direct_input_meta_at_api_boundary();
         let validated = match self.validate_agent_prompt(request.id, &params) {
@@ -1407,24 +1409,13 @@ impl App {
                 "agent prompt must not be empty",
             ));
         }
-        let resolved = if let Some(expected) = params
-            .expected_occupant
-            .as_ref()
-            .filter(|expected| !expected.terminal_id.trim().is_empty())
-        {
-            let Some(resolved) = self.terminal_target_for_terminal_id(&expected.terminal_id) else {
-                return Err(encode_error(
-                    id,
-                    "agent_not_found",
-                    "originating pane is no longer running",
-                ));
-            };
-            resolved
-        } else {
-            match self.resolve_agent_target(&params.target) {
-                Ok(resolved) => resolved,
-                Err(err) => return Err(encode_error_body(id, self.agent_target_error_body(err))),
-            }
+        // Always resolve the destination strictly from `params.target`.
+        // `expected_occupant` is a read-only precondition verified against the
+        // already-resolved pane — never an alternate routing destination (e.g.
+        // a guest prompt must never redirect outside its granted terminal).
+        let resolved = match self.resolve_agent_target(&params.target) {
+            Ok(resolved) => resolved,
+            Err(err) => return Err(encode_error_body(id, self.agent_target_error_body(err))),
         };
         let Some(terminal_id) = self
             .state
@@ -1443,6 +1434,7 @@ impl App {
                 terminal_id: terminal_id.to_string(),
                 agent: terminal.effective_agent_label().map(str::to_string),
                 session: crate::app::creation::terminal_agent_session_info(terminal),
+                agent_incarnation: terminal.agent_incarnation_token(),
             };
             if let Err(mismatch) = expected.verify_live(&actual, terminal.is_agent_terminal()) {
                 let message = match mismatch {
@@ -12749,5 +12741,70 @@ mod tests {
             PromptWaitResult::Error { code, .. } => assert_eq!(code, "timeout"),
             PromptWaitResult::Completion { .. } => panic!("expected error result"),
         }
+    }
+
+    #[test]
+    fn expected_occupant_never_redirects_prompt_to_different_terminal() {
+        let mut app = app_with_agent();
+        app.state
+            .workspaces
+            .push(crate::workspace::Workspace::test_new("other-ws"));
+        app.state.ensure_test_terminals();
+        let pane_a = app.state.workspaces[0].tabs[0].root_pane;
+        let pane_b = app.state.workspaces[1].tabs[0].root_pane;
+        let pane_a_pub = app.public_pane_id(0, pane_a).unwrap();
+        let t_a = app.state.workspaces[0].terminal_id(pane_a).unwrap().clone();
+        let t_b = app.state.workspaces[1].terminal_id(pane_b).unwrap().clone();
+        assert_ne!(t_a, t_b);
+
+        for (tid, name, sess) in [(&t_a, "granted", "sess-a"), (&t_b, "secret", "sess-b")] {
+            let term = app.state.terminals.get_mut(tid).unwrap();
+            term.agent_name = Some(name.into());
+            term.set_detected_state(
+                Some(crate::detect::Agent::Claude),
+                crate::detect::AgentState::Idle,
+            );
+            term.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                source: "herdr".into(),
+                agent: "claude".into(),
+                session_ref: crate::agent_resume::AgentSessionRef::id(sess).unwrap(),
+            });
+        }
+
+        // Caller targets `pane_a` (`t_a`), but passes `expected_occupant`
+        // pointing at `t_b` (a DIFFERENT live running agent terminal).
+        // `validate_agent_prompt` MUST resolve strictly from `params.target`
+        // (`t_a`) and reject the mismatched pin — NEVER redirect to `t_b`!
+        let params = crate::api::schema::AgentPromptParams {
+            target: pane_a_pub,
+            text: "attempt redirect".into(),
+            wait: None,
+            input_source: None,
+            guest_prompt: None,
+            expected_occupant: Some(crate::api::schema::OccupantIdentity {
+                terminal_id: t_b.to_string(),
+                agent: Some("claude".into()),
+                session: Some(crate::api::schema::AgentSessionInfo {
+                    source: "herdr".into(),
+                    agent: "claude".into(),
+                    kind: crate::agent_resume::AgentSessionRefKind::Id,
+                    value: "sess-b".into(),
+                }),
+                agent_incarnation: None,
+            }),
+        };
+        let err_json = match app.validate_agent_prompt("redirect-1".into(), &params) {
+            Ok(_) => panic!("mismatched expected_occupant must be rejected"),
+            Err(err) => err,
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&err_json).unwrap();
+        assert_eq!(parsed["error"]["code"], "agent_not_found", "{parsed}");
+        assert!(
+            parsed["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("different terminal"),
+            "must reject terminal mismatch against resolved target, got: {parsed}"
+        );
     }
 }

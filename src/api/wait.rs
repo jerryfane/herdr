@@ -1229,6 +1229,7 @@ mod tests {
             state_labels: HashMap::new(),
             tokens: HashMap::new(),
             agent_session: None,
+            agent_incarnation: None,
             last_completed_turn: None,
             turn: Some(1),
             turn_epoch: Some(9),

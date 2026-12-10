@@ -1036,6 +1036,11 @@ fn serve_request(
             )
         }
         Method::AgentPrompt(mut params) => {
+            // Guests never supply `expected_occupant` pins; reject explicitly
+            // so a guest cannot attempt to probe or redirect outside its grant.
+            if params.expected_occupant.is_some() {
+                return forbidden(stream);
+            }
             if params.text.len() > PROMPT_MAX_BYTES {
                 return write_text_line_allow_disconnect(
                     stream,
@@ -1241,7 +1246,14 @@ fn serve_request(
             let response = match crate::api::reverse::forward_relay(&relayed) {
                 Some(response) => {
                     let local = agent.name.as_deref().unwrap_or_default();
-                    mirror_relayed(&guest.dir, &response, &agent.pane_id, local, None);
+                    mirror_relayed(
+                        &guest.dir,
+                        &response,
+                        &agent.pane_id,
+                        local,
+                        Some(live_occupant_from_agent(&agent)),
+                        None,
+                    );
                     localize_sent(&response, local)
                 }
                 None => {
@@ -1515,13 +1527,73 @@ pub(super) fn relay_gram(
     request: &Request,
     api_tx: &ApiRequestSender,
 ) -> Option<std::io::Result<()>> {
-    let sent_from = before_relayed_gram(request, api_tx);
-    let response = crate::api::reverse::forward_local(request)?;
+    // Fast path: when this daemon keeps its own Gram, do not probe or clone.
+    crate::api::gram_relay::policy().remote_socket()?;
+    let (forwarded, sent_from) = prepare_relayed_gram_request(request, api_tx);
+    let response = crate::api::reverse::forward_local(&forwarded)?;
     let written = write_text_line_allow_disconnect(stream, &response);
     // The coordinator keeps the Gram; the guests of the sending agent on this
     // machine get their own copy.
-    after_relayed_gram(request, &response, api_tx, sent_from);
+    after_relayed_gram(&forwarded, &response, api_tx, sent_from);
     Some(written)
+}
+
+fn live_occupant_from_agent(agent: &AgentInfo) -> crate::api::schema::OccupantIdentity {
+    crate::api::schema::OccupantIdentity {
+        terminal_id: agent.terminal_id.clone(),
+        agent: agent.agent.clone(),
+        session: agent.agent_session.clone(),
+        agent_incarnation: agent.agent_incarnation.clone(),
+    }
+}
+
+/// Probe the live local agent for `pane` and stamp `caller_occupant` onto a
+/// relayed Gram request, overwriting any client-supplied value so the
+/// coordinator verifies against the peer's current live occupant rather than
+/// its cached federation roster. Also captures `RelaySender` for guest mirroring
+/// on `gram.send`.
+fn prepare_relayed_gram_request(
+    request: &Request,
+    api_tx: &ApiRequestSender,
+) -> (Request, Option<RelaySender>) {
+    let mut forwarded = request.clone();
+    let probe_live = |pane: Option<&str>| -> Option<AgentInfo> {
+        let pane = pane?.trim();
+        if pane.is_empty() || pane.contains('/') {
+            return None;
+        }
+        probe_target(api_tx, None, Some(pane)).ok()?.agent
+    };
+    let mut sent_from = None;
+    match &mut forwarded.method {
+        Method::GramSend(params) => {
+            let live = probe_live(params.caller_pane_id.as_deref());
+            params.caller_occupant = live.as_ref().map(live_occupant_from_agent);
+            if crate::guest::store::guest_dir()
+                .join("guests.json")
+                .exists()
+            {
+                sent_from = live.map(|agent| RelaySender {
+                    terminal_id: agent.terminal_id,
+                    session: agent.agent_session,
+                });
+            }
+        }
+        Method::GramList(params) => {
+            let live = probe_live(params.caller_pane_id.as_deref());
+            params.caller_occupant = live.as_ref().map(live_occupant_from_agent);
+        }
+        Method::GramGetFileChunk(params) => {
+            let live = probe_live(params.caller_pane_id.as_deref());
+            params.caller_occupant = live.as_ref().map(live_occupant_from_agent);
+        }
+        Method::GramDelete(params) => {
+            let live = probe_live(params.caller_pane_id.as_deref());
+            params.caller_occupant = live.as_ref().map(live_occupant_from_agent);
+        }
+        _ => {}
+    }
+    (forwarded, sent_from)
 }
 
 /// On a Gram-relay remote, after the coordinator accepted a local agent's
@@ -1592,8 +1664,11 @@ fn after_relayed_gram(
         terminal_id: agent.terminal_id,
         agent: agent.agent,
         session,
+        agent_incarnation: agent.agent_incarnation,
     };
-    if let Some(item) = mirror_relayed(&dir, response, pane, &local, Some(sender)) {
+    let caller_occupant = Some(sender.clone());
+    if let Some(item) = mirror_relayed(&dir, response, pane, &local, caller_occupant, Some(sender))
+    {
         let cfg = crate::config::Config::load().config.push;
         // The guest's copy names the agent as this machine does: no machine label.
         crate::push::dispatch_guests(cfg, vec![crate::app::gram_push_notification(&item, None)]);
@@ -1605,28 +1680,6 @@ fn after_relayed_gram(
 pub(super) struct RelaySender {
     terminal_id: String,
     session: Option<crate::api::schema::AgentSessionInfo>,
-}
-
-/// Witness the sending pane's terminal and session before a `gram.send` is
-/// relayed to the coordinator, when guests are kept here; see
-/// [`after_relayed_gram`].
-fn before_relayed_gram(request: &Request, api_tx: &ApiRequestSender) -> Option<RelaySender> {
-    let Method::GramSend(params) = &request.method else {
-        return None;
-    };
-    let pane = params.caller_pane_id.as_deref()?;
-    if crate::api::gram_relay::policy().remote_socket().is_none()
-        || !crate::guest::store::guest_dir()
-            .join("guests.json")
-            .exists()
-    {
-        return None;
-    }
-    let agent = probe_target(api_tx, None, Some(pane)).ok()?.agent?;
-    Some(RelaySender {
-        terminal_id: agent.terminal_id,
-        session: agent.agent_session,
-    })
 }
 
 /// Most pages of the agent's coordinator Gram one check reads.
@@ -1709,6 +1762,7 @@ fn reconcile_copies(guest: &GuestPrincipal, api_tx: &ApiRequestSender) {
     let GrantState::Live(agent) = grant_state(guest, api_tx) else {
         return;
     };
+    let caller_occupant = Some(live_occupant_from_agent(&agent));
     let mut present: HashMap<String, crate::api::schema::GramMessageInfo> = HashMap::new();
     let mut before_id = None;
     for _ in 0..RECONCILE_MAX_PAGES {
@@ -1718,6 +1772,7 @@ fn reconcile_copies(guest: &GuestPrincipal, api_tx: &ApiRequestSender) {
                 caller_pane_id: Some(agent.pane_id.clone()),
                 limit: Some(RECONCILE_PAGE),
                 before_id: before_id.take(),
+                caller_occupant: caller_occupant.clone(),
                 ..Default::default()
             }),
         };
@@ -1740,7 +1795,7 @@ fn reconcile_copies(guest: &GuestPrincipal, api_tx: &ApiRequestSender) {
                 .map(|message| (message.id.clone(), message)),
         );
         if !has_more {
-            apply_reconcile(guest, &agent.pane_id, &present, &missing);
+            apply_reconcile(guest, &agent.pane_id, &caller_occupant, &present, &missing);
             return;
         }
         if before_id.is_none() {
@@ -1754,6 +1809,7 @@ fn reconcile_copies(guest: &GuestPrincipal, api_tx: &ApiRequestSender) {
 fn apply_reconcile(
     guest: &GuestPrincipal,
     pane: &str,
+    caller_occupant: &Option<crate::api::schema::OccupantIdentity>,
     present: &HashMap<String, crate::api::schema::GramMessageInfo>,
     missing: &[&GramItem],
 ) {
@@ -1809,7 +1865,7 @@ fn apply_reconcile(
             item.expired_file = item.file.take().or(item.expired_file);
         }
         let bytes = match &item.file {
-            Some(file) => match pull_relayed_file(&item.id, file.size, pane) {
+            Some(file) => match pull_relayed_file(&item.id, file.size, pane, caller_occupant) {
                 Some(bytes) => Some(bytes),
                 None => continue,
             },
@@ -1859,6 +1915,7 @@ fn mirror_relayed(
     response: &str,
     pane: &str,
     local: &str,
+    caller_occupant: Option<crate::api::schema::OccupantIdentity>,
     sender: Option<crate::persist::gram::GramSender>,
 ) -> Option<GramItem> {
     let Ok(SuccessResponse {
@@ -1942,7 +1999,12 @@ fn mirror_relayed(
         return None;
     }
     let bytes = match &item.file {
-        Some(file) => Some(pull_relayed_file(&item.id, file.size, pane)?),
+        Some(file) => Some(pull_relayed_file(
+            &item.id,
+            file.size,
+            pane,
+            &caller_occupant,
+        )?),
         None => None,
     };
     match crate::guest::mirror::add(dir, item.clone(), bytes.as_deref()) {
@@ -1956,7 +2018,12 @@ fn mirror_relayed(
 
 /// A relayed Gram's file bytes, fetched chunk by chunk from the coordinator
 /// as the agent in `pane`, which can see it.
-fn pull_relayed_file(message_id: &str, size: u64, pane: &str) -> Option<Vec<u8>> {
+fn pull_relayed_file(
+    message_id: &str,
+    size: u64,
+    pane: &str,
+    caller_occupant: &Option<crate::api::schema::OccupantIdentity>,
+) -> Option<Vec<u8>> {
     use base64::Engine as _;
     let mut bytes = Vec::new();
     while (bytes.len() as u64) < size {
@@ -1966,6 +2033,7 @@ fn pull_relayed_file(message_id: &str, size: u64, pane: &str) -> Option<Vec<u8>>
                 id: message_id.to_string(),
                 offset: bytes.len() as u64,
                 caller_pane_id: Some(pane.to_string()),
+                caller_occupant: caller_occupant.clone(),
             }),
         };
         let response = crate::api::reverse::forward_relay(&request)?;
@@ -3239,6 +3307,60 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn guest_prompt_with_expected_occupant_or_prompt_pinned_cannot_write_outside_grant() {
+        let harness = start("guest-pin-escape");
+        let guest = harness.admit();
+        let other_agent = probe_target(&harness.api_tx, None, Some(&harness.pane_ids[1]))
+            .expect("probe other running agent")
+            .agent
+            .expect("other agent info");
+
+        // 1. A guest passing `expected_occupant` pointing at another running
+        //    terminal (even with its exact live terminal_id/agent/session) on
+        //    `agent.prompt` is rejected with `guest_forbidden` and writes ZERO
+        //    bytes to either terminal.
+        let escaped = harness.call(
+            &guest,
+            json!({
+                "id": "p-escape",
+                "method": "agent.prompt",
+                "params": {
+                    "target": "llm-opt",
+                    "text": "escape attempt",
+                    "expected_occupant": {
+                        "terminal_id": other_agent.terminal_id,
+                        "agent": other_agent.agent,
+                        "session": other_agent.agent_session,
+                    }
+                }
+            }),
+        );
+        assert_eq!(code(&escaped), "guest_forbidden", "{escaped:?}");
+        assert!(harness.pty_text(0, Duration::from_millis(150)).is_empty());
+        assert!(harness.pty_text(1, Duration::from_millis(150)).is_empty());
+
+        // 2. `agent.prompt_pinned` is never exposed to guests.
+        let pinned = harness.call(
+            &guest,
+            json!({
+                "id": "p-pinned",
+                "method": "agent.prompt_pinned",
+                "params": {
+                    "target": "llm-opt",
+                    "text": "pinned attempt",
+                    "expected_occupant": {
+                        "terminal_id": guest.grant.terminal_id,
+                        "agent": "claude"
+                    }
+                }
+            }),
+        );
+        assert_eq!(code(&pinned), "guest_forbidden", "{pinned:?}");
+        assert!(harness.pty_text(0, Duration::from_millis(150)).is_empty());
+        assert!(harness.pty_text(1, Duration::from_millis(150)).is_empty());
+    }
+
+    #[test]
     fn a_guests_prompt_is_never_the_owners_even_when_it_claims_the_app() {
         let harness = start("guest-origin");
         let guest = harness.admit();
@@ -4305,6 +4427,7 @@ pub(super) mod tests {
             version: "v".into(),
             protocol: 1,
             capabilities: None,
+            boot_id: None,
         })
         .unwrap();
         assert_eq!(pong["capabilities"]["transcript_origin_updates"], true);

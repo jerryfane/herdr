@@ -618,6 +618,7 @@ mod tests {
             caller_pane_id: None,
             from: None,
             file: None,
+            caller_occupant: None,
         });
         let send_raw = serde_json::json!({
             "id": "2",

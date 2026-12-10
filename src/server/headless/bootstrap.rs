@@ -91,6 +91,7 @@ pub fn run_server() -> io::Result<()> {
             api_tx.clone(),
             Some(_api_server.federation_manager()),
             _api_server.running(),
+            server_stop.flag().clone(),
         );
         app.set_direct_input_registry(_api_server.direct_input_registry());
         seed_startup_workspace_if_empty(&mut app);
@@ -236,6 +237,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             api_tx.clone(),
             Some(api_server.federation_manager()),
             api_server.running(),
+            server_stop.flag().clone(),
         );
         app.set_direct_input_registry(api_server.direct_input_registry());
         let mut server = HeadlessServer::new(

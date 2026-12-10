@@ -2172,7 +2172,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Optional occupant pin enforced atomically at delivery time against\nthe target pane's live terminal id, agent kind, and harness session.\nRejects mismatches before writing to the PTY. Enforced when\n`capabilities.agent_prompt_expected_occupant` is true."
+              "description": "Optional occupant pin enforced atomically at delivery time against\nthe target pane's live terminal id, agent kind, and harness session\n(or incarnation). Rejects mismatches before writing to the PTY.\nPrefer `agent.prompt_pinned` across peers so older daemons reject\nthe unknown method instead of ignoring the field."
             },
             "input_source": {
               "anyOf": [
@@ -2205,6 +2205,47 @@
           "required": [
             "target",
             "text"
+          ],
+          "type": "object"
+        },
+        "AgentPromptPinnedParams": {
+          "description": "`agent.prompt_pinned` — deliver a prompt to an agent ONLY while its live\noccupant still matches `expected_occupant`. Unlike `agent.prompt` with an\noptional field, older daemons that do not implement occupant pinning\nexplicitly reject this method at the RPC router instead of silently\nignoring an unknown field.",
+          "properties": {
+            "expected_occupant": {
+              "$ref": "#/schemas/request/$defs/OccupantIdentity",
+              "description": "Mandatory occupant pin verified against the resolved target pane before\nwriting to the PTY."
+            },
+            "input_source": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/InputSource"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "target": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "wait": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/AgentPromptWaitOptions"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "target",
+            "text",
+            "expected_occupant"
           ],
           "type": "object"
         },
@@ -3512,6 +3553,17 @@
         "GramDeleteParams": {
           "description": "`gram.delete` — remove a message from the store for good.\n\nDeletion is deliberately destructive: the record (and any attached file bytes)\nare gone, which is what makes gram safe for a short-lived secret like a\ntemporary API key — send it, use it, delete it. Authority follows the caller:\nthe owner's app sends no `caller_pane_id` and may delete any message; an agent\nsupplies its `caller_pane_id` and may delete only a message it is involved in\n(one it sent, one addressed to it, or one it grabbed), else the call is\nrejected. A `caller_pane_id` that names no live pane is an error, not a\nfall-through to owner authority.",
           "properties": {
+            "caller_occupant": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/OccupantIdentity"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Restricted Gram relay only: live occupant identity captured by the\nsource peer daemon at request time. Ignored on local calls."
+            },
             "caller_pane_id": {
               "type": [
                 "string",
@@ -3557,6 +3609,17 @@
         "GramGetFileChunkParams": {
           "description": "Bounded file read. A response contains at most 512 KiB of decoded bytes.\n`offset == size` returns an empty chunk; a deleted file returns `not_found`.",
           "properties": {
+            "caller_occupant": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/OccupantIdentity"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Restricted Gram relay only: live occupant identity captured by the\nsource peer daemon at request time. Ignored on local calls."
+            },
             "caller_pane_id": {
               "type": [
                 "string",
@@ -3640,6 +3703,17 @@
                 "null"
               ]
             },
+            "caller_occupant": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/OccupantIdentity"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Restricted Gram relay only: live occupant identity captured by the\nsource peer daemon at request time. Ignored on local calls."
+            },
             "caller_pane_id": {
               "type": [
                 "string",
@@ -3708,7 +3782,7 @@
               "description": "An optional file to attach, previously uploaded in chunks via\n`gram.upload_chunk` under `file.upload_id`."
             },
             "notify": {
-              "description": "Whether to notify the target agent. Defaults to `true` for owner posts\nwith `reply_to` or direct `to` (pass `false` to opt out); ignored for\nguests and shared-queue posts.",
+              "description": "Whether to notify the target agent. Defaults to `true` for owner\nreplies (`reply_to` set) and `false` for direct posts without `reply_to`\n(pass `true` to opt in on direct posts, `false` to opt out on replies);\nignored for guests and shared-queue posts.",
               "type": [
                 "boolean",
                 "null"
@@ -3903,6 +3977,17 @@
         "GramSendParams": {
           "description": "`gram.send` — an agent sends the owner a push-notified message.\n\nThe sender identity is `from` when provided; otherwise it is resolved\nserver-side from `caller_pane_id` (the agent's `HERDR_PANE_ID`) to the agent's\nname (else the pane's public id). The agent name is the durable identity — it\nsurvives a restart or live-handoff — but it is a name: it can be renamed,\ncleared, or reused, so attribution and the \"sent by me\" view follow the\nidentity as it stands, not a fixed token. An explicit `from` overrides\nattribution entirely. `text` is capped server-side (~8 KiB); send large\ncontent as a file, not a message.\n\nTrust model: `caller_pane_id` is caller-supplied attribution on the local\nAPI, not per-process authentication (matching the existing flat local trust\nmodel where `from` is caller-supplied). Any local process with access to the\nlocal API socket can pass a granted agent's `caller_pane_id` (and `from`) to\nstamp the Gram's `sender` binding and make it guest-visible. On the\ncoordinator side, relayed (`gram.relay`) sends cannot stamp `sender` because\nthe relay path records `sender: None` on the coordinator's `GramItem`; on\nthe sending daemon, however, a local caller-supplied `caller_pane_id` can\nstill cause the sending daemon to record a local guest-visible mirror bound\nto that local pane.",
           "properties": {
+            "caller_occupant": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/OccupantIdentity"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Restricted Gram relay only: live occupant identity captured by the\nsource peer daemon at request time. Ignored on local calls; overwritten\nby the source peer before relaying so the coordinator never relies on a\nstale cached federation roster."
+            },
             "caller_pane_id": {
               "type": [
                 "string",
@@ -4518,9 +4603,16 @@
           "type": "object"
         },
         "OccupantIdentity": {
-          "description": "Runtime identity of the agent occupying a pane: its terminal's public id,\nthe agent kind running there at the time (for example `claude`), and the\nharness session observed then.\n\nShared across Gram persistence (`GramSender` / `recipient_identity`),\nreply/visibility checks, and `agent.prompt`'s `expected_occupant` delivery\npin so renaming an agent preserves identity while replacing the terminal,\nagent harness, or harness session fails closed everywhere.",
+          "description": "Runtime identity of the agent occupying a pane: its terminal's public id,\nthe agent kind running there at the time (for example `claude`), the\nharness session observed then, and a per-pane runtime incarnation token\n(`<boot_id>:<epoch>`) for state-only harnesses without native session ids.\n\nShared across Gram persistence (`GramSender` / `recipient_identity`),\nreply/visibility checks, and `agent.prompt_pinned` / `agent.prompt`'s\n`expected_occupant` delivery pin so renaming an agent preserves identity\nwhile replacing the terminal, agent harness, harness session, or state-only\nincarnation fails closed everywhere.",
           "properties": {
             "agent": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "agent_incarnation": {
+              "description": "Verifiable runtime occupant incarnation token (`<boot_id>:<epoch>`),\nbumped whenever an agent process starts, changes, or exits in the\nterminal. Enforced when `session` is absent so same-harness replacements\nof state-only agents (e.g. Gemini CLI) cannot match an earlier pin.",
               "type": [
                 "string",
                 "null"
@@ -8937,6 +9029,22 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/AgentPromptParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.prompt_pinned",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentPromptPinnedParams"
             }
           },
           "required": [
@@ -13464,6 +13572,13 @@
               "type": "boolean"
             },
             "agent": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "agent_incarnation": {
+              "description": "Runtime-scoped occupant incarnation token (`<boot_id>:<epoch>`) for the\nlive agent in this pane, distinguishing consecutive same-harness\ninstances that report no native `agent_session`.",
               "type": [
                 "string",
                 "null"
@@ -18939,6 +19054,13 @@
           "oneOf": [
             {
               "properties": {
+                "boot_id": {
+                  "description": "Unique per-process daemon boot id (`crate::api::server_boot_id()`),\nanswered directly on the connection thread without waiting on the\napp loop.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "capabilities": {
                   "anyOf": [
                     {

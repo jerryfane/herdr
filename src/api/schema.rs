@@ -177,6 +177,7 @@ operations::define_operations! {
     AgentFocus(AgentTarget) => "agent.focus", true, false;
     AgentStart(AgentStartParams) => "agent.start", true, false;
     AgentPrompt(AgentPromptParams) => "agent.prompt", true, false;
+    AgentPromptPinned(AgentPromptPinnedParams) => "agent.prompt_pinned", true, false;
     AgentWait(AgentWaitParams) => "agent.wait", false, false;
     AgentAnswer(AgentAnswerParams) => "agent.answer", true, false;
     AgentAnswerForm(AgentAnswerFormParams) => "agent.answer_form", true, false;
@@ -348,6 +349,7 @@ impl Method {
     pub(crate) fn set_input_source(&mut self, source: Option<InputSource>) {
         match self {
             Self::AgentPrompt(params) => params.input_source = source,
+            Self::AgentPromptPinned(params) => params.input_source = source,
             Self::AgentSendKeys(params) => params.input_source = source,
             Self::PaneSendText(params) => params.input_source = source,
             Self::PaneSendBracketedText(params) => params.input_source = source,

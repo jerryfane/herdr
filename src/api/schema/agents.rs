@@ -491,11 +491,43 @@ cli_params! {
         #[schemars(skip)]
         pub(crate) guest_prompt: Option<super::GuestPromptContext> => Field::new(None::<super::GuestPromptContext>),
         /// Optional occupant pin enforced atomically at delivery time against
-        /// the target pane's live terminal id, agent kind, and harness session.
-        /// Rejects mismatches before writing to the PTY. Enforced when
-        /// `capabilities.agent_prompt_expected_occupant` is true.
+        /// the target pane's live terminal id, agent kind, and harness session
+        /// (or incarnation). Rejects mismatches before writing to the PTY.
+        /// Prefer `agent.prompt_pinned` across peers so older daemons reject
+        /// the unknown method instead of ignoring the field.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub expected_occupant: Option<super::OccupantIdentity> => Field::new(None::<super::OccupantIdentity>),
+    }
+}
+
+/// `agent.prompt_pinned` — deliver a prompt to an agent ONLY while its live
+/// occupant still matches `expected_occupant`. Unlike `agent.prompt` with an
+/// optional field, older daemons that do not implement occupant pinning
+/// explicitly reject this method at the RPC router instead of silently
+/// ignoring an unknown field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentPromptPinnedParams {
+    pub target: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<AgentPromptWaitOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_source: Option<super::InputSource>,
+    /// Mandatory occupant pin verified against the resolved target pane before
+    /// writing to the PTY.
+    pub expected_occupant: super::OccupantIdentity,
+}
+
+impl From<AgentPromptPinnedParams> for AgentPromptParams {
+    fn from(params: AgentPromptPinnedParams) -> Self {
+        Self {
+            target: params.target,
+            text: params.text,
+            wait: params.wait,
+            input_source: params.input_source,
+            guest_prompt: None,
+            expected_occupant: Some(params.expected_occupant),
+        }
     }
 }
 
@@ -603,6 +635,11 @@ pub struct AgentInfo {
     pub tokens: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_session: Option<AgentSessionInfo>,
+    /// Runtime-scoped occupant incarnation token (`<boot_id>:<epoch>`) for the
+    /// live agent in this pane, distinguishing consecutive same-harness
+    /// instances that report no native `agent_session`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_incarnation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_completed_turn: Option<super::panes::LastCompletedTurn>,
     /// Advisory hint only; use `pane.turns` replay as the completeness authority.

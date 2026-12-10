@@ -480,6 +480,9 @@ impl PeerRoute {
                 self.state
                     .agent_transcript_review
                     .store(false, Ordering::Release);
+                self.state
+                    .agent_prompt_expected_occupant
+                    .store(false, Ordering::Release);
             }
             *current = Some(remote_boot_id.to_owned());
             restarted

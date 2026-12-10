@@ -155,6 +155,7 @@ pub(crate) struct ProductionGramNotifyRunner {
     api_tx: ApiRequestSender,
     federation_manager: Option<Arc<FederationPeerManager>>,
     running: Arc<AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl ProductionGramNotifyRunner {
@@ -162,18 +163,24 @@ impl ProductionGramNotifyRunner {
         api_tx: ApiRequestSender,
         federation_manager: Option<Arc<FederationPeerManager>>,
         running: Arc<AtomicBool>,
+        shutting_down: Arc<AtomicBool>,
     ) -> Self {
         Self {
             api_tx,
             federation_manager,
             running,
+            shutting_down,
         }
+    }
+
+    fn is_active(&self) -> bool {
+        self.running.load(Ordering::Acquire) && !self.shutting_down.load(Ordering::Acquire)
     }
 }
 
 impl GramNotifyRunner for ProductionGramNotifyRunner {
     fn is_running(&self) -> bool {
-        self.running.load(Ordering::Acquire)
+        self.is_active()
     }
 
     fn submit(&self, job: GramNotifyJob) {
@@ -182,6 +189,7 @@ impl GramNotifyRunner for ProductionGramNotifyRunner {
             self.api_tx.clone(),
             self.federation_manager.clone(),
             Arc::clone(&self.running),
+            Arc::clone(&self.shutting_down),
         );
     }
 }
@@ -498,20 +506,42 @@ pub(crate) fn map_agent_prompt_response(
 }
 
 /// Try delivering via Gitmoot inbox for a local role. Returns `Some(status)`
-/// when delivery succeeded or outcome was ambiguous (must NOT fall back to PTY
-/// prompt), or `None` when no role matched or `gitmoot` definitely did not run.
+/// when delivery succeeded, outcome was ambiguous, or shutdown began before
+/// send (must NOT fall back to PTY prompt), or `None` when no role matched or
+/// `gitmoot` definitely did not run.
 fn try_gitmoot_delivery(
     job: &GramNotifyJob,
     gitmoot: &dyn GitmootClient,
     local_agent_name: Option<&str>,
     local_pane_id: Option<&str>,
+    is_shutting_down: &dyn Fn() -> bool,
 ) -> Option<StoredNotificationStatus> {
     if !job.allow_gitmoot || (local_agent_name.is_none() && local_pane_id.is_none()) {
         return None;
     }
+    if is_shutting_down() {
+        return Some(settled_status(
+            StoredNotificationState::Failed,
+            Some(job.target.display_target.clone()),
+            None,
+            Some("server shutting down before notification dispatch".to_string()),
+            super::unix_millis_now(),
+        ));
+    }
     let role = gitmoot.lookup_role(local_agent_name, local_pane_id)?;
     if role == "owner" {
         return None;
+    }
+    // Re-check shutdown right at the actual Gitmoot send boundary AFTER role
+    // lookup (which can block for seconds) so shutdown never spawns `gitmoot`.
+    if is_shutting_down() {
+        return Some(settled_status(
+            StoredNotificationState::Failed,
+            Some(role),
+            Some("gitmoot"),
+            Some("server shutting down before gitmoot send; notification not sent".to_string()),
+            super::unix_millis_now(),
+        ));
     }
     let gitmoot_text = format_gitmoot_notification_text(job);
     match gitmoot.send_message(&role, &gitmoot_text) {
@@ -552,12 +582,31 @@ fn try_gitmoot_delivery(
 /// Execute the full notification delivery pipeline (Gitmoot inbox first for
 /// registered local fleet roles on owner posts, falling back to `agent.prompt`
 /// only when Gitmoot is not matched or definitely did not execute).
+#[cfg(test)]
 pub(crate) fn execute_notification(
     job: &GramNotifyJob,
     gitmoot: &dyn GitmootClient,
     prompt: &dyn AgentPromptClient,
 ) -> StoredNotificationStatus {
+    execute_notification_with_shutdown(job, gitmoot, prompt, &|| false)
+}
+
+pub(crate) fn execute_notification_with_shutdown(
+    job: &GramNotifyJob,
+    gitmoot: &dyn GitmootClient,
+    prompt: &dyn AgentPromptClient,
+    is_shutting_down: &dyn Fn() -> bool,
+) -> StoredNotificationStatus {
     let now_ms = super::unix_millis_now();
+    if is_shutting_down() {
+        return settled_status(
+            StoredNotificationState::Failed,
+            Some(job.target.display_target.clone()),
+            None,
+            Some("server shutting down before notification dispatch".to_string()),
+            now_ms,
+        );
+    }
     match &job.target.route {
         NotifyRoute::Local {
             agent_name,
@@ -565,10 +614,23 @@ pub(crate) fn execute_notification(
             expected_occupant,
             missing_pane_detail,
         } => {
-            if let Some(status) =
-                try_gitmoot_delivery(job, gitmoot, agent_name.as_deref(), pane_id.as_deref())
-            {
+            if let Some(status) = try_gitmoot_delivery(
+                job,
+                gitmoot,
+                agent_name.as_deref(),
+                pane_id.as_deref(),
+                is_shutting_down,
+            ) {
                 return status;
+            }
+            if is_shutting_down() {
+                return settled_status(
+                    StoredNotificationState::Failed,
+                    Some(job.target.display_target.clone()),
+                    None,
+                    Some("server shutting down before prompt dispatch".to_string()),
+                    super::unix_millis_now(),
+                );
             }
             if let Some(target) = pane_id.as_deref() {
                 let prompt_text = format_prompt_notification_text(job);
@@ -596,6 +658,15 @@ pub(crate) fn execute_notification(
             remote_target,
             expected_occupant,
         } => {
+            if is_shutting_down() {
+                return settled_status(
+                    StoredNotificationState::Failed,
+                    Some(job.target.display_target.clone()),
+                    None,
+                    Some("server shutting down before prompt dispatch".to_string()),
+                    super::unix_millis_now(),
+                );
+            }
             let prompt_text = format_prompt_notification_text(job);
             let raw = prompt.prompt(
                 PromptDestination::Federated {
@@ -612,7 +683,9 @@ pub(crate) fn execute_notification(
             missing_pane_state,
             missing_pane_detail,
         } => {
-            if let Some(status) = try_gitmoot_delivery(job, gitmoot, Some(role.as_str()), None) {
+            if let Some(status) =
+                try_gitmoot_delivery(job, gitmoot, Some(role.as_str()), None, is_shutting_down)
+            {
                 return status;
             }
             let target = if *missing_pane_state == StoredNotificationState::NoTarget {
@@ -1159,8 +1232,9 @@ pub(crate) fn submit_production_notification(
     api_tx: ApiRequestSender,
     federation_manager: Option<Arc<FederationPeerManager>>,
     running: Arc<AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
 ) {
-    if !running.load(Ordering::Acquire) {
+    if !running.load(Ordering::Acquire) || shutting_down.load(Ordering::Acquire) {
         persist_failed_notification(
             &job,
             "server is shutting down; notification not sent".to_string(),
@@ -1170,7 +1244,9 @@ pub(crate) fn submit_production_notification(
     GRAM_NOTIFY_POOL.submit(NotifyWorkItem {
         job,
         work: Box::new(move |job| {
-            if !running.load(Ordering::Acquire) {
+            let check_shutdown =
+                || !running.load(Ordering::Acquire) || shutting_down.load(Ordering::Acquire);
+            if check_shutdown() {
                 return settled_status(
                     StoredNotificationState::Failed,
                     Some(job.target.display_target.clone()),
@@ -1180,8 +1256,8 @@ pub(crate) fn submit_production_notification(
                 );
             }
             let gitmoot = CliGitmootClient::default();
-            let prompt = HerdrPromptClient::new(api_tx, federation_manager, running);
-            execute_notification(job, &gitmoot, &prompt)
+            let prompt = HerdrPromptClient::new(api_tx, federation_manager, Arc::clone(&running));
+            execute_notification_with_shutdown(job, &gitmoot, &prompt, &check_shutdown)
         }),
     });
 }
@@ -1295,6 +1371,7 @@ mod tests {
             terminal_id: "t_1".into(),
             agent: Some("claude".into()),
             session: None,
+            agent_incarnation: Some("boot-1:1".into()),
         }
     }
 
@@ -1591,6 +1668,7 @@ mod tests {
             terminal_id: "studio/t_99".into(),
             agent: Some("claude".into()),
             session: None,
+            agent_incarnation: Some("boot-studio:1".into()),
         };
         remote.target = PendingNotifyTarget {
             display_target: "studio/enyo".into(),
@@ -1759,5 +1837,56 @@ mod tests {
             Some("msg-7")
         );
         assert_eq!(parse_gitmoot_message_id(b"not json"), None);
+    }
+
+    #[test]
+    fn shutdown_during_gitmoot_role_lookup_aborts_before_send_without_prompt_fallback() {
+        struct ShutdownDuringLookupGitmoot {
+            shutting_down: Arc<AtomicBool>,
+            send_calls: Mutex<Vec<(String, String)>>,
+        }
+        impl GitmootClient for ShutdownDuringLookupGitmoot {
+            fn lookup_role(
+                &self,
+                _local_agent_name: Option<&str>,
+                _local_pane_id: Option<&str>,
+            ) -> Option<String> {
+                // Simulate daemon shutdown starting while `gitmoot org chart`
+                // was running!
+                self.shutting_down.store(true, Ordering::Release);
+                Some("enyo".to_string())
+            }
+            fn send_message(
+                &self,
+                role: &str,
+                text: &str,
+            ) -> Result<Option<String>, GitmootSendError> {
+                self.send_calls
+                    .lock()
+                    .unwrap()
+                    .push((role.to_string(), text.to_string()));
+                Ok(Some("999".to_string()))
+            }
+        }
+
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let gitmoot = ShutdownDuringLookupGitmoot {
+            shutting_down: Arc::clone(&shutting_down),
+            send_calls: Mutex::new(Vec::new()),
+        };
+        let prompt = FakePrompt::returning(prompted_ok_json());
+        let job = sample_job();
+        let status = execute_notification_with_shutdown(&job, &gitmoot, &prompt, &|| {
+            shutting_down.load(Ordering::Acquire)
+        });
+        assert_eq!(status.status, StoredNotificationState::Failed);
+        assert!(
+            gitmoot.send_calls.lock().unwrap().is_empty(),
+            "must NEVER spawn gitmoot send once shutdown began during role lookup"
+        );
+        assert!(
+            prompt.calls().is_empty(),
+            "must NEVER fall back to agent.prompt when aborted for shutdown"
+        );
     }
 }

@@ -410,6 +410,12 @@ pub struct TerminalState {
     /// genuine-takeover site in `set_hook_authority_at`, never on an ordinary
     /// same-occupant hook update.
     pub occupant_generation: u64,
+    /// Monotonic per-boot incarnation counter for the agent occupying this
+    /// terminal, bumped whenever an agent process is acquired, replaced,
+    /// changes kind, exits, or is released. Combined with the daemon boot id
+    /// (`agent_incarnation_token`) to distinguish consecutive same-harness
+    /// instances (such as state-only Gemini CLI) that report no native session.
+    pub(crate) agent_incarnation: u64,
     turn_records: VecDeque<TurnRecord>,
     turn_abort_pending_at: Option<Instant>,
     /// Origin of the current (or next) turn; `None` while unknown. Cleared when
@@ -537,6 +543,7 @@ impl TerminalState {
             turn: 0,
             turn_epoch: fresh_turn_epoch_for(TurnCounterResetPath::ServerBoot),
             occupant_generation: 0,
+            agent_incarnation: 0,
             turn_records: VecDeque::with_capacity(TURN_RECORD_LIMIT),
             turn_abort_pending_at: None,
             turn_origin: None,
@@ -580,6 +587,7 @@ impl TerminalState {
             now,
         );
         if starts_acquisition {
+            self.agent_incarnation = self.agent_incarnation.wrapping_add(1);
             self.codex_prompt_ready = false;
             self.agent_process_acquisition_pending = true;
         }
@@ -1088,6 +1096,14 @@ impl TerminalState {
         if previous_detected_agent != agent {
             self.composer_write = None;
         }
+        if (process_exited
+            && !newer_custom_authority
+            && (previous_agent_label.is_some() || agent.is_some()))
+            || (!process_exited
+                && (replacement_process_detected || previous_detected_agent != agent))
+        {
+            self.agent_incarnation = self.agent_incarnation.wrapping_add(1);
+        }
         self.detected_agent = agent;
         if process_exited || agent != Some(Agent::Codex) || fallback_state == AgentState::Blocked {
             self.codex_prompt_ready = false;
@@ -1467,6 +1483,11 @@ impl TerminalState {
             self.suppress_current_full_lifecycle_hook_authority(
                 FullLifecycleHookSuppressionReason::HookClear,
             );
+        }
+        if foreground_takeover_allowed
+            || previous_agent_label.as_deref() != Some(agent_label.as_str())
+        {
+            self.agent_incarnation = self.agent_incarnation.wrapping_add(1);
         }
         if session_ref.is_some() || reanchor_sequence {
             if let Some(suppressed) = self.suppressed_full_lifecycle_hook_reports.remove(&source) {
@@ -2643,6 +2664,7 @@ impl TerminalState {
         self.fallback_visible_blocker = false;
         self.fallback_observed_at = None;
         if !process_owns_agent {
+            self.agent_incarnation = self.agent_incarnation.wrapping_add(1);
             self.detected_agent = None;
             self.release_agent_name_on_exit();
         }
@@ -2689,6 +2711,7 @@ impl TerminalState {
         let previous_state = self.state;
         let previous_presentation = self.effective_presentation_for_state_at(previous_state, now);
         let previous_session = self.current_session_identity_for_persistence();
+        self.agent_incarnation = self.agent_incarnation.wrapping_add(1);
         self.hook_authority = None;
         self.set_reported_resume(None);
         self.detected_agent = None;
@@ -3349,6 +3372,18 @@ impl TerminalState {
 
     pub fn is_agent_terminal(&self) -> bool {
         self.agent_name.is_some() || self.effective_agent_label().is_some()
+    }
+
+    /// Runtime-scoped incarnation token identifying the current agent occupant
+    /// in this terminal when no native harness session id is reported.
+    pub fn agent_incarnation_token(&self) -> Option<String> {
+        self.is_agent_terminal().then(|| {
+            format!(
+                "{}:{}",
+                crate::api::server_boot_id(),
+                self.agent_incarnation
+            )
+        })
     }
 
     /// No agent runs here, but the terminal still holds one's name or session:

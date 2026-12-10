@@ -937,10 +937,15 @@ impl App {
         api_tx: crate::api::ApiRequestSender,
         federation_manager: Option<Arc<crate::api::federation_manager::FederationPeerManager>>,
         running: Arc<std::sync::atomic::AtomicBool>,
+        shutting_down: Arc<std::sync::atomic::AtomicBool>,
     ) {
-        self.gram_notify_runner = Some(Arc::new(
-            api::gram_notify::ProductionGramNotifyRunner::new(api_tx, federation_manager, running),
-        ));
+        self.gram_notify_runner =
+            Some(Arc::new(api::gram_notify::ProductionGramNotifyRunner::new(
+                api_tx,
+                federation_manager,
+                running,
+                shutting_down,
+            )));
     }
 
     #[cfg(test)]

@@ -42,6 +42,12 @@ pub struct GramSendParams {
     /// `gram.upload_chunk` under `file.upload_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<GramFileUpload>,
+    /// Restricted Gram relay only: live occupant identity captured by the
+    /// source peer daemon at request time. Ignored on local calls; overwritten
+    /// by the source peer before relaying so the coordinator never relies on a
+    /// stale cached federation roster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_occupant: Option<super::OccupantIdentity>,
 }
 
 /// A staged file to attach to a `gram.send`/`gram.post`. Its bytes must already be
@@ -119,9 +125,10 @@ pub struct GramPostParams {
     /// Optional ID of an existing Gram message this post replies to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
-    /// Whether to notify the target agent. Defaults to `true` for owner posts
-    /// with `reply_to` or direct `to` (pass `false` to opt out); ignored for
-    /// guests and shared-queue posts.
+    /// Whether to notify the target agent. Defaults to `true` for owner
+    /// replies (`reply_to` set) and `false` for direct posts without `reply_to`
+    /// (pass `true` to opt in on direct posts, `false` to opt out on replies);
+    /// ignored for guests and shared-queue posts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify: Option<bool>,
     /// Internal only: the guest gate's sender label. Never read from the wire.
@@ -192,6 +199,10 @@ pub struct GramListParams {
     /// page 1 forever while the reader scrolled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_id: Option<String>,
+    /// Restricted Gram relay only: live occupant identity captured by the
+    /// source peer daemon at request time. Ignored on local calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_occupant: Option<super::OccupantIdentity>,
     /// Internal only: set by the owner-browser gate (`owner_gate`) so
     /// `gram.list` omits `reply_target` on relayed/remote rows that an owner
     /// browser is forbidden from replying to. Never read from the wire.
@@ -250,6 +261,10 @@ pub struct GramDeleteParams {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller_pane_id: Option<String>,
+    /// Restricted Gram relay only: live occupant identity captured by the
+    /// source peer daemon at request time. Ignored on local calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_occupant: Option<super::OccupantIdentity>,
 }
 
 /// `gram.upload_chunk` — append one chunk of a file being uploaded.
@@ -325,6 +340,10 @@ pub struct GramGetFileChunkParams {
     pub offset: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller_pane_id: Option<String>,
+    /// Restricted Gram relay only: live occupant identity captured by the
+    /// source peer daemon at request time. Ignored on local calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_occupant: Option<super::OccupantIdentity>,
 }
 
 /// Internal gateway envelope. The reverse SSH gateway overwrites `peer_alias`
