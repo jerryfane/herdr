@@ -1165,29 +1165,37 @@ impl Gitmoot {
     }
 }
 
-/// Trims `map` to `bound` entries by dropping the least recently used ones
-/// `used` allows (never `keep`); returns the dropped keys.
+/// Trims the entries `used` allows dropping (never `keep`) to `bound`, least
+/// recently used first; returns the dropped keys. Entries `used` keeps do not
+/// count against `bound`: a cache full of them still keeps the newest others.
 fn evict<T>(
     map: &mut HashMap<String, T>,
     bound: usize,
     keep: &str,
     used: impl Fn(&T) -> Option<Instant>,
 ) -> Vec<String> {
-    let mut dropped = Vec::new();
-    while map.len() > bound {
-        let Some(oldest) = map
-            .iter()
-            .filter(|(id, _)| id.as_str() != keep)
-            .filter_map(|(id, slot)| used(slot).map(|at| (at, id)))
-            .min()
-            .map(|(_, id)| id.clone())
-        else {
-            break;
-        };
-        map.remove(&oldest);
-        dropped.push(oldest);
+    let evictable = map.values().filter(|slot| used(slot).is_some()).count();
+    if evictable <= bound {
+        return Vec::new();
     }
-    dropped
+    let mut oldest: Vec<(Instant, String)> = map
+        .iter()
+        .filter(|(id, _)| id.as_str() != keep)
+        .filter_map(|(id, slot)| used(slot).map(|at| (at, id.clone())))
+        .collect();
+    let excess = (evictable - bound).min(oldest.len());
+    if excess == 0 {
+        return Vec::new();
+    }
+    oldest.select_nth_unstable(excess - 1);
+    oldest.truncate(excess);
+    oldest
+        .into_iter()
+        .map(|(_, id)| {
+            map.remove(&id);
+            id
+        })
+        .collect()
 }
 
 /// One line of `gitmoot run transcript --export jsonl`.
@@ -2571,6 +2579,45 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_review_stays_readable_past_a_cache_full_of_followed_running_reviews() {
+        let approved = show("succeeded", json!({"result": {"decision": "approved"}}));
+        let (runner, _) = fake(&[("new", approved)], "");
+        let gitmoot = gitmoot(runner, "followed-full");
+        let now = Instant::now();
+        let running = info("running", json!({}));
+        let mut candidates = vec![request_for("new")];
+        {
+            let mut runs = lock(&gitmoot.runs);
+            for n in 0..CACHED_RUNS {
+                let id = format!("run-{n:03}");
+                let mut slot = RunSlot::new(now);
+                slot.settle(Some(Answer::Run(running.clone())), now);
+                runs.slots.insert(id.clone(), slot);
+                candidates.push(request_for(&id));
+            }
+        }
+        let answer = || {
+            let (listed, _) = gitmoot.list(&candidates, |_, _| Pick::Show, true);
+            listed
+                .into_iter()
+                .find(|listed| listed.index == 0)
+                .map(|listed| listed.answer)
+        };
+        answer();
+        gitmoot.drain(false);
+        // Every later read finds gitmoot's answer about the new run: the
+        // followed running reviews do not crowd it out of the cache.
+        for _ in 0..3 {
+            match answer() {
+                Some(Answer::Run(info)) => {
+                    assert_eq!(info.status, TranscriptReviewStatus::Approved);
+                }
+                other => panic!("expected the approved answer, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn a_stale_queued_review_offers_no_conversation() {
         let now = Instant::now();
         let mut slot = RunSlot::new(now);
@@ -2626,8 +2673,7 @@ mod tests {
         }
         // Every finished run from earlier turns is consulted and left out;
         // the new one is listed, and kept until it has been asked about.
-        // (Room for it costs a finished run, which the next pass no longer
-        // knows as finished: it is listed after it until asked again.)
+        // (It takes none of the bound while it waits for its first ask.)
         let pick = |_: &Request, held: Held| {
             if held == Held::Finished {
                 Pick::Skip
@@ -2640,7 +2686,7 @@ mod tests {
         assert_eq!(listed.first().map(|listed| listed.index), Some(0));
         let runs = lock(&gitmoot.runs);
         assert!(runs.slots.get("new").is_some_and(|slot| slot.due(now)));
-        assert_eq!(runs.slots.len(), CACHED_RUNS);
+        assert_eq!(runs.slots.len(), CACHED_RUNS + 1);
     }
 
     #[test]

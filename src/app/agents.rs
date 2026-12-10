@@ -1616,15 +1616,7 @@ impl App {
         if !self.background_work.has_count(terminal_id) {
             return None;
         }
-        let agent = super::background_work::background_work_agent(terminal)?;
-        let current = self
-            .transcript_kind(
-                ws_idx,
-                pane_id,
-                terminal,
-                Some(crate::detect::agent_label(agent)),
-            )
-            .ok()?;
+        let current = self.background_work_session(ws_idx, pane_id, terminal)?;
         self.background_work.count_for(terminal_id, &current)
     }
 

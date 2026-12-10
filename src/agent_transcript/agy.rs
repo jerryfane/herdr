@@ -93,6 +93,21 @@ const AGY_DETAIL_KEYS: &[&str] = &[
 // Pane process -> conversation .db resolution
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
+thread_local! {
+    /// What [`resolve_db_path`] answers on this thread, standing in for the
+    /// conversation a live agy process has open; `None` resolves for real.
+    static RESOLVED_DB_FOR_TEST: std::cell::RefCell<Option<Option<PathBuf>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Makes [`resolve_db_path`] answer `resolved` on this thread (`None`:
+/// resolve for real again).
+#[cfg(test)]
+pub(crate) fn set_resolved_db_for_test(resolved: Option<Option<PathBuf>>) {
+    RESOLVED_DB_FOR_TEST.with(|slot| *slot.borrow_mut() = resolved);
+}
+
 /// Resolve the live Antigravity conversation `.db` path for a pane.
 ///
 /// Always inspects the pane's live foreground processes (and session processes
@@ -106,6 +121,10 @@ pub(crate) fn resolve_db_path(
     reported_session_id: Option<&str>,
     reported_session_path: Option<&Path>,
 ) -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(resolved) = RESOLVED_DB_FOR_TEST.with(|resolved| resolved.borrow().clone()) {
+        return resolved;
+    }
     let mut preferred_id = reported_session_id
         .map(str::trim)
         .filter(|id| !id.is_empty())
