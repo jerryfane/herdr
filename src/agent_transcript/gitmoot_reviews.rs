@@ -1499,7 +1499,7 @@ impl View<'_> {
                     let Some(assistant_calls) = cache.by_assistant.get(&assistant) else {
                         continue;
                     };
-                    let Some((_, maybe_args)) = assistant_calls
+                    let Some((_, cached_args)) = assistant_calls
                         .calls
                         .iter()
                         .find(|(call_id, _)| call_id == result_call_id)
@@ -1512,7 +1512,7 @@ impl View<'_> {
                     let single = result.runs.len() == 1;
                     let requested_ms = assistant_calls.requested_ms;
                     let parsed_args = if single {
-                        maybe_args.clone().unwrap_or_default()
+                        cached_args.clone()
                     } else {
                         RequestArgs::default()
                     };
@@ -1551,7 +1551,7 @@ impl View<'_> {
         })
     }
 
-    /// Extract immutable `(tool_call_id, Option<RequestArgs>)` pairs for every
+    /// Extract immutable `(tool_call_id, RequestArgs)` pairs for every
     /// `bash` call in `assistant` whose command contains `gitmoot review request`.
     fn extract_assistant_review_calls(
         &self,
@@ -1574,11 +1574,9 @@ impl View<'_> {
                 }
                 let call_id = part.id.as_deref()?;
                 let command = part.arguments.as_ref()?.get("command")?.as_str()?;
-                command.contains(REQUEST_COMMAND).then(|| {
-                    let parsed = RequestArgs::parse(command);
-                    let args = (parsed != RequestArgs::default()).then_some(parsed);
-                    (call_id.to_owned(), args)
-                })
+                command
+                    .contains(REQUEST_COMMAND)
+                    .then(|| (call_id.to_owned(), RequestArgs::parse(command)))
             })
             .collect();
         Ok(super::index::CachedAssistantReviewCalls {

@@ -5127,6 +5127,70 @@ fn session_index_detects_same_length_rewrite_between_scan_and_final_stat() {
 }
 
 #[test]
+fn session_index_post_scan_rewrite_followed_by_append_rebuilds_stale_prefix() {
+    use std::io::Write as _;
+
+    let mut session = Fixture::new("rewrite-mid-scan-then-append");
+    // Pad the user line so swapping `"role":"user",     ` -> `"role":"assistant",`
+    // keeps the exact same byte length and record IDs.
+    let line1_user = format!(
+        "{{\"type\":\"message\",\"id\":\"e1\",\"parentId\":null,\"message\":{{\"role\":\"user\",     \"content\":[{{\"type\":\"text\",\"text\":\"hello\"}}],\"timestamp\":{}}}}}\n",
+        session.ms(0)
+    );
+    let line1_asst = format!(
+        "{{\"type\":\"message\",\"id\":\"e1\",\"parentId\":null,\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"hello\"}}],\"timestamp\":{}}}}}\n",
+        session.ms(0)
+    );
+    assert_eq!(line1_user.len(), line1_asst.len());
+    std::fs::write(&session.path, &line1_user).unwrap();
+    session.last = Some("e1".to_owned());
+
+    // Warm SessionIndex: record 0 is indexed as Kind::User.
+    let mut index = SessionIndex::new(&session.path);
+    index.refresh().unwrap();
+    assert_eq!(index.records.len(), 1);
+    assert_eq!(index.record(0).kind, index::Kind::User);
+
+    // Append e2 so next refresh enters `scan()`, then inject an in-place
+    // same-length rewrite of e1 (User -> Assistant) between scan and post-scan stat.
+    session.assistant(vec![text("reply-2")], "stop");
+    let original = std::fs::read_to_string(&session.path).unwrap();
+    let rewritten = original.replacen(&line1_user, &line1_asst, 1);
+    assert_eq!(original.len(), rewritten.len());
+    assert_ne!(original, rewritten);
+
+    let path_for_hook = session.path.clone();
+    let rewritten_bytes = rewritten.into_bytes();
+    index
+        .refresh_with_after_scan_hook(|| {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&path_for_hook)
+                .unwrap();
+            f.write_all(&rewritten_bytes).unwrap();
+            f.sync_all().unwrap();
+            let future = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+            f.set_modified(future).unwrap();
+        })
+        .unwrap();
+
+    // Now a valid append arrives BEFORE the next refresh (growing the file past
+    // `last_meta_len` so `len == last_meta_len` is false).
+    session.assistant(vec![text("reply-3")], "stop");
+
+    // Next refresh MUST still force a full rebuild and observe e1 as Assistant,
+    // NOT tail e3 and pin a clean stamp over the stale User prefix!
+    index.refresh().unwrap();
+    assert_eq!(index.records.len(), 3);
+    assert_eq!(
+        index.record(0).kind,
+        index::Kind::Assistant,
+        "post-scan rewrite followed by an append must rebuild and observe rewritten prefix"
+    );
+}
+
+#[test]
 fn review_requests_cache_stores_parsed_args_not_raw_command_and_preserves_active_branch() {
     let mut session = Fixture::new("review-parsed-args-and-branch");
     let root = session.user("start");
@@ -5158,6 +5222,20 @@ fn review_requests_cache_stores_parsed_args_not_raw_command_and_preserves_active
         "timestamp": session.ms(20),
     }}));
     session.last = Some(active_tip);
+    session.assistant(
+        vec![call(
+            "call-review-multi",
+            "bash",
+            Some("Reviews"),
+            json!({"command": "gitmoot review request --repo acme/widget --pr 77 --head-sha deadbeef"}),
+        )],
+        "toolUse",
+    );
+    session.push(json!({"type": "message", "message": {
+        "role": "toolResult", "toolCallId": "call-review-multi", "toolName": "bash", "isError": false,
+        "content": [{"type": "text", "text": "run: run-multi-1 (queued)\nrun: run-multi-2 (queued)\n"}],
+        "timestamp": session.ms(30),
+    }}));
     session.assistant(vec![text("still on active branch")], "stop");
 
     let mut index = SessionIndex::new(&session.path);
@@ -5169,19 +5247,28 @@ fn review_requests_cache_stores_parsed_args_not_raw_command_and_preserves_active
         relays: Relays::None,
     };
     let reqs = view.review_requests().unwrap();
-    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs.len(), 3);
     assert_eq!(reqs[0].run_id, "run-active-77");
     assert_eq!(reqs[0].args.repo.as_deref(), Some("acme/widget"));
     assert_eq!(reqs[0].args.pull_request, Some(77));
     assert_eq!(reqs[0].args.head_sha.as_deref(), Some("deadbeef"));
+    // Multi-run results must not inherit command-line metadata.
+    assert_eq!(reqs[1].run_id, "run-multi-1");
+    assert_eq!(reqs[1].args, gitmoot_reviews::RequestArgs::default());
+    assert_eq!(reqs[2].run_id, "run-multi-2");
+    assert_eq!(reqs[2].args, gitmoot_reviews::RequestArgs::default());
 
-    // Verify by_assistant stores parsed Option<RequestArgs>, not the raw shell command.
+    // Verify by_assistant stores parsed RequestArgs directly, not the raw shell command.
     let cache = index.review_cache.borrow();
-    assert_eq!(cache.by_assistant.len(), 1);
-    let entry = cache.by_assistant.values().next().unwrap();
-    assert_eq!(entry.calls.len(), 1);
-    assert_eq!(entry.calls[0].0, "call-review-1");
-    let cached_args = entry.calls[0].1.as_ref().expect("parsed args cached");
+    assert_eq!(cache.by_assistant.len(), 2);
+    let single_entry = cache
+        .by_assistant
+        .values()
+        .find(|entry| entry.calls.iter().any(|(id, _)| id == "call-review-1"))
+        .unwrap();
+    assert_eq!(single_entry.calls.len(), 1);
+    assert_eq!(single_entry.calls[0].0, "call-review-1");
+    let cached_args = &single_entry.calls[0].1;
     assert_eq!(cached_args.repo.as_deref(), Some("acme/widget"));
     assert_eq!(cached_args.pull_request, Some(77));
     assert_eq!(cached_args.head_sha.as_deref(), Some("deadbeef"));

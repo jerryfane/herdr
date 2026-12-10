@@ -178,9 +178,10 @@ pub(super) struct CachedReviewResult {
 #[derive(Debug, Clone)]
 pub(super) struct CachedAssistantReviewCalls {
     pub(super) requested_ms: u64,
-    /// `(tool_call_id, parsed_args)` pairs in content order (`None` when the
-    /// command carried no statically parseable `--repo`/`--pr`/`--head-sha`).
-    pub(super) calls: Vec<(String, Option<super::gitmoot_reviews::RequestArgs>)>,
+    /// `(tool_call_id, parsed_args)` pairs in content order
+    /// (`RequestArgs::default()` when the command carried no statically
+    /// parseable `--repo`/`--pr`/`--head-sha`).
+    pub(super) calls: Vec<(String, super::gitmoot_reviews::RequestArgs)>,
 }
 
 /// Incremental gitmoot review requests cache stored inside `SessionIndex`.
@@ -240,6 +241,10 @@ pub(super) struct SessionIndex {
     last_meta_len: u64,
     last_modified: Option<SystemTime>,
     last_ctime: Option<super::file_identity::UnixTimestamp>,
+    /// Set whenever a scan cannot verify clean pre/post metadata stability;
+    /// forces the next `refresh()` to perform a full reset & rebuild regardless
+    /// of whether the file grew in the meantime.
+    needs_reset: bool,
     /// Bytes consumed; always just past a newline.
     scanned: u64,
     pub(super) session_id: Option<String>,
@@ -337,6 +342,7 @@ impl SessionIndex {
             last_meta_len: 0,
             last_modified: None,
             last_ctime: None,
+            needs_reset: false,
             scanned: 0,
             session_id: None,
             records: Vec::new(),
@@ -443,7 +449,8 @@ impl SessionIndex {
             let ctime_changed = pre_ctime.is_some() && self.last_ctime != pre_ctime;
             let same_len_modified = pre_len == self.last_meta_len
                 && (pre_modified.is_none() || self.last_modified != pre_modified || ctime_changed);
-            identity_changed
+            self.needs_reset
+                || identity_changed
                 || shrunk
                 || same_len_modified
                 || !self.last_record_intact(&mut file)?
@@ -456,6 +463,9 @@ impl SessionIndex {
         self.has_refreshed = true;
         self.identity = identity;
         if pre_len > self.scanned {
+            // Fail closed until post-scan metadata confirms the scanned prefix
+            // did not race a concurrent rewrite or I/O failure.
+            self.needs_reset = true;
             let before = self.records.len();
             self.scan(&mut file)?;
             self.extend_branch(before);
@@ -464,11 +474,11 @@ impl SessionIndex {
             let post_len = post_meta.len();
             let post_modified = post_meta.modified().ok();
             let post_ctime = super::file_identity::ctime_of_metadata(&post_meta);
-            // Only pin pre-scan timestamps when the post-scan stat matches the
-            // exact pre-scan stat and did not overrun `pre_len`. If a concurrent
-            // same-length rewrite (or growth/truncation) raced the scan, leave
-            // timestamps unpinned (`None`) so the next refresh detects it
-            // instead of attaching the newer mtime to stale indexed bytes.
+            // Only pin pre-scan timestamps and clear `needs_reset` when the
+            // post-scan stat matches the exact pre-scan stat and did not
+            // overrun `pre_len`. If a concurrent rewrite or growth raced the
+            // scan, keep `needs_reset = true` so the next refresh performs a
+            // full rebuild even if another append arrives before then.
             if post_len == pre_len
                 && self.scanned <= pre_len
                 && post_modified.is_some()
@@ -478,6 +488,7 @@ impl SessionIndex {
                 self.last_meta_len = pre_len;
                 self.last_modified = pre_modified;
                 self.last_ctime = pre_ctime;
+                self.needs_reset = false;
             } else {
                 self.last_meta_len = post_len;
                 self.last_modified = None;
@@ -487,6 +498,7 @@ impl SessionIndex {
             self.last_meta_len = pre_len;
             self.last_modified = pre_modified;
             self.last_ctime = pre_ctime;
+            self.needs_reset = pre_modified.is_none();
         }
         Ok(file)
     }
