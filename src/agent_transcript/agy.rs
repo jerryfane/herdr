@@ -156,32 +156,69 @@ fn reported_conversation_db<P: AsRef<Path>>(
     exists(&path).then_some(path)
 }
 
-/// The conversation `.db` a pane's agy runs now, from live evidence only:
-/// the session its hook reported (`hook_session_id`, or the conversation
-/// `hook_session_path` lies under), else the database the pane's processes
-/// have open (or hold the presence lock of), whichever conversation that is.
-/// A hook-reported session missing from the open files is looked up on disk,
-/// next to its reported path or under `app_data_dir`. `None` when neither
-/// exists: unlike [`resolve_db_path`], no remembered id or launch flag stands
-/// in, since agy may have switched conversations in the same process since.
-/// Scans open files: call it off the app thread.
-pub(crate) fn resolve_live_db_path(
-    shell_pid: Option<u32>,
-    hook_session_id: Option<&str>,
-    hook_session_path: Option<&Path>,
-    app_data_dir: Option<&Path>,
-) -> Option<PathBuf> {
-    let hook_id = hook_session_id
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .or_else(|| hook_session_path.and_then(conversation_id_from_brain_path));
-    if let Some(pid) = shell_pid {
-        let (fg_pids, _) = foreground_processes(pid, false);
-        if let Some(path) = open_conversation_db(pid, &fg_pids, hook_id) {
-            return Some(path);
+/// The conversation `.db` a pane's agy shows now, from positive descriptor
+/// evidence only: the conversation whose presence lock (else whose `.db`)
+/// the pane's foreground processes, else its other session processes, hold
+/// open. `None` when no process has one open, when the strongest evidence
+/// names more than one conversation, or where open files cannot be
+/// inspected. Unlike [`resolve_db_path`], no reported, remembered or
+/// launch-flag id picks or filters the conversation: agy can switch
+/// conversations in the same process without telling herdr, so only what it
+/// holds open now is trusted. Scans open files: call it off the app thread.
+pub(crate) fn resolve_live_db_path(shell_pid: Option<u32>) -> Option<PathBuf> {
+    let pid = shell_pid?;
+    let (fg_pids, _) = foreground_processes(pid, false);
+    let mut fg_files = Vec::new();
+    for &proc_pid in &fg_pids {
+        fg_files.extend(crate::platform::process_open_files(proc_pid));
+    }
+    let fg = collect_open_db_evidence(&fg_files);
+    if let Some(found) = sole_locked_conversation(&fg) {
+        return found;
+    }
+    let mut session_files = Vec::new();
+    for proc_pid in crate::platform::session_processes(pid) {
+        if !fg_pids.contains(&proc_pid) {
+            session_files.extend(crate::platform::process_open_files(proc_pid));
         }
     }
-    reported_conversation_db(Some(hook_id?), hook_session_path, || app_data_dir)
+    let session = collect_open_db_evidence(&session_files);
+    if let Some(found) = sole_locked_conversation(&session) {
+        return found;
+    }
+    if let Some(found) = sole_open_conversation(&fg) {
+        return found;
+    }
+    sole_open_conversation(&session).flatten()
+}
+
+/// The open-file evidence [`collect_open_db_evidence`] gathers.
+type OpenDbEvidence = (Vec<(String, PathBuf)>, HashMap<String, PathBuf>);
+
+/// The conversation whose presence lock `evidence` holds: `None` without a
+/// lock, `Some(None)` when locks name more than one conversation.
+fn sole_locked_conversation(evidence: &OpenDbEvidence) -> Option<Option<PathBuf>> {
+    let (db_candidates, presence_locks) = evidence;
+    let mut locks = presence_locks.iter();
+    let (id, lock_db) = locks.next()?;
+    if locks.next().is_some() {
+        return Some(None);
+    }
+    let open_db = db_candidates
+        .iter()
+        .find(|(open_id, _)| open_id == id)
+        .map(|(_, path)| path);
+    Some(Some(open_db.unwrap_or(lock_db).clone()))
+}
+
+/// The one conversation `.db` `evidence` holds open: `None` without one,
+/// `Some(None)` when it holds more than one open.
+fn sole_open_conversation(evidence: &OpenDbEvidence) -> Option<Option<PathBuf>> {
+    match evidence.0.as_slice() {
+        [] => None,
+        [(_, path)] => Some(Some(path.clone())),
+        _ => Some(None),
+    }
 }
 
 /// The pane's foreground processes, agy-looking ones first, and, with
@@ -347,9 +384,7 @@ fn is_valid_conversation_id(value: &str) -> bool {
         && !value.chars().any(char::is_control)
 }
 
-fn collect_open_db_evidence(
-    paths: &[PathBuf],
-) -> (Vec<(String, PathBuf)>, HashMap<String, PathBuf>) {
+fn collect_open_db_evidence(paths: &[PathBuf]) -> OpenDbEvidence {
     let mut db_candidates: Vec<(String, PathBuf)> = Vec::new();
     let mut presence_locks: HashMap<String, PathBuf> = HashMap::new();
 
@@ -445,7 +480,7 @@ pub(crate) fn extract_db_from_open_files(
 
 /// The Antigravity app data directory: `ANTIGRAVITY_APP_DATA_DIR`, else
 /// `~/.gemini/antigravity-cli`.
-pub(crate) fn antigravity_app_data_dir() -> Option<PathBuf> {
+fn antigravity_app_data_dir() -> Option<PathBuf> {
     if let Ok(app_dir) = std::env::var("ANTIGRAVITY_APP_DATA_DIR") {
         let trimmed = app_dir.trim();
         if !trimmed.is_empty() {
@@ -3896,7 +3931,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 /// Writes conversation `cascade_id` at `path`. With `running_subagent`, the
 /// conversation spawned that subagent, whose own database (beside `path`)
 /// still runs a command: one running subagent. Without, no background work.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 pub(crate) fn write_test_conversation_db(
     path: &Path,
     cascade_id: &str,
@@ -9156,6 +9191,34 @@ mod tests {
         assert!(matches!(foreign, Err(TranscriptError::ReviewNotFound)));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The live conversation is the one presence lock among open files,
+    /// whatever other `.db` files (subagents) are open beside it; else the
+    /// one open `.db`. Two of either name no conversation.
+    #[test]
+    fn agy_live_evidence_names_one_conversation_or_none() {
+        let app = Path::new("/data/agy");
+        let db = |id: &str| app.join("conversations").join(format!("{id}.db"));
+        let lock = |id: &str| app.join("presence").join(format!("{id}.lock"));
+        let evidence = |paths: &[PathBuf]| collect_open_db_evidence(paths);
+
+        let root_and_child = evidence(&[db("child"), lock("root"), db("root")]);
+        assert_eq!(
+            sole_locked_conversation(&root_and_child),
+            Some(Some(db("root")))
+        );
+        let lock_only = evidence(&[db("child"), lock("root")]);
+        assert_eq!(sole_locked_conversation(&lock_only), Some(Some(db("root"))));
+        let two_locks = evidence(&[lock("a"), lock("b"), db("a")]);
+        assert_eq!(sole_locked_conversation(&two_locks), Some(None));
+
+        let one_open = evidence(&[db("a"), app.join("conversations").join("a.db-wal")]);
+        assert_eq!(sole_locked_conversation(&one_open), None);
+        assert_eq!(sole_open_conversation(&one_open), Some(Some(db("a"))));
+        let two_open = evidence(&[db("a"), db("b")]);
+        assert_eq!(sole_open_conversation(&two_open), Some(None));
+        assert_eq!(sole_open_conversation(&evidence(&[])), None);
     }
 
     #[cfg(target_os = "linux")]

@@ -6,11 +6,8 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::api::transcript::TranscriptKind;
-use super::background_work::BackgroundWorkResult;
-#[cfg(target_os = "linux")]
-use super::background_work::{count_item, ProbeItem};
+use super::background_work::{count_item, BackgroundWorkResult, ProbeItem};
 use super::BackgroundWorkBatch;
-#[cfg(target_os = "linux")]
 use crate::agent_transcript::background_work::BackgroundWorkProbe;
 use crate::agent_transcript::tests::{call, spawn_details, text, Fixture};
 use crate::api::schema::{
@@ -294,22 +291,85 @@ fn a_session_switch_is_announced_while_the_worker_still_counts() {
     assert!(listed_agent(&mut app).get("background_work").is_none());
 }
 
-/// agy without its session hook switches conversations in the same process:
-/// the count follows the database it has open, never the conversation herdr
-/// remembered, and is unknown once it has none open.
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn an_agy_count_follows_only_the_conversation_agy_has_open() {
+/// A fresh directory holding agy's `conversations/`.
+fn agy_data_dir(tag: &str) -> std::path::PathBuf {
     let root = std::env::temp_dir().join(format!(
-        "herdr-bgwork-agy-live-{}-{}",
+        "herdr-bgwork-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos()
     ));
+    std::fs::create_dir_all(root.join("conversations")).expect("conversations dir");
+    root
+}
+
+/// What the bundled agy PreInvocation hook (herdr-agent-state.sh) sends: a
+/// session report without hook authority.
+fn report_agy_session(
+    app: &mut App,
+    public_pane: &str,
+    seq: u64,
+    conversation: &str,
+    path: Option<&std::path::Path>,
+) {
+    let report: Value = serde_json::from_str(&app.handle_api_request(Request {
+        id: format!("herdr:antigravity_cli:{seq}"),
+        method: Method::PaneReportAgentSession(crate::api::schema::PaneReportAgentSessionParams {
+            pane_id: public_pane.into(),
+            source: "herdr:antigravity_cli".into(),
+            agent: "agy".into(),
+            seq: Some(seq),
+            agent_session_id: Some(conversation.into()),
+            agent_session_path: path.map(|path| path.display().to_string()),
+            agent_session_cursor: None,
+            agent_process_pid: None,
+            session_start_source: None,
+            resume_argv: None,
+        }),
+    }))
+    .expect("pane.report_agent_session response");
+    assert!(report.get("error").is_none(), "{report}");
+}
+
+/// One probe of the agy agent in workspace `ws_idx`'s root pane as the
+/// worker runs it, the real resolver included, its answer delivered as the
+/// worker delivers it.
+fn probe_agy(
+    app: &mut App,
+    probe: &mut BackgroundWorkProbe,
+    ws_idx: usize,
+    terminal_id: &TerminalId,
+) {
+    let pane_id = app.state.workspaces[ws_idx].tabs[0].root_pane;
+    let terminal = app.state.terminals.get(terminal_id).expect("terminal");
+    let kind = app
+        .background_work_session(ws_idx, pane_id, terminal)
+        .expect("an agy agent");
+    let item = ProbeItem {
+        terminal_id: terminal_id.clone(),
+        kind,
+        force: false,
+    };
+    let work = count_item(probe, &item);
+    app.handle_internal_event(AppEvent::AgentBackgroundWorkRefreshed {
+        batch: BackgroundWorkBatch::Counted(vec![BackgroundWorkResult {
+            terminal_id: item.terminal_id,
+            kind: item.kind,
+            work,
+        }]),
+    });
+}
+
+/// agy switches conversations in the same process: the count follows the
+/// one database it has open, never the conversation its hook last reported
+/// or herdr remembers, and is unknown while it has two open or none.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_agy_count_follows_only_the_conversation_agy_has_open() {
+    let root = agy_data_dir("agy-live");
     let conversations = root.join("conversations");
-    std::fs::create_dir_all(&conversations).expect("conversations dir");
     let conv_a = "aaaaaaaa-0000-0000-0000-000000000001";
     let conv_b = "bbbbbbbb-0000-0000-0000-000000000002";
     let db_a = conversations.join(format!("{conv_a}.db"));
@@ -320,9 +380,6 @@ async fn an_agy_count_follows_only_the_conversation_agy_has_open() {
         Some("cccccccc-0000-0000-0000-000000000003"),
     );
     crate::agent_transcript::agy::write_test_conversation_db(&db_b, conv_b, None);
-    // A's database also sits where a remembered id resolves to (the app data
-    // directory the worker is given), so a count that fell back to the
-    // remembered conversation would read A's work.
 
     // The pane runs a real shell standing in for agy: whatever descriptors
     // it holds are what the worker finds.
@@ -383,47 +440,30 @@ async fn an_agy_count_follows_only_the_conversation_agy_has_open() {
             .cloned()
             .expect("the agy pane is listed")
     };
-    // One probe of the agent as the worker runs it, the real resolver
-    // included, its answer delivered as the worker delivers it.
     let mut probe = BackgroundWorkProbe::default();
-    let mut count = |app: &mut App| {
-        let terminal = app.state.terminals.get(&terminal_id).expect("terminal");
-        let kind = app
-            .background_work_session(ws_idx, pane_id, terminal)
-            .expect("an agy agent");
-        let item = ProbeItem {
-            terminal_id: terminal_id.clone(),
-            kind,
-            force: false,
-        };
-        let work = count_item(&mut probe, &item, Some(&root));
-        app.handle_internal_event(AppEvent::AgentBackgroundWorkRefreshed {
-            batch: BackgroundWorkBatch::Counted(vec![BackgroundWorkResult {
-                terminal_id: item.terminal_id,
-                kind: item.kind,
-                work,
-            }]),
-        });
-    };
 
-    // agy opens A; listing caches A as the pane's agent session.
+    // agy opens A and its hook reports A.
     run(&app, &format!("exec 3< '{}'", db_a.display()), "opened-a");
-    let cached = listed(&mut app)["agent_session"]["value"].clone();
-    count(&mut app);
+    report_agy_session(&mut app, &public_pane, 1, conv_a, None);
+    probe_agy(&mut app, &mut probe, ws_idx, &terminal_id);
     let on_a = listed(&mut app);
-    // The same process leaves A for B: herdr still remembers A.
+    // The same process switches to B; no prompt ran there, so the hook and
+    // herdr still name A.
     run(&app, &format!("exec 3< '{}'", db_b.display()), "opened-b");
-    count(&mut app);
+    probe_agy(&mut app, &mut probe, ws_idx, &terminal_id);
     let on_b = listed(&mut app);
-    // It closes B too: only the remembered id is left.
-    run(&app, "exec 3<&-", "closed");
-    count(&mut app);
+    // A and B both open: herdr cannot tell which one agy shows.
+    run(&app, &format!("exec 4< '{}'", db_a.display()), "both");
+    probe_agy(&mut app, &mut probe, ws_idx, &terminal_id);
+    let both = listed(&mut app);
+    // It closes both: only the reported and remembered A is left.
+    run(&app, "exec 3<&- 4<&-", "closed");
+    probe_agy(&mut app, &mut probe, ws_idx, &terminal_id);
     let closed = listed(&mut app);
 
     app.shutdown_terminal_runtime(terminal_id.clone());
     let _ = std::fs::remove_dir_all(&root);
 
-    assert_eq!(cached, json!(conv_a), "{on_a}");
     assert_eq!(
         on_a["background_work"],
         json!({"subagents": 1, "reviews": 0, "ci_checks": 0}),
@@ -433,65 +473,38 @@ async fn an_agy_count_follows_only_the_conversation_agy_has_open() {
     assert_eq!(
         on_b["background_work"],
         json!({"subagents": 0, "reviews": 0, "ci_checks": 0}),
-        "B's work, not A's: {on_b}"
+        "B's work, not the reported A's: {on_b}"
+    );
+    assert!(
+        both.get("background_work").is_none(),
+        "two open conversations: unknown, not the reported one's: {both}"
     );
     assert!(
         closed.get("background_work").is_none(),
-        "no open conversation: unknown, not the remembered one's: {closed}"
+        "no open conversation: unknown, not the reported one's: {closed}"
     );
 }
 
-/// agy with its bundled session hook: the conversation the hook reported is
-/// live evidence even when herdr finds no descriptor agy holds open, while
-/// the same conversation herdr only restored from disk is not.
-#[cfg(target_os = "linux")]
+/// Without a descriptor agy holds open, neither a restored session nor the
+/// one its hook reported picks the conversation, even with its database
+/// readable on disk next to the reported path: the count is unknown.
 #[test]
-fn an_agy_count_follows_the_conversation_its_session_hook_reported() {
-    let root = std::env::temp_dir().join(format!(
-        "herdr-bgwork-agy-hook-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
-    let conversations = root.join("conversations");
-    std::fs::create_dir_all(&conversations).expect("conversations dir");
+fn an_agy_count_is_unknown_without_an_open_conversation() {
+    let root = agy_data_dir("agy-no-fd");
     let conv = "dddddddd-0000-0000-0000-000000000004";
     crate::agent_transcript::agy::write_test_conversation_db(
-        &conversations.join(format!("{conv}.db")),
+        &root.join("conversations").join(format!("{conv}.db")),
         conv,
         Some("eeeeeeee-0000-0000-0000-000000000005"),
     );
+    let brain_path = root.join("brain").join(conv).join("task.md");
 
     // No PTY: herdr has no agy process whose open files it could scan.
     let (mut app, terminal_id) = app_with_agent(Agent::Antigravity);
     let pane_id = app.state.workspaces[0].tabs[0].root_pane;
     let public_pane = app.public_pane_id(0, pane_id).expect("public pane id");
-    // One probe of the agent as the worker runs it, its answer delivered as
-    // the worker delivers it.
     let mut probe = BackgroundWorkProbe::default();
-    let mut count = |app: &mut App| {
-        let terminal = app.state.terminals.get(&terminal_id).expect("terminal");
-        let kind = app
-            .background_work_session(0, pane_id, terminal)
-            .expect("an agy agent");
-        let item = ProbeItem {
-            terminal_id: terminal_id.clone(),
-            kind,
-            force: false,
-        };
-        let work = count_item(&mut probe, &item, Some(&root));
-        app.handle_internal_event(AppEvent::AgentBackgroundWorkRefreshed {
-            batch: BackgroundWorkBatch::Counted(vec![BackgroundWorkResult {
-                terminal_id: item.terminal_id,
-                kind: item.kind,
-                work,
-            }]),
-        });
-    };
 
-    // Restored from disk: herdr only remembers the conversation.
     app.state
         .terminals
         .get_mut(&terminal_id)
@@ -501,26 +514,10 @@ fn an_agy_count_follows_the_conversation_its_session_hook_reported() {
             agent: "agy".into(),
             session_ref: crate::agent_resume::AgentSessionRef::id(conv).expect("session id"),
         });
-    count(&mut app);
+    probe_agy(&mut app, &mut probe, 0, &terminal_id);
     let restored = listed_agent(&mut app);
-    // The bundled PreInvocation hook reports it, as herdr-agent-state.sh does.
-    let report: Value = serde_json::from_str(&app.handle_api_request(Request {
-        id: "herdr:antigravity_cli:1".into(),
-        method: Method::PaneReportAgentSession(crate::api::schema::PaneReportAgentSessionParams {
-            pane_id: public_pane,
-            source: "herdr:antigravity_cli".into(),
-            agent: "agy".into(),
-            seq: Some(1),
-            agent_session_id: Some(conv.into()),
-            agent_session_path: None,
-            agent_session_cursor: None,
-            agent_process_pid: None,
-            session_start_source: None,
-            resume_argv: None,
-        }),
-    }))
-    .expect("pane.report_agent_session response");
-    count(&mut app);
+    report_agy_session(&mut app, &public_pane, 1, conv, Some(&brain_path));
+    probe_agy(&mut app, &mut probe, 0, &terminal_id);
     let reported = listed_agent(&mut app);
 
     let _ = std::fs::remove_dir_all(&root);
@@ -534,15 +531,9 @@ fn an_agy_count_follows_the_conversation_its_session_hook_reported() {
         restored.get("background_work").is_none(),
         "a restored conversation is not live evidence: {restored}"
     );
-    assert!(report.get("error").is_none(), "{report}");
     assert!(
-        app.state.terminals[&terminal_id].hook_authority.is_none(),
-        "the bundled agy hook reports the session only"
-    );
-    assert_eq!(
-        reported["background_work"],
-        json!({"subagents": 1, "reviews": 0, "ci_checks": 0}),
-        "{reported}"
+        reported.get("background_work").is_none(),
+        "a reported conversation is not live evidence: {reported}"
     );
 }
 

@@ -353,11 +353,6 @@ pub struct TerminalState {
     pub agent_metadata: HashMap<String, AgentMetadata>,
     pub metadata_tokens: crate::metadata_tokens::MetadataTokens,
     pub persisted_agent_session: Option<crate::agent_resume::PersistedAgentSession>,
-    /// The session the last accepted live session report named, in this
-    /// process. Restore, transfer and herdr's own discovery never set it, so
-    /// it tells a reported [`Self::persisted_agent_session`] from one herdr
-    /// only remembers or guessed.
-    hook_reported_agent_session: Option<crate::agent_resume::PersistedAgentSession>,
     pub(crate) reported_agent_session_path: Option<ReportedAgentSessionPath>,
     pub(crate) reported_agent_session_runtime: Option<ReportedAgentSessionRuntime>,
     reported_resume: Option<crate::agent_resume::ReportedAgentResume>,
@@ -527,7 +522,6 @@ impl TerminalState {
             agent_metadata: HashMap::new(),
             metadata_tokens: crate::metadata_tokens::MetadataTokens::default(),
             persisted_agent_session: None,
-            hook_reported_agent_session: None,
             reported_agent_session_path: None,
             reported_agent_session_runtime: None,
             reported_resume: None,
@@ -2004,13 +1998,11 @@ impl TerminalState {
         for (source, agent_label, session_ref, pending) in validated_replacement_sessions {
             self.forget_stale_full_lifecycle_hook_session(&source, &agent_label, &session_ref);
             self.reconcile_agent_name_owner(&agent_label, Some(&session_ref));
-            let reported_session = crate::agent_resume::PersistedAgentSession {
+            self.persisted_agent_session = Some(crate::agent_resume::PersistedAgentSession {
                 source: source.clone(),
                 agent: agent_label,
                 session_ref,
-            };
-            self.hook_reported_agent_session = Some(reported_session.clone());
-            self.persisted_agent_session = Some(reported_session);
+            });
             if let Some(pending) = pending {
                 self.hook_report_sequences.insert(source, pending.seq);
                 self.hook_authority = Some(pending.authority);
@@ -2540,7 +2532,6 @@ impl TerminalState {
         if self.managed_agent_launch_session.as_ref() == Some(&persisted_session) {
             self.managed_agent_launch_session = None;
         }
-        self.hook_reported_agent_session = Some(persisted_session.clone());
         self.persisted_agent_session = Some(persisted_session);
         let current_session = self.current_session_identity_for_persistence();
         if previous_session.is_some() && previous_session != current_session {
@@ -2565,18 +2556,6 @@ impl TerminalState {
 
     pub(crate) fn accepted_session_report_generation(&self) -> u64 {
         self.accepted_session_report_generation
-    }
-
-    /// Whether the pane's current session ([`Self::current_session`]) is
-    /// one its agent reported live: the hook authority's session, or the
-    /// persisted session an accepted session report set and nothing replaced
-    /// since. A restored, transferred or discovered session is not.
-    pub(crate) fn current_session_reported_live(&self) -> bool {
-        self.hook_authority
-            .as_ref()
-            .is_some_and(|authority| authority.session_ref.is_some())
-            || (self.persisted_agent_session.is_some()
-                && self.persisted_agent_session == self.hook_reported_agent_session)
     }
 
     fn known_agent_label_conflicts_with_detected_agent(&self, agent_label: &str) -> bool {
@@ -3432,7 +3411,6 @@ impl TerminalState {
         self.fallback_observed_at = None;
         self.hook_authority = None;
         self.persisted_agent_session = None;
-        self.hook_reported_agent_session = None;
         self.agent_metadata.clear();
         self.metadata_report_agents.clear();
         self.suppressed_full_lifecycle_hook_reports.clear();
@@ -3510,7 +3488,6 @@ impl TerminalState {
     pub fn forget_inactive_agent_claim(&mut self) {
         self.clear_agent_name();
         self.persisted_agent_session = None;
-        self.hook_reported_agent_session = None;
         self.hook_authority = None;
         self.set_reported_resume(None);
         self.reported_agent_session_path = None;
