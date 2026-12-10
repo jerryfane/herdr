@@ -1070,13 +1070,10 @@ impl FederationPeerManager {
             // S (brief): evict the alias while holding the store Mutex, after
             // stop is set, so a retiring thread's under-lock stop check (see
             // `poll_once_into_cache`) can never write a stale entry afterward.
-            // The retractions go out under the alias's publication gate, so
-            // the stopped relay cannot publish after them or the replacement.
-            crate::api::federation_relay::retire_work_publication(
-                &self.store,
-                &self.event_hub,
-                alias,
-            );
+            self.store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove_peer(alias);
             #[cfg(unix)]
             if let Some(gateway) = handle._reverse_gateway {
                 retired_gateways.push(gateway);

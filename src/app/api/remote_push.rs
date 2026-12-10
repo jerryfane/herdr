@@ -1040,7 +1040,7 @@ mod tests {
 
         // A poll that started before the resync still lists the pane; it
         // must not bring it back, and a later one without it sends nothing.
-        app.federation.lock().unwrap().set_polled_peer_at(
+        app.federation.lock().unwrap().set_polled_peer(
             PEER,
             PeerCacheEntry::reachable(vec![blocked], poll_started),
             poll_started,
