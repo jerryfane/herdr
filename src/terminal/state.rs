@@ -447,6 +447,10 @@ pub struct TerminalState {
     /// transition, or at any earlier relaunch. Persisted, so it survives a live
     /// update or a restart.
     pub topics_switch_pending: Option<bool>,
+    /// The background work this omp or agy agent still runs, as the server
+    /// last counted it off the main thread (`App::sync_background_work`).
+    /// `None` while unknown: nobody follows it, or the agent is another kind.
+    pub background_work: Option<crate::api::schema::AgentBackgroundWork>,
     /// Who this terminal's processes are fenced as. Set by `agent.start`, restore and
     /// unarchive; a rename leaves it alone. Every respawn of the pane reuses it.
     pub fence_identity: crate::fence::FenceIdentity,
@@ -545,6 +549,7 @@ impl TerminalState {
             agent_account: None,
             agent_topics_enabled: false,
             topics_switch_pending: None,
+            background_work: None,
             fence_identity: crate::fence::FenceIdentity::Anonymous,
             session_transfer: None,
             restore_error: None,

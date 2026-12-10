@@ -17,6 +17,7 @@ pub(crate) use api::test_support::exiting_test_command;
 #[cfg(unix)]
 pub(crate) use api::{gram_push_notification, registered_device};
 mod api_helpers;
+mod background_work;
 pub(crate) use api_helpers::{api_text_aborts_turn, limit_snapshot_lines};
 #[cfg(test)]
 mod background_work_tests;
@@ -252,6 +253,8 @@ pub struct App {
     prompt_log_text_lookups: HashMap<String, api::prompt_log::PromptLogTextLookup>,
     /// Next prompt log expiry or text lookup retry.
     prompt_log_deadline: Option<Instant>,
+    /// Keeps omp/agy agents' background work current while followed.
+    background_work: background_work::BackgroundWorkRefresher,
     pane_exit_checkpoint_pending: bool,
     server_hangup_probe: fn() -> bool,
     pub(crate) detached_process_children: Vec<std::process::Child>,
@@ -838,6 +841,7 @@ impl App {
             prompt_log_needs_you_projection: 0,
             prompt_log_text_lookups: HashMap::new(),
             prompt_log_deadline: None,
+            background_work: Default::default(),
             pane_exit_checkpoint_pending: false,
             #[cfg(not(test))]
             server_hangup_probe: crate::platform::server_hangup_is_recent,

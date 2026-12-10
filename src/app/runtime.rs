@@ -424,6 +424,7 @@ impl App {
             self.pending_host_appearance_deadline,
             self.session_save_deadline,
             self.prompt_log_deadline,
+            self.background_work.deadline(now),
             self.next_topics_switch_deadline(),
             self.next_tab_bar_status_deadline(),
             render_deadline,

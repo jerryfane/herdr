@@ -115,6 +115,40 @@ impl App {
         let info = self
             .agent_info(resolved.ws_idx, resolved.pane_id)
             .ok_or_else(not_found)?;
+        let kind = self
+            .transcript_kind(
+                resolved.ws_idx,
+                resolved.pane_id,
+                terminal,
+                info.agent.as_deref(),
+            )
+            .map_err(unsupported)?;
+        let agent = match &kind {
+            TranscriptKind::Omp { .. } => info.name.clone().unwrap_or_else(|| "omp".into()),
+            TranscriptKind::Agy { .. } => info
+                .name
+                .clone()
+                .or_else(|| info.agent.clone())
+                .unwrap_or_else(|| "agy".into()),
+        };
+        Ok(TranscriptSource {
+            kind,
+            agent,
+            pane_id: info.pane_id,
+            brokered_prompts: terminal.brokered_prompts.delivered(),
+        })
+    }
+
+    /// Where the omp or agy agent `terminal` (in `pane_id`, detected as
+    /// `agent_label`) records its conversation, or why it records none here.
+    /// No disk I/O: an agy database is resolved later, on a worker thread.
+    pub(crate) fn transcript_kind(
+        &self,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+        terminal: &crate::terminal::TerminalState,
+        agent_label: Option<&str>,
+    ) -> Result<TranscriptKind, &'static str> {
         let resume_source = Self::terminal_resume_source(terminal);
 
         if let Some((source, agent, session_ref)) = resume_source.as_ref() {
@@ -126,27 +160,19 @@ impl App {
                         (session_ref.kind == crate::agent_resume::AgentSessionRefKind::Path)
                             .then(|| PathBuf::from(&session_ref.value))
                     })
-                    .ok_or_else(|| unsupported("the agent has not reported a session file"))?;
-                return Ok(TranscriptSource {
-                    kind: TranscriptKind::Omp { path },
-                    agent: info.name.clone().unwrap_or_else(|| agent.clone()),
-                    pane_id: info.pane_id,
-                    brokered_prompts: terminal.brokered_prompts.delivered(),
-                });
+                    .ok_or("the agent has not reported a session file")?;
+                return Ok(TranscriptKind::Omp { path });
             }
         }
 
-        let is_agy = info
-            .agent
-            .as_deref()
-            .and_then(crate::detect::parse_agent_label)
+        let is_agy = agent_label.and_then(crate::detect::parse_agent_label)
             == Some(crate::detect::Agent::Antigravity)
             || resume_source.as_ref().is_some_and(|(_, agent, _)| {
                 crate::detect::parse_agent_label(agent) == Some(crate::detect::Agent::Antigravity)
             });
         if is_agy {
             let shell_pid = self
-                .lookup_runtime(resolved.ws_idx, resolved.pane_id)
+                .lookup_runtime(ws_idx, pane_id)
                 .and_then(|(runtime, _)| runtime.child_pid());
             let (reported_session_id, reported_session_path) = resume_source
                 .as_ref()
@@ -167,30 +193,19 @@ impl App {
                     (id, path)
                 })
                 .unwrap_or((None, None));
-            return Ok(TranscriptSource {
-                kind: TranscriptKind::Agy {
-                    shell_pid,
-                    reported_session_id,
-                    reported_session_path,
-                    #[cfg(test)]
-                    direct_path: None,
-                },
-                agent: info
-                    .name
-                    .clone()
-                    .or_else(|| info.agent.clone())
-                    .unwrap_or_else(|| "agy".into()),
-                pane_id: info.pane_id,
-                brokered_prompts: terminal.brokered_prompts.delivered(),
+            return Ok(TranscriptKind::Agy {
+                shell_pid,
+                reported_session_id,
+                reported_session_path,
+                #[cfg(test)]
+                direct_path: None,
             });
         }
 
         if resume_source.is_none() {
-            return Err(unsupported("the agent has not reported a session file"));
+            return Err("the agent has not reported a session file");
         }
-        Err(unsupported(
-            "transcripts are read from omp and agy agents only",
-        ))
+        Err("transcripts are read from omp and agy agents only")
     }
 
     /// Answers `agent.transcript` through `respond_to` from a worker thread.

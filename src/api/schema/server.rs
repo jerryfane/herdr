@@ -257,4 +257,10 @@ pub struct ServerCapabilities {
     /// GitHub Actions workflow runs referenced by the agent's tool calls.
     #[serde(default)]
     pub agent_transcript_ci: bool,
+    /// `AgentInfo.background_work` counts the work an omp or agy agent still
+    /// runs (subagents, gitmoot reviews, CI checks), and the
+    /// `agent.background_work_changed` event reports its changes. Without it
+    /// clients show nothing.
+    #[serde(default)]
+    pub agent_background_work: bool,
 }

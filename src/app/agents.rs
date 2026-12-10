@@ -1595,6 +1595,9 @@ impl App {
             topic_sessions: None,
             topics_enabled,
             topics_switch_pending: terminal.topics_switch_pending.is_some(),
+            background_work: terminal
+                .background_work
+                .filter(|_| super::background_work::background_work_agent(terminal).is_some()),
         })
     }
 
@@ -1968,6 +1971,8 @@ fn archived_agent_info(
         topic_sessions: None,
         topics_enabled: (record.kind == "omp").then_some(record.topics_enabled),
         topics_switch_pending: record.topics_switch_pending.is_some(),
+        // An archived agent runs nothing in the background.
+        background_work: None,
     }
 }
 

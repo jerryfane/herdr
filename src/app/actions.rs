@@ -1760,6 +1760,7 @@ impl AppState {
             #[cfg(unix)]
             AppEvent::AgentTopicsChanged { .. } => Vec::new(),
             AppEvent::UsageRefreshed { .. } => Vec::new(),
+            AppEvent::AgentBackgroundWorkRefreshed { .. } => Vec::new(),
             AppEvent::PromptLogTextResolved { .. }
             | AppEvent::PromptLogSubmissionSettled { .. }
             | AppEvent::BrokeredPromptDelivered { .. }

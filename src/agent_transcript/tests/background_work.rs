@@ -132,7 +132,11 @@ fn the_probe_recounts_only_when_the_session_changes_or_is_forced() {
     assert_eq!(probe.refresh(&source, false), Some(subagents(2)));
     assert_eq!(probe.computations(), 1);
     assert_eq!(probe.refresh(&source, false), Some(subagents(2)));
-    assert_eq!(probe.computations(), 1, "an unchanged session is not recounted");
+    assert_eq!(
+        probe.computations(),
+        1,
+        "an unchanged session is not recounted"
+    );
 
     task_settled(&mut session, "AppReview", "completed", 60_000);
     assert_eq!(probe.refresh(&source, false), Some(subagents(1)));

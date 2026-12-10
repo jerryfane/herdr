@@ -589,6 +589,7 @@ impl HeadlessServer {
             // The prompt log publishes, expires, saves and looks up text in
             // one place, after every mutation this tick could make.
             self.app.sync_prompt_log();
+            self.app.sync_background_work(now);
 
             self.poll_pending_alt_screen_reads(now);
             if self.process_deferred_alt_screen_reads() {

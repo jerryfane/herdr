@@ -22,6 +22,7 @@ pub(crate) use server::{
 };
 mod status;
 mod subscriptions;
+pub(crate) use subscriptions::background_work_subscribed;
 mod transport;
 mod wait;
 
