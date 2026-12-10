@@ -554,7 +554,9 @@ mod sync_writer {
 
 #[cfg(windows)]
 mod windows {
-    use super::sync_writer::{run_writer, PtyIoWriteCommand, SubmissionPartAck};
+    #[cfg(test)]
+    use super::sync_writer::run_writer;
+    use super::sync_writer::{PtyIoWriteCommand, SubmissionPartAck};
     use super::{SubmissionAck, SubmissionGuard};
     use std::io::Read;
     use std::sync::{mpsc as std_mpsc, Arc, Mutex};
@@ -1430,6 +1432,7 @@ mod windows {
                 write_tx,
                 response_order: Arc::new(Mutex::new(())),
                 accepting,
+                latest_write_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             }
         }
 
@@ -1603,6 +1606,7 @@ mod windows {
                     write_tx: write_tx.clone(),
                     response_order: Arc::new(Mutex::new(())),
                     accepting: Arc::clone(&accepting),
+                    latest_write_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 };
                 let input_accepting = Arc::clone(&accepting);
                 let input_task = runtime.spawn(async move {
