@@ -88,12 +88,28 @@ impl FileIdentity {
     #[cfg(windows)]
     pub(super) fn from_file(file: &File) -> Option<Self> {
         use std::os::windows::io::AsRawHandle as _;
+        // SAFETY: `file` remains open for the duration of this call.
+        unsafe { Self::from_raw_handle(file.as_raw_handle()) }
+    }
+
+    /// File identity for a raw Win32 file `HANDLE`.
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be a valid, open Win32 file handle for the duration of
+    /// this call (or null / `INVALID_HANDLE_VALUE`, which returns `None`).
+    #[cfg(windows)]
+    pub(super) unsafe fn from_raw_handle(handle: std::os::windows::io::RawHandle) -> Option<Self> {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::Storage::FileSystem::{
             GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
         };
 
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        if GetFileInformationByHandle(handle, &mut info) == 0 {
             return None;
         }
         let file_index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
