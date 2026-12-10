@@ -25,7 +25,9 @@ use crate::agent_transcript::ask_form::{
 };
 use crate::api::schema::{AskFormValue, ErrorBody};
 
-use super::selector::{trim_right_edge, BOX_VERTICAL, CURSOR_GLYPHS, LEFT_EDGE};
+use crate::detect::screen_chrome::{trim_right_edge, LEFT_EDGE};
+
+use super::selector::{BOX_VERTICAL, CURSOR_GLYPHS};
 
 /// What omp shows in an empty Other row.
 const OTHER_PLACEHOLDER: &str = "type your own";

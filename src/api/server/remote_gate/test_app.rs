@@ -114,6 +114,7 @@ pub(in crate::api::server) fn start(tag: &str) -> Harness {
         }
         ids_tx.send(ids).unwrap();
         while app_running.load(Ordering::Acquire) {
+            app.drain_all_internal_events();
             while let Ok(control) = control_rx.try_recv() {
                 control(&mut app);
             }

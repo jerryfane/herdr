@@ -149,6 +149,7 @@ pub struct EvaluatedInputRule {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleEvidence {
+    pub builtin: Option<String>,
     pub contains: Vec<String>,
     pub regex: Vec<String>,
     pub line_regex: Vec<String>,
@@ -193,6 +194,20 @@ pub(crate) struct AgentManifest {
     composer: Option<ComposerManifest>,
 }
 
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum BuiltinRuleMatcher {
+    AgyProactiveFeedbackSurvey,
+}
+
+impl BuiltinRuleMatcher {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::AgyProactiveFeedbackSurvey => "agy_proactive_feedback_survey",
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct ManifestRule {
@@ -210,6 +225,8 @@ struct ManifestRule {
     visible_working: bool,
     #[serde(default)]
     skip_state_update: bool,
+    #[serde(default)]
+    builtin: Option<BuiltinRuleMatcher>,
     #[serde(default)]
     all: Vec<ManifestGate>,
     #[serde(default)]
@@ -529,7 +546,13 @@ fn evaluate_loaded_manifest(
         .zip(loaded.compiled_rules.iter())
     {
         let region_text = region(input, &rule.region);
-        let matched_rule = compiled_rule_matches(compiled_rule, region_text);
+        let matched_rule = match rule.builtin {
+            Some(BuiltinRuleMatcher::AgyProactiveFeedbackSurvey) => {
+                crate::detect::agy_screen::screen_has_proactive_feedback_survey(input.screen)
+                    && compiled_rule_matches(compiled_rule, region_text)
+            }
+            None => compiled_rule_matches(compiled_rule, region_text),
+        };
         evaluated_rules.push(EvaluatedRule {
             id: rule.id.clone(),
             priority: rule.priority,
@@ -865,7 +888,9 @@ fn agy_composer_visual_observation(
         ComposerStyleObservation as Style, ComposerVisualObservation,
     };
 
-    let Some((start_row, end_row, prompt_glyph_byte)) = agy_composer_rows(screen, cursor) else {
+    let Some((start_row, end_row, prompt_glyph_byte, rule_width)) =
+        agy_composer_rows(screen, cursor)
+    else {
         return ComposerVisualObservation {
             region: Region::Missing,
             cursor: Cursor::Unavailable,
@@ -887,7 +912,14 @@ fn agy_composer_visual_observation(
         });
 
     if !has_text
-        || agy_composer_shows_placeholder(screen, start_row, end_row, prompt_glyph_byte, cursor)
+        || agy_composer_shows_placeholder(
+            screen,
+            start_row,
+            end_row,
+            prompt_glyph_byte,
+            rule_width,
+            cursor,
+        )
     {
         return ComposerVisualObservation {
             region: Region::Empty,
@@ -914,14 +946,16 @@ fn agy_composer_visual_observation(
 }
 
 /// True when the bordered `agy` composer holds only one of `agy`'s verified
-/// mode placeholder strings (exact or narrow-pane ellipsis-truncated) on the
-/// prompt row, with no text on later rows and (when cursor is visible) the
-/// cursor sitting at the exact start of the placeholder body.
+/// mode placeholder strings (exact, or narrow-pane ellipsis-truncated to the
+/// composer's actual rule width) on the prompt row, with no text on later rows
+/// and (when cursor is visible) the cursor sitting at the exact start of the
+/// placeholder body.
 fn agy_composer_shows_placeholder(
     screen: &str,
     start_row: usize,
     end_row: usize,
     prompt_glyph_byte: usize,
+    rule_width: usize,
     cursor: Option<crate::pane::TerminalCursorState>,
 ) -> bool {
     let mut lines = screen.lines().skip(start_row).take(end_row - start_row);
@@ -942,14 +976,15 @@ fn agy_composer_shows_placeholder(
     else {
         return false;
     };
+    let body_start_byte = after_glyph_byte + rel_first_non_ws;
+    let body_start_col = unicode_width::UnicodeWidthStr::width(&first_line[..body_start_byte]);
+    let available_width = rule_width.saturating_sub(body_start_col);
     let body = after_glyph[rel_first_non_ws..].trim_end();
-    if !is_verified_agy_placeholder(body) {
+    if !is_verified_agy_placeholder(body, available_width) {
         return false;
     }
 
     if let Some(cursor) = cursor.filter(|cursor| cursor.visible) {
-        let body_start_byte = after_glyph_byte + rel_first_non_ws;
-        let body_start_col = unicode_width::UnicodeWidthStr::width(&first_line[..body_start_byte]);
         if usize::from(cursor.y) != start_row || usize::from(cursor.x) != body_start_col {
             return false;
         }
@@ -957,7 +992,7 @@ fn agy_composer_shows_placeholder(
     true
 }
 
-fn is_verified_agy_placeholder(body: &str) -> bool {
+fn is_verified_agy_placeholder(body: &str, available_width: usize) -> bool {
     if AGY_COMPOSER_PLACEHOLDERS.contains(&body) {
         return true;
     }
@@ -968,16 +1003,42 @@ fn is_verified_agy_placeholder(body: &str) -> bool {
     let Some(prefix) = truncated_prefix else {
         return false;
     };
-    prefix.contains("mode:")
-        && AGY_COMPOSER_PLACEHOLDERS
-            .iter()
-            .any(|placeholder| placeholder.starts_with(prefix))
+    if !prefix.contains("mode:") {
+        return false;
+    }
+    let body_width = unicode_width::UnicodeWidthStr::width(body);
+    if body_width > available_width {
+        return false;
+    }
+    AGY_COMPOSER_PLACEHOLDERS.iter().any(|placeholder| {
+        if !placeholder.starts_with(prefix) {
+            return false;
+        }
+        let full_width = unicode_width::UnicodeWidthStr::width(*placeholder);
+        // Only accept ellipsis truncation when the composer's actual rule width
+        // is strictly narrower than the full placeholder AND the truncated text
+        // fills the available width (one more non-whitespace char from the
+        // placeholder would exceed `available_width`).
+        if available_width >= full_width {
+            return false;
+        }
+        let rest = &placeholder[prefix.len()..];
+        let rest_after_ws = rest.trim_start();
+        let ws_skipped =
+            unicode_width::UnicodeWidthStr::width(&rest[..rest.len() - rest_after_ws.len()]);
+        let next_width = rest_after_ws
+            .chars()
+            .next()
+            .and_then(unicode_width::UnicodeWidthChar::width)
+            .unwrap_or(0);
+        body_width + ws_skipped + next_width > available_width
+    })
 }
 
 fn agy_composer_rows(
     screen: &str,
     cursor: Option<crate::pane::TerminalCursorState>,
-) -> Option<(usize, usize, usize)> {
+) -> Option<(usize, usize, usize, usize)> {
     if crate::detect::agy_screen::screen_has_proactive_feedback_survey(screen)
         || agy_screen_has_modal_dialog(screen)
     {
@@ -985,191 +1046,16 @@ fn agy_composer_rows(
     }
 
     let lines: Vec<&str> = screen.lines().collect();
-    let rules: Vec<usize> = lines
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, line)| is_horizontal_rule(line).then_some(idx))
-        .collect();
-    if rules.len() < 2 {
-        return None;
-    }
-
-    let last_rule = *rules.last().unwrap();
-    let tail_non_empty: Vec<&str> = lines[last_rule + 1..]
-        .iter()
-        .copied()
-        .filter(|line| !line.trim().is_empty())
-        .collect();
-
-    let tail_is_footer = tail_non_empty.len() <= 4;
-    let tail_is_dropdown =
-        tail_non_empty.len() <= 20 && agy_tail_has_completion_dropdown(&tail_non_empty);
-    if !tail_is_footer && !tail_is_dropdown {
-        return None;
-    }
-
     let visible_cursor_row = cursor
         .filter(|cursor| cursor.visible)
         .map(|cursor| usize::from(cursor.y));
-
-    // When agy renders its active-items tray between horizontal rules directly
-    // below the composer (`───\n> ...\n───\n  ● [...] running\n───\n? for shortcuts`),
-    // recognize the tray by its actual task/subagent markers (and verify the
-    // cursor is not editing inside it), then anchor the composer's bottom border
-    // immediately above the tray.
-    let composer_bottom_idx = if rules.len() >= 3 && tail_is_footer {
-        let tray_top = rules[rules.len() - 2];
-        let tray_end = last_rule;
-        let cursor_in_tray = visible_cursor_row.is_some_and(|row| row > tray_top && row < tray_end);
-        if !cursor_in_tray && agy_slice_is_task_tray(&lines[tray_top + 1..tray_end]) {
-            rules.len() - 2
-        } else {
-            rules.len() - 1
-        }
-    } else {
-        rules.len() - 1
-    };
-
-    let composer_bottom = rules[composer_bottom_idx];
-
-    // Scan upward from `composer_bottom` to find the nearest horizontal rule
-    // whose following line starts with the composer prompt glyph (`> `).
-    // Skipping intermediate rules handles multiline drafts that contain a
-    // horizontal-rule-looking continuation line (both with and without a task
-    // tray below the composer).
-    for top_idx in (0..composer_bottom_idx).rev() {
-        let top_rule = rules[top_idx];
-        let Some(prompt_glyph_byte) =
-            agy_composer_box_prompt_byte(&lines, top_rule, composer_bottom)
-        else {
-            continue;
-        };
-        let crossed_internal_rule = top_idx + 1 < composer_bottom_idx;
-        if crossed_internal_rule {
-            if let Some(cursor_row) = visible_cursor_row {
-                if cursor_row <= top_rule || cursor_row >= composer_bottom {
-                    continue;
-                }
-            } else {
-                let box_rows = composer_bottom.saturating_sub(top_rule + 1);
-                if box_rows > 24
-                    || lines[top_rule + 1..composer_bottom].iter().any(|line| {
-                        let lower = line.trim().to_lowercase();
-                        lower.starts_with("? for shortcuts") || lower.starts_with("esc to cancel")
-                    })
-                {
-                    continue;
-                }
-            }
-        }
-        return Some((top_rule + 1, composer_bottom, prompt_glyph_byte));
-    }
-
-    None
-}
-
-fn has_bracketed_clock_timestamp(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    bytes.windows(10).any(|w| {
-        w[0] == b'['
-            && w[1].is_ascii_digit()
-            && w[2].is_ascii_digit()
-            && w[3] == b':'
-            && w[4].is_ascii_digit()
-            && w[5].is_ascii_digit()
-            && w[6] == b':'
-            && w[7].is_ascii_digit()
-            && w[8].is_ascii_digit()
-            && w[9] == b']'
-    })
-}
-
-fn agy_line_is_task_tray_item(line: &str) -> bool {
-    let trimmed = line.trim();
-    let Some(first) = trimmed.chars().next() else {
-        return false;
-    };
-    let has_marker = matches!(
-        first,
-        '●' | '○' | '◉' | '✓' | '✔' | '✗' | '✘' | '·' | '\u{2801}'..='\u{28FF}'
-    );
-    if !has_marker {
-        return false;
-    }
-    let lower = trimmed.to_lowercase();
-    lower.contains("running")
-        || lower.contains("working")
-        || lower.contains("done")
-        || lower.contains("completed")
-        || lower.contains("failed")
-        || lower.contains("queued")
-        || lower.contains("pending")
-        || lower.contains("task")
-        || lower.contains("subagent")
-        || has_bracketed_clock_timestamp(trimmed)
-}
-
-fn agy_line_is_task_tray_overflow(line: &str) -> bool {
-    let trimmed = line.trim();
-    (trimmed.starts_with('↓') || trimmed.starts_with('↑') || trimmed.starts_with("..."))
-        && trimmed.to_lowercase().contains("more")
-}
-
-fn agy_slice_is_task_tray(slice: &[&str]) -> bool {
-    if !(1..=8).contains(&slice.len()) {
-        return false;
-    }
-    if agy_composer_prompt_glyph_byte(slice[0]).is_some() {
-        return false;
-    }
-    let mut saw_item = false;
-    for line in slice {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if agy_line_is_task_tray_item(line) {
-            saw_item = true;
-        } else if !agy_line_is_task_tray_overflow(line) {
-            return false;
-        }
-    }
-    saw_item
-}
-
-fn agy_composer_box_prompt_byte(
-    lines: &[&str],
-    top_rule: usize,
-    bottom_rule: usize,
-) -> Option<usize> {
-    if top_rule + 1 >= bottom_rule {
-        return None;
-    }
-    agy_composer_prompt_glyph_byte(lines[top_rule + 1])
-}
-
-fn agy_composer_prompt_glyph_byte(line: &str) -> Option<usize> {
-    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
-    if leading_spaces > 2 {
-        return None;
-    }
-    let rest = &line[leading_spaces..];
-    let after_glyph = rest.strip_prefix('>')?;
-    if after_glyph.is_empty() || after_glyph.starts_with(' ') || after_glyph.starts_with('\u{a0}') {
-        Some(leading_spaces)
-    } else {
-        None
-    }
-}
-
-fn agy_tail_has_completion_dropdown(tail_non_empty: &[&str]) -> bool {
-    tail_non_empty.iter().rev().take(3).any(|line| {
-        let lower = line.to_lowercase();
-        (lower.contains("navigate")
-            && lower.contains("enter select")
-            && lower.contains("tab complete"))
-            || lower.contains("fetching matches for")
-            || lower.trim() == "esc cancel"
-    })
+    let bounds = crate::detect::agy_screen::agy_composer_box_bounds(&lines, visible_cursor_row)?;
+    Some((
+        bounds.start_row,
+        bounds.end_row,
+        bounds.prompt_glyph_byte,
+        bounds.top_rule_width,
+    ))
 }
 
 fn agy_screen_has_modal_dialog(screen: &str) -> bool {
@@ -1500,6 +1386,7 @@ pub fn explain_to_json_value(explain: &DetectionExplain) -> serde_json::Value {
                 "state": agent_state_label(rule.state),
                 "matched": rule.matched,
                 "evidence": {
+                    "builtin": &rule.evidence.builtin,
                     "contains": &rule.evidence.contains,
                     "regex": &rule.evidence.regex,
                     "line_regex": &rule.evidence.line_regex,
@@ -1533,6 +1420,7 @@ pub fn explain_to_json_value(explain: &DetectionExplain) -> serde_json::Value {
                 "matched": rule.matched,
                 "shared": rule.shared,
                 "evidence": {
+                    "builtin": &rule.evidence.builtin,
                     "contains": &rule.evidence.contains,
                     "regex": &rule.evidence.regex,
                     "line_regex": &rule.evidence.line_regex,
@@ -1581,6 +1469,7 @@ pub fn input_prompt_kind_label(kind: InputPromptKind) -> &'static str {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct ParsedRemoteManifest {
     pub(crate) manifest: AgentManifest,
     pub(crate) version: ManifestVersion,
@@ -1662,6 +1551,16 @@ fn validate_manifest(manifest: &AgentManifest) -> Result<(), String> {
                 rule.id, TOP_NON_EMPTY_LINES_ENGINE_VERSION
             ));
         }
+        if rule.builtin.is_some()
+            && manifest
+                .min_engine_version
+                .is_some_and(|version| version < BUILTIN_MATCHER_ENGINE_VERSION)
+        {
+            return Err(format!(
+                "rule {} uses builtin matcher but min_engine_version is below {}",
+                rule.id, BUILTIN_MATCHER_ENGINE_VERSION
+            ));
+        }
         validate_rule_gate(rule, &mut complexity)
             .map_err(|err| format!("rule {} has invalid matcher gates: {err}", rule.id))?;
     }
@@ -1692,7 +1591,13 @@ fn validate_rule_gate(
     rule: &ManifestRule,
     complexity: &mut ManifestComplexity,
 ) -> Result<(), String> {
-    validate_gate(&manifest_gate_from_rule(rule), "rule", 0, complexity)
+    validate_gate(
+        &manifest_gate_from_rule(rule),
+        "rule",
+        0,
+        rule.builtin.is_none(),
+        complexity,
+    )
 }
 
 fn validate_input_rule_gate(
@@ -1703,6 +1608,7 @@ fn validate_input_rule_gate(
         &manifest_gate_from_input_rule(rule),
         "input rule",
         0,
+        true,
         complexity,
     )
 }
@@ -1711,6 +1617,7 @@ fn validate_gate(
     gate: &ManifestGate,
     context: &str,
     depth: usize,
+    require_positive: bool,
     complexity: &mut ManifestComplexity,
 ) -> Result<(), String> {
     if depth > MAX_GATE_DEPTH {
@@ -1721,16 +1628,16 @@ fn validate_gate(
         return Err(format!("manifest exceeds max gate count {MAX_TOTAL_GATES}"));
     }
     validate_matcher_limits(gate, context, complexity)?;
-    if !gate_has_positive_matcher(gate) {
+    if require_positive && !gate_has_positive_matcher(gate) {
         return Err(format!("{context} must contain a positive matcher"));
     }
     validate_regex_patterns(&gate.regex, context, "regex")?;
     validate_regex_patterns(&gate.line_regex, context, "line_regex")?;
     for nested in &gate.all {
-        validate_gate(nested, "all gate", depth + 1, complexity)?;
+        validate_gate(nested, "all gate", depth + 1, true, complexity)?;
     }
     for nested in &gate.any {
-        validate_gate(nested, "any gate", depth + 1, complexity)?;
+        validate_gate(nested, "any gate", depth + 1, true, complexity)?;
     }
     for nested in &gate.not_gate {
         if !gate_has_any_matcher(nested) {
@@ -1760,10 +1667,10 @@ fn validate_not_gate(
     validate_regex_patterns(&gate.regex, "not gate", "regex")?;
     validate_regex_patterns(&gate.line_regex, "not gate", "line_regex")?;
     for nested in &gate.all {
-        validate_gate(nested, "not all gate", depth + 1, complexity)?;
+        validate_gate(nested, "not all gate", depth + 1, true, complexity)?;
     }
     for nested in &gate.any {
-        validate_gate(nested, "not any gate", depth + 1, complexity)?;
+        validate_gate(nested, "not any gate", depth + 1, true, complexity)?;
     }
     for nested in &gate.not_gate {
         validate_not_gate(nested, depth + 1, complexity)?;
@@ -1960,6 +1867,7 @@ fn compiled_rule_matches(rule: &CompiledRule, text: &str) -> bool {
 
 fn rule_evidence(rule: &ManifestRule, region_text: &str) -> RuleEvidence {
     RuleEvidence {
+        builtin: rule.builtin.map(|matcher| matcher.as_str().to_string()),
         contains: rule.contains.clone(),
         regex: rule.regex.clone(),
         line_regex: rule.line_regex.clone(),
@@ -1973,6 +1881,7 @@ fn rule_evidence(rule: &ManifestRule, region_text: &str) -> RuleEvidence {
 
 fn input_rule_evidence(rule: &InputManifestRule, region_text: &str) -> RuleEvidence {
     RuleEvidence {
+        builtin: None,
         contains: rule.contains.clone(),
         regex: rule.regex.clone(),
         line_regex: rule.line_regex.clone(),
@@ -2090,6 +1999,7 @@ fn region_count(spec: &str, name: &str) -> Option<usize> {
 }
 
 const TOP_NON_EMPTY_LINES_ENGINE_VERSION: u32 = 3;
+const BUILTIN_MATCHER_ENGINE_VERSION: u32 = 6;
 const MAX_TOP_REGION_LINE_COUNT: usize = u16::MAX as usize;
 
 fn top_region_count(spec: &str) -> Option<usize> {

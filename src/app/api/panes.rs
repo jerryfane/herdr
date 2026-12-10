@@ -2197,6 +2197,7 @@ impl App {
         id: String,
         params: PaneReportAgentParams,
     ) -> String {
+        self.drain_direct_input_meta_at_api_boundary();
         let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };
@@ -2635,6 +2636,7 @@ impl App {
             );
         }
         let composer_baseline = runtime.detection_content_seq();
+        let runtime_epoch = runtime.epoch();
         // Control bytes inside a paste are pasted text, not keys.
         let aborts_turn =
             !params.bracketed && super::super::api_helpers::api_text_aborts_turn(&params.text);
@@ -2644,19 +2646,42 @@ impl App {
         } else {
             Bytes::from(params.text)
         };
-        if let Err(err) = runtime.try_send_bytes(bytes) {
+        let terminal_id = self.pane_terminal_id(ws_idx, pane_id);
+        let (pending_attribution, hook) = if !bytes.is_empty() {
+            if let Some(terminal_id) = terminal_id {
+                let (pending, hook) = crate::app::creation::PendingByteZeroAttribution::new(
+                    std::sync::Arc::clone(&self.byte_zero_attribution_queue),
+                    self.event_tx.clone(),
+                    crate::app::creation::OrdinaryInputAttribution {
+                        terminal_id,
+                        runtime_epoch,
+                        composer_write: Some((
+                            crate::terminal::ComposerInputSource::Api,
+                            composer_baseline,
+                            true,
+                            false,
+                        )),
+                        origins: crate::app::creation::TurnOriginSummary::from_origin(
+                            wrote_input
+                                .then(|| crate::app::creation::input_origin(params.input_source)),
+                        ),
+                    },
+                );
+                (Some(pending), Some(hook))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
+            return pane_not_found(id, &params.pane_id);
+        };
+        if let Err(err) = runtime.try_send_bytes_with_hook(bytes, hook) {
             return encode_error(id, "pane_send_failed", err.to_string());
         }
-        self.record_pane_composer_write(
-            ws_idx,
-            pane_id,
-            crate::terminal::ComposerInputSource::Api,
-            composer_baseline,
-            true,
-            false,
-        );
-        if wrote_input {
-            self.record_pane_input_source(ws_idx, pane_id, params.input_source);
+        if let Some(pending) = pending_attribution {
+            pending.finish(self);
         }
         if aborts_turn {
             let terminal_id = self
@@ -2688,6 +2713,7 @@ impl App {
             return pane_not_found(id, &params.pane_id);
         };
         let composer_baseline = runtime.detection_content_seq();
+        let runtime_epoch = runtime.epoch();
         let aborts_turn = super::super::api_helpers::api_text_aborts_turn(&params.text)
             || super::super::api_helpers::api_keys_abort_turn(&params.keys);
         let bytes = match super::super::api_helpers::encode_api_input(
@@ -2702,19 +2728,42 @@ impl App {
             return encode_error(id, "pane_send_failed", err.to_string());
         }
         let wrote_input = !bytes.is_empty();
-        if let Err(err) = runtime.try_send_bytes(Bytes::from(bytes)) {
+        let create_if_absent = !params.text.is_empty();
+        let terminal_id = self.pane_terminal_id(ws_idx, pane_id);
+        let (pending_attribution, hook) = if wrote_input {
+            if let Some(terminal_id) = terminal_id {
+                let (pending, hook) = crate::app::creation::PendingByteZeroAttribution::new(
+                    std::sync::Arc::clone(&self.byte_zero_attribution_queue),
+                    self.event_tx.clone(),
+                    crate::app::creation::OrdinaryInputAttribution {
+                        terminal_id,
+                        runtime_epoch,
+                        composer_write: Some((
+                            crate::terminal::ComposerInputSource::Api,
+                            composer_baseline,
+                            create_if_absent,
+                            false,
+                        )),
+                        origins: crate::app::creation::TurnOriginSummary::from_origin(Some(
+                            crate::app::creation::input_origin(params.input_source),
+                        )),
+                    },
+                );
+                (Some(pending), Some(hook))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
+            return pane_not_found(id, &params.pane_id);
+        };
+        if let Err(err) = runtime.try_send_bytes_with_hook(Bytes::from(bytes), hook) {
             return encode_error(id, "pane_send_failed", err.to_string());
         }
-        self.record_pane_composer_write(
-            ws_idx,
-            pane_id,
-            crate::terminal::ComposerInputSource::Api,
-            composer_baseline,
-            !params.text.is_empty(),
-            false,
-        );
-        if wrote_input {
-            self.record_pane_input_source(ws_idx, pane_id, params.input_source);
+        if let Some(pending) = pending_attribution {
+            pending.finish(self);
         }
         if aborts_turn {
             let terminal_id = self
@@ -2828,26 +2877,53 @@ impl App {
         };
         // Attribution follows the keys the pane accepted: none for a request
         // that wrote nothing, and the accepted ones even when a later key fails.
-        let mut wrote_input = false;
-        for bytes in encoded_keys.into_iter().filter(|bytes| !bytes.is_empty()) {
-            if let Err(err) = runtime.try_send_bytes(Bytes::from(bytes)) {
-                if wrote_input {
-                    self.record_pane_input_source(ws_idx, pane_id, params.input_source);
+        let terminal_id = self.pane_terminal_id(ws_idx, pane_id);
+        let origin = crate::app::creation::input_origin(params.input_source);
+        let mut accepted = Vec::new();
+        let mut send_error = None;
+        let attribution_queue = std::sync::Arc::clone(&self.byte_zero_attribution_queue);
+        let event_tx = self.event_tx.clone();
+        if let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) {
+            let runtime_epoch = runtime.epoch();
+            for bytes in encoded_keys.into_iter().filter(|bytes| !bytes.is_empty()) {
+                let (pending, hook) = if let Some(terminal_id) = terminal_id.as_ref() {
+                    let (pending, hook) = crate::app::creation::PendingByteZeroAttribution::new(
+                        std::sync::Arc::clone(&attribution_queue),
+                        event_tx.clone(),
+                        crate::app::creation::OrdinaryInputAttribution {
+                            terminal_id: terminal_id.clone(),
+                            runtime_epoch,
+                            composer_write: Some((
+                                crate::terminal::ComposerInputSource::Api,
+                                composer_baseline,
+                                false,
+                                false,
+                            )),
+                            origins: crate::app::creation::TurnOriginSummary::from_origin(Some(
+                                origin,
+                            )),
+                        },
+                    );
+                    (Some(pending), Some(hook))
+                } else {
+                    (None, None)
+                };
+                if let Err(err) = runtime.try_send_bytes_with_hook(Bytes::from(bytes), hook) {
+                    send_error = Some(err);
+                    break;
                 }
-                return encode_error(id, "pane_send_failed", err.to_string());
+                if let Some(pending) = pending {
+                    accepted.push(pending);
+                }
             }
-            wrote_input = true;
+        } else {
+            return pane_not_found(id, &params.pane_id);
         }
-        self.record_pane_composer_write(
-            ws_idx,
-            pane_id,
-            crate::terminal::ComposerInputSource::Api,
-            composer_baseline,
-            false,
-            false,
-        );
-        if wrote_input {
-            self.record_pane_input_source(ws_idx, pane_id, params.input_source);
+        for pending in accepted {
+            pending.finish(self);
+        }
+        if let Some(err) = send_error {
+            return encode_error(id, "pane_send_failed", err.to_string());
         }
         if super::super::api_helpers::api_keys_abort_turn(&params.keys) {
             let terminal_id = self

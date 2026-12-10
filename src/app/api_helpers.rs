@@ -49,6 +49,41 @@ pub(super) fn sanitize_bracketed_paste_text(text: &str) -> std::borrow::Cow<'_, 
     text
 }
 
+/// Prompt text that has already been sanitized for its target bracketed-paste
+/// mode so encoders cannot accidentally wrap unsanitized bytes or re-scan text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SanitizedPromptText<'a> {
+    text: std::borrow::Cow<'a, str>,
+    bracketed: bool,
+}
+
+impl<'a> SanitizedPromptText<'a> {
+    pub(super) fn new(text: &'a str, bracketed: bool) -> Self {
+        let text = if bracketed {
+            sanitize_bracketed_paste_text(text)
+        } else {
+            std::borrow::Cow::Borrowed(text)
+        };
+        Self { text, bracketed }
+    }
+
+    pub(super) fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    pub(super) fn bracketed(&self) -> bool {
+        self.bracketed
+    }
+
+    pub(super) fn push_space(&mut self) {
+        self.text.to_mut().push(' ');
+    }
+}
+
 pub(super) fn encode_api_text_with_bracketed(text: &str, bracketed: bool) -> Vec<u8> {
     if bracketed {
         bracketed_paste(text)
@@ -83,37 +118,35 @@ pub(super) fn encode_api_keys(
     Ok(encoded_keys)
 }
 
+fn encode_enter_key(runtime: &crate::terminal::TerminalRuntime) -> Vec<u8> {
+    let enter = crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    runtime.encode_terminal_key(enter.into())
+}
+
+/// Single prepared-payload encoder for API prompt submissions. Callers must
+/// construct a [`SanitizedPromptText`] first so unsanitized text cannot bypass
+/// paste-end stripping and Enter encoding is never duplicated.
+pub(super) fn encode_prepared_submission_parts(
+    runtime: &crate::terminal::TerminalRuntime,
+    prepared: &SanitizedPromptText<'_>,
+) -> (Vec<u8>, Vec<u8>) {
+    let text = if prepared.bracketed() {
+        format!("\x1b[200~{}\x1b[201~", prepared.as_str()).into_bytes()
+    } else {
+        prepared.as_str().as_bytes().to_vec()
+    };
+    (text, encode_enter_key(runtime))
+}
+
 pub(super) fn encode_api_submission_parts_with_bracketed(
     runtime: &crate::terminal::TerminalRuntime,
     text: &str,
     bracketed: bool,
 ) -> (Vec<u8>, Vec<u8>) {
-    let text = encode_api_text_with_bracketed(text, bracketed);
-    let enter = crossterm::event::KeyEvent::new(
-        crossterm::event::KeyCode::Enter,
-        crossterm::event::KeyModifiers::NONE,
-    );
-    (text, runtime.encode_terminal_key(enter.into()))
-}
-
-/// Like [`encode_api_submission_parts_with_bracketed`], when `text` has
-/// already passed [`sanitize_bracketed_paste_text`] so we avoid re-scanning it.
-pub(super) fn encode_sanitized_api_submission_parts(
-    runtime: &crate::terminal::TerminalRuntime,
-    text: &str,
-    bracketed: bool,
-) -> (Vec<u8>, Vec<u8>) {
-    let text = if bracketed {
-        debug_assert!(!text.contains("\x1b[201~"));
-        format!("\x1b[200~{text}\x1b[201~").into_bytes()
-    } else {
-        text.as_bytes().to_vec()
-    };
-    let enter = crossterm::event::KeyEvent::new(
-        crossterm::event::KeyCode::Enter,
-        crossterm::event::KeyModifiers::NONE,
-    );
-    (text, runtime.encode_terminal_key(enter.into()))
+    encode_prepared_submission_parts(runtime, &SanitizedPromptText::new(text, bracketed))
 }
 
 pub(super) fn encode_api_submission_parts(

@@ -63,27 +63,47 @@ impl Ord for OrderedAppEvent {
 }
 
 #[derive(Debug, Default)]
+struct PendingSendSets {
+    all: BTreeSet<u64>,
+    lifecycle: BTreeSet<u64>,
+}
+
+#[derive(Debug, Default)]
 struct PendingEventSends {
     count: AtomicUsize,
-    seqs: Mutex<BTreeSet<u64>>,
+    lifecycle_count: AtomicUsize,
+    seqs: Mutex<PendingSendSets>,
     notify: Notify,
 }
 
 impl PendingEventSends {
-    fn begin_send(&self) -> (u64, PendingSendGuard<'_>) {
+    fn begin_send(&self, affects_lifecycle: bool) -> (u64, PendingSendGuard<'_>) {
         let mut seqs = self.seqs.lock().unwrap_or_else(PoisonError::into_inner);
         let seq = next_app_event_order_seq();
-        seqs.insert(seq);
+        seqs.all.insert(seq);
         self.count.fetch_add(1, Ordering::AcqRel);
-        (seq, PendingSendGuard { pending: self, seq })
+        if affects_lifecycle {
+            seqs.lifecycle.insert(seq);
+            self.lifecycle_count.fetch_add(1, Ordering::AcqRel);
+        }
+        (
+            seq,
+            PendingSendGuard {
+                pending: self,
+                seq,
+                affects_lifecycle,
+            },
+        )
     }
 
-    fn remove(&self, seq: u64) {
-        let removed = self
-            .seqs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&seq);
+    fn remove(&self, seq: u64, affects_lifecycle: bool) {
+        let mut seqs = self.seqs.lock().unwrap_or_else(PoisonError::into_inner);
+        let removed = seqs.all.remove(&seq);
+        let removed_lifecycle = affects_lifecycle && seqs.lifecycle.remove(&seq);
+        drop(seqs);
+        if removed_lifecycle {
+            self.lifecycle_count.fetch_sub(1, Ordering::AcqRel);
+        }
         if removed {
             self.count.fetch_sub(1, Ordering::AcqRel);
             self.notify.notify_waiters();
@@ -101,6 +121,19 @@ impl PendingEventSends {
         self.seqs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .all
+            .first()
+            .copied()
+    }
+
+    fn min_lifecycle_seq(&self) -> Option<u64> {
+        if self.lifecycle_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.seqs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .lifecycle
             .first()
             .copied()
     }
@@ -109,11 +142,12 @@ impl PendingEventSends {
 struct PendingSendGuard<'a> {
     pending: &'a PendingEventSends,
     seq: u64,
+    affects_lifecycle: bool,
 }
 
 impl Drop for PendingSendGuard<'_> {
     fn drop(&mut self) {
-        self.pending.remove(self.seq);
+        self.pending.remove(self.seq, self.affects_lifecycle);
     }
 }
 
@@ -128,7 +162,9 @@ pub struct AppEventSender {
 
 impl AppEventSender {
     pub async fn send(&self, event: AppEvent) -> Result<(), mpsc::error::SendError<AppEvent>> {
-        let (order_seq, _guard) = self.pending_sends.begin_send();
+        let (order_seq, _guard) = self
+            .pending_sends
+            .begin_send(event.affects_agent_lifecycle());
         match self.inner.try_send(SequencedAppEvent { order_seq, event }) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Closed(item)) => Err(mpsc::error::SendError(item.event)),
@@ -142,7 +178,9 @@ impl AppEventSender {
 
     #[allow(clippy::result_large_err)]
     pub fn try_send(&self, event: AppEvent) -> Result<(), mpsc::error::TrySendError<AppEvent>> {
-        let (order_seq, _guard) = self.pending_sends.begin_send();
+        let (order_seq, _guard) = self
+            .pending_sends
+            .begin_send(event.affects_agent_lifecycle());
         self.try_send_with_seq(order_seq, event)
     }
 
@@ -166,7 +204,9 @@ impl AppEventSender {
 
     #[allow(clippy::result_large_err)]
     pub fn blocking_send(&self, event: AppEvent) -> Result<(), mpsc::error::SendError<AppEvent>> {
-        let (order_seq, _guard) = self.pending_sends.begin_send();
+        let (order_seq, _guard) = self
+            .pending_sends
+            .begin_send(event.affects_agent_lifecycle());
         match self.inner.try_send(SequencedAppEvent { order_seq, event }) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Closed(item)) => Err(mpsc::error::SendError(item.event)),
@@ -287,9 +327,55 @@ impl AppEventReceiver {
         self.pending_sends.min_seq()
     }
 
+    pub(crate) fn min_pending_lifecycle_send_seq(&self) -> Option<u64> {
+        self.pending_sends.min_lifecycle_seq()
+    }
+
     pub(crate) fn min_queued_seq(&mut self) -> Option<u64> {
         self.drain_inner_into_buffer();
         self.buffered.peek().map(|top| top.0 .0.order_seq)
+    }
+
+    /// Remove a specific already-consumed `ByteZeroAttributionWake` by its
+    /// unique `order_seq` when a synchronous caller eagerly drained the queue
+    /// inline, avoiding a spurious no-op wakeup event on `event_rx`.
+    pub(crate) fn discard_byte_zero_wake(&mut self, target_seq: u64) {
+        self.drain_inner_into_buffer();
+        let matches_target = |entry: &Reverse<OrderedAppEvent>| {
+            entry.0 .0.order_seq == target_seq
+                && matches!(
+                    entry.0 .0.event,
+                    AppEvent::ByteZeroAttributionWake { up_to_seq } if up_to_seq == target_seq
+                )
+        };
+        if self.buffered.iter().any(matches_target) {
+            self.buffered = std::mem::take(&mut self.buffered)
+                .into_iter()
+                .filter(|entry| !matches_target(entry))
+                .collect();
+        }
+    }
+
+    /// Lowest causal `order_seq` among already-queued internal events that
+    /// affect agent lifecycle or turn attribution. Falls back conservatively to
+    /// the lowest buffered `order_seq` if the bounded channel still holds
+    /// uninspected events beyond `buffered`.
+    pub(crate) fn min_queued_lifecycle_seq(&mut self) -> Option<u64> {
+        self.drain_inner_into_buffer();
+        let buffered_lifecycle = self
+            .buffered
+            .iter()
+            .filter(|entry| entry.0 .0.event.affects_agent_lifecycle())
+            .map(|entry| entry.0 .0.order_seq)
+            .min();
+        if !self.inner.is_empty() {
+            let buffered_min = self.buffered.peek().map(|top| top.0 .0.order_seq);
+            return match (buffered_lifecycle, buffered_min) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        buffered_lifecycle
     }
 }
 
@@ -600,16 +686,6 @@ pub enum AppEvent {
     /// (and any forgotten span it widens) reaches the pane snapshot without
     /// waiting for the next agent state change or prompt.
     BrokeredPromptDelivered { terminal_id: String },
-    /// A survey-deferred `agent.prompt` actually wrote its prompt bytes to the
-    /// PTY at the guarded write boundary: commit its composer authorship,
-    /// submit watch, and turn origin only now (never before the write occurs).
-    DeferredPromptAttributionCommitted {
-        terminal_id: String,
-        attempt_id: String,
-        baseline_content_seq: u64,
-        origin: crate::terminal::TurnOrigin,
-        submit_watch: std::sync::Arc<crate::terminal::PromptSubmitWatch>,
-    },
     /// A plugin action or event command finished.
     PluginCommandFinished {
         log_id: String,
@@ -628,9 +704,27 @@ pub enum AppEvent {
     /// Direct fast-path PTY input was written off the app loop; drain
     /// ordered composer/origin/turn-abort metadata up to `up_to_seq` onto `AppState`.
     DirectInputMeta { up_to_seq: u64 },
+    /// Wakeup for retained byte-0 PTY attribution entries queued durably in
+    /// `App::byte_zero_attribution_queue` up to `up_to_seq`.
+    ByteZeroAttributionWake { up_to_seq: u64 },
 }
 
 impl AppEvent {
+    pub(crate) fn affects_agent_lifecycle(&self) -> bool {
+        matches!(
+            self,
+            Self::PaneDied { .. }
+                | Self::WorktreeRuntimeRestoreFailed { .. }
+                | Self::AgentProcessDetected { .. }
+                | Self::StateChanged { .. }
+                | Self::InputStateChanged { .. }
+                | Self::HookStateReported { .. }
+                | Self::ReportedAgentShellReturned { .. }
+                | Self::HookAuthorityCleared { .. }
+                | Self::HookAgentReleased { .. }
+        )
+    }
+
     pub(crate) fn detector_runtime(&self) -> Option<(PaneId, Option<u64>)> {
         match self {
             Self::AgentProcessDetected {

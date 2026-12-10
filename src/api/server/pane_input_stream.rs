@@ -956,9 +956,14 @@ mod tests {
         assert!(
             matches!(
                 event_rx.try_recv(),
-                Ok(crate::events::AppEvent::DirectInputMeta { .. })
+                Ok(crate::events::AppEvent::DirectInputMeta { .. }
+                    | crate::events::AppEvent::ByteZeroAttributionWake { .. })
             ),
             "direct input must emit coalesced metadata event"
+        );
+        assert!(
+            event_rx.try_recv().is_err(),
+            "contiguous direct input frames must coalesce into a single wake event"
         );
 
         drop(client);

@@ -34,13 +34,7 @@ const RADIO_MARKERS: [&str; 6] = ["○", "◉", "\u{f10c}", "\u{f192}", "( )", "
 /// panel's left and right borders and a text field's rail. `LEFT_EDGE` and
 /// `RIGHT_EDGE` contain both.
 pub(crate) const BOX_VERTICAL: [char; 2] = ['│', '|'];
-/// Characters that may sit left of the cursor slot: padding and the panel's
-/// left border.
-pub(crate) const LEFT_EDGE: [char; 5] = [' ', '│', '|', '┃', '║'];
-/// Characters that may close a row on the right: the panel border and the
-/// scrollbar track/thumb of a long list.
-pub(crate) const RIGHT_EDGE: [char; 12] =
-    ['│', '|', '┃', '║', '█', '▐', '▌', '░', '▒', '▓', '╎', '┆'];
+use crate::detect::screen_chrome::{trim_right_edge, LEFT_EDGE};
 const NOTE_MARKER: &str = "✎ note";
 /// Status line text omp's older select lists show once the user typed a
 /// filter; a filtered list hides and reorders rows, so it is never driven.
@@ -292,18 +286,6 @@ fn block_is_filtered(lines: &[&str], highlighted: usize, end: usize) -> bool {
         .take(end + FILTER_STATUS_REACH)
         .skip(highlighted)
         .any(|line| line.contains(FILTER_STATUS))
-}
-
-pub(crate) fn trim_right_edge(line: &str) -> &str {
-    let mut line = line.trim_end();
-    // Border plus scrollbar at most; more would start eating label text.
-    for _ in 0..2 {
-        match line.strip_suffix(RIGHT_EDGE) {
-            Some(rest) => line = rest.trim_end(),
-            None => break,
-        }
-    }
-    line
 }
 
 fn normalize_row(text: &str) -> String {

@@ -31,8 +31,10 @@ use crate::detect::agy_screen::{
     screen_has_proactive_feedback_survey, screen_has_write_in_prompt,
 };
 
+use crate::detect::screen_chrome::{trim_right_edge, LEFT_EDGE};
+
 use super::form::{Action, FormPane};
-use super::selector::{trim_right_edge, LEFT_EDGE, SETTLE_POLLS};
+use super::selector::SETTLE_POLLS;
 
 /// Cursor glyphs accepted for `agy`'s highlighted option row (`> ` by default).
 const AGY_CURSOR_GLYPHS: [char; 3] = ['>', '❯', '▸'];

@@ -1,6 +1,6 @@
 id = "agy"
 version = "2026.12.09.1"
-min_engine_version = 5
+min_engine_version = 6
 updated_at = "2026-12-09T00:00:00Z"
 aliases = ["antigravity", "antigravity-cli"]
 
@@ -37,16 +37,19 @@ region = "prompt_box_body"
 # turn state (idle, working, or blocked on an ask dialog). Preserve the previous
 # state while it occupies the bottom interactive region; never match old scrollback
 # text above a normal composer or conversation output.
+#
+# Engine-6 explicit builtin opt-in delegates exact bottom-region / CRLF /
+# border-agnostic survey recognition to the single canonical parser in
+# `detect::agy_screen::screen_has_proactive_feedback_survey`. Custom overrides
+# without `builtin = "agy_proactive_feedback_survey"` evaluate their own gates
+# normally, and older engine-5 evaluators reject `min_engine_version = 6`.
 [[rules]]
 id = "proactive_feedback_survey"
 state = "unknown"
 priority = 310
-region = "bottom_non_empty_lines(12)"
+region = "whole_recent"
 skip_state_update = true
-regex = ['''(?m)^[ │|]*How's(?: +| *\r?\n[ │|]*)the(?: +| *\r?\n[ │|]*)CLI(?: +| *\r?\n[ │|]*)experience(?: +| *\r?\n[ │|]*)so(?: +| *\r?\n[ │|]*)far\?(?:(?: +| *\r?\n[ │|]*)Help(?: +| *\r?\n[ │|]*)us(?: +| *\r?\n[ │|]*)improve:)?(?: +| *\r?\n[ │|]*)\[1\](?: +| *\r?\n[ │|]*)Good(?: +| *\r?\n[ │|]*)\[2\](?: +| *\r?\n[ │|]*)Fine(?: +| *\r?\n[ │|]*)\[3\](?: +| *\r?\n[ │|]*)Bad(?: +| *\r?\n[ │|]*)\[0\](?: +| *\r?\n[ │|]*)Skip[ │|]*(?:\r?\n[ │|]*)*(?:esc to cancel(?:  [^\n]*)?[ │|]*(?:\r?\n[ │|]*)*)?\z''']
-not = [
-  { regex = ['''(?m)^[ │|]*How's[^\n]*\[0\] +Skip[ │|]*(?:\r?\n[ │|]*)*(?:esc to cancel(?:  [^\n]*)?[ │|]*(?:\r?\n[ │|]*)*)?\z'''] },
-]
+builtin = "agy_proactive_feedback_survey"
 
 [[rules]]
 id = "permission_prompt"

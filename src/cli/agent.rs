@@ -240,8 +240,12 @@ fn print_agent_explain_text(explain: &serde_json::Value, verbose: bool) {
                 rule["state"].as_str().unwrap_or("unknown")
             );
             let evidence = &rule["evidence"];
+            let builtin = evidence["builtin"]
+                .as_str()
+                .map(|name| format!("builtin={name} "))
+                .unwrap_or_default();
             println!(
-                "    matchers: contains={:?} regex={:?} line_regex={:?} all={} any={} not={}",
+                "    matchers: {builtin}contains={:?} regex={:?} line_regex={:?} all={} any={} not={}",
                 evidence["contains"],
                 evidence["regex"],
                 evidence["line_regex"],

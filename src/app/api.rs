@@ -99,22 +99,6 @@ impl App {
                 // Only the saved snapshot changes; nothing on screen does.
                 false
             }
-            AppEvent::DeferredPromptAttributionCommitted {
-                terminal_id,
-                attempt_id,
-                baseline_content_seq,
-                origin,
-                submit_watch,
-            } => {
-                self.handle_deferred_prompt_attribution_committed(
-                    &terminal_id,
-                    attempt_id,
-                    baseline_content_seq,
-                    origin,
-                    submit_watch,
-                );
-                false
-            }
             AppEvent::AgentSessionTransferPrepared {
                 terminal_id,
                 transfer_id,
@@ -233,7 +217,9 @@ impl App {
                 self.handle_api_worktree_read_finished(*result);
                 changes_workspace
             }
-            ev @ (AppEvent::TerminalBell { .. } | AppEvent::DirectInputMeta { .. }) => {
+            ev @ (AppEvent::TerminalBell { .. }
+            | AppEvent::DirectInputMeta { .. }
+            | AppEvent::ByteZeroAttributionWake { .. }) => {
                 self.handle_internal_event(ev);
                 false
             }
@@ -405,7 +391,9 @@ impl App {
             return Vec::new();
         }
 
-        if let AppEvent::DirectInputMeta { up_to_seq } = ev {
+        if let AppEvent::DirectInputMeta { up_to_seq }
+        | AppEvent::ByteZeroAttributionWake { up_to_seq } = ev
+        {
             self.drain_direct_input_meta_up_to(up_to_seq);
             return Vec::new();
         }
@@ -494,24 +482,6 @@ impl App {
 
         if let AppEvent::BrokeredPromptDelivered { terminal_id } = ev {
             self.handle_brokered_prompt_delivered(&terminal_id);
-            return Vec::new();
-        }
-
-        if let AppEvent::DeferredPromptAttributionCommitted {
-            terminal_id,
-            attempt_id,
-            baseline_content_seq,
-            origin,
-            submit_watch,
-        } = ev
-        {
-            self.handle_deferred_prompt_attribution_committed(
-                &terminal_id,
-                attempt_id,
-                baseline_content_seq,
-                origin,
-                submit_watch,
-            );
             return Vec::new();
         }
 
@@ -1582,7 +1552,9 @@ impl App {
         &mut self,
         sequenced: crate::events::SequencedAppEvent,
     ) -> Option<AppEvent> {
-        if let AppEvent::DirectInputMeta { up_to_seq } = sequenced.event {
+        if let AppEvent::DirectInputMeta { up_to_seq }
+        | AppEvent::ByteZeroAttributionWake { up_to_seq } = sequenced.event
+        {
             let mut cutoff = up_to_seq;
             if let Some(min_pending) = self.event_rx.min_pending_send_seq() {
                 cutoff = cutoff.min(min_pending.saturating_sub(1));
@@ -1593,6 +1565,7 @@ impl App {
             self.drain_direct_input_meta_up_to(cutoff);
             if cutoff < up_to_seq {
                 self.direct_input_meta_queue.notify_overflow();
+                self.byte_zero_attribution_queue.notify_overflow();
             }
             return None;
         }
@@ -1616,50 +1589,86 @@ impl App {
         meta: crate::api::input_registry::SequencedDirectInputMeta,
     ) {
         let terminal_id = &meta.terminal_id;
-        let Some(runtime) = self.terminal_runtimes.get(terminal_id) else {
+        let Some(runtime) = self.runtime_for_terminal_id(terminal_id) else {
             return;
         };
         if !runtime.matches_direct_input_handle(&meta.handle) {
             return;
         }
-        self.record_terminal_composer_write(
-            terminal_id,
-            crate::terminal::ComposerInputSource::Api,
-            meta.composer_baseline,
-            true,
-            false,
-        );
-        if meta.wrote_input {
-            if meta.saw_mine_origin {
-                self.record_terminal_input_origin(terminal_id, crate::terminal::TurnOrigin::Mine);
-            }
-            if meta.last_origin == Some(crate::terminal::TurnOrigin::Other) {
-                self.record_terminal_input_origin(terminal_id, crate::terminal::TurnOrigin::Other);
-            }
+        if let Some(terminal) = self.state.terminals.get_mut(terminal_id) {
+            terminal.mark_turn_aborted_at(meta.aborted_at);
         }
-        if let Some(aborted_at) = meta.aborted_at {
-            if let Some(terminal) = self.state.terminals.get_mut(terminal_id) {
-                terminal.mark_turn_aborted_at(aborted_at);
+    }
+
+    fn apply_byte_zero_attribution(
+        &mut self,
+        entry: crate::app::creation::SequencedByteZeroAttribution,
+    ) {
+        match entry.payload {
+            crate::app::creation::ByteZeroAttributionPayload::Prompt {
+                terminal_id,
+                runtime_epoch,
+                attempt_id,
+                baseline_content_seq,
+                origin,
+                submit_watch,
+            } => {
+                self.handle_prompt_attribution_committed(
+                    terminal_id.as_str(),
+                    Some(runtime_epoch),
+                    entry.write_seq,
+                    attempt_id,
+                    baseline_content_seq,
+                    origin,
+                    submit_watch,
+                );
+            }
+            crate::app::creation::ByteZeroAttributionPayload::Ordinary {
+                terminal_id,
+                runtime_epoch,
+                direct_handle,
+                composer_write,
+                origins,
+                _receipt_permit: _,
+            } => {
+                let (origin_buf, origin_len) = origins.to_origins();
+                self.handle_input_attribution_committed(
+                    terminal_id.as_str(),
+                    runtime_epoch,
+                    direct_handle.as_ref(),
+                    entry.write_seq,
+                    composer_write,
+                    &origin_buf[..origin_len],
+                );
             }
         }
     }
 
-    /// Apply every queued direct-input metadata entry causally at or before
-    /// `up_to_seq`, leaving any later entries intact for subsequent events.
+    /// Apply every retained byte-0 attribution (prompt, ordinary, and direct
+    /// input — strictly in ascending PTY `write_seq` order) and direct turn-abort
+    /// entry causally at or before `up_to_seq`, leaving any later entries intact
+    /// for subsequent events.
     pub(crate) fn drain_direct_input_meta_up_to(&mut self, up_to_seq: u64) {
-        if !self.direct_input_meta_queue.has_entries() {
-            return;
+        if self.byte_zero_attribution_queue.has_entries() {
+            for entry in self.byte_zero_attribution_queue.drain_up_to(up_to_seq) {
+                self.apply_byte_zero_attribution(entry);
+            }
         }
-        for meta in self.direct_input_meta_queue.drain_up_to(up_to_seq) {
-            self.apply_direct_input_meta(meta);
+        if self.direct_input_meta_queue.has_entries() {
+            for meta in self.direct_input_meta_queue.drain_up_to(up_to_seq) {
+                self.apply_direct_input_meta(meta);
+            }
         }
     }
 
-    /// Flush remaining direct-input metadata once `event_rx` is empty, bounded
-    /// by any in-flight `AppEventSender::send().await` whose `order_seq` was
-    /// already stamped before waiting on channel space.
+    /// Flush remaining direct-input turn-abort metadata and retained byte-0
+    /// attributions once `event_rx` is empty, bounded by any in-flight
+    /// `AppEventSender::send().await` whose `order_seq` was already stamped
+    /// before waiting on channel space.
     pub(crate) fn flush_pending_direct_input_meta(&mut self) {
-        if !self.direct_input_meta_queue.has_entries() {
+        if !self.direct_input_meta_queue.has_entries()
+            && !self.byte_zero_attribution_queue.has_entries()
+        {
             return;
         }
         let mut cutoff = crate::events::current_app_event_order_seq();
@@ -1671,11 +1680,32 @@ impl App {
         }
     }
 
+    /// Drain already-written byte-0 attributions and direct turn-abort metadata
+    /// at the API boundary up to the current causal event sequence, bounded by
+    /// any earlier queued or pending-send lifecycle event (so same-pane
+    /// `StateChanged` / `PaneDied` / hook events are NEVER overtaken) while
+    /// never stalling behind unrelated pending sends such as `TerminalBell`.
+    pub(crate) fn drain_direct_input_meta_at_api_boundary(&mut self) {
+        if !self.direct_input_meta_queue.has_entries()
+            && !self.byte_zero_attribution_queue.has_entries()
+        {
+            return;
+        }
+        let mut cutoff = crate::events::current_app_event_order_seq();
+        if let Some(min_pending) = self.event_rx.min_pending_lifecycle_send_seq() {
+            cutoff = cutoff.min(min_pending.saturating_sub(1));
+        }
+        if let Some(min_queued) = self.event_rx.min_queued_lifecycle_seq() {
+            cutoff = cutoff.min(min_queued.saturating_sub(1));
+        }
+        self.drain_direct_input_meta_up_to(cutoff);
+    }
+
     pub(crate) fn handle_api_request_after_internal_events_drained(
         &mut self,
         request: crate::api::schema::Request,
     ) -> String {
-        self.flush_pending_direct_input_meta();
+        self.drain_direct_input_meta_at_api_boundary();
         self.sync_pending_terminal_titles();
         use crate::api::schema::{
             ErrorBody, ErrorResponse, Method, ResponseResult, SuccessResponse,
