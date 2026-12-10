@@ -167,7 +167,9 @@ impl App {
     }
 
     /// Probes the followed agents when due; forgets every count once nobody
-    /// follows them.
+    /// follows them. Every call first retracts the counts `agent.list` no
+    /// longer reports, so `agent.background_work_changed` follows it at once,
+    /// even while the worker counts or before the next probe is due.
     pub(crate) fn sync_background_work(&mut self, now: Instant) {
         if !self.background_work.interested(now) {
             let refresher = &mut self.background_work;
@@ -177,6 +179,7 @@ impl App {
             refresher.counts.clear();
             return;
         }
+        self.retract_unprojected_background_work();
         let refresher = &self.background_work;
         if refresher.in_flight
             || !(refresher.status_changed || refresher.next_probe.is_none_or(|at| now >= at))
@@ -307,6 +310,51 @@ impl App {
         }
         for (terminal_id, ws_idx, pane_id, work) in accepted {
             self.store_background_work_at(&terminal_id, Some((ws_idx, pane_id)), work);
+        }
+    }
+
+    /// Forgets, and announces as unknown, each shown count whose terminal no
+    /// longer runs the session it was counted from (or no omp/agy agent at
+    /// all): the counts `agent.list` stopped reporting. Recounts them soon.
+    fn retract_unprojected_background_work(&mut self) {
+        let mut unchecked = self.background_work.counts.len();
+        if unchecked == 0 {
+            return;
+        }
+        let mut stale = Vec::new();
+        'panes: for (ws_idx, ws) in self.state.workspaces.iter().enumerate() {
+            for tab in &ws.tabs {
+                for (pane_id, pane) in &tab.panes {
+                    let terminal_id = &pane.attached_terminal_id;
+                    let Some(stored) = self.background_work.counts.get(terminal_id) else {
+                        continue;
+                    };
+                    let current = self.state.terminals.get(terminal_id).and_then(|terminal| {
+                        let agent = background_work_agent(terminal)?;
+                        self.transcript_kind(
+                            ws_idx,
+                            *pane_id,
+                            terminal,
+                            Some(crate::detect::agent_label(agent)),
+                        )
+                        .ok()
+                    });
+                    if current.as_ref() != Some(&stored.kind) {
+                        stale.push((terminal_id.clone(), ws_idx, *pane_id));
+                    }
+                    unchecked -= 1;
+                    if unchecked == 0 {
+                        break 'panes;
+                    }
+                }
+            }
+        }
+        if stale.is_empty() {
+            return;
+        }
+        self.background_work.status_changed = true;
+        for (terminal_id, ws_idx, pane_id) in stale {
+            self.store_background_work_at(&terminal_id, Some((ws_idx, pane_id)), None);
         }
     }
 
@@ -544,8 +592,17 @@ mod tests {
             }])
             .expect("worker accepts the batch");
         dying.recv().expect("the worker starts counting");
-        // Let the dying worker find the queue full before it drains.
-        std::thread::sleep(Duration::from_millis(200));
+        // No clock: wait until the dying worker either waits for room in the
+        // full queue (its answer is a pending send) or gave up on it (its
+        // counting closure, dropped after the batch guard, hangs up).
+        loop {
+            if event_rx.min_pending_send_seq().is_some()
+                || matches!(dying.try_recv(), Err(mpsc::TryRecvError::Disconnected))
+            {
+                break;
+            }
+            std::thread::yield_now();
+        }
         match event_rx.try_recv() {
             Ok(AppEvent::AgentBackgroundWorkRefreshed { results }) => {
                 assert_eq!(results.len(), 1);
