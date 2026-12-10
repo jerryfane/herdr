@@ -167,32 +167,50 @@ pub(super) struct CiIndexCache {
     pub(super) latest_branch_ts: Option<u64>,
 }
 
-/// Immutable per-`ReviewResult` extracted `toolCallId` and run ids.
+/// Immutable per-`ReviewResult` extracted `toolCallId`, run ids, and optional
+/// background bash job id (when the shell call was backgrounded by `omp`).
 #[derive(Debug, Clone)]
 pub(super) struct CachedReviewResult {
     pub(super) tool_call_id: Option<String>,
-    pub(super) runs: Vec<String>,
+    pub(super) runs: super::gitmoot_reviews::ExtractedRuns,
+    pub(super) async_job_id: Option<String>,
+}
+
+/// Immutable per-`AsyncResult` extracted bash job outputs (job id + parsed runs).
+#[derive(Debug, Clone)]
+pub(super) struct CachedAsyncReviewOutput {
+    pub(super) job_id: String,
+    pub(super) runs: super::gitmoot_reviews::ExtractedRuns,
+}
+
+/// A backgrounded `gitmoot review request` bash job awaiting its `AsyncResult`.
+#[derive(Debug, Clone)]
+pub(super) struct PendingAsyncReview {
+    pub(super) command: super::gitmoot_reviews::RequestCommand,
+    pub(super) requested_ms: u64,
 }
 
 /// Immutable per-assistant extracted `gitmoot review request` bash calls.
 #[derive(Debug, Clone)]
 pub(super) struct CachedAssistantReviewCalls {
     pub(super) requested_ms: u64,
-    /// `(tool_call_id, parsed_args)` pairs in content order
-    /// (`RequestArgs::default()` when the command carried no statically
-    /// parseable `--repo`/`--pr`/`--head-sha`).
-    pub(super) calls: Vec<(String, super::gitmoot_reviews::RequestArgs)>,
+    /// `(tool_call_id, parsed_command)` pairs in content order.
+    pub(super) calls: Vec<(String, super::gitmoot_reviews::RequestCommand)>,
 }
 
 /// Incremental gitmoot review requests cache stored inside `SessionIndex`.
 #[derive(Debug, Default)]
 pub(super) struct ReviewIndexCache {
-    /// Immutable per-`ReviewResult` extracted tool call id and run ids.
+    /// Immutable per-`ReviewResult` extracted tool call id, run ids, and async job id.
     pub(super) by_result: HashMap<u32, CachedReviewResult>,
+    /// Immutable per-`AsyncResult` extracted bash job outputs.
+    pub(super) by_async_result: HashMap<u32, Vec<CachedAsyncReviewOutput>>,
     /// Immutable per-`Assistant` extracted review-request bash calls.
     pub(super) by_assistant: HashMap<u32, CachedAssistantReviewCalls>,
     pub(super) prefix: BranchPrefix,
     pub(super) last_assistant: Option<u32>,
+    /// Active-branch backgrounded `gitmoot review request` jobs keyed by omp bash `jobId`.
+    pub(super) pending_async_jobs: HashMap<String, PendingAsyncReview>,
     pub(super) requests: Vec<super::gitmoot_reviews::Request>,
     pub(super) last_stamp: Option<(u32, u64)>,
 }
@@ -590,7 +608,8 @@ impl SessionIndex {
                             Some("wait") if wait_settles_task(body) => Kind::WaitResult,
                             Some(tool)
                                 if super::ci_checks::is_shell_tool(tool)
-                                    && has_review_result_hint(body) =>
+                                    && (has_review_result_hint(body)
+                                        || has_async_shell_launch_hint(body)) =>
                             {
                                 Kind::ReviewResult
                             }
@@ -749,10 +768,16 @@ pub(super) fn read_line(file: &mut File, record: &Record) -> std::io::Result<Vec
 }
 
 fn has_review_result_hint(body: &[u8]) -> bool {
-    contains(body, b"run: ")
-        || contains(body, b"run watch ")
-        || contains(body, b"review watch ")
-        || contains(body, b"\\\"run_id\\\"")
+    contains(body, b"run:")
+        || (contains(body, b"gitmoot") && contains(body, b"watch"))
+        || contains(body, b"run_id")
+        || contains(body, b"watch_command")
+        || ((contains(body, b"\\u001b") || contains(body, b"\\u001B"))
+            && (contains(body, b"run") || contains(body, b"watch") || contains(body, b"next")))
+}
+
+fn has_async_shell_launch_hint(body: &[u8]) -> bool {
+    contains(body, b"\"jobId\"") || contains(body, b"[backgrounded as ")
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {

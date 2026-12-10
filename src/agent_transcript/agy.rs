@@ -197,10 +197,11 @@ fn foreground_processes(shell_pid: u32) -> (Vec<u32>, Option<String>) {
     (agy_procs, argv_id)
 }
 
-/// The conversation `.db` the pane's foreground processes `fg_pids` have
-/// open, else one another process of the pane's session has open (e.g. a
-/// child language server or wrapper holding it). With `preferred_id`, only
-/// that conversation's.
+/// The conversation `.db` the pane's foreground processes `fg_pids` or another
+/// process in the pane's session (e.g. a child language server or wrapper)
+/// holds open, preferring a live presence lock over unlocked open `.db` files
+/// and using `preferred_id` only as a tie-breaker among equally strong live
+/// candidates so confirmed live evidence always beats a stale reported ID.
 fn open_conversation_db(
     shell_pid: u32,
     fg_pids: &[u32],
@@ -210,7 +211,7 @@ fn open_conversation_db(
     for &proc_pid in fg_pids {
         open_files.extend(crate::platform::process_open_files(proc_pid));
     }
-    if let Some(path) = extract_db_from_open_files(&open_files, preferred_id) {
+    if let Some(path) = extract_locked_db_from_open_files(&open_files, preferred_id) {
         return Some(path);
     }
 
@@ -220,6 +221,12 @@ fn open_conversation_db(
         if !seen.contains(&proc_pid) {
             session_files.extend(crate::platform::process_open_files(proc_pid));
         }
+    }
+    if let Some(path) = extract_locked_db_from_open_files(&session_files, preferred_id) {
+        return Some(path);
+    }
+    if let Some(path) = extract_db_from_open_files(&open_files, preferred_id) {
+        return Some(path);
     }
     extract_db_from_open_files(&session_files, preferred_id)
 }
@@ -326,15 +333,9 @@ fn is_valid_conversation_id(value: &str) -> bool {
         && !value.chars().any(char::is_control)
 }
 
-/// Pick the conversation `.db` path from a list of open file paths.
-///
-/// Matches `<appDataDir>/conversations/<id>.db` (ignoring `-wal`, `-shm`, and
-/// `<appDataDir>/conversation_summaries.db`), using `<appDataDir>/presence/<id>.lock`
-/// as a tie-breaker or fallback when the `.db` descriptor is not yet open.
-pub(crate) fn extract_db_from_open_files(
+fn collect_open_db_evidence(
     paths: &[PathBuf],
-    preferred_id: Option<&str>,
-) -> Option<PathBuf> {
+) -> (Vec<(String, PathBuf)>, HashMap<String, PathBuf>) {
     let mut db_candidates: Vec<(String, PathBuf)> = Vec::new();
     let mut presence_locks: HashMap<String, PathBuf> = HashMap::new();
 
@@ -368,32 +369,63 @@ pub(crate) fn extract_db_from_open_files(
             }
         }
     }
+    (db_candidates, presence_locks)
+}
 
-    // When the caller named a specific conversation id, never silently return
-    // a different conversation's open DB: match that id's open DB or presence
-    // lock, or return None so resolve_db_path falls back to its own path.
-    if let Some(pref) = preferred_id {
-        if let Some((_, path)) = db_candidates.iter().find(|(id, _)| id == pref) {
-            return Some(path.clone());
-        }
-        return presence_locks.get(pref).cloned();
+/// Picks a presence-locked conversation DB from `paths` (confirmed live UI
+/// conversation), using `preferred_id` only to break ties among live locks.
+fn extract_locked_db_from_open_files(
+    paths: &[PathBuf],
+    preferred_id: Option<&str>,
+) -> Option<PathBuf> {
+    let (db_candidates, presence_locks) = collect_open_db_evidence(paths);
+    if presence_locks.is_empty() {
+        return None;
     }
-
+    if let Some(pref) = preferred_id {
+        if presence_locks.contains_key(pref) {
+            if let Some((_, path)) = db_candidates.iter().find(|(id, _)| id == pref) {
+                return Some(path.clone());
+            }
+            return presence_locks.get(pref).cloned();
+        }
+    }
     if let Some((_, path)) = db_candidates
         .iter()
         .find(|(id, _)| presence_locks.contains_key(id))
     {
         return Some(path.clone());
     }
-
     // agy holds the presence lock of the conversation its UI shows. Subagents
     // run in the same process and keep their own `.db` open without a lock,
     // and the root's `.db` may be closed while one works, so a lock outranks
     // an unlocked open `.db`.
-    if let Some((_, path)) = presence_locks.iter().min_by(|a, b| a.0.cmp(b.0)) {
-        return Some(path.clone());
-    }
+    presence_locks
+        .iter()
+        .min_by(|a, b| a.0.cmp(b.0))
+        .map(|(_, path)| path.clone())
+}
 
+/// Pick the conversation `.db` path from a list of open file paths.
+///
+/// Matches `<appDataDir>/conversations/<id>.db` (ignoring `-wal`, `-shm`, and
+/// `<appDataDir>/conversation_summaries.db`), preferring confirmed live
+/// presence locks over unlocked open `.db` descriptors and using `preferred_id`
+/// only as a tie-breaker among equally strong live candidates (never letting a
+/// stale reported ID discard a live open conversation).
+pub(crate) fn extract_db_from_open_files(
+    paths: &[PathBuf],
+    preferred_id: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(path) = extract_locked_db_from_open_files(paths, preferred_id) {
+        return Some(path);
+    }
+    let (db_candidates, _) = collect_open_db_evidence(paths);
+    if let Some(pref) = preferred_id {
+        if let Some((_, path)) = db_candidates.iter().find(|(id, _)| id == pref) {
+            return Some(path.clone());
+        }
+    }
     db_candidates.into_iter().next().map(|(_, path)| path)
 }
 
@@ -709,7 +741,11 @@ fn decode_step_row_with_ci(
     metadata_blob: Option<&[u8]>,
     error_blob: Option<&[u8]>,
     payload_blob: Option<&[u8]>,
-) -> (DecodedStep, Vec<super::ci_checks::MentionSeed>, Vec<String>) {
+) -> (
+    DecodedStep,
+    Vec<super::ci_checks::MentionSeed>,
+    super::gitmoot_reviews::ExtractedRuns,
+) {
     #[cfg(test)]
     AGY_STEP_DECODES.with(|decodes| decodes.set(decodes.get() + 1));
     let payload_fields = payload_blob.and_then(decode_pb).unwrap_or_default();
@@ -726,7 +762,7 @@ fn decode_step_row_with_ci(
         });
     let step_id = meta.step_id.unwrap_or_else(|| format!("agy-{idx}"));
     let mut ci_output_mentions = Vec::new();
-    let mut review_output_runs = Vec::new();
+    let mut review_output_runs = super::gitmoot_reviews::ExtractedRuns::default();
 
     let payload = match step_type {
         STEP_TYPE_USER_INPUT => {
@@ -808,9 +844,16 @@ fn decode_step_row_with_ci(
                                     if let Some(text) = pb_str(&res, 1) {
                                         ci_output_mentions
                                             .extend(super::ci_checks::extract_from_output(text));
-                                        for run_id in super::gitmoot_reviews::requested_runs(text) {
-                                            if !review_output_runs.contains(&run_id) {
-                                                review_output_runs.push(run_id);
+                                        let extracted =
+                                            super::gitmoot_reviews::extract_requested_runs(text);
+                                        for run_id in extracted.plain {
+                                            if !review_output_runs.plain.contains(&run_id) {
+                                                review_output_runs.plain.push(run_id);
+                                            }
+                                        }
+                                        for run_id in extracted.json {
+                                            if !review_output_runs.json.contains(&run_id) {
+                                                review_output_runs.json.push(run_id);
                                             }
                                         }
                                     }
@@ -968,14 +1011,25 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
 pub(super) fn background_work(
     path: &Path,
 ) -> Result<super::background_work::BackgroundCount, TranscriptError> {
+    background_work_with(path, super::gitmoot_reviews::default_gitmoot())
+}
+
+fn background_work_with(
+    path: &Path,
+    gitmoot: &Arc<super::gitmoot_reviews::Gitmoot>,
+) -> Result<super::background_work::BackgroundCount, TranscriptError> {
     if !path.exists() {
         return Ok(super::background_work::BackgroundCount::default());
     }
     with_conversation(path, |conv| {
         let (_, subagents) = current_subagents(&conv.session_id, &conv.steps, Some(path));
         let (requests, review_prompt, review_ms) = conv.collect_review_requests();
-        let (_, reviews) =
-            super::gitmoot_reviews::current_agy_reviews(requests, review_prompt, review_ms);
+        let (_, reviews) = super::gitmoot_reviews::select_reviews_with(
+            gitmoot,
+            requests,
+            review_prompt,
+            review_ms,
+        );
         let (mentions, newest_prompt, newest_record_ms) = conv.collect_ci_mentions();
         let (_, ci_checks) =
             super::ci_checks::current_agy_checks(mentions, newest_prompt, newest_record_ms);
@@ -987,6 +1041,14 @@ pub(super) fn background_work(
 
 /// [`read_page`] without recording the page's background work.
 fn read_page_uncounted(path: &Path, request: &PageRequest) -> Result<Page, TranscriptError> {
+    read_page_uncounted_with(path, request, super::gitmoot_reviews::default_gitmoot())
+}
+
+fn read_page_uncounted_with(
+    path: &Path,
+    request: &PageRequest,
+    gitmoot: &Arc<super::gitmoot_reviews::Gitmoot>,
+) -> Result<Page, TranscriptError> {
     if request.before.is_some() && request.after.is_some() {
         return Err(TranscriptError::InvalidRequest(
             "pass either before or after, not both",
@@ -1006,17 +1068,10 @@ fn read_page_uncounted(path: &Path, request: &PageRequest) -> Result<Page, Trans
         if !path.exists() {
             return Err(TranscriptError::ReviewNotFound);
         }
-        let requested = with_conversation(path, |conv| {
-            Ok(conv
-                .collect_review_requests()
-                .0
-                .iter()
-                .any(|req| req.run_id == run_id))
-        })?;
-        if !requested {
-            return Err(TranscriptError::ReviewNotFound);
-        }
-        return super::gitmoot_reviews::review_page_for_run(run_id, request, limit);
+        let requests = with_conversation(path, |conv| Ok(conv.collect_review_requests().0))?;
+        return super::gitmoot_reviews::checked_review_page_with(
+            gitmoot, &requests, run_id, request, limit,
+        );
     }
 
     if let Some(sub_id) = request.subagent.as_deref() {
@@ -1238,14 +1293,14 @@ struct CachedDecodedStep {
     step: DecodedStep,
     output_ci_seeds: Vec<super::ci_checks::MentionSeed>,
     command_ci_seeds: Vec<super::ci_checks::MentionSeed>,
-    /// Run ids extracted from this step's shell output (`Tool`) or background
-    /// task completion body (`Ephemeral` `task_notification`).
-    review_output_runs: Vec<String>,
-    /// Parsed `gitmoot review request` args when this step is a shell tool
-    /// invocation containing `gitmoot review request`.
-    review_request_args: Option<super::gitmoot_reviews::RequestArgs>,
+    /// Run ids extracted separately from plain-text vs `--json` output of this
+    /// step (`Tool`) or background task completion body (`Ephemeral` `task_notification`).
+    review_output_runs: super::gitmoot_reviews::ExtractedRuns,
+    /// Parsed `gitmoot review request` command metadata when this step is a
+    /// shell tool invocation running `gitmoot review request`.
+    review_request_cmd: Option<super::gitmoot_reviews::RequestCommand>,
     /// Originating shell step `idx` referenced by a `task_notification`
-    /// ephemeral step (`.../task-<idx>`).
+    /// ephemeral step (`<session_id>/task-<idx>`).
     review_task_origin_idx: Option<u32>,
 }
 
@@ -1268,8 +1323,8 @@ impl CachedDecodedStep {
                     step,
                     output_ci_seeds: Vec::new(),
                     command_ci_seeds: Vec::new(),
-                    review_output_runs: Vec::new(),
-                    review_request_args: None,
+                    review_output_runs: super::gitmoot_reviews::ExtractedRuns::default(),
+                    review_request_cmd: None,
                     review_task_origin_idx: None,
                 })
             })
@@ -1347,20 +1402,20 @@ impl CachedConversation {
         let mut requests: Vec<super::gitmoot_reviews::Request> = Vec::new();
         for &pos in &self.review_step_positions {
             let cached = &self.steps[pos];
-            let (args_opt, requested_ms) = if let Some(args) = cached.review_request_args.as_ref() {
+            let (cmd_opt, requested_ms) = if let Some(cmd) = cached.review_request_cmd.as_ref() {
                 let ts = if cached.created_ms > 0 {
                     cached.created_ms
                 } else {
                     cached.completed_ms.unwrap_or(0)
                 };
-                (Some(args), ts)
+                (Some(cmd), ts)
             } else if let Some(origin_idx) = cached.review_task_origin_idx {
                 let origin = self
                     .steps
                     .binary_search_by_key(&origin_idx, |s| s.idx)
                     .ok()
                     .map(|idx_pos| &self.steps[idx_pos]);
-                let args = origin.and_then(|o| o.review_request_args.as_ref());
+                let cmd = origin.and_then(|o| o.review_request_cmd.as_ref());
                 let ts = origin
                     .map(|o| {
                         if o.created_ms > 0 {
@@ -1370,23 +1425,27 @@ impl CachedConversation {
                         }
                     })
                     .unwrap_or(cached.created_ms);
-                (args, ts)
+                (cmd, ts)
             } else {
                 (None, 0)
             };
-            let Some(args) = args_opt else {
+            let Some(cmd) = cmd_opt else {
                 continue;
             };
-            let single = cached.review_output_runs.len() == 1;
+            let selected_runs = cached.review_output_runs.select(cmd.output);
+            if selected_runs.is_empty() {
+                continue;
+            }
+            let single = selected_runs.len() == 1;
             let parsed_args = if single {
-                args.clone()
+                cmd.args.clone()
             } else {
                 super::gitmoot_reviews::RequestArgs::default()
             };
-            for run_id in &cached.review_output_runs {
-                requests.retain(|req| req.run_id != *run_id);
+            for run_id in selected_runs {
+                requests.retain(|req| req.run_id != run_id);
                 requests.push(super::gitmoot_reviews::Request {
-                    run_id: run_id.clone(),
+                    run_id,
                     args: parsed_args.clone(),
                     requested_ms,
                     position: pos,
@@ -1601,11 +1660,13 @@ fn load_conversation_from_conn(
             step_payload,
         );
         let command_ci_seeds = extract_step_command_ci_seeds(&step);
-        let review_request_args = extract_step_review_request_args(&step);
+        let review_request_cmd = extract_step_review_request_command(&step);
         let mut review_task_origin_idx = None;
         if let StepPayload::Ephemeral { tag, body } = &step.payload {
-            if let Some(origin_idx) = extract_task_notification_origin_idx(tag, body) {
-                let runs = super::gitmoot_reviews::requested_runs(body);
+            if let Some((origin_idx, result_body)) =
+                extract_task_notification_result(&conv.session_id, tag, body)
+            {
+                let runs = super::gitmoot_reviews::extract_requested_runs(result_body);
                 if !runs.is_empty() {
                     review_task_origin_idx = Some(origin_idx);
                     review_output_runs = runs;
@@ -1617,7 +1678,7 @@ fn load_conversation_from_conn(
             output_ci_seeds,
             command_ci_seeds,
             review_output_runs,
-            review_request_args,
+            review_request_cmd,
             review_task_origin_idx,
         });
         let pos = conv.steps.len();
@@ -2251,41 +2312,69 @@ fn extract_step_command_ci_seeds(step: &DecodedStep) -> Vec<super::ci_checks::Me
         .unwrap_or_default()
 }
 
-fn extract_step_review_request_args(
+fn extract_step_review_request_command(
     step: &DecodedStep,
-) -> Option<super::gitmoot_reviews::RequestArgs> {
+) -> Option<super::gitmoot_reviews::RequestCommand> {
     let cmd = extract_step_shell_command(step)?;
-    cmd.contains(super::gitmoot_reviews::REQUEST_COMMAND)
-        .then(|| super::gitmoot_reviews::RequestArgs::parse(cmd))
+    super::gitmoot_reviews::RequestCommand::parse(cmd)
 }
 
-/// Extracts the originating `run_command` step index from an `agy`
-/// `task_notification` ephemeral step (`sender=<conv>/task-<idx>` or
-/// `Task id "<conv>/task-<idx>" finished with result:`).
-fn extract_task_notification_origin_idx(tag: &str, body: &str) -> Option<u32> {
-    if tag != "task_notification" && !body.contains("finished with result:") {
+/// Extracts the originating `run_command` step index and completion result body
+/// from an `agy` `task_notification` ephemeral step belonging to `session_id`.
+///
+/// Only accepts `tag == "task_notification"` with a structured completion header
+/// naming `<session_id>/task-<idx>`:
+/// - `[Message] ... sender=<session_id>/task-<idx> ... content=Task id "<session_id>/task-<idx>" finished with result:\n<body>`
+/// - `Task id "<session_id>/task-<idx>" finished with result:\n<body>`
+///
+/// Rejects non-task notice tags, foreign conversation IDs, mismatched `sender`
+/// vs `Task id`, and arbitrary text mentioning `finished with result:` later in
+/// the body.
+fn extract_task_notification_result<'a>(
+    session_id: &str,
+    tag: &str,
+    body: &'a str,
+) -> Option<(u32, &'a str)> {
+    if tag != "task_notification" || session_id.is_empty() {
         return None;
     }
-    let marker = "/task-";
-    let mut search_from = 0usize;
-    while let Some(rel) = body[search_from..].find(marker) {
-        let start = search_from + rel + marker.len();
-        search_from = start;
-        let digits_end = body[start..].bytes().take_while(u8::is_ascii_digit).count();
-        if digits_end == 0 {
-            continue;
-        }
-        let after = body.as_bytes().get(start + digits_end).copied();
-        if matches!(
-            after,
-            None | Some(b' ' | b'"' | b'\'' | b'\n' | b'\r' | b')')
-        ) {
-            if let Ok(idx) = body[start..start + digits_end].parse::<u32>() {
-                return Some(idx);
-            }
+    let trimmed_start = body.trim_start_matches(['\r', '\n']);
+    let (first_line, rest) = match trimmed_start.split_once('\n') {
+        Some((line, rest)) => (line.trim_end_matches('\r'), rest),
+        None => (trimmed_start.trim_end_matches('\r'), ""),
+    };
+
+    let (sender_task_id, content_line) =
+        if let Some(msg_rest) = first_line.strip_prefix("[Message] ") {
+            let content_pos = msg_rest.find(" content=")?;
+            let header = &msg_rest[..content_pos];
+            let sender = header
+                .split_whitespace()
+                .find_map(|tok| tok.strip_prefix("sender="));
+            (sender, &msg_rest[content_pos + " content=".len()..])
+        } else {
+            (None, first_line)
+        };
+
+    let after_prefix = content_line.strip_prefix("Task id \"")?;
+    let quoted_task_id = after_prefix
+        .trim_end()
+        .strip_suffix("\" finished with result:")?;
+    if let Some(sender) = sender_task_id {
+        if sender != quoted_task_id {
+            return None;
         }
     }
-    None
+
+    let (conv_part, idx_part) = quoted_task_id.rsplit_once("/task-")?;
+    if conv_part != session_id
+        || idx_part.is_empty()
+        || !idx_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let idx = idx_part.parse::<u32>().ok()?;
+    Some((idx, rest))
 }
 
 /// The steps as origin updates walk them.
@@ -4204,9 +4293,27 @@ mod tests {
             ))
         );
 
-        // When preferred_id is set and does NOT match any open DB or lock,
-        // never silently return another conversation's DB.
-        assert_eq!(extract_db_from_open_files(&files, Some("other-conv")), None);
+        // Confirmed live open DB + presence lock beats a stale preferred_id
+        // (e.g. after an in-process conversation switch before the next report).
+        assert_eq!(
+            extract_db_from_open_files(&files, Some("other-conv")),
+            Some(PathBuf::from(
+                "/root/.gemini/antigravity-cli/conversations/abc-123.db"
+            ))
+        );
+
+        // A live presence lock also beats an unlocked open DB even when
+        // preferred_id matches the unlocked DB (e.g. old DB fd not yet closed).
+        let stale_unlocked = vec![
+            PathBuf::from("/root/.gemini/antigravity-cli/conversations/stale-old.db"),
+            PathBuf::from("/root/.gemini/antigravity-cli/presence/live-new.lock"),
+        ];
+        assert_eq!(
+            extract_db_from_open_files(&stale_unlocked, Some("stale-old")),
+            Some(PathBuf::from(
+                "/root/.gemini/antigravity-cli/conversations/live-new.db"
+            ))
+        );
 
         // When preferred_id matches a presence lock even without its .db open,
         // return that preferred conversation's DB path.
@@ -8853,11 +8960,52 @@ mod tests {
         assert_eq!(async_rev.pull_request, Some(267));
         assert_eq!(async_rev.head_sha.as_deref(), Some("b4c88b92"));
 
-        // `background_work` must also reflect the agy review requests (unresolved or running).
-        let bg = background_work(&db_path).unwrap();
-        assert!(
-            bg.unresolved || bg.work.reviews > 0,
-            "agy background_work must account for requested reviews: {bg:?}"
+        // Production `background_work_with` with a deterministic runner must
+        // count running reviews directly (not via `bg.unresolved` from CI checks).
+        struct FakeSyncAsyncRunner;
+        impl super::super::gitmoot_reviews::Runner for FakeSyncAsyncRunner {
+            fn run(&self, args: &[&str], _timeout: Duration) -> std::io::Result<Vec<u8>> {
+                match args {
+                    ["run", "show", "local-review-agy-sync-test-1", "--json"] => {
+                        Ok(serde_json::json!({
+                            "run": {
+                                "ID": "local-review-agy-sync-test-1",
+                                "Type": "review",
+                                "State": "succeeded",
+                                "Payload": "{}",
+                                "UpdatedAt": "2026-12-10 14:31:25"
+                            }
+                        })
+                        .to_string()
+                        .into_bytes())
+                    }
+                    ["run", "show", "local-review-agy-async-test-2", "--json"] => {
+                        Ok(serde_json::json!({
+                            "run": {
+                                "ID": "local-review-agy-async-test-2",
+                                "Type": "review",
+                                "State": "running",
+                                "Payload": "{}",
+                                "UpdatedAt": "2026-12-10 14:31:25"
+                            }
+                        })
+                        .to_string()
+                        .into_bytes())
+                    }
+                    _ => Err(std::io::Error::other("unexpected call")),
+                }
+            }
+        }
+        let gm = Arc::new(super::super::gitmoot_reviews::Gitmoot::new(
+            Box::new(FakeSyncAsyncRunner),
+            dir.join("exports"),
+            Some("dev2306".to_owned()),
+            false,
+        ));
+        let bg = background_work_with(&db_path, &gm).unwrap();
+        assert_eq!(
+            bg.work.reviews, 1,
+            "agy production background_work must count the 1 running review directly: {bg:?}"
         );
 
         // Unrequested run_id is still rejected with ReviewNotFound.
@@ -8953,9 +9101,13 @@ mod tests {
             Some("dev2306".to_owned()),
             false,
         ));
+        // Production background_work entry point must directly report work.reviews == 1.
+        let bg = background_work_with(&db_path, &gm).unwrap();
+        assert_eq!(bg.work.reviews, 1);
+
         let (requests, newest_prompt, newest_ms) =
             with_conversation(&db_path, |conv| Ok(conv.collect_review_requests())).unwrap();
-        let (listed, tally) = super::super::gitmoot_reviews::select_reviews_with(
+        let (listed, _) = super::super::gitmoot_reviews::select_reviews_with(
             &gm,
             requests,
             newest_prompt,
@@ -8969,24 +9121,254 @@ mod tests {
             crate::api::schema::TranscriptReviewStatus::Running
         );
         assert!(listed[0].has_transcript);
-        let bg = super::super::background_work::BackgroundCount::of(
-            super::super::background_work::Tally::default(),
-            tally,
-            super::super::background_work::Tally::default(),
-        );
-        assert_eq!(bg.work.reviews, 1);
 
-        // Opening the review conversation transcript works through `review_page_for_run_with`.
-        let rev_page = super::super::gitmoot_reviews::review_page_for_run_with(
+        // Opening the review conversation transcript goes through agy's
+        // ownership-checked production path (`read_page_uncounted_with`).
+        let rev_page = read_page_uncounted_with(
+            &db_path,
+            &PageRequest {
+                review: Some("local-review-agy-live-1".to_owned()),
+                limit: Some(20),
+                ..PageRequest::default()
+            },
             &gm,
-            "local-review-agy-live-1",
-            &PageRequest::default(),
-            20,
         )
         .unwrap();
         assert!(!rev_page.entries.is_empty());
         assert!(rev_page.subagents.is_none());
         assert!(rev_page.pending_ask.is_none());
+
+        // Foreign run_id must be rejected by the same checked production path.
+        let foreign = read_page_uncounted_with(
+            &db_path,
+            &PageRequest {
+                review: Some("local-review-not-requested-here".to_owned()),
+                limit: Some(20),
+                ..PageRequest::default()
+            },
+            &gm,
+        );
+        assert!(matches!(foreign, Err(TranscriptError::ReviewNotFound)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn agy_resolve_db_path_prefers_live_open_fd_and_lock_over_stale_reported_id() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        let unique = format!(
+            "herdr-agy-stale-report-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let conv_dir = root.join("conversations");
+        let pres_dir = root.join("presence");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        std::fs::create_dir_all(&pres_dir).unwrap();
+
+        let old_id = "11111111-1111-4111-8111-111111111111";
+        let live_id = "22222222-2222-4222-8222-222222222222";
+        let old_db = conv_dir.join(format!("{old_id}.db"));
+        let live_db = conv_dir.join(format!("{live_id}.db"));
+        let live_lock = pres_dir.join(format!("{live_id}.lock"));
+        let old_brain_path = root
+            .join("brain")
+            .join(old_id)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+
+        // Populate old.db with a review request and live.db with none.
+        {
+            let conn = init_agy_db(&old_db, old_id);
+            insert_user_step(&conn, 0, "u0", 1_000, "Old review turn");
+            insert_tool_step(
+                &conn,
+                1,
+                "g1",
+                "c1",
+                "run_command",
+                STATUS_DONE,
+                2_000,
+                Some(2_100),
+                &serde_json::json!({
+                    "CommandLine": "gitmoot review request --repo owner/repo --pr 10 --head-sha aaaaaaaa"
+                }),
+                Some("run: local-review-stale-old-1 (queued)\n"),
+            );
+        }
+        {
+            let conn = init_agy_db(&live_db, live_id);
+            insert_user_step(&conn, 0, "u0", 3_000, "New live turn without reviews");
+        }
+        std::fs::write(&live_lock, b"lock").unwrap();
+
+        // Spawn a live process holding open FDs to live.db and presence/live.lock (NOT old.db).
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg("exec 3< \"$1\"; exec 4< \"$2\"; echo READY; read line")
+            .arg("sh")
+            .arg(&live_db)
+            .arg(&live_lock)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().expect("spawn sh child");
+        let child_pid = child.id();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "READY");
+
+        let resolved = resolve_db_path(Some(child_pid), Some(old_id), Some(&old_brain_path));
+
+        let _ = writeln!(stdin, "exit");
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert_eq!(
+            resolved.as_deref(),
+            Some(live_db.as_path()),
+            "live open DB + presence lock must beat stale reported session id/path"
+        );
+        let resolved_path = resolved.unwrap();
+        let review_access = read_page(
+            &resolved_path,
+            &PageRequest {
+                review: Some("local-review-stale-old-1".to_owned()),
+                ..PageRequest::default()
+            },
+        );
+        assert!(
+            matches!(review_access, Err(TranscriptError::ReviewNotFound)),
+            "stale old conversation's review must not be authorized on live conversation"
+        );
+        let bg = background_work(&resolved_path).unwrap();
+        assert_eq!(bg.work.reviews, 0);
+        assert!(!bg.unresolved);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agy_async_review_rejects_foreign_conversation_and_non_task_notice() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-agy-async-attr-{}",
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conv_id = "55555555-5555-4555-8555-555555555555";
+        let foreign_id = "66666666-6666-4666-8666-666666666666";
+        let db_path = dir.join(format!("{conv_id}.db"));
+
+        let insert_ephemeral = |conn: &Connection, idx: i64, id: &str, tag: &str, body: &str| {
+            let eph_meta = encode_meta(
+                id,
+                3_000 + idx as u64 * 100,
+                Some(3_000 + idx as u64 * 100),
+                None,
+            );
+            let mut f114 = Vec::new();
+            f114.extend(pb_len_delim(1, body.as_bytes()));
+            f114.extend(pb_len_delim(3, tag.as_bytes()));
+            let mut eph_payload = pb_len_delim(5, &eph_meta);
+            eph_payload.extend(pb_len_delim(114, &f114));
+            conn.execute(
+                "INSERT INTO steps (idx, step_format, step_type, status, metadata, step_payload) \
+                 VALUES (?1, 0, ?2, ?3, ?4, ?5)",
+                rusqlite::params![idx, STEP_TYPE_EPHEMERAL, STATUS_DONE, eph_meta, eph_payload],
+            )
+            .unwrap();
+        };
+
+        {
+            let conn = init_agy_db(&db_path, conv_id);
+            insert_user_step(&conn, 0, "u0", 1_000, "Run background review");
+            insert_tool_step(
+                &conn,
+                2,
+                "g2",
+                "c2",
+                "run_command",
+                STATUS_DONE,
+                2_000,
+                Some(2_100),
+                &serde_json::json!({
+                    "CommandLine": "gitmoot review request --repo owner/repo --pr 99 --head-sha deadbeef 2>&1 | tail -2"
+                }),
+                Some(&format!(
+                    "Tool is running as a background task with task id: {conv_id}/task-2"
+                )),
+            );
+            // Foreign conversation's task completion with same step index 2 -> MUST be ignored.
+            insert_ephemeral(
+                &conn,
+                3,
+                "e3",
+                "task_notification",
+                &format!(
+                    "[Message] timestamp=2026-12-10T14:31:21Z sender={foreign_id}/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id \"{foreign_id}/task-2\" finished with result:\nwatch: gitmoot run watch local-review-foreign-conv-1\n"
+                ),
+            );
+            // Non-task notice tag mentioning local task id -> MUST be ignored.
+            insert_ephemeral(
+                &conn,
+                4,
+                "e4",
+                "system_notice",
+                &format!(
+                    "[Message] timestamp=2026-12-10T14:31:22Z sender={conv_id}/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id \"{conv_id}/task-2\" finished with result:\nwatch: gitmoot run watch local-review-non-task-tag-2\n"
+                ),
+            );
+            // Genuine local task_notification -> MUST be admitted, and prior
+            // JSON printed before `watch:` on a plain-text request MUST be ignored.
+            insert_ephemeral(
+                &conn,
+                5,
+                "e5",
+                "task_notification",
+                &format!(
+                    "[Message] timestamp=2026-12-10T14:31:23Z sender={conv_id}/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id \"{conv_id}/task-2\" finished with result:\nCommand exited with code 0.\n\nCommand output:\n{{\"state\":\"dispatched\",\"run_id\":\"local-review-stale-json-ignored\"}}\nwatch: gitmoot run watch local-review-legit-local-3\n"
+                ),
+            );
+            // Mismatched sender vs Task id -> MUST be ignored.
+            insert_ephemeral(
+                &conn,
+                6,
+                "e6",
+                "task_notification",
+                &format!(
+                    "[Message] timestamp=2026-12-10T14:31:24Z sender={foreign_id}/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id \"{conv_id}/task-2\" finished with result:\nwatch: gitmoot run watch local-review-mismatched-sender-4\n"
+                ),
+            );
+        }
+
+        let (requests, _, _) =
+            with_conversation(&db_path, |conv| Ok(conv.collect_review_requests())).unwrap();
+        let run_ids: Vec<&str> = requests.iter().map(|r| r.run_id.as_str()).collect();
+        assert_eq!(run_ids, vec!["local-review-legit-local-3"]);
+        assert_eq!(requests[0].args.repo.as_deref(), Some("owner/repo"));
+        assert_eq!(requests[0].args.pull_request, Some(99));
+        assert_eq!(requests[0].args.head_sha.as_deref(), Some("deadbeef"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
