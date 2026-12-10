@@ -20,11 +20,17 @@
 //! backstop; it never overwrites a status the relay published after the poll
 //! started ([`FederationStore::set_polled_peer`]).
 //!
-//! Background work has one projection, the one `agent.list` returns (`null`
-//! for a peer that is not answering). The relay publishes every change of it
-//! against what subscribers were last told ([`FederationStore::take_work_changes`]),
-//! whatever store write caused it, so a count herdr cannot confirm is always
-//! retracted and a resync's correction always reaches subscribers.
+//! Background work has one writer: the peer's roster snapshot (the poll's or
+//! a relay resync's `agent.list`), numbered when requested. A reply older than
+//! the newest applied snapshot leaves the work alone; an applied one replaces
+//! all of the peer's work, a new boot's included. Stream events never patch
+//! work: an `agent.background_work_changed`, or an agent the cache does not
+//! hold yet, schedules a debounced re-poll coalesced per peer, and a `lagged`
+//! line one at once. The relay publishes every change of the resulting
+//! projection (`null` for a peer that is not answering) against what
+//! subscribers were last told ([`FederationStore::take_work_changes`]), under
+//! the alias's publication gate so a retired relay never publishes after its
+//! replacement ([`retire_work_publication`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -61,6 +67,9 @@ pub(crate) struct RelayTiming {
     /// Longest one read blocks before stop, shutdown and the route stamp are
     /// re-checked.
     pub(crate) read_slice: Duration,
+    /// How long a background work change or a newly seen agent waits before
+    /// the roster re-poll it triggers, so a burst costs one `agent.list`.
+    pub(crate) repoll_debounce: Duration,
 }
 
 impl Default for RelayTiming {
@@ -69,6 +78,7 @@ impl Default for RelayTiming {
             eligibility_step: Duration::from_millis(250),
             reconnect_base: FEDERATION_POLL_INTERVAL,
             read_slice: Duration::from_millis(250),
+            repoll_debounce: Duration::from_millis(300),
         }
     }
 }
@@ -111,6 +121,54 @@ struct RelayState {
     boot: Option<String>,
     /// Streams opened so far; names each subscribe request.
     connections: u64,
+    /// When the next roster re-poll is due, if one was asked for.
+    repoll_at: Option<Instant>,
+}
+
+impl RelayState {
+    /// Ask for a roster re-poll at `at`, coalesced with one already due: the
+    /// earlier deadline stands, so a burst of events costs one `agent.list`.
+    fn schedule_repoll(&mut self, at: Instant) {
+        self.repoll_at = Some(self.repoll_at.map_or(at, |due| due.min(at)));
+    }
+}
+
+/// Push background work changes of one alias into the hub, in order.
+fn push_work_changes(
+    event_hub: &EventHub,
+    changes: Vec<(String, Option<crate::api::schema::AgentBackgroundWork>)>,
+) {
+    for (pane_id, background_work) in changes {
+        event_hub.push_relayed(EventEnvelope {
+            event: EventKind::AgentBackgroundWorkChanged,
+            data: EventData::AgentBackgroundWorkChanged {
+                pane_id,
+                background_work,
+            },
+        });
+    }
+}
+
+/// Evict `alias` from the store and publish the `null` retractions owed for
+/// its panes ([`FederationStore::remove_peer`]), under the alias's
+/// publication gate. The peer's relay must already be stopped: then it can
+/// publish nothing afterwards, and changes it took before reach the hub
+/// before these retractions and before anything its replacement publishes.
+pub(crate) fn retire_work_publication(
+    store: &Mutex<FederationStore>,
+    event_hub: &EventHub,
+    alias: &str,
+) {
+    let gate = store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .work_publication_gate(alias);
+    let _publishing = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let retractions = store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove_peer(alias);
+    push_work_changes(event_hub, retractions);
 }
 
 /// The entries a relay subscribes to: every pane's status and completed turns
@@ -149,6 +207,7 @@ impl PeerRelay {
             next_sync: RelayResync::Seed,
             boot: None,
             connections: 0,
+            repoll_at: None,
         };
         while !self.stopping() {
             self.publish_work_changes();
@@ -183,24 +242,31 @@ impl PeerRelay {
     /// ([`FederationStore::take_work_changes`]): a new count, or `null` for one
     /// herdr can no longer confirm (peer not answering, pane gone). Called
     /// after each write this relay makes and on every read tick, which covers
-    /// the poll thread's writes (merges, degrade, recover). This thread is the
-    /// only publisher, so the changes reach the hub in order; they are pushed
-    /// after the store lock is released.
+    /// the poll thread's writes (merges, degrade, recover).
+    ///
+    /// Changes are taken and pushed under the alias's publication gate and
+    /// pushed after the store lock is released. A retired relay (its stop
+    /// flag set before the manager evicts the alias) takes nothing, so once
+    /// [`retire_work_publication`] ran it can never publish after its
+    /// replacement; changes it took earlier reach the hub first.
     fn publish_work_changes(&self) {
-        let changes = self
+        let gate = self
             .store
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take_work_changes(&self.alias);
-        for (pane_id, background_work) in changes {
-            self.event_hub.push_relayed(EventEnvelope {
-                event: EventKind::AgentBackgroundWorkChanged,
-                data: EventData::AgentBackgroundWorkChanged {
-                    pane_id,
-                    background_work,
-                },
-            });
-        }
+            .work_publication_gate(&self.alias);
+        let _publishing = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let changes = {
+            let mut store = self
+                .store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            store.take_work_changes(&self.alias)
+        };
+        push_work_changes(&self.event_hub, changes);
     }
 
     fn stopping(&self) -> bool {
@@ -270,8 +336,10 @@ impl PeerRelay {
             Some(Err(error)) => return SessionEnd::Failed(format!("{error:?}")),
             Some(Ok(stream)) => stream,
         };
-        let ack = match self.next_line(&mut stream, &mut stamp) {
-            Ok(line) => line,
+        // No re-poll deadline yet, so only a line or a session end comes back.
+        let ack = match self.next_line(&mut stream, &mut stamp, None) {
+            Ok(Some(line)) => line,
+            Ok(None) => return SessionEnd::Failed("event stream acknowledgement missing".into()),
             Err(end) => return end,
         };
         match serde_json::from_str::<SuccessResponse>(&ack) {
@@ -286,29 +354,36 @@ impl PeerRelay {
         }
         info!(alias = %self.alias, "federation event relay streaming peer events");
         loop {
-            let line = match self.next_line(&mut stream, &mut stamp) {
-                Ok(line) => line,
+            let line = match self.next_line(&mut stream, &mut stamp, state.repoll_at) {
+                Ok(Some(line)) => line,
+                Ok(None) => {
+                    if let Some(end) = self.resync(client, &mut stamp, state) {
+                        return end;
+                    }
+                    continue;
+                }
                 Err(SessionEnd::Failed(reason)) => {
                     warn!(alias = %self.alias, %reason, "federation event relay stream lost; reconnecting");
                     return SessionEnd::Failed(reason);
                 }
                 Err(end) => return end,
             };
-            if let Some(end) = self.handle_line(&line, client, &mut stamp, state) {
+            if let Some(end) = self.handle_line(&line, &mut stamp, state) {
                 return end;
             }
         }
     }
 
-    /// The next stream line, re-checking stop, the route stamp and the peer's
-    /// identity validation at least every read slice. A stream silent for
-    /// longer than the federation idle timeout (the peer heartbeats every
-    /// 15 s) has failed.
+    /// The next stream line, or `None` once `repoll_at` passes, re-checking
+    /// stop, the route stamp and the peer's identity validation at least
+    /// every read slice. A stream silent for longer than the federation idle
+    /// timeout (the peer heartbeats every 15 s) has failed.
     fn next_line(
         &self,
         stream: &mut FederatedStream,
         stamp: &mut PeerRouteStamp,
-    ) -> Result<String, SessionEnd> {
+        repoll_at: Option<Instant>,
+    ) -> Result<Option<String>, SessionEnd> {
         let idle_deadline = Instant::now() + FEDERATION_STREAM_IDLE_TIMEOUT;
         loop {
             self.publish_work_changes();
@@ -321,12 +396,14 @@ impl PeerRelay {
             if !self.route.identity_validated() {
                 return Err(SessionEnd::Revoked);
             }
-            match stream.next_frame(
-                FEDERATION_MAX_STREAM_FRAME_BYTES,
-                self.timing.read_slice,
-                &self.running,
-            ) {
-                Ok(Some(line)) => return Ok(line),
+            let now = Instant::now();
+            let slice = match repoll_at {
+                Some(at) if at <= now => return Ok(None),
+                Some(at) => self.timing.read_slice.min(at - now),
+                None => self.timing.read_slice,
+            };
+            match stream.next_frame(FEDERATION_MAX_STREAM_FRAME_BYTES, slice, &self.running) {
+                Ok(Some(line)) => return Ok(Some(line)),
                 Ok(None) => return Err(SessionEnd::Failed("peer closed the event stream".into())),
                 Err(error)
                     if error.kind() == std::io::ErrorKind::TimedOut
@@ -342,12 +419,11 @@ impl PeerRelay {
     fn handle_line(
         &self,
         line: &str,
-        client: &ApiClient,
         stamp: &mut PeerRouteStamp,
         state: &mut RelayState,
     ) -> Option<SessionEnd> {
         if let Ok(event) = serde_json::from_str::<SubscriptionStreamEvent>(line) {
-            return self.relay_event(event.payload, stamp);
+            return self.relay_event(event.payload, stamp, state);
         }
         match serde_json::from_str::<SubscriptionControlLine>(line) {
             Ok(SubscriptionControlLine::Lagged {
@@ -361,7 +437,8 @@ impl PeerRelay {
                     last_missed_seq,
                     "federation peer event stream lagged; resynchronizing"
                 );
-                self.resync(client, stamp, state)
+                state.schedule_repoll(Instant::now());
+                None
             }
             Ok(SubscriptionControlLine::Heartbeat { .. }) => None,
             Err(_) => {
@@ -371,17 +448,25 @@ impl PeerRelay {
         }
     }
 
-    /// Poll the peer's `agent.list` and publish every status that differs
-    /// from the relay baseline (see [`RelayResync`]).
+    /// Take a roster snapshot of the peer (`agent.list`), the only writer of
+    /// its panes' background work, and publish every status that differs
+    /// from the relay baseline (see [`RelayResync`]). Run on every
+    /// (re)connect, on a `lagged` line and on a scheduled re-poll.
     fn resync(
         &self,
         client: &ApiClient,
         stamp: &mut PeerRouteStamp,
         state: &mut RelayState,
     ) -> Option<SessionEnd> {
+        state.repoll_at = None;
         // When the list was asked for, so its completions only replace ones
-        // known before then.
+        // known before then, and its place among this peer's snapshots.
         let requested_at = Instant::now();
+        let seq = self
+            .store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .begin_roster_snapshot();
         let snapshot =
             match poll_peer_agent_list(client, &self.running, self.expected_node_id.as_deref()) {
                 Ok(snapshot) => snapshot,
@@ -411,7 +496,7 @@ impl PeerRelay {
             .filter(|agent| !agent.pane_id.is_empty())
             .collect();
 
-        let published = self.route.with_current(stamp, || {
+        let missed = self.route.with_current(stamp, || {
             let mut store = self
                 .store
                 .lock()
@@ -419,25 +504,30 @@ impl PeerRelay {
             // Same under-lock stop guard as the poll: never write an alias
             // the reconcile has already evicted.
             if self.stop.load(Ordering::Relaxed) {
-                return Some(0);
+                return Some(Vec::new());
             }
             if !self.route.identity_validated() {
                 return None;
             }
-            let missed =
-                store.relay_resync_agents(&self.alias, agents, mode, requested_at, Instant::now());
-            let published = missed.len();
-            for event in missed {
-                self.event_hub.push_relayed(status_envelope(event));
-            }
-            Some(published)
+            Some(store.relay_resync_agents(
+                &self.alias,
+                agents,
+                mode,
+                requested_at,
+                seq,
+                Instant::now(),
+            ))
         });
-        self.publish_work_changes();
-        let published = match published {
+        let missed = match missed {
             None => return Some(SessionEnd::Stale),
             Some(None) => return Some(SessionEnd::Revoked),
-            Some(Some(published)) => published,
+            Some(Some(missed)) => missed,
         };
+        let published = missed.len();
+        for event in missed {
+            self.event_hub.push_relayed(status_envelope(event));
+        }
+        self.publish_work_changes();
         debug!(alias = %self.alias, ?mode, published, "federation event relay resynchronized");
         state.boot = snapshot.remote_boot_id;
         state.next_sync = RelayResync::Diff;
@@ -445,11 +535,15 @@ impl PeerRelay {
     }
 
     /// Qualify one peer event, record it in the store, and push it into the
-    /// local hub unless it repeats a status already published.
+    /// local hub unless it repeats a status already published. A background
+    /// work change, or an agent the cache does not hold yet, schedules a
+    /// debounced roster re-poll instead of patching anything
+    /// ([`RelayState::schedule_repoll`]).
     fn relay_event(
         &self,
         payload: SubscriptionStreamPayload,
         stamp: &mut PeerRouteStamp,
+        state: &mut RelayState,
     ) -> Option<SessionEnd> {
         let envelope = hub_envelope(payload)?;
         let event = envelope.event;
@@ -465,22 +559,25 @@ impl PeerRelay {
         if !self.current(stamp) {
             return Some(SessionEnd::Stale);
         }
-        // `Some(false)`: applied or skipped; `Some(true)`: the peer's identity
-        // was revoked, so the line is dropped and the session ends.
-        let revoked = self.route.with_current(stamp, || {
+        // `(revoked, repoll)`: `revoked` when the peer's identity was revoked,
+        // so the line is dropped and the session ends; `repoll` when the line
+        // calls for a fresh roster snapshot.
+        let outcome = self.route.with_current(stamp, || {
             let mut store = self
                 .store
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if self.stop.load(Ordering::Relaxed) {
-                return false;
+                return (false, false);
             }
             if !self.route.identity_validated() {
-                return true;
+                return (true, false);
             }
             let now = Instant::now();
+            let mut repoll = false;
             let publish = match &envelope.data {
-                EventData::PaneAgentStatusChanged { .. } => {
+                EventData::PaneAgentStatusChanged { pane_id, .. } => {
+                    repoll = !store.caches_pane(&self.alias, pane_id);
                     // Publish what was recorded: its turn never runs behind
                     // one already relayed for the pane.
                     if let Some(mut status) = status_event_from_hub(&envelope) {
@@ -527,12 +624,13 @@ impl PeerRelay {
                     store.relay_pane_event(&self.alias, pane_id, RemotePaneEvent::AgentReleased);
                     true
                 }
-                EventData::AgentBackgroundWorkChanged {
-                    pane_id,
-                    background_work,
-                } => {
-                    // Published below as a change of the projection.
-                    store.relay_background_work(&self.alias, pane_id, *background_work, now);
+                EventData::PaneAgentDetected { pane_id, .. } => {
+                    repoll = !store.caches_pane(&self.alias, pane_id);
+                    true
+                }
+                EventData::AgentBackgroundWorkChanged { .. } => {
+                    // Never applied: only a roster snapshot carries work.
+                    repoll = true;
                     false
                 }
                 _ => true,
@@ -540,13 +638,18 @@ impl PeerRelay {
             if publish {
                 self.event_hub.push_relayed(envelope);
             }
-            false
+            (false, repoll)
         });
         self.publish_work_changes();
-        match revoked {
+        match outcome {
             None => Some(SessionEnd::Stale),
-            Some(true) => Some(SessionEnd::Revoked),
-            Some(false) => None,
+            Some((true, _)) => Some(SessionEnd::Revoked),
+            Some((false, repoll)) => {
+                if repoll {
+                    state.schedule_repoll(Instant::now() + self.timing.repoll_debounce);
+                }
+                None
+            }
         }
     }
 }

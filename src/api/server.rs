@@ -908,6 +908,12 @@ fn poll_once_into_cache(
     // Taken before the request: any status the event relay publishes after
     // this instant is newer than this poll's answer and wins over it.
     let poll_started = Instant::now();
+    // This answer's place among the peer's roster snapshots: one older than
+    // a snapshot already applied never touches its background work.
+    let seq = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .begin_roster_snapshot();
     match poll_peer_agent_list(client, running, expected_machine_id) {
         Ok(snapshot) => {
             if let Some(route) = route {
@@ -957,6 +963,7 @@ fn poll_once_into_cache(
                 alias.to_string(),
                 PeerCacheEntry::reachable_observed(prefixed, Instant::now(), snapshot.observation),
                 poll_started,
+                seq,
             );
             reachability
         }
@@ -10544,6 +10551,11 @@ mod federation_tests {
         /// (`…:sub:0:probe`) marks a new stream, the all-pane snapshot a live
         /// stream takes about once a second (`…:sub:0:panes`) marks a live one.
         pane_lists: Mutex<Vec<(Instant, String)>>,
+        /// `agent.list` requests received so far.
+        agent_lists: AtomicUsize,
+        /// While set, every `agent.list` reply waits (its roster already
+        /// taken), so a test can land another snapshot first.
+        hold_lists: AtomicBool,
     }
 
     fn streaming_state(
@@ -10556,6 +10568,8 @@ mod federation_tests {
             boot_id: Mutex::new(boot_id.into()),
             events_v2,
             pane_lists: Mutex::new(Vec::new()),
+            agent_lists: AtomicUsize::new(0),
+            hold_lists: AtomicBool::new(false),
         })
     }
 
@@ -10599,8 +10613,15 @@ mod federation_tests {
                     let result = match msg.request.method {
                         Method::AgentList(params) => {
                             assert!(params.local_only, "the relay must poll local-only state");
+                            // The roster as of the request; a held reply
+                            // answers it late.
+                            let agents = app.agents.lock().unwrap().clone();
+                            app.agent_lists.fetch_add(1, Ordering::SeqCst);
+                            while app.hold_lists.load(Ordering::SeqCst) {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
                             ResponseResult::AgentList {
-                                agents: app.agents.lock().unwrap().clone(),
+                                agents,
                                 origin_machine_id: Some("machine-peer".into()),
                                 origin_boot_id: Some(app.boot_id.lock().unwrap().clone()),
                                 origin_version: Some("test".into()),
@@ -10748,7 +10769,7 @@ mod federation_tests {
     /// Cache `agents` (ids qualified) for `box` as a poll that started at
     /// `poll_started` and still advertises `events_v2`.
     fn cache_polled(store: &Mutex<FederationStore>, agents: Vec<AgentInfo>, poll_started: Instant) {
-        store.lock().unwrap().set_polled_peer(
+        store.lock().unwrap().set_polled_peer_at(
             "box",
             PeerCacheEntry::reachable_observed(
                 agents,
@@ -10838,6 +10859,16 @@ mod federation_tests {
                 },
             ),
         );
+        spawn_relay(route, store, hub)
+    }
+
+    /// A relay thread for `box` on `route` writing into an existing `store`
+    /// and `hub` (an alias replacement keeps both).
+    fn spawn_relay(
+        route: PeerRoute,
+        store: Arc<Mutex<FederationStore>>,
+        hub: EventHub,
+    ) -> RelayFixture {
         let stop = Arc::new(AtomicBool::new(false));
         let relay = PeerRelay {
             alias: "box".into(),
@@ -10852,6 +10883,7 @@ mod federation_tests {
                 eligibility_step: Duration::from_millis(20),
                 reconnect_base: Duration::from_millis(50),
                 read_slice: Duration::from_millis(50),
+                repoll_debounce: Duration::from_millis(100),
             },
         };
         RelayFixture {
@@ -11257,6 +11289,9 @@ mod federation_tests {
             reviews: 0,
             ci_checks: 1,
         };
+        // The event only triggers a roster re-poll: the count comes from the
+        // peer's `agent.list`, which lists it by now.
+        state.agents.lock().unwrap()[0].background_work = Some(work);
         peer.event_hub.push(EventEnvelope {
             event: EventKind::AgentBackgroundWorkChanged,
             data: EventData::AgentBackgroundWorkChanged {
@@ -11367,53 +11402,250 @@ mod federation_tests {
         peer.shutdown();
     }
 
-    /// The reply to a poll that started before a relayed count change lands
-    /// late: the newer relayed count stays, in `agent.list` and for
-    /// subscribers.
+    const TWO_SUBAGENTS: crate::api::schema::AgentBackgroundWork =
+        crate::api::schema::AgentBackgroundWork {
+            subagents: 2,
+            reviews: 0,
+            ci_checks: 0,
+        };
+
+    /// Push enough filler events that the peer's ring overruns and the relay's
+    /// stream reports `lagged`.
+    fn overrun_peer_ring(peer: &StreamingPeer) {
+        for index in 0..3 * EventHub::MAX_EVENTS {
+            peer.event_hub.push(EventEnvelope {
+                event: EventKind::WorkspaceFocused,
+                data: EventData::WorkspaceFocused {
+                    workspace_id: format!("w{index}"),
+                },
+            });
+        }
+    }
+
+    /// Push a status change for `w1:p1` through the peer stream and wait
+    /// until the relay published it: every line the peer sent before it has
+    /// been handled.
+    fn stream_barrier(peer: &StreamingPeer, relay: &RelayFixture, status: AgentStatus) {
+        peer.event_hub.push(peer_status("w1:p1", status));
+        assert!(
+            wait_until(Duration::from_secs(5), || hub_statuses(&relay.hub)
+                .contains(&("box/w1:p1".to_owned(), status))),
+            "the relay handled the stream up to the barrier"
+        );
+    }
+
+    /// Wait for the relay's baseline, cache a poll listing one subagent for
+    /// `w1:p1`, and wait until subscribers were told exactly that count.
+    fn seed_listed_work(relay: &RelayFixture) {
+        assert!(wait_until(Duration::from_secs(5), || relay_baseline_has(
+            &relay.store,
+            "box/w1:p1"
+        )));
+        cache_polled(
+            &relay.store,
+            vec![busy_peer_agent("box/w1:p1", ONE_SUBAGENT)],
+            Instant::now(),
+        );
+        assert!(wait_until(Duration::from_secs(5), || hub_work(&relay.hub)
+            == [("box/w1:p1".to_owned(), Some(ONE_SUBAGENT))]));
+    }
+
+    /// A resync asked before a poll answers after it: the poll's newer count
+    /// stands, in `agent.list` and for subscribers, and the older reply
+    /// publishes nothing.
     #[test]
-    fn relay_keeps_newer_background_work_over_an_older_poll_reply() {
+    fn relay_keeps_a_newer_poll_over_an_older_resync_reply() {
         let state = streaming_state(vec![busy_peer_agent("w1:p1", ONE_SUBAGENT)], "boot-1", true);
+        let peer = StreamingPeer::spawn(Arc::clone(&state));
+        let relay = start_relay(peer.addr);
+        seed_listed_work(&relay);
+
+        // A lag makes the relay resync; its reply is held with the roster
+        // still listing one subagent.
+        state.hold_lists.store(true, Ordering::SeqCst);
+        let lists = state.agent_lists.load(Ordering::SeqCst);
+        overrun_peer_ring(&peer);
+        assert!(wait_until(Duration::from_secs(5), || state
+            .agent_lists
+            .load(Ordering::SeqCst)
+            > lists));
+
+        // The subagent finishes; a poll asked after the resync lands first.
+        state.agents.lock().unwrap()[0].background_work = None;
+        cache_polled(
+            &relay.store,
+            vec![peer_agent("box/w1:p1", AgentStatus::Idle)],
+            Instant::now(),
+        );
+        state.hold_lists.store(false, Ordering::SeqCst);
+
+        stream_barrier(&peer, &relay, AgentStatus::Working);
+        assert!(wait_until(Duration::from_secs(5), || hub_work(&relay.hub)
+            .last()
+            == Some(&("box/w1:p1".to_owned(), None))));
+        stream_barrier(&peer, &relay, AgentStatus::Blocked);
+        assert_eq!(
+            relay.store.lock().unwrap().merged_agents()[0].background_work,
+            None,
+            "the older resync reply does not regress the newer poll"
+        );
+        assert_eq!(
+            hub_work(&relay.hub),
+            [
+                ("box/w1:p1".to_owned(), Some(ONE_SUBAGENT)),
+                ("box/w1:p1".to_owned(), None)
+            ],
+            "no stale count published after the newer one"
+        );
+
+        relay.stop();
+        peer.shutdown();
+    }
+
+    /// A pane the cache does not hold yet starts background work: its count
+    /// reaches subscribers through the re-poll the event triggers, without
+    /// waiting for the periodic poll.
+    #[test]
+    fn relay_publishes_background_work_of_a_new_remote_pane_promptly() {
+        let state = streaming_state(vec![peer_agent("w1:p1", AgentStatus::Idle)], "boot-1", true);
         let peer = StreamingPeer::spawn(Arc::clone(&state));
         let relay = start_relay(peer.addr);
         assert!(wait_until(Duration::from_secs(5), || relay_baseline_has(
             &relay.store,
             "box/w1:p1"
         )));
-        let poll_started = Instant::now();
-        cache_polled(
-            &relay.store,
-            vec![busy_peer_agent("box/w1:p1", ONE_SUBAGENT)],
-            poll_started,
-        );
-        // Let a read tick tell subscribers the listed count.
-        std::thread::sleep(Duration::from_millis(300));
-        peer.event_hub.push(peer_work_event("w1:p1", None));
-        assert!(wait_until(Duration::from_secs(5), || relay
-            .store
+
+        state
+            .agents
             .lock()
             .unwrap()
-            .merged_agents()[0]
-            .background_work
-            .is_none()));
-
-        cache_polled(
-            &relay.store,
-            vec![busy_peer_agent("box/w1:p1", ONE_SUBAGENT)],
-            poll_started,
-        );
-        assert_eq!(
-            relay.store.lock().unwrap().merged_agents()[0].background_work,
-            None,
-            "the older poll reply does not regress the newer count"
-        );
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(
-            hub_work(&relay.hub).last(),
-            Some(&("box/w1:p1".to_owned(), None))
+            .push(busy_peer_agent("w1:p2", ONE_SUBAGENT));
+        peer.event_hub
+            .push(peer_work_event("w1:p2", Some(ONE_SUBAGENT)));
+        assert!(
+            wait_until(Duration::from_secs(5), || hub_work(&relay.hub)
+                .contains(&("box/w1:p2".to_owned(), Some(ONE_SUBAGENT)))),
+            "the new pane's count reaches subscribers before any periodic poll"
         );
 
         relay.stop();
         peer.shutdown();
+    }
+
+    /// A peer restarts: a work event its previous boot buffered is handled,
+    /// then the new boot's roster lists no work. No old count survives.
+    #[test]
+    fn relay_drops_a_previous_boot_work_event_once_the_new_boot_lists_none() {
+        let state = streaming_state(vec![busy_peer_agent("w1:p1", ONE_SUBAGENT)], "boot-1", true);
+        let peer = StreamingPeer::spawn(Arc::clone(&state));
+        let relay = start_relay(peer.addr);
+        seed_listed_work(&relay);
+
+        let poll_started = Instant::now();
+        peer.event_hub
+            .push(peer_work_event("w1:p1", Some(TWO_SUBAGENTS)));
+        stream_barrier(&peer, &relay, AgentStatus::Working);
+        assert!(
+            !hub_work(&relay.hub).contains(&("box/w1:p1".to_owned(), Some(TWO_SUBAGENTS))),
+            "a work event is never applied as is"
+        );
+
+        // The peer came back as a new boot listing no work.
+        *state.boot_id.lock().unwrap() = "boot-2".into();
+        state.agents.lock().unwrap()[0].background_work = None;
+        let lists = state.agent_lists.load(Ordering::SeqCst);
+        cache_polled(
+            &relay.store,
+            vec![peer_agent("box/w1:p1", AgentStatus::Idle)],
+            poll_started,
+        );
+        assert!(wait_until(Duration::from_secs(5), || state
+            .agent_lists
+            .load(Ordering::SeqCst)
+            > lists
+            && hub_work(&relay.hub).last()
+                == Some(&("box/w1:p1".to_owned(), None))));
+        assert_eq!(
+            relay.store.lock().unwrap().merged_agents()[0].background_work,
+            None
+        );
+        assert!(
+            !hub_work(&relay.hub).contains(&("box/w1:p1".to_owned(), Some(TWO_SUBAGENTS))),
+            "the previous boot's count never reached subscribers"
+        );
+
+        relay.stop();
+        peer.shutdown();
+    }
+
+    /// An alias is replaced while its relay is about to publish: the retired
+    /// relay publishes nothing after the retirement, its pending count is
+    /// retracted, and the replacement's count is the last word.
+    #[test]
+    fn retired_relay_never_publishes_after_its_replacement() {
+        let state = streaming_state(vec![peer_agent("w1:p1", AgentStatus::Idle)], "boot-1", true);
+        let peer = StreamingPeer::spawn(Arc::clone(&state));
+        let relay = start_relay(peer.addr);
+        assert!(wait_until(Duration::from_secs(5), || relay_baseline_has(
+            &relay.store,
+            "box/w1:p1"
+        )));
+        let (store, hub) = (Arc::clone(&relay.store), relay.hub.clone());
+
+        // The relay is held at its publication gate with a count queued.
+        let gate = store.lock().unwrap().work_publication_gate("box");
+        let publishing = gate.lock().unwrap();
+        cache_polled(
+            &store,
+            vec![busy_peer_agent("box/w1:p1", ONE_SUBAGENT)],
+            Instant::now(),
+        );
+        std::thread::sleep(relay_tick());
+        // The manager's retirement: stop, then evict under the gate.
+        relay.stop.store(true, Ordering::Relaxed);
+        drop(publishing);
+        crate::api::federation_relay::retire_work_publication(&store, &hub, "box");
+
+        // The replacement starts on the same store and hub.
+        state.agents.lock().unwrap()[0].background_work = Some(TWO_SUBAGENTS);
+        store.lock().unwrap().set_peer(
+            "box",
+            PeerCacheEntry::reachable_observed(
+                Vec::new(),
+                Instant::now(),
+                PeerObservation {
+                    remote_capabilities: default_capabilities(),
+                    ..PeerObservation::default()
+                },
+            ),
+        );
+        let replacement = spawn_relay(
+            PeerRoute::for_test(ConnectionTarget::Tcp {
+                addr: peer.addr,
+                token: Some(SEEDED_PEER_TOKEN.into()),
+            }),
+            Arc::clone(&store),
+            hub.clone(),
+        );
+        assert!(wait_until(Duration::from_secs(5), || hub_work(&hub)
+            .contains(&("box/w1:p1".to_owned(), Some(TWO_SUBAGENTS)))));
+        relay.join.join().expect("retired relay exits");
+        std::thread::sleep(relay_tick());
+        assert_eq!(
+            hub_work(&hub),
+            [
+                ("box/w1:p1".to_owned(), None),
+                ("box/w1:p1".to_owned(), Some(TWO_SUBAGENTS))
+            ]
+        );
+
+        replacement.stop();
+        peer.shutdown();
+    }
+
+    /// Long enough for a relay thread to run several read ticks.
+    fn relay_tick() -> Duration {
+        Duration::from_millis(200)
     }
 
     /// A lagged peer stream drops the event that ends a remote subagent: the
