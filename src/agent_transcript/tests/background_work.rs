@@ -149,8 +149,9 @@ fn unknown_statuses_are_unresolved_unless_nothing_can_resolve_them() {
     tally.note_review(Review::Unknown, false);
     tally.note_review(Review::Unknown, true);
     tally.note_review(Review::Running, false);
-    tally.note_ci_check(Ci::Unknown);
-    tally.note_ci_check(Ci::Queued);
+    tally.note_ci_check(Ci::Unknown, false);
+    tally.note_ci_check(Ci::Unknown, true);
+    tally.note_ci_check(Ci::Queued, false);
     tally.note_subagent(Subagent::Unknown);
     assert_eq!(
         tally,
