@@ -856,6 +856,78 @@ fn job_sort_rank(job: &TranscriptCiJob) -> u8 {
     }
 }
 
+fn sort_jobs(jobs: &mut [TranscriptCiJob]) {
+    jobs.sort_by(|a, b| {
+        job_sort_rank(a)
+            .cmp(&job_sort_rank(b))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.conclusion.cmp(&b.conclusion))
+            .then_with(|| {
+                b.completed_ms
+                    .or(b.started_ms)
+                    .cmp(&a.completed_ms.or(a.started_ms))
+            })
+            .then_with(|| a.url.cmp(&b.url))
+            .then_with(|| a.detail.cmp(&b.detail))
+    });
+}
+
+/// Settles leftover `Running`/`Queued` checks on a closed or merged PR so a
+/// permanently closed PR never reports in-flight CI (for example, an abandoned
+/// `pending` Commit Status like `gitmoot/merge-gate` or `gitmoot/review-level`)
+/// in `wire_status`, `into_wire`, `held`, or `background_work.ci_checks`.
+fn settle_closed_pr_snapshot<'a>(
+    snapshot: Cow<'a, JobsSnapshot>,
+    pr_state: &str,
+) -> Cow<'a, JobsSnapshot> {
+    let has_active_status = matches!(
+        snapshot.status,
+        TranscriptCiCheckStatus::Running | TranscriptCiCheckStatus::Queued
+    );
+    let has_active_job = snapshot.jobs.iter().any(|job| {
+        matches!(
+            job.status,
+            TranscriptCiCheckStatus::Running | TranscriptCiCheckStatus::Queued
+        )
+    });
+    if !has_active_status && snapshot.running == 0 && !has_active_job {
+        return snapshot;
+    }
+
+    let mut settled = snapshot.into_owned();
+    settled.skipped = settled.skipped.saturating_add(settled.running);
+    settled.running = 0;
+    for job in &mut settled.jobs {
+        if matches!(
+            job.status,
+            TranscriptCiCheckStatus::Running | TranscriptCiCheckStatus::Queued
+        ) {
+            job.status = TranscriptCiCheckStatus::Cancelled;
+        }
+    }
+    sort_jobs(&mut settled.jobs);
+
+    if settled.failed > 0 || settled.status == TranscriptCiCheckStatus::Failed {
+        settled.status = TranscriptCiCheckStatus::Failed;
+    } else if matches!(
+        settled.status,
+        TranscriptCiCheckStatus::Running | TranscriptCiCheckStatus::Queued
+    ) {
+        settled.status = if pr_state == "merged" && settled.passed > 0 {
+            TranscriptCiCheckStatus::Passed
+        } else {
+            TranscriptCiCheckStatus::Cancelled
+        };
+    }
+    settled.all_completed = settled.total > 0
+        && settled.running == 0
+        && !settled
+            .jobs
+            .iter()
+            .any(|job| job.status == TranscriptCiCheckStatus::Unknown);
+    Cow::Owned(settled)
+}
+
 fn rollup_jobs(
     mut jobs: Vec<TranscriptCiJob>,
     fallback_status: TranscriptCiCheckStatus,
@@ -919,19 +991,7 @@ fn rollup_jobs(
         fallback_status
     };
 
-    jobs.sort_by(|a, b| {
-        job_sort_rank(a)
-            .cmp(&job_sort_rank(b))
-            .then_with(|| a.name.cmp(&b.name))
-            .then_with(|| a.conclusion.cmp(&b.conclusion))
-            .then_with(|| {
-                b.completed_ms
-                    .or(b.started_ms)
-                    .cmp(&a.completed_ms.or(a.started_ms))
-            })
-            .then_with(|| a.url.cmp(&b.url))
-            .then_with(|| a.detail.cmp(&b.detail))
-    });
+    sort_jobs(&mut jobs);
     jobs.truncate(MAX_JOBS_PER_CHECK);
 
     JobsSnapshot {
@@ -1464,16 +1524,21 @@ impl CheckSlot {
                 return None;
             }
         }
-        if self.finished || entry.valid_until.is_none_or(|until| now < until) {
-            return Some(Cow::Borrowed(&entry.snapshot));
+        let snapshot = if self.finished || entry.valid_until.is_none_or(|until| now < until) {
+            Cow::Borrowed(&entry.snapshot)
+        } else {
+            let sha = entry.sha.as_str();
+            let fresh_cr = check_runs.fresh_data_for(sha, now);
+            let fresh_cs = commit_statuses.fresh_data_for(sha, now);
+            if fresh_cr.is_none() && fresh_cs.is_none() {
+                return None;
+            }
+            Cow::Owned(merge_pr_jobs(fresh_cr, fresh_cs))
+        };
+        if let Some(meta) = pr_meta.data.as_ref().filter(|m| m.closed_or_merged) {
+            return Some(settle_closed_pr_snapshot(snapshot, &meta.pr_state));
         }
-        let sha = entry.sha.as_str();
-        let fresh_cr = check_runs.fresh_data_for(sha, now);
-        let fresh_cs = commit_statuses.fresh_data_for(sha, now);
-        if fresh_cr.is_none() && fresh_cs.is_none() {
-            return None;
-        }
-        Some(Cow::Owned(merge_pr_jobs(fresh_cr, fresh_cs)))
+        Some(snapshot)
     }
 
     fn raw_status(&self, now: Instant) -> TranscriptCiCheckStatus {
@@ -2068,10 +2133,13 @@ impl CiPoller {
                     .run_duplicates_pr(mention.key.repo(), &listed_prs, &listed_shas)
             })
             .map(|(mention, item)| {
-                item.projection
-                    .into_wire(&mention.key, mention, item.rate_limited)
+                let finished = item.projection.finished;
+                let check = item
+                    .projection
+                    .into_wire(&mention.key, mention, item.rate_limited);
+                tally.note_ci_check(check.status, finished);
+                check
             })
-            .inspect(|check| tally.note_ci_check(check.status))
             .collect();
         (checks, tally)
     }
@@ -2134,7 +2202,7 @@ impl CiPoller {
             slot.wanted = now;
             if kept == MAX_CI_CHECKS {
                 if snapshot {
-                    beyond.note_ci_check(slot.wire_status(now));
+                    beyond.note_ci_check(slot.wire_status(now), slot.finished);
                 }
                 continue;
             }
@@ -7259,6 +7327,7 @@ mod tests {
             poller.select_tallied(mentions.clone(), Some(0), 1_765_000_000_010);
         assert_eq!(after_404.len(), 2);
         assert_eq!(tally_404.running, 0);
+        assert_eq!(tally_404.unresolved, 0);
         for card in &after_404 {
             assert_eq!(
                 card.status,
@@ -7941,5 +8010,541 @@ mod tests {
             assert!(!lock(&poller.state).slots[&mention.key].finished);
             assert!(lock(&poller.state).is_auth_disabled(clock.now()));
         }
+    }
+
+    #[test]
+    fn merged_pr_with_passing_checks_and_leftover_pending_status_settles_passed_and_zero_tally() {
+        let clock = FakeClock::new(1_765_000_000_000);
+        let (client, _, _, _) = MockGitHub::build(|path, _, _| {
+            if path == "/repos/jerryfane/local-image-studio/pulls/80" {
+                return ok_json(
+                    "\"p80\"",
+                    4900,
+                    pr_body("Fix canvas", "closed", true, "aaaa0080"),
+                );
+            }
+            if path.starts_with("/repos/jerryfane/local-image-studio/commits/aaaa0080/check-runs") {
+                return ok_json(
+                    "\"cr80\"",
+                    4900,
+                    json!({
+                        "total_count": 3,
+                        "check_runs": [
+                            {"name": "build", "status": "completed", "conclusion": "success", "started_at": "2026-12-09T00:00:00Z", "completed_at": "2026-12-09T00:01:00Z"},
+                            {"name": "lint", "status": "completed", "conclusion": "success", "started_at": "2026-12-09T00:00:00Z", "completed_at": "2026-12-09T00:00:30Z"},
+                            {"name": "test", "status": "completed", "conclusion": "success", "started_at": "2026-12-09T00:00:00Z", "completed_at": "2026-12-09T00:02:00Z"}
+                        ]
+                    }),
+                );
+            }
+            if path.starts_with("/repos/jerryfane/local-image-studio/commits/aaaa0080/status") {
+                return ok_json(
+                    "\"cs80\"",
+                    4900,
+                    json!({
+                        "state": "pending",
+                        "total_count": 1,
+                        "statuses": [
+                            {
+                                "context": "gitmoot/merge-gate",
+                                "state": "pending",
+                                "description": "Waiting for review",
+                                "created_at": "2026-12-09T00:00:00Z",
+                                "updated_at": "2026-12-09T00:00:00Z"
+                            }
+                        ]
+                    }),
+                );
+            }
+            panic!("unexpected path: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock, false));
+        let mention = Mention {
+            key: CheckKey::PullRequest {
+                repo: "jerryfane/local-image-studio".into(),
+                number: 80,
+            },
+            head_sha: None,
+            updated_ms: 1_765_000_000_000,
+            position: 1,
+        };
+
+        let (cards, tally) = poller.select_tallied(vec![mention], Some(0), 1_765_000_000_010);
+        assert_eq!(cards.len(), 1);
+        let card = &cards[0];
+        assert_eq!(card.pr_state.as_deref(), Some("merged"));
+        assert_eq!(
+            card.status,
+            TranscriptCiCheckStatus::Passed,
+            "merged PR with passing checks and leftover pending commit status must settle Passed: {card:?}"
+        );
+        assert_eq!(card.passed, 3, "{card:?}");
+        assert_eq!(card.failed, 0, "{card:?}");
+        assert_eq!(card.running, 0, "merged PR must report running=0: {card:?}");
+        assert_eq!(card.skipped, 1, "{card:?}");
+        assert_eq!(card.total, 4, "{card:?}");
+        let gate = card
+            .jobs
+            .iter()
+            .find(|j| j.name == "gitmoot/merge-gate")
+            .expect("leftover commit status still listed for inspection");
+        assert_eq!(
+            gate.status,
+            TranscriptCiCheckStatus::Cancelled,
+            "leftover pending job on merged PR must settle to Cancelled so clients do not tick live elapsed time: {gate:?}"
+        );
+        assert_eq!(
+            tally.running, 0,
+            "merged PR must never count in background_work.ci_checks"
+        );
+        assert_eq!(tally.unresolved, 0);
+    }
+
+    #[test]
+    fn merged_pr_with_zero_passed_and_only_pending_status_settles_cancelled_and_zero_tally() {
+        let clock = FakeClock::new(1_765_000_000_000);
+        let (client, _, _, _) = MockGitHub::build(|path, _, _| {
+            if path == "/repos/jerryfane/deimos-forge/pulls/176" {
+                return ok_json(
+                    "\"p176\"",
+                    4900,
+                    pr_body("Docs tweak", "closed", true, "dddd0176"),
+                );
+            }
+            if path.starts_with("/repos/jerryfane/deimos-forge/commits/dddd0176/check-runs") {
+                return ok_json(
+                    "\"cr176\"",
+                    4900,
+                    json!({"total_count": 0, "check_runs": []}),
+                );
+            }
+            if path.starts_with("/repos/jerryfane/deimos-forge/commits/dddd0176/status") {
+                return ok_json(
+                    "\"cs176\"",
+                    4900,
+                    json!({
+                        "state": "pending",
+                        "total_count": 1,
+                        "statuses": [
+                            {"context": "gitmoot/review-level", "state": "pending", "created_at": "2026-12-09T00:00:00Z"}
+                        ]
+                    }),
+                );
+            }
+            panic!("unexpected path: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock, false));
+        let mention = Mention {
+            key: CheckKey::PullRequest {
+                repo: "jerryfane/deimos-forge".into(),
+                number: 176,
+            },
+            head_sha: None,
+            updated_ms: 1_765_000_000_000,
+            position: 1,
+        };
+
+        let (cards, tally) = poller.select_tallied(vec![mention], Some(0), 1_765_000_000_010);
+        assert_eq!(cards.len(), 1);
+        let card = &cards[0];
+        assert_eq!(card.pr_state.as_deref(), Some("merged"));
+        assert_eq!(
+            card.status,
+            TranscriptCiCheckStatus::Cancelled,
+            "merged PR with 0 passed checks and only leftover pending status must settle Cancelled (never Running/Queued/Passed): {card:?}"
+        );
+        assert_eq!(card.passed, 0, "{card:?}");
+        assert_eq!(card.failed, 0, "{card:?}");
+        assert_eq!(card.running, 0, "{card:?}");
+        assert_eq!(card.skipped, 1, "{card:?}");
+        assert_eq!(card.total, 1, "{card:?}");
+        assert_eq!(card.jobs[0].status, TranscriptCiCheckStatus::Cancelled);
+        assert_eq!(tally.running, 0);
+        assert_eq!(tally.unresolved, 0);
+    }
+
+    #[test]
+    fn closed_unmerged_pr_with_pending_statuses_settles_cancelled_and_preserves_all_passed() {
+        let clock = FakeClock::new(1_765_000_000_000);
+        let (client, _, _, _) = MockGitHub::build(|path, _, _| {
+            if path == "/repos/jerryfane/geelark-agent/pulls/340" {
+                return ok_json(
+                    "\"p340\"",
+                    4900,
+                    pr_body("Abandoned PR", "closed", false, "cccc0340"),
+                );
+            }
+            if path == "/repos/jerryfane/geelark-agent/pulls/341" {
+                return ok_json(
+                    "\"p341\"",
+                    4900,
+                    pr_body("Closed green PR", "closed", false, "cccc0341"),
+                );
+            }
+            if path.starts_with("/repos/jerryfane/geelark-agent/commits/cccc0340/check-runs") {
+                return ok_json(
+                    "\"cr340\"",
+                    4900,
+                    json!({
+                        "total_count": 1,
+                        "check_runs": [
+                            {"name": "ci", "status": "completed", "conclusion": "success"}
+                        ]
+                    }),
+                );
+            }
+            if path.starts_with("/repos/jerryfane/geelark-agent/commits/cccc0340/status") {
+                return ok_json(
+                    "\"cs340\"",
+                    4900,
+                    json!({
+                        "state": "pending",
+                        "total_count": 2,
+                        "statuses": [
+                            {"context": "gitmoot/merge-gate", "state": "pending"},
+                            {"context": "gitmoot/review-level", "state": "pending"}
+                        ]
+                    }),
+                );
+            }
+            if path.starts_with("/repos/jerryfane/geelark-agent/commits/cccc0341/check-runs") {
+                return ok_json(
+                    "\"cr341\"",
+                    4900,
+                    json!({
+                        "total_count": 2,
+                        "check_runs": [
+                            {"name": "build", "status": "completed", "conclusion": "success"},
+                            {"name": "test", "status": "completed", "conclusion": "success"}
+                        ]
+                    }),
+                );
+            }
+            if path.starts_with("/repos/jerryfane/geelark-agent/commits/cccc0341/status") {
+                return ok_json(
+                    "\"cs341\"",
+                    4900,
+                    json!({"state": "success", "statuses": []}),
+                );
+            }
+            panic!("unexpected path: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock, false));
+        let mentions = vec![
+            Mention {
+                key: CheckKey::PullRequest {
+                    repo: "jerryfane/geelark-agent".into(),
+                    number: 340,
+                },
+                head_sha: None,
+                updated_ms: 1_765_000_000_000,
+                position: 1,
+            },
+            Mention {
+                key: CheckKey::PullRequest {
+                    repo: "jerryfane/geelark-agent".into(),
+                    number: 341,
+                },
+                head_sha: None,
+                updated_ms: 1_765_000_000_100,
+                position: 2,
+            },
+        ];
+
+        let (cards, tally) = poller.select_tallied(mentions, Some(0), 1_765_000_000_200);
+        let by_pr: HashMap<u64, &TranscriptCiCheck> = cards
+            .iter()
+            .filter_map(|c| c.pull_request.map(|n| (n, c)))
+            .collect();
+
+        let pr340 = by_pr[&340];
+        assert_eq!(pr340.pr_state.as_deref(), Some("closed"));
+        assert_eq!(
+            pr340.status,
+            TranscriptCiCheckStatus::Cancelled,
+            "closed unmerged PR with leftover pending statuses must settle Cancelled: {pr340:?}"
+        );
+        assert_eq!(pr340.passed, 1, "{pr340:?}");
+        assert_eq!(pr340.running, 0, "{pr340:?}");
+        assert_eq!(pr340.skipped, 2, "{pr340:?}");
+        assert_eq!(pr340.total, 3, "{pr340:?}");
+        assert!(pr340
+            .jobs
+            .iter()
+            .filter(|j| j.name.starts_with("gitmoot/"))
+            .all(|j| j.status == TranscriptCiCheckStatus::Cancelled));
+
+        let pr341 = by_pr[&341];
+        assert_eq!(pr341.pr_state.as_deref(), Some("closed"));
+        assert_eq!(
+            pr341.status,
+            TranscriptCiCheckStatus::Passed,
+            "closed PR where all checks already passed must remain Passed: {pr341:?}"
+        );
+        assert_eq!(pr341.passed, 2);
+        assert_eq!(pr341.running, 0);
+        assert_eq!(pr341.skipped, 0);
+
+        assert_eq!(tally.running, 0);
+        assert_eq!(tally.unresolved, 0);
+    }
+
+    #[test]
+    fn closed_or_merged_pr_with_real_failure_and_leftover_pending_stays_failed_with_zero_running() {
+        let clock = FakeClock::new(1_765_000_000_000);
+        let (client, _, _, _) = MockGitHub::build(|path, _, _| {
+            if path == "/repos/o/r/pulls/1" {
+                return ok_json(
+                    "\"p1\"",
+                    4900,
+                    pr_body("Force merged", "closed", true, "ffff0001"),
+                );
+            }
+            if path == "/repos/o/r/pulls/2" {
+                return ok_json(
+                    "\"p2\"",
+                    4900,
+                    pr_body("Closed failing", "closed", false, "ffff0002"),
+                );
+            }
+            if path.contains("/check-runs") {
+                return ok_json(
+                    "\"cr\"",
+                    4900,
+                    json!({
+                        "total_count": 2,
+                        "check_runs": [
+                            {"name": "unit-tests", "status": "completed", "conclusion": "failure"},
+                            {"name": "lint", "status": "completed", "conclusion": "success"}
+                        ]
+                    }),
+                );
+            }
+            if path.contains("/status") {
+                return ok_json(
+                    "\"cs\"",
+                    4900,
+                    json!({
+                        "state": "pending",
+                        "total_count": 1,
+                        "statuses": [
+                            {"context": "gitmoot/merge-gate", "state": "pending"}
+                        ]
+                    }),
+                );
+            }
+            panic!("unexpected path: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock, false));
+        let (cards, tally) = poller.select_tallied(pr_mentions(2), Some(0), 1_765_000_001_000);
+        assert_eq!(cards.len(), 2);
+        for card in &cards {
+            assert_eq!(
+                card.status,
+                TranscriptCiCheckStatus::Failed,
+                "real failure on closed/merged PR must stay Failed: {card:?}"
+            );
+            assert_eq!(card.failed, 1, "{card:?}");
+            assert_eq!(card.passed, 1, "{card:?}");
+            assert_eq!(card.running, 0, "{card:?}");
+            assert_eq!(card.skipped, 1, "{card:?}");
+            assert_eq!(card.total, 3, "{card:?}");
+            assert_eq!(card.jobs[0].name, "unit-tests");
+            assert_eq!(card.jobs[0].status, TranscriptCiCheckStatus::Failed);
+            let gate = card
+                .jobs
+                .iter()
+                .find(|j| j.name == "gitmoot/merge-gate")
+                .expect("merge-gate present");
+            assert_eq!(gate.status, TranscriptCiCheckStatus::Cancelled);
+        }
+        assert_eq!(tally.running, 0);
+        assert_eq!(tally.unresolved, 0);
+    }
+
+    #[test]
+    fn open_pr_with_pending_commit_status_stays_running_until_merged_even_on_304() {
+        let clock = FakeClock::new(1_765_000_000_000);
+        let merged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let merged_flag = Arc::clone(&merged);
+        let (client, _, _, _) = MockGitHub::build(move |path, inm, _| {
+            if path == "/repos/o/r/pulls/80" {
+                let is_merged = merged_flag.load(Ordering::SeqCst);
+                let (etag, state) = if is_merged {
+                    ("\"p80-merged\"", "closed")
+                } else {
+                    ("\"p80-open\"", "open")
+                };
+                return ok_json(etag, 4900, pr_body("Live PR", state, is_merged, "aaaa0080"));
+            }
+            if path.starts_with("/repos/o/r/commits/aaaa0080/check-runs") {
+                if inm == Some("\"cr80\"") {
+                    return not_modified("\"cr80\"", 4900);
+                }
+                return ok_json(
+                    "\"cr80\"",
+                    4900,
+                    json!({
+                        "total_count": 3,
+                        "check_runs": [
+                            {"name": "build", "status": "completed", "conclusion": "success"},
+                            {"name": "lint", "status": "completed", "conclusion": "success"},
+                            {"name": "test", "status": "completed", "conclusion": "success"}
+                        ]
+                    }),
+                );
+            }
+            if path.starts_with("/repos/o/r/commits/aaaa0080/status") {
+                if inm == Some("\"cs80\"") {
+                    return not_modified("\"cs80\"", 4900);
+                }
+                return ok_json(
+                    "\"cs80\"",
+                    4900,
+                    json!({
+                        "state": "pending",
+                        "total_count": 1,
+                        "statuses": [
+                            {"context": "gitmoot/merge-gate", "state": "pending"}
+                        ]
+                    }),
+                );
+            }
+            panic!("unexpected path: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        let mention = Mention {
+            key: CheckKey::PullRequest {
+                repo: "o/r".into(),
+                number: 80,
+            },
+            head_sha: None,
+            updated_ms: 1_765_000_000_000,
+            position: 1,
+        };
+
+        // While open, pending commit status MUST remain Running and count in tally.
+        let (open_cards, open_tally) =
+            poller.select_tallied(vec![mention.clone()], Some(0), 1_765_000_000_010);
+        assert_eq!(open_cards[0].pr_state.as_deref(), Some("open"));
+        assert_eq!(open_cards[0].status, TranscriptCiCheckStatus::Running);
+        assert_eq!(open_cards[0].running, 1);
+        assert_eq!(open_tally.running, 1);
+        assert_eq!(open_tally.unresolved, 0);
+        assert_eq!(
+            open_cards[0]
+                .jobs
+                .iter()
+                .find(|j| j.name == "gitmoot/merge-gate")
+                .unwrap()
+                .status,
+            TranscriptCiCheckStatus::Queued
+        );
+
+        // PR merges with the same SHA; check-runs and status return 304 Not Modified.
+        merged.store(true, Ordering::SeqCst);
+        clock.advance(PR_META_REFRESH + Duration::from_secs(5));
+        let (merged_cards, merged_tally) =
+            poller.select_tallied(vec![mention], Some(0), 1_765_000_070_000);
+        assert_eq!(merged_cards[0].pr_state.as_deref(), Some("merged"));
+        assert_eq!(
+            merged_cards[0].status,
+            TranscriptCiCheckStatus::Passed,
+            "304 transition from open to merged must immediately settle Passed: {:?}",
+            merged_cards[0]
+        );
+        assert_eq!(merged_cards[0].running, 0);
+        assert_eq!(merged_cards[0].skipped, 1);
+        assert_eq!(
+            merged_cards[0]
+                .jobs
+                .iter()
+                .find(|j| j.name == "gitmoot/merge-gate")
+                .unwrap()
+                .status,
+            TranscriptCiCheckStatus::Cancelled
+        );
+        assert_eq!(merged_tally.running, 0);
+        assert_eq!(merged_tally.unresolved, 0);
+    }
+
+    #[test]
+    fn beyond_max_ci_checks_and_settled_unknown_closed_prs_never_count_running_or_unresolved() {
+        let clock = FakeClock::new(1_765_000_000_000);
+        // Mentions 1..=8 are sorted newest-first in select_tallied:
+        // Listed (MAX_CI_CHECKS = 5): PR #8, #7, #6, #5, #4
+        //   - #8: merged, 0 checks (settled Unknown)
+        //   - #7..=#4: open, all checks passed (settled Passed)
+        // Beyond MAX_CI_CHECKS: PR #3, #2, #1
+        //   - #3: merged, 3 passed + 1 leftover pending gitmoot/merge-gate
+        //   - #2: closed, 0 checks (settled Unknown)
+        //   - #1: open, 1 pending gitmoot/merge-gate (MUST still count!)
+        let (client, _, _, _) = MockGitHub::build(|path, _, _| {
+            if let Some(number_str) = path.strip_prefix("/repos/o/r/pulls/") {
+                let n: u64 = number_str.parse().unwrap();
+                let (state, merged) = match n {
+                    8 | 3 => ("closed", true),
+                    2 => ("closed", false),
+                    _ => ("open", false),
+                };
+                return ok_json(
+                    "\"p\"",
+                    4900,
+                    pr_body(&format!("PR {n}"), state, merged, &format!("aaaa{n:0>4}")),
+                );
+            }
+            if path.contains("/check-runs") {
+                if path.contains("aaaa0008")
+                    || path.contains("aaaa0002")
+                    || path.contains("aaaa0001")
+                {
+                    return ok_json("\"cr\"", 4900, json!({"total_count": 0, "check_runs": []}));
+                }
+                return ok_json(
+                    "\"cr\"",
+                    4900,
+                    json!({
+                        "total_count": 1,
+                        "check_runs": [
+                            {"name": "ci", "status": "completed", "conclusion": "success"}
+                        ]
+                    }),
+                );
+            }
+            if path.contains("/status") {
+                if path.contains("aaaa0003") || path.contains("aaaa0001") {
+                    return ok_json(
+                        "\"cs\"",
+                        4900,
+                        json!({
+                            "state": "pending",
+                            "total_count": 1,
+                            "statuses": [
+                                {"context": "gitmoot/merge-gate", "state": "pending"}
+                            ]
+                        }),
+                    );
+                }
+                return ok_json("\"cs\"", 4900, json!({"state": "success", "statuses": []}));
+            }
+            panic!("unexpected path: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock, false));
+        let mentions = pr_mentions(MAX_CI_CHECKS as u64 + 3);
+        let (cards, tally) = poller.select_tallied(mentions, Some(0), 1_765_000_001_000);
+        assert_eq!(cards.len(), MAX_CI_CHECKS);
+        let pr8 = cards
+            .iter()
+            .find(|c| c.pull_request == Some(8))
+            .expect("PR #8 listed");
+        assert_eq!(pr8.status, TranscriptCiCheckStatus::Unknown);
+        assert_eq!(
+            tally.running, 1,
+            "only open PR #1 beyond MAX_CI_CHECKS should count as running (not merged PR #3): {tally:?}"
+        );
+        assert_eq!(
+            tally.unresolved, 0,
+            "settled 0-check merged/closed PRs (listed #8 and beyond #2) must not mark tally.unresolved: {tally:?}"
+        );
     }
 }

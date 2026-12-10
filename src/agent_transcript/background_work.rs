@@ -82,10 +82,12 @@ impl Tally {
         );
     }
 
-    pub(crate) fn note_ci_check(&mut self, status: TranscriptCiCheckStatus) {
+    /// `settled`: polling has permanently stopped for this check (merged/closed
+    /// PR, completed run, or 404), so an unknown status will not resolve.
+    pub(crate) fn note_ci_check(&mut self, status: TranscriptCiCheckStatus, settled: bool) {
         self.note(
             counts_ci_check(status),
-            status == TranscriptCiCheckStatus::Unknown,
+            status == TranscriptCiCheckStatus::Unknown && !settled,
         );
     }
 }
