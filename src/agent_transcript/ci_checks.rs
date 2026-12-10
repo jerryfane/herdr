@@ -2070,18 +2070,25 @@ impl CiPoller {
 }
 
 /// LRU eviction of settled slots only; never drops in-flight, never-asked or
-/// still-followed unfinished slots.
+/// still-followed unfinished slots. Those do not count against `bound`
+/// either: a cache full of followed checks still keeps the settled ones a
+/// page reads next.
 fn evict_slots(map: &mut HashMap<CheckKey, CheckSlot>, bound: usize, now: Instant) {
-    while map.len() > bound {
-        let Some(oldest) = map
-            .iter()
-            .filter_map(|(key, slot)| slot.evictable(now).map(|used| (used, key)))
-            .min_by_key(|(used, _)| *used)
-            .map(|(_, key)| key.clone())
-        else {
-            break;
-        };
-        map.remove(&oldest);
+    let evictable = map
+        .values()
+        .filter(|slot| slot.evictable(now).is_some())
+        .count();
+    let excess = evictable.saturating_sub(bound);
+    if excess == 0 {
+        return;
+    }
+    let mut oldest: Vec<(Instant, CheckKey)> = map
+        .iter()
+        .filter_map(|(key, slot)| slot.evictable(now).map(|used| (used, key.clone())))
+        .collect();
+    oldest.select_nth_unstable_by_key(excess - 1, |(used, _)| *used);
+    for (_, key) in oldest.drain(..excess) {
+        map.remove(&key);
     }
 }
 
@@ -3625,6 +3632,57 @@ mod tests {
     }
 
     #[test]
+    fn a_completed_check_stays_readable_past_a_cache_full_of_followed_running_checks() {
+        let clock = FakeClock::new(1_765_000_000_000);
+        let completed = CACHED_CHECKS as u64 + 1;
+        let completed_runs = format!("/repos/o/r/commits/aaaa{completed:0>4}/check-runs");
+        let (client, _, _, _) = MockGitHub::build(move |path, _, _| {
+            if let Some(number) = path.strip_prefix("/repos/o/r/pulls/") {
+                return ok_json(
+                    "\"p\"",
+                    4900,
+                    pr_body("Open PR", "open", false, &format!("aaaa{number:0>4}")),
+                );
+            }
+            if path.starts_with(&completed_runs) {
+                return ok_json(
+                    "\"c\"",
+                    4900,
+                    json!({"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}),
+                );
+            }
+            if path.starts_with("/repos/o/r/commits/aaaa") && path.contains("/check-runs") {
+                return ok_json(
+                    "\"c\"",
+                    4900,
+                    json!({"check_runs": [{"name": "ci", "status": "in_progress", "conclusion": null}]}),
+                );
+            }
+            panic!("unexpected path: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock, false));
+        // The newest turn names the completed PR; every older one still runs.
+        let mentions = pr_mentions(completed);
+        let read = || poller.select_tallied(mentions.clone(), Some(0), 1_765_000_001_000);
+        let completed_id = format!("pr:o/r#{completed}");
+        for _ in 0..4 {
+            read();
+        }
+        // Each later read still finds the completed check's answer: the
+        // followed running checks do not crowd it out of the cache.
+        for _ in 0..3 {
+            let (cards, tally) = read();
+            assert_eq!(tally.running, CACHED_CHECKS as u32);
+            assert_eq!(tally.unresolved, 0);
+            let card = cards
+                .iter()
+                .find(|card| card.id == completed_id)
+                .expect("the newest check is listed");
+            assert_eq!(card.status, TranscriptCiCheckStatus::Passed);
+        }
+    }
+
+    #[test]
     fn checks_a_rate_limit_leaves_unanswered_stay_unresolved() {
         let clock = FakeClock::new(1_765_000_000_000);
         let (client, _, _, _) = MockGitHub::build(|_, _, _| {
@@ -3936,7 +3994,7 @@ mod tests {
     fn eviction_never_drops_in_flight_or_never_asked_slots() {
         let now = Instant::now();
         let mut slots = HashMap::new();
-        for i in 1..=64u64 {
+        for i in 1..=66u64 {
             let key = CheckKey::PullRequest {
                 repo: "o/r".into(),
                 number: i,
@@ -3989,9 +4047,11 @@ mod tests {
         evict_slots(
             &mut slots,
             CACHED_CHECKS,
-            now + Duration::from_secs(64) + WANTED_FOR,
+            now + Duration::from_secs(66) + WANTED_FOR,
         );
-        assert_eq!(slots.len(), CACHED_CHECKS);
+        // The bound applies to the 66 settled slots; the two kept ones
+        // take none of it.
+        assert_eq!(slots.len(), CACHED_CHECKS + 2);
         assert!(
             slots.contains_key(&inflight_key),
             "in-flight slot must stay"

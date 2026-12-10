@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::api::transcript::TranscriptKind;
+use super::background_work::{count_item, ProbeItem, WorkerMemory};
 use super::BackgroundWorkResult;
 use crate::agent_transcript::tests::{call, spawn_details, text, Fixture};
 use crate::api::schema::{
@@ -57,6 +58,22 @@ const ONE_SUBAGENT: AgentBackgroundWork = AgentBackgroundWork {
 
 /// An app whose only pane runs an omp agent on `session`.
 fn app_with_omp_agent(session: &std::path::Path) -> (App, TerminalId) {
+    let (mut app, terminal_id) = app_with_agent(Agent::Omp);
+    app.state
+        .terminals
+        .get_mut(&terminal_id)
+        .expect("test terminal")
+        .set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+            source: "herdr:omp".into(),
+            agent: "omp".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::path(session.display().to_string())
+                .expect("absolute session path"),
+        });
+    (app, terminal_id)
+}
+
+/// An app whose only pane runs an idle `agent` that reported no session.
+fn app_with_agent(agent: Agent) -> (App, TerminalId) {
     let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(
         &Config::default(),
@@ -80,13 +97,7 @@ fn app_with_omp_agent(session: &std::path::Path) -> (App, TerminalId) {
         .get_mut(&terminal_id)
         .expect("test terminal");
     terminal.set_agent_name("worker".into());
-    terminal.set_detected_state(Some(Agent::Omp), AgentState::Idle);
-    terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
-        source: "herdr:omp".into(),
-        agent: "omp".into(),
-        session_ref: crate::agent_resume::AgentSessionRef::path(session.display().to_string())
-            .expect("absolute session path"),
-    });
+    terminal.set_detected_state(Some(agent), AgentState::Idle);
     (app, terminal_id)
 }
 
@@ -277,4 +288,100 @@ fn a_session_switch_is_announced_while_the_worker_still_counts() {
     assert_eq!(events.len(), 2, "{events:?}");
     assert_eq!(events[1]["background_work"], Value::Null);
     assert!(listed_agent(&mut app).get("background_work").is_none());
+}
+
+#[test]
+fn an_agy_count_follows_the_conversation_agy_has_open_at_every_probe() {
+    // agy without its session hook: herdr learns the conversation only from
+    // the database agy has open.
+    let (mut app, terminal_id) = app_with_agent(Agent::Antigravity);
+    let kind = TranscriptKind::Agy {
+        shell_pid: None,
+        reported_session_id: None,
+        reported_session_path: None,
+        direct_path: None,
+    };
+    let dir = std::env::temp_dir().join(format!(
+        "herdr-bgwork-agy-switch-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    // Conversation A has no database yet (nothing runs); B is unreadable.
+    let first = dir.join("a.db");
+    let second = dir.join("b.db");
+    std::fs::write(&second, b"not a database").expect("write b");
+    let mut memory = WorkerMemory::default();
+    // One probe of the agent, with nothing changed since the last unless
+    // `force`, its answer delivered as the worker delivers it.
+    let mut probe = |app: &mut App, resolved: Option<std::path::PathBuf>, force: bool| {
+        crate::agent_transcript::agy::set_resolved_db_for_test(Some(resolved));
+        let item = ProbeItem {
+            terminal_id: terminal_id.clone(),
+            kind: kind.clone(),
+            force,
+        };
+        let work = count_item(&mut memory, &item);
+        crate::agent_transcript::agy::set_resolved_db_for_test(None);
+        app.handle_internal_event(AppEvent::AgentBackgroundWorkRefreshed {
+            results: vec![BackgroundWorkResult {
+                terminal_id: terminal_id.clone(),
+                kind: kind.clone(),
+                work,
+            }],
+        });
+    };
+    let none = json!({"subagents": 0, "reviews": 0, "ci_checks": 0});
+
+    probe(&mut app, Some(first.clone()), true);
+    assert_eq!(listed_agent(&mut app)["background_work"], none);
+
+    // agy switched to B in the same process; herdr's view of the pane did
+    // not change, yet the next probe counts B.
+    probe(&mut app, Some(second), false);
+    assert!(
+        listed_agent(&mut app).get("background_work").is_none(),
+        "B's work is unknown, not A's count"
+    );
+
+    probe(&mut app, Some(first), false);
+    assert_eq!(listed_agent(&mut app)["background_work"], none);
+
+    // No conversation herdr can find: unknown, not the last count.
+    probe(&mut app, None, false);
+    assert!(listed_agent(&mut app).get("background_work").is_none());
+
+    let events = background_work_events(&app);
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event["background_work"].clone())
+            .collect::<Vec<_>>(),
+        vec![none.clone(), Value::Null, none, Value::Null],
+        "each change is announced at the probe that found it"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_batch_after_a_worker_died_goes_to_a_new_worker() {
+    let session = session_with_a_running_subagent("bgwork-dead-worker");
+    let (mut app, _) = app_with_omp_agent(&session.path);
+    let _ = listed_agent(&mut app);
+    // A worker that died counting its batch has answered it, but has not
+    // dropped its queue yet when the next probe is due.
+    let (dying, queue) = std::sync::mpsc::channel();
+    app.background_work.worker = Some(dying);
+    app.handle_internal_event(AppEvent::AgentBackgroundWorkRefreshed {
+        results: Vec::new(),
+    });
+    app.sync_background_work(Instant::now());
+    assert!(
+        queue.try_recv().is_err(),
+        "the dying worker is handed no batch it would drop"
+    );
+    assert!(
+        app.background_work.worker.is_some(),
+        "another worker counts it"
+    );
 }
