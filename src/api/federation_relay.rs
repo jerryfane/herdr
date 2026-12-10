@@ -145,6 +145,7 @@ impl PeerRelay {
             connections: 0,
         };
         while !self.stopping() {
+            self.publish_work_corrections();
             if !self.eligible() {
                 sleep_interruptible(&self.running, &self.stop, self.timing.eligibility_step);
                 continue;
@@ -169,6 +170,27 @@ impl PeerRelay {
             }
         }
         debug!(alias = %self.alias, "federation event relay thread exiting");
+    }
+
+    /// Publish the background work counts this relay owes after the peer's
+    /// reachability changed: `null` for every count it published once the peer
+    /// stops answering (herdr cannot confirm it), the fresh counts once it
+    /// answers again.
+    fn publish_work_corrections(&self) {
+        let corrections = self
+            .store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take_work_corrections(&self.alias);
+        for (pane_id, background_work) in corrections {
+            self.event_hub.push_relayed(EventEnvelope {
+                event: EventKind::AgentBackgroundWorkChanged,
+                data: EventData::AgentBackgroundWorkChanged {
+                    pane_id,
+                    background_work,
+                },
+            });
+        }
     }
 
     fn stopping(&self) -> bool {
@@ -279,6 +301,7 @@ impl PeerRelay {
     ) -> Result<String, SessionEnd> {
         let idle_deadline = Instant::now() + FEDERATION_STREAM_IDLE_TIMEOUT;
         loop {
+            self.publish_work_corrections();
             if self.stopping() {
                 return Err(SessionEnd::Stopped);
             }
@@ -496,10 +519,7 @@ impl PeerRelay {
                 EventData::AgentBackgroundWorkChanged {
                     pane_id,
                     background_work,
-                } => {
-                    store.relay_background_work(&self.alias, pane_id, *background_work);
-                    true
-                }
+                } => store.relay_background_work(&self.alias, pane_id, *background_work),
                 _ => true,
             };
             if publish {

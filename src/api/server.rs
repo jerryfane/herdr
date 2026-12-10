@@ -11216,6 +11216,48 @@ mod federation_tests {
                     if pane_id == "box/w1:p1" && *background_work == Some(work)
             ))));
 
+        // The peer stops answering: the count it last reported is retracted.
+        relay
+            .store
+            .lock()
+            .unwrap()
+            .degrade_peer("box", Reachability::Degraded);
+        let retracted = |events: &[(u64, EventEnvelope)]| {
+            events.iter().find_map(|(seq, event)| {
+                matches!(
+                    &event.data,
+                    EventData::AgentBackgroundWorkChanged { pane_id, background_work: None }
+                        if pane_id == "box/w1:p1"
+                )
+                .then_some(*seq)
+            })
+        };
+        assert!(wait_until(Duration::from_secs(5), || retracted(
+            &relay.hub.events_after(0)
+        )
+        .is_some()));
+        let retracted_at = retracted(&relay.hub.events_after(0)).expect("retracted");
+
+        // It answers again: the count it reports is published anew.
+        let mut answering = peer_agent("box/w1:p1", AgentStatus::Idle);
+        answering.background_work = Some(work);
+        relay.store.lock().unwrap().set_peer(
+            "box",
+            crate::api::federation_store::PeerCacheEntry::reachable(
+                vec![answering],
+                Instant::now(),
+            ),
+        );
+        assert!(wait_until(Duration::from_secs(5), || relay
+            .hub
+            .events_after(retracted_at)
+            .iter()
+            .any(|(_, event)| matches!(
+                &event.data,
+                EventData::AgentBackgroundWorkChanged { pane_id, background_work }
+                    if pane_id == "box/w1:p1" && *background_work == Some(work)
+            ))));
+
         relay.stop();
         peer.shutdown();
     }
