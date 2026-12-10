@@ -1724,6 +1724,7 @@ struct TestChannelShared {
     sender: mpsc::Sender<Bytes>,
     state: Mutex<TestChannelQueueState>,
     wake: std::sync::Condvar,
+    latest_write_seq: AtomicU64,
 }
 
 #[cfg(test)]
@@ -1755,6 +1756,7 @@ impl TestChannelIo {
                 closed: false,
             }),
             wake: std::sync::Condvar::new(),
+            latest_write_seq: AtomicU64::new(0),
         });
         let worker_shared = Arc::clone(&shared);
         std::thread::spawn(move || loop {
@@ -1785,13 +1787,18 @@ impl TestChannelIo {
                 } => {
                     if !bytes.is_empty() && worker_shared.sender.blocking_send(bytes).is_ok() {
                         let seq = crate::pty::actor::next_pty_write_seq();
+                        worker_shared.latest_write_seq.store(seq, Ordering::Release);
                         if let Some(hook) = on_first_byte_written {
                             hook(seq);
                         }
                     }
                 }
                 TestChannelCommand::Submission(submission) => {
-                    run_test_channel_submission(&worker_shared.sender, submission);
+                    run_test_channel_submission(
+                        &worker_shared.sender,
+                        &worker_shared.latest_write_seq,
+                        submission,
+                    );
                 }
             }
         });
@@ -1816,6 +1823,7 @@ impl TestChannelIo {
             }
             shared.sender.try_send(bytes)?;
             let seq = crate::pty::actor::next_pty_write_seq();
+            shared.latest_write_seq.store(seq, Ordering::Release);
             if let Some(hook) = on_first_byte_written {
                 hook(seq);
             }
@@ -1838,6 +1846,10 @@ impl TestChannelIo {
         if !bytes.is_empty() {
             let _ = self.lifecycle.0.sender.try_send(bytes);
         }
+    }
+
+    fn latest_write_seq(&self) -> u64 {
+        self.lifecycle.0.latest_write_seq.load(Ordering::Acquire)
     }
 
     fn queue_submission(
@@ -1902,6 +1914,14 @@ impl DirectInputHandle {
 
     pub(crate) fn detection_content_seq(&self) -> u64 {
         self.detection_content_seq.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn latest_write_seq(&self) -> u64 {
+        match &self.io {
+            DirectInputIo::Actor(actor) => actor.latest_write_seq(),
+            #[cfg(test)]
+            DirectInputIo::TestChannel(channel) => channel.latest_write_seq(),
+        }
     }
 
     pub(crate) fn try_send_bytes_with_hook(
@@ -2155,7 +2175,11 @@ fn dispatch_user_input_submission(
 }
 
 #[cfg(test)]
-fn run_test_channel_submission(sender: &mpsc::Sender<Bytes>, submission: TestChannelSubmission) {
+fn run_test_channel_submission(
+    sender: &mpsc::Sender<Bytes>,
+    latest_write_seq: &AtomicU64,
+    submission: TestChannelSubmission,
+) {
     let TestChannelSubmission {
         text,
         enter,
@@ -2218,6 +2242,7 @@ fn run_test_channel_submission(sender: &mpsc::Sender<Bytes>, submission: TestCha
         return;
     } else {
         let seq = crate::pty::actor::next_pty_write_seq();
+        latest_write_seq.store(seq, Ordering::Release);
         if let Some(hook) = guard.as_mut().and_then(|g| g.on_first_byte_written.take()) {
             hook(seq);
         }

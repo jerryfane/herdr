@@ -251,7 +251,11 @@ pub(super) fn apply_client_terminal_input_events(
     events: &[ClientPaneInputEvent],
     host_page_keys: bool,
     forwarded: &mut ForwardedInput,
-    owner_terminal_id: Option<&crate::terminal::TerminalId>,
+    owner_attribution: Option<(
+        &crate::terminal::TerminalId,
+        &std::sync::Arc<crate::app::creation::ByteZeroAttributionQueue>,
+        &crate::events::AppEventSender,
+    )>,
 ) -> Result<(), String> {
     for event in events {
         if let ClientPaneInputEvent::Mouse {
@@ -349,14 +353,20 @@ pub(super) fn apply_client_terminal_input_events(
                 if !bytes.is_empty() {
                     let is_owner_input = key_event.kind != KeyEventKind::Release;
                     let (pending, hook) = if is_owner_input {
-                        if let Some(terminal_id) = owner_terminal_id {
+                        if let Some((terminal_id, attribution_queue, event_tx)) = owner_attribution
+                        {
                             let (pending, hook) =
                                 crate::app::creation::PendingByteZeroAttribution::new(
+                                    std::sync::Arc::clone(attribution_queue),
+                                    event_tx.clone(),
                                     crate::app::creation::OrdinaryInputAttribution {
                                         terminal_id: terminal_id.clone(),
                                         runtime_epoch: runtime.epoch(),
                                         composer_write: None,
-                                        origins: vec![crate::terminal::TurnOrigin::Mine],
+                                        origins:
+                                            crate::app::creation::TurnOriginSummary::from_origin(
+                                                Some(crate::terminal::TurnOrigin::Mine),
+                                            ),
                                     },
                                 );
                             (Some(pending), Some(hook))
@@ -379,13 +389,17 @@ pub(super) fn apply_client_terminal_input_events(
                 runtime.scroll_reset();
                 let non_empty = !text.as_str().is_empty();
                 let (pending, hook) = if non_empty {
-                    if let Some(terminal_id) = owner_terminal_id {
+                    if let Some((terminal_id, attribution_queue, event_tx)) = owner_attribution {
                         let (pending, hook) = crate::app::creation::PendingByteZeroAttribution::new(
+                            std::sync::Arc::clone(attribution_queue),
+                            event_tx.clone(),
                             crate::app::creation::OrdinaryInputAttribution {
                                 terminal_id: terminal_id.clone(),
                                 runtime_epoch: runtime.epoch(),
                                 composer_write: None,
-                                origins: vec![crate::terminal::TurnOrigin::Mine],
+                                origins: crate::app::creation::TurnOriginSummary::from_origin(
+                                    Some(crate::terminal::TurnOrigin::Mine),
+                                ),
                             },
                         );
                         (Some(pending), Some(hook))
@@ -410,13 +424,17 @@ pub(super) fn apply_client_terminal_input_events(
                 runtime.scroll_reset();
                 let pasted = !text.is_empty();
                 let (pending, hook) = if pasted {
-                    if let Some(terminal_id) = owner_terminal_id {
+                    if let Some((terminal_id, attribution_queue, event_tx)) = owner_attribution {
                         let (pending, hook) = crate::app::creation::PendingByteZeroAttribution::new(
+                            std::sync::Arc::clone(attribution_queue),
+                            event_tx.clone(),
                             crate::app::creation::OrdinaryInputAttribution {
                                 terminal_id: terminal_id.clone(),
                                 runtime_epoch: runtime.epoch(),
                                 composer_write: None,
-                                origins: vec![crate::terminal::TurnOrigin::Mine],
+                                origins: crate::app::creation::TurnOriginSummary::from_origin(
+                                    Some(crate::terminal::TurnOrigin::Mine),
+                                ),
                             },
                         );
                         (Some(pending), Some(hook))

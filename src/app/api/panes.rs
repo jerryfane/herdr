@@ -2197,7 +2197,7 @@ impl App {
         id: String,
         params: PaneReportAgentParams,
     ) -> String {
-        self.drain_direct_input_meta_up_to(u64::MAX);
+        self.drain_direct_input_meta_at_api_boundary();
         let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };
@@ -2650,6 +2650,8 @@ impl App {
         let (pending_attribution, hook) = if !bytes.is_empty() {
             if let Some(terminal_id) = terminal_id {
                 let (pending, hook) = crate::app::creation::PendingByteZeroAttribution::new(
+                    std::sync::Arc::clone(&self.byte_zero_attribution_queue),
+                    self.event_tx.clone(),
                     crate::app::creation::OrdinaryInputAttribution {
                         terminal_id,
                         runtime_epoch,
@@ -2659,11 +2661,10 @@ impl App {
                             true,
                             false,
                         )),
-                        origins: if wrote_input {
-                            vec![crate::app::creation::input_origin(params.input_source)]
-                        } else {
-                            Vec::new()
-                        },
+                        origins: crate::app::creation::TurnOriginSummary::from_origin(
+                            wrote_input
+                                .then(|| crate::app::creation::input_origin(params.input_source)),
+                        ),
                     },
                 );
                 (Some(pending), Some(hook))
@@ -2732,6 +2733,8 @@ impl App {
         let (pending_attribution, hook) = if wrote_input {
             if let Some(terminal_id) = terminal_id {
                 let (pending, hook) = crate::app::creation::PendingByteZeroAttribution::new(
+                    std::sync::Arc::clone(&self.byte_zero_attribution_queue),
+                    self.event_tx.clone(),
                     crate::app::creation::OrdinaryInputAttribution {
                         terminal_id,
                         runtime_epoch,
@@ -2741,7 +2744,9 @@ impl App {
                             create_if_absent,
                             false,
                         )),
-                        origins: vec![crate::app::creation::input_origin(params.input_source)],
+                        origins: crate::app::creation::TurnOriginSummary::from_origin(Some(
+                            crate::app::creation::input_origin(params.input_source),
+                        )),
                     },
                 );
                 (Some(pending), Some(hook))
@@ -2876,11 +2881,15 @@ impl App {
         let origin = crate::app::creation::input_origin(params.input_source);
         let mut accepted = Vec::new();
         let mut send_error = None;
+        let attribution_queue = std::sync::Arc::clone(&self.byte_zero_attribution_queue);
+        let event_tx = self.event_tx.clone();
         if let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) {
             let runtime_epoch = runtime.epoch();
             for bytes in encoded_keys.into_iter().filter(|bytes| !bytes.is_empty()) {
                 let (pending, hook) = if let Some(terminal_id) = terminal_id.as_ref() {
                     let (pending, hook) = crate::app::creation::PendingByteZeroAttribution::new(
+                        std::sync::Arc::clone(&attribution_queue),
+                        event_tx.clone(),
                         crate::app::creation::OrdinaryInputAttribution {
                             terminal_id: terminal_id.clone(),
                             runtime_epoch,
@@ -2890,7 +2899,9 @@ impl App {
                                 false,
                                 false,
                             )),
-                            origins: vec![origin],
+                            origins: crate::app::creation::TurnOriginSummary::from_origin(Some(
+                                origin,
+                            )),
                         },
                     );
                     (Some(pending), Some(hook))

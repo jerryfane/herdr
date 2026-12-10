@@ -149,6 +149,7 @@ pub struct EvaluatedInputRule {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleEvidence {
+    pub builtin: Option<String>,
     pub contains: Vec<String>,
     pub regex: Vec<String>,
     pub line_regex: Vec<String>,
@@ -197,6 +198,14 @@ pub(crate) struct AgentManifest {
 #[serde(rename_all = "snake_case")]
 enum BuiltinRuleMatcher {
     AgyProactiveFeedbackSurvey,
+}
+
+impl BuiltinRuleMatcher {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::AgyProactiveFeedbackSurvey => "agy_proactive_feedback_survey",
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -1377,6 +1386,7 @@ pub fn explain_to_json_value(explain: &DetectionExplain) -> serde_json::Value {
                 "state": agent_state_label(rule.state),
                 "matched": rule.matched,
                 "evidence": {
+                    "builtin": &rule.evidence.builtin,
                     "contains": &rule.evidence.contains,
                     "regex": &rule.evidence.regex,
                     "line_regex": &rule.evidence.line_regex,
@@ -1410,6 +1420,7 @@ pub fn explain_to_json_value(explain: &DetectionExplain) -> serde_json::Value {
                 "matched": rule.matched,
                 "shared": rule.shared,
                 "evidence": {
+                    "builtin": &rule.evidence.builtin,
                     "contains": &rule.evidence.contains,
                     "regex": &rule.evidence.regex,
                     "line_regex": &rule.evidence.line_regex,
@@ -1856,6 +1867,7 @@ fn compiled_rule_matches(rule: &CompiledRule, text: &str) -> bool {
 
 fn rule_evidence(rule: &ManifestRule, region_text: &str) -> RuleEvidence {
     RuleEvidence {
+        builtin: rule.builtin.map(|matcher| matcher.as_str().to_string()),
         contains: rule.contains.clone(),
         regex: rule.regex.clone(),
         line_regex: rule.line_regex.clone(),
@@ -1869,6 +1881,7 @@ fn rule_evidence(rule: &ManifestRule, region_text: &str) -> RuleEvidence {
 
 fn input_rule_evidence(rule: &InputManifestRule, region_text: &str) -> RuleEvidence {
     RuleEvidence {
+        builtin: None,
         contains: rule.contains.clone(),
         regex: rule.regex.clone(),
         line_regex: rule.line_regex.clone(),

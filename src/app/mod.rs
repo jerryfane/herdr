@@ -5088,11 +5088,15 @@ mod tests {
 
         // 1. Ordinary async attribution hook fires while channel is FULL.
         let (pending_ord, ord_hook) = crate::app::creation::PendingByteZeroAttribution::new(
+            Arc::clone(&app.byte_zero_attribution_queue),
+            app.event_tx.clone(),
             crate::app::creation::OrdinaryInputAttribution {
                 terminal_id: terminal_id.clone(),
                 runtime_epoch,
                 composer_write: Some((crate::terminal::ComposerInputSource::Api, 5, true, false)),
-                origins: vec![crate::terminal::TurnOrigin::Mine],
+                origins: crate::app::creation::TurnOriginSummary::from_origin(Some(
+                    crate::terminal::TurnOrigin::Mine,
+                )),
             },
         );
         pending_ord.finish(&mut app);
@@ -5316,6 +5320,8 @@ mod tests {
 
         // Queue an async ordinary attribution bound to `old_epoch`.
         let (pending, hook) = crate::app::creation::PendingByteZeroAttribution::new(
+            Arc::clone(&app.byte_zero_attribution_queue),
+            app.event_tx.clone(),
             crate::app::creation::OrdinaryInputAttribution {
                 terminal_id: terminal_id.clone(),
                 runtime_epoch: old_epoch,
@@ -5325,7 +5331,9 @@ mod tests {
                     true,
                     false,
                 )),
-                origins: vec![crate::terminal::TurnOrigin::Mine],
+                origins: crate::app::creation::TurnOriginSummary::from_origin(Some(
+                    crate::terminal::TurnOrigin::Mine,
+                )),
             },
         );
         pending.finish(&mut app);
@@ -5526,11 +5534,15 @@ mod tests {
         let seq_b = crate::pty::actor::next_pty_write_seq();
         assert!(seq_a < seq_b);
         let (pending_b, hook_b) = crate::app::creation::PendingByteZeroAttribution::new(
+            Arc::clone(&app.byte_zero_attribution_queue),
+            app.event_tx.clone(),
             crate::app::creation::OrdinaryInputAttribution {
                 terminal_id: terminal_id.clone(),
                 runtime_epoch,
                 composer_write: None,
-                origins: vec![crate::terminal::TurnOrigin::Other],
+                origins: crate::app::creation::TurnOriginSummary::from_origin(Some(
+                    crate::terminal::TurnOrigin::Other,
+                )),
             },
         );
         hook_b(seq_b);
@@ -5674,5 +5686,181 @@ mod tests {
         // Clean up background task.
         app.drain_all_internal_events();
         let _ = pending_send_task.await;
+    }
+
+    #[tokio::test]
+    async fn fast_ordinary_hook_publishes_at_byte_zero_before_later_direct_write_drains() {
+        // Repro for R4 P1 #1: Ordinary owner write A (write_seq = seq_a, Mine)
+        // fires its byte-0 hook BEFORE `finish(&mut app)`. While `finish` has
+        // not yet run, a later guest direct write B (write_seq = seq_b > seq_a,
+        // Other) publishes and App drains. Because A must publish directly in
+        // the byte-0 hook (not deferred in `finish`), A MUST be drained BEFORE
+        // B advances `last_prompt_write_seq` past `seq_a`, so the active turn
+        // stays `Mine`.
+        let mut app = test_app();
+        let ws = Workspace::test_new("ws-fast-ordinary-before-direct");
+        let pane_id = ws.tabs[0].root_pane;
+        app.state.workspaces = vec![ws];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+
+        let terminal_id = app.state.workspaces[0]
+            .pane_state(pane_id)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        let (runtime, _pty_rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, 8);
+        let runtime_epoch = runtime.epoch();
+        let handle = runtime.direct_input_handle();
+        app.terminal_runtimes.insert(terminal_id.clone(), runtime);
+        {
+            let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+            terminal.set_detected_state(Some(Agent::Pi), AgentState::Working);
+            terminal.turn_origin = Some(crate::terminal::TurnOrigin::Other);
+        }
+
+        // 1. Ordinary owner write A fires byte 0 (seq_a) BEFORE `finish()`.
+        let seq_a = crate::pty::actor::next_pty_write_seq();
+        let (pending_a, hook_a) = crate::app::creation::PendingByteZeroAttribution::new(
+            Arc::clone(&app.byte_zero_attribution_queue),
+            app.event_tx.clone(),
+            crate::app::creation::OrdinaryInputAttribution {
+                terminal_id: terminal_id.clone(),
+                runtime_epoch,
+                composer_write: None,
+                origins: crate::app::creation::TurnOriginSummary::from_origin(Some(
+                    crate::terminal::TurnOrigin::Mine,
+                )),
+            },
+        );
+        hook_a(seq_a);
+
+        // 2. Later guest direct write B (seq_b > seq_a) publishes and App drains
+        // BEFORE `pending_a.finish(&mut app)` runs.
+        let seq_b = crate::pty::actor::next_pty_write_seq();
+        assert!(seq_a < seq_b);
+        app.byte_zero_attribution_queue.push(
+            seq_b,
+            crate::app::creation::ByteZeroAttributionPayload::Ordinary {
+                terminal_id: terminal_id.clone(),
+                runtime_epoch: None,
+                direct_handle: Some(handle),
+                composer_write: Some((crate::terminal::ComposerInputSource::Api, 2, true, false)),
+                origins: crate::app::creation::TurnOriginSummary::from_origin(Some(
+                    crate::terminal::TurnOrigin::Other,
+                )),
+                _receipt_permit: None,
+            },
+            &app.event_tx,
+        );
+        app.drain_all_internal_events();
+        app.flush_pending_direct_input_meta();
+
+        // 3. `pending_a.finish(&mut app)` runs after the drain.
+        pending_a.finish(&mut app);
+        app.drain_all_internal_events();
+        app.flush_pending_direct_input_meta();
+
+        let terminal = app.state.terminals.get(&terminal_id).unwrap();
+        assert_eq!(
+            terminal.turn_origin,
+            Some(crate::terminal::TurnOrigin::Mine),
+            "ordinary owner byte-0 hook must publish immediately so later guest direct write cannot discard it"
+        );
+        assert_eq!(terminal.last_prompt_write_seq, seq_b);
+    }
+
+    #[tokio::test]
+    async fn api_read_does_not_overtake_earlier_queued_same_pane_lifecycle_event() {
+        // Repro for R4 P2 #5: An earlier `StateChanged(Working)` event for the
+        // same pane is queued in `event_rx` BEFORE a later guest direct write
+        // enters `ByteZeroAttributionQueue`. A read-only API call (`agent.get`)
+        // MUST NOT drain the later guest receipt ahead of the queued
+        // `StateChanged(Working)` event; once `event_rx` drains in causal
+        // order, the turn started by the owner stays `Mine`.
+        let mut app = test_app();
+        let ws = Workspace::test_new("ws-api-read-vs-lifecycle");
+        let pane_id = ws.tabs[0].root_pane;
+        app.state.workspaces = vec![ws];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+
+        let terminal_id = app.state.workspaces[0]
+            .pane_state(pane_id)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        let (runtime, _pty_rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, 8);
+        let runtime_epoch = runtime.epoch();
+        let handle = runtime.direct_input_handle();
+        app.terminal_runtimes.insert(terminal_id.clone(), runtime);
+        {
+            let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+            terminal.set_detected_state(Some(Agent::Pi), AgentState::Idle);
+            terminal.record_input_origin(crate::terminal::TurnOrigin::Mine);
+        }
+        let public_pane_id = app.public_pane_id(0, pane_id).expect("public pane id");
+
+        // 1. Earlier same-pane `StateChanged(Working)` enters `event_rx`.
+        app.event_tx
+            .try_send(AppEvent::StateChanged {
+                runtime_epoch: Some(runtime_epoch),
+                pane_id,
+                agent: Some(Agent::Pi),
+                state: AgentState::Working,
+                visible_blocker: false,
+                visible_working: true,
+                process_exited: false,
+                observed_at: std::time::Instant::now(),
+            })
+            .expect("queue StateChanged(Working)");
+
+        // 2. Later guest write enters `ByteZeroAttributionQueue` with a higher order_seq.
+        let guest_seq = crate::pty::actor::next_pty_write_seq();
+        app.byte_zero_attribution_queue.push(
+            guest_seq,
+            crate::app::creation::ByteZeroAttributionPayload::Ordinary {
+                terminal_id: terminal_id.clone(),
+                runtime_epoch: None,
+                direct_handle: Some(handle),
+                composer_write: Some((crate::terminal::ComposerInputSource::Api, 3, true, false)),
+                origins: crate::app::creation::TurnOriginSummary::from_origin(Some(
+                    crate::terminal::TurnOrigin::Other,
+                )),
+                _receipt_permit: None,
+            },
+            &app.event_tx,
+        );
+
+        // 3. A read-only API call runs before `event_rx` drains `StateChanged(Working)`.
+        let _ = app.handle_api_request_after_internal_events_drained(crate::api::schema::Request {
+            id: "read-only-agent-get".into(),
+            method: crate::api::schema::Method::AgentGet(crate::api::schema::AgentTarget {
+                target: public_pane_id,
+            }),
+        });
+        assert_eq!(
+            app.state.terminals.get(&terminal_id).unwrap().turn_origin,
+            Some(crate::terminal::TurnOrigin::Mine),
+            "read-only API call must NOT drain later guest receipt ahead of queued StateChanged(Working)"
+        );
+
+        // 4. Now drain internal events in causal order: `StateChanged(Working)`
+        // transitions the pane to Working while `turn_origin == Mine`, and the
+        // later guest receipt arriving while Working cannot overwrite `Mine`.
+        app.drain_all_internal_events();
+        app.flush_pending_direct_input_meta();
+
+        let terminal = app.state.terminals.get(&terminal_id).unwrap();
+        assert_eq!(terminal.state, AgentState::Working);
+        assert_eq!(
+            terminal.turn_origin,
+            Some(crate::terminal::TurnOrigin::Mine),
+            "later guest write must not overwrite owner turn started by earlier queued StateChanged(Working)"
+        );
     }
 }

@@ -18,7 +18,7 @@ use bytes::Bytes;
 use tokio::sync::{mpsc, Notify};
 
 use crate::api::schema::InputSource;
-use crate::app::creation::ByteZeroAttributionQueue;
+use crate::app::creation::{ByteZeroAttributionQueue, TurnOriginSummary};
 use crate::events::{
     current_app_event_order_seq, next_app_event_order_seq, AppEvent, AppEventSender,
 };
@@ -94,25 +94,6 @@ impl Drop for DirectReceiptPermit {
     }
 }
 
-struct PendingUnwrittenGuard {
-    counter: Arc<AtomicUsize>,
-}
-
-impl PendingUnwrittenGuard {
-    fn acquire(counter: &Arc<AtomicUsize>) -> Self {
-        counter.fetch_add(1, Ordering::AcqRel);
-        Self {
-            counter: Arc::clone(counter),
-        }
-    }
-}
-
-impl Drop for PendingUnwrittenGuard {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 /// One causally sequenced turn-abort metadata record produced by direct PTY
 /// writes containing Ctrl-C (`\x03`).
 ///
@@ -163,11 +144,8 @@ pub(crate) struct DirectInputMetaQueue {
     attribution_queue: Arc<ByteZeroAttributionQueue>,
     /// Total direct-input receipts currently retained (either awaiting byte 0
     /// in a PTY writer or retained in `attribution_queue` awaiting `App`
-    /// drain). Bounded by `max_entries` before admitting new writes.
+    /// drain). Bounded strictly by `max_entries` before admitting new writes.
     retained_receipts: Arc<AtomicUsize>,
-    /// Direct-input writes admitted to a PTY writer whose byte-0 hook has not
-    /// executed yet.
-    pending_unwritten: Arc<AtomicUsize>,
     /// Bitmask of `META_STATE_IN_FLIGHT | META_STATE_HAS_ENTRIES` for
     /// turn-abort entries in `entries`.
     state: AtomicU8,
@@ -181,7 +159,6 @@ impl Default for DirectInputMetaQueue {
             entries: Mutex::new(VecDeque::new()),
             attribution_queue: ByteZeroAttributionQueue::new(),
             retained_receipts: Arc::new(AtomicUsize::new(0)),
-            pending_unwritten: Arc::new(AtomicUsize::new(0)),
             state: AtomicU8::new(0),
             max_entries: MAX_PENDING_DIRECT_INPUT_META,
             notify: Arc::new(Notify::new()),
@@ -264,16 +241,11 @@ impl DirectInputMetaQueue {
         }
 
         if !bytes.is_empty() {
-            let retained = self.retained_receipts.load(Ordering::Acquire);
-            let pending = self.pending_unwritten.load(Ordering::Acquire);
-            let can_coalesce_receipt = pending == 0
-                && !aborts_turn
-                && self.attribution_queue.can_coalesce_direct_back(
-                    terminal_id,
-                    handle,
-                    current_app_event_order_seq(),
-                );
-            if retained >= self.max_entries && !can_coalesce_receipt {
+            // Strictly require a free receipt permit below `max_entries`. Never
+            // admit speculatively at capacity by predicting a future fold in
+            // `push_direct`: an intervening event sequence before byte 0 would
+            // force `push_direct` to append and exceed `max_entries`.
+            if self.retained_receipts.load(Ordering::Acquire) >= self.max_entries {
                 drop(entries);
                 self.notify_overflow();
                 return Err(AtomicSendError::Full(bytes));
@@ -332,18 +304,12 @@ impl DirectInputMetaQueue {
             None
         } else {
             let permit = DirectReceiptPermit::acquire(&self.retained_receipts);
-            let pending_guard = PendingUnwrittenGuard::acquire(&self.pending_unwritten);
             let attribution_queue = Arc::clone(&self.attribution_queue);
             let hook_terminal_id = terminal_id.clone();
             let hook_handle = handle.clone();
             let hook_event_tx = event_tx.clone();
-            let origins: Vec<TurnOrigin> = if wrote_input {
-                origin.into_iter().collect()
-            } else {
-                Vec::new()
-            };
+            let origins = TurnOriginSummary::from_origin(wrote_input.then_some(origin).flatten());
             Some(Box::new(move |write_seq| {
-                drop(pending_guard);
                 attribution_queue.push_direct(
                     write_seq,
                     hook_terminal_id,
@@ -928,7 +894,7 @@ mod tests {
         assert_eq!(drained.len(), 1);
         match &drained[0].payload {
             crate::app::creation::ByteZeroAttributionPayload::Ordinary { origins, .. } => {
-                assert!(origins.contains(&TurnOrigin::Mine));
+                assert!(origins.saw_mine);
             }
             other => panic!("expected Ordinary payload, got {other:?}"),
         }
@@ -1087,7 +1053,7 @@ mod tests {
         assert_eq!(attr_drained.len(), 1);
         match &attr_drained[0].payload {
             crate::app::creation::ByteZeroAttributionPayload::Ordinary { origins, .. } => {
-                assert!(origins.contains(&TurnOrigin::Mine));
+                assert!(origins.saw_mine);
             }
             other => panic!("expected Ordinary payload, got {other:?}"),
         }
@@ -1163,24 +1129,27 @@ mod tests {
             Arc::clone(&meta_queue),
         );
 
-        // Fill meta_queue to capacity (2 distinct entries separated by intervening seqs).
+        // Write 1 enters the queue (retained = 1 < 2). With zero intervening
+        // events, a second write below capacity coalesces in-place into entry
+        // #1 so retained stays 1.
         target
             .send_text("a", Some(InputSource::App), None, None)
             .unwrap();
+        target
+            .send_text("a2", Some(InputSource::App), None, None)
+            .unwrap();
+        assert_eq!(meta_queue.retained_receipts(), 1);
+
+        // Advance order_seq and fill entry #2 (retained = 2 == max_entries).
         let _ = next_app_event_order_seq();
         target
             .send_text("b", Some(InputSource::App), None, None)
             .unwrap();
+        assert_eq!(meta_queue.retained_receipts(), 2);
 
-        // With zero intervening events, a write to the same target coalesces into
-        // entry #2 without exceeding the capacity bound.
-        target
-            .send_text("b2", Some(InputSource::App), None, None)
-            .unwrap();
-
-        // Once an intervening event advances the order seq, a new write would need
-        // entry #3 and MUST fail with `Full` BEFORE touching the PTY.
-        let _ = next_app_event_order_seq();
+        // At capacity (retained == max_entries), a new write MUST fail with
+        // `Full` BEFORE touching the PTY (never speculatively exceeding
+        // max_entries by predicting a future fold across an unknown event seq).
         let rejected = target.send_text_with_timeout(
             "c",
             Some(InputSource::App),
@@ -1189,10 +1158,11 @@ mod tests {
             Duration::from_millis(20),
         );
         assert_eq!(rejected, Err(DirectSendError::Full));
+        assert_eq!(meta_queue.retained_receipts(), 2);
 
         assert_eq!(pty_rx.try_recv().unwrap(), Bytes::from_static(b"a"));
+        assert_eq!(pty_rx.try_recv().unwrap(), Bytes::from_static(b"a2"));
         assert_eq!(pty_rx.try_recv().unwrap(), Bytes::from_static(b"b"));
-        assert_eq!(pty_rx.try_recv().unwrap(), Bytes::from_static(b"b2"));
         assert!(
             pty_rx.try_recv().is_err(),
             "rejected write at meta_queue capacity must never enter PTY"
@@ -1204,7 +1174,7 @@ mod tests {
         assert!(drained.iter().all(|entry| matches!(
             &entry.payload,
             crate::app::creation::ByteZeroAttributionPayload::Ordinary { origins, .. }
-                if origins.contains(&TurnOrigin::Mine)
+                if origins.saw_mine
         )));
         drop(drained);
         assert_eq!(meta_queue.retained_receipts(), 0);
@@ -1214,6 +1184,55 @@ mod tests {
             .send_text("c", Some(InputSource::App), None, None)
             .unwrap();
         assert_eq!(pty_rx.try_recv().unwrap(), Bytes::from_static(b"c"));
+    }
+
+    #[tokio::test]
+    async fn meta_queue_at_capacity_never_speculatively_exceeds_cap_on_intervening_event() {
+        // Repro for R4 P2 #4: When `retained_receipts == max_entries` (2
+        // distinct entries already published in `attribution_queue` with zero
+        // pending unwritten writes), an admission attempt MUST strictly reject
+        // with `Full` instead of speculatively admitting on a predicted fold
+        // that an intervening event sequence could defeat.
+        let (runtime, mut pty_rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, 16);
+        let handle = runtime.direct_input_handle();
+        let (event_tx, _event_rx) = app_event_channel(16);
+        let meta_queue = DirectInputMetaQueue::with_max_entries_for_test(2);
+        let target = DirectInputTarget::new(
+            TerminalId::from_persisted("t_cap_strict".into()),
+            handle,
+            event_tx,
+            Arc::clone(&meta_queue),
+        );
+
+        target
+            .send_text("e1", Some(InputSource::App), None, None)
+            .expect("entry 1");
+        let _ = next_app_event_order_seq();
+        target
+            .send_text("e2", Some(InputSource::App), None, None)
+            .expect("entry 2");
+        assert_eq!(pty_rx.recv().await.unwrap(), Bytes::from_static(b"e1"));
+        assert_eq!(pty_rx.recv().await.unwrap(), Bytes::from_static(b"e2"));
+        assert_eq!(meta_queue.retained_receipts(), 2);
+
+        // Even with zero intervening events since `e2`, admission at capacity
+        // must NOT admit speculatively; `retained_receipts` stays strictly <= 2.
+        let rejected = target.send_text_with_timeout(
+            "e3",
+            Some(InputSource::App),
+            None,
+            None,
+            Duration::from_millis(20),
+        );
+        assert_eq!(rejected, Err(DirectSendError::Full));
+        assert_eq!(meta_queue.retained_receipts(), 2);
+        assert!(pty_rx.try_recv().is_err());
+
+        let drained = meta_queue.attribution_queue().drain_up_to(u64::MAX);
+        assert_eq!(drained.len(), 2);
+        drop(drained);
+        assert_eq!(meta_queue.retained_receipts(), 0);
     }
 
     #[tokio::test]

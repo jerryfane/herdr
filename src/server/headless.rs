@@ -2316,6 +2316,9 @@ impl HeadlessServer {
                         })
                 {
                     let internal_terminal_id = self.terminal_id_by_string(&terminal_id);
+                    let attribution_queue =
+                        std::sync::Arc::clone(&self.app.byte_zero_attribution_queue);
+                    let event_tx = self.app.event_tx.clone();
                     let write = self
                         .runtime_for_terminal_id_string(&terminal_id)
                         .map(|runtime| {
@@ -2325,6 +2328,8 @@ impl HeadlessServer {
                                 if let Some(internal_terminal_id) = internal_terminal_id.as_ref() {
                                     let (pending, hook) =
                                         crate::app::creation::PendingByteZeroAttribution::new(
+                                            attribution_queue,
+                                            event_tx,
                                             crate::app::creation::OrdinaryInputAttribution {
                                                 terminal_id: internal_terminal_id.clone(),
                                                 runtime_epoch,
@@ -2334,7 +2339,10 @@ impl HeadlessServer {
                                                     true,
                                                     false,
                                                 )),
-                                                origins: vec![crate::terminal::TurnOrigin::Mine],
+                                                origins:
+                                                    crate::app::creation::TurnOriginSummary::from_origin(
+                                                        Some(crate::terminal::TurnOrigin::Mine),
+                                                    ),
                                             },
                                         );
                                     (Some(pending), Some(hook))
@@ -2708,7 +2716,13 @@ impl HeadlessServer {
                     &events,
                     true,
                     &mut forwarded,
-                    owner_terminal_id.as_ref(),
+                    owner_terminal_id.as_ref().map(|terminal_id| {
+                        (
+                            terminal_id,
+                            &self.app.byte_zero_attribution_queue,
+                            &self.app.event_tx,
+                        )
+                    }),
                 );
                 let scroll_changed = runtime.scroll_metrics() != scroll_before;
                 if forwarded.keyboard {

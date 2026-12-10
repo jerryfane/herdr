@@ -71,20 +71,26 @@ pub(crate) fn agy_composer_prompt_glyph_byte(line: &str) -> Option<usize> {
 }
 
 /// True when the non-empty lines below an `agy` composer bottom border contain
-/// active `@` file/attachment or slash completion picker chrome.
-pub(crate) fn agy_tail_has_completion_dropdown(tail_non_empty: &[&str]) -> bool {
+/// verified completion-picker navigation controls (`Navigate` + `enter Select`
+/// + `tab Complete`), as opposed to a bare loading substring or modal footer.
+fn agy_tail_has_completion_picker_controls(tail_non_empty: &[&str]) -> bool {
+    if tail_non_empty
+        .iter()
+        .any(|line| is_modal_cancel_footer(strip_panel_edges(line)))
+    {
+        return false;
+    }
     let recent: Vec<String> = tail_non_empty
         .iter()
         .rev()
         .take(3)
+        .filter(|line| agy_composer_prompt_glyph_byte(line).is_none())
         .map(|line| line.to_lowercase())
         .collect();
     if recent.iter().any(|lower| {
-        (lower.contains("navigate")
+        lower.contains("navigate")
             && lower.contains("enter select")
-            && lower.contains("tab complete"))
-            || lower.contains("fetching matches for")
-            || lower.trim() == "esc cancel"
+            && lower.contains("tab complete")
     }) {
         return true;
     }
@@ -97,6 +103,24 @@ pub(crate) fn agy_tail_has_completion_dropdown(tail_non_empty: &[&str]) -> bool 
     joined.contains("navigate")
         && joined.contains("enter select")
         && joined.contains("tab complete")
+}
+
+/// True when the non-empty lines below an `agy` composer bottom border contain
+/// active `@` file/attachment or slash completion picker chrome (including its
+/// transient loading state).
+pub(crate) fn agy_tail_has_completion_dropdown(tail_non_empty: &[&str]) -> bool {
+    if agy_tail_has_completion_picker_controls(tail_non_empty) {
+        return true;
+    }
+    let recent: Vec<String> = tail_non_empty
+        .iter()
+        .rev()
+        .take(3)
+        .map(|line| line.to_lowercase())
+        .collect();
+    recent
+        .iter()
+        .any(|lower| lower.contains("fetching matches for") || lower.trim() == "esc cancel")
 }
 
 /// True when `screen` currently displays an active `agy` attachment/completion
@@ -158,20 +182,41 @@ fn slice_has_write_in_option_pair(lines: &[&str]) -> bool {
     })
 }
 
+/// True when `rest` is a valid non-empty prefix of `HH:MM:SS]` with valid
+/// 24-hour clock digit ranges (`00..=23`, `00..=59`, `00..=59`), including
+/// partial digit prefixes (e.g. `07:5` valid, `07:6` invalid, `24` invalid).
+fn is_valid_clock_prefix_bytes(rest: &[u8]) -> bool {
+    if rest.is_empty() || rest.len() > 9 {
+        return false;
+    }
+    for (idx, &b) in rest.iter().enumerate() {
+        let valid = match idx {
+            0 => matches!(b, b'0'..=b'2'),
+            1 => {
+                if rest[0] == b'2' {
+                    matches!(b, b'0'..=b'3')
+                } else {
+                    b.is_ascii_digit()
+                }
+            }
+            2 | 5 => b == b':',
+            3 | 6 => matches!(b, b'0'..=b'5'),
+            4 | 7 => b.is_ascii_digit(),
+            8 => b == b']',
+            _ => false,
+        };
+        if !valid {
+            return false;
+        }
+    }
+    true
+}
+
 fn has_bracketed_clock_timestamp(text: &str) -> bool {
     let bytes = text.as_bytes();
-    bytes.windows(10).any(|w| {
-        w[0] == b'['
-            && w[1].is_ascii_digit()
-            && w[2].is_ascii_digit()
-            && w[3] == b':'
-            && w[4].is_ascii_digit()
-            && w[5].is_ascii_digit()
-            && w[6] == b':'
-            && w[7].is_ascii_digit()
-            && w[8].is_ascii_digit()
-            && w[9] == b']'
-    })
+    bytes
+        .windows(10)
+        .any(|w| w[0] == b'[' && is_valid_clock_prefix_bytes(&w[1..10]))
 }
 
 fn line_reaches_clipped_right_edge(line: &str, rule_width: usize) -> bool {
@@ -182,7 +227,7 @@ fn line_reaches_clipped_right_edge(line: &str, rule_width: usize) -> bool {
 /// True when `line` shows a narrow-pane clipped `[HH:MM:SS]` clock timestamp
 /// prefix such as `● [07:44:5…`, `● [07:44…`, or hard-clipped `● [07:44:5`
 /// right up to `rule_width`. Rejects unclipped wide-pane draft fragments like
-/// bare `● [07` on a 70-column pane.
+/// bare `● [07` on a 70-column pane and impossible clock digits like `● [29:9…`.
 fn starts_with_clipped_clock_timestamp(line: &str, after_marker: &str, rule_width: usize) -> bool {
     if rule_width > 20 {
         return false;
@@ -200,14 +245,7 @@ fn starts_with_clipped_clock_timestamp(line: &str, after_marker: &str, rule_widt
     if rest.len() < 2 {
         return false;
     }
-    const PATTERN: [u8; 9] = [b'D', b'D', b':', b'D', b'D', b':', b'D', b'D', b']'];
-    if rest.len() > PATTERN.len() {
-        return false;
-    }
-    rest.bytes().zip(PATTERN).all(|(b, pat)| match pat {
-        b'D' => b.is_ascii_digit(),
-        lit => b == lit,
-    })
+    is_valid_clock_prefix_bytes(rest.as_bytes())
 }
 
 fn is_clipped_narrow_tray_status(line: &str, after_marker: &str, rule_width: usize) -> bool {
@@ -358,19 +396,23 @@ pub(crate) fn agy_composer_box_bounds(
         .filter(|line| !line.trim().is_empty())
         .collect();
     let tail_is_footer = tail_non_empty.len() <= 4;
+    let tail_has_picker_controls =
+        tail_non_empty.len() <= 20 && agy_tail_has_completion_picker_controls(&tail_non_empty);
     let tail_is_dropdown =
         tail_non_empty.len() <= 20 && agy_tail_has_completion_dropdown(&tail_non_empty);
     if !tail_is_footer && !tail_is_dropdown {
         return None;
     }
-    // When verified completion-picker chrome (`Navigate / Enter Select / Tab
-    // Complete`) occupies the tail below the bottom border, treat rows inside
-    // the picker region as completion results (e.g. `Your answer: notes.txt
-    // File` or `> 1. report.txt`) rather than applying the write-in modal veto.
-    if !tail_is_dropdown
-        && tail_non_empty
-            .iter()
-            .any(|line| is_write_in_prompt_line(line) || is_highlighted_numbered_option_line(line))
+    // A write-in option pair (`> N. ...` + `Your answer:`) below the bottom
+    // border is ALWAYS an active write-in dialog. A lone highlighted option or
+    // `Your answer:` filename below the bottom border is only exempt when
+    // verified completion-picker controls (`Navigate / Enter Select / Tab
+    // Complete`, never a bare loading substring) occupy the tail.
+    if slice_has_write_in_option_pair(&tail_non_empty)
+        || (!tail_has_picker_controls
+            && tail_non_empty.iter().any(|line| {
+                is_write_in_prompt_line(line) || is_highlighted_numbered_option_line(line)
+            }))
     {
         return None;
     }
@@ -410,15 +452,32 @@ pub(crate) fn agy_composer_box_bounds(
             continue;
         };
         let crossed_internal_rule = top_idx + 1 < composer_bottom_idx;
-        // Require independent modal evidence outside a normal composer box
-        // (either an internal divider crossed without an idle shortcuts footer,
-        // or non-footer modal/answer lines below the bottom border) before
-        // treating quoted `> N. Write-in...` + `Your answer:` text as a modal.
-        let has_outside_modal_evidence = !has_shortcuts_footer
-            && (crossed_internal_rule || (!has_pure_working_footer && !tail_is_dropdown));
-        if has_outside_modal_evidence
-            && slice_has_write_in_option_pair(&lines[top_rule + 1..composer_bottom])
-        {
+        // Require independent modal evidence OUTSIDE a genuine bordered draft
+        // before treating quoted `> N. Write-in...` + `Your answer:` text as a
+        // write-in modal:
+        // - With `? for shortcuts`: never a modal.
+        // - With `esc to cancel` (working footer): only reject if the candidate
+        //   itself starts on a highlighted numbered option (e.g. an active
+        //   write-in dialog whose answer contains two horizontal rules) or if
+        //   the write-in pair sits AFTER an internal divider (outside an upper
+        //   scrollback box). A divider inside a genuine working draft below the
+        //   quoted text is NOT independent modal evidence.
+        // - With non-standard/modal footer (and without verified picker
+        //   controls): any write-in option pair rejects.
+        let modal_pair_veto = if has_shortcuts_footer {
+            false
+        } else if has_pure_working_footer {
+            (is_highlighted_numbered_option_line(lines[top_rule + 1])
+                && slice_has_write_in_option_pair(&lines[top_rule + 1..composer_bottom]))
+                || (crossed_internal_rule
+                    && slice_has_write_in_option_pair(
+                        &lines[rules[top_idx + 1].0 + 1..composer_bottom],
+                    ))
+        } else {
+            !tail_has_picker_controls
+                && slice_has_write_in_option_pair(&lines[top_rule + 1..composer_bottom])
+        };
+        if modal_pair_veto {
             continue;
         }
         if crossed_internal_rule {

@@ -2763,6 +2763,28 @@ fn agy_four_row_crlf_and_mixed_border_surveys_match_manifest_and_screen() {
             Some("proactive_feedback_survey"),
             "{label}: must match proactive_feedback_survey rule"
         );
+        let survey_eval = explained
+            .evaluated_rules
+            .iter()
+            .find(|r| r.id == "proactive_feedback_survey")
+            .expect("proactive_feedback_survey evaluated rule present");
+        assert_eq!(
+            survey_eval.evidence.builtin.as_deref(),
+            Some("agy_proactive_feedback_survey"),
+            "{label}: explain evidence must expose builtin matcher name"
+        );
+        let explained_json = explain_to_json_value(&explained);
+        let json_eval = explained_json["evaluated_rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"].as_str() == Some("proactive_feedback_survey"))
+            .unwrap();
+        assert_eq!(
+            json_eval["evidence"]["builtin"].as_str(),
+            Some("agy_proactive_feedback_survey"),
+            "{label}: JSON explain evidence must include builtin matcher name"
+        );
     }
 }
 
@@ -2952,5 +2974,166 @@ fn agy_attachment_picker_with_your_answer_filename_preserves_composer_bounds() {
         obs.cursor,
         crate::terminal::ComposerCursorObservation::Draft,
         "cursor inside underlying composer must report Draft: {obs:?}"
+    );
+}
+
+#[test]
+fn agy_write_in_answer_containing_loading_or_esc_cancel_substring_stays_vetoed() {
+    // Repro for R4 P1 #2: A loose loading substring (`Fetching matches for`)
+    // or bare `esc cancel` inside a write-in answer below a scrollback box must
+    // NOT disable the write-in guard and mistake the scrollback box for the
+    // active composer.
+    let fetching_in_answer = "\
+────────────────────────────────────────────────────
+> earlier prompt in scrollback
+────────────────────────────────────────────────────
+> 3. Write-in...
+Your answer:
+> Fetching matches for PR #796
+esc to cancel
+";
+    let esc_cancel_in_answer = "\
+────────────────────────────────────────────────────
+> earlier prompt in scrollback
+────────────────────────────────────────────────────
+> 3. Write-in...
+Your answer:
+esc cancel
+esc to cancel
+";
+    for (label, screen) in [
+        ("fetching matches substring", fetching_in_answer),
+        ("esc cancel line", esc_cancel_in_answer),
+    ] {
+        assert!(
+            crate::detect::agy_screen::screen_has_active_write_in_dialog(screen),
+            "{label}: active write-in dialog below scrollback box must remain vetoed"
+        );
+        let obs = composer_visual_observation(Agent::Antigravity, screen, None, true, 113);
+        assert_eq!(
+            obs.region,
+            crate::terminal::ComposerRegionObservation::Missing,
+            "{label}: must NOT mistake scrollback box for active composer: {obs:?}"
+        );
+    }
+}
+
+#[test]
+fn agy_working_footer_bordered_draft_with_internal_divider_and_quoted_write_in_stays_text_draft() {
+    // Repro for R4 P2 #3: With a normal working footer (`esc to cancel`), an
+    // internal divider inside a genuine bordered draft quoting `> 2. Write-in...`
+    // and `Your answer:` must NOT count as independent modal evidence.
+    let screen = "\
+────────────────────────────────────────
+> Please inspect this modal capture:
+> 2. Write-in...
+Your answer:
+────────────────────────────────────────
+details
+────────────────────────────────────────
+esc to cancel
+";
+    let lines: Vec<&str> = screen.lines().collect();
+    let bounds = crate::detect::agy_screen::agy_composer_box_bounds(&lines, Some(5))
+        .expect("working bordered draft with internal divider must preserve bounds");
+    assert_eq!((bounds.start_row, bounds.end_row), (1, 6));
+    assert!(
+        !crate::detect::agy_screen::screen_has_active_write_in_dialog(screen),
+        "working-footer bordered draft with internal divider must NOT trigger write-in veto"
+    );
+    let obs = composer_visual_observation(
+        Agent::Antigravity,
+        screen,
+        Some(crate::pane::TerminalCursorState {
+            x: 7,
+            y: 5,
+            visible: true,
+            shape: 0,
+        }),
+        true,
+        114,
+    );
+    assert_eq!(
+        obs.region,
+        crate::terminal::ComposerRegionObservation::Text,
+        "working-footer draft quoting write-in + internal divider must stay Text: {obs:?}"
+    );
+    assert_eq!(
+        obs.cursor,
+        crate::terminal::ComposerCursorObservation::Draft,
+        "cursor inside working-footer draft must stay Draft: {obs:?}"
+    );
+}
+
+#[test]
+fn agy_narrow_pane_impossible_clipped_clock_prefix_is_not_absorbed_as_task_tray() {
+    // Repro for R4 P2 #8: Impossible clock digits (`29:99…`, `24:00…`, `07:6…`,
+    // `07:44:9…`) filling a narrow pane must NOT be absorbed as clipped tray
+    // clock chrome and hide literal draft text.
+    for (label, line) in [
+        ("invalid hours 29", "  ● [29:99…"),
+        ("invalid hours 24", "  ● [24:00…"),
+        ("invalid minute tens 6", "   ● [07:6…"),
+        ("invalid second tens 9", "● [07:44:9…"),
+    ] {
+        let screen = format!(
+            "\
+───────────
+> 
+───────────
+{line}
+───────────
+? for short
+"
+        );
+        let obs = composer_visual_observation(
+            Agent::Antigravity,
+            &screen,
+            Some(crate::pane::TerminalCursorState {
+                x: 2,
+                y: 1,
+                visible: true,
+                shape: 0,
+            }),
+            true,
+            115,
+        );
+        assert_eq!(
+            obs.region,
+            crate::terminal::ComposerRegionObservation::Text,
+            "{label}: impossible clipped clock prefix must stay Text, NOT Empty: {obs:?}"
+        );
+        assert_eq!(
+            obs.cursor,
+            crate::terminal::ComposerCursorObservation::Suggestion,
+            "{label}: cursor before literal draft must stay Suggestion: {obs:?}"
+        );
+    }
+
+    // Valid clipped clock prefix (`● [07:44:5…`) filling rule_width still matches tray!
+    let valid_tray = "\
+───────────
+> 
+───────────
+● [07:44:5…
+───────────
+? for short
+";
+    let obs_valid = composer_visual_observation(
+        Agent::Antigravity,
+        valid_tray,
+        Some(crate::pane::TerminalCursorState {
+            x: 2,
+            y: 1,
+            visible: true,
+            shape: 0,
+        }),
+        true,
+        116,
+    );
+    assert_eq!(
+        obs_valid.region,
+        crate::terminal::ComposerRegionObservation::Empty,
+        "valid clipped clock tray `● [07:44:5…` must still be recognized as task tray: {obs_valid:?}"
     );
 }

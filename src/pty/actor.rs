@@ -35,7 +35,6 @@ pub struct SubmissionAck {
     pub text_written: bool,
     /// Monotonic write sequence assigned synchronously at byte 0 when
     /// `text_written` becomes `true`; `None` when `text_written` is `false`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub write_seq: Option<u64>,
     /// Final I/O outcome of the submission.
     pub result: std::io::Result<()>,
@@ -104,6 +103,7 @@ mod sync_writer {
     pub(super) enum PtyIoWriteCommand {
         Write {
             bytes: Bytes,
+            is_user_input: bool,
             on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
         },
         SubmissionPart {
@@ -120,7 +120,9 @@ mod sync_writer {
     fn write_and_flush_with_hook(
         writer: &mut impl Write,
         bytes: &[u8],
+        is_user_input: bool,
         on_first_byte_written: &mut Option<Box<dyn FnOnce(u64) + Send>>,
+        latest_write_seq: Option<&super::AtomicU64>,
     ) -> std::io::Result<()> {
         if bytes.is_empty() {
             return Ok(());
@@ -138,9 +140,14 @@ mod sync_writer {
                 Ok(n) => {
                     if !written {
                         written = true;
-                        let seq = super::next_pty_write_seq();
-                        if let Some(hook) = on_first_byte_written.take() {
-                            hook(seq);
+                        if is_user_input {
+                            let seq = super::next_pty_write_seq();
+                            if let Some(latest) = latest_write_seq {
+                                latest.store(seq, super::AtomicOrdering::Release);
+                            }
+                            if let Some(hook) = on_first_byte_written.take() {
+                                hook(seq);
+                            }
                         }
                     }
                     offset += n;
@@ -152,16 +159,32 @@ mod sync_writer {
         writer.flush()
     }
 
+    #[cfg(test)]
     pub(super) fn run_writer(
         writer: &mut impl Write,
         write_rx: std_mpsc::Receiver<PtyIoWriteCommand>,
+    ) {
+        run_writer_with_seq(writer, write_rx, None);
+    }
+
+    pub(super) fn run_writer_with_seq(
+        writer: &mut impl Write,
+        write_rx: std_mpsc::Receiver<PtyIoWriteCommand>,
+        latest_write_seq: Option<&super::AtomicU64>,
     ) {
         for command in write_rx {
             let result = match command {
                 PtyIoWriteCommand::Write {
                     bytes,
+                    is_user_input,
                     mut on_first_byte_written,
-                } => write_and_flush_with_hook(writer, &bytes, &mut on_first_byte_written),
+                } => write_and_flush_with_hook(
+                    writer,
+                    &bytes,
+                    is_user_input,
+                    &mut on_first_byte_written,
+                    latest_write_seq,
+                ),
                 PtyIoWriteCommand::SubmissionPart {
                     bytes,
                     deadline,
@@ -222,6 +245,9 @@ mod sync_writer {
                                         written = true;
                                         if is_text {
                                             let seq = super::next_pty_write_seq();
+                                            if let Some(latest) = latest_write_seq {
+                                                latest.store(seq, super::AtomicOrdering::Release);
+                                            }
                                             write_seq = Some(seq);
                                             if let Some(hook) = on_first_byte_written.take() {
                                                 hook(seq);
@@ -433,6 +459,7 @@ mod sync_writer {
             write_tx
                 .send(PtyIoWriteCommand::Write {
                     bytes: Bytes::from_static(b"preceding"),
+                    is_user_input: true,
                     on_first_byte_written: None,
                 })
                 .unwrap();
@@ -499,6 +526,7 @@ mod sync_writer {
             write_tx
                 .send(PtyIoWriteCommand::Write {
                     bytes: Bytes::from_static(b"USER_B"),
+                    is_user_input: true,
                     on_first_byte_written: Some(Box::new(move |seq| {
                         let _ = ord_seq_tx.send(seq);
                     })),
@@ -597,9 +625,14 @@ mod windows {
         write_tx: std_mpsc::Sender<PtyIoWriteCommand>,
         response_order: Arc<Mutex<()>>,
         accepting: Arc<Mutex<InputAcceptance>>,
+        latest_write_seq: Arc<super::AtomicU64>,
     }
 
     impl PtyIoActorHandle {
+        pub(crate) fn latest_write_seq(&self) -> u64 {
+            self.latest_write_seq.load(super::AtomicOrdering::Acquire)
+        }
+
         pub(crate) fn try_write_user_input_with_hook(
             &self,
             bytes: Bytes,
@@ -682,6 +715,7 @@ mod windows {
             if let Some(bytes) = response().filter(|bytes| !bytes.is_empty()) {
                 let _ = self.write_tx.send(PtyIoWriteCommand::Write {
                     bytes,
+                    is_user_input: false,
                     on_first_byte_written: None,
                 });
             }
@@ -750,11 +784,19 @@ mod windows {
                 accepting: !initially_quiesced,
                 enter_completion: None,
             }));
+            let latest_write_seq = Arc::new(super::AtomicU64::new(0));
 
-            crate::thread_spawn::spawn_named("herdr-pty-writer", move || {
-                run_writer(&mut writer, write_rx);
-                debug!(pane_id, "windows pty writer thread exiting");
-            })?;
+            {
+                let latest_write_seq = Arc::clone(&latest_write_seq);
+                crate::thread_spawn::spawn_named("herdr-pty-writer", move || {
+                    super::sync_writer::run_writer_with_seq(
+                        &mut writer,
+                        write_rx,
+                        Some(&latest_write_seq),
+                    );
+                    debug!(pane_id, "windows pty writer thread exiting");
+                })?;
+            }
 
             {
                 let write_tx = write_tx.clone();
@@ -783,6 +825,7 @@ mod windows {
                                     write_tx
                                         .send(PtyIoWriteCommand::Write {
                                             bytes: response,
+                                            is_user_input: false,
                                             on_first_byte_written: None,
                                         })
                                         .is_err()
@@ -826,6 +869,7 @@ mod windows {
                                     write_tx
                                         .send(PtyIoWriteCommand::Write {
                                             bytes: response,
+                                            is_user_input: false,
                                             on_first_byte_written: None,
                                         })
                                         .is_err()
@@ -846,6 +890,7 @@ mod windows {
                 write_tx,
                 response_order,
                 accepting,
+                latest_write_seq,
             })
         }
     }
@@ -864,6 +909,7 @@ mod windows {
                     if write_tx
                         .send(PtyIoWriteCommand::Write {
                             bytes,
+                            is_user_input: true,
                             on_first_byte_written,
                         })
                         .is_err()
@@ -1178,6 +1224,7 @@ mod windows {
                 write_tx
                     .send(PtyIoWriteCommand::Write {
                         bytes: Bytes::from_static(b"response"),
+                        is_user_input: false,
                         on_first_byte_written: None,
                     })
                     .unwrap();

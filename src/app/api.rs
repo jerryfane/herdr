@@ -1615,13 +1615,14 @@ impl App {
                 origins,
                 _receipt_permit: _,
             } => {
+                let (origin_buf, origin_len) = origins.to_origins();
                 self.handle_input_attribution_committed(
                     terminal_id.as_str(),
                     runtime_epoch,
                     direct_handle.as_ref(),
                     entry.write_seq,
                     composer_write,
-                    &origins,
+                    &origin_buf[..origin_len],
                 );
             }
         }
@@ -1663,16 +1664,32 @@ impl App {
         }
     }
 
+    /// Drain already-written byte-0 attributions and direct turn-abort metadata
+    /// at the API boundary up to the current causal event sequence, bounded by
+    /// any earlier queued or pending-send lifecycle event (so same-pane
+    /// `StateChanged` / `PaneDied` / hook events are NEVER overtaken) while
+    /// never stalling behind unrelated pending sends such as `TerminalBell`.
+    pub(crate) fn drain_direct_input_meta_at_api_boundary(&mut self) {
+        if !self.direct_input_meta_queue.has_entries()
+            && !self.byte_zero_attribution_queue.has_entries()
+        {
+            return;
+        }
+        let mut cutoff = crate::events::current_app_event_order_seq();
+        if let Some(min_pending) = self.event_rx.min_pending_lifecycle_send_seq() {
+            cutoff = cutoff.min(min_pending.saturating_sub(1));
+        }
+        if let Some(min_queued) = self.event_rx.min_queued_lifecycle_seq() {
+            cutoff = cutoff.min(min_queued.saturating_sub(1));
+        }
+        self.drain_direct_input_meta_up_to(cutoff);
+    }
+
     pub(crate) fn handle_api_request_after_internal_events_drained(
         &mut self,
         request: crate::api::schema::Request,
     ) -> String {
-        // Drain ALL already-written byte-0 completions (and direct turn-abort
-        // metadata) BEFORE dispatching any API request (`pane.report_agent`,
-        // `agent.get`, etc.) so an unrelated pending channel send can NEVER
-        // allow an API lifecycle report to overtake an already-written prompt
-        // or direct input attribution.
-        self.drain_direct_input_meta_up_to(u64::MAX);
+        self.drain_direct_input_meta_at_api_boundary();
         self.sync_pending_terminal_titles();
         use crate::api::schema::{
             ErrorBody, ErrorResponse, Method, ResponseResult, SuccessResponse,

@@ -541,7 +541,7 @@ impl App {
         let crate::api::schema::Method::AgentPrompt(params) = request.method else {
             return false;
         };
-        self.drain_direct_input_meta_up_to(u64::MAX);
+        self.drain_direct_input_meta_at_api_boundary();
         let validated = match self.validate_agent_prompt(request.id, &params) {
             Ok(validated) => validated,
             Err(response) => {
@@ -592,10 +592,12 @@ impl App {
                     // Build the response's composer section wholesale from the
                     // committed attempt and live screen instead of patching a
                     // stale pre-write snapshot (which could retain a prior
-                    // attempt's `submit_abandoned = true`). Note: `agent.agent_status`
-                    // remains the validation-time snapshot here; `--wait` requires
-                    // a post-prompt `agent.get` status sample before matching `until`.
-                    agent.composer = attribution.fresh_composer();
+                    // attempt's `submit_abandoned = true`). Bound to `ack.write_seq`
+                    // so a newer writer's draft is never claimed by this attempt.
+                    // Note: `agent.agent_status` remains the validation-time
+                    // snapshot here; `--wait` requires a post-prompt `agent.get`
+                    // status sample before matching `until`.
+                    agent.composer = attribution.fresh_composer(ack.write_seq);
                 }
             }
             if tracked_delivery {
@@ -1612,6 +1614,7 @@ impl App {
             std::sync::Arc::clone(&submit_watch),
             displaced_submit_unknown,
             std::sync::Arc::clone(&sample_composer),
+            runtime.direct_input_handle(),
             std::sync::Arc::clone(&self.byte_zero_attribution_queue),
             self.event_tx.clone(),
         );
@@ -1755,7 +1758,10 @@ impl App {
             // before byte 0 is written: if `before_text`, deadline, or shutdown
             // rejects the prompt with 0 bytes written, existing attribution
             // remains completely untouched.
-            PromptCompletion::Ready { rx, attribution }
+            PromptCompletion::Ready {
+                rx,
+                attribution: Box::new(attribution),
+            }
         };
         // The entry stays pending until the waiter reports whether Enter
         // reached the agent (`AppEvent::PromptLogSubmissionSettled`).
@@ -1995,6 +2001,8 @@ impl App {
         let wrote_input = !bytes.is_empty();
         let (pending_attribution, hook) = if wrote_input {
             let (pending, hook) = crate::app::creation::PendingByteZeroAttribution::new(
+                std::sync::Arc::clone(&self.byte_zero_attribution_queue),
+                self.event_tx.clone(),
                 crate::app::creation::OrdinaryInputAttribution {
                     terminal_id: terminal_id.clone(),
                     runtime_epoch,
@@ -2004,7 +2012,9 @@ impl App {
                         false,
                         false,
                     )),
-                    origins: vec![crate::app::creation::input_origin(params.input_source)],
+                    origins: crate::app::creation::TurnOriginSummary::from_origin(Some(
+                        crate::app::creation::input_origin(params.input_source),
+                    )),
                 },
             );
             (Some(pending), Some(hook))
@@ -2181,6 +2191,7 @@ struct PromptAttributionState {
     submit_watch: std::sync::Arc<crate::terminal::PromptSubmitWatch>,
     displaced_submit_unknown: bool,
     sample_composer: ComposerFrameSampler,
+    input: crate::pane::DirectInputHandle,
     attribution_queue: std::sync::Arc<crate::app::creation::ByteZeroAttributionQueue>,
     event_tx: crate::events::AppEventSender,
 }
@@ -2197,6 +2208,7 @@ impl PromptAttributionState {
         submit_watch: std::sync::Arc<crate::terminal::PromptSubmitWatch>,
         displaced_submit_unknown: bool,
         sample_composer: ComposerFrameSampler,
+        input: crate::pane::DirectInputHandle,
         attribution_queue: std::sync::Arc<crate::app::creation::ByteZeroAttributionQueue>,
         event_tx: crate::events::AppEventSender,
     ) -> Self {
@@ -2210,6 +2222,7 @@ impl PromptAttributionState {
             submit_watch,
             displaced_submit_unknown,
             sample_composer,
+            input,
             attribution_queue,
             event_tx,
         }
@@ -2247,11 +2260,36 @@ impl PromptAttributionState {
 
     /// Project the response's `ComposerInfo` once on the completion waiter
     /// thread from the acknowledged attempt and its watch.
-    fn fresh_composer(&self) -> crate::api::schema::ComposerInfo {
+    ///
+    /// Bound strictly to `ack_write_seq`: if any newer user/API write occurred
+    /// on this runtime before or during frame sampling, withhold attempt-scoped
+    /// `DraftPresent` / `draft_observed` evidence so this attempt can never
+    /// claim the next writer's draft.
+    fn fresh_composer(&self, ack_write_seq: Option<u64>) -> crate::api::schema::ComposerInfo {
+        let superseded = || ack_write_seq.is_none_or(|seq| self.input.latest_write_seq() != seq);
+        let submit_abandoned = || {
+            self.displaced_submit_unknown
+                || self
+                    .submit_watch
+                    .abandoned
+                    .load(std::sync::atomic::Ordering::SeqCst)
+        };
+        if superseded() {
+            return crate::api::schema::ComposerInfo {
+                submit_abandoned: submit_abandoned(),
+                ..crate::api::schema::ComposerInfo::default()
+            };
+        }
         let baseline = self
             .baseline_content_seq
             .load(std::sync::atomic::Ordering::SeqCst);
         let (frame, content_seq) = (self.sample_composer)();
+        if superseded() {
+            return crate::api::schema::ComposerInfo {
+                submit_abandoned: submit_abandoned(),
+                ..crate::api::schema::ComposerInfo::default()
+            };
+        }
         let write = crate::terminal::ComposerWrite {
             attempt_id: self.attempt_id.clone(),
             source: crate::terminal::ComposerInputSource::AgentPrompt,
@@ -2271,7 +2309,7 @@ impl PromptAttributionState {
 enum PromptCompletion {
     Ready {
         rx: std::sync::mpsc::Receiver<crate::pty::SubmissionAck>,
-        attribution: PromptAttributionState,
+        attribution: Box<PromptAttributionState>,
     },
     DismissAgySurveyThenSubmit(Box<DeferredAgySurveySubmit>),
 }
@@ -2279,7 +2317,7 @@ enum PromptCompletion {
 enum PromptWaitResult {
     Completion {
         result: Result<crate::pty::SubmissionAck, std::sync::mpsc::RecvError>,
-        attribution: PromptAttributionState,
+        attribution: Box<PromptAttributionState>,
     },
     Error {
         code: &'static str,
@@ -2303,6 +2341,35 @@ struct DeferredAgySurveySubmit {
     target: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SurveyDeadlineKind {
+    Caller,
+    InternalCap,
+}
+
+fn select_agy_survey_deadline(
+    submit_deadline: Option<std::time::Instant>,
+    dismiss_deadline: std::time::Instant,
+) -> (std::time::Instant, SurveyDeadlineKind) {
+    match submit_deadline {
+        Some(overall) if overall <= dismiss_deadline => (overall, SurveyDeadlineKind::Caller),
+        _ => (dismiss_deadline, SurveyDeadlineKind::InternalCap),
+    }
+}
+
+fn agy_survey_timeout_error(kind: SurveyDeadlineKind, internal_message: &str) -> PromptWaitResult {
+    match kind {
+        SurveyDeadlineKind::Caller => PromptWaitResult::Error {
+            code: "timeout",
+            message: crate::pty::actor::input_submission_timed_out().to_string(),
+        },
+        SurveyDeadlineKind::InternalCap => PromptWaitResult::Error {
+            code: "agent_prompt_failed",
+            message: internal_message.to_string(),
+        },
+    }
+}
+
 fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> PromptWaitResult {
     let DeferredAgySurveySubmit {
         dismiss,
@@ -2320,25 +2387,10 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
         target,
     } = deferred;
     let dismiss_deadline = std::time::Instant::now() + AGY_SURVEY_DISMISS_TIMEOUT;
-    let deadline =
-        submit_deadline.map_or(dismiss_deadline, |overall| overall.min(dismiss_deadline));
-    let caller_deadline_expired =
-        |now: std::time::Instant| submit_deadline.is_some_and(|caller| now >= caller);
-    let survey_timeout_error = |now: std::time::Instant, internal_message: &str| {
-        if caller_deadline_expired(now) {
-            PromptWaitResult::Error {
-                code: "timeout",
-                message: crate::pty::actor::input_submission_timed_out().to_string(),
-            }
-        } else {
-            PromptWaitResult::Error {
-                code: "agent_prompt_failed",
-                message: internal_message.to_string(),
-            }
-        }
-    };
+    let (deadline, limiting_deadline) =
+        select_agy_survey_deadline(submit_deadline, dismiss_deadline);
 
-    if caller_deadline_expired(std::time::Instant::now()) {
+    if submit_deadline.is_some_and(|caller| std::time::Instant::now() >= caller) {
         if let Some((_, permit)) = dismiss {
             permit.settle(false);
         }
@@ -2437,8 +2489,8 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
                 submit_watch
                     .abandoned
                     .store(true, std::sync::atomic::Ordering::SeqCst);
-                return survey_timeout_error(
-                    std::time::Instant::now(),
+                return agy_survey_timeout_error(
+                    limiting_deadline,
                     "timed out sending 0 to dismiss agy's proactive feedback survey; prompt was not sent",
                 );
             }
@@ -2460,8 +2512,8 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
                 submit_watch
                     .abandoned
                     .store(true, std::sync::atomic::Ordering::SeqCst);
-                return survey_timeout_error(
-                    std::time::Instant::now(),
+                return agy_survey_timeout_error(
+                    limiting_deadline,
                     "timed out sending 0 to dismiss agy's proactive feedback survey; prompt was not sent",
                 );
             }
@@ -2542,7 +2594,7 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
                 ) {
                     Ok(rx) => PromptWaitResult::Completion {
                         result: rx.recv(),
-                        attribution,
+                        attribution: Box::new(attribution),
                     },
                     Err(err) => {
                         submit_watch
@@ -2567,7 +2619,7 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
                     } else {
                         "agy's composer did not reappear after dismissing its proactive feedback survey; prompt was not sent"
                     };
-                    return survey_timeout_error(now, message);
+                    return agy_survey_timeout_error(limiting_deadline, message);
                 }
                 std::thread::sleep(remaining.min(AGY_SURVEY_DISMISS_POLL_INTERVAL));
             }
@@ -5002,14 +5054,17 @@ mod tests {
                     composer_write,
                     origins,
                     _receipt_permit: _,
-                } => app.handle_input_attribution_committed(
-                    terminal_id.as_str(),
-                    runtime_epoch,
-                    direct_handle.as_ref(),
-                    entry.write_seq,
-                    composer_write,
-                    &origins,
-                ),
+                } => {
+                    let (origin_buf, origin_len) = origins.to_origins();
+                    app.handle_input_attribution_committed(
+                        terminal_id.as_str(),
+                        runtime_epoch,
+                        direct_handle.as_ref(),
+                        entry.write_seq,
+                        composer_write,
+                        &origin_buf[..origin_len],
+                    );
+                }
             }
         }
         app.drain_all_internal_events();
@@ -5103,6 +5158,7 @@ mod tests {
             std::sync::Arc::clone(&submit_watch),
             false,
             std::sync::Arc::clone(&sample_composer),
+            input.clone(),
             crate::app::creation::ByteZeroAttributionQueue::new(),
             event_tx,
         );
@@ -5417,6 +5473,7 @@ mod tests {
             std::sync::Arc::clone(&submit_watch),
             false,
             std::sync::Arc::clone(&sample_composer),
+            input.clone(),
             std::sync::Arc::clone(&app.byte_zero_attribution_queue),
             app.event_tx.clone(),
         );
@@ -12363,5 +12420,165 @@ mod tests {
             Some(conv_get),
             "agent.get must pick up fd 3 switched from /dev/null to a pre-existing DB: {fresh_get}"
         );
+    }
+
+    #[tokio::test]
+    async fn fresh_composer_withholds_attempt_evidence_when_newer_write_intervenes() {
+        // Repro for R4 P2 #7: Attempt A completes with `write_seq = seq_a`,
+        // then writer B writes to the same runtime (`write_seq = seq_b > seq_a`)
+        // leaving B's draft on screen BEFORE A's completion waiter calls
+        // `fresh_composer(Some(seq_a))`. A MUST NOT claim B's draft as A's
+        // `DraftPresent` or set `watch_a.draft_observed = true`.
+        let (runtime, mut pty_rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, 8);
+        let input = runtime.direct_input_handle();
+        let (event_tx, _event_rx) = crate::events::app_event_channel(8);
+        let attribution_queue = crate::app::creation::ByteZeroAttributionQueue::new();
+
+        // Write A via submission so runtime's latest_write_seq == seq_a.
+        let ack_a = runtime
+            .queue_user_input_submission_guarded(
+                Bytes::from_static(b"PROMPT_A"),
+                Bytes::from_static(b"\r"),
+                Duration::ZERO,
+                None,
+                None,
+            )
+            .unwrap()
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert!(ack_a.text_written);
+        let seq_a = ack_a.write_seq.expect("attempt A write_seq");
+        assert_eq!(pty_rx.try_recv().unwrap(), Bytes::from_static(b"PROMPT_A"));
+        assert_eq!(pty_rx.try_recv().unwrap(), Bytes::from_static(b"\r"));
+
+        let draft_screen = "\
+────────────────────────────────────────
+> Writer B's draft text
+────────────────────────────────────────
+? for shortcuts
+"
+        .to_string();
+        let sample_composer: ComposerFrameSampler = std::sync::Arc::new(move || {
+            (
+                crate::pane::TerminalComposerFrame {
+                    screen: draft_screen.clone(),
+                    cursor: Some(crate::pane::TerminalCursorState {
+                        x: 23,
+                        y: 1,
+                        visible: true,
+                        shape: 0,
+                    }),
+                    frame_stable: true,
+                },
+                10,
+            )
+        });
+
+        // Control check: when no newer write has intervened (`latest_write_seq == seq_a`),
+        // `fresh_composer(Some(seq_a))` attributes the live draft to attempt A.
+        let watch_matching = std::sync::Arc::new(crate::terminal::PromptSubmitWatch::default());
+        let attr_matching = PromptAttributionState::new(
+            "t_fresh_match".into(),
+            runtime.epoch(),
+            crate::detect::Agent::Antigravity,
+            "cmp-attempt-a".into(),
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(5)),
+            crate::terminal::TurnOrigin::Mine,
+            std::sync::Arc::clone(&watch_matching),
+            false,
+            std::sync::Arc::clone(&sample_composer),
+            input.clone(),
+            std::sync::Arc::clone(&attribution_queue),
+            event_tx.clone(),
+        );
+        let matched = attr_matching.fresh_composer(Some(seq_a));
+        assert_eq!(matched.attempt_id.as_deref(), Some("cmp-attempt-a"));
+        assert_eq!(
+            matched.state,
+            crate::api::schema::ComposerState::DraftPresent
+        );
+        assert!(watch_matching
+            .draft_observed
+            .load(std::sync::atomic::Ordering::SeqCst));
+
+        // Now writer B writes to the SAME runtime, advancing `latest_write_seq > seq_a`.
+        input
+            .try_send_bytes_with_hook(Bytes::from_static(b"WRITER_B"), None)
+            .expect("writer B writes");
+        assert_eq!(pty_rx.try_recv().unwrap(), Bytes::from_static(b"WRITER_B"));
+        assert!(input.latest_write_seq() > seq_a);
+
+        let watch_superseded = std::sync::Arc::new(crate::terminal::PromptSubmitWatch::default());
+        let attr_superseded = PromptAttributionState::new(
+            "t_fresh_superseded".into(),
+            runtime.epoch(),
+            crate::detect::Agent::Antigravity,
+            "cmp-attempt-a".into(),
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(5)),
+            crate::terminal::TurnOrigin::Mine,
+            std::sync::Arc::clone(&watch_superseded),
+            false,
+            sample_composer,
+            input,
+            attribution_queue,
+            event_tx,
+        );
+        let withheld = attr_superseded.fresh_composer(Some(seq_a));
+        assert_eq!(
+            withheld.attempt_id, None,
+            "superseded attempt A must NOT tag B's draft with A's attempt_id: {withheld:?}"
+        );
+        assert_eq!(
+            withheld.state,
+            crate::api::schema::ComposerState::Unknown,
+            "superseded attempt A must withhold DraftPresent for B's frame: {withheld:?}"
+        );
+        assert!(
+            !watch_superseded
+                .draft_observed
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "superseded attempt A must NOT set draft_observed=true from B's frame"
+        );
+    }
+
+    #[test]
+    fn agy_survey_deadline_preserves_internal_cap_classification_on_late_wake() {
+        // Repro for R4 P2 #9: When the internal survey cap (`dismiss_deadline`)
+        // is earlier than the caller's deadline (`submit_deadline`), a late OS
+        // wake after BOTH instants have passed MUST still classify the failure
+        // as `agent_prompt_failed` (InternalCap), NOT `timeout` (Caller).
+        let now = std::time::Instant::now();
+        let internal_cap = now + Duration::from_millis(5);
+        let caller_deadline = now + Duration::from_millis(15);
+        let (selected_deadline, kind) =
+            select_agy_survey_deadline(Some(caller_deadline), internal_cap);
+        assert_eq!(selected_deadline, internal_cap);
+        assert_eq!(kind, SurveyDeadlineKind::InternalCap);
+
+        // Simulate a late OS wake past BOTH `internal_cap` and `caller_deadline`.
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(std::time::Instant::now() >= caller_deadline);
+        match agy_survey_timeout_error(kind, "internal survey cap reached") {
+            PromptWaitResult::Error { code, message } => {
+                assert_eq!(
+                    code, "agent_prompt_failed",
+                    "late wake after InternalCap must NOT misclassify as caller timeout"
+                );
+                assert_eq!(message, "internal survey cap reached");
+            }
+            PromptWaitResult::Completion { .. } => panic!("expected error result"),
+        }
+
+        // Conversely, when `submit_deadline <= dismiss_deadline`, it classifies as `timeout`.
+        let tight_caller = now + Duration::from_millis(2);
+        let (selected_caller, caller_kind) =
+            select_agy_survey_deadline(Some(tight_caller), internal_cap);
+        assert_eq!(selected_caller, tight_caller);
+        assert_eq!(caller_kind, SurveyDeadlineKind::Caller);
+        match agy_survey_timeout_error(caller_kind, "internal survey cap reached") {
+            PromptWaitResult::Error { code, .. } => assert_eq!(code, "timeout"),
+            PromptWaitResult::Completion { .. } => panic!("expected error result"),
+        }
     }
 }

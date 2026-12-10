@@ -177,6 +177,45 @@ impl Drop for ClearAttributionInFlightOnDrop<'_> {
     }
 }
 
+/// Allocation-free 2-scalar summary of any sequence of [`crate::terminal::TurnOrigin`]
+/// writes (lossless under `TerminalState::record_input_origin`: remembers
+/// whether any owner write occurred and the final origin).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TurnOriginSummary {
+    pub(crate) saw_mine: bool,
+    pub(crate) last_origin: Option<crate::terminal::TurnOrigin>,
+}
+
+impl TurnOriginSummary {
+    pub(crate) const fn from_origin(origin: Option<crate::terminal::TurnOrigin>) -> Self {
+        Self {
+            saw_mine: matches!(origin, Some(crate::terminal::TurnOrigin::Mine)),
+            last_origin: origin,
+        }
+    }
+
+    pub(crate) fn merge(&mut self, next: Self) {
+        self.saw_mine |= next.saw_mine;
+        if next.last_origin.is_some() {
+            self.last_origin = next.last_origin;
+        }
+    }
+
+    pub(crate) fn to_origins(self) -> ([crate::terminal::TurnOrigin; 2], usize) {
+        let mut out = [crate::terminal::TurnOrigin::Other; 2];
+        let mut len = 0;
+        if self.saw_mine {
+            out[len] = crate::terminal::TurnOrigin::Mine;
+            len += 1;
+        }
+        if self.last_origin == Some(crate::terminal::TurnOrigin::Other) {
+            out[len] = crate::terminal::TurnOrigin::Other;
+            len += 1;
+        }
+        (out, len)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum ByteZeroAttributionPayload {
     Prompt {
@@ -192,7 +231,7 @@ pub(crate) enum ByteZeroAttributionPayload {
         runtime_epoch: Option<u64>,
         direct_handle: Option<crate::pane::DirectInputHandle>,
         composer_write: Option<(crate::terminal::ComposerInputSource, u64, bool, bool)>,
-        origins: Vec<crate::terminal::TurnOrigin>,
+        origins: TurnOriginSummary,
         _receipt_permit: Option<crate::api::input_registry::DirectReceiptPermit>,
     },
 }
@@ -283,7 +322,7 @@ impl ByteZeroAttributionQueue {
         write_seq: u64,
         payload: ByteZeroAttributionPayload,
         event_tx: &crate::events::AppEventSender,
-    ) {
+    ) -> u64 {
         let order_seq = self.push_retained(write_seq, payload);
         if event_tx
             .try_send_with_seq(
@@ -296,34 +335,7 @@ impl ByteZeroAttributionQueue {
         {
             self.notify.notify_one();
         }
-    }
-
-    /// True when the back retained entry is a direct-input byte-0 completion
-    /// for `(terminal_id, handle)` with zero intervening `AppEvent`s since
-    /// `current_seq`, so an immediately subsequent direct byte-0 completion can
-    /// fold in-place without retaining an additional receipt.
-    pub(crate) fn can_coalesce_direct_back(
-        &self,
-        terminal_id: &crate::terminal::TerminalId,
-        handle: &crate::pane::DirectInputHandle,
-        current_seq: u64,
-    ) -> bool {
-        let entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        entries.back().is_some_and(|back| {
-            back.order_seq == current_seq
-                && matches!(
-                    &back.payload,
-                    ByteZeroAttributionPayload::Ordinary {
-                        terminal_id: back_tid,
-                        runtime_epoch: None,
-                        direct_handle: Some(back_handle),
-                        ..
-                    } if back_tid == terminal_id && back_handle.same_runtime(handle)
-                )
-        })
+        order_seq
     }
 
     /// Record a direct-input byte-0 completion, coalescing in-place into the
@@ -337,7 +349,7 @@ impl ByteZeroAttributionQueue {
         terminal_id: crate::terminal::TerminalId,
         handle: crate::pane::DirectInputHandle,
         composer_baseline: u64,
-        origins: Vec<crate::terminal::TurnOrigin>,
+        origins: TurnOriginSummary,
         receipt_permit: crate::api::input_registry::DirectReceiptPermit,
         event_tx: &crate::events::AppEventSender,
     ) {
@@ -381,19 +393,7 @@ impl ByteZeroAttributionQueue {
                     true,
                     false,
                 ));
-                let saw_mine = back_origins.contains(&crate::terminal::TurnOrigin::Mine)
-                    || origins.contains(&crate::terminal::TurnOrigin::Mine);
-                let last = origins
-                    .last()
-                    .copied()
-                    .or_else(|| back_origins.last().copied());
-                back_origins.clear();
-                if saw_mine {
-                    back_origins.push(crate::terminal::TurnOrigin::Mine);
-                }
-                if last == Some(crate::terminal::TurnOrigin::Other) {
-                    back_origins.push(crate::terminal::TurnOrigin::Other);
-                }
+                back_origins.merge(origins);
                 true
             });
             if coalesced {
@@ -486,112 +486,91 @@ pub(crate) struct OrdinaryInputAttribution {
     pub(crate) terminal_id: crate::terminal::TerminalId,
     pub(crate) runtime_epoch: u64,
     pub(crate) composer_write: Option<(crate::terminal::ComposerInputSource, u64, bool, bool)>,
-    pub(crate) origins: Vec<crate::terminal::TurnOrigin>,
-}
-
-enum SyncAttributionSlot {
-    /// Caller is still inside the write call; if the byte-0 hook fires now
-    /// (e.g. `TestChannelIo` idle fast-path or a fast actor thread), record
-    /// the writer-assigned `write_seq` for immediate synchronous commit on
-    /// `&mut App`.
-    CallerSync,
-    /// Byte 0 wrote synchronously before the caller left the write call.
-    FiredSync(u64),
-    /// Caller returned while the write is still queued in the PTY actor; when
-    /// byte 0 later writes on the actor thread, retain the stamped completion in
-    /// `attribution_queue` and wake `event_tx`.
-    Async {
-        attribution_queue: std::sync::Arc<ByteZeroAttributionQueue>,
-        event_tx: crate::events::AppEventSender,
-        attribution: OrdinaryInputAttribution,
-    },
+    pub(crate) origins: TurnOriginSummary,
 }
 
 /// Bridges ordinary user/API PTY writes (`pane.send_text`, `pane.send_input`,
 /// `pane.send_keys`, `agent.send_keys`, interactive terminal attach/shell
 /// input) onto the exact same serialized writer byte-0 `write_seq` timeline as
 /// `agent.prompt`.
+///
+/// The byte-0 hook ALWAYS publishes directly into `ByteZeroAttributionQueue`
+/// inside the writer callback (never deferred until `finish()`), so a later
+/// direct write or lifecycle event can NEVER drain ahead of an earlier ordinary
+/// write and advance `last_prompt_write_seq` past it.
 pub(crate) struct PendingByteZeroAttribution {
-    slot: std::sync::Arc<std::sync::Mutex<SyncAttributionSlot>>,
-    attribution: OrdinaryInputAttribution,
+    published_order_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl std::fmt::Debug for PendingByteZeroAttribution {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PendingByteZeroAttribution")
-            .field("attribution", &self.attribution)
-            .finish_non_exhaustive()
+            .field(
+                "published_order_seq",
+                &self
+                    .published_order_seq
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            )
+            .finish()
     }
 }
 
 impl PendingByteZeroAttribution {
     pub(crate) fn new(
+        attribution_queue: std::sync::Arc<ByteZeroAttributionQueue>,
+        event_tx: crate::events::AppEventSender,
         attribution: OrdinaryInputAttribution,
     ) -> (Self, Box<dyn FnOnce(u64) + Send>) {
-        let slot = std::sync::Arc::new(std::sync::Mutex::new(SyncAttributionSlot::CallerSync));
-        let hook_slot = std::sync::Arc::clone(&slot);
+        let published_order_seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let hook_published = std::sync::Arc::clone(&published_order_seq);
         let hook: Box<dyn FnOnce(u64) + Send> = Box::new(move |write_seq| {
-            let mut guard = hook_slot.lock().unwrap_or_else(|p| p.into_inner());
-            match std::mem::replace(&mut *guard, SyncAttributionSlot::FiredSync(write_seq)) {
-                SyncAttributionSlot::CallerSync | SyncAttributionSlot::FiredSync(_) => {}
-                SyncAttributionSlot::Async {
-                    attribution_queue,
-                    event_tx,
-                    attribution,
-                } => {
-                    drop(guard);
-                    attribution_queue.push(
-                        write_seq,
-                        ByteZeroAttributionPayload::Ordinary {
-                            terminal_id: attribution.terminal_id,
-                            runtime_epoch: Some(attribution.runtime_epoch),
-                            direct_handle: None,
-                            composer_write: attribution.composer_write,
-                            origins: attribution.origins,
-                            _receipt_permit: None,
-                        },
-                        &event_tx,
-                    );
-                }
-            }
+            let order_seq = attribution_queue.push(
+                write_seq,
+                ByteZeroAttributionPayload::Ordinary {
+                    terminal_id: attribution.terminal_id,
+                    runtime_epoch: Some(attribution.runtime_epoch),
+                    direct_handle: None,
+                    composer_write: attribution.composer_write,
+                    origins: attribution.origins,
+                    _receipt_permit: None,
+                },
+                &event_tx,
+            );
+            hook_published.store(order_seq, std::sync::atomic::Ordering::Release);
         });
-        (Self { slot, attribution }, hook)
+        (
+            Self {
+                published_order_seq,
+            },
+            hook,
+        )
     }
 
+    /// If byte 0 already fired synchronously on this call, eagerly drain up to
+    /// its published `order_seq` whenever no earlier internal event or pending
+    /// send precedes it (keeping synchronous callers immediately consistent
+    /// without ever overtaking earlier events).
     pub(crate) fn finish(self, app: &mut App) {
-        let mut guard = self.slot.lock().unwrap_or_else(|p| p.into_inner());
-        match *guard {
-            SyncAttributionSlot::FiredSync(write_seq) => {
-                drop(guard);
-                // Always route through the unified `ByteZeroAttributionQueue`
-                // rather than committing inline so an earlier retained prompt
-                // with a smaller `write_seq` is NEVER bypassed or suppressed.
-                let payload = ByteZeroAttributionPayload::Ordinary {
-                    terminal_id: self.attribution.terminal_id,
-                    runtime_epoch: Some(self.attribution.runtime_epoch),
-                    direct_handle: None,
-                    composer_write: self.attribution.composer_write,
-                    origins: self.attribution.origins,
-                    _receipt_permit: None,
-                };
-                if app.event_rx.is_empty() && app.event_rx.min_pending_send_seq().is_none() {
-                    let order_seq = app
-                        .byte_zero_attribution_queue
-                        .push_retained(write_seq, payload);
-                    app.drain_direct_input_meta_up_to(order_seq);
-                } else {
-                    app.byte_zero_attribution_queue
-                        .push(write_seq, payload, &app.event_tx);
-                }
+        let order_seq = self
+            .published_order_seq
+            .load(std::sync::atomic::Ordering::Acquire);
+        if order_seq == 0 {
+            return;
+        }
+        let mut cutoff = order_seq;
+        if let Some(min_pending) = app.event_rx.min_pending_lifecycle_send_seq() {
+            cutoff = cutoff.min(min_pending.saturating_sub(1));
+        }
+        if let Some(min_queued) = app.event_rx.min_queued_lifecycle_seq() {
+            if min_queued < order_seq {
+                cutoff = cutoff.min(min_queued.saturating_sub(1));
             }
-            SyncAttributionSlot::CallerSync => {
-                *guard = SyncAttributionSlot::Async {
-                    attribution_queue: std::sync::Arc::clone(&app.byte_zero_attribution_queue),
-                    event_tx: app.event_tx.clone(),
-                    attribution: self.attribution,
-                };
-            }
-            SyncAttributionSlot::Async { .. } => {}
+        }
+        if cutoff > 0 {
+            app.drain_direct_input_meta_up_to(cutoff);
+        }
+        if cutoff == order_seq {
+            app.event_rx.discard_byte_zero_wake(order_seq);
         }
     }
 }

@@ -2,7 +2,10 @@ use std::{
     collections::VecDeque,
     io::{Read, Write},
     os::fd::{AsRawFd, OwnedFd, RawFd},
-    sync::{mpsc as std_mpsc, Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
+        mpsc as std_mpsc, Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -165,9 +168,14 @@ pub(crate) struct PtyIoActorHandle {
     controls: Arc<Mutex<SharedPtyControls>>,
     response_order: Arc<Mutex<()>>,
     input_guard: crate::platform::PtyInputGuard,
+    latest_write_seq: Arc<AtomicU64>,
 }
 
 impl PtyIoActorHandle {
+    pub(crate) fn latest_write_seq(&self) -> u64 {
+        self.latest_write_seq.load(AtomicOrdering::Acquire)
+    }
+
     pub(crate) fn validate_input_submission(&self, bytes: &[u8]) -> std::io::Result<()> {
         self.input_guard.validate(bytes)
     }
@@ -473,6 +481,7 @@ impl PtyIoActor {
         let sender_guard = Arc::new(DataQueueSenderGuard {
             queue: Arc::clone(&data_queue),
         });
+        let latest_write_seq = Arc::new(AtomicU64::new(0));
         let handle = PtyIoActorHandle {
             data_queue: Arc::clone(&data_queue),
             _sender_guard: sender_guard,
@@ -481,6 +490,7 @@ impl PtyIoActor {
             controls: Arc::clone(&controls),
             response_order: Arc::clone(&response_order),
             input_guard: crate::platform::PtyInputGuard::new(&file),
+            latest_write_seq: Arc::clone(&latest_write_seq),
         };
 
         let mut runner = PtyIoActorRunner {
@@ -500,6 +510,7 @@ impl PtyIoActor {
             wake_read_fd: wake_pipe.read_fd,
             controls,
             response_order,
+            latest_write_seq,
             on_read: config.on_read,
             on_reader_exit: config.on_reader_exit,
             poll_observer,
@@ -534,6 +545,7 @@ struct PtyIoActorRunner {
     wake_read_fd: OwnedFd,
     controls: Arc<Mutex<SharedPtyControls>>,
     response_order: Arc<Mutex<()>>,
+    latest_write_seq: Arc<AtomicU64>,
     on_read: ReadCallback,
     on_reader_exit: Option<ReaderExitCallback>,
     poll_observer: Option<std_mpsc::Sender<()>>,
@@ -560,6 +572,7 @@ enum FlushOutcome {
 struct PendingWrite {
     bytes: Bytes,
     boundary: Option<SubmissionBoundary>,
+    is_user_input: bool,
     on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
 }
 
@@ -579,12 +592,14 @@ impl PtyIoActorRunner {
     fn enqueue_write(
         &mut self,
         bytes: Bytes,
+        is_user_input: bool,
         on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
     ) {
         if !bytes.is_empty() {
             self.pending_writes.push_back(PendingWrite {
                 bytes,
                 boundary: None,
+                is_user_input,
                 on_first_byte_written,
             });
         }
@@ -595,6 +610,7 @@ impl PtyIoActorRunner {
             self.pending_writes.push_back(PendingWrite {
                 bytes,
                 boundary: Some(boundary),
+                is_user_input: boundary == SubmissionBoundary::Text,
                 on_first_byte_written: None,
             });
         }
@@ -745,7 +761,7 @@ impl PtyIoActorRunner {
                 match self.flush_pending_writes_once() {
                     Ok(FlushOutcome::CompletedBoundary(boundary)) => {
                         self.complete_submission_boundary(boundary);
-                        submission_finished = self.active_submission.is_none();
+                        submission_finished |= self.active_submission.is_none();
                     }
                     Ok(FlushOutcome::SubmissionAborted) => {
                         submission_finished = true;
@@ -757,7 +773,9 @@ impl PtyIoActorRunner {
                     }
                 }
             }
-            self.schedule_submission_enter();
+            if self.schedule_submission_enter() {
+                submission_finished = true;
+            }
             if self.active_submission.is_none()
                 && (self.pending_handoff.is_some()
                     || (submission_finished && self.has_queued_data_commands()))
@@ -907,7 +925,7 @@ impl PtyIoActorRunner {
                 on_first_byte_written,
             } => {
                 if self.state == ActorState::Running {
-                    self.enqueue_write(bytes, on_first_byte_written);
+                    self.enqueue_write(bytes, true, on_first_byte_written);
                 }
             }
             PtyIoDataCommand::SubmitUserInput {
@@ -1143,7 +1161,7 @@ impl PtyIoActorRunner {
             return;
         }
         for bytes in terminal_responses {
-            self.enqueue_write(bytes, None);
+            self.enqueue_write(bytes, false, None);
         }
     }
 
@@ -1193,14 +1211,18 @@ impl PtyIoActorRunner {
         }
     }
 
-    fn schedule_submission_enter(&mut self) {
+    /// Advance a delayed submission past its submit delay. Returns `true` when
+    /// `active_submission` transitioned from `Some` to `None` (either withheld
+    /// by the Enter guard or completed with empty `enter`) so the actor loop
+    /// immediately admits any queued commands instead of polling until deadline.
+    fn schedule_submission_enter(&mut self) -> bool {
         let Some(ActiveSubmission {
             enter,
             phase: SubmissionPhase::WaitingUntil(deadline),
             ..
         }) = self.active_submission.as_ref()
         else {
-            return;
+            return false;
         };
         if Instant::now() >= *deadline {
             let enter = enter.clone();
@@ -1233,7 +1255,7 @@ impl PtyIoActorRunner {
                         "pane occupant changed before prompt submission",
                     )),
                 });
-                return;
+                return true;
             }
             if enter.is_empty() {
                 let submission = self.active_submission.take().unwrap();
@@ -1242,11 +1264,13 @@ impl PtyIoActorRunner {
                     write_seq: submission.write_seq,
                     result: Ok(()),
                 });
+                return true;
             } else {
                 self.active_submission.as_mut().unwrap().phase = SubmissionPhase::WritingEnter;
                 self.enqueue_submission_write(enter, SubmissionBoundary::Enter);
             }
         }
+        false
     }
 
     fn poll_timeout_ms(&self) -> i32 {
@@ -1385,6 +1409,7 @@ impl PtyIoActorRunner {
                     if is_text_byte_zero {
                         if let Some(submission) = self.active_submission.as_mut() {
                             let seq = super::next_pty_write_seq();
+                            self.latest_write_seq.store(seq, AtomicOrdering::Release);
                             submission.text_written = true;
                             submission.write_seq = Some(seq);
                             if let Some(hook) = submission
@@ -1395,8 +1420,15 @@ impl PtyIoActorRunner {
                                 hook(seq);
                             }
                         }
-                    } else if is_byte_zero && front_boundary.is_none() {
+                    } else if is_byte_zero
+                        && front_boundary.is_none()
+                        && self
+                            .pending_writes
+                            .front()
+                            .is_some_and(|write| write.is_user_input)
+                    {
                         let seq = super::next_pty_write_seq();
+                        self.latest_write_seq.store(seq, AtomicOrdering::Release);
                         if let Some(hook) = self
                             .pending_writes
                             .front_mut()
@@ -1580,6 +1612,7 @@ mod tests {
             wake_read_fd: wake_pipe.read_fd,
             controls: Arc::new(Mutex::new(SharedPtyControls::default())),
             response_order: Arc::new(Mutex::new(())),
+            latest_write_seq: Arc::new(AtomicU64::new(0)),
             on_read: Box::new(|_| PtyReadResult::empty()),
             on_reader_exit: None,
             poll_observer: None,
@@ -1605,7 +1638,7 @@ mod tests {
     fn submission_boundary_does_not_wait_for_following_protocol_write() {
         let (mut runner, _peer) = actor_runner_for_unit_test();
         runner.enqueue_submission_write(Bytes::from_static(b"prompt"), SubmissionBoundary::Text);
-        runner.enqueue_write(Bytes::from_static(b"response"), None);
+        runner.enqueue_write(Bytes::from_static(b"response"), false, None);
 
         assert_eq!(
             runner.flush_pending_writes_once().unwrap(),
@@ -2143,6 +2176,7 @@ mod tests {
             controls: Arc::clone(&controls),
             response_order: Arc::new(Mutex::new(())),
             input_guard: Default::default(),
+            latest_write_seq: Arc::new(AtomicU64::new(0)),
         };
 
         handle.resize(20, 80, 8, 16, vec![Bytes::from_static(b"old")]);
@@ -2190,6 +2224,7 @@ mod tests {
         let wake_pipe = fd::create_wake_pipe().expect("wake pipe");
         let controls = Arc::new(Mutex::new(SharedPtyControls::default()));
         let response_order = Arc::new(Mutex::new(()));
+        let latest_write_seq = Arc::new(AtomicU64::new(0));
         let light = Arc::new(AtomicBool::new(false));
         let query_light = Arc::clone(&light);
         let runner = PtyIoActorRunner {
@@ -2205,6 +2240,7 @@ mod tests {
             wake_read_fd: wake_pipe.read_fd,
             controls: Arc::clone(&controls),
             response_order: Arc::clone(&response_order),
+            latest_write_seq: Arc::clone(&latest_write_seq),
             on_read: Box::new(move |_| PtyReadResult {
                 terminal_responses: vec![if query_light.load(Ordering::Acquire) {
                     Bytes::from_static(b"query-light")
@@ -2223,6 +2259,7 @@ mod tests {
             controls,
             response_order,
             input_guard: crate::platform::PtyInputGuard::new(&runner.file),
+            latest_write_seq,
         };
         let (changed_tx, changed_rx) = std_mpsc::channel();
         let (continue_tx, continue_rx) = std_mpsc::channel();
@@ -2294,6 +2331,7 @@ mod tests {
             controls: Arc::new(Mutex::new(SharedPtyControls::default())),
             response_order: Arc::new(Mutex::new(())),
             input_guard: Default::default(),
+            latest_write_seq: Arc::new(AtomicU64::new(0)),
         };
 
         let handoff = std::thread::spawn(move || handle.begin_handoff(Duration::from_secs(1)));
@@ -2346,6 +2384,7 @@ mod tests {
             wake_read_fd: fd::create_wake_pipe().expect("wake pipe").read_fd,
             controls: Arc::new(Mutex::new(SharedPtyControls::default())),
             response_order: Arc::new(Mutex::new(())),
+            latest_write_seq: Arc::new(AtomicU64::new(0)),
             on_read: Box::new(|_| PtyReadResult::empty()),
             on_reader_exit: None,
             poll_observer: None,
@@ -2892,6 +2931,79 @@ mod tests {
             .expect("expired submission timed out promptly");
         assert!(!ack.text_written);
         assert_eq!(ack.result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn withheld_delayed_enter_immediately_admits_next_queued_submission_before_deadline() {
+        // Repro for R4 P2 #6: Submission 1 writes text and waits for its submit
+        // delay. While waiting, submission 2 (with a 150ms deadline) is queued
+        // and its wake is consumed by the actor while submission 1 is still
+        // active. When submission 1's Enter guard refuses and clears
+        // `active_submission` in `schedule_submission_enter()`, the actor MUST
+        // set `submission_finished = true` and immediately admit submission 2
+        // instead of polling until submission 2's deadline expires.
+        let (handle, mut peer, _read_rx) = actor_with_socket_pair(false);
+        peer.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+
+        let (text1_written_tx, text1_written_rx) = std_mpsc::channel::<()>();
+        let ack1_rx = handle
+            .queue_user_input_submission_guarded(
+                Bytes::from_static(b"FIRST"),
+                Bytes::from_static(b"\r"),
+                Duration::from_millis(40),
+                None,
+                Some(crate::pty::actor::SubmissionGuard {
+                    before_text: None,
+                    on_first_byte_written: Some(Box::new(move |_| {
+                        let _ = text1_written_tx.send(());
+                    })),
+                    occupant_unchanged: Arc::new(|| false),
+                    watch: None,
+                }),
+            )
+            .expect("queue submission 1");
+
+        text1_written_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("submission 1 wrote text and entered WaitingUntil");
+        let mut buf = [0u8; 32];
+        let n = peer.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"FIRST");
+
+        // Queue submission 2 while submission 1 is still in WaitingUntil (so
+        // submission 2's wake is drained immediately while active_submission is Some).
+        let deadline2 = Instant::now() + Duration::from_millis(150);
+        let ack2_rx = handle
+            .queue_user_input_submission_guarded(
+                Bytes::from_static(b"SECOND"),
+                Bytes::new(),
+                Duration::ZERO,
+                Some(deadline2),
+                None,
+            )
+            .expect("queue submission 2");
+
+        let ack1 = ack1_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("submission 1 withheld");
+        assert!(ack1.text_written);
+        assert_eq!(
+            ack1.result.unwrap_err().kind(),
+            std::io::ErrorKind::Interrupted
+        );
+
+        let ack2 = ack2_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("submission 2 must complete promptly after submission 1 is withheld");
+        assert!(
+            ack2.text_written && ack2.result.is_ok(),
+            "submission 2 must NOT strand until its deadline expires: {ack2:?}"
+        );
+        let n2 = peer.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n2], b"SECOND");
 
         handle.shutdown();
     }
