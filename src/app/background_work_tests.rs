@@ -156,11 +156,7 @@ fn agent_list_reports_the_stored_background_work_without_counting_the_session() 
         reviews: 2,
         ci_checks: 1,
     };
-    app.state
-        .terminals
-        .get_mut(&terminal_id)
-        .expect("terminal")
-        .background_work = Some(stored);
+    app.handle_internal_event(refreshed(&terminal_id, &session.path, Some(stored)));
     assert_eq!(
         listed_agent(&mut app)["background_work"],
         json!({"subagents": 0, "reviews": 2, "ci_checks": 1})
@@ -241,4 +237,44 @@ fn a_count_of_a_session_the_agent_left_is_dropped() {
         listed_agent(&mut app)["background_work"],
         json!({"subagents": 1, "reviews": 0, "ci_checks": 0})
     );
+}
+
+#[test]
+fn a_count_is_unknown_as_soon_as_the_agent_runs_another_session() {
+    let old = session_with_a_running_subagent("bgwork-switch-old");
+    let new = Fixture::new("bgwork-switch-new");
+    let (mut app, terminal_id) = app_with_omp_agent(&old.path);
+    app.handle_internal_event(refreshed(&terminal_id, &old.path, Some(ONE_SUBAGENT)));
+    assert_eq!(
+        listed_agent(&mut app)["background_work"],
+        json!({"subagents": 1, "reviews": 0, "ci_checks": 0})
+    );
+
+    // No probe runs (the worker may still be counting the old session): the
+    // old count is not reported for the new session.
+    switch_session(&mut app, &terminal_id, &new.path);
+    assert!(listed_agent(&mut app).get("background_work").is_none());
+}
+
+#[test]
+fn a_session_switch_is_announced_while_the_worker_still_counts() {
+    let old = session_with_a_running_subagent("bgwork-inflight-old");
+    let new = Fixture::new("bgwork-inflight-new");
+    let (mut app, terminal_id) = app_with_omp_agent(&old.path);
+    let _ = listed_agent(&mut app);
+    let now = Instant::now();
+    app.sync_background_work(now);
+    app.handle_internal_event(refreshed(&terminal_id, &old.path, Some(ONE_SUBAGENT)));
+    // The next probe hands the old session to the worker again; its answer
+    // never arrives here.
+    app.sync_background_work(now + Duration::from_secs(10));
+    assert_eq!(background_work_events(&app).len(), 1);
+
+    switch_session(&mut app, &terminal_id, &new.path);
+    app.sync_background_work(now + Duration::from_secs(11));
+
+    let events = background_work_events(&app);
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[1]["background_work"], Value::Null);
+    assert!(listed_agent(&mut app).get("background_work").is_none());
 }

@@ -1595,10 +1595,37 @@ impl App {
             topic_sessions: None,
             topics_enabled,
             topics_switch_pending: terminal.topics_switch_pending.is_some(),
-            background_work: terminal
-                .background_work
-                .filter(|_| super::background_work::background_work_agent(terminal).is_some()),
+            background_work: self.projected_background_work(
+                ws_idx,
+                pane_id,
+                &pane_state.attached_terminal_id,
+                terminal,
+            ),
         })
+    }
+
+    /// The terminal's stored background work, only while it was counted from
+    /// the session the terminal runs now; unknown (`None`) otherwise.
+    fn projected_background_work(
+        &self,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+        terminal_id: &crate::terminal::TerminalId,
+        terminal: &crate::terminal::TerminalState,
+    ) -> Option<crate::api::schema::AgentBackgroundWork> {
+        if !self.background_work.has_count(terminal_id) {
+            return None;
+        }
+        let agent = super::background_work::background_work_agent(terminal)?;
+        let current = self
+            .transcript_kind(
+                ws_idx,
+                pane_id,
+                terminal,
+                Some(crate::detect::agent_label(agent)),
+            )
+            .ok()?;
+        self.background_work.count_for(terminal_id, &current)
     }
 
     /// Whether this terminal's agent is an omp agent (by its live or saved identity).

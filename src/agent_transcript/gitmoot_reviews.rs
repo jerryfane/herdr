@@ -514,9 +514,14 @@ impl RunSlot {
 
     /// When the run was last used, for eviction; `None` keeps it. A run that
     /// is being asked about, or has never been asked, stays: the workers
-    /// reach it soon, then it ages like the rest.
-    fn evictable(&self) -> Option<Instant> {
-        (!self.fetching && self.attempted.is_some()).then_some(self.used)
+    /// reach it soon, then it ages like the rest. So does an unfinished run
+    /// a page or background count still wants: a count tallies every running
+    /// review it keeps, so the cache bound applies only to runs nobody
+    /// follows (or that finished).
+    fn evictable(&self, now: Instant) -> Option<Instant> {
+        let followed =
+            !self.answer.finished() && now.saturating_duration_since(self.wanted) < WANTED_FOR;
+        (!self.fetching && self.attempted.is_some() && !followed).then_some(self.used)
     }
 
     /// Ends an ask at `now`; `None` (gitmoot failed) keeps the previous
@@ -729,13 +734,15 @@ impl Gitmoot {
                 asked += 1;
                 continue;
             }
-            slot.shown = Some(now);
             if full {
                 if snapshot {
                     note_review(&mut beyond, &slot.answer, slot.stale(now));
                 }
                 continue;
             }
+            // Only a card the page actually shows takes the visible runs'
+            // priority; one counted past the cap is merely wanted.
+            slot.shown = Some(now);
             kept += 1;
             if snapshot {
                 listed.push(Listed {
@@ -745,7 +752,7 @@ impl Gitmoot {
                 });
             }
         }
-        evict(&mut runs.slots, CACHED_RUNS, "", RunSlot::evictable);
+        evict(&mut runs.slots, CACHED_RUNS, "", |slot| slot.evictable(now));
         (listed, beyond)
     }
 
@@ -762,7 +769,7 @@ impl Gitmoot {
             slot.used = now;
             slot.wanted = now;
             slot.shown = Some(now);
-            evict(&mut runs.slots, CACHED_RUNS, id, RunSlot::evictable);
+            evict(&mut runs.slots, CACHED_RUNS, id, |slot| slot.evictable(now));
         }
         self.refresh();
         lock(&self.runs)
@@ -873,8 +880,9 @@ impl Gitmoot {
             }
         }
         // Runs kept over the bound while they waited for their first ask
-        // can go now.
-        evict(&mut runs.slots, CACHED_RUNS, "", RunSlot::evictable);
+        // can go now, unless they still run and are followed.
+        let now = Instant::now();
+        evict(&mut runs.slots, CACHED_RUNS, "", |slot| slot.evictable(now));
     }
 
     fn export_path(&self, id: &str) -> PathBuf {
@@ -2487,6 +2495,26 @@ mod tests {
     }
 
     #[test]
+    fn reviews_counted_past_the_cap_are_wanted_but_not_shown() {
+        let (runner, _) = fake(&[], "");
+        let gitmoot = gitmoot(runner, "count-only");
+        let candidates: Vec<Request> = (0..=MAX_REVIEWS)
+            .map(|n| request_for(&format!("run-{n:03}")))
+            .collect();
+        let now = Instant::now();
+        gitmoot.list(&candidates, |_, _| Pick::Show, true);
+        let runs = lock(&gitmoot.runs);
+        let first = runs.slots.get("run-000").expect("listed");
+        assert!(first.visible(now), "a shown card is visible");
+        let beyond = runs
+            .slots
+            .get(&format!("run-{MAX_REVIEWS:03}"))
+            .expect("counted");
+        assert!(beyond.due(now), "a counted review is still asked about");
+        assert!(!beyond.visible(now), "but it takes no visible priority");
+    }
+
+    #[test]
     fn the_cache_returns_to_its_bound_once_first_asks_settle() {
         let (runner, _) = fake(&[], "");
         let gitmoot = gitmoot(runner, "bound");
@@ -2498,8 +2526,48 @@ mod tests {
             gitmoot.list(page, |_, _| Pick::Show, false);
         }
         assert_eq!(lock(&gitmoot.runs).slots.len(), CACHED_RUNS + 44);
+        // Asked, but unfinished and still followed: a count tallies them.
         gitmoot.drain(false);
+        assert_eq!(lock(&gitmoot.runs).slots.len(), CACHED_RUNS + 44);
+        // Once nobody follows them, the bound holds again.
+        {
+            let long_ago = Instant::now()
+                .checked_sub(WANTED_FOR)
+                .expect("clock past WANTED_FOR");
+            for slot in lock(&gitmoot.runs).slots.values_mut() {
+                slot.wanted = long_ago;
+            }
+        }
+        gitmoot.list(&[], |_, _| Pick::Show, false);
         assert_eq!(lock(&gitmoot.runs).slots.len(), CACHED_RUNS);
+    }
+
+    #[test]
+    fn every_running_review_counts_past_the_cache_bound() {
+        let (runner, _) = fake(&[], "");
+        let gitmoot = gitmoot(runner, "count-past-bound");
+        let now = Instant::now();
+        let running = info("running", json!({}));
+        let candidates: Vec<Request> = (0..=CACHED_RUNS)
+            .map(|n| request_for(&format!("run-{n:03}")))
+            .collect();
+        {
+            let mut runs = lock(&gitmoot.runs);
+            for request in &candidates {
+                let mut slot = RunSlot::new(now);
+                slot.settle(Some(Answer::Run(running.clone())), now);
+                runs.slots.insert(request.run_id.clone(), slot);
+            }
+        }
+        let count = || {
+            let (listed, mut tally) = gitmoot.list(&candidates, |_, _| Pick::Show, true);
+            for listed in &listed {
+                note_review(&mut tally, &listed.answer, listed.stale);
+            }
+            tally.running
+        };
+        count();
+        assert_eq!(count(), CACHED_RUNS as u32 + 1);
     }
 
     #[test]
