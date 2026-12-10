@@ -181,6 +181,7 @@ pub struct GuestGrantInfo {
     pub folder_deleted: Option<bool>,
 }
 
+#[cfg(unix)]
 impl GuestGrantInfo {
     /// Whether this grant dynamically tracks an owner folder.
     pub fn is_folder(&self) -> bool {
@@ -193,7 +194,6 @@ impl GuestGrantInfo {
     }
 
     /// Construct a dynamic folder grant.
-    #[cfg(unix)]
     pub fn folder(folder_id: String, folder_name: String) -> Self {
         Self {
             terminal_id: String::new(),
@@ -210,7 +210,6 @@ impl GuestGrantInfo {
     /// Whether two grants cover the exact same scope (same folder id, or same
     /// single-agent terminal id). Used when re-inviting replaces an earlier
     /// share without touching unrelated shares.
-    #[cfg(unix)]
     pub(crate) fn same_scope(&self, other: &Self) -> bool {
         match (&self.folder_id, &other.folder_id) {
             (Some(a), Some(b)) => a == b,
@@ -218,10 +217,7 @@ impl GuestGrantInfo {
             _ => false,
         }
     }
-}
 
-#[cfg(unix)]
-impl GuestGrantInfo {
     pub fn kind(&self) -> &str {
         self.agent_kind
             .as_deref()
