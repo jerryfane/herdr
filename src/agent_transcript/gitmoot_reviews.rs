@@ -1178,24 +1178,24 @@ fn evict<T>(
     if evictable <= bound {
         return Vec::new();
     }
-    let mut oldest: Vec<(Instant, String)> = map
+    let mut oldest: Vec<(Instant, &String)> = map
         .iter()
         .filter(|(id, _)| id.as_str() != keep)
-        .filter_map(|(id, slot)| used(slot).map(|at| (at, id.clone())))
+        .filter_map(|(id, slot)| used(slot).map(|at| (at, id)))
         .collect();
     let excess = (evictable - bound).min(oldest.len());
     if excess == 0 {
         return Vec::new();
     }
     oldest.select_nth_unstable(excess - 1);
-    oldest.truncate(excess);
-    oldest
-        .into_iter()
-        .map(|(_, id)| {
-            map.remove(&id);
-            id
-        })
-        .collect()
+    let dropped: Vec<String> = oldest[..excess]
+        .iter()
+        .map(|(_, id)| (*id).clone())
+        .collect();
+    for id in &dropped {
+        map.remove(id);
+    }
+    dropped
 }
 
 /// One line of `gitmoot run transcript --export jsonl`.
