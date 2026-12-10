@@ -157,6 +157,37 @@ pub(super) fn probe_target(
     }
 }
 
+/// Fetch the live owner `agent_groups` document from the app loop.
+/// Returns `None` if the app fails to answer (callers fail closed).
+pub(super) fn load_agent_groups(
+    api_tx: &ApiRequestSender,
+) -> Option<crate::api::schema::AgentGroups> {
+    let response = dispatch_to_app_with_timeout(
+        Request {
+            id: "guest:groups".into(),
+            method: Method::AgentGroupsGet(crate::api::schema::EmptyParams::default()),
+        },
+        api_tx,
+        Some(PROBE_TIMEOUT),
+    );
+    match serde_json::from_str::<SuccessResponse>(&response) {
+        Ok(SuccessResponse {
+            result:
+                ResponseResult::AgentGroups {
+                    revision,
+                    folders,
+                    stars,
+                },
+            ..
+        }) => Some(crate::api::schema::AgentGroups {
+            revision,
+            folders,
+            stars,
+        }),
+        _ => None,
+    }
+}
+
 /// A key a relay viewer may send to a menu, in the form the app parses;
 /// `None` for anything else. Named keys match any case; characters match
 /// exactly, so `Y` (shift) and every modifier combination are refused.

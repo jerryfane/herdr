@@ -102,41 +102,83 @@ pub(super) fn handle_local(request: &Request, api_tx: &ApiRequestSender) -> Stri
     let id = request.id.clone();
     let result = match &request.method {
         Method::GuestInviteCreate(params) => {
-            match super::remote_gate::probe_target(api_tx, None, Some(&params.target)) {
-                Err(response) => return response,
-                Ok(super::remote_gate::Probe { agent: None, .. }) => Err((
-                    "agent_not_found",
-                    format!("{} is not an agent pane", params.target),
+            let target = params
+                .target
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            let folder_id = params
+                .folder_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            match (target, folder_id) {
+                (Some(_), Some(_)) => Err((
+                    "invalid_params",
+                    "pass either target or folder_id, not both".into(),
                 )),
-                Ok(super::remote_gate::Probe {
-                    agent: Some(agent),
-                    running,
-                    ..
-                }) => crate::guest::create_invite(
-                    &agent,
-                    running,
-                    &params.name,
-                    &params.owner_name,
-                    &params.machine_label,
-                    params.machine_label_rev.unwrap_or(0),
-                    params.ttl_secs,
-                    params.share_gram,
-                    &crate::guest::InviteRelay::configured(),
-                )
-                .map(
-                    |(invite, url, web_url)| ResponseResult::GuestInviteCreated {
-                        invite,
-                        url,
-                        web_url,
-                    },
-                ),
+                (None, None) => Err(("invalid_params", "pass target or folder_id".into())),
+                (Some(target), None) => {
+                    match super::remote_gate::probe_target(api_tx, None, Some(target)) {
+                        Err(response) => return response,
+                        Ok(super::remote_gate::Probe { agent: None, .. }) => {
+                            Err(("agent_not_found", format!("{target} is not an agent pane")))
+                        }
+                        Ok(super::remote_gate::Probe {
+                            agent: Some(agent),
+                            running,
+                            ..
+                        }) => crate::guest::create_invite(
+                            &agent,
+                            running,
+                            &params.name,
+                            &params.owner_name,
+                            &params.machine_label,
+                            params.machine_label_rev.unwrap_or(0),
+                            params.ttl_secs,
+                            params.share_gram,
+                            &crate::guest::InviteRelay::configured(),
+                        )
+                        .map(|(invite, url, web_url)| {
+                            ResponseResult::GuestInviteCreated {
+                                invite,
+                                url,
+                                web_url,
+                            }
+                        }),
+                    }
+                }
+                (None, Some(folder_id)) => match super::remote_gate::load_agent_groups(api_tx) {
+                    None => Err(("guest_store_failed", "agent groups unavailable".into())),
+                    Some(groups) => crate::guest::create_folder_invite(
+                        &groups,
+                        folder_id,
+                        &params.name,
+                        &params.owner_name,
+                        &params.machine_label,
+                        params.machine_label_rev.unwrap_or(0),
+                        params.ttl_secs,
+                        params.share_gram,
+                        &crate::guest::InviteRelay::configured(),
+                    )
+                    .map(|(invite, url, web_url)| {
+                        ResponseResult::GuestInviteCreated {
+                            invite,
+                            url,
+                            web_url,
+                        }
+                    }),
+                },
             }
         }
         Method::GuestList(_) => {
-            crate::guest::list().map(|(guests, invites, link)| ResponseResult::GuestList {
-                guests,
-                invites,
-                link,
+            let groups = super::remote_gate::load_agent_groups(api_tx);
+            crate::guest::list_with_groups(groups.as_ref()).map(|(guests, invites, link)| {
+                ResponseResult::GuestList {
+                    guests,
+                    invites,
+                    link,
+                }
             })
         }
         Method::GuestRevoke(params) => {
@@ -158,13 +200,19 @@ pub(super) fn handle_local(request: &Request, api_tx: &ApiRequestSender) -> Stri
                 Err(err) => Err(err),
             }
         }
-        Method::GuestUpdate(params) => update_guest(params),
+        Method::GuestUpdate(params) => update_guest(params, api_tx),
         Method::GuestRemoveDevice(params) => {
+            let groups = super::remote_gate::load_agent_groups(api_tx);
             match crate::guest::remove_device(&params.guest_id, &params.fingerprint) {
-                Ok(Some((guest, closed_streams))) => Ok(ResponseResult::GuestDeviceRemoved {
-                    guest,
-                    closed_streams,
-                }),
+                Ok(Some((mut guest, closed_streams))) => {
+                    if let Some(groups) = groups.as_ref() {
+                        crate::guest::enrich_folder_grant(&mut guest.grant, groups);
+                    }
+                    Ok(ResponseResult::GuestDeviceRemoved {
+                        guest,
+                        closed_streams,
+                    })
+                }
                 Ok(None) => Err((
                     "guest_not_found",
                     "no active guest with that id".to_string(),
@@ -189,11 +237,13 @@ pub(super) fn handle_local(request: &Request, api_tx: &ApiRequestSender) -> Stri
 #[cfg(unix)]
 fn update_guest(
     params: &crate::api::schema::GuestUpdateParams,
+    api_tx: &ApiRequestSender,
 ) -> Result<crate::api::schema::ResponseResult, crate::guest::OwnerError> {
     use crate::api::schema::ResponseResult;
     use crate::guest::store::RelabelScope;
     use crate::guest::Relabeled;
 
+    let groups = super::remote_gate::load_agent_groups(api_tx);
     let invalid = |message: &str| Err(("invalid_params", message.to_string()));
     match (params.share_gram, &params.machine_label) {
         (Some(_), Some(_)) => invalid("give share_gram or machine_label, not both"),
@@ -206,7 +256,12 @@ fn update_guest(
                 return invalid("share_gram needs guest_id and no invite_id");
             };
             match crate::guest::update(guest_id, share_gram)? {
-                Some(guest) => Ok(ResponseResult::GuestUpdated { guest }),
+                Some(mut guest) => {
+                    if let Some(groups) = groups.as_ref() {
+                        crate::guest::enrich_folder_grant(&mut guest.grant, groups);
+                    }
+                    Ok(ResponseResult::GuestUpdated { guest })
+                }
                 None => Err((
                     "guest_not_found",
                     "no active guest with that id".to_string(),
@@ -222,8 +277,24 @@ fn update_guest(
             };
             Ok(
                 match crate::guest::relabel(scope, label, params.machine_label_rev)? {
-                    Relabeled::Guest(guest) => ResponseResult::GuestUpdated { guest: *guest },
-                    Relabeled::Shares { guests, invites } => {
+                    Relabeled::Guest(mut guest) => {
+                        if let Some(groups) = groups.as_ref() {
+                            crate::guest::enrich_folder_grant(&mut guest.grant, groups);
+                        }
+                        ResponseResult::GuestUpdated { guest: *guest }
+                    }
+                    Relabeled::Shares {
+                        mut guests,
+                        mut invites,
+                    } => {
+                        if let Some(groups) = groups.as_ref() {
+                            for guest in &mut guests {
+                                crate::guest::enrich_folder_grant(&mut guest.grant, groups);
+                            }
+                            for invite in &mut invites {
+                                crate::guest::enrich_folder_grant(&mut invite.grant, groups);
+                            }
+                        }
                         ResponseResult::GuestRelabeled { guests, invites }
                     }
                 },
@@ -357,5 +428,42 @@ mod tests {
         assert!(forwarded["params"].get("machine").is_none(), "{forwarded}");
         assert!(api_rx.try_recv().is_err(), "nothing reached the local app");
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn wire_folder_invite_and_capability_contract() {
+        // Advertises `guest_folder_share: true` on Unix default sessions.
+        let caps = serde_json::to_value(crate::api::default_capabilities().unwrap()).unwrap();
+        assert_eq!(
+            caps["guest_folder_share"],
+            serde_json::json!(true),
+            "default capabilities must advertise guest_folder_share"
+        );
+
+        // `guest.invite.create` accepts `folder_id` without `target`.
+        let req: Request = serde_json::from_value(serde_json::json!({
+            "id": "folder-inv",
+            "method": "guest.invite.create",
+            "params": {
+                "folder_id": "f1",
+                "name": "alice",
+                "owner_name": "Jerry",
+                "machine_label": "Mac"
+            }
+        }))
+        .expect("guest.invite.create with folder_id must deserialize");
+        let serialized = serde_json::to_value(&req).unwrap();
+        assert_eq!(serialized["params"]["folder_id"], "f1");
+        assert!(serialized["params"].get("target").is_none());
+
+        // `GuestGrantInfo` decodes a folder grant without single-agent session fields.
+        let grant: crate::api::schema::GuestGrantInfo = serde_json::from_value(serde_json::json!({
+            "folder_id": "f1",
+            "folder_name": "Reviews"
+        }))
+        .expect("folder GuestGrantInfo must deserialize");
+        let grant_json = serde_json::to_value(&grant).unwrap();
+        assert_eq!(grant_json["folder_id"], "f1");
+        assert_eq!(grant_json["folder_name"], "Reviews");
     }
 }

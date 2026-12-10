@@ -27,19 +27,20 @@ use super::{
     write_text_line_allow_disconnect, ApiRequestSender, ConnectionPrincipal, EventHub,
 };
 use crate::api::schema::{
-    AgentInfo, AgentTranscriptParams, ErrorResponse, GramGetFileChunkParams, GramGetFileParams,
-    GramPostParams, GramRelayCall, GramRelayParams, GramRelayPostParams, GramUploadChunkParams,
-    GramUploadDiscardParams, GuestAuditEvent, GuestAuditFile, GuestGrantInfo, Method,
-    PaneHistoryParams, PanePtyLeaseReleaseParams, PaneReadParams, PaneSetPtySizeParams, ReadIntent,
-    ReadSource, Request, ResponseResult, SuccessResponse, TranscriptEntry,
+    AgentGroupFolder, AgentGroups, AgentInfo, AgentListParams, AgentTranscriptParams,
+    ErrorResponse, GramGetFileChunkParams, GramGetFileParams, GramPostParams, GramRelayCall,
+    GramRelayParams, GramRelayPostParams, GramUploadChunkParams, GramUploadDiscardParams,
+    GuestAuditEvent, GuestAuditFile, GuestGrantInfo, Method, PaneHistoryParams,
+    PanePtyLeaseReleaseParams, PaneReadParams, PaneSetPtySizeParams, ReadIntent, ReadSource,
+    Request, ResponseResult, SuccessResponse, TranscriptEntry,
 };
 use crate::api::transport::ApiStream;
 use crate::guest::GuestPrincipal;
 use crate::persist::gram::GramItem;
 
 use super::remote_gate::{
-    audit_due, clamp_resize, menu_batch, next_request, probe_target, send_menu_keys, Probe,
-    PROBE_TIMEOUT, WATCH_INTERVAL,
+    audit_due, clamp_resize, load_agent_groups, menu_batch, next_request, probe_target,
+    send_menu_keys, Probe, PROBE_TIMEOUT, WATCH_INTERVAL,
 };
 
 /// Prompt text cap, before the label is prefixed.
@@ -190,7 +191,7 @@ fn renamed_since_admitted(guest: &GuestPrincipal, agent: &AgentInfo) -> bool {
 /// Follow the granted agent onto a new harness session, auditing `resumed`
 /// once when the stored grant changes.
 fn note_resumed_session(guest: &GuestPrincipal, session: &crate::api::schema::AgentSessionInfo) {
-    if *session == guest.grant.agent_session {
+    if guest.grant.agent_session.as_ref() == Some(session) {
         return;
     }
     match crate::guest::store::update_grant_session(&guest.dir, &guest.guest_id, session) {
@@ -198,6 +199,213 @@ fn note_resumed_session(guest: &GuestPrincipal, session: &crate::api::schema::Ag
         Ok(false) => {}
         Err(err) => tracing::warn!(err = %err, "guest grant session update failed"),
     }
+}
+
+/// Whether `agent` is an eligible live local member of `folder`: local (never
+/// federated), non-archived, not mid-transfer, named, and its current live name
+/// is listed in `folder.members`.
+fn folder_agent_eligible(folder: &AgentGroupFolder, agent: &AgentInfo) -> bool {
+    agent.machine_id.is_none()
+        && agent.archived.is_none()
+        && agent.session_transfer.is_none()
+        && agent
+            .name
+            .as_deref()
+            .is_some_and(|name| folder.members.iter().any(|member| member == name))
+}
+
+/// Outcome of resolving a requested target against either a single-agent grant
+/// or a dynamic folder grant.
+enum TargetState {
+    /// Allowed and running in its pane.
+    Live(Box<AgentInfo>),
+    /// Allowed (in the folder or is the granted terminal) but not currently
+    /// running foreground.
+    Paused {
+        terminal_id: String,
+        pane_id: String,
+        agent_name: Option<String>,
+        agent_kind: Option<String>,
+        avatar: Option<crate::api::schema::AgentAvatar>,
+    },
+    /// The target is outside the grant (or the folder was deleted) -> `guest_forbidden`.
+    Forbidden,
+    /// Single-agent grant's terminal is gone -> `guest_paused`.
+    Gone,
+}
+
+impl TargetState {
+    fn view(&self) -> Option<serde_json::Value> {
+        match self {
+            Self::Live(agent) => Some(guest_view(agent, true)),
+            Self::Paused {
+                terminal_id,
+                pane_id,
+                agent_name,
+                agent_kind,
+                avatar,
+            } => Some(paused_agent_fields_view(
+                terminal_id,
+                pane_id,
+                agent_name.as_deref(),
+                agent_kind.as_deref(),
+                avatar.as_ref(),
+            )),
+            Self::Forbidden | Self::Gone => None,
+        }
+    }
+
+    fn terminal_id(&self) -> Option<&str> {
+        match self {
+            Self::Live(agent) => Some(&agent.terminal_id),
+            Self::Paused { terminal_id, .. } => Some(terminal_id),
+            Self::Forbidden | Self::Gone => None,
+        }
+    }
+}
+
+/// Resolve `target` (agent name, pane id, or terminal id) strictly against
+/// `guest`'s live grant. For folder grants, reloads live `agent_groups` on
+/// every call and fails closed if the folder is missing, the target is not a
+/// local non-archived named agent, or its current name is not in `folder.members`.
+fn resolve_target(guest: &GuestPrincipal, target: &str, api_tx: &ApiRequestSender) -> TargetState {
+    if let Some(folder_id) = guest.grant.folder_id() {
+        if target.is_empty() || target.contains('/') {
+            return TargetState::Forbidden;
+        }
+        let Some(groups) = load_agent_groups(api_tx) else {
+            return TargetState::Forbidden;
+        };
+        let Some(folder) = groups.folders.iter().find(|folder| folder.id == folder_id) else {
+            return TargetState::Forbidden;
+        };
+        let probe = probe_target(api_tx, None, Some(target))
+            .or_else(|_| probe_target(api_tx, Some(target), None));
+        let Ok(probe) = probe else {
+            return TargetState::Forbidden;
+        };
+        let Some(agent) = probe.agent else {
+            return TargetState::Forbidden;
+        };
+        if !folder_agent_eligible(folder, &agent) {
+            return TargetState::Forbidden;
+        }
+        if probe.running {
+            TargetState::Live(Box::new(agent))
+        } else {
+            TargetState::Paused {
+                terminal_id: agent.terminal_id,
+                pane_id: probe.pane_id,
+                agent_name: agent.name,
+                agent_kind: agent.agent,
+                avatar: probe.avatar,
+            }
+        }
+    } else {
+        let state = grant_state(guest, api_tx);
+        if !names_grant(target, guest, state.pane_id()) {
+            return TargetState::Forbidden;
+        }
+        match state {
+            GrantState::Live(agent) => TargetState::Live(agent),
+            GrantState::Paused { pane_id, avatar } => TargetState::Paused {
+                terminal_id: guest.grant.terminal_id.clone(),
+                pane_id,
+                agent_name: guest.grant.agent_name.clone(),
+                agent_kind: Some(guest.grant.kind().to_string()),
+                avatar,
+            },
+            GrantState::Gone => TargetState::Gone,
+        }
+    }
+}
+
+/// Re-check a streamed terminal against live folder membership on every watch
+/// tick. Fails closed (`Forbidden`) if the folder was deleted or the agent is
+/// no longer an eligible member of `folder_id`.
+fn folder_terminal_state(
+    folder_id: &str,
+    terminal_id: &str,
+    api_tx: &ApiRequestSender,
+) -> TargetState {
+    let Some(groups) = load_agent_groups(api_tx) else {
+        return TargetState::Forbidden;
+    };
+    let Some(folder) = groups.folders.iter().find(|folder| folder.id == folder_id) else {
+        return TargetState::Forbidden;
+    };
+    let Ok(probe) = probe_target(api_tx, Some(terminal_id), None) else {
+        return TargetState::Gone;
+    };
+    let Some(agent) = probe.agent else {
+        return TargetState::Paused {
+            terminal_id: terminal_id.to_string(),
+            pane_id: probe.pane_id,
+            agent_name: None,
+            agent_kind: None,
+            avatar: probe.avatar,
+        };
+    };
+    if !folder_agent_eligible(folder, &agent) {
+        return TargetState::Forbidden;
+    }
+    if probe.running {
+        TargetState::Live(Box::new(agent))
+    } else {
+        TargetState::Paused {
+            terminal_id: agent.terminal_id,
+            pane_id: probe.pane_id,
+            agent_name: agent.name,
+            agent_kind: agent.agent,
+            avatar: probe.avatar,
+        }
+    }
+}
+
+/// Live local non-archived agents currently in `folder_id`, each paired with
+/// its live foreground `running` probe. Returns `None` if `agent_groups` is
+/// unavailable or `folder_id` was deleted.
+fn folder_live_agents(
+    folder_id: &str,
+    api_tx: &ApiRequestSender,
+) -> Option<(AgentGroupFolder, Vec<(AgentInfo, bool)>)> {
+    let groups = load_agent_groups(api_tx)?;
+    let folder = groups
+        .folders
+        .into_iter()
+        .find(|folder| folder.id == folder_id)?;
+    let response = dispatch_to_app_with_timeout(
+        Request {
+            id: "guest:folder_list".into(),
+            method: Method::AgentList(AgentListParams { local_only: true }),
+        },
+        api_tx,
+        Some(PROBE_TIMEOUT),
+    );
+    let Ok(SuccessResponse {
+        result: ResponseResult::AgentList { agents, .. },
+        ..
+    }) = serde_json::from_str::<SuccessResponse>(&response)
+    else {
+        return Some((folder, Vec::new()));
+    };
+    let mut visible = Vec::new();
+    for agent in agents {
+        if !folder_agent_eligible(&folder, &agent) {
+            continue;
+        }
+        let Ok(probe) = probe_target(api_tx, Some(&agent.terminal_id), None) else {
+            continue;
+        };
+        let Some(probed) = probe.agent else {
+            continue;
+        };
+        if !folder_agent_eligible(&folder, &probed) {
+            continue;
+        }
+        visible.push((probed, probe.running));
+    }
+    Some((folder, visible))
 }
 
 /// A target names the grant only by its terminal id, agent name, or the
@@ -244,18 +452,18 @@ fn guest_view(agent: &AgentInfo, running: bool) -> serde_json::Value {
     .unwrap_or_default()
 }
 
-/// The granted agent while paused, described from the grant alone plus the
-/// picture stored for the granted terminal.
-fn paused_view(
-    guest: &GuestPrincipal,
+fn paused_agent_fields_view(
+    terminal_id: &str,
     pane_id: &str,
+    name: Option<&str>,
+    agent_kind: Option<&str>,
     avatar: Option<&crate::api::schema::AgentAvatar>,
 ) -> serde_json::Value {
     serde_json::to_value(GuestAgentView {
-        terminal_id: &guest.grant.terminal_id,
+        terminal_id,
         pane_id,
-        name: guest.grant.agent_name.as_deref(),
-        agent: Some(guest.grant.kind()),
+        name,
+        agent: agent_kind,
         display_agent: None,
         agent_status: crate::api::schema::AgentStatus::Unknown,
         guest_running: false,
@@ -263,6 +471,22 @@ fn paused_view(
         avatar,
     })
     .unwrap_or_default()
+}
+
+/// The granted agent while paused, described from the grant alone plus the
+/// picture stored for the granted terminal.
+fn paused_view(
+    guest: &GuestPrincipal,
+    pane_id: &str,
+    avatar: Option<&crate::api::schema::AgentAvatar>,
+) -> serde_json::Value {
+    paused_agent_fields_view(
+        &guest.grant.terminal_id,
+        pane_id,
+        guest.grant.agent_name.as_deref(),
+        Some(guest.grant.kind()),
+        avatar,
+    )
 }
 
 /// The guest view of the granted agent while its terminal exists.
@@ -779,54 +1003,97 @@ fn serve_request(
             write_text_line_allow_disconnect(stream, &guest_reply(&id, &response, project_pong))
         }
         Method::AgentList(_) => {
-            let state = grant_state(guest, api_tx);
-            let agents: Vec<_> = state_view(guest, &state).into_iter().collect();
-            let result = serde_json::json!({"type": "agent_list", "agents": agents});
-            write_text_line_allow_disconnect(stream, &success_value(&id, result))
-        }
-        Method::AgentGet(target) => {
-            let state = grant_state(guest, api_tx);
-            if !names_grant(&target.target, guest, state.pane_id()) {
-                return forbidden(stream);
+            if let Some(folder_id) = guest.grant.folder_id() {
+                let (agents, folder_meta) = match folder_live_agents(folder_id, api_tx) {
+                    Some((folder, entries)) => {
+                        let agents: Vec<_> = entries
+                            .into_iter()
+                            .map(|(agent, running)| {
+                                if running {
+                                    guest_view(&agent, true)
+                                } else {
+                                    paused_agent_fields_view(
+                                        &agent.terminal_id,
+                                        &agent.pane_id,
+                                        agent.name.as_deref(),
+                                        agent.agent.as_deref(),
+                                        agent.avatar.as_ref(),
+                                    )
+                                }
+                            })
+                            .collect();
+                        let meta = serde_json::json!({
+                            "id": folder.id,
+                            "name": folder.name,
+                            "deleted": false,
+                        });
+                        (agents, meta)
+                    }
+                    None => {
+                        let fallback_name = guest.grant.folder_name.as_deref().unwrap_or(folder_id);
+                        let meta = serde_json::json!({
+                            "id": folder_id,
+                            "name": fallback_name,
+                            "deleted": true,
+                        });
+                        (Vec::new(), meta)
+                    }
+                };
+                let result = serde_json::json!({
+                    "type": "agent_list",
+                    "agents": agents,
+                    "folder": folder_meta,
+                });
+                write_text_line_allow_disconnect(stream, &success_value(&id, result))
+            } else {
+                let state = grant_state(guest, api_tx);
+                let agents: Vec<_> = state_view(guest, &state).into_iter().collect();
+                let result = serde_json::json!({"type": "agent_list", "agents": agents});
+                write_text_line_allow_disconnect(stream, &success_value(&id, result))
             }
-            let Some(agent) = state_view(guest, &state) else {
-                return paused(stream);
-            };
-            let result = serde_json::json!({"type": "agent_info", "agent": agent});
-            write_text_line_allow_disconnect(stream, &success_value(&id, result))
         }
-        Method::AgentAvatarGet(params) => {
-            let state = grant_state(guest, api_tx);
-            if !names_grant(&params.target, guest, state.pane_id()) {
-                return forbidden(stream);
+        Method::AgentGet(target) => match resolve_target(guest, &target.target, api_tx) {
+            TargetState::Forbidden => forbidden(stream),
+            TargetState::Gone => paused(stream),
+            state => {
+                let Some(agent) = state.view() else {
+                    return paused(stream);
+                };
+                let result = serde_json::json!({"type": "agent_info", "agent": agent});
+                write_text_line_allow_disconnect(stream, &success_value(&id, result))
             }
-            if state.pane_id().is_none() {
-                return paused(stream);
+        },
+        Method::AgentAvatarGet(params) => match resolve_target(guest, &params.target, api_tx) {
+            TargetState::Forbidden => forbidden(stream),
+            TargetState::Gone => paused(stream),
+            state => {
+                let Some(terminal_id) = state.terminal_id() else {
+                    return paused(stream);
+                };
+                // Only the resolved terminal's current image: the app refuses any
+                // hash that terminal does not carry.
+                let request = Request {
+                    id: id.clone(),
+                    method: Method::AgentAvatarGet(crate::api::schema::AgentAvatarGetParams {
+                        target: terminal_id.to_string(),
+                        sha256: params.sha256,
+                    }),
+                };
+                let response = dispatch_to_app_with_timeout(request, api_tx, None);
+                write_text_line_allow_disconnect(
+                    stream,
+                    &guest_reply(&id, &response, project_avatar_image),
+                )
             }
-            // Only the granted terminal's current image: the app refuses any
-            // hash that terminal does not carry.
-            let request = Request {
-                id: id.clone(),
-                method: Method::AgentAvatarGet(crate::api::schema::AgentAvatarGetParams {
-                    target: guest.grant.terminal_id.clone(),
-                    sha256: params.sha256,
-                }),
-            };
-            let response = dispatch_to_app_with_timeout(request, api_tx, None);
-            write_text_line_allow_disconnect(
-                stream,
-                &guest_reply(&id, &response, project_avatar_image),
-            )
-        }
+        },
         Method::AgentRead(params) => {
-            let state = grant_state(guest, api_tx);
-            if !names_grant(&params.target, guest, state.pane_id())
-                || !matches!(params.source, ReadSource::Recent | ReadSource::Visible)
-            {
+            if !matches!(params.source, ReadSource::Recent | ReadSource::Visible) {
                 return forbidden(stream);
             }
-            let GrantState::Live(agent) = state else {
-                return paused(stream);
+            let agent = match resolve_target(guest, &params.target, api_tx) {
+                TargetState::Forbidden => return forbidden(stream),
+                TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
+                TargetState::Live(agent) => agent,
             };
             // A passive pane read of the grant: the snapshot only, never the
             // idle alternate-screen capture that scrolls the agent's TUI.
@@ -845,12 +1112,10 @@ fn serve_request(
             write_text_line_allow_disconnect(stream, &guest_reply(&id, &response, project_read))
         }
         Method::PaneHistory(params) => {
-            let state = grant_state(guest, api_tx);
-            if !names_grant(&params.pane_id, guest, state.pane_id()) {
-                return forbidden(stream);
-            }
-            let GrantState::Live(agent) = state else {
-                return paused(stream);
+            let agent = match resolve_target(guest, &params.pane_id, api_tx) {
+                TargetState::Forbidden => return forbidden(stream),
+                TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
+                TargetState::Live(agent) => agent,
             };
             // Read-only scrollback of the grant, like `agent.read`: the cursor
             // only resolves against the granted pane it was issued for.
@@ -898,19 +1163,19 @@ fn serve_request(
                     ),
                 );
             }
-            let state = grant_state(guest, api_tx);
-            if !names_grant(target.as_str(), guest, state.pane_id()) {
-                return forbidden(stream);
-            }
-            let GrantState::Live(agent) = state else {
-                return paused(stream);
+            let agent = match resolve_target(guest, target.as_str(), api_tx) {
+                TargetState::Forbidden => return forbidden(stream),
+                TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
+                TargetState::Live(agent) => agent,
             };
             if let Some(message) = message {
-                guest.audit(
+                audit_agent_action(
+                    guest,
                     GuestAuditEvent::Prompt,
                     Some(method),
                     Some(message.clone()),
                     None,
+                    &agent,
                 );
                 *message = format!("{}{}", guest.label(), message);
             }
@@ -926,18 +1191,16 @@ fn serve_request(
             write_text_line_allow_disconnect(stream, &guest_reply(&id, &response, project_topics))
         }
         Method::AgentTranscript(params) => {
-            let state = grant_state(guest, api_tx);
             // A subagent's or a review's conversation is the owner's
             // (`project_transcript` would have to strip every part of it), so
             // asking for one is refused like any target outside the grant.
-            if params.subagent.is_some()
-                || params.review.is_some()
-                || !names_grant(&params.target, guest, state.pane_id())
-            {
+            if params.subagent.is_some() || params.review.is_some() {
                 return forbidden(stream);
             }
-            let GrantState::Live(agent) = state else {
-                return paused(stream);
+            let agent = match resolve_target(guest, &params.target, api_tx) {
+                TargetState::Forbidden => return forbidden(stream),
+                TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
+                TargetState::Live(agent) => agent,
             };
             // The granted agent's own session file; cursors only resolve
             // against the file they were issued for. `guest` keeps the
@@ -957,14 +1220,13 @@ fn serve_request(
             )
         }
         Method::PaneSetPtySize(params) => {
-            let state = grant_state(guest, api_tx);
             let target = params.pane_id.as_deref().unwrap_or_default();
-            if !names_grant(target, guest, state.pane_id()) {
-                return forbidden(stream);
-            }
-            let GrantState::Live(agent) = state else {
-                return paused(stream);
+            let agent = match resolve_target(guest, target, api_tx) {
+                TargetState::Forbidden => return forbidden(stream),
+                TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
+                TargetState::Live(agent) => agent,
             };
+            let agent_terminal_id = agent.terminal_id.clone();
             // Only while one of the guest's streams watches the grant: the lease
             // then ends with the guest's last stream, and a revoke closes those.
             let (cols, rows, ttl_ms) = clamp_resize(params.cols, params.rows, params.ttl_ms);
@@ -986,24 +1248,35 @@ fn serve_request(
                 release_lease(api_tx, &guest.guest_id);
                 return revoked(stream);
             }
+            if let Some(folder_id) = guest.grant.folder_id() {
+                if !matches!(
+                    folder_terminal_state(folder_id, &agent_terminal_id, api_tx),
+                    TargetState::Live(_)
+                ) {
+                    release_lease(api_tx, &guest.guest_id);
+                    return forbidden(stream);
+                }
+            }
             write_text_line_allow_disconnect(stream, &guest_reply(&id, &response, project_pty_size))
         }
         Method::PaneStream(mut params) => {
             // The stream takes the connection over until it ends.
             ends.set(true);
-            let state = grant_state(guest, api_tx);
-            if !names_grant(&params.pane_id, guest, state.pane_id()) {
-                return forbidden(stream);
-            }
-            let GrantState::Live(agent) = state else {
-                return paused(stream);
+            let agent = match resolve_target(guest, &params.pane_id, api_tx) {
+                TargetState::Forbidden => return forbidden(stream),
+                TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
+                TargetState::Live(agent) => agent,
             };
-            // The guest's own viewer, so this stream closing (paused, revoked or
-            // gone) drops the width lease its `pane.set_pty_size` took.
+            let streamed_terminal_id = agent.terminal_id.clone();
+            let streamed_agent_name = agent.name.clone();
+            // The guest's own viewer, so this stream closing (paused, revoked,
+            // removed from folder, or gone) drops the width lease its
+            // `pane.set_pty_size` took.
             params.pane_id = agent.pane_id;
             params.viewer_id = Some(guest_viewer_id(&guest.guest_id));
             // Asked before every frame: the live revoke flag and a fresh grant
-            // probe each time; the store at most every WATCH_INTERVAL.
+            // probe (and live folder membership for folder grants) each time;
+            // the guest store at most every WATCH_INTERVAL.
             let mut last_store_check = Instant::now();
             let mut watch = |closed: bool| -> Option<String> {
                 let store_due = last_store_check.elapsed() >= WATCH_INTERVAL;
@@ -1012,6 +1285,38 @@ fn serve_request(
                 }
                 if live.revoked() || (store_due && is_revoked(guest, live)) {
                     return Some(guest_error(&id, "guest_revoked"));
+                }
+                if let Some(folder_id) = guest.grant.folder_id() {
+                    let state = folder_terminal_state(folder_id, &streamed_terminal_id, api_tx);
+                    if matches!(state, TargetState::Forbidden) {
+                        if is_revoked(guest, live) {
+                            return Some(guest_error(&id, "guest_revoked"));
+                        }
+                        guest.audit_for_agent(
+                            GuestAuditEvent::Denied,
+                            Some(method),
+                            None,
+                            None,
+                            &streamed_terminal_id,
+                            streamed_agent_name.as_deref(),
+                        );
+                        return Some(guest_error(&id, "guest_forbidden"));
+                    }
+                    if closed || !matches!(state, TargetState::Live(_)) {
+                        if is_revoked(guest, live) {
+                            return Some(guest_error(&id, "guest_revoked"));
+                        }
+                        guest.audit_for_agent(
+                            GuestAuditEvent::Paused,
+                            Some(method),
+                            None,
+                            None,
+                            &streamed_terminal_id,
+                            streamed_agent_name.as_deref(),
+                        );
+                        return Some(guest_error(&id, "guest_paused"));
+                    }
+                    return None;
                 }
                 if closed || !grant_state(guest, api_tx).is_live() {
                     // A revoke reaches the store before the live flag (one
@@ -1051,19 +1356,19 @@ fn serve_request(
                     ),
                 );
             }
-            let state = grant_state(guest, api_tx);
-            if !names_grant(&params.target, guest, state.pane_id()) {
-                return forbidden(stream);
-            }
-            let GrantState::Live(agent) = state else {
-                return paused(stream);
+            let agent = match resolve_target(guest, &params.target, api_tx) {
+                TargetState::Forbidden => return forbidden(stream),
+                TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
+                TargetState::Live(agent) => agent,
             };
             let raw_text = params.text.clone();
-            guest.audit(
+            audit_agent_action(
+                guest,
                 GuestAuditEvent::Prompt,
                 Some(method),
                 Some(raw_text.clone()),
                 None,
+                &agent,
             );
             params.target = agent.pane_id;
             params.text = format!("{}{}", guest.label(), raw_text);
@@ -1077,19 +1382,19 @@ fn serve_request(
             finish_wait_response(stream, response, &id, method, false)
         }
         Method::AgentAnswer(mut params) => {
-            let state = grant_state(guest, api_tx);
-            if !names_grant(&params.target, guest, state.pane_id()) {
-                return forbidden(stream);
-            }
-            let GrantState::Live(agent) = state else {
-                return paused(stream);
+            let agent = match resolve_target(guest, &params.target, api_tx) {
+                TargetState::Forbidden => return forbidden(stream),
+                TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
+                TargetState::Live(agent) => agent,
             };
             // The chosen option is what the guest said, like a prompt's text.
-            guest.audit(
+            audit_agent_action(
+                guest,
                 GuestAuditEvent::Prompt,
                 Some(method),
                 Some(params.option.clone()),
                 None,
+                &agent,
             );
             params.target = agent.pane_id;
             let response = answer_agent(id.clone(), params, api_tx);
@@ -1097,19 +1402,19 @@ fn serve_request(
             finish_wait_response(stream, Some(reply), &id, method, false)
         }
         Method::AgentAnswerForm(mut params) => {
-            let state = grant_state(guest, api_tx);
-            if !names_grant(&params.target, guest, state.pane_id()) {
-                return forbidden(stream);
-            }
-            let GrantState::Live(agent) = state else {
-                return paused(stream);
+            let agent = match resolve_target(guest, &params.target, api_tx) {
+                TargetState::Forbidden => return forbidden(stream),
+                TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
+                TargetState::Live(agent) => agent,
             };
             // The answers are what the guest said, like a prompt's text.
-            guest.audit(
+            audit_agent_action(
+                guest,
                 GuestAuditEvent::Prompt,
                 Some(method),
                 serde_json::to_string(&params.values).ok(),
                 None,
+                &agent,
             );
             params.target = agent.pane_id;
             let response = answer_agent_form(id.clone(), params, api_tx);
@@ -1118,18 +1423,18 @@ fn serve_request(
         }
         // A guest may dismiss exactly where it may answer: the granted agent.
         Method::AgentDismissAsk(mut params) => {
-            let state = grant_state(guest, api_tx);
-            if !names_grant(&params.target, guest, state.pane_id()) {
-                return forbidden(stream);
-            }
-            let GrantState::Live(agent) = state else {
-                return paused(stream);
+            let agent = match resolve_target(guest, &params.target, api_tx) {
+                TargetState::Forbidden => return forbidden(stream),
+                TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
+                TargetState::Live(agent) => agent,
             };
-            guest.audit(
+            audit_agent_action(
+                guest,
                 GuestAuditEvent::Prompt,
                 Some(method),
                 Some(format!("dismiss {}", params.ask_id)),
                 None,
+                &agent,
             );
             params.target = agent.pane_id;
             let response = dismiss_agent_ask(id.clone(), params, api_tx);
@@ -1142,19 +1447,19 @@ fn serve_request(
             let Some(keys) = menu_batch(&params.keys) else {
                 return forbidden(stream);
             };
-            let state = grant_state(guest, api_tx);
-            if !names_grant(&params.pane_id, guest, state.pane_id()) {
-                return forbidden(stream);
-            }
-            let GrantState::Live(agent) = state else {
-                return paused(stream);
+            let agent = match resolve_target(guest, &params.pane_id, api_tx) {
+                TargetState::Forbidden => return forbidden(stream),
+                TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
+                TargetState::Live(agent) => agent,
             };
             let sent = send_menu_keys(api_tx, &guest.dir, &agent, keys, &id, None, |keys| {
-                guest.audit(
+                audit_agent_action(
+                    guest,
                     GuestAuditEvent::Prompt,
                     Some(method),
                     Some(keys.join(" ")),
                     None,
+                    &agent,
                 );
             });
             let Some(response) = sent else {
@@ -1171,7 +1476,15 @@ fn serve_request(
                     &error_response_json(id, "invalid_params", "upload chunk is too large".into()),
                 );
             }
-            if !grant_state(guest, api_tx).is_live() {
+            if let Some(folder_id) = guest.grant.folder_id() {
+                match folder_live_agents(folder_id, api_tx) {
+                    None => return forbidden(stream),
+                    Some((_, entries)) if !entries.iter().any(|(_, running)| *running) => {
+                        return paused(stream);
+                    }
+                    Some(_) => {}
+                }
+            } else if !grant_state(guest, api_tx).is_live() {
                 return paused(stream);
             }
             let request = Request {
@@ -1212,18 +1525,44 @@ fn serve_request(
             if params.reply_to.is_some() {
                 return forbidden(stream);
             }
-            let GrantState::Live(agent) = grant_state(guest, api_tx) else {
-                return paused(stream);
-            };
-            // A client from before a rename may still address the agent by a
-            // name it had; the post always goes to the agent's name now.
-            if let Some(to) = params.to.as_deref() {
-                let names_agent = agent.name.as_deref() == Some(to)
-                    || guest.former_names.iter().any(|former| former.name == to);
-                if !names_agent {
-                    return forbidden(stream);
+            let (agent, groups_for_mirror) = if guest.grant.is_folder() {
+                let Some(to) = params
+                    .to
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return write_text_line_allow_disconnect(
+                        stream,
+                        &error_response_json(
+                            id,
+                            "invalid_params",
+                            "folder guests must pass `to` naming an agent in the shared folder"
+                                .into(),
+                        ),
+                    );
+                };
+                let agent = match resolve_target(guest, to, api_tx) {
+                    TargetState::Forbidden => return forbidden(stream),
+                    TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
+                    TargetState::Live(agent) => agent,
+                };
+                (agent, load_agent_groups(api_tx))
+            } else {
+                let GrantState::Live(agent) = grant_state(guest, api_tx) else {
+                    return paused(stream);
+                };
+                // A client from before a rename may still address the agent by a
+                // name it had; the post always goes to the agent's name now.
+                if let Some(to) = params.to.as_deref() {
+                    let names_agent = agent.name.as_deref() == Some(to)
+                        || guest.former_names.iter().any(|former| former.name == to);
+                    if !names_agent {
+                        return forbidden(stream);
+                    }
                 }
-            }
+                (agent, None)
+            };
             let text = params.text.clone();
             let file = params.file.map(|mut file| {
                 file.upload_id = guest_upload_id(guest, &file.upload_id);
@@ -1243,6 +1582,8 @@ fn serve_request(
                     }),
                 }),
             };
+            let audit_terminal_id = agent.terminal_id.clone();
+            let audit_agent_name = agent.name.clone();
             let response = match crate::api::reverse::forward_relay(&relayed) {
                 Some(response) => {
                     let local = agent.name.as_deref().unwrap_or_default();
@@ -1253,6 +1594,7 @@ fn serve_request(
                         local,
                         Some(live_occupant_from_agent(&agent)),
                         None,
+                        groups_for_mirror.as_ref(),
                     );
                     localize_sent(&response, local)
                 }
@@ -1273,18 +1615,31 @@ fn serve_request(
                     dispatch_to_app_with_timeout(request, api_tx, None)
                 }
             };
-            audit_post(guest, method, text, &response);
+            audit_post(
+                guest,
+                method,
+                text,
+                &response,
+                &audit_terminal_id,
+                audit_agent_name.as_deref(),
+            );
             write_text_line_allow_disconnect(
                 stream,
                 &guest_reply(&id, &response, project_gram_sent),
             )
         }
         Method::GramList(params) if guest.shares_gram() => {
-            reconcile_copies(guest, api_tx);
+            let groups = guest
+                .grant
+                .is_folder()
+                .then(|| load_agent_groups(api_tx))
+                .flatten();
+            reconcile_copies(guest, api_tx, groups.as_ref());
             let items = crate::guest::gram::items(guest);
             let reply = match crate::guest::gram::list(
                 guest,
                 &items,
+                groups.as_ref(),
                 params.limit,
                 params.before_id.as_deref(),
             ) {
@@ -1308,10 +1663,17 @@ fn serve_request(
                     &error_response_json(id, "invalid_params", "pass id or ids".into()),
                 );
             }
+            let groups = guest
+                .grant
+                .is_folder()
+                .then(|| load_agent_groups(api_tx))
+                .flatten();
             let items = crate::guest::gram::items(guest);
             let visible: HashSet<&str> = items
                 .iter()
-                .filter(|item| crate::guest::gram::visible(guest, item))
+                .filter(|item| {
+                    crate::guest::gram::visible_with_groups(guest, item, groups.as_ref())
+                })
                 .map(|item| item.id.as_str())
                 .collect();
             if !ids.iter().all(|id| visible.contains(id.as_str())) {
@@ -1325,7 +1687,12 @@ fn serve_request(
             write_text_line_allow_disconnect(stream, &reply)
         }
         Method::GramGetFile(params) if guest.shares_gram() => {
-            let Some(item) = may_fetch(guest, method, &params.id) else {
+            let groups = guest
+                .grant
+                .is_folder()
+                .then(|| load_agent_groups(api_tx))
+                .flatten();
+            let Some(item) = may_fetch(guest, method, &params.id, groups.as_ref()) else {
                 return forbidden(stream);
             };
             if let Some(thumbnail) = params.thumbnail {
@@ -1347,7 +1714,12 @@ fn serve_request(
             write_text_line_allow_disconnect(stream, &guest_reply(&id, &response, project_file))
         }
         Method::GramGetFileChunk(params) if guest.shares_gram() => {
-            let Some(item) = may_fetch(guest, method, &params.id) else {
+            let groups = guest
+                .grant
+                .is_folder()
+                .then(|| load_agent_groups(api_tx))
+                .flatten();
+            let Some(item) = may_fetch(guest, method, &params.id, groups.as_ref()) else {
                 return forbidden(stream);
             };
             if let Some(reply) = mirrored_file(guest, &id, &item, Some(params.offset)) {
@@ -1402,30 +1774,76 @@ fn serve_request(
     }
 }
 
+/// Audit an action targeting a resolved agent: for folder grants, stamps the
+/// resolved `terminal_id`, `agent_name`, and `folder_id`; for single-agent
+/// grants, preserves the exact single-agent audit shape.
+fn audit_agent_action(
+    guest: &GuestPrincipal,
+    event: GuestAuditEvent,
+    method: Option<&str>,
+    text: Option<String>,
+    file: Option<GuestAuditFile>,
+    agent: &AgentInfo,
+) {
+    if guest.grant.is_folder() {
+        guest.audit_for_agent(
+            event,
+            method,
+            text,
+            file,
+            &agent.terminal_id,
+            agent.name.as_deref(),
+        );
+    } else {
+        guest.audit(event, method, text, file);
+    }
+}
+
 /// Message `message_id` when it is in the guest's shared Gram. The first
 /// fetch of its file, at whatever offset, is audited as the guest opening it;
 /// further fetches of the same file within a minute are not.
-fn may_fetch(guest: &GuestPrincipal, method: &str, message_id: &str) -> Option<GramItem> {
+fn may_fetch(
+    guest: &GuestPrincipal,
+    method: &str,
+    message_id: &str,
+    groups: Option<&AgentGroups>,
+) -> Option<GramItem> {
     let item = crate::guest::gram::items(guest)
         .into_iter()
         .find(|item| item.id == message_id)
-        .filter(|item| crate::guest::gram::visible(guest, item))?;
+        .filter(|item| crate::guest::gram::visible_with_groups(guest, item, groups))?;
     let key = format!("{}\0{message_id}", guest.guest_id);
     if let Some(file) = item
         .file
         .clone()
         .filter(|_| audit_due(GuestAuditEvent::GramFile, &key))
     {
-        guest.audit(
-            GuestAuditEvent::GramFile,
-            Some(method),
-            None,
-            Some(GuestAuditFile {
-                name: file.name,
-                size: file.size,
-                sha256: file.sha256,
-            }),
-        );
+        let file_meta = Some(GuestAuditFile {
+            name: file.name,
+            size: file.size,
+            sha256: file.sha256,
+        });
+        if guest.grant.is_folder() {
+            let terminal_id = item
+                .sender
+                .as_ref()
+                .map(|sender| sender.terminal_id.as_str())
+                .unwrap_or("");
+            let agent_name = match item.direction {
+                crate::persist::gram::GramDirection::AgentToOwner => Some(item.from.as_str()),
+                crate::persist::gram::GramDirection::OwnerToAgent => item.to.as_deref(),
+            };
+            guest.audit_for_agent(
+                GuestAuditEvent::GramFile,
+                Some(method),
+                None,
+                file_meta,
+                terminal_id,
+                agent_name,
+            );
+        } else {
+            guest.audit(GuestAuditEvent::GramFile, Some(method), None, file_meta);
+        }
     }
     Some(item)
 }
@@ -1681,8 +2099,16 @@ fn after_relayed_gram(
         agent_incarnation: agent.agent_incarnation,
     };
     let caller_occupant = running.then(|| sender.clone());
-    if let Some(item) = mirror_relayed(&dir, response, pane, &local, caller_occupant, Some(sender))
-    {
+    let groups = load_agent_groups(api_tx);
+    if let Some(item) = mirror_relayed(
+        &dir,
+        response,
+        pane,
+        &local,
+        caller_occupant,
+        Some(sender),
+        groups.as_ref(),
+    ) {
         let cfg = crate::config::Config::load().config.push;
         // The guest's copy names the agent as this machine does: no machine label.
         crate::push::dispatch_guests(cfg, vec![crate::app::gram_push_notification(&item, None)]);
@@ -1726,7 +2152,11 @@ const RECONCILE_MAX_IMPORTS: usize = 50;
 /// the same rule as a live copy (`grant_sent`); the coordinator only
 /// confirms the Gram still exists unchanged and serves its file, which is
 /// checked against the witnessed size and SHA-256.
-fn reconcile_copies(guest: &GuestPrincipal, api_tx: &ApiRequestSender) {
+fn reconcile_copies(
+    guest: &GuestPrincipal,
+    api_tx: &ApiRequestSender,
+    groups: Option<&AgentGroups>,
+) {
     let Ok(copies) = crate::guest::mirror::load_verified(&guest.dir) else {
         return;
     };
@@ -1751,14 +2181,15 @@ fn reconcile_copies(guest: &GuestPrincipal, api_tx: &ApiRequestSender) {
                 .map(|(item, _)| item),
         )
         .filter(|item| {
-            crate::guest::gram::visible(guest, item) && !copied.contains(item.id.as_str())
+            crate::guest::gram::visible_with_groups(guest, item, groups)
+                && !copied.contains(item.id.as_str())
         })
         .collect();
     // No copy to check and nothing to bring back: nothing to ask.
     if missing.is_empty()
         && !copies
             .iter()
-            .any(|(item, _)| crate::guest::gram::visible(guest, item))
+            .any(|(item, _)| crate::guest::gram::visible_with_groups(guest, item, groups))
     {
         return;
     }
@@ -1773,61 +2204,90 @@ fn reconcile_copies(guest: &GuestPrincipal, api_tx: &ApiRequestSender) {
         }
         reconciled.push((guest.guest_id.clone(), now));
     }
-    let GrantState::Live(agent) = grant_state(guest, api_tx) else {
-        return;
-    };
-    let caller_occupant = Some(live_occupant_from_agent(&agent));
-    let mut present: HashMap<String, crate::api::schema::GramMessageInfo> = HashMap::new();
-    let mut before_id = None;
-    for _ in 0..RECONCILE_MAX_PAGES {
-        let request = Request {
-            id: "guest:reconcile".into(),
-            method: Method::GramList(crate::api::schema::GramListParams {
-                caller_pane_id: Some(agent.pane_id.clone()),
-                limit: Some(RECONCILE_PAGE),
-                before_id: before_id.take(),
-                caller_occupant: caller_occupant.clone(),
-                ..Default::default()
-            }),
-        };
-        let Some(response) = crate::api::reverse::forward_relay(&request) else {
-            return;
-        };
-        let Ok(SuccessResponse {
-            result: ResponseResult::GramList {
-                messages, has_more, ..
-            },
-            ..
-        }) = serde_json::from_str::<SuccessResponse>(&response)
-        else {
-            return;
-        };
-        before_id = messages.last().map(|message| message.id.clone());
-        present.extend(
-            messages
+    let pull_agents: Vec<(String, String, Option<crate::api::schema::OccupantIdentity>)> =
+        if let Some(folder_id) = guest.grant.folder_id() {
+            let Some((_, entries)) = folder_live_agents(folder_id, api_tx) else {
+                return;
+            };
+            let live: Vec<_> = entries
                 .into_iter()
-                .map(|message| (message.id.clone(), message)),
-        );
-        if !has_more {
-            apply_reconcile(guest, &agent.pane_id, &caller_occupant, &present, &missing);
-            return;
+                .filter(|(_, running)| *running)
+                .filter_map(|(agent, _)| {
+                    let name = agent.name.clone()?;
+                    let occ = Some(live_occupant_from_agent(&agent));
+                    Some((name, agent.pane_id, occ))
+                })
+                .collect();
+            if live.is_empty() {
+                return;
+            }
+            live
+        } else {
+            let GrantState::Live(agent) = grant_state(guest, api_tx) else {
+                return;
+            };
+            let occ = Some(live_occupant_from_agent(&agent));
+            vec![(agent.name.unwrap_or_default(), agent.pane_id, occ)]
+        };
+    let mut present: HashMap<String, crate::api::schema::GramMessageInfo> = HashMap::new();
+    for (_, pane_id, caller_occupant) in &pull_agents {
+        let mut before_id = None;
+        let mut completed = false;
+        for _ in 0..RECONCILE_MAX_PAGES {
+            let request = Request {
+                id: "guest:reconcile".into(),
+                method: Method::GramList(crate::api::schema::GramListParams {
+                    caller_pane_id: Some(pane_id.clone()),
+                    limit: Some(RECONCILE_PAGE),
+                    before_id: before_id.take(),
+                    caller_occupant: caller_occupant.clone(),
+                    ..Default::default()
+                }),
+            };
+            let Some(response) = crate::api::reverse::forward_relay(&request) else {
+                return;
+            };
+            let Ok(SuccessResponse {
+                result:
+                    ResponseResult::GramList {
+                        messages, has_more, ..
+                    },
+                ..
+            }) = serde_json::from_str::<SuccessResponse>(&response)
+            else {
+                return;
+            };
+            before_id = messages.last().map(|message| message.id.clone());
+            present.extend(
+                messages
+                    .into_iter()
+                    .map(|message| (message.id.clone(), message)),
+            );
+            if !has_more {
+                completed = true;
+                break;
+            }
+            if before_id.is_none() {
+                return;
+            }
         }
-        if before_id.is_none() {
+        if !completed {
             return;
         }
     }
+    apply_reconcile(guest, groups, &pull_agents, &present, &missing);
 }
 
 /// With the agent's whole coordinator view in `present`: drop the stale
 /// copies and witnessed records, and bring back the `missing` ones.
 fn apply_reconcile(
     guest: &GuestPrincipal,
-    pane: &str,
-    caller_occupant: &Option<crate::api::schema::OccupantIdentity>,
+    groups: Option<&AgentGroups>,
+    pull_agents: &[(String, String, Option<crate::api::schema::OccupantIdentity>)],
     present: &HashMap<String, crate::api::schema::GramMessageInfo>,
     missing: &[&GramItem],
 ) {
-    let visible = |item: &GramItem| crate::guest::gram::visible(guest, item);
+    let visible = |item: &GramItem| crate::guest::gram::visible_with_groups(guest, item, groups);
     let pruned = crate::guest::mirror::prune(&guest.dir, |item| {
         !visible(item) || present.contains_key(&item.id)
     })
@@ -1878,11 +2338,29 @@ fn apply_reconcile(
         {
             item.expired_file = item.file.take().or(item.expired_file);
         }
+        let target_agent_name = match item.direction {
+            crate::persist::gram::GramDirection::AgentToOwner => Some(item.from.as_str()),
+            crate::persist::gram::GramDirection::OwnerToAgent => item.to.as_deref(),
+        };
+        let pull_source = if guest.grant.is_folder() {
+            target_agent_name.and_then(|name| {
+                pull_agents
+                    .iter()
+                    .find(|(agent_name, _, _)| agent_name == name)
+            })
+        } else {
+            pull_agents.first()
+        };
         let bytes = match &item.file {
-            Some(file) => match pull_relayed_file(&item.id, file.size, pane, caller_occupant) {
-                Some(bytes) => Some(bytes),
-                None => continue,
-            },
+            Some(file) => {
+                let Some((_, pane, caller_occupant)) = pull_source else {
+                    continue;
+                };
+                match pull_relayed_file(&item.id, file.size, pane, caller_occupant) {
+                    Some(bytes) => Some(bytes),
+                    None => continue,
+                }
+            }
             None => None,
         };
         if let Err(err) = crate::guest::mirror::add(&guest.dir, item, bytes.as_deref()) {
@@ -1931,6 +2409,7 @@ fn mirror_relayed(
     local: &str,
     caller_occupant: Option<crate::api::schema::OccupantIdentity>,
     sender: Option<crate::persist::gram::GramSender>,
+    groups: Option<&AgentGroups>,
 ) -> Option<GramItem> {
     let Ok(SuccessResponse {
         result: ResponseResult::GramSent { message, .. },
@@ -2003,13 +2482,13 @@ fn mirror_relayed(
     let guests = crate::guest::store::load_store(dir).ok()?.guests;
     // Witnessed for any guest the Gram is meant for, sharing or not, so a
     // guest who turns sharing on later gets it back (see `reconcile_copies`).
-    if !crate::guest::gram::any_guest_may_see(&guests, &item) {
+    if !crate::guest::gram::any_guest_may_see(&guests, &item, groups) {
         return None;
     }
     if let Err(err) = crate::guest::mirror::witness(dir, item.clone()) {
         tracing::warn!(err = %err, "witnessed guest gram record failed");
     }
-    if !crate::guest::gram::any_guest_sees(&guests, &item) {
+    if !crate::guest::gram::any_guest_sees(&guests, &item, groups) {
         return None;
     }
     let bytes = match &item.file {
@@ -2086,7 +2565,14 @@ fn guest_upload_id(guest: &GuestPrincipal, upload_id: &str) -> String {
     format!("guest-{}-{upload_id}", guest.guest_id)
 }
 
-fn audit_post(guest: &GuestPrincipal, method: &str, text: String, response: &str) {
+fn audit_post(
+    guest: &GuestPrincipal,
+    method: &str,
+    text: String,
+    response: &str,
+    terminal_id: &str,
+    agent_name: Option<&str>,
+) {
     let Ok(SuccessResponse {
         result: ResponseResult::GramSent { message, .. },
         ..
@@ -2095,18 +2581,21 @@ fn audit_post(guest: &GuestPrincipal, method: &str, text: String, response: &str
         return;
     };
     let text = (!text.trim().is_empty()).then_some(text);
-    match message.file {
-        Some(file) => guest.audit(
+    let (event, file) = match message.file {
+        Some(file) => (
             GuestAuditEvent::Upload,
-            Some(method),
-            text,
             Some(GuestAuditFile {
                 name: file.name,
                 size: file.size,
                 sha256: file.sha256,
             }),
         ),
-        None => guest.audit(GuestAuditEvent::Prompt, Some(method), text, None),
+        None => (GuestAuditEvent::Prompt, None),
+    };
+    if guest.grant.is_folder() {
+        guest.audit_for_agent(event, Some(method), text, file, terminal_id, agent_name);
+    } else {
+        guest.audit(event, Some(method), text, file);
     }
 }
 
@@ -2157,7 +2646,11 @@ pub(super) mod tests {
                 terminal_id: agent.terminal_id,
                 agent_name: agent.name,
                 agent_kind: agent.agent,
-                agent_session: agent.agent_session.expect("session"),
+                agent_session: Some(agent.agent_session.expect("session")),
+                folder_id: None,
+                folder_name: None,
+                folder_members: None,
+                folder_deleted: None,
             };
             crate::guest::store::create_invite(
                 &self.dir.0,
@@ -5151,7 +5644,10 @@ pub(super) mod tests {
             .iter()
             .find(|record| record.guest_id == guest.guest_id)
             .unwrap();
-        assert_eq!(record.grant.agent_session.value, "session-restarted");
+        assert_eq!(
+            record.grant.agent_session.as_ref().unwrap().value,
+            "session-restarted"
+        );
         let list = harness.call(
             &guest,
             json!({"id": "l", "method": "agent.list", "params": {}}),
@@ -7382,6 +7878,7 @@ pub(super) mod tests {
     }
 
     mod background_work;
+    mod folder_share;
     mod menu_keys;
     mod recreate;
 }

@@ -727,13 +727,13 @@ pub(crate) fn update_grant_session(
         let Some(guest) = store
             .guests
             .iter_mut()
-            .find(|guest| guest.guest_id == guest_id && !guest.revoked)
+            .find(|guest| guest.guest_id == guest_id && !guest.revoked && !guest.grant.is_folder())
         else {
             return (false, false);
         };
-        let changed = guest.grant.agent_session != *session;
+        let changed = guest.grant.agent_session.as_ref() != Some(session);
         if changed {
-            guest.grant.agent_session = session.clone();
+            guest.grant.agent_session = Some(session.clone());
             // In a terminal the grant followed the agent to, its new
             // session's Grams are the agent's too.
             if !guest.terminal_sessions.is_empty() && !guest.terminal_sessions.contains(session) {
@@ -874,7 +874,7 @@ pub(crate) fn rebind_grants<'a>(
         let mut rebound = Vec::new();
         for index in 0..store.guests.len() {
             let guest = &store.guests[index];
-            if guest.revoked {
+            if guest.revoked || guest.grant.is_folder() {
                 continue;
             }
             let Some(holder) = recreated(&guest.grant) else {
@@ -883,19 +883,20 @@ pub(crate) fn rebind_grants<'a>(
             let device = &guest.device_pub;
             if store.guests.iter().any(|other| {
                 !other.revoked
+                    && !other.grant.is_folder()
                     && other.device_pub == *device
                     && other.grant.terminal_id == holder.terminal_id
             }) {
                 continue;
             }
             let guest = &mut store.guests[index];
+            let Some(grant_session) = guest.grant.agent_session.clone() else {
+                continue;
+            };
             let from = std::mem::replace(&mut guest.grant.terminal_id, holder.terminal_id.clone());
             guest.former_terminals.push(FormerTerminal {
                 terminal_id: from.clone(),
-                sessions: std::mem::replace(
-                    &mut guest.terminal_sessions,
-                    vec![guest.grant.agent_session.clone()],
-                ),
+                sessions: std::mem::replace(&mut guest.terminal_sessions, vec![grant_session]),
             });
             if let Some(name) = holder.name.as_deref() {
                 if guest.grant.agent_name.as_deref() != Some(name) {
@@ -917,16 +918,19 @@ pub(crate) fn rebind_grants<'a>(
         for invite in store
             .invites
             .iter_mut()
-            .filter(|invite| invite.pending(now))
+            .filter(|invite| invite.pending(now) && !invite.grant.is_folder())
         {
             let Some(holder) = recreated(&invite.grant) else {
+                continue;
+            };
+            let Some(grant_session) = invite.grant.agent_session.clone() else {
                 continue;
             };
             let from = std::mem::replace(&mut invite.grant.terminal_id, holder.terminal_id.clone());
             if holder.name.is_some() {
                 invite.grant.agent_name.clone_from(&holder.name);
             }
-            invite.terminal_sessions = vec![invite.grant.agent_session.clone()];
+            invite.terminal_sessions = vec![grant_session];
             rebound.push(Rebound {
                 id: invite.invite_id.clone(),
                 invite: true,
@@ -1128,6 +1132,12 @@ pub(crate) fn invite_payload(
         "guest_name": invite.record.name,
         "expires_unix": invite.record.expires_ms / 1000,
     });
+    if let Some(folder_id) = &invite.record.grant.folder_id {
+        payload["folder_id"] = serde_json::json!(folder_id);
+        if let Some(folder_name) = &invite.record.grant.folder_name {
+            payload["folder_name"] = serde_json::json!(folder_name);
+        }
+    }
     if accounts {
         payload["acct"] = serde_json::json!(1);
     }
@@ -1303,9 +1313,9 @@ pub(crate) fn admit_in(
             Ok(bytes) => b64url(&bytes),
             Err(_) => return (AdmitOutcome::Refused("invite_invalid"), false),
         };
-        // Re-inviting the same terminal replaces that grant, not the device's
-        // (or the account's) independently authorized access to other agents
-        // on this host.
+        // Re-inviting the same scope (same terminal or same folder) replaces
+        // that grant, not the device's (or the account's) independently
+        // authorized access to other agents or folders on this host.
         let mut replaced = Vec::new();
         for existing in store.guests.iter_mut().filter(|guest| {
             (guest.device_pub == device
@@ -1313,7 +1323,7 @@ pub(crate) fn admit_in(
                     .as_ref()
                     .is_some_and(|sub| guest.account.as_ref() == Some(sub)))
                 && !guest.revoked
-                && guest.grant.terminal_id == invite.grant.terminal_id
+                && guest.grant.same_scope(&invite.grant)
         }) {
             existing.revoked = true;
             existing.revoked_ms = Some(now);
@@ -2102,13 +2112,16 @@ pub(crate) mod tests {
         let AdmitOutcome::Accepted { guest, .. } = accept(&invite, &[1; 32], at(0), &dir.0) else {
             panic!("accepts");
         };
-        let mut session = grant().agent_session;
+        let mut session = grant().agent_session.unwrap();
         assert!(!update_grant_session(&dir.0, &guest.guest_id, &session).unwrap());
         session.value = "s-2".into();
         assert!(update_grant_session(&dir.0, &guest.guest_id, &session).unwrap());
         assert!(!update_grant_session(&dir.0, &guest.guest_id, &session).unwrap());
         let stored = load_store(&dir.0).unwrap();
-        assert_eq!(stored.guests[0].grant.agent_session.value, "s-2");
+        assert_eq!(
+            stored.guests[0].grant.agent_session.as_ref().unwrap().value,
+            "s-2"
+        );
         revoke_in(&dir.0, RevokeTarget::Guest(&guest.guest_id), at(1_000)).unwrap();
         session.value = "s-3".into();
         assert!(!update_grant_session(&dir.0, &guest.guest_id, &session).unwrap());

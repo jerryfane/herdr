@@ -87,6 +87,8 @@ mod tests {
             fingerprint: "SHA256:0000·0000·0000·0000".into(),
             event: GuestAuditEvent::Prompt,
             pane: "term_1".into(),
+            folder_id: None,
+            agent_name: None,
             method: Some("agent.prompt".into()),
             text: Some("x".repeat(64)),
             file: None,

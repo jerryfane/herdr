@@ -158,6 +158,8 @@ fn audit_grant(
         fingerprint: fingerprint.to_owned(),
         event,
         pane: String::new(),
+        folder_id: None,
+        agent_name: None,
         method: method.map(str::to_owned),
         text,
         file: None,

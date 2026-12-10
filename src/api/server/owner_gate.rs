@@ -181,6 +181,7 @@ const TERMINAL_CAPABILITIES: &[&str] = &[
     "agent_session_transfer_harnesses",
     "guest_relabel",
     "guest_relabel_rev",
+    "guest_folder_share",
 ];
 
 /// The `agent.read` sources an owner browser may read: never the whole

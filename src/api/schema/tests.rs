@@ -1331,6 +1331,7 @@ fn success_response_round_trips() {
                 agent_background_work: false,
                 gram_reply: false,
                 agent_prompt_expected_occupant: false,
+                guest_folder_share: false,
             }),
         },
     };

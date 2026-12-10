@@ -4106,8 +4106,15 @@
           "type": "object"
         },
         "GuestInviteCreateParams": {
-          "description": "`guest.invite.create`: invite one named guest to one live local agent.\nWith `machine`, the coordinator routes the call to that saved SSH machine\nand `target` names the agent there.",
+          "description": "`guest.invite.create`: invite one named guest to one live local agent\n(`target`) or dynamically to one owner folder (`folder_id`). Pass either\n`target` or `folder_id`, never both or neither. With `machine`, the\ncoordinator routes the call to that saved SSH machine and `target` /\n`folder_id` names the agent or folder there.",
           "properties": {
+            "folder_id": {
+              "description": "Owner folder id (`AgentGroupFolder::id`) to share dynamically. Live\nfolder membership in `agent_groups` decides which agents the guest may\nuse; adding or removing agents takes effect immediately. Mutually\nexclusive with `target`. Served where ping reports `guest_folder_share`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "machine": {
               "description": "Saved SSH machine alias to route this call to.",
               "type": [
@@ -4140,8 +4147,11 @@
               "type": "boolean"
             },
             "target": {
-              "description": "Agent pane id or agent name. The agent must be named, running and have a\nstable harness session.",
-              "type": "string"
+              "description": "Agent pane id or agent name. The agent must be named, running and have a\nstable harness session. Mutually exclusive with `folder_id`.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "ttl_secs": {
               "description": "Invite lifetime in seconds (60 to 604800). Default: 86400.",
@@ -4154,7 +4164,6 @@
             }
           },
           "required": [
-            "target",
             "name",
             "owner_name",
             "machine_label"
@@ -16447,6 +16456,13 @@
         "GuestAuditEntry": {
           "description": "One `audit.jsonl` line.",
           "properties": {
+            "agent_name": {
+              "description": "Resolved agent name when a folder guest acted on a specific agent.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "event": {
               "$ref": "#/schemas/success_response/$defs/GuestAuditEvent"
             },
@@ -16463,6 +16479,13 @@
             "fingerprint": {
               "type": "string"
             },
+            "folder_id": {
+              "description": "Folder id when this entry belongs to a dynamic folder share.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "guest_id": {
               "type": "string"
             },
@@ -16476,7 +16499,7 @@
               "type": "string"
             },
             "pane": {
-              "description": "Terminal id of the granted pane.",
+              "description": "Terminal id of the granted pane (or the resolved target terminal id for\na folder guest acting on an agent; empty for folder-level lifecycle\nevents).",
               "type": "string"
             },
             "text": {
@@ -16619,32 +16642,71 @@
           "type": "object"
         },
         "GuestGrantInfo": {
-          "description": "The one agent a guest may use: the agent with this name and kind in this\nterminal. A restarted agent keeps the grant, and `agent_session` follows\nits latest harness session.",
+          "description": "What a guest may use: either one agent (the agent with this name and kind\nin this terminal; a restarted agent keeps the grant and `agent_session`\nfollows its latest harness session) or an owner folder (`folder_id`, whose\nlive membership in `agent_groups` decides which agents the guest may use).",
           "properties": {
             "agent_kind": {
-              "description": "Agent kind at invite time, for example `claude`. Grants from before\nthis field use `agent_session.agent`.",
+              "description": "Agent kind at invite time, for example `claude`. Grants from before\nthis field use `agent_session.agent`. Absent for a folder grant.",
               "type": [
                 "string",
                 "null"
               ]
             },
             "agent_name": {
+              "default": null,
+              "description": "For a single-agent grant: the agent name. Absent (`null`) for a folder grant.",
               "type": [
                 "string",
                 "null"
               ]
             },
             "agent_session": {
-              "$ref": "#/schemas/success_response/$defs/AgentSessionInfo"
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/AgentSessionInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "For a single-agent grant: its latest harness session. Absent for a\nfolder grant."
+            },
+            "folder_deleted": {
+              "description": "For a dynamic folder grant in owner responses: `true` when `folder_id`\nno longer exists in `agent_groups`. Absent otherwise.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "folder_id": {
+              "description": "For a dynamic folder grant: the owner folder id (`AgentGroupFolder::id`).\nAbsent for a single-agent grant.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "folder_members": {
+              "description": "For a dynamic folder grant in owner responses (`guest.list`, etc.): the\nfolder's current live member names from `agent_groups` (empty if the\nfolder is empty or deleted). Never persisted in `guests.json` and absent\nfor single-agent grants.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "folder_name": {
+              "description": "For a dynamic folder grant: the folder display name (live from\n`agent_groups` when available, falling back to the stored name if the\nfolder was deleted). Absent for a single-agent grant.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "terminal_id": {
+              "default": "",
+              "description": "For a single-agent grant: the terminal id. Empty for a folder grant.",
               "type": "string"
             }
           },
-          "required": [
-            "terminal_id",
-            "agent_session"
-          ],
           "type": "object"
         },
         "GuestInfo": {
@@ -22140,6 +22202,11 @@
             "gram_upload_stream": {
               "default": false,
               "description": "The daemon serves `gram.upload.stream`, uploading a whole file over one\nconnection instead of one connection per chunk. Clients feature-detect this\nand otherwise fall back to per-chunk `gram.upload_chunk`.",
+              "type": "boolean"
+            },
+            "guest_folder_share": {
+              "default": false,
+              "description": "`guest.invite.create` accepts `folder_id` to dynamically share an owner\nfolder (`AgentGroupFolder`) with a guest. Access tracks live folder\nmembership automatically without new invites. Served on Unix default\nsessions only.",
               "type": "boolean"
             },
             "guest_relabel": {

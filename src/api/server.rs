@@ -486,6 +486,12 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         agent_background_work: true,
         gram_reply: true,
         agent_prompt_expected_occupant: true,
+        #[cfg(unix)]
+        guest_folder_share: crate::guest::session_serves_guests(
+            crate::session::active_name().as_deref(),
+        ),
+        #[cfg(not(unix))]
+        guest_folder_share: false,
     })
 }
 
@@ -4693,6 +4699,7 @@ mod tests {
                 agent_background_work: false,
                 gram_reply: false,
                 agent_prompt_expected_occupant: false,
+                guest_folder_share: false,
             }),
             None,
             None,
@@ -5593,6 +5600,10 @@ mod tests {
         assert_eq!(value["result"]["capabilities"]["guest_relabel"], cfg!(unix));
         assert_eq!(
             value["result"]["capabilities"]["guest_relabel_rev"],
+            cfg!(unix)
+        );
+        assert_eq!(
+            value["result"]["capabilities"]["guest_folder_share"],
             cfg!(unix)
         );
         assert_eq!(value["result"]["capabilities"]["pair_add_key"], cfg!(unix));
@@ -6608,7 +6619,8 @@ mod federation_tests {
         let mut fed = start_federation(one_peer("adm", CapabilityTier::Admin));
         for method in [
             Method::GuestInviteCreate(GuestInviteCreateParams {
-                target: "w1:p1".into(),
+                target: Some("w1:p1".into()),
+                folder_id: None,
                 name: "friend".into(),
                 owner_name: "Jerry".into(),
                 machine_label: "Mac".into(),

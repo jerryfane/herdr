@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::path::Path;
 
+use crate::api::schema::AgentGroups;
 use crate::persist::gram::{GramDirection, GramItem};
 
 use super::{store, GuestPrincipal};
@@ -18,13 +19,16 @@ const READ_FILE: &str = "gram-read.json";
 /// Read marks per guest id.
 type ReadMarks = BTreeMap<String, BTreeSet<String>>;
 
-/// Whether `item` is in the guest's shared Gram: a Gram the granted agent
-/// itself sent (see [`super::grant_sent`]), or the guest's own post to it,
-/// created since the guest accepted. It does not depend on the agent running
-/// now: what qualifies is fixed by who sent it, so history stays readable
-/// while the grant is paused and nothing new can qualify meanwhile. A Gram
-/// from before the owner renamed the agent names it by the name it had then.
-pub(crate) fn visible(guest: &GuestPrincipal, item: &GramItem) -> bool {
+/// Whether `item` is in the guest's shared Gram: a Gram the granted agent (or
+/// an agent currently in the shared folder) itself sent, or the guest's own
+/// post to it, created since the guest accepted. For folder grants, `groups`
+/// supplies the live folder membership; without `groups` a folder grant fails
+/// closed.
+pub(crate) fn visible_with_groups(
+    guest: &GuestPrincipal,
+    item: &GramItem,
+    groups: Option<&AgentGroups>,
+) -> bool {
     visible_in(
         &guest.grant,
         &guest.former_names,
@@ -33,11 +37,16 @@ pub(crate) fn visible(guest: &GuestPrincipal, item: &GramItem) -> bool {
         guest.created_ms,
         &guest.name,
         item,
+        groups,
     )
 }
 
-/// [`visible`] for a stored guest record.
-pub(crate) fn visible_to(guest: &store::GuestRecord, item: &GramItem) -> bool {
+/// [`visible_with_groups`] for a stored guest record.
+pub(crate) fn visible_to(
+    guest: &store::GuestRecord,
+    item: &GramItem,
+    groups: Option<&AgentGroups>,
+) -> bool {
     visible_in(
         &guest.grant,
         &guest.former_names,
@@ -46,9 +55,11 @@ pub(crate) fn visible_to(guest: &store::GuestRecord, item: &GramItem) -> bool {
         guest.created_ms,
         &guest.name,
         item,
+        groups,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn visible_in(
     grant: &crate::api::schema::GuestGrantInfo,
     former_names: &[store::FormerName],
@@ -57,8 +68,32 @@ fn visible_in(
     created_ms: u64,
     name: &str,
     item: &GramItem,
+    groups: Option<&AgentGroups>,
 ) -> bool {
-    if grant.agent_name.is_none() || item.created_unix_ms < created_ms {
+    if item.created_unix_ms < created_ms {
+        return false;
+    }
+    if let Some(folder_id) = grant.folder_id() {
+        let Some(folder) =
+            groups.and_then(|groups| groups.folders.iter().find(|folder| folder.id == folder_id))
+        else {
+            return false;
+        };
+        let in_folder = |agent: &str| folder.members.iter().any(|member| member == agent);
+        return match item.direction {
+            GramDirection::AgentToOwner => {
+                in_folder(&item.from)
+                    && item
+                        .sender
+                        .as_ref()
+                        .is_some_and(|sender| sender.agent.is_some())
+            }
+            GramDirection::OwnerToAgent => {
+                item.to.as_deref().is_some_and(in_folder) && item.from == super::post_from(name)
+            }
+        };
+    }
+    if grant.agent_name.is_none() {
         return false;
     }
     // The agent's name now, or a name it had when the Gram was created.
@@ -87,17 +122,25 @@ fn visible_in(
 }
 
 /// Whether an active guest, sharing the Gram or not, could see `item`.
-pub(crate) fn any_guest_may_see(guests: &[store::GuestRecord], item: &GramItem) -> bool {
+pub(crate) fn any_guest_may_see(
+    guests: &[store::GuestRecord],
+    item: &GramItem,
+    groups: Option<&AgentGroups>,
+) -> bool {
     guests
         .iter()
-        .any(|guest| !guest.revoked && visible_to(guest, item))
+        .any(|guest| !guest.revoked && visible_to(guest, item, groups))
 }
 
 /// Whether an active guest sharing the Gram can see `item`.
-pub(crate) fn any_guest_sees(guests: &[store::GuestRecord], item: &GramItem) -> bool {
+pub(crate) fn any_guest_sees(
+    guests: &[store::GuestRecord],
+    item: &GramItem,
+    groups: Option<&AgentGroups>,
+) -> bool {
     guests
         .iter()
-        .any(|guest| !guest.revoked && guest.share_gram && visible_to(guest, item))
+        .any(|guest| !guest.revoked && guest.share_gram && visible_to(guest, item, groups))
 }
 
 /// The guest's Gram: this machine's store and, on a Gram-relay remote, the
@@ -118,6 +161,7 @@ pub(crate) fn items(guest: &GuestPrincipal) -> Vec<GramItem> {
 pub(crate) fn list(
     guest: &GuestPrincipal,
     items: &[GramItem],
+    groups: Option<&AgentGroups>,
     limit: Option<usize>,
     before_id: Option<&str>,
 ) -> Result<(Vec<serde_json::Value>, bool), &'static str> {
@@ -126,7 +170,10 @@ pub(crate) fn list(
         return Err("limit must be 1 to 500");
     }
     // The store keeps messages oldest first.
-    let mut newest_first = items.iter().rev().filter(|item| visible(guest, item));
+    let mut newest_first = items
+        .iter()
+        .rev()
+        .filter(|item| visible_with_groups(guest, item, groups));
     if let Some(before_id) = before_id {
         if !newest_first.any(|item| item.id == before_id) {
             return Err("before_id is not a message in this list");
@@ -154,6 +201,11 @@ fn view(item: &GramItem, read: &BTreeSet<String>) -> serde_json::Value {
         "created_unix_ms": item.created_unix_ms,
         "read": own_post || read.contains(&item.id),
     });
+    if own_post {
+        if let Some(to) = &item.to {
+            view["to"] = serde_json::json!(to);
+        }
+    }
     if let Some(file) = &item.file {
         view["file"] = serde_json::json!({
             "name": file.name,

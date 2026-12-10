@@ -5,14 +5,23 @@ use serde::{Deserialize, Serialize};
 
 use super::agents::AgentSessionInfo;
 
-/// `guest.invite.create`: invite one named guest to one live local agent.
-/// With `machine`, the coordinator routes the call to that saved SSH machine
-/// and `target` names the agent there.
+/// `guest.invite.create`: invite one named guest to one live local agent
+/// (`target`) or dynamically to one owner folder (`folder_id`). Pass either
+/// `target` or `folder_id`, never both or neither. With `machine`, the
+/// coordinator routes the call to that saved SSH machine and `target` /
+/// `folder_id` names the agent or folder there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GuestInviteCreateParams {
     /// Agent pane id or agent name. The agent must be named, running and have a
-    /// stable harness session.
-    pub target: String,
+    /// stable harness session. Mutually exclusive with `folder_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Owner folder id (`AgentGroupFolder::id`) to share dynamically. Live
+    /// folder membership in `agent_groups` decides which agents the guest may
+    /// use; adding or removing agents takes effect immediately. Mutually
+    /// exclusive with `target`. Served where ping reports `guest_folder_share`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<String>,
     /// Guest name, `^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$`. Prompts arrive labeled
     /// `<name> (via HerdrUp): `.
     pub name: String,
@@ -131,18 +140,84 @@ pub struct GuestAgentProbeParams {
     pub target: Option<String>,
 }
 
-/// The one agent a guest may use: the agent with this name and kind in this
-/// terminal. A restarted agent keeps the grant, and `agent_session` follows
-/// its latest harness session.
+/// What a guest may use: either one agent (the agent with this name and kind
+/// in this terminal; a restarted agent keeps the grant and `agent_session`
+/// follows its latest harness session) or an owner folder (`folder_id`, whose
+/// live membership in `agent_groups` decides which agents the guest may use).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GuestGrantInfo {
+    /// For a single-agent grant: the terminal id. Empty for a folder grant.
+    #[serde(default)]
     pub terminal_id: String,
+    /// For a single-agent grant: the agent name. Absent (`null`) for a folder grant.
+    #[serde(default)]
     pub agent_name: Option<String>,
     /// Agent kind at invite time, for example `claude`. Grants from before
-    /// this field use `agent_session.agent`.
+    /// this field use `agent_session.agent`. Absent for a folder grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_kind: Option<String>,
-    pub agent_session: AgentSessionInfo,
+    /// For a single-agent grant: its latest harness session. Absent for a
+    /// folder grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session: Option<AgentSessionInfo>,
+    /// For a dynamic folder grant: the owner folder id (`AgentGroupFolder::id`).
+    /// Absent for a single-agent grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<String>,
+    /// For a dynamic folder grant: the folder display name (live from
+    /// `agent_groups` when available, falling back to the stored name if the
+    /// folder was deleted). Absent for a single-agent grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_name: Option<String>,
+    /// For a dynamic folder grant in owner responses (`guest.list`, etc.): the
+    /// folder's current live member names from `agent_groups` (empty if the
+    /// folder is empty or deleted). Never persisted in `guests.json` and absent
+    /// for single-agent grants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_members: Option<Vec<String>>,
+    /// For a dynamic folder grant in owner responses: `true` when `folder_id`
+    /// no longer exists in `agent_groups`. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_deleted: Option<bool>,
+}
+
+impl GuestGrantInfo {
+    /// Whether this grant dynamically tracks an owner folder.
+    pub fn is_folder(&self) -> bool {
+        self.folder_id.is_some()
+    }
+
+    /// The owner folder id when this is a dynamic folder grant.
+    pub fn folder_id(&self) -> Option<&str> {
+        self.folder_id.as_deref()
+    }
+
+    /// Construct a dynamic folder grant.
+    #[cfg(unix)]
+    pub fn folder(folder_id: String, folder_name: String) -> Self {
+        Self {
+            terminal_id: String::new(),
+            agent_name: None,
+            agent_kind: None,
+            agent_session: None,
+            folder_id: Some(folder_id),
+            folder_name: Some(folder_name),
+            folder_members: None,
+            folder_deleted: None,
+        }
+    }
+
+    /// Whether two grants cover the exact same scope (same folder id, or same
+    /// single-agent terminal id). Used when re-inviting replaces an earlier
+    /// share without touching unrelated shares.
+    #[cfg(unix)]
+    pub(crate) fn same_scope(&self, other: &Self) -> bool {
+        match (&self.folder_id, &other.folder_id) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => !self.terminal_id.is_empty() && self.terminal_id == other.terminal_id,
+            _ => false,
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -150,7 +225,8 @@ impl GuestGrantInfo {
     pub fn kind(&self) -> &str {
         self.agent_kind
             .as_deref()
-            .unwrap_or(&self.agent_session.agent)
+            .or_else(|| self.agent_session.as_ref().map(|s| s.agent.as_str()))
+            .unwrap_or("")
     }
 }
 
@@ -286,8 +362,16 @@ pub struct GuestAuditEntry {
     pub name: String,
     pub fingerprint: String,
     pub event: GuestAuditEvent,
-    /// Terminal id of the granted pane.
+    /// Terminal id of the granted pane (or the resolved target terminal id for
+    /// a folder guest acting on an agent; empty for folder-level lifecycle
+    /// events).
     pub pane: String,
+    /// Folder id when this entry belongs to a dynamic folder share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<String>,
+    /// Resolved agent name when a folder guest acted on a specific agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

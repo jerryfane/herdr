@@ -32,8 +32,8 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use crate::api::schema::{
-    AgentInfo, GuestAuditEntry, GuestAuditEvent, GuestAuditFile, GuestGrantInfo, GuestInfo,
-    GuestInviteInfo, GuestLinkInfo, GuestLinkState,
+    AgentGroups, AgentInfo, GuestAuditEntry, GuestAuditEvent, GuestAuditFile, GuestGrantInfo,
+    GuestInfo, GuestInviteInfo, GuestLinkInfo, GuestLinkState,
 };
 use store::{
     AccountHello, AdmitOutcome, DeviceRemoval, RelabelScope, RevokeTarget, Revoked, ShortInvite,
@@ -178,13 +178,30 @@ impl GuestPrincipal {
         text: Option<String>,
         file: Option<GuestAuditFile>,
     ) {
+        self.audit_for_agent(event, method, text, file, &self.grant.terminal_id, None);
+    }
+
+    /// Record one audit event targeting a specific resolved agent (used by
+    /// folder grants to record `folder_id`, resolved `terminal_id`, and
+    /// `agent_name`). Audit failures are logged, never fatal.
+    pub(crate) fn audit_for_agent(
+        &self,
+        event: GuestAuditEvent,
+        method: Option<&str>,
+        text: Option<String>,
+        file: Option<GuestAuditFile>,
+        terminal_id: &str,
+        agent_name: Option<&str>,
+    ) {
         let entry = GuestAuditEntry {
             ts_ms: store::now_ms(),
             guest_id: self.guest_id.clone(),
             name: self.name.clone(),
             fingerprint: self.fingerprint.clone(),
             event,
-            pane: self.grant.terminal_id.clone(),
+            pane: terminal_id.to_string(),
+            folder_id: self.grant.folder_id.clone(),
+            agent_name: agent_name.map(str::to_string),
             method: method.map(str::to_string),
             text,
             file,
@@ -212,21 +229,23 @@ pub(crate) fn post_from(name: &str) -> String {
 
 /// The grant names the agent with this name and kind in this terminal. The
 /// harness session may change: a restarted agent keeps its guest. The name
-/// follows the owner's renames (see [`follow_rename`]).
+/// follows the owner's renames (see [`follow_rename`]). Folder grants never
+/// match single-agent helpers.
 pub(crate) fn grant_names(
     grant: &GuestGrantInfo,
     terminal_id: &str,
     name: Option<&str>,
     kind: &str,
 ) -> bool {
-    grant.agent_name.is_some()
+    !grant.is_folder()
+        && grant.agent_name.is_some()
         && grant.agent_name.as_deref() == name
         && grant_holds(grant, terminal_id, kind)
 }
 
 /// The grant's terminal and agent kind, whatever the agent is called.
 fn grant_holds(grant: &GuestGrantInfo, terminal_id: &str, kind: &str) -> bool {
-    grant.terminal_id == terminal_id && same_kind(kind, grant.kind())
+    !grant.is_folder() && grant.terminal_id == terminal_id && same_kind(kind, grant.kind())
 }
 
 /// A Gram to the owner came from the granted agent: sent from its terminal,
@@ -358,12 +377,13 @@ fn recreated_in<'a>(
     terminals: &std::collections::HashSet<String>,
     holders: &'a [SessionHolder],
 ) -> Option<&'a SessionHolder> {
-    if terminals.contains(&grant.terminal_id) {
+    if grant.is_folder() || terminals.contains(&grant.terminal_id) {
         return None;
     }
+    let grant_session = grant.agent_session.as_ref()?;
     let mut holding = holders
         .iter()
-        .filter(|holder| holder.session == grant.agent_session);
+        .filter(|holder| &holder.session == grant_session);
     let holder = holding.next()?;
     if holding.next().is_some() {
         return None;
@@ -558,6 +578,16 @@ pub(crate) fn admit_with(
     device_pub: [u8; 32],
     hello: &serde_json::Value,
 ) -> Admission {
+    admit_with_groups(dir, env, device_pub, hello, None)
+}
+
+pub(crate) fn admit_with_groups(
+    dir: PathBuf,
+    env: &account::Env<'_>,
+    device_pub: [u8; 32],
+    hello: &serde_json::Value,
+    groups: Option<&AgentGroups>,
+) -> Admission {
     let now = store::now_ms();
     let statement = account_hello(&dir, env, &device_pub, hello, now);
     let outcome = match store::admit_in(&dir, &device_pub, hello, &statement, now) {
@@ -629,6 +659,30 @@ pub(crate) fn admit_with(
         // reply (see `serve_session` in the API's guest gate).
         "features": {"gram": record.share_gram, "push": true, "multi_request": true},
     });
+    if let Some(folder_id) = record.grant.folder_id() {
+        let loaded;
+        let groups = match groups {
+            Some(groups) => groups,
+            None => {
+                loaded = crate::persist::agent_groups::AgentGroupsStore::open(
+                    crate::persist::agent_groups::AgentGroupsStore::default_root(),
+                )
+                .get();
+                &loaded
+            }
+        };
+        let live_folder = groups.folders.iter().find(|folder| folder.id == folder_id);
+        let folder_name = live_folder
+            .map(|folder| folder.name.as_str())
+            .or(record.grant.folder_name.as_deref())
+            .unwrap_or(folder_id);
+        reply["folder"] = serde_json::json!({
+            "id": folder_id,
+            "name": folder_name,
+            "deleted": live_folder.is_none(),
+        });
+        reply["features"]["folder"] = serde_json::json!(true);
+    }
     // An account-bound session ends at this deadline unless the guest sends
     // `{"t":"account.refresh","account":"<jws>"}` before it.
     if let Some(session) = &account {
@@ -646,11 +700,17 @@ fn device_added_alert(
     record: &store::GuestRecord,
     device: &store::AccountDevice,
 ) -> crate::push::PushNotification {
-    let agent = record
-        .grant
-        .agent_name
-        .as_deref()
-        .unwrap_or(&record.grant.terminal_id);
+    let target = if let Some(folder_id) = record.grant.folder_id() {
+        let folder_name = record.grant.folder_name.as_deref().unwrap_or(folder_id);
+        format!("folder {folder_name}")
+    } else {
+        record
+            .grant
+            .agent_name
+            .as_deref()
+            .unwrap_or(&record.grant.terminal_id)
+            .to_string()
+    };
     let device_name = if device.device.is_empty() {
         "A new device"
     } else {
@@ -658,7 +718,10 @@ fn device_added_alert(
     };
     crate::push::PushNotification {
         title: format!("{} added a device", record.name),
-        body: format!("{device_name} ({}) can now use {agent}", device.fingerprint),
+        body: format!(
+            "{device_name} ({}) can now use {target}",
+            device.fingerprint
+        ),
         pane_id: String::new(),
         workspace_id: String::new(),
         kind: crate::push::PushKind::GuestDevice,
@@ -913,18 +976,14 @@ impl InviteRelay {
     }
 }
 
-/// `guest.invite.create` after the app resolved `agent` and its live check.
-pub(crate) fn create_invite(
-    agent: &AgentInfo,
-    running: bool,
+/// Validate common invite parameters (`session`, `name`, `owner_name`,
+/// `machine_label`, `ttl_secs`).
+fn validate_invite_params(
     name: &str,
     owner_name: &str,
     machine_label: &str,
-    machine_label_rev: u64,
     ttl_secs: Option<u64>,
-    share_gram: bool,
-    relay: &InviteRelay,
-) -> Result<(GuestInviteInfo, String, String), OwnerError> {
+) -> Result<u64, OwnerError> {
     invite_session_check(crate::session::active_name().as_deref())?;
     if !store::valid_guest_name(name) {
         return Err((
@@ -946,7 +1005,84 @@ pub(crate) fn create_invite(
             ),
         ));
     }
+    Ok(ttl_secs)
+}
+
+/// `guest.invite.create` after the app resolved `agent` and its live check.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_invite(
+    agent: &AgentInfo,
+    running: bool,
+    name: &str,
+    owner_name: &str,
+    machine_label: &str,
+    machine_label_rev: u64,
+    ttl_secs: Option<u64>,
+    share_gram: bool,
+    relay: &InviteRelay,
+) -> Result<(GuestInviteInfo, String, String), OwnerError> {
+    let ttl_secs = validate_invite_params(name, owner_name, machine_label, ttl_secs)?;
     let grant = invite_grant(agent, running)?;
+    create_invite_with_grant(
+        grant,
+        name,
+        owner_name,
+        machine_label,
+        machine_label_rev,
+        ttl_secs,
+        share_gram,
+        relay,
+        None,
+    )
+}
+
+/// `guest.invite.create` for a dynamic owner folder (`folder_id`). Validates
+/// `folder_id` exists in live `groups` (default session only).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_folder_invite(
+    groups: &AgentGroups,
+    folder_id: &str,
+    name: &str,
+    owner_name: &str,
+    machine_label: &str,
+    machine_label_rev: u64,
+    ttl_secs: Option<u64>,
+    share_gram: bool,
+    relay: &InviteRelay,
+) -> Result<(GuestInviteInfo, String, String), OwnerError> {
+    let ttl_secs = validate_invite_params(name, owner_name, machine_label, ttl_secs)?;
+    let Some(folder) = groups.folders.iter().find(|folder| folder.id == folder_id) else {
+        return Err((
+            "folder_not_found",
+            format!("no folder with id {folder_id:?}"),
+        ));
+    };
+    let grant = GuestGrantInfo::folder(folder.id.clone(), folder.name.clone());
+    create_invite_with_grant(
+        grant,
+        name,
+        owner_name,
+        machine_label,
+        machine_label_rev,
+        ttl_secs,
+        share_gram,
+        relay,
+        Some(groups),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_invite_with_grant(
+    grant: GuestGrantInfo,
+    name: &str,
+    owner_name: &str,
+    machine_label: &str,
+    machine_label_rev: u64,
+    ttl_secs: u64,
+    share_gram: bool,
+    relay: &InviteRelay,
+    groups: Option<&AgentGroups>,
+) -> Result<(GuestInviteInfo, String, String), OwnerError> {
     let dir = store::guest_dir();
     let (host, node_secret) = store::load_host(&dir).map_err(io_error)?;
     let invite = store::create_invite(
@@ -963,7 +1099,11 @@ pub(crate) fn create_invite(
     .map_err(io_error)?;
     notify_changes();
     let (url, web_url) = share_links(&dir, relay, &host, &node_secret, &invite);
-    Ok((invite.record.info(), url, web_url))
+    let mut info = invite.record.info();
+    if let Some(groups) = groups {
+        enrich_folder_grant(&mut info.grant, groups);
+    }
+    Ok((info, url, web_url))
 }
 
 /// The app link and the web link for a new invite: the short web link when
@@ -1084,21 +1224,54 @@ fn invite_grant(agent: &AgentInfo, running: bool) -> Result<GuestGrantInfo, Owne
         terminal_id: agent.terminal_id.clone(),
         agent_name: Some(agent_name),
         agent_kind: agent.agent.clone(),
-        agent_session,
+        agent_session: Some(agent_session),
+        folder_id: None,
+        folder_name: None,
+        folder_members: None,
+        folder_deleted: None,
     })
 }
 
+/// Overlay live folder name, current member list, and deletion flag from
+/// `groups` onto a folder grant for owner-facing RPC responses.
+pub(crate) fn enrich_folder_grant(grant: &mut GuestGrantInfo, groups: &AgentGroups) {
+    let Some(folder_id) = grant.folder_id.as_deref() else {
+        return;
+    };
+    if let Some(folder) = groups.folders.iter().find(|folder| folder.id == folder_id) {
+        grant.folder_name = Some(folder.name.clone());
+        grant.folder_members = Some(folder.members.clone());
+        grant.folder_deleted = None;
+    } else {
+        grant.folder_members = Some(Vec::new());
+        grant.folder_deleted = Some(true);
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn list() -> Result<(Vec<GuestInfo>, Vec<GuestInviteInfo>, GuestLinkInfo), OwnerError> {
+    list_with_groups(None)
+}
+
+pub(crate) fn list_with_groups(
+    groups: Option<&AgentGroups>,
+) -> Result<(Vec<GuestInfo>, Vec<GuestInviteInfo>, GuestLinkInfo), OwnerError> {
     let store = store::load_store(&store::guest_dir()).map_err(io_error)?;
-    Ok((
-        store.guests.iter().map(store::GuestRecord::info).collect(),
-        store
-            .invites
-            .iter()
-            .map(store::InviteRecord::info)
-            .collect(),
-        link_info(),
-    ))
+    let mut guests: Vec<GuestInfo> = store.guests.iter().map(store::GuestRecord::info).collect();
+    let mut invites: Vec<GuestInviteInfo> = store
+        .invites
+        .iter()
+        .map(store::InviteRecord::info)
+        .collect();
+    if let Some(groups) = groups {
+        for guest in &mut guests {
+            enrich_folder_grant(&mut guest.grant, groups);
+        }
+        for invite in &mut invites {
+            enrich_folder_grant(&mut invite.grant, groups);
+        }
+    }
+    Ok((guests, invites, link_info()))
 }
 
 /// Revoke a guest, every share of a person, or delete an invite. Returns the
@@ -1215,9 +1388,17 @@ fn forget_guest(dir: &std::path::Path, guest_id: &str) {
 /// Drop the Gram copies no active sharing guest can see any more, and the
 /// witnessed records no active guest could.
 fn prune_mirror(dir: &std::path::Path) {
+    let groups = crate::persist::agent_groups::AgentGroupsStore::open(
+        crate::persist::agent_groups::AgentGroupsStore::default_root(),
+    )
+    .get();
     let pruned = store::load_store(dir).and_then(|store| {
-        mirror::prune(dir, |item| gram::any_guest_sees(&store.guests, item))?;
-        mirror::forget_witnessed(dir, |item| gram::any_guest_may_see(&store.guests, item))
+        mirror::prune(dir, |item| {
+            gram::any_guest_sees(&store.guests, item, Some(&groups))
+        })?;
+        mirror::forget_witnessed(dir, |item| {
+            gram::any_guest_may_see(&store.guests, item, Some(&groups))
+        })
     });
     if let Err(err) = pruned {
         tracing::warn!(err = %err, "guest gram copies prune failed");
@@ -2063,5 +2244,376 @@ mod tests {
         assert_eq!(delete.path, format!("/v1/invite/{id}"));
         let (host, _) = store::load_host(&dir.0).unwrap();
         assert_eq!(delete.headers["x-herdr-host"], host.host_id);
+    }
+
+    #[test]
+    fn folder_share_invite_payload_hello_reply_replacement_and_legacy_compat() {
+        use crate::api::schema::AgentGroupFolder;
+
+        let dir = store::tests::TempDir::new("folder-share-core");
+        let groups = AgentGroups {
+            revision: 1,
+            folders: vec![
+                AgentGroupFolder {
+                    id: "f-rev".into(),
+                    name: "Reviews".into(),
+                    order: 0,
+                    members: vec!["llm-opt".into()],
+                },
+                AgentGroupFolder {
+                    id: "f-ops".into(),
+                    name: "Ops".into(),
+                    order: 1,
+                    members: vec!["other-agent".into()],
+                },
+            ],
+            stars: vec![],
+        };
+
+        // Create two folder invites on the same host and verify sealed payload shape.
+        let (host, node_secret) = store::load_host(&dir.0).unwrap();
+        let node_pub = store::x25519_public(&node_secret);
+        let f1_grant = GuestGrantInfo::folder("f-rev".into(), "Reviews".into());
+        let f2_grant = GuestGrantInfo::folder("f-ops".into(), "Ops".into());
+
+        let inv1 = store::create_invite(
+            &dir.0,
+            "alice",
+            f1_grant.clone(),
+            "Jerry",
+            "Mac Studio",
+            0,
+            3600,
+            true,
+            store::now_ms(),
+        )
+        .unwrap();
+        let payload1: serde_json::Value = serde_json::from_str(&store::invite_payload(
+            "https://guest.example",
+            &host,
+            &node_pub,
+            &inv1,
+            true,
+        ))
+        .unwrap();
+        assert_eq!(payload1["folder_id"], "f-rev");
+        assert_eq!(payload1["folder_name"], "Reviews");
+        assert!(payload1["agent_name"].is_null());
+        assert_eq!(payload1["acct"], 1);
+
+        // Single-agent invite payload stays byte-for-byte free of folder fields.
+        let single_inv = invite_in(&dir.0, false);
+        let single_payload: serde_json::Value = serde_json::from_str(&store::invite_payload(
+            "https://guest.example",
+            &host,
+            &node_pub,
+            &single_inv,
+            false,
+        ))
+        .unwrap();
+        assert!(single_payload.get("folder_id").is_none());
+        assert!(single_payload.get("folder_name").is_none());
+        assert_eq!(single_payload["agent_name"], "llm-opt");
+
+        // Accept f1 invite: hello reply reports live folder metadata and features.folder = true.
+        let hello1 = json!({"v": 1, "invite_id": inv1.record.invite_id, "secret": inv1.secret, "device": "iPhone"});
+        let Admission::Admitted {
+            principal: p1,
+            reply: r1,
+            ..
+        } = admit_with_groups(
+            dir.0.clone(),
+            &account::Env::PRODUCTION,
+            [9; 32],
+            &hello1,
+            Some(&groups),
+        )
+        else {
+            panic!("f1 invite should be admitted");
+        };
+        assert_eq!(
+            r1["folder"],
+            json!({"id": "f-rev", "name": "Reviews", "deleted": false})
+        );
+        assert_eq!(
+            r1["features"],
+            json!({"gram": true, "push": true, "multi_request": true, "folder": true})
+        );
+
+        // Accepting a DIFFERENT folder invite on the same device keeps BOTH grants active!
+        let inv2 = store::create_invite(
+            &dir.0,
+            "alice",
+            f2_grant,
+            "Jerry",
+            "Mac Studio",
+            0,
+            3600,
+            false,
+            store::now_ms(),
+        )
+        .unwrap();
+        let hello2 = json!({"v": 1, "invite_id": inv2.record.invite_id, "secret": inv2.secret, "device": "iPhone"});
+        let Admission::Admitted {
+            principal: p2,
+            reply: r2,
+            ..
+        } = admit_with_groups(
+            dir.0.clone(),
+            &account::Env::PRODUCTION,
+            [9; 32],
+            &hello2,
+            Some(&groups),
+        )
+        else {
+            panic!("f2 invite should be admitted");
+        };
+        assert_eq!(r2["folder"]["id"], "f-ops");
+        assert!(p1.current().is_some(), "f1 grant must NOT be revoked by f2");
+        assert!(p2.current().is_some());
+
+        // Returning hello reflects live folder rename AND fallback on folder delete.
+        let renamed_groups = AgentGroups {
+            revision: 2,
+            folders: vec![AgentGroupFolder {
+                id: "f-rev".into(),
+                name: "Code Reviews".into(),
+                order: 0,
+                members: vec!["llm-opt".into()],
+            }],
+            stars: vec![],
+        };
+        let Admission::Admitted {
+            reply: r1_renamed, ..
+        } = admit_with_groups(
+            dir.0.clone(),
+            &account::Env::PRODUCTION,
+            [9; 32],
+            &json!({"v": 1, "guest_id": p1.guest_id}),
+            Some(&renamed_groups),
+        )
+        else {
+            panic!("returning f1 guest should be admitted");
+        };
+        assert_eq!(
+            r1_renamed["folder"],
+            json!({"id": "f-rev", "name": "Code Reviews", "deleted": false})
+        );
+        let Admission::Admitted {
+            reply: r2_deleted, ..
+        } = admit_with_groups(
+            dir.0.clone(),
+            &account::Env::PRODUCTION,
+            [9; 32],
+            &json!({"v": 1, "guest_id": p2.guest_id}),
+            Some(&renamed_groups),
+        )
+        else {
+            panic!("returning f2 guest should still complete hello with deleted=true");
+        };
+        assert_eq!(
+            r2_deleted["folder"],
+            json!({"id": "f-ops", "name": "Ops", "deleted": true})
+        );
+
+        // Re-inviting the SAME folder replaces ONLY the old f1 grant, leaving f2 intact.
+        let inv1_re = store::create_invite(
+            &dir.0,
+            "alice",
+            f1_grant,
+            "Jerry",
+            "Mac Studio",
+            0,
+            3600,
+            false,
+            store::now_ms(),
+        )
+        .unwrap();
+        let hello1_re = json!({"v": 1, "invite_id": inv1_re.record.invite_id, "secret": inv1_re.secret, "device": "iPhone"});
+        let Admission::Admitted {
+            principal: p1_re, ..
+        } = admit_with_groups(
+            dir.0.clone(),
+            &account::Env::PRODUCTION,
+            [9; 32],
+            &hello1_re,
+            Some(&groups),
+        )
+        else {
+            panic!("re-invite for f1 should be admitted");
+        };
+        assert!(p1.current().is_none(), "old f1 grant should be replaced");
+        assert!(p1_re.current().is_some());
+        assert!(p2.current().is_some(), "f2 grant must stay active");
+
+        // Legacy single-agent guests.json without any folder fields deserializes cleanly.
+        let legacy_json = json!({
+            "guests": [{
+                "guest_id": "legacy-g1",
+                "name": "oldfriend",
+                "device_pub": store::b64url(&[7; 32]),
+                "fingerprint": store::fingerprint(&[7; 32]),
+                "device": "iPhone",
+                "grant": {
+                    "terminal_id": "term_legacy",
+                    "agent_name": "legacy-agent",
+                    "agent_kind": "pi",
+                    "agent_session": {"source": "herdr", "agent": "pi", "kind": "id", "value": "s-old"}
+                },
+                "owner_name": "Jerry",
+                "machine_label": "Old Mac",
+                "created_ms": 1000,
+                "last_seen_ms": 2000,
+                "revoked": false,
+                "share_gram": false
+            }],
+            "invites": []
+        });
+        let legacy_dir = store::tests::TempDir::new("folder-legacy");
+        store::ensure_dir(&legacy_dir.0).unwrap();
+        store::write_private(
+            &legacy_dir.0.join("guests.json"),
+            serde_json::to_string(&legacy_json).unwrap().as_bytes(),
+        )
+        .unwrap();
+        let loaded = store::load_store(&legacy_dir.0).unwrap();
+        assert_eq!(loaded.guests.len(), 1);
+        assert!(!loaded.guests[0].grant.is_folder());
+        assert_eq!(loaded.guests[0].grant.terminal_id, "term_legacy");
+        assert_eq!(
+            loaded.guests[0].grant.agent_session.as_ref().unwrap().value,
+            "s-old"
+        );
+        let Admission::Admitted {
+            reply: legacy_reply,
+            ..
+        } = admit_in(legacy_dir.0.clone(), [7; 32], &json!({"v": 1}))
+        else {
+            panic!("legacy single-agent guest must still be admitted");
+        };
+        assert!(legacy_reply.get("folder").is_none());
+        assert!(legacy_reply["features"].get("folder").is_none());
+        assert_eq!(legacy_reply["agent"]["name"], "legacy-agent");
+    }
+
+    #[test]
+    fn folder_share_account_bound_multi_device_and_remove_device() {
+        use crate::api::schema::AgentGroupFolder;
+
+        let dir = store::tests::TempDir::new("folder-acct");
+        let (host, _) = store::load_host(&dir.0).unwrap();
+        let groups = AgentGroups {
+            revision: 1,
+            folders: vec![AgentGroupFolder {
+                id: "f-team".into(),
+                name: "Team".into(),
+                order: 0,
+                members: vec!["llm-opt".into()],
+            }],
+            stars: vec![],
+        };
+        let inv = store::create_invite(
+            &dir.0,
+            "alice",
+            GuestGrantInfo::folder("f-team".into(), "Team".into()),
+            "Jerry",
+            "Mac Studio",
+            0,
+            3600,
+            true,
+            store::now_ms(),
+        )
+        .unwrap();
+
+        let issuer = account::tests::Issuer::new("k1");
+        let keys = account::tests::KeyServer::serving(issuer.jwks());
+        let settings = || account::Settings {
+            enabled: true,
+            ..account::tests::settings()
+        };
+        let fetch = |issuer_url: &str| keys.fetch(issuer_url);
+        let notify = |_alert: crate::push::PushNotification| {};
+        let env = account::Env {
+            settings: &settings,
+            fetch_keys: &fetch,
+            notify_owner: &notify,
+        };
+        let dev1 = [11u8; 32];
+        let dev2 = [22u8; 32];
+        let jws1 = issuer.statement(&host.host_id, &dev1, "sub-FolderAlice-012345678");
+        let jws2 = issuer.statement(&host.host_id, &dev2, "sub-FolderAlice-012345678");
+
+        // Device 1 accepts once and binds the folder share to the account.
+        let Admission::Admitted {
+            principal: p1,
+            reply: r1,
+            account: Some(_),
+        } = admit_with_groups(
+            dir.0.clone(),
+            &env,
+            dev1,
+            &json!({
+                "v": 1,
+                "invite_id": inv.record.invite_id,
+                "secret": inv.secret,
+                "device": "iPhone",
+                "account": jws1,
+            }),
+            Some(&groups),
+        )
+        else {
+            panic!("account-bound folder invite should be admitted on device 1");
+        };
+        assert_eq!(r1["folder"]["id"], "f-team");
+        assert_eq!(r1["features"]["folder"], true);
+
+        // Device 2 (same account, zero new invites!) connects immediately to the same folder share.
+        let Admission::Admitted {
+            principal: p2,
+            reply: r2,
+            account: Some(_),
+        } = admit_with_groups(
+            dir.0.clone(),
+            &env,
+            dev2,
+            &json!({"v": 1, "guest_id": p1.guest_id, "device": "iPad", "account": jws2}),
+            Some(&groups),
+        )
+        else {
+            panic!("device 2 on same account should auto-join the folder share");
+        };
+        assert_eq!(p2.guest_id, p1.guest_id);
+        assert_eq!(r2["folder"]["id"], "f-team");
+
+        // Owner removes device 2 -> device 2 is refused, device 1 keeps access.
+        let fp2 = store::fingerprint(&dev2);
+        let removed = remove_device_at(&dir.0, &p1.guest_id, &fp2)
+            .unwrap()
+            .unwrap();
+        assert!(removed
+            .0
+            .devices
+            .iter()
+            .any(|d| d.fingerprint == fp2 && d.removed));
+        assert!(matches!(
+            admit_with_groups(
+                dir.0.clone(),
+                &env,
+                dev2,
+                &json!({"v": 1, "guest_id": p1.guest_id, "account": jws2}),
+                Some(&groups),
+            ),
+            Admission::Refused(account::codes::DEVICE_REMOVED)
+        ));
+        assert!(matches!(
+            admit_with_groups(
+                dir.0.clone(),
+                &env,
+                dev1,
+                &json!({"v": 1, "guest_id": p1.guest_id, "account": jws1}),
+                Some(&groups),
+            ),
+            Admission::Admitted { .. }
+        ));
     }
 }

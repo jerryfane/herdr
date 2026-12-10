@@ -1088,6 +1088,7 @@ fn ping_advertises_the_menu_flags_the_scope_allows_and_the_host_has() {
     );
     assert!(chat.get("guest_relabel").is_none(), "{chat}");
     assert!(chat.get("guest_relabel_rev").is_none(), "{chat}");
+    assert!(chat.get("guest_folder_share").is_none(), "{chat}");
 
     let terminal = pong(OwnerScope::Terminal);
     assert_eq!(terminal["agent_topics_switch"], true, "{terminal}");
@@ -1103,6 +1104,7 @@ fn ping_advertises_the_menu_flags_the_scope_allows_and_the_host_has() {
     assert_eq!(terminal["agent_session_transfer"], true, "{terminal}");
     assert_eq!(terminal["guest_relabel"], true, "{terminal}");
     assert_eq!(terminal["guest_relabel_rev"], true, "{terminal}");
+    assert_eq!(terminal["guest_folder_share"], true, "{terminal}");
     assert!(terminal.get("pair_add_key").is_none(), "{terminal}");
     assert_eq!(
         terminal["agent_session_transfer_harnesses"],
