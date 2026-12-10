@@ -904,6 +904,31 @@ fn ci_checks_eligible(request: &PageRequest) -> bool {
 /// Read one page of an `agy` conversation SQLite `.db`, matching the wire and
 /// paging contract of `agent_transcript::read_page`.
 pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptError> {
+    let page = read_page_uncounted(path, request)?;
+    super::background_work::record_page(path, request, &page);
+    Ok(page)
+}
+
+/// The background work an `agy` conversation `.db` still runs: its running
+/// subagents and CI checks (agy requests no gitmoot reviews).
+pub(super) fn background_work(
+    path: &Path,
+) -> Result<crate::api::schema::AgentBackgroundWork, TranscriptError> {
+    if !path.exists() {
+        return Ok(crate::api::schema::AgentBackgroundWork::default());
+    }
+    with_conversation(path, |conv| {
+        let subagents =
+            current_subagents(&conv.session_id, &conv.steps, Some(path)).unwrap_or_default();
+        let (mentions, newest_prompt, newest_record_ms) = conv.collect_ci_mentions();
+        let ci_checks =
+            super::ci_checks::current_agy_checks(mentions, newest_prompt, newest_record_ms);
+        Ok(super::background_work::count(&subagents, &[], &ci_checks))
+    })
+}
+
+/// [`read_page`] without recording the page's background work.
+fn read_page_uncounted(path: &Path, request: &PageRequest) -> Result<Page, TranscriptError> {
     if request.before.is_some() && request.after.is_some() {
         return Err(TranscriptError::InvalidRequest(
             "pass either before or after, not both",

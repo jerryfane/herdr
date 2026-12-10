@@ -1147,6 +1147,7 @@ mod tests {
             topic_sessions: None,
             topics_enabled: None,
             topics_switch_pending: false,
+            background_work: None,
         }
     }
 

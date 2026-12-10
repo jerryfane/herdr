@@ -8,6 +8,7 @@
 
 pub(crate) mod agy;
 pub(crate) mod ask_form;
+pub(crate) mod background_work;
 mod ci_checks;
 mod file_identity;
 mod gitmoot_reviews;
@@ -359,6 +360,13 @@ fn topic_titles(session: &Path) -> Option<HashMap<String, String>> {
 /// `request.topic`'s, or of the subagent `request.subagent` or the gitmoot
 /// review `request.review` of either.
 pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptError> {
+    let page = read_page_uncounted(path, request)?;
+    background_work::record_page(path, request, &page);
+    Ok(page)
+}
+
+/// [`read_page`] without recording the page's background work.
+fn read_page_uncounted(path: &Path, request: &PageRequest) -> Result<Page, TranscriptError> {
     if request.before.is_some() && request.after.is_some() {
         return Err(TranscriptError::InvalidRequest(
             "pass either before or after, not both",

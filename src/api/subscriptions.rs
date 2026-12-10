@@ -32,6 +32,32 @@ pub(crate) fn owner_only_subscription(method: &Method) -> bool {
         .any(|subscription| matches!(subscription, Subscription::PromptLogChanged {}))
 }
 
+/// Open `agent.background_work_changed` subscriptions. While any is open the
+/// app keeps its agents' background work current (`App::sync_background_work`).
+static BACKGROUND_WORK_SUBSCRIBERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether a client follows `agent.background_work_changed` right now.
+pub(crate) fn background_work_subscribed() -> bool {
+    BACKGROUND_WORK_SUBSCRIBERS.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
+/// Counts one open `agent.background_work_changed` subscription while it lives.
+pub(super) struct BackgroundWorkInterest(());
+
+impl BackgroundWorkInterest {
+    fn new() -> Self {
+        BACKGROUND_WORK_SUBSCRIBERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(())
+    }
+}
+
+impl Drop for BackgroundWorkInterest {
+    fn drop(&mut self) {
+        BACKGROUND_WORK_SUBSCRIBERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// A line one subscription produced during a stream tick.
 pub(super) struct SubscriptionLine {
     pub(super) seq: u64,
@@ -263,6 +289,8 @@ fn status_envelope(event: PaneAgentStatusChangedEvent) -> SubscriptionEventEnvel
 pub(super) struct ActiveEventSubscription {
     event_kind: EventKind,
     last_sequence: u64,
+    /// Held by an `agent.background_work_changed` subscription.
+    _interest: Option<BackgroundWorkInterest>,
 }
 
 pub(super) enum ActiveSubscription {
@@ -287,6 +315,8 @@ impl ActiveSubscription {
             Self::Event(ActiveEventSubscription {
                 event_kind,
                 last_sequence: event_start_sequence,
+                _interest: (event_kind == EventKind::AgentBackgroundWorkChanged)
+                    .then(BackgroundWorkInterest::new),
             })
         };
 
@@ -334,6 +364,9 @@ impl ActiveSubscription {
             }
             Subscription::PromptLogChanged {} => {
                 Ok(event_subscription(EventKind::PromptLogChanged))
+            }
+            Subscription::AgentBackgroundWorkChanged {} => {
+                Ok(event_subscription(EventKind::AgentBackgroundWorkChanged))
             }
             Subscription::PaneOutputMatched {
                 pane_id,

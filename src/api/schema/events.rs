@@ -111,6 +111,10 @@ pub enum Subscription {
     /// The server's prompt log changed (servers advertising `prompt_log`).
     #[serde(rename = "prompt_log.changed")]
     PromptLogChanged {},
+    /// The background work an omp or agy agent still runs changed (servers
+    /// advertising `agent_background_work`).
+    #[serde(rename = "agent.background_work_changed")]
+    AgentBackgroundWorkChanged {},
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -250,6 +254,7 @@ pub enum EventKind {
     LayoutUpdated,
     AgentTopicsChanged,
     PromptLogChanged,
+    AgentBackgroundWorkChanged,
 }
 
 impl EventKind {
@@ -284,6 +289,7 @@ impl EventKind {
             EventKind::LayoutUpdated => "layout.updated",
             EventKind::AgentTopicsChanged => "agent.topics.changed",
             EventKind::PromptLogChanged => "prompt_log.changed",
+            EventKind::AgentBackgroundWorkChanged => "agent.background_work_changed",
         }
     }
 }
@@ -319,6 +325,7 @@ pub const KNOWN_EVENT_KINDS: &[EventKind] = &[
     EventKind::LayoutUpdated,
     EventKind::AgentTopicsChanged,
     EventKind::PromptLogChanged,
+    EventKind::AgentBackgroundWorkChanged,
 ];
 
 pub const PLUGIN_HOOK_EVENT_KINDS: &[EventKind] = &[
@@ -727,5 +734,12 @@ pub enum EventData {
     /// The server's prompt log changed (`prompt_log.changed`).
     PromptLogChanged {
         revision: u64,
+    },
+    /// The background work of the agent in `pane_id` changed
+    /// (`agent.background_work_changed`); `null` when the server no longer
+    /// knows it, as `AgentInfo.background_work` is then absent.
+    AgentBackgroundWorkChanged {
+        pane_id: String,
+        background_work: Option<super::agents::AgentBackgroundWork>,
     },
 }

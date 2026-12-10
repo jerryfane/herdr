@@ -158,6 +158,9 @@ fn encode_prompt_completion_response(
 
 impl App {
     pub(super) fn handle_agent_list(&mut self, id: String, params: AgentListParams) -> String {
+        // Its client follows background work now; the counts listed are the
+        // stored ones (`sync_background_work`), never read from disk here.
+        self.note_background_work_listed(std::time::Instant::now());
         // Local agents first. Ordinary callers also receive the coordinator's
         // cached remote directory, while federation pollers explicitly request
         // local-only state so peers cannot recursively re-export aggregates.

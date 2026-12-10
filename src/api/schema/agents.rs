@@ -725,6 +725,14 @@ pub struct AgentInfo {
     /// transition (`agent.topics.set_enabled`). Absent when none is pending.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub topics_switch_pending: bool,
+    /// Work an idle omp or agy agent left running in the background: its
+    /// running subagents, its queued or running gitmoot reviews, and its
+    /// queued or running CI checks (`agent.list`, `agent.get` and the session
+    /// snapshot on servers advertising `agent_background_work`). Absent for
+    /// other agents and while the server does not know yet; all zeros when
+    /// nothing runs. Never shown to guests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_work: Option<AgentBackgroundWork>,
 }
 
 fn lenient_avatar<'de, D>(deserializer: D) -> Result<Option<AgentAvatar>, D::Error>
@@ -733,6 +741,28 @@ where
 {
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
     Ok(value.and_then(|value| serde_json::from_value(value).ok()))
+}
+
+/// Counts of the work still running for one agent ([`AgentInfo::background_work`]).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+pub struct AgentBackgroundWork {
+    /// Subagents whose status is `running`.
+    pub subagents: u32,
+    /// gitmoot reviews whose status is `queued` or `running`.
+    pub reviews: u32,
+    /// CI checks whose status is `queued` or `running`.
+    pub ci_checks: u32,
+}
+
+impl AgentBackgroundWork {
+    /// Everything still running.
+    pub fn total(&self) -> u32 {
+        self.subagents
+            .saturating_add(self.reviews)
+            .saturating_add(self.ci_checks)
+    }
 }
 
 /// The `archived { at, by, reason }` provenance surfaced on an archived

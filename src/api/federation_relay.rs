@@ -772,6 +772,7 @@ pub(crate) fn qualify_remote_event(
             qualify_optional_id(alias, closed_tab_id)?;
         }
         EventData::LayoutUpdated { layout } => qualify_layout(alias, layout)?,
+        EventData::AgentBackgroundWorkChanged { pane_id, .. } => qualify_id(alias, pane_id)?,
         // Prompt log events are owner-only and machine-local; never relayed from peers.
         EventData::PromptLogChanged { .. } => return None,
     }
@@ -911,6 +912,10 @@ mod tests {
             }),
             EventKind::PromptLogChanged => json!({
                 "type": "prompt_log_changed", "revision": 1,
+            }),
+            EventKind::AgentBackgroundWorkChanged => json!({
+                "type": "agent_background_work_changed", "pane_id": "w1:p1",
+                "background_work": {"subagents": 2, "reviews": 1, "ci_checks": 0},
             }),
         };
         EventEnvelope {

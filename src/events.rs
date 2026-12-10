@@ -578,6 +578,14 @@ pub enum AppEvent {
         account_id: String,
         usage: Option<(crate::api::schema::AccountUsage, bool)>,
     },
+    /// The background work worker counted these agents' running background
+    /// work (`App::sync_background_work`); `None` where it is unknown.
+    AgentBackgroundWorkRefreshed {
+        results: Vec<(
+            crate::terminal::TerminalId,
+            Option<crate::api::schema::AgentBackgroundWork>,
+        )>,
+    },
     /// A background transcript read for a terminal-typed prompt finished.
     /// `page` is `None` when the transcript could not be read.
     PromptLogTextResolved {

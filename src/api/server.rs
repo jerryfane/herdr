@@ -297,6 +297,8 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         agent_transcript_review: true,
         // Owner-only CI checks summary polled via GitHub REST API.
         agent_transcript_ci: true,
+        // Counted off the main thread from omp and agy sessions.
+        agent_background_work: true,
     })
 }
 
@@ -4315,6 +4317,7 @@ mod tests {
                 transcript_origin_updates: false,
                 agent_transcript_review: false,
                 agent_transcript_ci: false,
+                agent_background_work: false,
             }),
             None,
             None,

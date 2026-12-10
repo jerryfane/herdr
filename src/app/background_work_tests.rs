@@ -1,0 +1,169 @@
+//! An omp agent's background work as `agent.list` and
+//! `agent.background_work_changed` report it.
+
+use serde_json::{json, Value};
+
+use crate::agent_transcript::tests::{call, spawn_details, text, Fixture};
+use crate::api::schema::{
+    AgentBackgroundWork, AgentListParams, EventData, EventKind, Method, Request,
+};
+use crate::app::{App, Mode};
+use crate::config::Config;
+use crate::detect::{Agent, AgentState};
+use crate::events::AppEvent;
+use crate::terminal::TerminalId;
+use crate::workspace::Workspace;
+
+/// An app whose only pane runs an omp agent on `session`.
+fn app_with_omp_agent(session: &std::path::Path) -> (App, TerminalId) {
+    let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(
+        &Config::default(),
+        crate::app::AppPolicy::TEST,
+        None,
+        api_rx,
+        crate::api::EventHub::default(),
+    );
+    app.state.workspaces = vec![Workspace::test_new("agent")];
+    app.state.ensure_test_terminals();
+    app.state.active = Some(0);
+    app.state.selected = 0;
+    app.state.mode = Mode::Terminal;
+    let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+    let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+        .attached_terminal_id
+        .clone();
+    let terminal = app
+        .state
+        .terminals
+        .get_mut(&terminal_id)
+        .expect("test terminal");
+    terminal.set_agent_name("worker".into());
+    terminal.set_detected_state(Some(Agent::Omp), AgentState::Idle);
+    terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+        source: "herdr:omp".into(),
+        agent: "omp".into(),
+        session_ref: crate::agent_resume::AgentSessionRef::path(session.display().to_string())
+            .expect("absolute session path"),
+    });
+    (app, terminal_id)
+}
+
+/// A session whose agent idles while a background subagent still runs.
+fn session_with_a_running_subagent(tag: &str) -> Fixture {
+    let mut session = Fixture::new(tag);
+    session.user("Review the head");
+    session.assistant(
+        vec![call(
+            "t1",
+            "task",
+            None,
+            json!({"tasks": [{"name": "AppReview", "agent": "reviewer", "task": "Review"}]}),
+        )],
+        "toolUse",
+    );
+    session.result(
+        "t1",
+        "task",
+        false,
+        spawn_details(&[("AppReview", "Review", None)]),
+    );
+    session.assistant(vec![text("The review is running.")], "stop");
+    session
+}
+
+fn listed_agent(app: &mut App) -> Value {
+    let list: Value = serde_json::from_str(&app.handle_api_request(Request {
+        id: "list".into(),
+        method: Method::AgentList(AgentListParams { local_only: true }),
+    }))
+    .expect("agent.list response");
+    list["result"]["agents"][0].clone()
+}
+
+fn background_work_events(app: &App) -> Vec<Value> {
+    app.event_hub
+        .events_after(0)
+        .into_iter()
+        .filter(|(_, envelope)| envelope.event == EventKind::AgentBackgroundWorkChanged)
+        .map(|(_, envelope)| {
+            assert!(matches!(
+                envelope.data,
+                EventData::AgentBackgroundWorkChanged { .. }
+            ));
+            serde_json::to_value(&envelope.data).expect("event data")
+        })
+        .collect()
+}
+
+#[test]
+fn agent_list_reports_the_stored_background_work_without_counting_the_session() {
+    let session = session_with_a_running_subagent("bgwork-list");
+    let (mut app, terminal_id) = app_with_omp_agent(&session.path);
+
+    // Nothing stored yet: the field is absent although the session runs a
+    // subagent, because listing never reads the session.
+    let agent = listed_agent(&mut app);
+    assert_eq!(agent["agent"], "omp");
+    assert!(
+        agent.get("background_work").is_none(),
+        "unknown background work is omitted: {agent}"
+    );
+
+    let stored = AgentBackgroundWork {
+        subagents: 0,
+        reviews: 2,
+        ci_checks: 1,
+    };
+    app.state
+        .terminals
+        .get_mut(&terminal_id)
+        .expect("terminal")
+        .background_work = Some(stored);
+    assert_eq!(
+        listed_agent(&mut app)["background_work"],
+        json!({"subagents": 0, "reviews": 2, "ci_checks": 1})
+    );
+}
+
+#[test]
+fn a_refresh_announces_background_work_only_when_it_changes() {
+    let session = session_with_a_running_subagent("bgwork-event");
+    let (mut app, terminal_id) = app_with_omp_agent(&session.path);
+    let pane_id = listed_agent(&mut app)["pane_id"].clone();
+    let refreshed = |work: Option<AgentBackgroundWork>| AppEvent::AgentBackgroundWorkRefreshed {
+        results: vec![(terminal_id.clone(), work)],
+    };
+    let one = AgentBackgroundWork {
+        subagents: 1,
+        ..AgentBackgroundWork::default()
+    };
+
+    app.handle_internal_event(refreshed(Some(one)));
+    app.handle_internal_event(refreshed(Some(one)));
+    assert_eq!(
+        background_work_events(&app),
+        vec![json!({
+            "type": "agent_background_work_changed",
+            "pane_id": pane_id,
+            "background_work": {"subagents": 1, "reviews": 0, "ci_checks": 0},
+        })],
+        "an unchanged refresh is not announced"
+    );
+    assert_eq!(
+        listed_agent(&mut app)["background_work"],
+        json!({"subagents": 1, "reviews": 0, "ci_checks": 0})
+    );
+
+    app.handle_internal_event(refreshed(Some(AgentBackgroundWork::default())));
+    app.handle_internal_event(refreshed(None));
+    app.handle_internal_event(refreshed(None));
+    let events = background_work_events(&app);
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert_eq!(
+        events[1]["background_work"],
+        json!({"subagents": 0, "reviews": 0, "ci_checks": 0})
+    );
+    assert_eq!(events[2]["background_work"], Value::Null);
+    assert!(listed_agent(&mut app).get("background_work").is_none());
+}

@@ -7077,6 +7077,7 @@ pub(super) mod tests {
         assert_eq!(message["expired_file"]["name"], "report.txt", "{message}");
     }
 
+    mod background_work;
     mod menu_keys;
     mod recreate;
 }

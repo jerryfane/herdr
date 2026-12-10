@@ -70,6 +70,11 @@ impl App {
                 self.handle_agent_topics_changed(&terminal_id, generation, change);
                 false
             }
+            AppEvent::AgentBackgroundWorkRefreshed { results } => {
+                self.handle_agent_background_work_refreshed(results);
+                // Background work is API-only and never dirties a TUI render.
+                false
+            }
             AppEvent::UsageRefreshed { account_id, usage } => {
                 self.handle_usage_refreshed(account_id, usage);
                 // Live usage is surfaced only through the `accounts.list` API,
@@ -465,6 +470,11 @@ impl App {
 
         if let AppEvent::UsageRefreshed { account_id, usage } = ev {
             self.handle_usage_refreshed(account_id, usage);
+            return Vec::new();
+        }
+
+        if let AppEvent::AgentBackgroundWorkRefreshed { results } = ev {
+            self.handle_agent_background_work_refreshed(results);
             return Vec::new();
         }
 
@@ -1419,6 +1429,12 @@ impl App {
     }
 
     pub(super) fn emit_event(&mut self, event: crate::api::schema::EventEnvelope) {
+        if matches!(
+            event.data,
+            crate::api::schema::EventData::PaneAgentStatusChanged { .. }
+        ) {
+            self.background_work.note_status_changed();
+        }
         self.run_plugin_event_hooks(&event);
         self.event_hub.push(event);
     }

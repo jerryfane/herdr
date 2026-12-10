@@ -39,6 +39,35 @@
     },
     "event": {
       "$defs": {
+        "AgentBackgroundWork": {
+          "description": "Counts of the work still running for one agent ([`AgentInfo::background_work`]).",
+          "properties": {
+            "ci_checks": {
+              "description": "CI checks whose status is `queued` or `running`.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "reviews": {
+              "description": "gitmoot reviews whose status is `queued` or `running`.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "subagents": {
+              "description": "Subagents whose status is `running`.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "subagents",
+            "reviews",
+            "ci_checks"
+          ],
+          "type": "object"
+        },
         "AgentSessionInfo": {
           "properties": {
             "agent": {
@@ -1066,6 +1095,33 @@
                 "revision"
               ],
               "type": "object"
+            },
+            {
+              "description": "The background work of the agent in `pane_id` changed\n(`agent.background_work_changed`); `null` when the server no longer\nknows it, as `AgentInfo.background_work` is then absent.",
+              "properties": {
+                "background_work": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/event/$defs/AgentBackgroundWork"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "agent_background_work_changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -1099,7 +1155,8 @@
             "pane_turn_completed",
             "layout_updated",
             "agent_topics_changed",
-            "prompt_log_changed"
+            "prompt_log_changed",
+            "agent_background_work_changed"
           ],
           "type": "string"
         },
@@ -6860,6 +6917,19 @@
                 "type"
               ],
               "type": "object"
+            },
+            {
+              "description": "The background work an omp or agy agent still runs changed (servers\nadvertising `agent_background_work`).",
+              "properties": {
+                "type": {
+                  "const": "agent.background_work_changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -10904,6 +10974,35 @@
     },
     "subscription_stream_event": {
       "$defs": {
+        "AgentBackgroundWork": {
+          "description": "Counts of the work still running for one agent ([`AgentInfo::background_work`]).",
+          "properties": {
+            "ci_checks": {
+              "description": "CI checks whose status is `queued` or `running`.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "reviews": {
+              "description": "gitmoot reviews whose status is `queued` or `running`.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "subagents": {
+              "description": "Subagents whose status is `running`.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "subagents",
+            "reviews",
+            "ci_checks"
+          ],
+          "type": "object"
+        },
         "AgentSessionInfo": {
           "properties": {
             "agent": {
@@ -11931,6 +12030,33 @@
                 "revision"
               ],
               "type": "object"
+            },
+            {
+              "description": "The background work of the agent in `pane_id` changed\n(`agent.background_work_changed`); `null` when the server no longer\nknows it, as `AgentInfo.background_work` is then absent.",
+              "properties": {
+                "background_work": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/subscription_stream_event/$defs/AgentBackgroundWork"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "agent_background_work_changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -11979,7 +12105,8 @@
             "pane_turn_completed",
             "layout_updated",
             "agent_topics_changed",
-            "prompt_log_changed"
+            "prompt_log_changed",
+            "agent_background_work_changed"
           ],
           "type": "string"
         },
@@ -13174,6 +13301,35 @@
             }
           ]
         },
+        "AgentBackgroundWork": {
+          "description": "Counts of the work still running for one agent ([`AgentInfo::background_work`]).",
+          "properties": {
+            "ci_checks": {
+              "description": "CI checks whose status is `queued` or `running`.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "reviews": {
+              "description": "gitmoot reviews whose status is `queued` or `running`.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "subagents": {
+              "description": "Subagents whose status is `running`.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "subagents",
+            "reviews",
+            "ci_checks"
+          ],
+          "type": "object"
+        },
         "AgentGroupFolder": {
           "description": "One of the owner's agent folders. Members are agent names, so a folder\nkeeps its agents across restarts and follows `agent.rename`.",
           "properties": {
@@ -13266,6 +13422,17 @@
                 }
               ],
               "description": "The agent's chosen profile picture; absent when it has none and the\nclient shows its default. A descriptor this build cannot read (a newer\npeer's style) decodes as absent rather than failing the whole agent."
+            },
+            "background_work": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/AgentBackgroundWork"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Work an idle omp or agy agent left running in the background: its\nrunning subagents, its queued or running gitmoot reviews, and its\nqueued or running CI checks (`agent.list`, `agent.get` and the session\nsnapshot on servers advertising `agent_background_work`). Absent for\nother agents and while the server does not know yet; all zeros when\nnothing runs. Never shown to guests."
             },
             "completion_seq": {
               "description": "The current idle transition completed work, independently of who has viewed it.",
@@ -15393,6 +15560,33 @@
                 "revision"
               ],
               "type": "object"
+            },
+            {
+              "description": "The background work of the agent in `pane_id` changed\n(`agent.background_work_changed`); `null` when the server no longer\nknows it, as `AgentInfo.background_work` is then absent.",
+              "properties": {
+                "background_work": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/AgentBackgroundWork"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "agent_background_work_changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -15441,7 +15635,8 @@
             "pane_turn_completed",
             "layout_updated",
             "agent_topics_changed",
-            "prompt_log_changed"
+            "prompt_log_changed",
+            "agent_background_work_changed"
           ],
           "type": "string"
         },
@@ -21496,6 +21691,11 @@
             "agent_avatar": {
               "default": false,
               "description": "Supports `agent.avatar.set`/`agent.avatar.get` and `AgentInfo.avatar`.",
+              "type": "boolean"
+            },
+            "agent_background_work": {
+              "default": false,
+              "description": "`AgentInfo.background_work` counts the work an omp or agy agent still\nruns (subagents, gitmoot reviews, CI checks), and the\n`agent.background_work_changed` event reports its changes. Without it\nclients show nothing.",
               "type": "boolean"
             },
             "agent_forget": {
