@@ -248,9 +248,10 @@ pub struct GramItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relayed_sender: Option<GramSender>,
     /// Verified runtime occupant identity (`terminal_id`, agent kind, and
-    /// harness session) of the recipient when an `owner_to_agent` message
-    /// targets a pinned live occupant (reply or direct post). Persisted only
-    /// (never exposed on the wire). Enforced on agent reads, downloads,
+    /// harness session/incarnation) of the recipient when an `owner_to_agent`
+    /// reply (`reply_to.is_some()`) targets a pinned live occupant. Persisted
+    /// only (never exposed on the wire). Ordinary non-reply direct posts leave
+    /// this `None` and stay name-addressed. Enforced on agent reads, downloads,
     /// deletes, and follow-up replies so a replacement session reusing the
     /// same display name cannot read or hijack an earlier session's replies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -320,6 +321,8 @@ struct GramItemMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pinned_to: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender_agent_incarnation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     relayed_pane_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     relayed_sender: Option<GramSender>,
@@ -340,8 +343,16 @@ impl GramItemMeta {
             .is_some()
             .then(|| item.effective_to().map(str::to_string))
             .flatten();
+        let sender_agent_incarnation = item
+            .sender
+            .as_ref()
+            .and_then(|sender| sender.agent_incarnation.as_deref())
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .map(str::to_string);
         let meta = Self {
             pinned_to,
+            sender_agent_incarnation,
             relayed_pane_id: item.relayed_pane_id.clone(),
             relayed_sender: item.relayed_sender.clone(),
             recipient_identity: item.recipient_identity.clone(),
@@ -350,6 +361,7 @@ impl GramItemMeta {
             notification: item.notification.clone(),
         };
         if meta.pinned_to.is_none()
+            && meta.sender_agent_incarnation.is_none()
             && meta.relayed_pane_id.is_none()
             && meta.relayed_sender.is_none()
             && meta.recipient_identity.is_none()
@@ -367,6 +379,22 @@ impl GramItemMeta {
         if item.effective_to().is_none() {
             if let Some(pinned_to) = self.pinned_to.as_ref().filter(|value| !value.is_empty()) {
                 item.to = Some(pinned_to.clone());
+            }
+        }
+        if let (Some(sender), Some(incarnation)) = (
+            item.sender.as_mut(),
+            self.sender_agent_incarnation
+                .as_deref()
+                .map(str::trim)
+                .filter(|token| !token.is_empty()),
+        ) {
+            if sender
+                .agent_incarnation
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            {
+                sender.agent_incarnation = Some(incarnation.to_string());
             }
         }
         if item.relayed_pane_id.is_none() {
@@ -1632,12 +1660,23 @@ mod tests {
             session: None,
             agent_incarnation: Some("boot-1:1".into()),
         });
+        let mut state_only_agent_gram = item("gram-state-only-sender", 30);
+        state_only_agent_gram.direction = GramDirection::AgentToOwner;
+        state_only_agent_gram.from = "gem".into();
+        state_only_agent_gram.sender = Some(GramSender {
+            terminal_id: "t_gem".into(),
+            agent: Some("gemini".into()),
+            session: None,
+            agent_incarnation: Some("boot-1:t_gem:3".into()),
+        });
         append_in(&dir, offline_reply.clone()).unwrap();
         append_in(&dir, pinned_reply.clone()).unwrap();
+        append_in(&dir, state_only_agent_gram.clone()).unwrap();
 
         // Simulate an older named daemon reading `gram.json`, ignoring unknown
         // fields, appending a legacy record, and rewriting `gram.json` without
-        // `reply_to`, `reply_preview`, `notification`, or `recipient_identity`.
+        // `reply_to`, `reply_preview`, `notification`, `recipient_identity`,
+        // or nested `sender.agent_incarnation`.
         let raw = std::fs::read_to_string(registry_path_in(&dir)).unwrap();
         let mut old_records: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
         for rec in &mut old_records {
@@ -1648,6 +1687,9 @@ mod tests {
             obj.remove("recipient_identity");
             obj.remove("relayed_pane_id");
             obj.remove("relayed_sender");
+            if let Some(sender) = obj.get_mut("sender").and_then(|v| v.as_object_mut()) {
+                sender.remove("agent_incarnation");
+            }
         }
         // Old daemon sees `to: ""` for BOTH owner-only AND addressed pinned
         // replies: neither matches shared-queue (`to.is_none()`) nor matches
@@ -1655,21 +1697,30 @@ mod tests {
         assert_eq!(old_records[0]["to"], serde_json::json!(""));
         assert_eq!(old_records[1]["to"], serde_json::json!(""));
         assert_ne!(old_records[1]["to"], serde_json::json!("alpha"));
+        assert!(old_records[2]["sender"].get("agent_incarnation").is_none());
         std::fs::write(
             registry_path_in(&dir),
             serde_json::to_string_pretty(&old_records).unwrap(),
         )
         .unwrap();
 
-        // Updated daemon reloads `gram.json` and hydrates full metadata AND
-        // `pinned_to` ("alpha") from `gram-meta.json`, so neither reply
-        // metadata nor `recipient_identity` nor the display `to` is lost!
+        // Updated daemon reloads `gram.json` and hydrates full metadata,
+        // `pinned_to` ("alpha"), AND `sender.agent_incarnation` from
+        // `gram-meta.json`!
         let reloaded = try_load_in(&dir).unwrap();
         assert_eq!(reloaded[0], offline_reply);
         assert_eq!(reloaded[0].effective_to(), None);
         assert!(!reloaded[0].is_open_shared_queue());
         assert_eq!(reloaded[1], pinned_reply);
         assert_eq!(reloaded[1].effective_to(), Some("alpha"));
+        assert_eq!(reloaded[2], state_only_agent_gram);
+        assert_eq!(
+            reloaded[2]
+                .sender
+                .as_ref()
+                .and_then(|sender| sender.agent_incarnation.as_deref()),
+            Some("boot-1:t_gem:3")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

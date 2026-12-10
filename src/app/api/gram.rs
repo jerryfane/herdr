@@ -922,14 +922,25 @@ impl App {
             && params.notify.unwrap_or(default_notify);
         let reply_preview = parent.as_ref().map(gram_notify::build_reply_preview);
         let resolved_to = resolved_target.to_label();
-        let recipient_identity = resolved_target
-            .recipient_identity()
-            .filter(|occ| occ.has_verifiable_identity())
-            .cloned();
+        // Reserve `recipient_identity` mailbox pinning (and `OWNER_ONLY_TO_SENTINEL`
+        // on `to`) strictly for replies (`reply_to.is_some()`). Ordinary direct posts
+        // (including guest posts) remain name-addressed (`recipient_identity: None`)
+        // so legacy mail follows renames/session replacements and relayed guest posts
+        // never fail reconciliation or attachment pulls on session drift.
+        let recipient_identity = reply_to
+            .is_some()
+            .then(|| {
+                resolved_target
+                    .recipient_identity()
+                    .filter(|occ| occ.has_verifiable_identity())
+                    .cloned()
+            })
+            .flatten();
         let notify_runner = self.gram_notify_runner.clone();
         let runner_ready = notify_runner.as_ref().map(|runner| runner.is_running());
         let notify_plan = plan_post_notification(
             resolved_target,
+            reply_to.is_some(),
             should_notify,
             allow_gitmoot,
             runner_ready,
@@ -1614,7 +1625,7 @@ impl App {
 
     /// Resolve a local caller pane to both its display identity and live
     /// runtime [`OccupantIdentity`] (plus whether the pane is currently running
-    /// an agent) so pinned replies/direct posts can enforce occupant matching.
+    /// an agent) so pinned replies can enforce occupant matching.
     fn caller_agent_context(&self, caller_pane_id: &str) -> Option<OwnedAgentCaller> {
         let (ws_idx, pane_id) = self.parse_pane_id(caller_pane_id)?;
         let terminal_id = self.state.workspaces.get(ws_idx)?.terminal_id(pane_id)?;
@@ -1988,6 +1999,7 @@ fn notification_status(
 
 fn plan_post_notification(
     target: ResolvedPostTarget,
+    is_reply: bool,
     should_notify: bool,
     allow_gitmoot: bool,
     runner_ready: Option<bool>,
@@ -2032,14 +2044,30 @@ fn plan_post_notification(
             peer_alias,
             remote_target,
             expected_occupant,
-        } => dispatch_or_unavailable(PendingNotifyTarget {
-            display_target: display,
-            route: NotifyRoute::Federated {
-                peer_alias,
-                remote_target,
-                expected_occupant,
-            },
-        }),
+        } => {
+            if is_reply
+                && expected_occupant
+                    .as_ref()
+                    .is_none_or(|occ| !occ.has_verifiable_identity())
+            {
+                return PostNotificationPlan::Immediate(notification_status(
+                    StoredNotificationState::Failed,
+                    Some(display),
+                    Some(
+                        "remote peer did not provide a verifiable agent identity for pinned reply delivery; nothing was sent",
+                    ),
+                    now_ms,
+                ));
+            }
+            dispatch_or_unavailable(PendingNotifyTarget {
+                display_target: display,
+                route: NotifyRoute::Federated {
+                    peer_alias,
+                    remote_target,
+                    expected_occupant,
+                },
+            })
+        }
         ResolvedPostTarget::RoleCandidate {
             role,
             missing_pane_state,
@@ -7306,6 +7334,609 @@ mod tests {
             assert_eq!(
                 reply2["result"]["message"]["notification"]["status"], "agent_offline",
                 "{reply2}"
+            );
+            assert_eq!(runner.jobs().len(), 1);
+        });
+    }
+
+    #[test]
+    fn ordinary_direct_post_stays_name_addressed_across_rename_and_session_replacement() {
+        with_gram_dirs("direct-post-name-addressed", |app| {
+            let (pane_a, pane_b) = setup_two_named_agent_panes(app, "alpha", "beta");
+            let runner = RecordingNotifyRunner::recording_only();
+            app.set_gram_notify_runner(
+                Arc::clone(&runner) as Arc<dyn gram_notify::GramNotifyRunner>
+            );
+
+            let (ws_a, pid_a) = app.parse_pane_id(&pane_a).unwrap();
+            let t_a = app.state.workspaces[ws_a]
+                .terminal_id(pid_a)
+                .unwrap()
+                .clone();
+            {
+                let term_a = app.state.terminals.get_mut(&t_a).unwrap();
+                term_a.set_detected_state(
+                    Some(crate::detect::Agent::Claude),
+                    crate::detect::AgentState::Idle,
+                );
+                term_a.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                    source: "herdr".into(),
+                    agent: "claude".into(),
+                    session_ref: crate::agent_resume::AgentSessionRef::id("sess-a").unwrap(),
+                });
+            }
+
+            // Ordinary direct post (no `reply_to`) AND explicit `--notify` direct post:
+            // neither may pin mailbox visibility or rewrite `to` to OWNER_ONLY_TO_SENTINEL.
+            let direct_mail: serde_json::Value = serde_json::from_str(&app.handle_gram_post(
+                "p-direct-mail".into(),
+                GramPostParams {
+                    text: "ordinary direct task".into(),
+                    to: Some("alpha".into()),
+                    file: None,
+                    reply_to: None,
+                    notify: None,
+                    from: None,
+                    local_only: false,
+                    caller_fenced: false,
+                },
+            ))
+            .unwrap();
+            let direct_mail_id = direct_mail["result"]["message"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            let direct_notified: serde_json::Value = serde_json::from_str(&app.handle_gram_post(
+                "p-direct-notify".into(),
+                GramPostParams {
+                    text: "notified direct task".into(),
+                    to: Some("alpha".into()),
+                    file: None,
+                    reply_to: None,
+                    notify: Some(true),
+                    from: None,
+                    local_only: false,
+                    caller_fenced: false,
+                },
+            ))
+            .unwrap();
+            let direct_notified_id = direct_notified["result"]["message"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            // Dispatch target for `--notify` is still pinned to the current occupant.
+            assert_eq!(runner.jobs().len(), 1);
+            match &runner.jobs()[0].target.route {
+                NotifyRoute::Local {
+                    expected_occupant, ..
+                } => assert!(expected_occupant.is_some()),
+                other => panic!("expected Local notify route, got {other:?}"),
+            }
+
+            // Raw `gram.json` keeps `to: "alpha"` and `recipient_identity: None` for both.
+            let raw_path = crate::persist::gram::store_dir().join("gram.json");
+            let raw: Vec<serde_json::Value> =
+                serde_json::from_str(&std::fs::read_to_string(&raw_path).unwrap()).unwrap();
+            for id in [&direct_mail_id, &direct_notified_id] {
+                let row = raw.iter().find(|v| v["id"] == *id).unwrap();
+                assert_eq!(row["to"], serde_json::json!("alpha"), "{row}");
+                assert!(
+                    row.get("recipient_identity").is_none(),
+                    "ordinary direct post must not store recipient_identity: {row}"
+                );
+            }
+
+            // Session A renames away and Session B claims the name `"alpha"`.
+            app.state
+                .terminals
+                .get_mut(&t_a)
+                .unwrap()
+                .set_agent_name("retired-a".into());
+            let (ws_b, pid_b) = app.parse_pane_id(&pane_b).unwrap();
+            let t_b = app.state.workspaces[ws_b]
+                .terminal_id(pid_b)
+                .unwrap()
+                .clone();
+            {
+                let term_b = app.state.terminals.get_mut(&t_b).unwrap();
+                term_b.set_agent_name("alpha".into());
+                term_b.set_detected_state(
+                    Some(crate::detect::Agent::Claude),
+                    crate::detect::AgentState::Idle,
+                );
+                term_b.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                    source: "herdr".into(),
+                    agent: "claude".into(),
+                    session_ref: crate::agent_resume::AgentSessionRef::id("sess-b").unwrap(),
+                });
+            }
+
+            // New `"alpha"` holder (Session B) sees both ordinary direct posts;
+            // renamed Session A (`"retired-a"`) does NOT see them.
+            let list_b = list(
+                app,
+                GramListParams {
+                    caller_pane_id: Some(pane_b),
+                    ..Default::default()
+                },
+            );
+            let b_ids: Vec<&str> = list_b["result"]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|m| m["id"].as_str())
+                .collect();
+            assert!(b_ids.contains(&direct_mail_id.as_str()), "{list_b}");
+            assert!(b_ids.contains(&direct_notified_id.as_str()), "{list_b}");
+
+            let list_a = list(
+                app,
+                GramListParams {
+                    caller_pane_id: Some(pane_a),
+                    ..Default::default()
+                },
+            );
+            let a_ids: Vec<&str> = list_a["result"]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|m| m["id"].as_str())
+                .collect();
+            assert!(!a_ids.contains(&direct_mail_id.as_str()), "{list_a}");
+            assert!(!a_ids.contains(&direct_notified_id.as_str()), "{list_a}");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relayed_guest_post_survives_session_change_and_stale_cache_attachment_pull() {
+        with_gram_dirs("relayed-guest-post-name-addressed", |app| {
+            const PEER: &str = "8195b6326f748f4da1945364a4e205b9";
+            let mut relay_cfg = crate::config::Config::default().gram_relay;
+            relay_cfg.peers = Some(vec![PEER.to_string()]);
+            crate::api::gram_relay::apply_config(&relay_cfg);
+
+            let remote_agent: crate::api::schema::AgentInfo =
+                serde_json::from_value(serde_json::json!({
+                    "pane_id": format!("{PEER}/ws1:p7"),
+                    "terminal_id": format!("{PEER}/t_7"),
+                    "workspace_id": format!("{PEER}/ws1"),
+                    "tab_id": format!("{PEER}/tab1"),
+                    "name": format!("{PEER}/alpha"),
+                    "agent": "claude",
+                    "agent_session": {
+                        "source": "herdr",
+                        "agent": "claude",
+                        "kind": "id",
+                        "value": "sess-cached-old",
+                    },
+                    "agent_incarnation": "boot-old:t_7:1",
+                    "agent_status": "idle",
+                    "focused": false,
+                    "revision": 1,
+                    "machine_id": PEER,
+                    "machine_label": "Mac Studio",
+                    "reachability": "reachable",
+                }))
+                .unwrap();
+            app.federation.lock().unwrap().set_peer(
+                PEER,
+                crate::api::federation_store::PeerCacheEntry::reachable(
+                    vec![remote_agent],
+                    std::time::Instant::now(),
+                ),
+            );
+
+            // Stage an attachment upload for the relayed guest post.
+            let payload = b"guest-attachment-bytes";
+            let upload_resp: serde_json::Value = serde_json::from_str(&app.handle_gram_relay(
+                "rel-up".into(),
+                GramRelayParams {
+                    peer_alias: PEER.into(),
+                    call: GramRelayCall::UploadChunk(GramUploadChunkParams {
+                        upload_id: "g-upload-1".into(),
+                        offset: 0,
+                        data_base64: base64::engine::general_purpose::STANDARD.encode(payload),
+                    }),
+                },
+            ))
+            .unwrap();
+            assert_eq!(upload_resp["result"]["type"], "ok", "{upload_resp}");
+
+            // Guest posts to `"alpha"` via `GramRelayCall::Post`.
+            let post_resp: serde_json::Value = serde_json::from_str(&app.handle_gram_relay(
+                "rel-post".into(),
+                GramRelayParams {
+                    peer_alias: PEER.into(),
+                    call: GramRelayCall::Post(crate::api::schema::GramRelayPostParams {
+                        text: "hello from guest".into(),
+                        to: "alpha".into(),
+                        guest: "alice".into(),
+                        file: Some(crate::api::schema::GramFileUpload {
+                            upload_id: "g-upload-1".into(),
+                            name: "note.txt".into(),
+                            mime: "text/plain".into(),
+                            sha256: None,
+                        }),
+                    }),
+                },
+            ))
+            .unwrap();
+            assert_eq!(post_resp["result"]["type"], "gram_sent", "{post_resp}");
+            let post_id = post_resp["result"]["message"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            // Even when the live remote occupant has a DIFFERENT session/incarnation
+            // (stale federation cache during attachment mirror, or session replacement
+            // before guest reconciliation), BOTH attachment pull and list reconciliation
+            // still see the guest post!
+            let new_session_occupant = Some(OccupantIdentity {
+                terminal_id: "t_7".into(),
+                agent: Some("claude".into()),
+                session: Some(crate::api::schema::AgentSessionInfo {
+                    source: "herdr".into(),
+                    agent: "claude".into(),
+                    kind: crate::agent_resume::AgentSessionRefKind::Id,
+                    value: "sess-live-new".into(),
+                }),
+                agent_incarnation: Some("boot-new:t_7:2".into()),
+            });
+
+            let chunk_resp: serde_json::Value = serde_json::from_str(&app.handle_gram_relay(
+                "rel-chunk".into(),
+                GramRelayParams {
+                    peer_alias: PEER.into(),
+                    call: GramRelayCall::GetFileChunk(GramGetFileChunkParams {
+                        id: post_id.clone(),
+                        offset: 0,
+                        caller_pane_id: Some("ws1:p7".into()),
+                        caller_occupant: new_session_occupant.clone(),
+                    }),
+                },
+            ))
+            .unwrap();
+            assert_eq!(
+                chunk_resp["result"]["type"], "gram_file_chunk",
+                "relayed guest attachment pull must succeed across occupant/cache drift: {chunk_resp}"
+            );
+
+            let list_resp: serde_json::Value = serde_json::from_str(&app.handle_gram_relay(
+                "rel-list".into(),
+                GramRelayParams {
+                    peer_alias: PEER.into(),
+                    call: GramRelayCall::List(GramListParams {
+                        caller_pane_id: Some("ws1:p7".into()),
+                        caller_occupant: new_session_occupant,
+                        ..Default::default()
+                    }),
+                },
+            ))
+            .unwrap();
+            assert!(
+                list_resp["result"]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["id"] == post_id),
+                "reconcile gram.list must still return guest post after session change: {list_resp}"
+            );
+        });
+    }
+
+    #[test]
+    fn legacy_gram_json_rewrite_hydrates_sender_incarnation_for_state_only_reply() {
+        with_gram_dirs("legacy-rewrite-sender-incarnation", |app| {
+            let (pane1, _) = setup_two_named_agent_panes(app, "gem", "beta");
+            let runner = RecordingNotifyRunner::recording_only();
+            app.set_gram_notify_runner(
+                Arc::clone(&runner) as Arc<dyn gram_notify::GramNotifyRunner>
+            );
+            let t1 = app.state.workspaces[0]
+                .terminal_id(app.state.workspaces[0].tabs[0].root_pane)
+                .unwrap()
+                .clone();
+            let now = std::time::Instant::now();
+            {
+                let term = app.state.terminals.get_mut(&t1).unwrap();
+                term.set_detected_agent_process_at(crate::detect::Agent::Gemini, now);
+                term.set_detected_state_with_screen_signals_at(
+                    Some(crate::detect::Agent::Gemini),
+                    crate::detect::AgentState::Idle,
+                    false,
+                    false,
+                    false,
+                    false,
+                    now + std::time::Duration::from_millis(10),
+                );
+            }
+
+            let sent: serde_json::Value = serde_json::from_str(&app.handle_gram_send(
+                "s-gem-sidecar".into(),
+                GramSendParams {
+                    text: "status update".into(),
+                    caller_pane_id: Some(pane1),
+                    from: None,
+                    file: None,
+                    caller_occupant: None,
+                },
+            ))
+            .unwrap();
+            let g1_id = sent["result"]["message"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            // Simulate an older daemon rewriting `gram.json` and dropping
+            // unknown nested `sender.agent_incarnation`.
+            let raw_path = crate::persist::gram::store_dir().join("gram.json");
+            let mut raw: Vec<serde_json::Value> =
+                serde_json::from_str(&std::fs::read_to_string(&raw_path).unwrap()).unwrap();
+            for rec in &mut raw {
+                if let Some(sender) = rec.get_mut("sender").and_then(|v| v.as_object_mut()) {
+                    sender.remove("agent_incarnation");
+                }
+            }
+            std::fs::write(&raw_path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+            // Owner replies to `g1_id` -> `gram-meta.json` hydrates
+            // `sender.agent_incarnation` so reply still routes to Gemini!
+            let reply: serde_json::Value = serde_json::from_str(&app.handle_gram_post(
+                "p-gem-after-legacy-rewrite".into(),
+                GramPostParams {
+                    text: "keep going".into(),
+                    to: None,
+                    file: None,
+                    reply_to: Some(g1_id),
+                    notify: None,
+                    from: None,
+                    local_only: false,
+                    caller_fenced: false,
+                },
+            ))
+            .unwrap();
+            assert_eq!(reply["result"]["type"], "gram_sent", "{reply}");
+            assert_eq!(reply["result"]["message"]["to"], "gem", "{reply}");
+            assert_eq!(
+                reply["result"]["message"]["notification"]["status"], "pending",
+                "reply must route to still-running state-only Gemini after legacy gram.json rewrite: {reply}"
+            );
+            assert_eq!(runner.jobs().len(), 1);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_remote_reply_to_unpinnable_legacy_peer_skips_unpinned_prompt_dispatch() {
+        with_gram_dirs("legacy-peer-unpinnable-remote-reply", |app| {
+            const PEER: &str = "8195b6326f748f4da1945364a4e205b9";
+            let mut relay_cfg = crate::config::Config::default().gram_relay;
+            relay_cfg.peers = Some(vec![PEER.to_string()]);
+            crate::api::gram_relay::apply_config(&relay_cfg);
+
+            let runner = RecordingNotifyRunner::recording_only();
+            app.set_gram_notify_runner(
+                Arc::clone(&runner) as Arc<dyn gram_notify::GramNotifyRunner>
+            );
+
+            // Legacy remote peer agent: NO `agent_session`, NO `agent_incarnation`.
+            let legacy_remote: crate::api::schema::AgentInfo =
+                serde_json::from_value(serde_json::json!({
+                    "pane_id": format!("{PEER}/ws1:p7"),
+                    "terminal_id": format!("{PEER}/t_7"),
+                    "workspace_id": format!("{PEER}/ws1"),
+                    "tab_id": format!("{PEER}/tab1"),
+                    "name": format!("{PEER}/alpha"),
+                    "agent": "gemini",
+                    "agent_status": "idle",
+                    "focused": false,
+                    "revision": 1,
+                    "machine_id": PEER,
+                    "machine_label": "Legacy Peer",
+                    "reachability": "reachable",
+                }))
+                .unwrap();
+            app.federation.lock().unwrap().set_peer(
+                PEER,
+                crate::api::federation_store::PeerCacheEntry::reachable(
+                    vec![legacy_remote],
+                    std::time::Instant::now(),
+                ),
+            );
+
+            // Seed a legacy unpinned owner post to `{PEER}/alpha`.
+            let mut legacy_parent = owner_shared("gram-legacy-remote-parent");
+            legacy_parent.to = Some(format!("{PEER}/alpha"));
+            crate::persist::gram::append(legacy_parent).unwrap();
+
+            // Explicit reply targeting the unpinnable legacy peer via parent resolution:
+            let reply1: serde_json::Value = serde_json::from_str(&app.handle_gram_post(
+                "p-legacy-remote-reply-1".into(),
+                GramPostParams {
+                    text: "secret reply 1".into(),
+                    to: None,
+                    file: None,
+                    reply_to: Some("gram-legacy-remote-parent".into()),
+                    notify: None,
+                    from: None,
+                    local_only: false,
+                    caller_fenced: false,
+                },
+            ))
+            .unwrap();
+            assert_eq!(reply1["result"]["type"], "gram_sent", "{reply1}");
+            assert_eq!(
+                reply1["result"]["message"]["notification"]["status"], "failed",
+                "explicit reply to unpinnable legacy remote peer must fail closed: {reply1}"
+            );
+
+            // Explicit reply with explicit `to: Some("{PEER}/alpha")`:
+            let reply2: serde_json::Value = serde_json::from_str(&app.handle_gram_post(
+                "p-legacy-remote-reply-2".into(),
+                GramPostParams {
+                    text: "secret reply 2".into(),
+                    to: Some(format!("{PEER}/alpha")),
+                    file: None,
+                    reply_to: Some("gram-legacy-remote-parent".into()),
+                    notify: Some(true),
+                    from: None,
+                    local_only: false,
+                    caller_fenced: false,
+                },
+            ))
+            .unwrap();
+            assert_eq!(reply2["result"]["type"], "gram_sent", "{reply2}");
+            assert_eq!(
+                reply2["result"]["message"]["notification"]["status"], "failed",
+                "explicit reply with --to targeting unpinnable legacy remote peer must fail closed: {reply2}"
+            );
+            assert!(
+                runner.jobs().is_empty(),
+                "must NEVER enqueue unpinned remote agent.prompt for an explicit reply"
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_handoff_preserved_incarnation_keeps_state_only_replies_visible_and_routable() {
+        with_gram_dirs("live-handoff-state-only-gram-visibility", |app| {
+            let (pane1, _) = setup_two_named_agent_panes(app, "gem", "beta");
+            let runner = RecordingNotifyRunner::recording_only();
+            app.set_gram_notify_runner(
+                Arc::clone(&runner) as Arc<dyn gram_notify::GramNotifyRunner>
+            );
+            let t1 = app.state.workspaces[0]
+                .terminal_id(app.state.workspaces[0].tabs[0].root_pane)
+                .unwrap()
+                .clone();
+            let predecessor_token = format!("predecessor-daemon-boot:{t1}:4");
+            let now = std::time::Instant::now();
+
+            // Simulate post-live-handoff state where `t1` carried forward the
+            // predecessor daemon's incarnation token for the still-running Gemini.
+            {
+                let term = app.state.terminals.get_mut(&t1).unwrap();
+                term.restore_handoff_agent_incarnation(
+                    crate::terminal::state::HandoffAgentIncarnation {
+                        token: predecessor_token.clone(),
+                        detected_agent: Some("gemini".into()),
+                    },
+                );
+                // First detector re-attachment tick after handoff.
+                term.set_detected_agent_process_at(crate::detect::Agent::Gemini, now);
+                term.set_detected_state_with_screen_signals_at(
+                    Some(crate::detect::Agent::Gemini),
+                    crate::detect::AgentState::Idle,
+                    false,
+                    false,
+                    false,
+                    false,
+                    now + std::time::Duration::from_millis(10),
+                );
+            }
+
+            // Seed pre-handoff agent Gram and pre-handoff pinned reply carrying
+            // the predecessor daemon's boot_id token.
+            let mut parent = owner_shared("gram-pre-handoff-gem");
+            parent.direction = StoredDirection::AgentToOwner;
+            parent.from = "gem".into();
+            parent.sender = Some(OccupantIdentity {
+                terminal_id: t1.to_string(),
+                agent: Some("gemini".into()),
+                session: None,
+                agent_incarnation: Some(predecessor_token.clone()),
+            });
+            let mut existing_reply = owner_shared("gram-pre-handoff-reply");
+            existing_reply.to = Some("gem".into());
+            existing_reply.reply_to = Some(parent.id.clone());
+            existing_reply.recipient_identity = parent.sender.clone();
+            crate::persist::gram::append(parent).unwrap();
+            crate::persist::gram::append(existing_reply).unwrap();
+
+            // After live handoff, existing pinned reply stays visible to Gemini.
+            let list_after_handoff = list(
+                app,
+                GramListParams {
+                    caller_pane_id: Some(pane1.clone()),
+                    ..Default::default()
+                },
+            );
+            assert!(
+                list_after_handoff["result"]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["id"] == "gram-pre-handoff-reply"),
+                "pinned reply must remain visible across live handoff: {list_after_handoff}"
+            );
+
+            // Follow-up reply to pre-handoff parent still resolves & dispatches!
+            let followup: serde_json::Value = serde_json::from_str(&app.handle_gram_post(
+                "p-post-handoff-followup".into(),
+                GramPostParams {
+                    text: "still there after upgrade?".into(),
+                    to: None,
+                    file: None,
+                    reply_to: Some("gram-pre-handoff-gem".into()),
+                    notify: None,
+                    from: None,
+                    local_only: false,
+                    caller_fenced: false,
+                },
+            ))
+            .unwrap();
+            assert_eq!(
+                followup["result"]["message"]["notification"]["status"], "pending",
+                "follow-up reply must still match after live handoff: {followup}"
+            );
+            assert_eq!(runner.jobs().len(), 1);
+
+            // Respawning the terminal rotates incarnation: old reply disappears
+            // and another follow-up fails closed as `agent_offline`.
+            {
+                let term = app.state.terminals.get_mut(&t1).unwrap();
+                term.clear_agent_runtime_identity_after_respawn();
+                term.set_agent_name("gem".into());
+                term.set_detected_agent_process_at(
+                    crate::detect::Agent::Gemini,
+                    now + std::time::Duration::from_millis(20),
+                );
+            }
+            let list_after_respawn = list(
+                app,
+                GramListParams {
+                    caller_pane_id: Some(pane1),
+                    ..Default::default()
+                },
+            );
+            assert!(
+                !list_after_respawn["result"]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["id"] == "gram-pre-handoff-reply"),
+                "respawn must invalidate pre-handoff pinned reply visibility: {list_after_respawn}"
+            );
+            let after_respawn: serde_json::Value = serde_json::from_str(&app.handle_gram_post(
+                "p-after-respawn".into(),
+                GramPostParams {
+                    text: "should fail closed".into(),
+                    to: None,
+                    file: None,
+                    reply_to: Some("gram-pre-handoff-gem".into()),
+                    notify: None,
+                    from: None,
+                    local_only: false,
+                    caller_fenced: false,
+                },
+            ))
+            .unwrap();
+            assert_eq!(
+                after_respawn["result"]["message"]["notification"]["status"], "agent_offline",
+                "{after_respawn}"
             );
             assert_eq!(runner.jobs().len(), 1);
         });

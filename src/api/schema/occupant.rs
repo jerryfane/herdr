@@ -53,10 +53,11 @@ impl OccupantIdentity {
             .session
             .as_ref()
             .is_some_and(|session| !session.value.trim().is_empty());
-        let has_incarnation = self
-            .agent_incarnation
-            .as_deref()
-            .is_some_and(|token| !token.trim().is_empty());
+        let has_incarnation = !self.terminal_id.trim().is_empty()
+            && self
+                .agent_incarnation
+                .as_deref()
+                .is_some_and(|token| !token.trim().is_empty());
         has_session || has_incarnation
     }
 
@@ -107,6 +108,9 @@ impl OccupantIdentity {
             .map(str::trim)
             .filter(|token| !token.is_empty())
         {
+            if expected_terminal.is_empty() {
+                return Err(OccupantMismatch::UnverifiableExpected);
+            }
             if actual.agent_incarnation.as_deref().map(str::trim) != Some(expected_incarnation) {
                 return Err(OccupantMismatch::AgentOrSessionChanged);
             }
@@ -243,6 +247,30 @@ mod tests {
         assert_eq!(
             gemini_v1.verify_live(&gemini_v2, true),
             Err(OccupantMismatch::AgentOrSessionChanged)
+        );
+
+        // An incarnation-only pin without `terminal_id` fails closed and cannot
+        // match another terminal even if the incarnation token string matches.
+        let incarnation_without_terminal = OccupantIdentity {
+            terminal_id: "   ".into(),
+            agent: Some("gemini".into()),
+            session: None,
+            agent_incarnation: Some("boot-1:1".into()),
+        };
+        assert!(!incarnation_without_terminal.has_verifiable_identity());
+        assert_eq!(
+            incarnation_without_terminal.verify_live(&gemini_v1, true),
+            Err(OccupantMismatch::UnverifiableExpected)
+        );
+        let other_terminal_same_incarnation = OccupantIdentity {
+            terminal_id: "t2".into(),
+            agent: Some("gemini".into()),
+            session: None,
+            agent_incarnation: Some("boot-1:1".into()),
+        };
+        assert_eq!(
+            incarnation_without_terminal.verify_live(&other_terminal_same_incarnation, true),
+            Err(OccupantMismatch::UnverifiableExpected)
         );
     }
 

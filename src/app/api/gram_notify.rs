@@ -667,6 +667,22 @@ pub(crate) fn execute_notification_with_shutdown(
                     super::unix_millis_now(),
                 );
             }
+            if job.reply_to.is_some()
+                && expected_occupant
+                    .as_ref()
+                    .is_none_or(|expected| !expected.has_verifiable_identity())
+            {
+                return settled_status(
+                    StoredNotificationState::Failed,
+                    Some(job.target.display_target.clone()),
+                    None,
+                    Some(
+                        "remote peer did not provide a verifiable agent identity for pinned reply delivery; nothing was sent"
+                            .to_string(),
+                    ),
+                    super::unix_millis_now(),
+                );
+            }
             let prompt_text = format_prompt_notification_text(job);
             let raw = prompt.prompt(
                 PromptDestination::Federated {
@@ -1887,6 +1903,35 @@ mod tests {
         assert!(
             prompt.calls().is_empty(),
             "must NEVER fall back to agent.prompt when aborted for shutdown"
+        );
+    }
+
+    #[test]
+    fn explicit_remote_reply_without_verifiable_occupant_never_dispatches_unpinned_prompt() {
+        let gitmoot = FakeGitmoot::ok(Vec::new(), None);
+        let prompt = FakePrompt::returning(prompted_ok_json());
+        let mut job = sample_job();
+        job.reply_to = Some("gram-parent-legacy-peer".into());
+        job.target = PendingNotifyTarget {
+            display_target: "legacy/alpha".into(),
+            route: NotifyRoute::Federated {
+                peer_alias: "legacy".into(),
+                remote_target: "p1".into(),
+                expected_occupant: None,
+            },
+        };
+        let status = execute_notification(&job, &gitmoot, &prompt);
+        assert_eq!(status.status, StoredNotificationState::Failed);
+        assert!(
+            status
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("verifiable agent identity")),
+            "{status:?}"
+        );
+        assert!(
+            prompt.calls().is_empty(),
+            "explicit remote reply without pinnable occupant must NEVER dispatch unpinned agent.prompt"
         );
     }
 }

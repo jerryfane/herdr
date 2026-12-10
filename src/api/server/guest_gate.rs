@@ -1557,39 +1557,51 @@ fn prepare_relayed_gram_request(
     api_tx: &ApiRequestSender,
 ) -> (Request, Option<RelaySender>) {
     let mut forwarded = request.clone();
-    let probe_live = |pane: Option<&str>| -> Option<AgentInfo> {
+    let probe_pane = |pane: Option<&str>| -> Option<Probe> {
         let pane = pane?.trim();
         if pane.is_empty() || pane.contains('/') {
             return None;
         }
-        probe_target(api_tx, None, Some(pane)).ok()?.agent
+        probe_target(api_tx, None, Some(pane)).ok()
+    };
+    let live_occupant = |pane: Option<&str>| -> Option<crate::api::schema::OccupantIdentity> {
+        let probe = probe_pane(pane)?;
+        probe
+            .running
+            .then_some(probe.agent)
+            .flatten()
+            .as_ref()
+            .map(live_occupant_from_agent)
     };
     let mut sent_from = None;
     match &mut forwarded.method {
         Method::GramSend(params) => {
-            let live = probe_live(params.caller_pane_id.as_deref());
-            params.caller_occupant = live.as_ref().map(live_occupant_from_agent);
+            let probe = probe_pane(params.caller_pane_id.as_deref());
+            params.caller_occupant = probe
+                .as_ref()
+                .filter(|probe| probe.running)
+                .and_then(|probe| probe.agent.as_ref())
+                .map(live_occupant_from_agent);
             if crate::guest::store::guest_dir()
                 .join("guests.json")
                 .exists()
             {
-                sent_from = live.map(|agent| RelaySender {
-                    terminal_id: agent.terminal_id,
-                    session: agent.agent_session,
-                });
+                sent_from = probe
+                    .and_then(|probe| probe.agent)
+                    .map(|agent| RelaySender {
+                        terminal_id: agent.terminal_id,
+                        session: agent.agent_session,
+                    });
             }
         }
         Method::GramList(params) => {
-            let live = probe_live(params.caller_pane_id.as_deref());
-            params.caller_occupant = live.as_ref().map(live_occupant_from_agent);
+            params.caller_occupant = live_occupant(params.caller_pane_id.as_deref());
         }
         Method::GramGetFileChunk(params) => {
-            let live = probe_live(params.caller_pane_id.as_deref());
-            params.caller_occupant = live.as_ref().map(live_occupant_from_agent);
+            params.caller_occupant = live_occupant(params.caller_pane_id.as_deref());
         }
         Method::GramDelete(params) => {
-            let live = probe_live(params.caller_pane_id.as_deref());
-            params.caller_occupant = live.as_ref().map(live_occupant_from_agent);
+            params.caller_occupant = live_occupant(params.caller_pane_id.as_deref());
         }
         _ => {}
     }
@@ -1639,7 +1651,9 @@ fn after_relayed_gram(
         return;
     };
     let Ok(Probe {
-        agent: Some(agent), ..
+        agent: Some(agent),
+        running,
+        ..
     }) = probe_target(api_tx, None, Some(pane))
     else {
         return;
@@ -1666,7 +1680,7 @@ fn after_relayed_gram(
         session,
         agent_incarnation: agent.agent_incarnation,
     };
-    let caller_occupant = Some(sender.clone());
+    let caller_occupant = running.then(|| sender.clone());
     if let Some(item) = mirror_relayed(&dir, response, pane, &local, caller_occupant, Some(sender))
     {
         let cfg = crate::config::Config::load().config.push;
@@ -7225,6 +7239,146 @@ pub(super) mod tests {
         let message = &listed["messages"][0];
         assert!(message.get("file").is_none(), "{message}");
         assert_eq!(message["expired_file"]["name"], "report.txt", "{message}");
+    }
+
+    #[test]
+    fn prepare_relayed_gram_request_requires_running_probe_to_stamp_caller_occupant() {
+        fn spawn_probe_responder(running: bool) -> (ApiRequestSender, std::thread::JoinHandle<()>) {
+            let (tx, mut rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+            let handle = std::thread::spawn(move || {
+                while let Some(msg) = rx.blocking_recv() {
+                    let agent: AgentInfo = serde_json::from_value(json!({
+                        "pane_id": "p1",
+                        "terminal_id": "term-1",
+                        "workspace_id": "w1",
+                        "tab_id": "t1",
+                        "name": "alpha",
+                        "agent": "claude",
+                        "agent_session": {
+                            "source": "herdr",
+                            "agent": "claude",
+                            "kind": "id",
+                            "value": "sess-1",
+                        },
+                        "agent_incarnation": "boot-1:term-1:1",
+                        "agent_status": "idle",
+                        "focused": true,
+                        "revision": 1,
+                    }))
+                    .unwrap();
+                    let reply = serde_json::to_string(&SuccessResponse {
+                        id: msg.request.id,
+                        result: ResponseResult::GuestAgentProbed {
+                            pane_id: "p1".into(),
+                            agent: Some(agent),
+                            running,
+                            avatar: None,
+                        },
+                    })
+                    .unwrap();
+                    let _ = msg.respond_to.send(reply);
+                }
+            });
+            (tx, handle)
+        }
+
+        let forged = Some(crate::api::schema::OccupantIdentity {
+            terminal_id: "forged-term".into(),
+            agent: Some("claude".into()),
+            session: None,
+            agent_incarnation: Some("forged-boot:forged-term:9".into()),
+        });
+
+        let (stopped_tx, stopped_handle) = spawn_probe_responder(false);
+        let send_req = Request {
+            id: "r-send".into(),
+            method: Method::GramSend(crate::api::schema::GramSendParams {
+                text: "hi".into(),
+                caller_pane_id: Some("p1".into()),
+                from: None,
+                file: None,
+                caller_occupant: forged.clone(),
+            }),
+        };
+        let (forwarded_send, _) = prepare_relayed_gram_request(&send_req, &stopped_tx);
+        match forwarded_send.method {
+            Method::GramSend(params) => assert!(
+                params.caller_occupant.is_none(),
+                "non-running probe must clear forged caller_occupant on gram.send"
+            ),
+            other => panic!("unexpected method: {other:?}"),
+        }
+        let list_req = Request {
+            id: "r-list".into(),
+            method: Method::GramList(crate::api::schema::GramListParams {
+                caller_pane_id: Some("p1".into()),
+                caller_occupant: forged.clone(),
+                ..Default::default()
+            }),
+        };
+        let (forwarded_list, _) = prepare_relayed_gram_request(&list_req, &stopped_tx);
+        match forwarded_list.method {
+            Method::GramList(params) => assert!(
+                params.caller_occupant.is_none(),
+                "non-running probe must clear forged caller_occupant on gram.list"
+            ),
+            other => panic!("unexpected method: {other:?}"),
+        }
+        let chunk_req = Request {
+            id: "r-chunk".into(),
+            method: Method::GramGetFileChunk(crate::api::schema::GramGetFileChunkParams {
+                id: "gram-1".into(),
+                offset: 0,
+                caller_pane_id: Some("p1".into()),
+                caller_occupant: forged.clone(),
+            }),
+        };
+        let (forwarded_chunk, _) = prepare_relayed_gram_request(&chunk_req, &stopped_tx);
+        match forwarded_chunk.method {
+            Method::GramGetFileChunk(params) => assert!(
+                params.caller_occupant.is_none(),
+                "non-running probe must clear forged caller_occupant on gram.get_file_chunk"
+            ),
+            other => panic!("unexpected method: {other:?}"),
+        }
+        let delete_req = Request {
+            id: "r-del".into(),
+            method: Method::GramDelete(crate::api::schema::GramDeleteParams {
+                id: "gram-1".into(),
+                caller_pane_id: Some("p1".into()),
+                caller_occupant: forged,
+            }),
+        };
+        let (forwarded_del, _) = prepare_relayed_gram_request(&delete_req, &stopped_tx);
+        match forwarded_del.method {
+            Method::GramDelete(params) => assert!(
+                params.caller_occupant.is_none(),
+                "non-running probe must clear forged caller_occupant on gram.delete"
+            ),
+            other => panic!("unexpected method: {other:?}"),
+        }
+        drop(stopped_tx);
+        stopped_handle.join().unwrap();
+
+        let (running_tx, running_handle) = spawn_probe_responder(true);
+        let (forwarded_live, _) = prepare_relayed_gram_request(&list_req, &running_tx);
+        match forwarded_live.method {
+            Method::GramList(params) => {
+                let occ = params
+                    .caller_occupant
+                    .expect("running probe must stamp live caller_occupant");
+                assert_eq!(occ.terminal_id, "term-1");
+                assert_eq!(occ.agent.as_deref(), Some("claude"));
+                assert_eq!(
+                    occ.session.as_ref().map(|s| s.value.as_str()),
+                    Some("sess-1")
+                );
+            }
+            other => panic!("unexpected method: {other:?}"),
+        }
+        drop(running_tx);
+        running_handle.join().unwrap();
     }
 
     mod background_work;
