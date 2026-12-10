@@ -1549,7 +1549,7 @@ impl App {
                     return Err(encode_error(id, "agent_prompt_failed", err.to_string()));
                 }
             };
-            if let Err(err) = runtime.try_send_bytes(Bytes::from(focus)) {
+            if let Err(err) = runtime.try_send_terminal_event(Bytes::from(focus)) {
                 return Err(encode_error(id, "agent_prompt_failed", err.to_string()));
             }
         }
@@ -12540,6 +12540,94 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             "superseded attempt A must NOT set draft_observed=true from B's frame"
         );
+    }
+
+    #[tokio::test]
+    async fn focus_event_does_not_erase_prompt_attempt_id_in_fresh_composer() {
+        // Repro for R5 P1 #1: Switching panes after Enter is acknowledged writes
+        // a DECSET 1004 focus report (`\x1b[O` / `\x1b[I`) to the PTY. Focus
+        // reports must NOT advance `latest_write_seq` or erase the prompt's
+        // `attempt_id` in `fresh_composer`.
+        let (runtime, mut pty_rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, 8);
+        runtime.test_process_pty_bytes(b"\x1b[?1004h");
+        assert!(runtime.focus_reporting_enabled());
+
+        let input = runtime.direct_input_handle();
+        let (event_tx, _event_rx) = crate::events::app_event_channel(8);
+        let attribution_queue = crate::app::creation::ByteZeroAttributionQueue::new();
+
+        let ack = runtime
+            .queue_user_input_submission_guarded(
+                Bytes::from_static(b"PROMPT_A"),
+                Bytes::from_static(b"\r"),
+                Duration::ZERO,
+                None,
+                None,
+            )
+            .unwrap()
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert!(ack.text_written);
+        let seq_a = ack.write_seq.expect("attempt A write_seq");
+        assert_eq!(pty_rx.try_recv().unwrap(), Bytes::from_static(b"PROMPT_A"));
+        assert_eq!(pty_rx.try_recv().unwrap(), Bytes::from_static(b"\r"));
+
+        // Focus-out and focus-in reports arrive before fresh_composer samples.
+        assert!(runtime.try_send_focus_event(crate::ghostty::FocusEvent::Lost));
+        assert!(runtime.try_send_focus_event(crate::ghostty::FocusEvent::Gained));
+        assert_eq!(pty_rx.recv().await.unwrap(), Bytes::from_static(b"\x1b[O"));
+        assert_eq!(pty_rx.recv().await.unwrap(), Bytes::from_static(b"\x1b[I"));
+        assert_eq!(
+            input.latest_write_seq(),
+            seq_a,
+            "focus events must NOT advance latest_write_seq past prompt seq_a"
+        );
+
+        let draft_screen = "\
+────────────────────────────────────────
+> Prompt A draft text
+────────────────────────────────────────
+? for shortcuts
+"
+        .to_string();
+        let sample_composer: ComposerFrameSampler = std::sync::Arc::new(move || {
+            (
+                crate::pane::TerminalComposerFrame {
+                    screen: draft_screen.clone(),
+                    cursor: Some(crate::pane::TerminalCursorState {
+                        x: 21,
+                        y: 1,
+                        visible: true,
+                        shape: 0,
+                    }),
+                    frame_stable: true,
+                },
+                10,
+            )
+        });
+        let watch = std::sync::Arc::new(crate::terminal::PromptSubmitWatch::default());
+        let attr = PromptAttributionState::new(
+            "t_focus_keeps_attempt".into(),
+            runtime.epoch(),
+            crate::detect::Agent::Antigravity,
+            "cmp-attempt-focus".into(),
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(5)),
+            crate::terminal::TurnOrigin::Mine,
+            std::sync::Arc::clone(&watch),
+            false,
+            sample_composer,
+            input,
+            attribution_queue,
+            event_tx,
+        );
+        let info = attr.fresh_composer(Some(seq_a));
+        assert_eq!(
+            info.attempt_id.as_deref(),
+            Some("cmp-attempt-focus"),
+            "focus reports must NOT erase the acknowledged attempt_id: {info:?}"
+        );
+        assert_eq!(info.state, crate::api::schema::ComposerState::DraftPresent);
     }
 
     #[test]

@@ -532,6 +532,13 @@ impl TerminalRuntime {
         self.0.try_send_bytes(bytes)
     }
 
+    pub fn try_send_terminal_event(
+        &self,
+        bytes: Bytes,
+    ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        self.0.try_send_terminal_event(bytes)
+    }
+
     pub(crate) fn try_send_bytes_with_hook(
         &self,
         bytes: Bytes,

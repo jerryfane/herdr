@@ -600,6 +600,7 @@ mod windows {
             bytes: Bytes,
             on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
         },
+        WriteTerminalEvent(Bytes),
         SubmitUserInput {
             text: Bytes,
             enter: Bytes,
@@ -663,6 +664,36 @@ mod windows {
                     mpsc::error::TrySendError::Closed(command) => {
                         let PtyIoDataCommand::WriteUserInput { bytes, .. } = command else {
                             unreachable!("queued write returned another command")
+                        };
+                        mpsc::error::TrySendError::Closed(bytes)
+                    }
+                })
+        }
+
+        pub(crate) fn try_write_terminal_event(
+            &self,
+            bytes: Bytes,
+        ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+            if !self
+                .accepting
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .accepting
+            {
+                return Err(mpsc::error::TrySendError::Closed(bytes));
+            }
+            self.data_tx
+                .try_send(PtyIoDataCommand::WriteTerminalEvent(bytes))
+                .map_err(|err| match err {
+                    mpsc::error::TrySendError::Full(command) => {
+                        let PtyIoDataCommand::WriteTerminalEvent(bytes) = command else {
+                            unreachable!("queued terminal event returned another command")
+                        };
+                        mpsc::error::TrySendError::Full(bytes)
+                    }
+                    mpsc::error::TrySendError::Closed(command) => {
+                        let PtyIoDataCommand::WriteTerminalEvent(bytes) = command else {
+                            unreachable!("queued terminal event returned another command")
                         };
                         mpsc::error::TrySendError::Closed(bytes)
                     }
@@ -915,6 +946,19 @@ mod windows {
                             on_first_byte_written,
                         })
                         .is_err()
+                    {
+                        break;
+                    }
+                }
+                PtyIoDataCommand::WriteTerminalEvent(bytes) => {
+                    if !bytes.is_empty()
+                        && write_tx
+                            .send(PtyIoWriteCommand::Write {
+                                bytes,
+                                is_user_input: false,
+                                on_first_byte_written: None,
+                            })
+                            .is_err()
                     {
                         break;
                     }

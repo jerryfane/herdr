@@ -1709,6 +1709,7 @@ enum TestChannelCommand {
         bytes: Bytes,
         on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
     },
+    WriteTerminalEvent(Bytes),
     Submission(TestChannelSubmission),
 }
 
@@ -1793,6 +1794,11 @@ impl TestChannelIo {
                         }
                     }
                 }
+                TestChannelCommand::WriteTerminalEvent(bytes) => {
+                    if !bytes.is_empty() {
+                        let _ = worker_shared.sender.blocking_send(bytes);
+                    }
+                }
                 TestChannelCommand::Submission(submission) => {
                     run_test_channel_submission(
                         &worker_shared.sender,
@@ -1837,6 +1843,34 @@ impl TestChannelIo {
                 bytes,
                 on_first_byte_written,
             });
+            shared.wake.notify_one();
+        }
+        Ok(())
+    }
+
+    fn try_send_terminal_event(
+        &self,
+        bytes: Bytes,
+    ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        let shared = &self.lifecycle.0;
+        let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.queue.is_empty() && !state.worker_busy {
+            if bytes.is_empty() {
+                if shared.sender.is_closed() {
+                    return Err(mpsc::error::TrySendError::Closed(bytes));
+                }
+                return Ok(());
+            }
+            shared.sender.try_send(bytes)?;
+            return Ok(());
+        }
+        if shared.sender.is_closed() {
+            return Err(mpsc::error::TrySendError::Closed(bytes));
+        }
+        if !bytes.is_empty() {
+            state
+                .queue
+                .push_back(TestChannelCommand::WriteTerminalEvent(bytes));
             shared.wake.notify_one();
         }
         Ok(())
@@ -2117,6 +2151,17 @@ impl PaneRuntimeIo {
             PaneRuntimeIo::TestChannel { channel, .. } => {
                 channel.try_send_bytes_with_hook(bytes, on_first_byte_written)
             }
+        }
+    }
+
+    fn try_send_terminal_event(
+        &self,
+        bytes: Bytes,
+    ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        match self {
+            PaneRuntimeIo::Actor(actor) => actor.try_write_terminal_event(bytes),
+            #[cfg(test)]
+            PaneRuntimeIo::TestChannel { channel, .. } => channel.try_send_terminal_event(bytes),
         }
     }
 
@@ -4465,6 +4510,16 @@ impl PaneRuntime {
             .try_send_bytes_with_hook(bytes, on_first_byte_written)
     }
 
+    /// Send a non-composer terminal event (focus report, mouse report) FIFO with
+    /// user input without advancing `latest_write_seq` or superseding composer
+    /// attempt attribution.
+    pub fn try_send_terminal_event(
+        &self,
+        bytes: Bytes,
+    ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        self.io.try_send_terminal_event(bytes)
+    }
+
     pub(crate) fn direct_input_handle(&self) -> DirectInputHandle {
         let io = match &self.io {
             PaneRuntimeIo::Actor(actor) => DirectInputIo::Actor(actor.clone()),
@@ -4545,7 +4600,7 @@ impl PaneRuntime {
         let Ok(bytes) = crate::ghostty::encode_focus(event) else {
             return false;
         };
-        if let Err(err) = self.try_send_bytes(Bytes::from(bytes)) {
+        if let Err(err) = self.try_send_terminal_event(Bytes::from(bytes)) {
             warn!(err = %err, ?event, "failed to forward pane focus event");
         }
         true

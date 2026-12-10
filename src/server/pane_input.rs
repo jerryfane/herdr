@@ -164,7 +164,7 @@ fn apply_scroll(
                 ));
             };
             runtime
-                .try_send_bytes(Bytes::from(bytes))
+                .try_send_terminal_event(Bytes::from(bytes))
                 .map_err(|err| format!("terminal attach mouse wheel input failed: {err}"))?;
         }
         Some(crate::pane::WheelRouting::AlternateScroll) => {
@@ -173,7 +173,7 @@ fn apply_scroll(
                 return Ok(());
             };
             runtime
-                .try_send_bytes(Bytes::from(bytes))
+                .try_send_terminal_event(Bytes::from(bytes))
                 .map_err(|err| format!("terminal attach alternate scroll input failed: {err}"))?;
         }
         Some(crate::pane::WheelRouting::HostScroll) | None => match direction {
@@ -320,7 +320,7 @@ pub(super) fn apply_client_terminal_input_events(
                     runtime.scroll_reset();
                 }
                 runtime
-                    .try_send_bytes(Bytes::from(bytes))
+                    .try_send_terminal_event(Bytes::from(bytes))
                     .map_err(|err| format!("targeted pane mouse input failed: {err}"))?;
             }
             continue;

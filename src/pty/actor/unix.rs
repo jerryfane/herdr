@@ -82,6 +82,10 @@ enum PtyIoDataCommand {
         bytes: Bytes,
         on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
     },
+    /// Non-composer terminal event (e.g., DECSET 1004 focus report or mouse report).
+    /// Sequenced FIFO with user input on the data queue, but does NOT advance
+    /// `latest_write_seq` or supersede composer attribution.
+    WriteTerminalEvent(Bytes),
     SubmitUserInput {
         text: Bytes,
         enter: Bytes,
@@ -207,6 +211,28 @@ impl PtyIoActorHandle {
             bytes,
             on_first_byte_written,
         });
+        drop(queue);
+        self.wake_actor();
+        Ok(())
+    }
+
+    pub(crate) fn try_write_terminal_event(
+        &self,
+        bytes: Bytes,
+    ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        let mut queue = self
+            .data_queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !queue.accepting || queue.closed {
+            return Err(mpsc::error::TrySendError::Closed(bytes));
+        }
+        if queue.commands.len() >= queue.capacity {
+            return Err(mpsc::error::TrySendError::Full(bytes));
+        }
+        queue
+            .commands
+            .push_back(PtyIoDataCommand::WriteTerminalEvent(bytes));
         drop(queue);
         self.wake_actor();
         Ok(())
@@ -926,6 +952,11 @@ impl PtyIoActorRunner {
             } => {
                 if self.state == ActorState::Running {
                     self.enqueue_write(bytes, true, on_first_byte_written);
+                }
+            }
+            PtyIoDataCommand::WriteTerminalEvent(bytes) => {
+                if self.state == ActorState::Running {
+                    self.enqueue_write(bytes, false, None);
                 }
             }
             PtyIoDataCommand::SubmitUserInput {
@@ -3004,6 +3035,69 @@ mod tests {
         );
         let n2 = peer.read(&mut buf).unwrap();
         assert_eq!(&buf[..n2], b"SECOND");
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn unix_actor_terminal_event_does_not_advance_latest_write_seq() {
+        let (handle, mut peer, _read_rx) = actor_with_socket_pair(false);
+        peer.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+
+        let ack = handle
+            .queue_user_input_submission_guarded(
+                Bytes::from_static(b"PROMPT"),
+                Bytes::from_static(b"\r"),
+                Duration::ZERO,
+                None,
+                None,
+            )
+            .expect("queue submission")
+            .recv_timeout(Duration::from_secs(2))
+            .expect("submission ack");
+        assert!(ack.text_written && ack.result.is_ok());
+        let seq_a = ack.write_seq.expect("submission write_seq");
+        assert_eq!(handle.latest_write_seq(), seq_a);
+
+        // Drain submission bytes from peer.
+        let mut received = Vec::new();
+        let mut buf = [0u8; 32];
+        while received.len() < b"PROMPT\r".len() {
+            let n = peer.read(&mut buf).unwrap();
+            received.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(received, b"PROMPT\r");
+
+        // Send focus-out + focus-in terminal events through the Unix actor.
+        handle
+            .try_write_terminal_event(Bytes::from_static(b"\x1b[O"))
+            .expect("focus out");
+        handle
+            .try_write_terminal_event(Bytes::from_static(b"\x1b[I"))
+            .expect("focus in");
+        let mut focus_received = Vec::new();
+        while focus_received.len() < b"\x1b[O\x1b[I".len() {
+            let n = peer.read(&mut buf).unwrap();
+            focus_received.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(focus_received, b"\x1b[O\x1b[I");
+        assert_eq!(
+            handle.latest_write_seq(),
+            seq_a,
+            "terminal events must NOT advance latest_write_seq"
+        );
+
+        // Control: a genuine user input write MUST still advance latest_write_seq.
+        handle
+            .try_write_user_input(Bytes::from_static(b"x"))
+            .expect("user input");
+        let n = peer.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"x");
+        assert!(
+            handle.latest_write_seq() > seq_a,
+            "ordinary user input must still advance latest_write_seq"
+        );
 
         handle.shutdown();
     }
