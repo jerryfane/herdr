@@ -18,8 +18,8 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::api::schema::{
-    AgentInfo, AgentStatus, FederationPollErrorClass, PaneAgentStatusChangedEvent,
-    ServerCapabilities, WorkspaceInfo,
+    AgentBackgroundWork, AgentInfo, AgentStatus, FederationPollErrorClass,
+    PaneAgentStatusChangedEvent, ServerCapabilities, WorkspaceInfo,
 };
 
 /// Reachability of a federation peer, derived from consecutive poll outcomes.
@@ -96,6 +96,16 @@ pub struct PeerObservation {
 #[derive(Debug, Clone)]
 pub struct RelayedStatus {
     pub event: PaneAgentStatusChangedEvent,
+    pub at: Instant,
+}
+
+/// The last background work the event relay (stream or resync) reported for
+/// one remote pane (ids alias-qualified), and when it was recorded: the same
+/// ordering fence against the 5 s poll as [`RelayedStatus`], so a poll that
+/// started before `at` never regresses the newer count.
+#[derive(Debug, Clone, Copy)]
+pub struct RelayedWork {
+    pub work: Option<AgentBackgroundWork>,
     pub at: Instant,
 }
 
@@ -196,6 +206,9 @@ pub struct PeerCacheEntry {
     /// Per remote pane (qualified id), the last status the event relay
     /// published. Empty for peers without an event stream.
     pub relayed: HashMap<String, RelayedStatus>,
+    /// Per remote pane (qualified id), the last background work the relay
+    /// recorded; the poll's ordering fence for it.
+    pub relayed_work: HashMap<String, RelayedWork>,
     /// Per remote pane (qualified id), its last completed turn and who
     /// started it, from polls, resyncs and the stream alike, kept whether or
     /// not the pane is in `agents` yet; a cached agent's `last_completed_turn`
@@ -231,6 +244,7 @@ impl PeerCacheEntry {
             last_error_class: None,
             observation,
             relayed: HashMap::new(),
+            relayed_work: HashMap::new(),
             completions: HashMap::new(),
             vanished: HashMap::new(),
         }
@@ -271,12 +285,16 @@ pub struct FederationStore {
     /// Relayed lifecycle events of remote panes (ids alias-qualified), oldest
     /// first, until the app loop takes them.
     pane_events: VecDeque<(String, RemotePaneEvent)>,
-    /// Per peer alias, the background work count the relay last published for
-    /// each pane (qualified ids); a pane published `null` has no entry.
-    work_published: HashMap<String, HashMap<String, crate::api::schema::AgentBackgroundWork>>,
-    /// Peer aliases whose reachability changed since the relay last reconciled
-    /// their published counts ([`Self::take_work_corrections`]).
-    work_stale: HashSet<String>,
+    /// Per peer alias, the background work subscribers have been told for
+    /// each pane (qualified ids): always the projection `agent.list` returns
+    /// ([`projected_work`]), since every write that can change it reconciles
+    /// it under the same lock ([`Self::reconcile_work`]), so whatever
+    /// `agent.list` exposed counts as told. A pane told `null` has no entry.
+    work_published: HashMap<String, HashMap<String, AgentBackgroundWork>>,
+    /// Per peer alias, the changes of that projection the relay has yet to
+    /// publish ([`Self::take_work_changes`]), one per pane, in first-change
+    /// order.
+    work_changes: HashMap<String, Vec<(String, Option<AgentBackgroundWork>)>>,
 }
 
 impl FederationStore {
@@ -292,9 +310,9 @@ impl FederationStore {
     /// refresh on their own cadence through [`Self::set_peer_workspaces`], so
     /// an agent poll never blanks them.
     ///
-    /// Ordering against the event relay: a pane whose status the relay
-    /// published after `poll_started` keeps that status (and its turn), since
-    /// this poll's answer may predate it, and a pane a resync found gone after
+    /// Ordering against the event relay: a pane whose status or background
+    /// work the relay recorded after `poll_started` keeps it (and its turn),
+    /// since this poll's answer may predate it, and a pane a resync found gone after
     /// `poll_started` stays gone. The relay's baselines are kept, except for
     /// panes the peer no longer lists that nothing relayed since the poll
     /// started.
@@ -308,6 +326,7 @@ impl FederationStore {
         if let Some(previous) = self.peers.get_mut(&alias) {
             entry.workspaces = std::mem::take(&mut previous.workspaces);
             entry.relayed = std::mem::take(&mut previous.relayed);
+            entry.relayed_work = std::mem::take(&mut previous.relayed_work);
             entry.completions = std::mem::take(&mut previous.completions);
             entry.vanished = std::mem::take(&mut previous.vanished);
         }
@@ -323,6 +342,11 @@ impl FederationStore {
             if let Some(relayed) = entry.relayed.get(&agent.pane_id) {
                 if relayed.at > poll_started {
                     apply_status_event(agent, &relayed.event);
+                }
+            }
+            if let Some(relayed) = entry.relayed_work.get(&agent.pane_id) {
+                if relayed.at > poll_started {
+                    agent.background_work = relayed.work;
                 }
             }
         }
@@ -345,6 +369,9 @@ impl FederationStore {
         entry.relayed.retain(|pane_id, relayed| {
             relayed.at > poll_started || agents.iter().any(|agent| agent.pane_id == *pane_id)
         });
+        entry.relayed_work.retain(|pane_id, relayed| {
+            relayed.at > poll_started || agents.iter().any(|agent| agent.pane_id == *pane_id)
+        });
         entry.completions.retain(|pane_id, known| {
             known.accepted_at > poll_started || agents.iter().any(|agent| agent.pane_id == *pane_id)
         });
@@ -359,14 +386,8 @@ impl FederationStore {
                 agent.machine_label = Some(presentation.label.clone());
             }
         }
-        if self
-            .peers
-            .get(&alias)
-            .is_some_and(|previous| previous.reachability != entry.reachability)
-        {
-            self.work_stale.insert(alias.clone());
-        }
-        self.peers.insert(alias, entry);
+        self.peers.insert(alias.clone(), entry);
+        self.reconcile_work(&alias);
         self.touch();
     }
 
@@ -470,17 +491,25 @@ impl FederationStore {
         entry.record_relayed(event, now, EpochRule::Forward);
     }
 
-    /// Forget a closed remote pane: its relay baseline and cached agent go at
-    /// once, a poll that started earlier cannot bring it back, and the app loop
+    /// Forget a closed remote pane: its relay baselines (work told included)
+    /// and cached agent go at once, a poll that started earlier cannot bring it back, and the app loop
     /// learns it was closed rather than lost ([`RemotePaneEvent::Closed`]).
     pub fn relay_pane_closed(&mut self, alias: &str, pane_id: &str, now: Instant) {
         let Some(entry) = self.peers.get_mut(alias) else {
             return;
         };
         entry.relayed.remove(pane_id);
+        entry.relayed_work.remove(pane_id);
         entry.completions.remove(pane_id);
         entry.agents.retain(|agent| agent.pane_id != pane_id);
         entry.vanished.insert(pane_id.to_owned(), now);
+        // Subscribers learn of the close itself; no count is owed for it.
+        if let Some(published) = self.work_published.get_mut(alias) {
+            published.remove(pane_id);
+        }
+        if let Some(changes) = self.work_changes.get_mut(alias) {
+            changes.retain(|(changed, _)| changed != pane_id);
+        }
         self.relay_pane_event(alias, pane_id, RemotePaneEvent::Closed);
     }
 
@@ -499,80 +528,93 @@ impl FederationStore {
         self.touch();
     }
 
-    /// Record the background work `alias` reported for its (qualified)
-    /// `pane_id`, so cached `agent.list` answers carry it until the next poll.
-    /// Returns whether the count may be published: a peer that stopped
-    /// answering cannot confirm it.
+    /// Record the background work `alias`'s stream reported for its
+    /// (qualified) `pane_id` at `now`, so cached `agent.list` answers carry it
+    /// and a poll that started earlier cannot regress it
+    /// ([`Self::set_polled_peer`]). Nothing is published from here: the relay
+    /// publishes what this changed in the projection ([`Self::take_work_changes`]).
     pub fn relay_background_work(
         &mut self,
         alias: &str,
         pane_id: &str,
-        background_work: Option<crate::api::schema::AgentBackgroundWork>,
-    ) -> bool {
+        background_work: Option<AgentBackgroundWork>,
+        now: Instant,
+    ) {
         let Some(entry) = self.peers.get_mut(alias) else {
-            return false;
+            return;
         };
-        if entry.reachability != Reachability::Reachable {
-            return false;
+        if entry.record_relayed_work(pane_id, background_work, now) {
+            self.reconcile_work(alias);
+            self.touch();
         }
-        let published = self.work_published.entry(alias.to_owned()).or_default();
-        match background_work {
-            Some(work) => {
-                published.insert(pane_id.to_owned(), work);
-            }
-            None => {
-                published.remove(pane_id);
-            }
-        }
-        if let Some(agent) = entry.agents.iter_mut().find(|a| a.pane_id == pane_id) {
-            if agent.background_work != background_work {
-                agent.background_work = background_work;
-                self.touch();
-            }
-        }
-        true
     }
 
-    /// The background work counts the relay must publish for `alias` after its
-    /// reachability changed, as `(qualified pane id, count)`: `null` for every
-    /// published count a peer that stopped answering can no longer confirm,
-    /// and the cached count of every pane once it answers again. Empty unless
-    /// the reachability changed since the last call.
-    pub fn take_work_corrections(
-        &mut self,
-        alias: &str,
-    ) -> Vec<(String, Option<crate::api::schema::AgentBackgroundWork>)> {
-        if !self.work_stale.remove(alias) {
-            return Vec::new();
-        }
-        let Some(entry) = self.peers.get(alias) else {
-            return Vec::new();
-        };
-        let published = self.work_published.entry(alias.to_owned()).or_default();
-        let mut corrections = Vec::new();
-        if entry.reachability == Reachability::Reachable {
-            published.retain(|pane_id, _| {
-                let cleared = !entry
+    /// Take the changes of the background work `agent.list` projects for
+    /// `alias`'s panes that the relay has yet to publish, as `(qualified pane
+    /// id, count)`: a new count, or `null` for one herdr can no longer confirm
+    /// (peer not answering, pane gone).
+    pub fn take_work_changes(&mut self, alias: &str) -> Vec<(String, Option<AgentBackgroundWork>)> {
+        self.work_changes
+            .get_mut(alias)
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    /// Diff the background work `agent.list` projects for `alias`'s panes
+    /// ([`projected_work`]) against what subscribers were told, record the
+    /// projection as told, and queue each difference for the relay. Every
+    /// write that can change the projection ends here, so no count can be
+    /// exposed or withdrawn without subscribers hearing of it.
+    fn reconcile_work(&mut self, alias: &str) {
+        let entry = self.peers.get(alias);
+        let projected = |pane_id: &str| {
+            entry.and_then(|entry| {
+                entry
                     .agents
                     .iter()
-                    .any(|agent| agent.pane_id == *pane_id && agent.background_work.is_some());
-                if cleared {
-                    corrections.push((pane_id.clone(), None));
+                    .find(|agent| agent.pane_id == pane_id)
+                    .and_then(|agent| projected_work(agent, entry.reachability))
+            })
+        };
+        let mut changes = Vec::new();
+        if let Some(told) = self.work_published.get_mut(alias) {
+            told.retain(|pane_id, _| {
+                let unconfirmed = projected(pane_id).is_none();
+                if unconfirmed {
+                    changes.push((pane_id.clone(), None));
                 }
-                !cleared
+                !unconfirmed
             });
+        }
+        if let Some(entry) = entry {
             for agent in &entry.agents {
-                let Some(work) = agent.background_work else {
+                if agent.pane_id.is_empty() {
+                    continue;
+                }
+                let Some(work) = projected_work(agent, entry.reachability) else {
                     continue;
                 };
-                if published.insert(agent.pane_id.clone(), work) != Some(work) {
-                    corrections.push((agent.pane_id.clone(), Some(work)));
+                if !self.work_published.contains_key(alias) {
+                    self.work_published.insert(alias.to_owned(), HashMap::new());
+                }
+                let Some(told) = self.work_published.get_mut(alias) else {
+                    continue;
+                };
+                if told.insert(agent.pane_id.clone(), work) != Some(work) {
+                    changes.push((agent.pane_id.clone(), Some(work)));
                 }
             }
-        } else {
-            corrections.extend(published.drain().map(|(pane_id, _)| (pane_id, None)));
         }
-        corrections
+        if changes.is_empty() {
+            return;
+        }
+        let pending = self.work_changes.entry(alias.to_owned()).or_default();
+        for (pane_id, work) in changes {
+            match pending.iter_mut().find(|(queued, _)| *queued == pane_id) {
+                Some(queued) => queued.1 = work,
+                None => pending.push((pane_id, work)),
+            }
+        }
     }
 
     /// Take every queued remote pane lifecycle event, oldest first.
@@ -606,10 +648,18 @@ impl FederationStore {
         } else {
             CompletionSource::List { requested_at }
         };
+        let mut work_changed = false;
         if let Some(entry) = self.peers.get_mut(alias) {
             for agent in &agents {
                 entry.offer_completion(&agent.pane_id, agent.last_completed_turn, source, now);
+                // The list is newer than every line applied before it.
+                work_changed |=
+                    entry.record_relayed_work(&agent.pane_id, agent.background_work, now);
             }
+        }
+        if work_changed {
+            self.reconcile_work(alias);
+            self.touch();
         }
         missed
     }
@@ -654,6 +704,9 @@ impl FederationStore {
         }
         entry.relayed.retain(|pane_id, _| present.contains(pane_id));
         entry
+            .relayed_work
+            .retain(|pane_id, _| present.contains(pane_id));
+        entry
             .completions
             .retain(|pane_id, _| present.contains(pane_id));
         // Archived agents have no pane and are never in `current`.
@@ -664,6 +717,7 @@ impl FederationStore {
             entry.vanished.insert(agent.pane_id.clone(), now);
             false
         });
+        self.reconcile_work(alias);
         self.touch();
         missed
     }
@@ -816,11 +870,6 @@ impl FederationStore {
     pub fn degrade_peer(&mut self, alias: &str, reachability: Reachability) {
         match self.peers.get_mut(alias) {
             Some(entry) => {
-                if entry.reachability == Reachability::Reachable
-                    && reachability != Reachability::Reachable
-                {
-                    self.work_stale.insert(alias.to_owned());
-                }
                 entry.reachability = reachability;
             }
             None => {
@@ -835,12 +884,14 @@ impl FederationStore {
                         last_error_class: None,
                         observation: PeerObservation::default(),
                         relayed: HashMap::new(),
+                        relayed_work: HashMap::new(),
                         completions: HashMap::new(),
                         vanished: HashMap::new(),
                     },
                 );
             }
         }
+        self.reconcile_work(alias);
         self.touch();
     }
 
@@ -857,7 +908,7 @@ impl FederationStore {
     pub fn remove_peer(&mut self, alias: &str) {
         self.presentations.remove(alias);
         self.work_published.remove(alias);
-        self.work_stale.remove(alias);
+        self.work_changes.remove(alias);
         if self.peers.remove(alias).is_some() {
             self.touch();
         }
@@ -1011,6 +1062,29 @@ impl PeerCacheEntry {
     /// Every relayed status goes through here; under [`EpochRule::Forward`] a
     /// stale one is dropped, so the baseline and the cached agent never move
     /// to an older incarnation.
+    /// Record relayed background work for `pane_id` at `now` and patch the
+    /// cached agent. Returns whether the cached agent changed.
+    fn record_relayed_work(
+        &mut self,
+        pane_id: &str,
+        work: Option<AgentBackgroundWork>,
+        now: Instant,
+    ) -> bool {
+        self.relayed_work
+            .insert(pane_id.to_owned(), RelayedWork { work, at: now });
+        match self
+            .agents
+            .iter_mut()
+            .find(|agent| agent.pane_id == pane_id)
+        {
+            Some(agent) if agent.background_work != work => {
+                agent.background_work = work;
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn record_relayed(
         &mut self,
         event: PaneAgentStatusChangedEvent,
@@ -1100,10 +1174,22 @@ fn stamp_agent(agent: &AgentInfo, reachability: Reachability) -> AgentInfo {
     if reachability != Reachability::Reachable {
         stamped.last_known_status = Some(agent.agent_status);
         stamped.agent_status = AgentStatus::Unknown;
-        // Nor is the work it last reported still known to run.
-        stamped.background_work = None;
     }
+    stamped.background_work = projected_work(agent, reachability);
     stamped
+}
+
+/// The one projection of a remote pane's background work, shared by
+/// `agent.list`/`agent.get` ([`stamp_agent`]) and the relay's published
+/// baseline ([`FederationStore::take_work_changes`]): the cached count while
+/// the peer answers, `None` (unknown) otherwise, since herdr cannot confirm
+/// that the work it last reported still runs.
+fn projected_work(agent: &AgentInfo, reachability: Reachability) -> Option<AgentBackgroundWork> {
+    if reachability == Reachability::Reachable {
+        agent.background_work
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -1197,6 +1283,7 @@ mod tests {
                 last_error_class: None,
                 observation: PeerObservation::default(),
                 relayed: HashMap::new(),
+                relayed_work: HashMap::new(),
                 completions: HashMap::new(),
                 vanished: HashMap::new(),
             },
@@ -1262,39 +1349,122 @@ mod tests {
     }
 
     #[test]
-    fn relayed_background_work_is_retracted_and_republished_with_reachability() {
+    fn listed_background_work_is_told_then_retracted_and_republished_with_reachability() {
+        let mut store = FederationStore::default();
+        // Only a poll exposed the count: it still counts as told.
+        store.set_peer(
+            "home",
+            PeerCacheEntry::reachable(vec![busy_agent(WORK)], Instant::now()),
+        );
+        assert_eq!(
+            store.take_work_changes("home"),
+            [("home/w1:p1".to_owned(), Some(WORK))]
+        );
+        assert!(store.take_work_changes("home").is_empty());
+
+        store.degrade_peer("home", Reachability::Degraded);
+        assert_eq!(
+            store.take_work_changes("home"),
+            [("home/w1:p1".to_owned(), None)],
+            "the listed count is retracted"
+        );
+        store.relay_background_work("home", "home/w1:p1", Some(WORK), Instant::now());
+        store.degrade_peer("home", Reachability::Unreachable);
+        assert!(
+            store.take_work_changes("home").is_empty(),
+            "nor published while the peer does not answer"
+        );
+
+        store.set_peer(
+            "home",
+            PeerCacheEntry::reachable(vec![busy_agent(WORK)], Instant::now()),
+        );
+        assert_eq!(
+            store.take_work_changes("home"),
+            [("home/w1:p1".to_owned(), Some(WORK))],
+            "the count is published again once the peer answers"
+        );
+        store.relay_background_work("home", "home/w1:p1", None, Instant::now());
+        assert_eq!(
+            store.take_work_changes("home"),
+            [("home/w1:p1".to_owned(), None)]
+        );
+    }
+
+    #[test]
+    fn an_older_poll_cannot_regress_newer_relayed_background_work() {
+        let mut store = FederationStore::default();
+        let poll_started = Instant::now();
+        store.set_polled_peer(
+            "home",
+            PeerCacheEntry::reachable(vec![busy_agent(WORK)], poll_started),
+            poll_started,
+        );
+        store.take_work_changes("home");
+        store.relay_background_work(
+            "home",
+            "home/w1:p1",
+            None,
+            poll_started + std::time::Duration::from_millis(1),
+        );
+        assert_eq!(
+            store.take_work_changes("home"),
+            [("home/w1:p1".to_owned(), None)]
+        );
+
+        // The reply to a poll that started before the event lands late.
+        store.set_polled_peer(
+            "home",
+            PeerCacheEntry::reachable(vec![busy_agent(WORK)], poll_started),
+            poll_started,
+        );
+        assert_eq!(store.merged_agents()[0].background_work, None);
+        assert!(store.take_work_changes("home").is_empty());
+
+        // A poll that started after the event is authoritative again.
+        let later = poll_started + std::time::Duration::from_millis(2);
+        store.set_polled_peer(
+            "home",
+            PeerCacheEntry::reachable(vec![busy_agent(WORK)], later),
+            later,
+        );
+        assert_eq!(store.merged_agents()[0].background_work, Some(WORK));
+    }
+
+    #[test]
+    fn relay_resync_corrects_background_work_without_a_reachability_change() {
         let mut store = FederationStore::default();
         store.set_peer(
             "home",
             PeerCacheEntry::reachable(vec![busy_agent(WORK)], Instant::now()),
         );
-        assert!(store.relay_background_work("home", "home/w1:p1", Some(WORK)));
-        assert!(store.take_work_corrections("home").is_empty());
-
-        store.degrade_peer("home", Reachability::Degraded);
+        store.take_work_changes("home");
+        let mut idle = busy_agent(WORK);
+        idle.background_work = None;
+        let now = Instant::now();
+        store.relay_resync_agents("home", vec![idle], RelayResync::Diff, now, now);
+        assert_eq!(store.merged_agents()[0].background_work, None);
         assert_eq!(
-            store.take_work_corrections("home"),
-            [("home/w1:p1".to_owned(), None)],
-            "the published count is retracted"
+            store.take_work_changes("home"),
+            [("home/w1:p1".to_owned(), None)]
         );
-        assert!(
-            !store.relay_background_work("home", "home/w1:p1", Some(WORK)),
-            "nor published while the peer does not answer"
-        );
-        store.degrade_peer("home", Reachability::Unreachable);
-        assert!(store.take_work_corrections("home").is_empty());
+    }
 
+    #[test]
+    fn closed_remote_pane_leaves_no_background_work_baseline() {
+        let mut store = FederationStore::default();
         store.set_peer(
             "home",
             PeerCacheEntry::reachable(vec![busy_agent(WORK)], Instant::now()),
         );
-        assert_eq!(
-            store.take_work_corrections("home"),
-            [("home/w1:p1".to_owned(), Some(WORK))],
-            "the count is published again once the peer answers"
+        store.take_work_changes("home");
+        store.relay_pane_closed("home", "home/w1:p1", Instant::now());
+        assert!(store.take_work_changes("home").is_empty());
+        store.degrade_peer("home", Reachability::Degraded);
+        assert!(
+            store.take_work_changes("home").is_empty(),
+            "no late correction for a closed pane"
         );
-        assert!(store.take_work_corrections("home").is_empty());
-        assert!(store.relay_background_work("home", "home/w1:p1", None));
     }
 
     #[test]
@@ -1312,6 +1482,7 @@ mod tests {
                 last_error_class: None,
                 observation: PeerObservation::default(),
                 relayed: HashMap::new(),
+                relayed_work: HashMap::new(),
                 completions: HashMap::new(),
                 vanished: HashMap::new(),
             },
