@@ -529,7 +529,13 @@ fn evaluate_loaded_manifest(
         .zip(loaded.compiled_rules.iter())
     {
         let region_text = region(input, &rule.region);
-        let matched_rule = compiled_rule_matches(compiled_rule, region_text);
+        let matched_rule = if agent == Agent::Antigravity && rule.id == "proactive_feedback_survey"
+        {
+            compiled_rule_matches(compiled_rule, region_text)
+                && crate::detect::agy_screen::screen_has_proactive_feedback_survey(input.screen)
+        } else {
+            compiled_rule_matches(compiled_rule, region_text)
+        };
         evaluated_rules.push(EvaluatedRule {
             id: rule.id.clone(),
             priority: rule.priority,

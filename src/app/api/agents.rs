@@ -594,7 +594,9 @@ impl App {
                     // Build the response's composer section wholesale from the
                     // committed attempt and live screen instead of patching a
                     // stale pre-write snapshot (which could retain a prior
-                    // attempt's `submit_abandoned = true`).
+                    // attempt's `submit_abandoned = true`). Note: `agent.agent_status`
+                    // remains the validation-time snapshot here; `--wait` requires
+                    // a post-prompt `agent.get` status sample before matching `until`.
                     agent.composer = attribution.fresh_composer();
                 }
             }
@@ -666,17 +668,29 @@ impl App {
 
     /// A guarded `agent.prompt` (ordinary or survey-deferred) positively wrote
     /// byte 0 to the PTY: commit its submit watch, composer authorship, and turn
-    /// origin in strictly serialized write order (`write_seq`). Stale events
-    /// with `write_seq <= last_prompt_write_seq` are ignored.
+    /// origin in strictly serialized write order (`write_seq`). Stale completions
+    /// from a superseded PTY runtime or with `write_seq <= last_prompt_write_seq`
+    /// are ignored.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn handle_prompt_attribution_committed(
         &mut self,
         terminal_id: &str,
+        runtime_epoch: Option<u64>,
         write_seq: u64,
         attempt_id: String,
         baseline_content_seq: u64,
         origin: crate::terminal::TurnOrigin,
         submit_watch: std::sync::Arc<crate::terminal::PromptSubmitWatch>,
     ) {
+        if let Some(expected_epoch) = runtime_epoch {
+            let terminal_key = crate::terminal::TerminalId::from_persisted(terminal_id.to_owned());
+            let Some(runtime) = self.runtime_for_terminal_id(&terminal_key) else {
+                return;
+            };
+            if runtime.epoch() != expected_epoch {
+                return;
+            }
+        }
         let Some(terminal) = self.state.terminals.get_mut(terminal_id) else {
             return;
         };
@@ -1587,10 +1601,12 @@ impl App {
 
         let sample_composer: ComposerFrameSampler =
             std::sync::Arc::from(runtime.composer_frame_sampler());
+        let runtime_epoch = runtime.epoch();
         let baseline_content_seq =
             std::sync::Arc::new(std::sync::atomic::AtomicU64::new(composer_baseline));
         let attribution = PromptAttributionState::new(
             agent.terminal_id.clone(),
+            runtime_epoch,
             expected_agent,
             crate::terminal::fresh_composer_attempt_id(),
             std::sync::Arc::clone(&baseline_content_seq),
@@ -1598,6 +1614,7 @@ impl App {
             std::sync::Arc::clone(&submit_watch),
             displaced_submit_unknown,
             std::sync::Arc::clone(&sample_composer),
+            std::sync::Arc::clone(&self.byte_zero_attribution_queue),
             self.event_tx.clone(),
         );
 
@@ -1976,11 +1993,13 @@ impl App {
         };
         let bytes: Vec<u8> = encoded.into_iter().flatten().collect();
         let composer_baseline = runtime.detection_content_seq();
+        let runtime_epoch = runtime.epoch();
         let wrote_input = !bytes.is_empty();
         let (pending_attribution, hook) = if wrote_input {
             let (pending, hook) = crate::app::creation::PendingByteZeroAttribution::new(
                 crate::app::creation::OrdinaryInputAttribution {
                     terminal_id: terminal_id.clone(),
+                    runtime_epoch,
                     composer_write: Some((
                         crate::terminal::ComposerInputSource::Api,
                         composer_baseline,
@@ -2044,7 +2063,8 @@ fn record_pre_enter_draft_observation(
 
 struct AgySurveyDismissPermit {
     state: std::sync::Arc<std::sync::Mutex<crate::terminal::AgySurveyDismissState>>,
-    active: bool,
+    delivered: std::sync::atomic::AtomicBool,
+    settled: std::sync::atomic::AtomicBool,
 }
 
 impl AgySurveyDismissPermit {
@@ -2063,13 +2083,19 @@ impl AgySurveyDismissPermit {
         drop(guard);
         Some(Self {
             state,
-            active: true,
+            delivered: std::sync::atomic::AtomicBool::new(false),
+            settled: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
-    fn finish(mut self, delivered: bool) {
-        if self.active {
-            self.active = false;
+    fn mark_delivered(&self) {
+        self.delivered
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn settle(&self, delivered: bool) {
+        if !self.settled.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let delivered = delivered || self.delivered.load(std::sync::atomic::Ordering::Acquire);
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             guard.in_flight = false;
             if delivered {
@@ -2081,11 +2107,7 @@ impl AgySurveyDismissPermit {
 
 impl Drop for AgySurveyDismissPermit {
     fn drop(&mut self) {
-        if self.active {
-            self.active = false;
-            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            guard.in_flight = false;
-        }
+        self.settle(false);
     }
 }
 
@@ -2153,6 +2175,7 @@ fn classify_agy_post_survey_screen(
 
 struct PromptAttributionState {
     terminal_id: String,
+    runtime_epoch: u64,
     expected_agent: crate::detect::Agent,
     attempt_id: String,
     baseline_content_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -2160,6 +2183,7 @@ struct PromptAttributionState {
     submit_watch: std::sync::Arc<crate::terminal::PromptSubmitWatch>,
     displaced_submit_unknown: bool,
     sample_composer: ComposerFrameSampler,
+    attribution_queue: std::sync::Arc<crate::app::creation::ByteZeroAttributionQueue>,
     event_tx: crate::events::AppEventSender,
     committed_sent: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -2168,6 +2192,7 @@ impl PromptAttributionState {
     #[allow(clippy::too_many_arguments)]
     fn new(
         terminal_id: String,
+        runtime_epoch: u64,
         expected_agent: crate::detect::Agent,
         attempt_id: String,
         baseline_content_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -2175,10 +2200,12 @@ impl PromptAttributionState {
         submit_watch: std::sync::Arc<crate::terminal::PromptSubmitWatch>,
         displaced_submit_unknown: bool,
         sample_composer: ComposerFrameSampler,
+        attribution_queue: std::sync::Arc<crate::app::creation::ByteZeroAttributionQueue>,
         event_tx: crate::events::AppEventSender,
     ) -> Self {
         Self {
             terminal_id,
+            runtime_epoch,
             expected_agent,
             attempt_id,
             baseline_content_seq,
@@ -2186,35 +2213,41 @@ impl PromptAttributionState {
             submit_watch,
             displaced_submit_unknown,
             sample_composer,
+            attribution_queue,
             event_tx,
             committed_sent: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
     /// Lightweight byte-0 hook run synchronously inside the serialized PTY
-    /// writer: publishes `PromptAttributionCommitted` without sampling or
-    /// classifying the terminal frame on the writer thread.
+    /// writer: durably retains the stamped completion in `attribution_queue`
+    /// with causal `order_seq` BEFORE any subsequent lifecycle observation can
+    /// be stamped, and wakes `event_tx` without ever dropping on channel pressure.
     fn first_byte_hook(&self) -> Box<dyn FnOnce(u64) + Send> {
-        let terminal_id = self.terminal_id.clone();
+        let terminal_id = crate::terminal::TerminalId::from_persisted(self.terminal_id.clone());
+        let runtime_epoch = self.runtime_epoch;
         let attempt_id = self.attempt_id.clone();
         let baseline_content_seq = std::sync::Arc::clone(&self.baseline_content_seq);
         let origin = self.origin;
         let submit_watch = std::sync::Arc::clone(&self.submit_watch);
+        let attribution_queue = std::sync::Arc::clone(&self.attribution_queue);
         let event_tx = self.event_tx.clone();
         let committed_sent = std::sync::Arc::clone(&self.committed_sent);
         Box::new(move |write_seq| {
             let baseline = baseline_content_seq.load(std::sync::atomic::Ordering::SeqCst);
-            let committed = crate::events::AppEvent::PromptAttributionCommitted {
-                terminal_id,
+            attribution_queue.push(
                 write_seq,
-                attempt_id,
-                baseline_content_seq: baseline,
-                origin,
-                submit_watch,
-            };
-            if event_tx.try_send(committed).is_ok() {
-                committed_sent.store(true, std::sync::atomic::Ordering::Release);
-            }
+                crate::app::creation::ByteZeroAttributionPayload::Prompt {
+                    terminal_id,
+                    runtime_epoch,
+                    attempt_id,
+                    baseline_content_seq: baseline,
+                    origin,
+                    submit_watch,
+                },
+                &event_tx,
+            );
+            committed_sent.store(true, std::sync::atomic::Ordering::Release);
         })
     }
 
@@ -2225,19 +2258,22 @@ impl PromptAttributionState {
         {
             return;
         }
-        let committed = crate::events::AppEvent::PromptAttributionCommitted {
-            terminal_id: self.terminal_id.clone(),
+        self.attribution_queue.push(
             write_seq,
-            attempt_id: self.attempt_id.clone(),
-            baseline_content_seq: self
-                .baseline_content_seq
-                .load(std::sync::atomic::Ordering::SeqCst),
-            origin: self.origin,
-            submit_watch: std::sync::Arc::clone(&self.submit_watch),
-        };
-        if event_tx.blocking_send(committed).is_err() {
-            tracing::debug!("app event channel closed before prompt attribution committed");
-        }
+            crate::app::creation::ByteZeroAttributionPayload::Prompt {
+                terminal_id: crate::terminal::TerminalId::from_persisted(self.terminal_id.clone()),
+                runtime_epoch: self.runtime_epoch,
+                attempt_id: self.attempt_id.clone(),
+                baseline_content_seq: self
+                    .baseline_content_seq
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                origin: self.origin,
+                submit_watch: std::sync::Arc::clone(&self.submit_watch),
+            },
+            event_tx,
+        );
+        self.committed_sent
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Project the response's `ComposerInfo` once on the completion waiter
@@ -2319,19 +2355,37 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
         submit_deadline.map_or(dismiss_deadline, |overall| overall.min(dismiss_deadline));
 
     if let Some((skip_key, permit)) = dismiss {
+        // Bind permit ownership to the queued dismissal submission itself so a
+        // caller wait timeout never releases deduplication while a blocking PTY
+        // writer may still be writing `0`. Only settlement (ack, actor exit, or
+        // guard drop when the blocked writer finishes) releases `in_flight` and
+        // starts cooldown iff byte 0 actually wrote.
+        let permit = std::sync::Arc::new(permit);
+        let weak_permit = std::sync::Arc::downgrade(&permit);
+        let before_text_permit = std::sync::Arc::clone(&permit);
+        let first_byte_permit = std::sync::Arc::clone(&permit);
+        let occupant_permit = std::sync::Arc::clone(&permit);
         let dismiss_occupant = std::sync::Arc::clone(&occupant_check);
         let dismiss_sample = std::sync::Arc::clone(&sample_composer);
+        let dismiss_enter_occupant = std::sync::Arc::clone(&occupant_check);
         let dismiss_guard = crate::pty::actor::SubmissionGuard {
             before_text: Some(std::sync::Arc::new(move || {
+                let _hold_permit = &before_text_permit;
                 dismiss_occupant()
                     && crate::detect::agy_screen::screen_has_proactive_feedback_survey(
                         &dismiss_sample().0.screen,
                     )
             })),
-            on_first_byte_written: None,
-            occupant_unchanged: std::sync::Arc::clone(&occupant_check),
+            on_first_byte_written: Some(Box::new(move |_write_seq| {
+                first_byte_permit.mark_delivered();
+            })),
+            occupant_unchanged: std::sync::Arc::new(move || {
+                let _hold_permit = &occupant_permit;
+                dismiss_enter_occupant()
+            }),
             watch: None,
         };
+        drop(permit);
         let dismiss_rx = match input.queue_user_input_submission_guarded(
             skip_key,
             Bytes::new(),
@@ -2341,7 +2395,9 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
         ) {
             Ok(rx) => rx,
             Err(err) => {
-                permit.finish(false);
+                if let Some(permit) = weak_permit.upgrade() {
+                    permit.settle(false);
+                }
                 submit_watch
                     .abandoned
                     .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2355,7 +2411,9 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
         match dismiss_rx.recv_timeout(remaining) {
             Ok(ack) if ack.result.is_ok() => {
                 // Start the 1.5s dedup cooldown ONLY after acknowledged PTY delivery.
-                permit.finish(ack.text_written);
+                if let Some(permit) = weak_permit.upgrade() {
+                    permit.settle(ack.text_written);
+                }
             }
             Ok(ack)
                 if !ack.text_written
@@ -2365,7 +2423,9 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
             {
                 // Survey closed or occupant changed before byte 0 of `0`; zero bytes
                 // were written, so do not start cooldown and verify live screen state.
-                permit.finish(false);
+                if let Some(permit) = weak_permit.upgrade() {
+                    permit.settle(false);
+                }
             }
             Ok(ack)
                 if !ack.text_written
@@ -2374,7 +2434,9 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
                         .as_ref()
                         .is_err_and(|err| err.kind() == std::io::ErrorKind::TimedOut) =>
             {
-                permit.finish(false);
+                if let Some(permit) = weak_permit.upgrade() {
+                    permit.settle(false);
+                }
                 submit_watch
                     .abandoned
                     .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2384,7 +2446,9 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
                 };
             }
             Ok(ack) => {
-                permit.finish(ack.text_written);
+                if let Some(permit) = weak_permit.upgrade() {
+                    permit.settle(ack.text_written);
+                }
                 submit_watch
                     .abandoned
                     .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2394,7 +2458,8 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
                 };
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                permit.finish(false);
+                // Keep the permit held by the in-flight writer/guard until the
+                // write actually settles so a retry cannot issue a second `0`.
                 submit_watch
                     .abandoned
                     .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2404,7 +2469,9 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
                 };
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                permit.finish(false);
+                if let Some(permit) = weak_permit.upgrade() {
+                    permit.settle(false);
+                }
                 submit_watch
                     .abandoned
                     .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3387,13 +3454,14 @@ mod tests {
         while let Ok(event) = app.event_rx.try_recv() {
             if matches!(
                 event,
-                crate::events::AppEvent::PromptAttributionCommitted { .. }
+                crate::events::AppEvent::ByteZeroAttributionWake { .. }
             ) {
                 app.handle_internal_event(event);
             } else {
                 deferred.push(event);
             }
         }
+        app.drain_direct_input_meta_up_to(u64::MAX);
         for event in deferred {
             let _ = app.event_tx.try_send(event);
         }
@@ -4721,28 +4789,30 @@ mod tests {
         let older_seq = crate::pty::actor::next_pty_write_seq();
         let newer_seq = crate::pty::actor::next_pty_write_seq();
         let newer_watch = std::sync::Arc::new(crate::terminal::PromptSubmitWatch::default());
-        app.handle_internal_event(crate::events::AppEvent::PromptAttributionCommitted {
-            terminal_id: terminal_id.to_string(),
-            write_seq: newer_seq,
-            attempt_id: "cmp-newer-prompt".into(),
-            baseline_content_seq: 20,
-            origin: crate::terminal::TurnOrigin::Mine,
-            submit_watch: std::sync::Arc::clone(&newer_watch),
-        });
+        app.handle_prompt_attribution_committed(
+            terminal_id.as_str(),
+            None,
+            newer_seq,
+            "cmp-newer-prompt".into(),
+            20,
+            crate::terminal::TurnOrigin::Mine,
+            std::sync::Arc::clone(&newer_watch),
+        );
 
-        // Older deferred prompt (prompt 1) delivers its late AppEvent afterward.
+        // Older deferred prompt (prompt 1) delivers its late attribution afterward.
         let older_watch = std::sync::Arc::new(crate::terminal::PromptSubmitWatch::default());
         older_watch
             .abandoned
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        app.handle_internal_event(crate::events::AppEvent::PromptAttributionCommitted {
-            terminal_id: terminal_id.to_string(),
-            write_seq: older_seq,
-            attempt_id: "cmp-older-stale".into(),
-            baseline_content_seq: 10,
-            origin: crate::terminal::TurnOrigin::Other,
-            submit_watch: older_watch,
-        });
+        app.handle_prompt_attribution_committed(
+            terminal_id.as_str(),
+            None,
+            older_seq,
+            "cmp-older-stale".into(),
+            10,
+            crate::terminal::TurnOrigin::Other,
+            older_watch,
+        );
 
         let terminal = &app.state.terminals[&terminal_id];
         assert_eq!(
@@ -4899,25 +4969,56 @@ mod tests {
             "A must write to PTY before B (pos_a={pos_a}, pos_b={pos_b})"
         );
 
-        // Pump all pending AppEvents (including byte-0 attribution events for A and B)
+        // Pump all retained byte-0 attribution completions for A and B
         // and verify A's writer write_seq < B's writer write_seq.
         std::thread::sleep(Duration::from_millis(40));
         let mut seq_a = None;
         let mut seq_b = None;
-        while let Ok(event) = app.event_rx.try_recv() {
-            match &event {
-                crate::events::AppEvent::PromptAttributionCommitted { write_seq, .. } => {
-                    seq_a = Some(*write_seq);
+        for entry in app.byte_zero_attribution_queue.drain_up_to(u64::MAX) {
+            match &entry.payload {
+                crate::app::creation::ByteZeroAttributionPayload::Prompt { .. } => {
+                    seq_a = Some(entry.write_seq);
                 }
-                crate::events::AppEvent::InputAttributionCommitted { write_seq, .. } => {
-                    seq_b = Some(*write_seq);
+                crate::app::creation::ByteZeroAttributionPayload::Ordinary { .. } => {
+                    seq_b = Some(entry.write_seq);
                 }
-                _ => {}
             }
-            app.handle_internal_event(event);
+            match entry.payload {
+                crate::app::creation::ByteZeroAttributionPayload::Prompt {
+                    terminal_id,
+                    runtime_epoch,
+                    attempt_id,
+                    baseline_content_seq,
+                    origin,
+                    submit_watch,
+                } => app.handle_prompt_attribution_committed(
+                    terminal_id.as_str(),
+                    Some(runtime_epoch),
+                    entry.write_seq,
+                    attempt_id,
+                    baseline_content_seq,
+                    origin,
+                    submit_watch,
+                ),
+                crate::app::creation::ByteZeroAttributionPayload::Ordinary {
+                    terminal_id,
+                    runtime_epoch,
+                    direct_handle,
+                    composer_write,
+                    origins,
+                } => app.handle_input_attribution_committed(
+                    terminal_id.as_str(),
+                    runtime_epoch,
+                    direct_handle.as_ref(),
+                    entry.write_seq,
+                    composer_write,
+                    &origins,
+                ),
+            }
         }
-        let seq_a = seq_a.expect("agent.prompt A emitted PromptAttributionCommitted");
-        let seq_b = seq_b.expect("pane.send_text B emitted InputAttributionCommitted");
+        app.drain_all_internal_events();
+        let seq_a = seq_a.expect("agent.prompt A emitted Prompt attribution");
+        let seq_b = seq_b.expect("pane.send_text B emitted Ordinary attribution");
         assert!(
             seq_a < seq_b,
             "buffered agent.prompt A must receive an earlier writer write_seq than subsequent pane.send_text B ({seq_a} < {seq_b})"
@@ -4935,6 +5036,135 @@ mod tests {
             Some(crate::terminal::TurnOrigin::Mine),
             "later pane.send_text B (App/Mine) must own turn_origin (buffered agent.prompt A must NOT overwrite B!)"
         );
+    }
+
+    #[tokio::test]
+    async fn survey_dismissal_timeout_holds_dedup_permit_until_blocked_writer_settles() {
+        // Repro for Finding #7: when the survey dismissal writer is blocked past
+        // the caller's deadline (`recv_timeout` -> Timeout), the deduplication
+        // permit must STAY held (`in_flight == true`) until the writer actually
+        // settles, preventing a retry from acquiring a second permit and sending
+        // a duplicate `0`.
+        let dismiss_state = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::terminal::AgySurveyDismissState::default(),
+        ));
+        let permit = AgySurveyDismissPermit::try_acquire(
+            std::sync::Arc::clone(&dismiss_state),
+            std::time::Instant::now(),
+        )
+        .expect("initial permit acquired");
+
+        let (pty_tx, _pty_rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let input = crate::pane::DirectInputHandle::test_from_channel(pty_tx, alive);
+
+        // Queue a first blocking submission on the TestChannelIo worker so the
+        // dismissal submission waits behind it past the caller's short deadline.
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let _blocker_rx = input
+            .queue_user_input_submission_guarded(
+                Bytes::from_static(b"hold"),
+                Bytes::new(),
+                Duration::ZERO,
+                None,
+                Some(crate::pty::actor::SubmissionGuard {
+                    before_text: Some(std::sync::Arc::new(move || {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .recv_timeout(Duration::from_secs(2));
+                        true
+                    })),
+                    on_first_byte_written: None,
+                    occupant_unchanged: std::sync::Arc::new(|| true),
+                    watch: None,
+                }),
+            )
+            .expect("queue blocker");
+        entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker entered blocker");
+
+        let survey_frame = crate::pane::TerminalComposerFrame {
+            screen: "How's the CLI experience so far? Help us improve:\n[1] Good  [2] Fine  [3] Bad  [0] Skip\n".into(),
+            cursor: None,
+            frame_stable: true,
+        };
+        let sample_composer: ComposerFrameSampler =
+            std::sync::Arc::new(move || (survey_frame.clone(), 1));
+        let submit_watch = std::sync::Arc::new(crate::terminal::PromptSubmitWatch::default());
+        let (event_tx, _event_rx) = crate::events::app_event_channel(8);
+        let attribution = PromptAttributionState::new(
+            "term-dismiss-timeout".into(),
+            1,
+            Agent::Antigravity,
+            "cmp-dismiss-timeout".into(),
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            crate::terminal::TurnOrigin::Mine,
+            std::sync::Arc::clone(&submit_watch),
+            false,
+            std::sync::Arc::clone(&sample_composer),
+            crate::app::creation::ByteZeroAttributionQueue::new(),
+            event_tx,
+        );
+
+        let deferred = DeferredAgySurveySubmit {
+            dismiss: Some((Bytes::from_static(b"0"), permit)),
+            input,
+            sample_composer,
+            occupant_check: std::sync::Arc::new(|| true),
+            pre_enter_baseline: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            submit_watch,
+            attribution,
+            text: Bytes::from_static(b"hello"),
+            enter: Bytes::from_static(b"\r"),
+            submit_delay: Duration::ZERO,
+            submit_deadline: Some(std::time::Instant::now() + Duration::from_millis(40)),
+            guard: crate::pty::actor::SubmissionGuard {
+                before_text: Some(std::sync::Arc::new(|| true)),
+                on_first_byte_written: None,
+                occupant_unchanged: std::sync::Arc::new(|| true),
+                watch: None,
+            },
+            target: "reviewer".into(),
+        };
+
+        let result = wait_for_agy_survey_clear_and_submit(deferred);
+        match result {
+            PromptWaitResult::Error { code, .. } => assert_eq!(code, "timeout"),
+            PromptWaitResult::Completion { .. } => panic!("expected timeout while writer blocked"),
+        }
+
+        // While the writer is STILL blocked on `blocker`, a retry MUST NOT acquire a second permit!
+        assert!(
+            AgySurveyDismissPermit::try_acquire(
+                std::sync::Arc::clone(&dismiss_state),
+                std::time::Instant::now()
+            )
+            .is_none(),
+            "dedup permit must stay held while blocked dismissal write has not settled"
+        );
+
+        // Release the blocked worker; the expired dismissal drops its guard and settles cleanly.
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            if let Some(next_permit) = AgySurveyDismissPermit::try_acquire(
+                std::sync::Arc::clone(&dismiss_state),
+                std::time::Instant::now(),
+            ) {
+                drop(next_permit);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "dedup permit must release once the blocked writer actually settles"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[tokio::test]
@@ -5183,6 +5413,7 @@ mod tests {
         let before_sample = std::sync::Arc::clone(&sample_composer);
         let attribution = PromptAttributionState::new(
             terminal_id.to_string(),
+            runtime.epoch(),
             Agent::Antigravity,
             crate::terminal::fresh_composer_attempt_id(),
             std::sync::Arc::clone(&pre_enter_baseline),
@@ -5190,6 +5421,7 @@ mod tests {
             std::sync::Arc::clone(&submit_watch),
             false,
             std::sync::Arc::clone(&sample_composer),
+            std::sync::Arc::clone(&app.byte_zero_attribution_queue),
             app.event_tx.clone(),
         );
         let guard = crate::pty::actor::SubmissionGuard {
@@ -11500,6 +11732,7 @@ mod tests {
             let terminal_id = h.terminal_id.clone();
             h.app.handle_input_attribution_committed(
                 terminal_id.as_str(),
+                None,
                 None,
                 crate::pty::actor::next_pty_write_seq(),
                 None,

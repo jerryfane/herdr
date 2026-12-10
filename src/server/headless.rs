@@ -696,6 +696,7 @@ impl HeadlessServer {
             // before sleeping so an overflowed `event_tx` wake is never stranded.
             self.app.flush_pending_direct_input_meta();
             let direct_input_meta_notify = self.app.direct_input_meta_notify();
+            let byte_zero_attribution_notify = self.app.byte_zero_attribution_notify();
             let next_deadline = self
                 .app
                 .next_headless_loop_deadline_with_git_refresh(
@@ -729,6 +730,7 @@ impl HeadlessServer {
                     _ = sleep_until_or_pending(next_deadline) => LoopEvent::Timer,
                     _ = federation_changed.notified() => LoopEvent::Timer,
                     _ = direct_input_meta_notify.notified() => LoopEvent::Timer,
+                    _ = byte_zero_attribution_notify.notified() => LoopEvent::Timer,
                     _ = self.app.render_notify.notified() => LoopEvent::RenderRequested,
                 }
             };
@@ -2318,12 +2320,14 @@ impl HeadlessServer {
                         .runtime_for_terminal_id_string(&terminal_id)
                         .map(|runtime| {
                             let baseline = runtime.detection_content_seq();
+                            let runtime_epoch = runtime.epoch();
                             let (pending, hook) = if !data.is_empty() {
                                 if let Some(internal_terminal_id) = internal_terminal_id.as_ref() {
                                     let (pending, hook) =
                                         crate::app::creation::PendingByteZeroAttribution::new(
                                             crate::app::creation::OrdinaryInputAttribution {
                                                 terminal_id: internal_terminal_id.clone(),
+                                                runtime_epoch,
                                                 composer_write: Some((
                                                     crate::terminal::ComposerInputSource::Human,
                                                     baseline,

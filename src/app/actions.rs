@@ -1755,16 +1755,16 @@ impl AppState {
             AppEvent::WorktreeAddFinished(_) => Vec::new(),
             AppEvent::WorktreeRemoveFinished(_) => Vec::new(),
             AppEvent::WorktreeReadFinished(_) => Vec::new(),
-            AppEvent::DirectInputMeta { .. } => Vec::new(),
+            AppEvent::DirectInputMeta { .. } | AppEvent::ByteZeroAttributionWake { .. } => {
+                Vec::new()
+            }
             AppEvent::TabBarCommandFinished { .. } => Vec::new(),
             #[cfg(unix)]
             AppEvent::AgentTopicsChanged { .. } => Vec::new(),
             AppEvent::UsageRefreshed { .. } => Vec::new(),
             AppEvent::PromptLogTextResolved { .. }
             | AppEvent::PromptLogSubmissionSettled { .. }
-            | AppEvent::BrokeredPromptDelivered { .. }
-            | AppEvent::PromptAttributionCommitted { .. }
-            | AppEvent::InputAttributionCommitted { .. } => Vec::new(),
+            | AppEvent::BrokeredPromptDelivered { .. } => Vec::new(),
             AppEvent::PluginCommandFinished { .. } => Vec::new(),
             // The server-owned App wrapper intercepts transfer worker results
             // before delegating ordinary state events to this pure state layer.

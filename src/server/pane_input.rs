@@ -354,6 +354,7 @@ pub(super) fn apply_client_terminal_input_events(
                                 crate::app::creation::PendingByteZeroAttribution::new(
                                     crate::app::creation::OrdinaryInputAttribution {
                                         terminal_id: terminal_id.clone(),
+                                        runtime_epoch: runtime.epoch(),
                                         composer_write: None,
                                         origins: vec![crate::terminal::TurnOrigin::Mine],
                                     },
@@ -382,6 +383,7 @@ pub(super) fn apply_client_terminal_input_events(
                         let (pending, hook) = crate::app::creation::PendingByteZeroAttribution::new(
                             crate::app::creation::OrdinaryInputAttribution {
                                 terminal_id: terminal_id.clone(),
+                                runtime_epoch: runtime.epoch(),
                                 composer_write: None,
                                 origins: vec![crate::terminal::TurnOrigin::Mine],
                             },
@@ -412,6 +414,7 @@ pub(super) fn apply_client_terminal_input_events(
                         let (pending, hook) = crate::app::creation::PendingByteZeroAttribution::new(
                             crate::app::creation::OrdinaryInputAttribution {
                                 terminal_id: terminal_id.clone(),
+                                runtime_epoch: runtime.epoch(),
                                 composer_write: None,
                                 origins: vec![crate::terminal::TurnOrigin::Mine],
                             },

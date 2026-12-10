@@ -592,27 +592,6 @@ pub enum AppEvent {
     /// (and any forgotten span it widens) reaches the pane snapshot without
     /// waiting for the next agent state change or prompt.
     BrokeredPromptDelivered { terminal_id: String },
-    /// A guarded `agent.prompt` (ordinary or survey-deferred) positively wrote
-    /// byte 0 to the PTY: commit its composer authorship, submit watch, and turn
-    /// origin in strictly serialized write order (`write_seq`).
-    PromptAttributionCommitted {
-        terminal_id: String,
-        write_seq: u64,
-        attempt_id: String,
-        baseline_content_seq: u64,
-        origin: crate::terminal::TurnOrigin,
-        submit_watch: std::sync::Arc<crate::terminal::PromptSubmitWatch>,
-    },
-    /// An ordinary PTY user/API write positively wrote byte 0 to the PTY:
-    /// commit its composer authorship and/or turn origin on the exact same
-    /// serialized `write_seq` timeline as `PromptAttributionCommitted`.
-    InputAttributionCommitted {
-        terminal_id: String,
-        direct_handle: Option<crate::pane::DirectInputHandle>,
-        write_seq: u64,
-        composer_write: Option<(crate::terminal::ComposerInputSource, u64, bool, bool)>,
-        origins: Vec<crate::terminal::TurnOrigin>,
-    },
     /// A plugin action or event command finished.
     PluginCommandFinished {
         log_id: String,
@@ -631,6 +610,9 @@ pub enum AppEvent {
     /// Direct fast-path PTY input was written off the app loop; drain
     /// ordered composer/origin/turn-abort metadata up to `up_to_seq` onto `AppState`.
     DirectInputMeta { up_to_seq: u64 },
+    /// Wakeup for retained byte-0 PTY attribution entries queued durably in
+    /// `App::byte_zero_attribution_queue` up to `up_to_seq`.
+    ByteZeroAttributionWake { up_to_seq: u64 },
 }
 
 impl AppEvent {

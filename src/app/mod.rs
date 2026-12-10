@@ -138,6 +138,11 @@ pub struct App {
     /// every `DirectInputTarget` so replacing/retiring a `DirectInputRegistry`
     /// never drops or strands pending metadata.
     pub(crate) direct_input_meta_queue: Arc<crate::api::input_registry::DirectInputMetaQueue>,
+    /// App-owned causally ordered queue for byte-0 PTY write attribution
+    /// completions (prompt, ordinary, and deferred direct-input writes).
+    /// Entries stay retained here until `App` consumes them in causal `order_seq`
+    /// order; the bounded `event_tx` channel carries wakeups only.
+    pub(crate) byte_zero_attribution_queue: Arc<crate::app::creation::ByteZeroAttributionQueue>,
     /// What the app loop last saw of remote agents, so each remote transition
     /// is pushed once (see `sync_remote_agent_notifications`).
     pub(crate) remote_push: api::remote_push::RemotePushTracker,
@@ -775,6 +780,7 @@ impl App {
             federation_manager: None,
             direct_input: None,
             direct_input_meta_queue: crate::api::input_registry::DirectInputMetaQueue::new(),
+            byte_zero_attribution_queue: crate::app::creation::ByteZeroAttributionQueue::new(),
             remote_push: api::remote_push::RemotePushTracker::default(),
             client_endpoint_statuses: HashMap::new(),
 
@@ -920,6 +926,10 @@ impl App {
 
     pub(crate) fn direct_input_meta_notify(&self) -> Arc<tokio::sync::Notify> {
         self.direct_input_meta_queue.notify()
+    }
+
+    pub(crate) fn byte_zero_attribution_notify(&self) -> Arc<tokio::sync::Notify> {
+        self.byte_zero_attribution_queue.notify()
     }
 
     pub(crate) fn public_pane_ids_for_terminal(
@@ -5026,6 +5036,272 @@ mod tests {
             latest.turn_origin,
             Some(crate::terminal::TurnOrigin::Mine),
             "later owner Ctrl+C must not taint earlier backpressured StateChanged"
+        );
+    }
+
+    #[tokio::test]
+    async fn full_event_channel_preserves_causal_order_for_ordinary_and_prompt_attribution_before_working(
+    ) {
+        let mut app = test_app();
+        let ws = Workspace::test_new("ws-full-channel-attr");
+        let pane_id = ws.tabs[0].root_pane;
+        app.state.workspaces = vec![ws];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+
+        let terminal_id = app.state.workspaces[0]
+            .pane_state(pane_id)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        let (runtime, _pty_rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, 8);
+        let runtime_epoch = runtime.epoch();
+        app.terminal_runtimes.insert(terminal_id.clone(), runtime);
+
+        // Start in Idle with a previous owner origin so guest (`Other`) attribution
+        // MUST run BEFORE StateChanged(Working) (since record_input_origin ignores
+        // Other once a turn is already Working).
+        {
+            let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+            terminal.set_detected_state(Some(Agent::Pi), AgentState::Idle);
+            terminal.record_input_origin(crate::terminal::TurnOrigin::Mine);
+        }
+
+        // Completely saturate app.event_tx.
+        for _ in 0..APP_EVENT_CHANNEL_CAPACITY {
+            app.event_tx
+                .try_send(AppEvent::TerminalBell { pane_id, count: 1 })
+                .expect("fill event channel");
+        }
+        assert!(app
+            .event_tx
+            .try_send(AppEvent::TerminalBell { pane_id, count: 1 })
+            .is_err());
+
+        // 1. Ordinary async attribution hook fires while channel is FULL.
+        let (pending_ord, ord_hook) = crate::app::creation::PendingByteZeroAttribution::new(
+            crate::app::creation::OrdinaryInputAttribution {
+                terminal_id: terminal_id.clone(),
+                runtime_epoch,
+                composer_write: Some((crate::terminal::ComposerInputSource::Api, 5, true, false)),
+                origins: vec![crate::terminal::TurnOrigin::Mine],
+            },
+        );
+        pending_ord.finish(&mut app);
+        ord_hook(crate::pty::actor::next_pty_write_seq());
+
+        // 2. Prompt byte-0 attribution fires right after (guest = Other) while channel is STILL FULL.
+        let prompt_seq = crate::pty::actor::next_pty_write_seq();
+        let watch = Arc::new(crate::terminal::PromptSubmitWatch::default());
+        app.byte_zero_attribution_queue.push(
+            prompt_seq,
+            crate::app::creation::ByteZeroAttributionPayload::Prompt {
+                terminal_id: terminal_id.clone(),
+                runtime_epoch,
+                attempt_id: "cmp-guest-full-ch".into(),
+                baseline_content_seq: 9,
+                origin: crate::terminal::TurnOrigin::Other,
+                submit_watch: watch,
+            },
+            &app.event_tx,
+        );
+
+        // 3. Immediately afterward, agent detection sends StateChanged(Working)
+        // on the full channel (backpressured send, stamped AFTER prompt byte-0).
+        let working_tx = app.event_tx.clone();
+        let working_task = tokio::spawn(async move {
+            working_tx
+                .send(AppEvent::StateChanged {
+                    runtime_epoch: Some(runtime_epoch),
+                    pane_id,
+                    agent: Some(Agent::Pi),
+                    state: AgentState::Working,
+                    visible_blocker: false,
+                    visible_working: true,
+                    process_exited: false,
+                    observed_at: std::time::Instant::now(),
+                })
+                .await
+                .unwrap();
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while app.event_rx.min_pending_send_seq().is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::task::yield_now().await;
+        }
+
+        // Drain all events (making room for working_task to land and dispatch).
+        app.drain_all_internal_events();
+        working_task.await.unwrap();
+        app.drain_all_internal_events();
+
+        let terminal = app.state.terminals.get(&terminal_id).unwrap();
+        assert_eq!(terminal.state, AgentState::Working);
+        assert_eq!(
+            terminal.turn_origin,
+            Some(crate::terminal::TurnOrigin::Other),
+            "guest prompt attribution under full event channel must apply BEFORE StateChanged(Working)"
+        );
+        assert_eq!(
+            terminal
+                .composer_write
+                .as_ref()
+                .map(|w| w.attempt_id.as_str()),
+            Some("cmp-guest-full-ch")
+        );
+    }
+
+    #[tokio::test]
+    async fn coalesced_direct_input_written_prefix_does_not_commit_pending_write_metadata() {
+        let mut app = test_app();
+        let ws = Workspace::test_new("ws-coalesce-receipts");
+        let pane_id = ws.tabs[0].root_pane;
+        app.state.workspaces = vec![ws];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+
+        let terminal_id = app.state.workspaces[0]
+            .pane_state(pane_id)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        let (runtime, _pty_rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, 8);
+        let handle = runtime.direct_input_handle();
+        app.terminal_runtimes.insert(terminal_id.clone(), runtime);
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_detected_state(Some(Agent::Pi), AgentState::Idle);
+
+        // Build a coalesced SequencedDirectInputMeta with:
+        // - Receipt A (guest / Other, baseline=10): ALREADY Written(seq_a)
+        // - Receipt B (owner / Mine, baseline=20): STILL Pending (unwritten!)
+        let seq_a = crate::pty::actor::next_pty_write_seq();
+        let slot_a = Arc::new(std::sync::Mutex::new(
+            crate::api::input_registry::DirectWriteSeqSlot::Written(seq_a),
+        ));
+        let slot_b = Arc::new(std::sync::Mutex::new(
+            crate::api::input_registry::DirectWriteSeqSlot::Pending,
+        ));
+        let meta = crate::api::input_registry::SequencedDirectInputMeta {
+            first_seq: 1,
+            last_seq: 2,
+            terminal_id: terminal_id.clone(),
+            handle,
+            event_tx: app.event_tx.clone(),
+            aborted_at: None,
+            receipts: vec![
+                crate::api::input_registry::DirectWriteReceipt {
+                    composer_baseline: 10,
+                    wrote_input: true,
+                    origins: vec![crate::terminal::TurnOrigin::Other],
+                    slot: slot_a,
+                },
+                crate::api::input_registry::DirectWriteReceipt {
+                    composer_baseline: 20,
+                    wrote_input: true,
+                    origins: vec![crate::terminal::TurnOrigin::Mine],
+                    slot: Arc::clone(&slot_b),
+                },
+            ],
+        };
+
+        app.apply_direct_input_meta(meta);
+
+        let terminal = app.state.terminals.get(&terminal_id).unwrap();
+        assert_eq!(terminal.last_prompt_write_seq, seq_a);
+        assert_eq!(
+            terminal.turn_origin,
+            Some(crate::terminal::TurnOrigin::Other),
+            "written guest receipt A must NOT commit unwritten owner receipt B's Mine origin"
+        );
+        assert_eq!(
+            terminal
+                .composer_write
+                .as_ref()
+                .map(|w| w.baseline_content_seq),
+            Some(10),
+            "written guest receipt A must commit ONLY its own baseline=10, never pending B's baseline=20"
+        );
+        // Verify slot B was transitioned to Deferred carrying ONLY B's own Mine origin and baseline 20.
+        match &*slot_b.lock().unwrap() {
+            crate::api::input_registry::DirectWriteSeqSlot::Deferred {
+                composer_baseline,
+                origins,
+                ..
+            } => {
+                assert_eq!(*composer_baseline, 20);
+                assert_eq!(origins, &vec![crate::terminal::TurnOrigin::Mine]);
+            }
+            other => panic!("expected pending slot B to become Deferred, got {other:?}"),
+        };
+    }
+
+    #[tokio::test]
+    async fn ordinary_attribution_from_superseded_runtime_is_ignored_after_respawn() {
+        let mut app = test_app();
+        let ws = Workspace::test_new("ws-ordinary-respawn");
+        let pane_id = ws.tabs[0].root_pane;
+        app.state.workspaces = vec![ws];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+
+        let terminal_id = app.state.workspaces[0]
+            .pane_state(pane_id)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        let (runtime_old, _pty_rx_old) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, 8);
+        let old_epoch = runtime_old.epoch();
+        app.terminal_runtimes
+            .insert(terminal_id.clone(), runtime_old);
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_detected_state(Some(Agent::Pi), AgentState::Idle);
+
+        // Queue an async ordinary attribution bound to `old_epoch`.
+        let (pending, hook) = crate::app::creation::PendingByteZeroAttribution::new(
+            crate::app::creation::OrdinaryInputAttribution {
+                terminal_id: terminal_id.clone(),
+                runtime_epoch: old_epoch,
+                composer_write: Some((
+                    crate::terminal::ComposerInputSource::Human,
+                    77,
+                    true,
+                    false,
+                )),
+                origins: vec![crate::terminal::TurnOrigin::Mine],
+            },
+        );
+        pending.finish(&mut app);
+
+        // Respawn: replace the runtime under the SAME TerminalId BEFORE old PTY's byte-0 fires.
+        let (runtime_new, _pty_rx_new) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, 8);
+        assert_ne!(runtime_new.epoch(), old_epoch);
+        app.insert_terminal_runtime(terminal_id.clone(), runtime_new);
+
+        // Old PTY's late byte-0 hook fires and drains.
+        hook(crate::pty::actor::next_pty_write_seq());
+        app.drain_all_internal_events();
+
+        let terminal = app.state.terminals.get(&terminal_id).unwrap();
+        assert_eq!(
+            terminal.turn_origin, None,
+            "stale ordinary attribution from superseded PTY runtime must NOT taint replacement runtime"
+        );
+        assert!(
+            terminal.composer_write.is_none(),
+            "stale ordinary composer_write from superseded PTY runtime must be discarded"
         );
     }
 }

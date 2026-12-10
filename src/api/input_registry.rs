@@ -18,6 +18,7 @@ use bytes::Bytes;
 use tokio::sync::{mpsc, Notify};
 
 use crate::api::schema::InputSource;
+use crate::app::creation::{ByteZeroAttributionPayload, ByteZeroAttributionQueue};
 use crate::events::{
     current_app_event_order_seq, next_app_event_order_seq, AppEvent, AppEventSender,
 };
@@ -69,16 +70,30 @@ pub(crate) enum DirectWriteSeqSlot {
     /// Byte 0 already wrote on the serialized PTY writer with `write_seq`.
     Written(u64),
     /// `apply_direct_input_meta` already drained this metadata record while the
-    /// write was still buffered in the PTY actor; when byte 0 later writes, emit
-    /// `AppEvent::InputAttributionCommitted` with the true writer `write_seq`.
+    /// write was still buffered in the PTY actor; when byte 0 later writes,
+    /// retain ONLY this write's own attribution in `attribution_queue` and wake
+    /// `event_tx`.
     Deferred {
         terminal_id: TerminalId,
         handle: DirectInputHandle,
+        attribution_queue: Arc<ByteZeroAttributionQueue>,
         event_tx: AppEventSender,
         composer_baseline: u64,
         wrote_input: bool,
         origins: Vec<TurnOrigin>,
     },
+}
+
+/// Per-write attribution receipt carried inside [`SequencedDirectInputMeta`].
+/// Coalescing contiguous direct writes shares a single wakeup entry without
+/// mixing an unwritten (`Pending`) write's origin or composer baseline into an
+/// earlier positive write.
+#[derive(Debug, Clone)]
+pub(crate) struct DirectWriteReceipt {
+    pub(crate) composer_baseline: u64,
+    pub(crate) wrote_input: bool,
+    pub(crate) origins: Vec<TurnOrigin>,
+    pub(crate) slot: Arc<Mutex<DirectWriteSeqSlot>>,
 }
 
 impl std::fmt::Debug for DirectWriteSeqSlot {
@@ -107,12 +122,8 @@ pub(crate) struct SequencedDirectInputMeta {
     pub(crate) terminal_id: TerminalId,
     pub(crate) handle: DirectInputHandle,
     pub(crate) event_tx: AppEventSender,
-    pub(crate) composer_baseline: u64,
-    pub(crate) wrote_input: bool,
-    pub(crate) saw_mine_origin: bool,
-    pub(crate) last_origin: Option<TurnOrigin>,
     pub(crate) aborted_at: Option<Instant>,
-    pub(crate) write_seq_slots: Vec<Arc<Mutex<DirectWriteSeqSlot>>>,
+    pub(crate) receipts: Vec<DirectWriteReceipt>,
 }
 
 enum AtomicSendError {
@@ -279,24 +290,29 @@ impl DirectInputMetaQueue {
                     DirectWriteSeqSlot::Deferred {
                         terminal_id,
                         handle,
+                        attribution_queue,
                         event_tx,
                         composer_baseline,
                         wrote_input,
                         origins,
                     } => {
                         drop(guard);
-                        let _ = event_tx.try_send(AppEvent::InputAttributionCommitted {
-                            terminal_id: terminal_id.as_str().to_owned(),
-                            direct_handle: Some(handle),
+                        attribution_queue.push(
                             write_seq,
-                            composer_write: Some((
-                                crate::terminal::ComposerInputSource::Api,
-                                composer_baseline,
-                                true,
-                                false,
-                            )),
-                            origins: if wrote_input { origins } else { Vec::new() },
-                        });
+                            ByteZeroAttributionPayload::Ordinary {
+                                terminal_id,
+                                runtime_epoch: None,
+                                direct_handle: Some(handle),
+                                composer_write: Some((
+                                    crate::terminal::ComposerInputSource::Api,
+                                    composer_baseline,
+                                    true,
+                                    false,
+                                )),
+                                origins: if wrote_input { origins } else { Vec::new() },
+                            },
+                            &event_tx,
+                        );
                     }
                 }
             });
@@ -313,22 +329,62 @@ impl DirectInputMetaQueue {
                     hook();
                 }
                 let aborted_at = aborts_turn.then(Instant::now);
+                let new_receipt = write_seq_slot.map(|slot| DirectWriteReceipt {
+                    composer_baseline,
+                    wrote_input,
+                    origins: origin.into_iter().collect(),
+                    slot,
+                });
                 let wake_seq = if can_coalesce {
                     let back = entries.back_mut().expect("verified back entry");
                     back.last_seq = seq;
-                    back.composer_baseline = composer_baseline;
-                    back.wrote_input |= wrote_input;
-                    if let Some(origin) = origin {
-                        if origin == TurnOrigin::Mine {
-                            back.saw_mine_origin = true;
-                        }
-                        back.last_origin = Some(origin);
-                    }
                     if let Some(at) = aborted_at {
                         back.aborted_at = Some(at);
                     }
-                    if let Some(slot) = write_seq_slot {
-                        back.write_seq_slots.push(slot);
+                    if let Some(receipt) = new_receipt {
+                        // Only fold consecutive receipts when BOTH have already
+                        // positively reached the PTY writer (`Written`). Never
+                        // mix an unwritten (`Pending`) write's origin/baseline
+                        // into an earlier positive write.
+                        let new_written_seq =
+                            match *receipt.slot.lock().unwrap_or_else(PoisonError::into_inner) {
+                                DirectWriteSeqSlot::Written(written_seq) => Some(written_seq),
+                                _ => None,
+                            };
+                        let folded = if let (Some(new_seq), Some(prev)) =
+                            (new_written_seq, back.receipts.last_mut())
+                        {
+                            let mut prev_guard =
+                                prev.slot.lock().unwrap_or_else(PoisonError::into_inner);
+                            if let DirectWriteSeqSlot::Written(prev_seq) = *prev_guard {
+                                *prev_guard = DirectWriteSeqSlot::Written(prev_seq.max(new_seq));
+                                drop(prev_guard);
+                                prev.composer_baseline = receipt.composer_baseline;
+                                prev.wrote_input |= receipt.wrote_input;
+                                let saw_mine = prev.origins.contains(&TurnOrigin::Mine)
+                                    || receipt.origins.contains(&TurnOrigin::Mine);
+                                let last = receipt
+                                    .origins
+                                    .last()
+                                    .copied()
+                                    .or_else(|| prev.origins.last().copied());
+                                prev.origins.clear();
+                                if saw_mine {
+                                    prev.origins.push(TurnOrigin::Mine);
+                                }
+                                if last == Some(TurnOrigin::Other) {
+                                    prev.origins.push(TurnOrigin::Other);
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !folded {
+                            back.receipts.push(receipt);
+                        }
                     }
                     None
                 } else {
@@ -338,12 +394,8 @@ impl DirectInputMetaQueue {
                         terminal_id: terminal_id.clone(),
                         handle: handle.clone(),
                         event_tx: event_tx.clone(),
-                        composer_baseline,
-                        wrote_input,
-                        saw_mine_origin: origin == Some(TurnOrigin::Mine),
-                        last_origin: origin,
                         aborted_at,
-                        write_seq_slots: write_seq_slot.into_iter().collect(),
+                        receipts: new_receipt.into_iter().collect(),
                     });
                     Some(seq)
                 };
@@ -885,7 +937,10 @@ mod tests {
         assert!(weak_target.upgrade().is_none());
         let drained = meta_queue.drain_up_to(u64::MAX);
         assert_eq!(drained.len(), 1);
-        assert!(drained[0].saw_mine_origin);
+        assert!(drained[0]
+            .receipts
+            .iter()
+            .any(|r| r.origins.contains(&TurnOrigin::Mine)));
     }
 
     #[test]
@@ -967,7 +1022,7 @@ mod tests {
         let drained = meta_queue.drain_up_to(u64::MAX);
         assert_eq!(drained.len(), 1);
         assert_eq!(
-            drained[0].composer_baseline, 42,
+            drained[0].receipts[0].composer_baseline, 42,
             "composer baseline must be sampled on the accepted enqueue attempt, not before backpressure"
         );
     }
@@ -1030,7 +1085,10 @@ mod tests {
         );
         assert!(drained[0].last_seq < obs_seq);
         assert!(drained[0].aborted_at.is_some());
-        assert!(drained[0].saw_mine_origin);
+        assert!(drained[0]
+            .receipts
+            .iter()
+            .any(|r| r.origins.contains(&TurnOrigin::Mine)));
     }
 
     #[test]
@@ -1141,7 +1199,10 @@ mod tests {
         // Metadata for every accepted write is preserved intact.
         let drained = meta_queue.drain_up_to(u64::MAX);
         assert_eq!(drained.len(), 2);
-        assert!(drained.iter().all(|m| m.wrote_input && m.saw_mine_origin));
+        assert!(drained.iter().all(|m| !m.receipts.is_empty()
+            && m.receipts
+                .iter()
+                .all(|r| r.wrote_input && r.origins.contains(&TurnOrigin::Mine))));
 
         // After draining, new writes succeed again.
         target

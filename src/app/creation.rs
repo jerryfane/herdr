@@ -153,9 +153,179 @@ pub(crate) fn input_origin(
     }
 }
 
+const ATTRIBUTION_STATE_IN_FLIGHT: u8 = 1 << 0;
+const ATTRIBUTION_STATE_HAS_ENTRIES: u8 = 1 << 1;
+
+struct ClearAttributionInFlightOnDrop<'a> {
+    state: &'a std::sync::atomic::AtomicU8,
+    entries_non_empty: bool,
+    armed: bool,
+}
+
+impl Drop for ClearAttributionInFlightOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.state.store(
+                if self.entries_non_empty {
+                    ATTRIBUTION_STATE_HAS_ENTRIES
+                } else {
+                    0
+                },
+                std::sync::atomic::Ordering::Release,
+            );
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum ByteZeroAttributionPayload {
+    Prompt {
+        terminal_id: crate::terminal::TerminalId,
+        runtime_epoch: u64,
+        attempt_id: String,
+        baseline_content_seq: u64,
+        origin: crate::terminal::TurnOrigin,
+        submit_watch: std::sync::Arc<crate::terminal::PromptSubmitWatch>,
+    },
+    Ordinary {
+        terminal_id: crate::terminal::TerminalId,
+        runtime_epoch: Option<u64>,
+        direct_handle: Option<crate::pane::DirectInputHandle>,
+        composer_write: Option<(crate::terminal::ComposerInputSource, u64, bool, bool)>,
+        origins: Vec<crate::terminal::TurnOrigin>,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct SequencedByteZeroAttribution {
+    pub(crate) order_seq: u64,
+    pub(crate) write_seq: u64,
+    pub(crate) payload: ByteZeroAttributionPayload,
+}
+
+/// Durable, causally ordered queue retaining stamped byte-0 PTY attribution
+/// completions until `App` consumes them.
+///
+/// The bounded `AppEventSender` channel is used strictly as a wakeup mechanism:
+/// even when the channel is saturated, entries remain retained in `entries` with
+/// their exact causal `order_seq` stamped before subsequent lifecycle
+/// observations (`StateChanged`), so `App` always drains them before processing
+/// any later lifecycle event or status query.
+pub(crate) struct ByteZeroAttributionQueue {
+    entries: std::sync::Mutex<std::collections::VecDeque<SequencedByteZeroAttribution>>,
+    state: std::sync::atomic::AtomicU8,
+    notify: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl Default for ByteZeroAttributionQueue {
+    fn default() -> Self {
+        Self {
+            entries: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            state: std::sync::atomic::AtomicU8::new(0),
+            notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+}
+
+impl ByteZeroAttributionQueue {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self::default())
+    }
+
+    pub(crate) fn notify(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        std::sync::Arc::clone(&self.notify)
+    }
+
+    pub(crate) fn notify_overflow(&self) {
+        self.notify.notify_one();
+    }
+
+    pub(crate) fn has_entries(&self) -> bool {
+        self.state.load(std::sync::atomic::Ordering::Acquire) != 0
+    }
+
+    /// Durably record a byte-0 completion with a monotonic causal `order_seq`
+    /// and wake the app loop. Never drops the completion on a full channel.
+    pub(crate) fn push(
+        &self,
+        write_seq: u64,
+        payload: ByteZeroAttributionPayload,
+        event_tx: &crate::events::AppEventSender,
+    ) {
+        let order_seq = {
+            let mut entries = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut in_flight_guard = ClearAttributionInFlightOnDrop {
+                state: &self.state,
+                entries_non_empty: !entries.is_empty(),
+                armed: true,
+            };
+            self.state.fetch_or(
+                ATTRIBUTION_STATE_IN_FLIGHT,
+                std::sync::atomic::Ordering::Release,
+            );
+            let order_seq = crate::events::next_app_event_order_seq();
+            entries.push_back(SequencedByteZeroAttribution {
+                order_seq,
+                write_seq,
+                payload,
+            });
+            in_flight_guard.armed = false;
+            self.state.store(
+                ATTRIBUTION_STATE_HAS_ENTRIES,
+                std::sync::atomic::Ordering::Release,
+            );
+            order_seq
+        };
+        if event_tx
+            .try_send_with_seq(
+                order_seq,
+                crate::events::AppEvent::ByteZeroAttributionWake {
+                    up_to_seq: order_seq,
+                },
+            )
+            .is_err()
+        {
+            self.notify.notify_one();
+        }
+    }
+
+    /// Drain all retained entries causally at or before `up_to_seq`.
+    pub(crate) fn drain_up_to(&self, up_to_seq: u64) -> Vec<SequencedByteZeroAttribution> {
+        if !self.has_entries() {
+            return Vec::new();
+        }
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut drained = Vec::new();
+        while entries
+            .front()
+            .is_some_and(|entry| entry.order_seq <= up_to_seq)
+        {
+            if let Some(entry) = entries.pop_front() {
+                drained.push(entry);
+            }
+        }
+        self.state.store(
+            if entries.is_empty() {
+                0
+            } else {
+                ATTRIBUTION_STATE_HAS_ENTRIES
+            },
+            std::sync::atomic::Ordering::Release,
+        );
+        drained
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct OrdinaryInputAttribution {
     pub(crate) terminal_id: crate::terminal::TerminalId,
+    pub(crate) runtime_epoch: u64,
     pub(crate) composer_write: Option<(crate::terminal::ComposerInputSource, u64, bool, bool)>,
     pub(crate) origins: Vec<crate::terminal::TurnOrigin>,
 }
@@ -169,8 +339,10 @@ enum SyncAttributionSlot {
     /// Byte 0 wrote synchronously before the caller left the write call.
     FiredSync(u64),
     /// Caller returned while the write is still queued in the PTY actor; when
-    /// byte 0 later writes on the actor thread, emit `InputAttributionCommitted`.
+    /// byte 0 later writes on the actor thread, retain the stamped completion in
+    /// `attribution_queue` and wake `event_tx`.
     Async {
+        attribution_queue: std::sync::Arc<ByteZeroAttributionQueue>,
         event_tx: crate::events::AppEventSender,
         attribution: OrdinaryInputAttribution,
     },
@@ -204,17 +376,22 @@ impl PendingByteZeroAttribution {
             match std::mem::replace(&mut *guard, SyncAttributionSlot::FiredSync(write_seq)) {
                 SyncAttributionSlot::CallerSync | SyncAttributionSlot::FiredSync(_) => {}
                 SyncAttributionSlot::Async {
+                    attribution_queue,
                     event_tx,
                     attribution,
                 } => {
                     drop(guard);
-                    let _ = event_tx.try_send(crate::events::AppEvent::InputAttributionCommitted {
-                        terminal_id: attribution.terminal_id.as_str().to_owned(),
-                        direct_handle: None,
+                    attribution_queue.push(
                         write_seq,
-                        composer_write: attribution.composer_write,
-                        origins: attribution.origins,
-                    });
+                        ByteZeroAttributionPayload::Ordinary {
+                            terminal_id: attribution.terminal_id,
+                            runtime_epoch: Some(attribution.runtime_epoch),
+                            direct_handle: None,
+                            composer_write: attribution.composer_write,
+                            origins: attribution.origins,
+                        },
+                        &event_tx,
+                    );
                 }
             }
         });
@@ -228,6 +405,7 @@ impl PendingByteZeroAttribution {
                 drop(guard);
                 app.handle_input_attribution_committed(
                     self.attribution.terminal_id.as_str(),
+                    Some(self.attribution.runtime_epoch),
                     None,
                     write_seq,
                     self.attribution.composer_write,
@@ -236,6 +414,7 @@ impl PendingByteZeroAttribution {
             }
             SyncAttributionSlot::CallerSync => {
                 *guard = SyncAttributionSlot::Async {
+                    attribution_queue: std::sync::Arc::clone(&app.byte_zero_attribution_queue),
                     event_tx: app.event_tx.clone(),
                     attribution: self.attribution,
                 };
@@ -246,24 +425,61 @@ impl PendingByteZeroAttribution {
 }
 
 impl App {
+    /// Look up the currently active runtime for `terminal_id`, respecting
+    /// test-injected runtimes in `#[cfg(test)]`.
+    pub(crate) fn runtime_for_terminal_id(
+        &self,
+        terminal_id: &crate::terminal::TerminalId,
+    ) -> Option<&crate::terminal::TerminalRuntime> {
+        #[cfg(test)]
+        if let Some((ws_idx, pane_id)) = self.state.pane_location_for_terminal(terminal_id) {
+            if let Some(runtime) = self
+                .state
+                .workspaces
+                .get(ws_idx)
+                .and_then(|ws| ws.test_runtimes.get(&pane_id))
+            {
+                return Some(runtime);
+            }
+            if let Some(runtime) = self
+                .state
+                .workspaces
+                .get(ws_idx)
+                .and_then(|ws| ws.tabs.iter().find_map(|tab| tab.runtimes.get(&pane_id)))
+            {
+                return Some(runtime);
+            }
+        }
+        self.terminal_runtimes.get(terminal_id)
+    }
+
     /// Commit ordinary PTY input attribution in strictly serialized byte-0
-    /// `write_seq` order. Stale events with `write_seq <= last_prompt_write_seq`
-    /// are ignored so an older write can never overwrite a newer one.
+    /// `write_seq` order. Stale completions from a superseded PTY runtime
+    /// (mismatched `runtime_epoch` or `direct_handle`) or with
+    /// `write_seq <= last_prompt_write_seq` are ignored.
     pub(crate) fn handle_input_attribution_committed(
         &mut self,
         terminal_id: &str,
+        runtime_epoch: Option<u64>,
         direct_handle: Option<&crate::pane::DirectInputHandle>,
         write_seq: u64,
         composer_write: Option<(crate::terminal::ComposerInputSource, u64, bool, bool)>,
         origins: &[crate::terminal::TurnOrigin],
     ) {
-        if let Some(handle) = direct_handle {
+        if direct_handle.is_some() || runtime_epoch.is_some() {
             let terminal_key = crate::terminal::TerminalId::from_persisted(terminal_id.to_owned());
-            let Some(runtime) = self.terminal_runtimes.get(&terminal_key) else {
+            let Some(runtime) = self.runtime_for_terminal_id(&terminal_key) else {
                 return;
             };
-            if !runtime.matches_direct_input_handle(handle) {
-                return;
+            if let Some(handle) = direct_handle {
+                if !runtime.matches_direct_input_handle(handle) {
+                    return;
+                }
+            }
+            if let Some(expected_epoch) = runtime_epoch {
+                if runtime.epoch() != expected_epoch {
+                    return;
+                }
             }
         }
         let Some(terminal) = self.state.terminals.get_mut(terminal_id) else {

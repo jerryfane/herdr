@@ -1834,6 +1834,12 @@ impl TestChannelIo {
         Ok(())
     }
 
+    fn write_terminal_response(&self, bytes: Bytes) {
+        if !bytes.is_empty() {
+            let _ = self.lifecycle.0.sender.try_send(bytes);
+        }
+    }
+
     fn queue_submission(
         &self,
         text: Bytes,
@@ -2100,7 +2106,7 @@ impl PaneRuntimeIo {
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { channel, .. } => {
                 if let Some(bytes) = response() {
-                    let _ = channel.try_send_bytes_with_hook(bytes, None);
+                    channel.write_terminal_response(bytes);
                 }
             }
         }
@@ -7899,5 +7905,67 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"PROMPT_A"));
         assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\r"));
         assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"USER_B"));
+    }
+
+    #[test]
+    fn test_channel_io_allows_terminal_response_during_delayed_submission() {
+        let (tx, mut rx) = mpsc::channel::<Bytes>(8);
+        let (resize_tx, _resize_rx) = tokio::sync::watch::channel((24, 80, 0, 0));
+        let io = PaneRuntimeIo::TestChannel {
+            channel: TestChannelIo::new(tx),
+            resize_tx,
+        };
+
+        let reply_rx = io
+            .queue_user_input_submission_guarded(
+                Bytes::from_static(b"PROMPT"),
+                Bytes::from_static(b"\r"),
+                std::time::Duration::from_millis(80),
+                None,
+                None,
+            )
+            .expect("queue delayed submission");
+
+        // Wait until prompt text has reached the channel while Enter is delayed.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let first = loop {
+            match rx.try_recv() {
+                Ok(bytes) => break bytes,
+                Err(_) => {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+        };
+        assert_eq!(first, Bytes::from_static(b"PROMPT"));
+
+        // Enqueue both a terminal protocol reply and ordinary user input during the delay.
+        io.write_terminal_response(|| Some(Bytes::from_static(b"\x1b[1;1R")));
+        io.try_send_bytes_with_hook(Bytes::from_static(b"USER"), None)
+            .expect("ordinary input queued");
+
+        // The protocol reply must arrive immediately BEFORE Enter, while USER stays behind Enter.
+        let response = rx
+            .try_recv()
+            .expect("protocol response must interleave during delayed submission");
+        assert_eq!(response, Bytes::from_static(b"\x1b[1;1R"));
+
+        let ack = reply_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("delayed submission finishes");
+        ack.result.expect("submission succeeds");
+
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\r"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let trailing = loop {
+            match rx.try_recv() {
+                Ok(bytes) => break bytes,
+                Err(_) => {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+        };
+        assert_eq!(trailing, Bytes::from_static(b"USER"));
     }
 }

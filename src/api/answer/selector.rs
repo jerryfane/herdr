@@ -34,10 +34,7 @@ const RADIO_MARKERS: [&str; 6] = ["○", "◉", "\u{f10c}", "\u{f192}", "( )", "
 /// panel's left and right borders and a text field's rail. `LEFT_EDGE` and
 /// `RIGHT_EDGE` contain both.
 pub(crate) const BOX_VERTICAL: [char; 2] = ['│', '|'];
-#[cfg(test)]
-pub(crate) use crate::detect::screen_chrome::RIGHT_EDGE;
-/// Shared panel-edge constants and right-edge trimmer from `detect::screen_chrome`.
-pub(crate) use crate::detect::screen_chrome::{trim_right_edge, LEFT_EDGE};
+use crate::detect::screen_chrome::{trim_right_edge, LEFT_EDGE};
 const NOTE_MARKER: &str = "✎ note";
 /// Status line text omp's older select lists show once the user typed a
 /// filter; a filtered list hides and reorders rows, so it is never driven.

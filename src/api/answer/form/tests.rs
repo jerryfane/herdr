@@ -1677,7 +1677,7 @@ fn a_real_required_error_under_a_textarea_is_read() {
 /// glyphs: every preset's `boxRound.vertical` is a row edge for both.
 #[test]
 fn every_preset_frame_is_a_row_edge() {
-    use super::super::selector::RIGHT_EDGE;
+    use crate::detect::screen_chrome::RIGHT_EDGE;
     for glyph in BOX_VERTICAL {
         assert!(LEFT_EDGE.contains(&glyph), "{glyph}");
         assert!(RIGHT_EDGE.contains(&glyph), "{glyph}");

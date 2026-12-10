@@ -2587,3 +2587,181 @@ fn agy_wrapped_four_line_heavy_bordered_survey_matches_manifest_and_screen_ident
     );
     assert!(explained.skip_state_update);
 }
+
+#[test]
+fn agy_composer_accepts_numbered_draft_with_normal_shortcuts_footer() {
+    let screen = "\
+────────────────────────────────────────
+> 1. Update the integration docs
+────────────────────────────────────────
+? for shortcuts                 accept-edits · Gemini 4 Neon · high
+";
+    let obs = composer_visual_observation(
+        Agent::Antigravity,
+        screen,
+        Some(crate::pane::TerminalCursorState {
+            x: 32,
+            y: 1,
+            visible: true,
+            shape: 0,
+        }),
+        true,
+        106,
+    );
+    assert_eq!(
+        obs.region,
+        crate::terminal::ComposerRegionObservation::Text,
+        "numbered prompt inside bordered composer must remain observable as Text: {obs:?}"
+    );
+    assert_eq!(
+        obs.cursor,
+        crate::terminal::ComposerCursorObservation::Draft,
+        "cursor in numbered prompt must report Draft: {obs:?}"
+    );
+}
+
+#[test]
+fn agy_composer_accepts_multiline_draft_quoting_write_in_dialog_and_divider() {
+    let screen = "\
+────────────────────────────────────────
+> Please inspect this modal capture:
+> 2. Write-in...
+Your answer:
+────────────────────────────────────────
+details
+────────────────────────────────────────
+? for shortcuts
+";
+    assert!(
+        !crate::detect::agy_screen::screen_has_active_write_in_dialog(screen),
+        "quoted write-in dialog inside normal composer with shortcuts footer must NOT trigger write_in veto"
+    );
+    let obs = composer_visual_observation(
+        Agent::Antigravity,
+        screen,
+        Some(crate::pane::TerminalCursorState {
+            x: 7,
+            y: 5,
+            visible: true,
+            shape: 0,
+        }),
+        true,
+        107,
+    );
+    assert_eq!(
+        obs.region,
+        crate::terminal::ComposerRegionObservation::Text,
+        "multiline draft quoting write-in dialog + divider must remain Text: {obs:?}"
+    );
+    assert_eq!(
+        obs.cursor,
+        crate::terminal::ComposerCursorObservation::Draft,
+        "cursor inside quoted draft must report Draft: {obs:?}"
+    );
+}
+
+#[test]
+fn agy_composer_keeps_draft_observable_with_numbered_completion_picker_row() {
+    let screen = "\
+────────────────────────────────────────
+> check @1
+────────────────────────────────────────
+> 1. report.txt     File
+  2. summary.txt    File
+↑/↓ Navigate · enter Select · tab Complete
+";
+    assert!(
+        crate::detect::agy_screen::screen_has_active_completion_picker(screen),
+        "completion picker readiness check must still detect active picker"
+    );
+    let obs = composer_visual_observation(
+        Agent::Antigravity,
+        screen,
+        Some(crate::pane::TerminalCursorState {
+            x: 10,
+            y: 1,
+            visible: true,
+            shape: 0,
+        }),
+        true,
+        108,
+    );
+    assert_eq!(
+        obs.region,
+        crate::terminal::ComposerRegionObservation::Text,
+        "numbered completion result below composer must NOT hide underlying draft as Missing: {obs:?}"
+    );
+    assert_eq!(
+        obs.cursor,
+        crate::terminal::ComposerCursorObservation::Draft
+    );
+}
+
+#[test]
+fn agy_narrow_pane_literal_clipped_status_text_is_not_absorbed_as_task_tray() {
+    let screen = "\
+────────────────────────
+> 
+────────────────────────
+● work…
+────────────────────────
+? for shortcuts
+";
+    let obs = composer_visual_observation(
+        Agent::Antigravity,
+        screen,
+        Some(crate::pane::TerminalCursorState {
+            x: 2,
+            y: 1,
+            visible: true,
+            shape: 0,
+        }),
+        true,
+        109,
+    );
+    assert_eq!(
+        obs.region,
+        crate::terminal::ComposerRegionObservation::Text,
+        "24-col literal `● work…` with spare columns must stay Text, NOT Empty: {obs:?}"
+    );
+    assert_eq!(
+        obs.cursor,
+        crate::terminal::ComposerCursorObservation::Suggestion,
+        "cursor before literal `● work…` must stay Suggestion, NOT Unavailable: {obs:?}"
+    );
+}
+
+#[test]
+fn agy_four_row_crlf_and_mixed_border_surveys_match_manifest_and_screen() {
+    let crlf_four_row = "│ How's the CLI experience │\r\n│ so far? Help us improve: │\r\n│ [1] Good  [2] Fine       │\r\n│ [3] Bad   [0] Skip       │\r\n";
+    let mixed_edge_four_row = "\
+┃ How's the CLI experience │
+┃ so far? Help us improve: │
+┃ [1] Good  [2] Fine       │
+┃ [3] Bad   [0] Skip       │
+";
+    for (label, screen) in [
+        ("4-row CRLF", crlf_four_row),
+        ("4-row mixed-edge border", mixed_edge_four_row),
+    ] {
+        assert!(
+            crate::detect::agy_screen::screen_has_proactive_feedback_survey(screen),
+            "{label}: agy_screen must recognize survey"
+        );
+        let explained = explain(Agent::Antigravity, screen);
+        assert_eq!(
+            explained.state,
+            AgentState::Unknown,
+            "{label}: lifecycle state must remain unknown/preserved: {explained:?}"
+        );
+        assert!(
+            explained.skip_state_update,
+            "{label}: skip_state_update must be true: {explained:?}"
+        );
+        assert_eq!(
+            explained.matched_rule.as_ref().map(|r| r.id.as_str()),
+            Some("proactive_feedback_survey"),
+            "{label}: must match proactive_feedback_survey rule"
+        );
+    }
+}

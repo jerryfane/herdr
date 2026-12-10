@@ -37,20 +37,17 @@ region = "prompt_box_body"
 # turn state (idle, working, or blocked on an ask dialog). Preserve the previous
 # state while it occupies the bottom interactive region; never match old scrollback
 # text above a normal composer or conversation output.
+#
+# The coarse token gate below keeps the manifest schema valid while engine-5
+# delegates exact bottom-region / CRLF / border-agnostic survey recognition to
+# the single canonical parser in `detect::agy_screen::screen_has_proactive_feedback_survey`.
 [[rules]]
 id = "proactive_feedback_survey"
 state = "unknown"
 priority = 310
-region = "bottom_non_empty_lines(12)"
+region = "whole_recent"
 skip_state_update = true
-any = [
-  { regex = ['''(?m)^[ │|]*How's(?:[ │|]*\n[ │|]*| +)the(?:[ │|]*\n[ │|]*| +)CLI(?:[ │|]*\n[ │|]*| +)experience(?:[ │|]*\n[ │|]*| +)so(?:[ │|]*\n[ │|]*| +)far\?(?:(?:[ │|]*\n[ │|]*| +)Help(?:[ │|]*\n[ │|]*| +)us(?:[ │|]*\n[ │|]*| +)improve:)?(?:[ │|]*\n[ │|]*| +)\[1\](?:[ │|]*\n[ │|]*| +)Good(?:[ │|]*\n[ │|]*| +)\[2\](?:[ │|]*\n[ │|]*| +)Fine(?:[ │|]*\n[ │|]*| +)\[3\](?:[ │|]*\n[ │|]*| +)Bad(?:[ │|]*\n[ │|]*| +)\[0\](?:[ │|]*\n[ │|]*| +)Skip[ │|]*(?:\r?\n[ │|]*)*(?:esc to cancel(?:  [^\n]*)?[ │|]*(?:\r?\n[ │|]*)*)?\z'''] },
-  { regex = ['''(?m)^[ ┃║]*How's(?:[ ┃║]*\n[ ┃║]*| +)the(?:[ ┃║]*\n[ ┃║]*| +)CLI(?:[ ┃║]*\n[ ┃║]*| +)experience(?:[ ┃║]*\n[ ┃║]*| +)so(?:[ ┃║]*\n[ ┃║]*| +)far\?(?:(?:[ ┃║]*\n[ ┃║]*| +)Help(?:[ ┃║]*\n[ ┃║]*| +)us(?:[ ┃║]*\n[ ┃║]*| +)improve:)?(?:[ ┃║]*\n[ ┃║]*| +)\[1\](?:[ ┃║]*\n[ ┃║]*| +)Good(?:[ ┃║]*\n[ ┃║]*| +)\[2\](?:[ ┃║]*\n[ ┃║]*| +)Fine(?:[ ┃║]*\n[ ┃║]*| +)\[3\](?:[ ┃║]*\n[ ┃║]*| +)Bad(?:[ ┃║]*\n[ ┃║]*| +)\[0\](?:[ ┃║]*\n[ ┃║]*| +)Skip[ ┃║]*(?:\r?\n[ ┃║]*)*(?:esc to cancel(?:  [^\n]*)?[ ┃║]*(?:\r?\n[ ┃║]*)*)?\z'''] },
-  { regex = ['''(?m)^[ │|┃║]*How's +the +CLI +experience +so +far\?(?: +Help +us +improve:)?[ │|┃║]*\r?\n[ │|┃║]*\[1\] +Good +\[2\] +Fine +\[3\] +Bad +\[0\] +Skip[ │|┃║]*(?:\r?\n[ │|┃║]*)*(?:esc to cancel(?:  [^\n]*)?[ │|┃║]*(?:\r?\n[ │|┃║]*)*)?\z'''] },
-]
-not = [
-  { regex = ['''(?m)^[ │|┃║]*How's[^\n]*\[0\] +Skip[ │|┃║]*(?:\r?\n[ │|┃║]*)*(?:esc to cancel(?:  [^\n]*)?[ │|┃║]*(?:\r?\n[ │|┃║]*)*)?\z'''] },
-]
+contains = ["how's", "[0]", "skip"]
 
 [[rules]]
 id = "permission_prompt"
