@@ -50,8 +50,8 @@ pub(super) enum Kind {
     /// subagent. Polling-only `wait` results stay `ToolResult` so paging never
     /// re-parses them.
     WaitResult,
-    /// A `bash` tool result with a `run: ` line: maybe a `gitmoot review
-    /// request`'s, which prints the run id it queued that way.
+    /// A shell tool result that may carry a `gitmoot review request` run id
+    /// (`run: <id>`, `watch: gitmoot run watch <id>`, or `--json` `"run_id"`).
     ReviewResult,
     /// A `custom_message` shown to the user.
     Note,
@@ -588,7 +588,12 @@ impl SessionIndex {
                             Some("todo") => Kind::TodoResult,
                             Some("task") => Kind::TaskResult,
                             Some("wait") if wait_settles_task(body) => Kind::WaitResult,
-                            Some("bash") if contains(body, b"run: ") => Kind::ReviewResult,
+                            Some(tool)
+                                if super::ci_checks::is_shell_tool(tool)
+                                    && has_review_result_hint(body) =>
+                            {
+                                Kind::ReviewResult
+                            }
                             _ => Kind::ToolResult,
                         }
                     }
@@ -741,6 +746,13 @@ pub(super) fn read_line(file: &mut File, record: &Record) -> std::io::Result<Vec
     file.seek(SeekFrom::Start(record.offset))?;
     file.read_exact(&mut line)?;
     Ok(line)
+}
+
+fn has_review_result_hint(body: &[u8]) -> bool {
+    contains(body, b"run: ")
+        || contains(body, b"run watch ")
+        || contains(body, b"review watch ")
+        || contains(body, b"\\\"run_id\\\"")
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
