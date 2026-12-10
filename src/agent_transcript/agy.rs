@@ -897,6 +897,10 @@ impl AgyCursor {
 // Public entry point
 // ---------------------------------------------------------------------------
 
+fn ci_checks_eligible(request: &PageRequest) -> bool {
+    !request.guest && request.subagent.is_none() && request.review.is_none()
+}
+
 /// Read one page of an `agy` conversation SQLite `.db`, matching the wire and
 /// paging contract of `agent_transcript::read_page`.
 pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptError> {
@@ -954,7 +958,7 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
     }
 
     with_conversation(path, |conv| {
-        let precomputed_ci = (!request.guest).then(|| conv.collect_ci_mentions());
+        let precomputed_ci = ci_checks_eligible(request).then(|| conv.collect_ci_mentions());
         // The model goes in before the page admits origin updates, so the reply
         // it measures is the reply sent.
         page_steps_with_db(
@@ -1428,8 +1432,7 @@ fn read_page_uncached(path: &Path, request: &PageRequest) -> Result<Page, Transc
     let session_id = load_session_id(&conn, path);
     let model = load_conversation_model(&conn);
     let conv = load_conversation_from_conn(&conn, session_id, model, None)?;
-    let precomputed_ci = (!request.guest && request.subagent.is_none() && request.review.is_none())
-        .then(|| conv.collect_ci_mentions());
+    let precomputed_ci = ci_checks_eligible(request).then(|| conv.collect_ci_mentions());
     page_steps_with_db(
         &conv.session_id,
         &conv.steps,
@@ -1931,12 +1934,10 @@ fn page_steps_with_db(
         ),
     };
     let ci_checks = match precomputed_ci {
-        Some((mentions, newest_prompt, newest_record_ms))
-            if !request.guest && request.subagent.is_none() && request.review.is_none() =>
-        {
+        Some((mentions, newest_prompt, newest_record_ms)) => {
             super::ci_checks::current_agy_checks(mentions, newest_prompt, newest_record_ms)
         }
-        _ => Vec::new(),
+        None => Vec::new(),
     };
     let mut page = Page {
         session_id: session_id.to_owned(),
@@ -7041,35 +7042,39 @@ mod tests {
 
     #[test]
     fn page_steps_with_db_uses_precomputed_ci_as_sole_switch() {
+        const REPO: &str = "offline-test/herdr-ci-guard";
+        const PR_NUM: u64 = 4242;
+        const PR_ID: &str = "pr:offline-test/herdr-ci-guard#4242";
+        const PR_URL: &str = "https://github.com/offline-test/herdr-ci-guard/pull/4242";
+
+        let _seed_guard = super::super::ci_checks::seed_finished_pr_for_test(
+            REPO,
+            PR_NUM,
+            "Offline CI Fixture",
+            5_000,
+        );
+
         let steps = two_user_steps();
         let shared = CachedDecodedStep::wrap_steps(&steps);
         let owner_req = PageRequest::default();
-        let guest_req = PageRequest {
-            guest: true,
-            ..PageRequest::default()
+        let mention = super::super::ci_checks::Mention {
+            key: super::super::ci_checks::CheckKey::PullRequest {
+                repo: REPO.to_owned(),
+                number: PR_NUM,
+            },
+            head_sha: Some("deadbeef1234".to_owned()),
+            updated_ms: 5_000,
+            position: 3,
         };
+        let precomputed = (vec![mention], Some(2), 5_000);
 
-        // Absent precomputed inputs: returns no CI cards.
+        // 1) `page_steps_with_db` uses `precomputed_ci` as its sole switch:
+        //    absent -> empty; present -> builds real CI card without re-checking request flags.
         let without_ci =
             page_steps_with_db("s-ci", &shared, &owner_req, 20, None, None, None).unwrap();
         assert!(without_ci.ci_checks.is_empty());
 
-        // Present precomputed inputs with guest=true: guest never receives CI cards.
-        let precomputed = (Vec::new(), Some(2), 4_000);
-        let guest_page = page_steps_with_db(
-            "s-ci",
-            &shared,
-            &guest_req,
-            20,
-            None,
-            None,
-            Some(precomputed.clone()),
-        )
-        .unwrap();
-        assert!(guest_page.ci_checks.is_empty());
-
-        // Present precomputed inputs for owner: passes through cleanly without error.
-        let owner_page = page_steps_with_db(
+        let with_ci = page_steps_with_db(
             "s-ci",
             &shared,
             &owner_req,
@@ -7079,7 +7084,142 @@ mod tests {
             Some(precomputed),
         )
         .unwrap();
-        assert!(owner_page.ci_checks.is_empty());
+        assert_eq!(with_ci.ci_checks.len(), 1, "{:?}", with_ci.ci_checks);
+        assert_eq!(with_ci.ci_checks[0].id, PR_ID);
+        assert_eq!(
+            with_ci.ci_checks[0].title.as_deref(),
+            Some("Offline CI Fixture")
+        );
+
+        // 2) End-to-end entry-point checks (`read_page` and `read_page_uncached`)
+        //    with a real SQLite DB mentioning the offline-seeded PR:
+        //    owner gets the nonempty CI card; guest, subagent, and review get empty cards.
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-agy-ci-eligibility-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let parent_id = "11111111-1111-4111-8111-111111111111";
+        let child_id = "22222222-2222-4222-8222-222222222222";
+        let parent_path = dir.join(format!("{parent_id}.db"));
+        let child_path = dir.join(format!("{child_id}.db"));
+
+        {
+            let child = init_agy_db(&child_path, child_id);
+            insert_user_step(&child, 0, "cu0", 1_000, "Check PR");
+            insert_tool_step(
+                &child,
+                1,
+                "cg1",
+                "cc1",
+                "run_command",
+                STATUS_DONE,
+                2_000,
+                Some(2_100),
+                &serde_json::json!({ "CommandLine": format!("gh pr checks {PR_NUM} -R {REPO}") }),
+                Some(PR_URL),
+            );
+        }
+        {
+            let parent = init_agy_db(&parent_path, parent_id);
+            insert_user_step(&parent, 0, "pu0", 1_000, "Check PR and spawn child");
+            insert_tool_step(
+                &parent,
+                1,
+                "pg1",
+                "pc1",
+                "run_command",
+                STATUS_DONE,
+                2_000,
+                Some(2_100),
+                &serde_json::json!({ "CommandLine": format!("gh pr checks {PR_NUM} -R {REPO}") }),
+                Some(PR_URL),
+            );
+            insert_tool_step(
+                &parent,
+                2,
+                "pg2",
+                "pc2",
+                "invoke_subagent",
+                STATUS_DONE,
+                2_200,
+                Some(2_300),
+                &serde_json::json!({
+                    "Role": "CI Worker",
+                    "TypeName": "self",
+                    "Prompt": "Inspect CI",
+                }),
+                Some(&format!(
+                    "Created the following subagent:\n{{\"conversationId\":\"{child_id}\"}}"
+                )),
+            );
+        }
+
+        // Owner path emits the real CI card (catches dropped owner cards).
+        let owner_cached = read_page(&parent_path, &PageRequest::default()).unwrap();
+        assert_eq!(
+            owner_cached.ci_checks.len(),
+            1,
+            "{:?}",
+            owner_cached.ci_checks
+        );
+        assert_eq!(owner_cached.ci_checks[0].id, PR_ID);
+        let owner_uncached = read_page_uncached(&parent_path, &PageRequest::default()).unwrap();
+        assert_eq!(
+            owner_uncached.ci_checks.len(),
+            1,
+            "{:?}",
+            owner_uncached.ci_checks
+        );
+        assert_eq!(owner_uncached.ci_checks[0].id, PR_ID);
+
+        // Guest path omits CI cards (catches bypassed guest guard).
+        let guest_req = PageRequest {
+            guest: true,
+            ..PageRequest::default()
+        };
+        assert!(read_page(&parent_path, &guest_req)
+            .unwrap()
+            .ci_checks
+            .is_empty());
+        assert!(read_page_uncached(&parent_path, &guest_req)
+            .unwrap()
+            .ci_checks
+            .is_empty());
+
+        // Subagent path omits CI cards (catches bypassed subagent guard).
+        let sub_req = PageRequest {
+            subagent: Some(child_id.to_owned()),
+            ..PageRequest::default()
+        };
+        assert!(read_page(&parent_path, &sub_req)
+            .unwrap()
+            .ci_checks
+            .is_empty());
+        assert!(read_page_uncached(&child_path, &sub_req)
+            .unwrap()
+            .ci_checks
+            .is_empty());
+
+        // Review path omits CI cards (read_page rejects agy review requests; read_page_uncached omits CI).
+        let review_req = PageRequest {
+            review: Some("rev-1".to_owned()),
+            ..PageRequest::default()
+        };
+        assert!(matches!(
+            read_page(&parent_path, &review_req),
+            Err(TranscriptError::ReviewNotFound)
+        ));
+        assert!(read_page_uncached(&parent_path, &review_req)
+            .unwrap()
+            .ci_checks
+            .is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A guest polling with a cursor from before #666, shaped like the

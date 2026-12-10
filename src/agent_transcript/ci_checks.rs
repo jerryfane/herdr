@@ -2941,6 +2941,84 @@ pub(super) fn current_agy_checks(
 }
 
 #[cfg(test)]
+pub(super) struct SeededFinishedCheckGuard {
+    key: CheckKey,
+}
+
+#[cfg(test)]
+impl Drop for SeededFinishedCheckGuard {
+    fn drop(&mut self) {
+        let mut state = lock(&CI_POLLER.state);
+        state.slots.remove(&self.key);
+    }
+}
+
+/// Seeds a permanently finished `PullRequest` slot into `CI_POLLER` for
+/// deterministic offline tests: `select_and_build` renders the cached card
+/// immediately while `slot.due(now)` stays `false` (zero background threads,
+/// zero GitHub API calls). Removed automatically when the guard drops.
+#[cfg(test)]
+pub(super) fn seed_finished_pr_for_test(
+    repo: &str,
+    number: u64,
+    title: &str,
+    updated_ms: u64,
+) -> SeededFinishedCheckGuard {
+    let key = CheckKey::PullRequest {
+        repo: repo.to_owned(),
+        number,
+    };
+    let now = CI_POLLER.clock.now();
+    let slot = CheckSlot {
+        kind: SlotKind::PullRequest {
+            pr_meta: CachedEndpoint {
+                etag: None,
+                data: Some(PrMeta {
+                    title: Some(title.to_owned()),
+                    pr_state: "merged".to_owned(),
+                    closed_or_merged: true,
+                    branch: Some("test-branch".to_owned()),
+                    head_sha: Some("deadbeef1234".to_owned()),
+                    html_url: Some(key.default_url()),
+                    updated_ms: Some(updated_ms),
+                }),
+                fetched_at: Some(now),
+            },
+            checks_sha: Some("deadbeef1234".to_owned()),
+            check_runs: CachedEndpoint {
+                etag: None,
+                data: Some(JobsSnapshot {
+                    status: TranscriptCiCheckStatus::Passed,
+                    passed: 1,
+                    failed: 0,
+                    running: 0,
+                    skipped: 0,
+                    total: 1,
+                    all_completed: true,
+                    updated_ms: Some(updated_ms),
+                    jobs: Vec::new(),
+                }),
+                fetched_at: Some(now),
+            },
+            hint_sha: Some("deadbeef1234".to_owned()),
+        },
+        finished: true,
+        attempted: Some(now),
+        confirmed: Some(now),
+        fetched_ms: Some(updated_ms),
+        fetching: false,
+        used: now,
+        wanted: now,
+        consecutive_errors: 0,
+        latest_mention_ms: updated_ms,
+        mention_generation: 0,
+        force_meta_refresh: false,
+    };
+    lock(&CI_POLLER.state).slots.insert(key.clone(), slot);
+    SeededFinishedCheckGuard { key }
+}
+
+#[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 

@@ -15,12 +15,20 @@
 //!   `libsqlite3` on other connections). Instead, change detection on Unix uses
 //!   pure `std::fs::metadata()` (`stat(2)`), and reloads use short-lived
 //!   `rusqlite::Connection` handles managed by `libsqlite3`.
-//! - **Canonical path resolution.** SQLite resolves symlinks before deriving
-//!   `-wal` and `-journal` sidecars. `SqliteReadCache` canonicalizes the
-//!   configured path once per poll and uses that resolved path for both
-//!   stamping (`.db`, `-wal`, `-journal`) and `Connection::open_with_flags`,
-//!   re-verifying `canonicalize(path)` after the read so symlink retargeting
-//!   never pins one target's data under another target's stamp.
+//! - **Platform-matched VFS path resolution.** On Unix, SQLite's
+//!   `unixFullPathname` resolves symlinks before deriving `-wal` and
+//!   `-journal` sidecars (`std::fs::canonicalize`). On Windows, SQLite's
+//!   `winFullPathname` calls `GetFullPathNameW`, making the path absolute
+//!   WITHOUT resolving symlinks and deriving sidecars from that alias path
+//!   (`std::path::absolute`). `SqliteReadCache` resolves the configured path
+//!   using the platform VFS semantics once per poll, uses that resolved path
+//!   for both stamping and `Connection::open_with_flags`, verifies the actual
+//!   opened SQLite handle while the connection is still open
+//!   (`sqlite3_db_filename` + `SQLITE_FCNTL_HAS_MOVED` on Unix;
+//!   `SQLITE_FCNTL_WIN32_GET_HANDLE` + `GetFileInformationByHandle` on
+//!   Windows), and re-verifies path resolution and metadata after close so
+//!   symlink retargeting or ancestor `A -> B -> A` swaps never pin one
+//!   target's data under another target's stamp.
 //! - **100 ms quiet-window guard.** Coarse OS filesystem timestamp ticks can
 //!   assign the same `mtime`/`ctime` to two writes in the same tick. A
 //!   `stat`-only `CacheCheck::Unchanged` hit is allowed only when the database
@@ -354,18 +362,175 @@ fn capture_path_stamp(db_path: &Path) -> Result<Option<SqlitePathStamp>, std::io
     Ok(Some(SqlitePathStamp { db, wal, journal }))
 }
 
+/// How SQLite's platform VFS resolves a database path before deriving `-wal`
+/// and `-journal` sidecars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VfsPathSemantics {
+    /// Unix SQLite (`unixFullPathname`): resolves symlinks before deriving
+    /// sidecar names.
+    #[cfg(unix)]
+    CanonicalizeSymlinks,
+    /// Windows SQLite (`winFullPathname` / `GetFullPathNameW`): resolves to an
+    /// absolute path without resolving symlinks, deriving sidecars from the
+    /// alias path.
+    #[cfg(any(not(unix), test))]
+    PreserveAlias,
+}
+
+impl VfsPathSemantics {
+    const fn platform_default() -> Self {
+        #[cfg(unix)]
+        {
+            Self::CanonicalizeSymlinks
+        }
+        #[cfg(not(unix))]
+        {
+            Self::PreserveAlias
+        }
+    }
+
+    fn resolve(self, path: &Path) -> std::io::Result<PathBuf> {
+        match self {
+            #[cfg(unix)]
+            Self::CanonicalizeSymlinks => std::fs::canonicalize(path),
+            #[cfg(any(not(unix), test))]
+            Self::PreserveAlias => std::path::absolute(path),
+        }
+    }
+}
+
+/// Verify while `conn` is STILL OPEN that the database handle SQLite actually
+/// opened matches `(open_path, expected_identity)` and that `configured_path`
+/// still resolves to `open_path`.
+///
+/// Catches `A -> B -> A` swaps around `open_read_only` (including ancestor
+/// directory symlink or rename swaps where `A`'s file metadata is completely
+/// unchanged before vs. after the read). Fails closed (`false`) on any
+/// mismatch or FFI error.
+#[cfg(unix)]
+fn verify_open_connection_matches(
+    conn: &Connection,
+    configured_path: &Path,
+    open_path: &Path,
+    expected_identity: FileIdentity,
+    vfs_semantics: VfsPathSemantics,
+) -> bool {
+    use std::borrow::Cow;
+    use std::ffi::{c_int, c_void, CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    // 1. Verify the exact path SQLite opened (`pFile->zPath`). If `open_path`
+    //    or any ancestor component was swapped to a symlink pointing elsewhere
+    //    before `open_read_only`, `unixFullPathname` resolved it to that other
+    //    target's canonical path, so `sqlite3_db_filename` differs even if the
+    //    symlink was already restored back to `A` during `on_changed`.
+    let expected_sqlite_path = match vfs_semantics {
+        VfsPathSemantics::CanonicalizeSymlinks => Cow::Borrowed(open_path),
+        #[cfg(test)]
+        VfsPathSemantics::PreserveAlias => match std::fs::canonicalize(open_path) {
+            Ok(p) => Cow::Owned(p),
+            Err(_) => return false,
+        },
+    };
+    let db_filename_ptr =
+        unsafe { rusqlite::ffi::sqlite3_db_filename(conn.handle(), c"main".as_ptr()) };
+    if db_filename_ptr.is_null() {
+        return false;
+    }
+    let opened_path = Path::new(OsStr::from_bytes(
+        unsafe { CStr::from_ptr(db_filename_ptr) }.to_bytes(),
+    ));
+    if opened_path != expected_sqlite_path.as_ref() {
+        return false;
+    }
+
+    // 2. While `conn` is open, confirm `configured_path` still resolves to
+    //    `open_path` and `open_path` still points to `expected_identity`. This
+    //    catches swaps that have not yet been restored before `drop(conn)`.
+    if vfs_semantics.resolve(configured_path).ok().as_deref() != Some(open_path) {
+        return false;
+    }
+    if FileIdentity::from_path(open_path) != Some(expected_identity) {
+        return false;
+    }
+
+    // 3. Query `SQLITE_FCNTL_HAS_MOVED` (`fileHasMoved` in sqlite3.c), which
+    //    compares `stat(pFile->zPath).st_ino` directly against the opened
+    //    `unixFile`'s `pInode->fileId.ino` with zero raw `File::open` calls
+    //    (preserving POSIX `fcntl` advisory locks). If an `A -> B -> A` swap
+    //    restored `A` before step 2, `stat(zPath)` sees `A`'s inode while
+    //    `pFile` holds `B`'s inode, returning `has_moved != 0`.
+    let mut has_moved: c_int = 1;
+    let rc = unsafe {
+        rusqlite::ffi::sqlite3_file_control(
+            conn.handle(),
+            c"main".as_ptr(),
+            rusqlite::ffi::SQLITE_FCNTL_HAS_MOVED,
+            std::ptr::from_mut(&mut has_moved).cast::<c_void>(),
+        )
+    };
+    if rc != rusqlite::ffi::SQLITE_OK || has_moved != 0 {
+        return false;
+    }
+
+    // 4. Re-check resolution and identity after `SQLITE_FCNTL_HAS_MOVED`.
+    vfs_semantics.resolve(configured_path).ok().as_deref() == Some(open_path)
+        && FileIdentity::from_path(open_path) == Some(expected_identity)
+}
+
+#[cfg(windows)]
+fn verify_open_connection_matches(
+    conn: &Connection,
+    configured_path: &Path,
+    open_path: &Path,
+    expected_identity: FileIdentity,
+    vfs_semantics: VfsPathSemantics,
+) -> bool {
+    use std::ffi::c_void;
+    use std::os::windows::io::RawHandle;
+
+    let mut handle: RawHandle = std::ptr::null_mut();
+    let rc = unsafe {
+        rusqlite::ffi::sqlite3_file_control(
+            conn.handle(),
+            c"main".as_ptr(),
+            rusqlite::ffi::SQLITE_FCNTL_WIN32_GET_HANDLE,
+            std::ptr::from_mut(&mut handle).cast::<c_void>(),
+        )
+    };
+    if rc != rusqlite::ffi::SQLITE_OK {
+        return false;
+    }
+    // SAFETY: `conn` remains open for the duration of this call, so the Win32
+    // `HANDLE` returned by `SQLITE_FCNTL_WIN32_GET_HANDLE` is valid.
+    let opened_identity = unsafe { FileIdentity::from_raw_handle(handle) };
+    if opened_identity != Some(expected_identity) {
+        return false;
+    }
+    vfs_semantics.resolve(configured_path).ok().as_deref() == Some(open_path)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn verify_open_connection_matches(
+    _conn: &Connection,
+    _configured_path: &Path,
+    _open_path: &Path,
+    _expected_identity: FileIdentity,
+    _vfs_semantics: VfsPathSemantics,
+) -> bool {
+    false
+}
+
 #[derive(Debug, Clone)]
 struct PinnedStamp {
-    resolved_path: PathBuf,
     stamp: SqlitePathStamp,
     before_open_sys: SystemTime,
     newest_before_ts: SystemTime,
-    /// Wall-clock time when `(resolved_path, stamp)` was first observed
-    /// unchanged. Preserved across reloads of the same `(resolved_path, stamp)`
-    /// so polling faster than `QUIET_WINDOW` still stabilizes to `Unchanged`.
+    /// Wall-clock time when `(vfs_path, stamp)` was first observed unchanged.
+    /// Preserved across reloads of the same `(vfs_path, stamp)` so polling
+    /// faster than `QUIET_WINDOW` still stabilizes to `Unchanged`.
     stable_since_sys: SystemTime,
-    /// Monotonic time when `(resolved_path, stamp)` was first observed
-    /// unchanged.
+    /// Monotonic time when `(vfs_path, stamp)` was first observed unchanged.
     stable_since_mono: Instant,
 }
 
@@ -384,13 +549,22 @@ impl PinnedStamp {
     }
 }
 
+/// Last verified SQLite target observed on `SqliteReadCache::path`, owning the
+/// resolved VFS path once and optionally carrying a quiet-checkable
+/// `PinnedStamp` for that exact path.
+#[derive(Debug)]
+struct VerifiedTarget {
+    vfs_path: PathBuf,
+    db_identity: FileIdentity,
+    pinned: Option<PinnedStamp>,
+}
+
 #[derive(Debug)]
 pub(super) struct SqliteReadCache {
     path: PathBuf,
     busy_timeout: Duration,
-    last_resolved_path: Option<PathBuf>,
-    last_db_identity: Option<FileIdentity>,
-    cached: Option<PinnedStamp>,
+    vfs_semantics: VfsPathSemantics,
+    target: Option<VerifiedTarget>,
 }
 
 impl SqliteReadCache {
@@ -398,10 +572,28 @@ impl SqliteReadCache {
         Self {
             path,
             busy_timeout,
-            last_resolved_path: None,
-            last_db_identity: None,
-            cached: None,
+            vfs_semantics: VfsPathSemantics::platform_default(),
+            target: None,
         }
+    }
+
+    #[cfg(test)]
+    fn new_with_vfs_semantics(
+        path: PathBuf,
+        busy_timeout: Duration,
+        vfs_semantics: VfsPathSemantics,
+    ) -> Self {
+        Self {
+            path,
+            busy_timeout,
+            vfs_semantics,
+            target: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn has_pinned_stamp(&self) -> bool {
+        self.target.as_ref().is_some_and(|t| t.pinned.is_some())
     }
 
     pub(super) fn path(&self) -> &Path {
@@ -409,9 +601,7 @@ impl SqliteReadCache {
     }
 
     pub(super) fn invalidate(&mut self) {
-        self.last_resolved_path = None;
-        self.last_db_identity = None;
-        self.cached = None;
+        self.target = None;
     }
 
     /// Check whether the SQLite DB at `self.path` changed since the last
@@ -427,8 +617,9 @@ impl SqliteReadCache {
         map_sqlite_err: impl Fn(rusqlite::Error) -> E,
         map_io_err: impl Fn(std::io::Error) -> E,
     ) -> Result<CacheCheck<T>, E> {
-        self.read_if_changed_with_hook(
+        self.read_if_changed_with_hooks(
             has_cached_value,
+            || {},
             || {},
             on_changed,
             map_sqlite_err,
@@ -436,6 +627,7 @@ impl SqliteReadCache {
         )
     }
 
+    #[cfg(all(test, unix))]
     fn read_if_changed_with_hook<T, E>(
         &mut self,
         has_cached_value: bool,
@@ -444,13 +636,32 @@ impl SqliteReadCache {
         map_sqlite_err: impl Fn(rusqlite::Error) -> E,
         map_io_err: impl Fn(std::io::Error) -> E,
     ) -> Result<CacheCheck<T>, E> {
+        self.read_if_changed_with_hooks(
+            has_cached_value,
+            before_open_hook,
+            || {},
+            on_changed,
+            map_sqlite_err,
+            map_io_err,
+        )
+    }
+
+    fn read_if_changed_with_hooks<T, E>(
+        &mut self,
+        has_cached_value: bool,
+        before_open_hook: impl FnOnce(),
+        after_verify_before_close_hook: impl FnOnce(),
+        on_changed: impl FnOnce(&Connection, bool) -> Result<T, E>,
+        map_sqlite_err: impl Fn(rusqlite::Error) -> E,
+        map_io_err: impl Fn(std::io::Error) -> E,
+    ) -> Result<CacheCheck<T>, E> {
         let before_open_sys = SystemTime::now();
-        // Resolve symlinks once so stamping (`.db`, `-wal`, `-journal`) and
-        // `Connection::open_with_flags` target the exact same canonical file
-        // that SQLite resolves internally. If canonicalization fails with
-        // anything other than `NotFound`, fail closed on caching and read
-        // `&self.path` directly without pinning a stamp.
-        let resolved_before = match std::fs::canonicalize(&self.path) {
+        // Resolve the configured path using the platform VFS semantics once so
+        // stamping (`.db`, `-wal`, `-journal`) and `Connection::open_with_flags`
+        // target the exact same path that SQLite derives sidecars from. If
+        // resolution fails with anything other than `NotFound`, fail closed on
+        // caching and read `&self.path` directly without pinning a stamp.
+        let resolved_before = match self.vfs_semantics.resolve(&self.path) {
             Ok(resolved) => Some(resolved),
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 self.invalidate();
@@ -469,39 +680,40 @@ impl SqliteReadCache {
             None => None,
         };
 
-        if let (true, Some(pinned), Some(resolved), Some(curr)) = (
+        if let (true, Some(target), Some(resolved), Some(curr)) = (
             has_cached_value,
-            self.cached.as_ref(),
+            self.target.as_ref(),
             resolved_before.as_deref(),
             stamp_before.as_ref(),
         ) {
-            if pinned.resolved_path == resolved
-                && &pinned.stamp == curr
-                && pinned.is_quiet_at(before_open_sys)
-            {
-                return Ok(CacheCheck::Unchanged);
+            if let Some(pinned) = target.pinned.as_ref() {
+                if target.vfs_path == resolved
+                    && &pinned.stamp == curr
+                    && pinned.is_quiet_at(before_open_sys)
+                {
+                    return Ok(CacheCheck::Unchanged);
+                }
             }
         }
 
-        let prev_pinned_wal = self.cached.as_ref().and_then(|p| {
-            (resolved_before.as_deref() == Some(p.resolved_path.as_path()))
-                .then_some(p.stamp.wal)?
+        let prev_pinned_wal = self.target.as_ref().and_then(|target| {
+            (resolved_before.as_deref() == Some(target.vfs_path.as_path()))
+                .then_some(target.pinned.as_ref()?.stamp.wal)?
         });
         let open_path = resolved_before.as_deref().unwrap_or(&self.path);
         let live_identity = stamp_before
             .as_ref()
             .map(|s| s.db.identity)
             .or_else(|| FileIdentity::from_path(open_path));
-        // Fail closed to `file_replaced = true` whenever canonical path or
-        // identity is missing or differs.
+        // Fail closed to `file_replaced = true` whenever the resolved VFS path
+        // or file identity is missing or differs.
         let file_replaced = match (
-            self.last_resolved_path.as_deref(),
+            self.target.as_ref(),
             resolved_before.as_deref(),
-            self.last_db_identity,
             live_identity,
         ) {
-            (Some(prev_path), Some(curr_path), Some(prev_id), Some(curr_id)) => {
-                prev_path != curr_path || prev_id != curr_id
+            (Some(prev), Some(curr_path), Some(curr_id)) => {
+                prev.vfs_path != curr_path || prev.db_identity != curr_id
             }
             _ => true,
         };
@@ -517,17 +729,37 @@ impl SqliteReadCache {
                 guard.finish();
                 drop(conn);
                 // Do not pin a stamp across a failed read (e.g. SQLITE_BUSY).
-                self.cached = None;
+                if let Some(target) = self.target.as_mut() {
+                    target.pinned = None;
+                }
                 return Err(err);
             }
         };
+
+        // Verify the actual opened SQLite handle while `conn` is STILL OPEN so
+        // an `A -> B -> A` swap around `open_read_only` (including ancestor
+        // component swaps that leave `A`'s file metadata untouched) can never
+        // pin `B`'s data under `A`'s stamp.
+        let opened_matches_before = match (resolved_before.as_deref(), stamp_before.as_ref()) {
+            (Some(expected_open_path), Some(before)) => verify_open_connection_matches(
+                &conn,
+                &self.path,
+                expected_open_path,
+                before.db.identity,
+                self.vfs_semantics,
+            ),
+            _ => false,
+        };
+
+        after_verify_before_close_hook();
+
         guard.finish();
         drop(conn);
 
-        // Re-verify that `self.path` still canonicalizes to `resolved_before`
-        // and that the canonical target's stamp remained consistent across the
-        // read; otherwise leave the read unpinned.
-        let resolved_after = std::fs::canonicalize(&self.path).ok();
+        // Re-verify that `self.path` still resolves to `resolved_before` and
+        // that the target's stamp remained consistent across the read;
+        // otherwise leave the read unpinned.
+        let resolved_after = self.vfs_semantics.resolve(&self.path).ok();
         let stamp_after = match (resolved_before.as_deref(), resolved_after.as_deref()) {
             (Some(before_path), Some(after_path)) if before_path == after_path => {
                 capture_path_stamp(before_path).ok().flatten()
@@ -537,8 +769,13 @@ impl SqliteReadCache {
         let observed_at_sys = SystemTime::now();
         let observed_at_mono = Instant::now();
 
-        match (resolved_before, stamp_before, stamp_after) {
-            (Some(resolved_path), Some(before), Some(after))
+        match (
+            opened_matches_before,
+            resolved_before,
+            stamp_before,
+            stamp_after,
+        ) {
+            (true, Some(vfs_path), Some(before), Some(after))
                 if before.consistent_across_read(&after) =>
             {
                 // Compare `before` (captured prior to our own `open_read_only`,
@@ -547,29 +784,35 @@ impl SqliteReadCache {
                 // stamp. If nothing changed externally between the previous read
                 // and this one, preserve `stable_since` so fast polling still
                 // completes the quiet window instead of resetting it every poll.
-                let (stable_since_sys, stable_since_mono) = match self.cached.as_ref() {
-                    Some(prev)
-                        if prev.resolved_path == resolved_path
-                            && prev.stamp == before
-                            && observed_at_sys >= prev.stable_since_sys =>
+                let (stable_since_sys, stable_since_mono) = match self
+                    .target
+                    .as_ref()
+                    .filter(|prev| prev.vfs_path == vfs_path)
+                    .and_then(|prev| prev.pinned.as_ref())
+                {
+                    Some(prev_pinned)
+                        if prev_pinned.stamp == before
+                            && observed_at_sys >= prev_pinned.stable_since_sys =>
                     {
-                        (prev.stable_since_sys, prev.stable_since_mono)
+                        (prev_pinned.stable_since_sys, prev_pinned.stable_since_mono)
                     }
                     _ => (observed_at_sys, observed_at_mono),
                 };
-                self.last_resolved_path = Some(resolved_path.clone());
-                self.last_db_identity = Some(after.db.identity);
-                self.cached =
+                let pinned =
                     before
                         .newest_pre_open_timestamp(prev_pinned_wal)
                         .map(|newest_before_ts| PinnedStamp {
-                            resolved_path,
                             stamp: after,
                             before_open_sys,
                             newest_before_ts,
                             stable_since_sys,
                             stable_since_mono,
                         });
+                self.target = Some(VerifiedTarget {
+                    vfs_path,
+                    db_identity: after.db.identity,
+                    pinned,
+                });
             }
             _ => {
                 self.invalidate();
@@ -782,7 +1025,7 @@ mod tests {
             .unwrap();
         assert!(matches!(swap_res, CacheCheck::Reloaded(ref v) if v == "value-B"));
         assert!(
-            cache.cached.is_none(),
+            !cache.has_pinned_stamp(),
             "A->B->A swap must leave cached stamp unpinned so B's data is never served for A"
         );
 
@@ -801,6 +1044,386 @@ mod tests {
             matches!(next, CacheCheck::Reloaded(ref v) if v == "value-A"),
             "poll after A->B->A swap must reload and observe value-A"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aba_at_canonical_parent_component_never_pins_b_under_a_stamp() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_dir("aba-parent-component");
+        let dir_a = dir.join("live");
+        let dir_b = dir.join("other");
+        let dir_saved = dir.join("saved-live");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let db_live = dir_a.join("history.db");
+        let db_b = dir_b.join("history.db");
+        init_kv_db(&db_live, "DELETE", "value-A");
+        init_kv_db(&db_b, "DELETE", "value-B");
+
+        // Wait past quiet window so A's initial timestamps are old.
+        std::thread::sleep(Duration::from_millis(120));
+
+        // 1) Ancestor symlink swap: dir_a -> symlink(dir_b) before open,
+        //    restored back to real dir_a inside on_changed while conn is open.
+        //    Because `live/history.db` itself is untouched, its dev/ino/len/mtime/ctime
+        //    are bit-for-bit identical before and after the read.
+        let mut cache = SqliteReadCache::new(db_live.clone(), Duration::from_millis(100));
+        let mut cached_val = String::new();
+        let swap_res = cache
+            .read_if_changed_with_hook(
+                false,
+                || {
+                    std::fs::rename(&dir_a, &dir_saved).unwrap();
+                    symlink(&dir_b, &dir_a).unwrap();
+                },
+                |conn, _replaced| {
+                    let v = read_kv(conn)?;
+                    std::fs::remove_file(&dir_a).unwrap();
+                    std::fs::rename(&dir_saved, &dir_a).unwrap();
+                    Ok::<_, String>(v)
+                },
+                |e| e.to_string(),
+                |e| e.to_string(),
+            )
+            .unwrap();
+        assert!(matches!(swap_res, CacheCheck::Reloaded(ref v) if v == "value-B"));
+        if let CacheCheck::Reloaded(v) = swap_res {
+            cached_val = v;
+        }
+
+        // Next quiet poll MUST reload A ("value-A"), never returning Unchanged("value-B")!
+        std::thread::sleep(Duration::from_millis(120));
+        let next = cache
+            .read_if_changed(
+                true,
+                |conn, _replaced| read_kv(conn),
+                |e| e.to_string(),
+                |e| e.to_string(),
+            )
+            .unwrap();
+        let observed = match next {
+            CacheCheck::Unchanged => cached_val.clone(),
+            CacheCheck::Reloaded(v) => v,
+        };
+        assert_eq!(
+            observed, "value-A",
+            "ancestor symlink A->B->A swap must never pin B's data under A's stamp"
+        );
+
+        // 2) Ancestor real-directory rename swap: dir_a <-> dir_b before open,
+        //    restored inside on_changed while conn is open.
+        cache.invalidate();
+        let mut cached_val2 = String::new();
+        let swap_res2 = cache
+            .read_if_changed_with_hook(
+                false,
+                || {
+                    std::fs::rename(&dir_a, &dir_saved).unwrap();
+                    std::fs::rename(&dir_b, &dir_a).unwrap();
+                },
+                |conn, _replaced| {
+                    let v = read_kv(conn)?;
+                    std::fs::rename(&dir_a, &dir_b).unwrap();
+                    std::fs::rename(&dir_saved, &dir_a).unwrap();
+                    Ok::<_, String>(v)
+                },
+                |e| e.to_string(),
+                |e| e.to_string(),
+            )
+            .unwrap();
+        assert!(matches!(swap_res2, CacheCheck::Reloaded(ref v) if v == "value-B"));
+        if let CacheCheck::Reloaded(v) = swap_res2 {
+            cached_val2 = v;
+        }
+
+        std::thread::sleep(Duration::from_millis(120));
+        let next2 = cache
+            .read_if_changed(
+                true,
+                |conn, _replaced| read_kv(conn),
+                |e| e.to_string(),
+                |e| e.to_string(),
+            )
+            .unwrap();
+        let observed2 = match next2 {
+            CacheCheck::Unchanged => cached_val2,
+            CacheCheck::Reloaded(v) => v,
+        };
+        assert_eq!(
+            observed2, "value-A",
+            "ancestor directory rename A->B->A swap must never pin B's data under A's stamp"
+        );
+        assert!(
+            cache.has_pinned_stamp(),
+            "clean reload of A should pin normally"
+        );
+
+        // 3) Ancestor symlink swap restored AFTER on_changed / before close:
+        //    swap is still active during handle verification, then restored
+        //    before drop(conn) & stamp_after so before/after stamps match.
+        cache.invalidate();
+        let mut cached_val3 = String::new();
+        let swap_res3 = cache
+            .read_if_changed_with_hooks(
+                false,
+                || {
+                    std::fs::rename(&dir_a, &dir_saved).unwrap();
+                    symlink(&dir_b, &dir_a).unwrap();
+                },
+                || {
+                    std::fs::remove_file(&dir_a).unwrap();
+                    std::fs::rename(&dir_saved, &dir_a).unwrap();
+                },
+                |conn, _replaced| read_kv(conn),
+                |e| e.to_string(),
+                |e| e.to_string(),
+            )
+            .unwrap();
+        assert!(matches!(swap_res3, CacheCheck::Reloaded(ref v) if v == "value-B"));
+        assert!(
+            !cache.has_pinned_stamp(),
+            "ancestor symlink swap restored after on_changed/before close must stay unpinned"
+        );
+        if let CacheCheck::Reloaded(v) = swap_res3 {
+            cached_val3 = v;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        let next3 = cache
+            .read_if_changed(
+                true,
+                |conn, _replaced| read_kv(conn),
+                |e| e.to_string(),
+                |e| e.to_string(),
+            )
+            .unwrap();
+        let observed3 = match next3 {
+            CacheCheck::Unchanged => cached_val3,
+            CacheCheck::Reloaded(v) => v,
+        };
+        assert_eq!(
+            observed3, "value-A",
+            "ancestor symlink swap restored before close must reload A on next poll"
+        );
+
+        // 4) Ancestor real-directory rename swap restored AFTER on_changed / before close.
+        cache.invalidate();
+        let mut cached_val4 = String::new();
+        let swap_res4 = cache
+            .read_if_changed_with_hooks(
+                false,
+                || {
+                    std::fs::rename(&dir_a, &dir_saved).unwrap();
+                    std::fs::rename(&dir_b, &dir_a).unwrap();
+                },
+                || {
+                    std::fs::rename(&dir_a, &dir_b).unwrap();
+                    std::fs::rename(&dir_saved, &dir_a).unwrap();
+                },
+                |conn, _replaced| read_kv(conn),
+                |e| e.to_string(),
+                |e| e.to_string(),
+            )
+            .unwrap();
+        assert!(matches!(swap_res4, CacheCheck::Reloaded(ref v) if v == "value-B"));
+        assert!(
+            !cache.has_pinned_stamp(),
+            "ancestor rename swap restored after on_changed/before close must stay unpinned"
+        );
+        if let CacheCheck::Reloaded(v) = swap_res4 {
+            cached_val4 = v;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        let next4 = cache
+            .read_if_changed(
+                true,
+                |conn, _replaced| read_kv(conn),
+                |e| e.to_string(),
+                |e| e.to_string(),
+            )
+            .unwrap();
+        let observed4 = match next4 {
+            CacheCheck::Unchanged => cached_val4,
+            CacheCheck::Reloaded(v) => v,
+        };
+        assert_eq!(
+            observed4, "value-A",
+            "ancestor rename swap restored before close must reload A on next poll"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preserve_alias_vfs_semantics_watches_alias_wal_and_tracks_live_writer() {
+        let dir = temp_dir("preserve-alias-wal");
+        let real_dir = dir.join("real");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let target_db = real_dir.join("target.db");
+        init_kv_db(&target_db, "WAL", "v1");
+
+        // Live WAL writer opened through an alias path (`alias.db` hardlinked
+        // to `target.db`, which on both Unix and Windows writes WAL frames to
+        // `alias.db-wal` rather than `target.db-wal`).
+        let alias_db = dir.join("alias.db");
+        std::fs::hard_link(&target_db, &alias_db).unwrap();
+        let writer = Connection::open(&alias_db).unwrap();
+        writer
+            .execute("UPDATE kv SET v = 'v1b' WHERE k = 'x'", [])
+            .unwrap();
+        assert!(
+            sidecar_path_for(&alias_db, "-wal").exists(),
+            "writer opened via alias.db must create alias.db-wal"
+        );
+
+        std::thread::sleep(Duration::from_millis(120));
+
+        let mut cache = SqliteReadCache::new_with_vfs_semantics(
+            alias_db.clone(),
+            Duration::from_millis(100),
+            VfsPathSemantics::PreserveAlias,
+        );
+        let first = cache
+            .read_if_changed(
+                false,
+                |c, _| read_kv(c),
+                |e| e.to_string(),
+                |e| e.to_string(),
+            )
+            .unwrap();
+        assert!(matches!(first, CacheCheck::Reloaded(ref v) if v == "v1b"));
+        assert!(cache.has_pinned_stamp());
+
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(matches!(
+            cache
+                .read_if_changed(
+                    true,
+                    |_c, _| -> Result<String, String> {
+                        panic!("expected quiet Unchanged hit on PreserveAlias cache")
+                    },
+                    |e| e.to_string(),
+                    |e| e.to_string(),
+                )
+                .unwrap(),
+            CacheCheck::Unchanged
+        ));
+
+        // Commit through the live alias writer (modifies alias.db-wal).
+        writer
+            .execute("UPDATE kv SET v = 'v2' WHERE k = 'x'", [])
+            .unwrap();
+        let after_commit = cache
+            .read_if_changed(
+                true,
+                |c, _| read_kv(c),
+                |e| e.to_string(),
+                |e| e.to_string(),
+            )
+            .unwrap();
+        assert!(
+            matches!(after_commit, CacheCheck::Reloaded(ref v) if v == "v2"),
+            "PreserveAlias cache must observe live WAL commit through alias.db-wal"
+        );
+        drop(writer);
+
+        // Nonexistent path under PreserveAlias still invalidates and returns NotFound.
+        let missing = dir.join("does-not-exist.db");
+        let mut missing_cache = SqliteReadCache::new_with_vfs_semantics(
+            missing,
+            Duration::from_millis(100),
+            VfsPathSemantics::PreserveAlias,
+        );
+        let err = missing_cache
+            .read_if_changed(
+                false,
+                |c, _| read_kv(c),
+                |e| e.to_string(),
+                |e| format!("io:{:?}", e.kind()),
+            )
+            .err()
+            .unwrap();
+        assert_eq!(err, "io:NotFound");
+        assert!(!missing_cache.has_pinned_stamp());
+
+        // On Unix, also exercise `PreserveAlias` directly against a real file
+        // symlink `sym-alias.db -> target.db`: unlike `CanonicalizeSymlinks`,
+        // `PreserveAlias` keeps the symlink alias path and watches
+        // `sym-alias.db-wal` (matching Windows `winFullPathname` / `GetFullPathNameW`).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let sym_alias = dir.join("sym-alias.db");
+            symlink(&target_db, &sym_alias).unwrap();
+            assert_eq!(
+                VfsPathSemantics::PreserveAlias.resolve(&sym_alias).unwrap(),
+                std::path::absolute(&sym_alias).unwrap()
+            );
+            assert_ne!(
+                VfsPathSemantics::PreserveAlias.resolve(&sym_alias).unwrap(),
+                VfsPathSemantics::CanonicalizeSymlinks
+                    .resolve(&sym_alias)
+                    .unwrap()
+            );
+
+            std::thread::sleep(Duration::from_millis(120));
+            let mut sym_cache = SqliteReadCache::new_with_vfs_semantics(
+                sym_alias.clone(),
+                Duration::from_millis(100),
+                VfsPathSemantics::PreserveAlias,
+            );
+            let initial = sym_cache
+                .read_if_changed(
+                    false,
+                    |c, _| read_kv(c),
+                    |e| e.to_string(),
+                    |e| e.to_string(),
+                )
+                .unwrap();
+            assert!(matches!(initial, CacheCheck::Reloaded(_)));
+
+            std::thread::sleep(Duration::from_millis(120));
+            assert!(matches!(
+                sym_cache
+                    .read_if_changed(
+                        true,
+                        |_c, _| -> Result<String, String> {
+                            panic!("expected quiet Unchanged hit on symlink PreserveAlias cache")
+                        },
+                        |e| e.to_string(),
+                        |e| e.to_string(),
+                    )
+                    .unwrap(),
+                CacheCheck::Unchanged
+            ));
+
+            // Simulate a Windows-VFS WAL write landing at `sym-alias.db-wal`
+            // while `target.db` itself is untouched: PreserveAlias must detect
+            // the alias sidecar change and reload instead of returning Unchanged!
+            let sym_wal = sidecar_path_for(&sym_alias, "-wal");
+            std::fs::write(&sym_wal, b"simulated-windows-alias-wal-frame").unwrap();
+            let mut reloaded = false;
+            let after_alias_wal = sym_cache
+                .read_if_changed(
+                    true,
+                    |c, _| {
+                        reloaded = true;
+                        read_kv(c)
+                    },
+                    |e| e.to_string(),
+                    |e| e.to_string(),
+                )
+                .unwrap();
+            assert!(
+                reloaded && matches!(after_alias_wal, CacheCheck::Reloaded(_)),
+                "PreserveAlias must invalidate and reload when alias.db-wal changes"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1002,7 +1625,7 @@ mod tests {
             .unwrap();
         assert!(matches!(one_way, CacheCheck::Reloaded(ref v) if v == "value-A"));
         assert!(
-            cache.cached.is_none(),
+            !cache.has_pinned_stamp(),
             "one-way symlink retargeting A->B during read must leave cache unpinned"
         );
         std::thread::sleep(Duration::from_millis(120));
