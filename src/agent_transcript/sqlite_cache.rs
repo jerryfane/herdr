@@ -18,14 +18,16 @@
 //! - **Platform-matched VFS path resolution.** On Unix, SQLite's
 //!   `unixFullPathname` resolves symlinks before deriving `-wal` and
 //!   `-journal` sidecars (`std::fs::canonicalize`). On Windows, SQLite's
-//!   `winFullPathname` calls `GetFullPathNameW`, making the path absolute
-//!   WITHOUT resolving symlinks and deriving sidecars from that alias path;
-//!   `resolve_vfs_db_path` calls `std::path::absolute` and converts to an
-//!   extended-length verbatim path (`\\?\` / `\\?\UNC\`) so both stamping and
-//!   SQLite's `CreateFileW` work beyond `MAX_PATH` without requiring host
-//!   long-path opt-in. `SqliteReadCache` resolves the configured path once per
-//!   poll, uses that resolved path for both stamping and
-//!   `Connection::open_with_flags`, verifies the actual opened SQLite handle
+//!   `winFullPathname` calls `GetFullPathNameW`, preserving symlink aliases, so
+//!   an external writer may open either the alias or the physical target;
+//!   `resolve_vfs_db_path` adds the extended-length verbatim prefix (`\\?\` /
+//!   `\\?\UNC\`) for long paths beyond `MAX_PATH` (and `open_read_only`
+//!   selects SQLite's bundled `win32-longpath` VFS above the default `win32`
+//!   VFS's 1,040-byte pathname budget), detects symlink/alias paths against
+//!   `std::fs::canonicalize`, chooses the spelling with active `-wal`/`-journal`
+//!   sidecars when symlinked, and leaves symlinked Windows paths unpinned so
+//!   alias-writer and target-writer commits are always observed live. For
+//!   pinnable paths, `SqliteReadCache` verifies the actual opened SQLite handle
 //!   while the connection is still open (`sqlite3_db_filename` +
 //!   `SQLITE_FCNTL_HAS_MOVED` on Unix; `SQLITE_FCNTL_WIN32_GET_HANDLE` +
 //!   `GetFileInformationByHandle` on Windows), and re-verifies path resolution
@@ -90,8 +92,23 @@ impl Drop for RollbackGuard<'_> {
     }
 }
 
+/// Conservative UTF-8 byte threshold below SQLite's default `win32` VFS
+/// `mxPathname` (`SQLITE_WIN32_MAX_PATH_BYTES = 1040`, minus 8 bytes reserved
+/// for `-journal` / `-wal` sidecar suffixes = 1032). Paths exceeding this
+/// threshold open via SQLite's bundled `win32-longpath` VFS
+/// (`SQLITE_WINNT_MAX_PATH_BYTES`).
+#[cfg(windows)]
+const WINDOWS_DEFAULT_VFS_MAX_PATH_BYTES: usize = 1000;
+
 fn open_read_only(path: &Path, busy_timeout: Duration) -> rusqlite::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    #[cfg(windows)]
+    let conn = if path.as_os_str().as_encoded_bytes().len() > WINDOWS_DEFAULT_VFS_MAX_PATH_BYTES {
+        Connection::open_with_flags_and_vfs(path, flags, "win32-longpath")?
+    } else {
+        Connection::open_with_flags(path, flags)?
+    };
+    #[cfg(not(windows))]
     let conn = Connection::open_with_flags(path, flags)?;
     let _ = conn.busy_timeout(busy_timeout);
     Ok(conn)
@@ -364,58 +381,29 @@ fn capture_path_stamp(db_path: &Path) -> Result<Option<SqlitePathStamp>, std::io
     Ok(Some(SqlitePathStamp { db, wal, journal }))
 }
 
-/// Convert an absolute Windows UTF-16 path into an extended-length verbatim
-/// path (`\\?\C:\...` or `\\?\UNC\server\share\...`) while preserving symlink
-/// aliases.
-///
-/// Paths that already carry an extended-length (`\\?\`) or Win32 device
-/// namespace (`\\.\`) prefix are returned untouched verbatim. Non-verbatim
-/// drive-letter (`C:\...`, `C:/...`) and UNC (`\\server\share\...`,
-/// `//server/share/...`) paths have `/` normalized to `\` and redundant
-/// consecutive separators collapsed so the resulting verbatim path is accepted
-/// directly by Win32 `CreateFileW` and SQLite's `winOpen` beyond `MAX_PATH`
-/// (260 chars) without requiring host long-path opt-in.
+/// Prefix a `GetFullPathNameW`-normalized absolute Windows UTF-16 path with
+/// `\\?\` (drive path) or `\\?\UNC\` (UNC path). Returns `None` when the path
+/// already carries a `\\?\` or `\\.\` prefix or is not an absolute drive/UNC
+/// path so callers can reuse the input `PathBuf` without reallocating.
 #[cfg(any(windows, test))]
-fn to_windows_extended_length_wide(units: &[u16]) -> Vec<u16> {
+fn windows_extended_prefix_wide(units: &[u16]) -> Option<Vec<u16>> {
     const BACKSLASH: u16 = b'\\' as u16;
-    const SLASH: u16 = b'/' as u16;
     const COLON: u16 = b':' as u16;
     const QUESTION: u16 = b'?' as u16;
     const DOT: u16 = b'.' as u16;
 
-    let is_sep = |u: u16| u == BACKSLASH || u == SLASH;
-    let is_ascii_alpha = |u: u16| u8::try_from(u).is_ok_and(|b| b.is_ascii_alphabetic());
-
-    // Preserve already-prefixed verbatim (`\\?\...`) and device-namespace
-    // (`\\.\...`) paths (including forward-slash equivalents `//?/...`,
-    // `//./...`) untouched.
+    // Already verbatim (`\\?\...`) or Win32 device namespace (`\\.\...`).
     if units.len() >= 3
-        && is_sep(units[0])
-        && is_sep(units[1])
+        && units[0] == BACKSLASH
+        && units[1] == BACKSLASH
         && (units[2] == QUESTION || units[2] == DOT)
-        && (units.len() == 3 || is_sep(units[3]))
+        && (units.len() == 3 || units[3] == BACKSLASH)
     {
-        return units.to_vec();
+        return None;
     }
 
-    let push_normalized_seps = |out: &mut Vec<u16>, slice: &[u16]| {
-        let mut prev_was_sep = false;
-        for &unit in slice {
-            if is_sep(unit) {
-                if !prev_was_sep {
-                    out.push(BACKSLASH);
-                    prev_was_sep = true;
-                }
-            } else {
-                out.push(unit);
-                prev_was_sep = false;
-            }
-        }
-    };
-
-    // UNC path: `\\server\share\...` (or `//server/share/...`) ->
-    // `\\?\UNC\server\share\...`.
-    if units.len() >= 3 && is_sep(units[0]) && is_sep(units[1]) && !is_sep(units[2]) {
+    // UNC path: `\\server\share\...` -> `\\?\UNC\server\share\...`.
+    if units.len() >= 3 && units[0] == BACKSLASH && units[1] == BACKSLASH && units[2] != BACKSLASH {
         let mut out = Vec::with_capacity(units.len() + 6);
         out.extend_from_slice(&[
             BACKSLASH,
@@ -427,49 +415,147 @@ fn to_windows_extended_length_wide(units: &[u16]) -> Vec<u16> {
             b'C' as u16,
             BACKSLASH,
         ]);
-        push_normalized_seps(&mut out, &units[2..]);
-        return out;
+        out.extend_from_slice(&units[2..]);
+        return Some(out);
     }
 
-    // Drive-letter absolute path: `C:\...` (or `C:/...`) -> `\\?\C:\...`.
-    if units.len() >= 3 && is_ascii_alpha(units[0]) && units[1] == COLON && is_sep(units[2]) {
+    // Drive-letter absolute path: `C:\...` -> `\\?\C:\...`.
+    if units.len() >= 3
+        && u8::try_from(units[0]).is_ok_and(|b| b.is_ascii_alphabetic())
+        && units[1] == COLON
+        && units[2] == BACKSLASH
+    {
         let mut out = Vec::with_capacity(units.len() + 4);
         out.extend_from_slice(&[BACKSLASH, BACKSLASH, QUESTION, BACKSLASH]);
-        push_normalized_seps(&mut out, units);
-        return out;
+        out.extend_from_slice(units);
+        return Some(out);
     }
 
-    units.to_vec()
+    None
+}
+
+#[cfg(windows)]
+fn ensure_windows_extended_prefix(abs: PathBuf) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+
+    let wide: Vec<u16> = abs.as_os_str().encode_wide().collect();
+    match windows_extended_prefix_wide(&wide) {
+        Some(extended) => PathBuf::from(OsString::from_wide(&extended)),
+        None => abs,
+    }
 }
 
 #[cfg(test)]
-fn to_windows_extended_length_path_str(path: &str) -> String {
+fn ensure_windows_extended_prefix_str(path: &str) -> String {
     let wide: Vec<u16> = path.encode_utf16().collect();
-    let extended = to_windows_extended_length_wide(&wide);
-    String::from_utf16(&extended).expect("valid UTF-16")
+    match windows_extended_prefix_wide(&wide) {
+        Some(extended) => String::from_utf16(&extended).expect("valid UTF-16"),
+        None => path.to_owned(),
+    }
+}
+
+#[cfg(windows)]
+fn os_str_eq_ignore_ascii_case(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    let fold = |u: u16| u8::try_from(u).map_or(u, |byte| u16::from(byte.to_ascii_lowercase()));
+    a.encode_wide().map(fold).eq(b.encode_wide().map(fold))
+}
+
+#[cfg(windows)]
+fn windows_path_is_symlink_or_alias(alias_path: &Path, canonical_path: &Path) -> bool {
+    let self_is_symlink = match std::fs::symlink_metadata(alias_path) {
+        Ok(meta) => meta.file_type().is_symlink(),
+        Err(_) => return true,
+    };
+    if self_is_symlink {
+        return true;
+    }
+    if os_str_eq_ignore_ascii_case(alias_path.as_os_str(), canonical_path.as_os_str()) {
+        return false;
+    }
+    // `alias_path` and `canonical_path` differ beyond ASCII case (e.g. an 8.3
+    // short path component such as `RUNNER~1`, a directory symlink/junction, or
+    // an 8.3 short leaf filename). Treat a differing leaf filename or any
+    // symlink ancestor as an alias while preserving fast pinning for benign 8.3
+    // short directory prefixes whose sidecars resolve to the same NTFS entry.
+    match (alias_path.file_name(), canonical_path.file_name()) {
+        (Some(alias_name), Some(canon_name))
+            if os_str_eq_ignore_ascii_case(alias_name, canon_name) => {}
+        _ => return true,
+    }
+    for ancestor in alias_path.ancestors().skip(1) {
+        if ancestor.parent().is_none() {
+            break;
+        }
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) if meta.file_type().is_symlink() => return true,
+            Ok(_) => {}
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn windows_has_sidecar(db_path: &Path) -> bool {
+    std::fs::metadata(sidecar_path_for(db_path, "-wal")).is_ok()
+        || std::fs::metadata(sidecar_path_for(db_path, "-journal")).is_ok()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedVfsPath {
+    path: PathBuf,
+    pin_allowed: bool,
 }
 
 /// Resolve `path` using the platform SQLite VFS path semantics so sidecar
-/// stamping (`.db`, `-wal`, `-journal`) and `Connection::open_with_flags`
-/// target the exact same path that SQLite derives sidecars from.
-fn resolve_vfs_db_path(path: &Path) -> std::io::Result<PathBuf> {
+/// stamping (`.db`, `-wal`, `-journal`) and `open_read_only` target the exact
+/// path that SQLite derives sidecars from.
+fn resolve_vfs_db_path(path: &Path) -> std::io::Result<ResolvedVfsPath> {
     #[cfg(unix)]
     {
-        std::fs::canonicalize(path)
+        Ok(ResolvedVfsPath {
+            path: std::fs::canonicalize(path)?,
+            pin_allowed: true,
+        })
     }
     #[cfg(windows)]
     {
-        use std::ffi::OsString;
-        use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
-
-        let abs = std::path::absolute(path)?;
-        let wide: Vec<u16> = abs.as_os_str().encode_wide().collect();
-        let extended = to_windows_extended_length_wide(&wide);
-        Ok(PathBuf::from(OsString::from_wide(&extended)))
+        let alias_path = ensure_windows_extended_prefix(std::path::absolute(path)?);
+        let canonical_path = match std::fs::canonicalize(&alias_path) {
+            Ok(canonical) => canonical,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Err(err),
+            Err(_) => {
+                return Ok(ResolvedVfsPath {
+                    path: alias_path,
+                    pin_allowed: false,
+                });
+            }
+        };
+        if !windows_path_is_symlink_or_alias(&alias_path, &canonical_path) {
+            return Ok(ResolvedVfsPath {
+                path: alias_path,
+                pin_allowed: true,
+            });
+        }
+        let chosen = if windows_has_sidecar(&canonical_path) && !windows_has_sidecar(&alias_path) {
+            canonical_path
+        } else {
+            alias_path
+        };
+        Ok(ResolvedVfsPath {
+            path: chosen,
+            pin_allowed: false,
+        })
     }
     #[cfg(not(any(unix, windows)))]
     {
-        std::path::absolute(path)
+        Ok(ResolvedVfsPath {
+            path: std::path::absolute(path)?,
+            pin_allowed: true,
+        })
     }
 }
 
@@ -511,7 +597,7 @@ fn verify_open_connection_matches(
     // 2. While `conn` is open, confirm `configured_path` still resolves to
     //    `open_path` and `open_path` still points to `expected_identity`. This
     //    catches swaps that have not yet been restored before `drop(conn)`.
-    if resolve_vfs_db_path(configured_path).ok().as_deref() != Some(open_path) {
+    if !resolve_vfs_db_path(configured_path).is_ok_and(|resolved| resolved.path == open_path) {
         return false;
     }
     if FileIdentity::from_path(open_path) != Some(expected_identity) {
@@ -538,7 +624,7 @@ fn verify_open_connection_matches(
     }
 
     // 4. Re-check resolution and identity after `SQLITE_FCNTL_HAS_MOVED`.
-    resolve_vfs_db_path(configured_path).ok().as_deref() == Some(open_path)
+    resolve_vfs_db_path(configured_path).is_ok_and(|resolved| resolved.path == open_path)
         && FileIdentity::from_path(open_path) == Some(expected_identity)
 }
 
@@ -570,7 +656,8 @@ fn verify_open_connection_matches(
     if opened_identity != Some(expected_identity) {
         return false;
     }
-    resolve_vfs_db_path(configured_path).ok().as_deref() == Some(open_path)
+    resolve_vfs_db_path(configured_path)
+        .is_ok_and(|resolved| resolved.pin_allowed && resolved.path == open_path)
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -715,8 +802,8 @@ impl SqliteReadCache {
             }
             Err(_) => None,
         };
-        let stamp_before = match resolved_before.as_deref() {
-            Some(resolved) => match capture_path_stamp(resolved) {
+        let stamp_before = match resolved_before.as_ref() {
+            Some(resolved) => match capture_path_stamp(&resolved.path) {
                 Ok(stamp) => stamp,
                 Err(err) => {
                     self.invalidate();
@@ -729,11 +816,12 @@ impl SqliteReadCache {
         if let (true, Some(target), Some(resolved), Some(curr)) = (
             has_cached_value,
             self.target.as_ref(),
-            resolved_before.as_deref(),
+            resolved_before.as_ref(),
             stamp_before.as_ref(),
         ) {
             if let Some(pinned) = target.pinned.as_ref() {
-                if target.vfs_path == resolved
+                if resolved.pin_allowed
+                    && target.vfs_path == resolved.path
                     && &pinned.stamp == curr
                     && pinned.is_quiet_at(before_open_sys)
                 {
@@ -743,10 +831,12 @@ impl SqliteReadCache {
         }
 
         let prev_pinned_wal = self.target.as_ref().and_then(|target| {
-            (resolved_before.as_deref() == Some(target.vfs_path.as_path()))
+            (resolved_before.as_ref().map(|r| r.path.as_path()) == Some(target.vfs_path.as_path()))
                 .then_some(target.pinned.as_ref()?.stamp.wal)?
         });
-        let open_path = resolved_before.as_deref().unwrap_or(&self.path);
+        let open_path = resolved_before
+            .as_ref()
+            .map_or(self.path.as_path(), |r| r.path.as_path());
         let live_identity = stamp_before
             .as_ref()
             .map(|s| s.db.identity)
@@ -755,11 +845,11 @@ impl SqliteReadCache {
         // or file identity is missing or differs.
         let file_replaced = match (
             self.target.as_ref(),
-            resolved_before.as_deref(),
+            resolved_before.as_ref(),
             live_identity,
         ) {
-            (Some(prev), Some(curr_path), Some(curr_id)) => {
-                prev.vfs_path != curr_path || prev.db_identity != curr_id
+            (Some(prev), Some(curr), Some(curr_id)) => {
+                prev.vfs_path != curr.path || prev.db_identity != curr_id
             }
             _ => true,
         };
@@ -785,14 +875,17 @@ impl SqliteReadCache {
         // Verify the actual opened SQLite handle while `conn` is STILL OPEN so
         // an `A -> B -> A` swap around `open_read_only` (including ancestor
         // component swaps that leave `A`'s file metadata untouched) can never
-        // pin `B`'s data under `A`'s stamp.
-        let opened_matches_before = match (resolved_before.as_deref(), stamp_before.as_ref()) {
-            (Some(expected_open_path), Some(before)) => verify_open_connection_matches(
-                &conn,
-                &self.path,
-                expected_open_path,
-                before.db.identity,
-            ),
+        // pin `B`'s data under `A`'s stamp. Skip verification and pinning when
+        // the resolved path disallows pinning (e.g. Windows symlink alias).
+        let opened_matches_before = match (resolved_before.as_ref(), stamp_before.as_ref()) {
+            (Some(resolved), Some(before)) if resolved.pin_allowed => {
+                verify_open_connection_matches(
+                    &conn,
+                    &self.path,
+                    &resolved.path,
+                    before.db.identity,
+                )
+            }
             _ => false,
         };
 
@@ -804,10 +897,14 @@ impl SqliteReadCache {
         // Re-verify that `self.path` still resolves to `resolved_before` and
         // that the target's stamp remained consistent across the read;
         // otherwise leave the read unpinned.
-        let resolved_after = resolve_vfs_db_path(&self.path).ok();
-        let stamp_after = match (resolved_before.as_deref(), resolved_after.as_deref()) {
-            (Some(before_path), Some(after_path)) if before_path == after_path => {
-                capture_path_stamp(before_path).ok().flatten()
+        let resolved_after = if opened_matches_before {
+            resolve_vfs_db_path(&self.path).ok()
+        } else {
+            None
+        };
+        let stamp_after = match (resolved_before.as_ref(), resolved_after.as_ref()) {
+            (Some(before), Some(after)) if after.pin_allowed && before.path == after.path => {
+                capture_path_stamp(&before.path).ok().flatten()
             }
             _ => None,
         };
@@ -820,8 +917,8 @@ impl SqliteReadCache {
             stamp_before,
             stamp_after,
         ) {
-            (true, Some(vfs_path), Some(before), Some(after))
-                if before.consistent_across_read(&after) =>
+            (true, Some(resolved), Some(before), Some(after))
+                if resolved.pin_allowed && before.consistent_across_read(&after) =>
             {
                 // Compare `before` (captured prior to our own `open_read_only`,
                 // which may invoke `fchown` on `-wal` and advance `after.wal.ctime`
@@ -832,7 +929,7 @@ impl SqliteReadCache {
                 let (stable_since_sys, stable_since_mono) = match self
                     .target
                     .as_ref()
-                    .filter(|prev| prev.vfs_path == vfs_path)
+                    .filter(|prev| prev.vfs_path == resolved.path)
                     .and_then(|prev| prev.pinned.as_ref())
                 {
                     Some(prev_pinned)
@@ -854,7 +951,7 @@ impl SqliteReadCache {
                             stable_since_mono,
                         });
                 self.target = Some(VerifiedTarget {
-                    vfs_path,
+                    vfs_path: resolved.path,
                     db_identity: after.db.identity,
                     pinned,
                 });
@@ -1326,26 +1423,17 @@ mod tests {
     #[test]
     fn windows_extended_length_path_formatter_handles_all_path_shapes() {
         assert_eq!(
-            to_windows_extended_length_path_str(r"C:\Users\alice\db.sqlite"),
+            ensure_windows_extended_prefix_str(r"C:\Users\alice\db.sqlite"),
             r"\\?\C:\Users\alice\db.sqlite"
         );
         assert_eq!(
-            to_windows_extended_length_path_str(r"c:\lower\case.db"),
+            ensure_windows_extended_prefix_str(r"c:\lower\case.db"),
             r"\\?\c:\lower\case.db"
         );
-        assert_eq!(to_windows_extended_length_path_str(r"C:\"), r"\\?\C:\");
-        assert_eq!(to_windows_extended_length_path_str("C:/"), r"\\?\C:\");
+        assert_eq!(ensure_windows_extended_prefix_str(r"C:\"), r"\\?\C:\");
         assert_eq!(
-            to_windows_extended_length_path_str("C:/a/b/db.sqlite"),
-            r"\\?\C:\a\b\db.sqlite"
-        );
-        assert_eq!(
-            to_windows_extended_length_path_str(r"C:\dir\sub\"),
+            ensure_windows_extended_prefix_str(r"C:\dir\sub\"),
             r"\\?\C:\dir\sub\"
-        );
-        assert_eq!(
-            to_windows_extended_length_path_str("C:/a//b///db.sqlite"),
-            r"\\?\C:\a\b\db.sqlite"
         );
 
         let long_path = format!(
@@ -1357,97 +1445,96 @@ mod tests {
         );
         assert!(long_path.len() > 300);
         assert_eq!(
-            to_windows_extended_length_path_str(&long_path),
+            ensure_windows_extended_prefix_str(&long_path),
             format!(r"\\?\{long_path}")
         );
 
         assert_eq!(
-            to_windows_extended_length_path_str(r"\\server\share\dir\db.sqlite"),
+            ensure_windows_extended_prefix_str(r"\\server\share\dir\db.sqlite"),
             r"\\?\UNC\server\share\dir\db.sqlite"
         );
         assert_eq!(
-            to_windows_extended_length_path_str("//server/share/dir/db.sqlite"),
-            r"\\?\UNC\server\share\dir\db.sqlite"
-        );
-        assert_eq!(
-            to_windows_extended_length_path_str(r"\\server\share\"),
+            ensure_windows_extended_prefix_str(r"\\server\share\"),
             r"\\?\UNC\server\share\"
         );
 
         // Already-prefixed verbatim and device-namespace paths stay untouched.
         assert_eq!(
-            to_windows_extended_length_path_str(r"\\?\C:\already\verbatim.db"),
+            ensure_windows_extended_prefix_str(r"\\?\C:\already\verbatim.db"),
             r"\\?\C:\already\verbatim.db"
         );
         assert_eq!(
-            to_windows_extended_length_path_str(r"\\?\UNC\server\share\db.sqlite"),
+            ensure_windows_extended_prefix_str(r"\\?\UNC\server\share\db.sqlite"),
             r"\\?\UNC\server\share\db.sqlite"
         );
         assert_eq!(
-            to_windows_extended_length_path_str(r"\\.\device\path"),
+            ensure_windows_extended_prefix_str(r"\\.\device\path"),
             r"\\.\device\path"
         );
         assert_eq!(
-            to_windows_extended_length_path_str(r"\\.\pipe\herdr-test"),
+            ensure_windows_extended_prefix_str(r"\\.\pipe\herdr-test"),
             r"\\.\pipe\herdr-test"
         );
-        assert_eq!(
-            to_windows_extended_length_path_str("//./device/path"),
-            "//./device/path"
-        );
 
-        // Non-absolute paths are returned unchanged rather than corrupted.
+        // Unrecognized non-absolute paths are returned unchanged.
         assert_eq!(
-            to_windows_extended_length_path_str(r"relative\db.sqlite"),
+            ensure_windows_extended_prefix_str(r"relative\db.sqlite"),
             r"relative\db.sqlite"
-        );
-        assert_eq!(
-            to_windows_extended_length_path_str(r"C:relative\db.sqlite"),
-            r"C:relative\db.sqlite"
-        );
-        assert_eq!(
-            to_windows_extended_length_path_str(r"\root-relative\db.sqlite"),
-            r"\root-relative\db.sqlite"
         );
     }
 
     #[cfg(windows)]
     #[test]
     fn windows_sqlite_cache_reads_unprefixed_long_path_beyond_max_path() {
+        use std::os::windows::ffi::OsStrExt as _;
+
         let dir = temp_dir("win-long-path");
         let mut deep_dir = dir.clone();
         for i in 0..10 {
             deep_dir.push(format!("seg_{i:02}_0123456789abcdef0123456789"));
-            if deep_dir.join("test.db").as_os_str().len() > 300 {
+            if deep_dir.join("test.db").as_os_str().encode_wide().count() > 300 {
                 break;
             }
         }
         let long_db = deep_dir.join("test.db");
-        let long_db_str = long_db.to_string_lossy().into_owned();
+        let long_db_utf16_len = long_db.as_os_str().encode_wide().count();
         assert!(
-            long_db_str.len() > 260,
-            "expected test DB path longer than MAX_PATH (260), got {} chars: {long_db_str}",
-            long_db_str.len()
+            long_db_utf16_len > 260,
+            "expected test DB path longer than MAX_PATH (260 UTF-16 code units), got {long_db_utf16_len}: {}",
+            long_db.display()
         );
         assert!(
-            !long_db_str.starts_with(r"\\?\"),
-            "test input must be unprefixed so SqliteReadCache proves it adds extended-length prefix: {long_db_str}"
+            !long_db.to_string_lossy().starts_with(r"\\?\"),
+            "test input must be unprefixed so SqliteReadCache proves it adds extended-length prefix: {}",
+            long_db.display()
         );
 
         // Use the extended-length verbatim path for setup, live writer, and
         // cleanup so this test works even on Windows hosts without
         // LongPathsEnabled.
-        let verbatim_dir = resolve_vfs_db_path(&dir).unwrap();
-        let verbatim_deep_dir = resolve_vfs_db_path(&deep_dir).unwrap();
-        let verbatim_db = resolve_vfs_db_path(&long_db).unwrap();
+        let verbatim_dir = ensure_windows_extended_prefix(std::path::absolute(&dir).unwrap());
+        let verbatim_deep_dir =
+            ensure_windows_extended_prefix(std::path::absolute(&deep_dir).unwrap());
+        let verbatim_db = ensure_windows_extended_prefix(std::path::absolute(&long_db).unwrap());
         assert!(
             verbatim_db.to_string_lossy().starts_with(r"\\?\"),
-            "resolve_vfs_db_path must emit an extended-length verbatim path: {}",
+            "ensure_windows_extended_prefix must emit an extended-length verbatim path: {}",
             verbatim_db.display()
         );
 
         std::fs::create_dir_all(&verbatim_deep_dir).unwrap();
         init_kv_db(&verbatim_db, "WAL", "v1");
+
+        let resolved_long = resolve_vfs_db_path(&long_db).unwrap();
+        assert!(
+            resolved_long.pin_allowed,
+            "non-symlink long path must allow pinning"
+        );
+        assert!(
+            resolved_long.path.to_string_lossy().starts_with(r"\\?\"),
+            "resolve_vfs_db_path must emit an extended-length verbatim path: {}",
+            resolved_long.path.display()
+        );
 
         // Keep a live WAL writer open so commits land in `-wal`.
         let writer = Connection::open(&verbatim_db).unwrap();
@@ -1538,21 +1625,6 @@ mod tests {
             Err(err) => panic!("create symlink {}: {err}", alias_db.display()),
         }
 
-        // Verify resolve_vfs_db_path preserves the symlink alias (matching
-        // Windows SQLite `winFullPathname` / `GetFullPathNameW`) while adding
-        // the `\\?\` extended-length prefix, unlike `std::fs::canonicalize`.
-        let resolved_alias = resolve_vfs_db_path(&alias_db).unwrap();
-        let canonical_target = std::fs::canonicalize(&alias_db).unwrap();
-        assert_ne!(
-            resolved_alias, canonical_target,
-            "Windows VFS path resolution must preserve symlink alias instead of canonicalizing to target"
-        );
-        assert!(
-            resolved_alias.to_string_lossy().ends_with(r"\alias.db"),
-            "resolved alias path must keep alias filename: {}",
-            resolved_alias.display()
-        );
-
         // Open a live WAL writer through `alias.db`: Windows SQLite's
         // `winFullPathname` derives `alias.db-wal` (not `target.db-wal`).
         let writer = Connection::open(&alias_db).unwrap();
@@ -1562,6 +1634,27 @@ mod tests {
         assert!(
             sidecar_path_for(&alias_db, "-wal").exists(),
             "Windows WAL writer opened through alias.db must create alias.db-wal"
+        );
+
+        // Verify resolve_vfs_db_path selects the alias spelling when alias-wal
+        // exists and disallows pinning on Windows symlinks.
+        let resolved_alias = resolve_vfs_db_path(&alias_db).unwrap();
+        let canonical_target = std::fs::canonicalize(&alias_db).unwrap();
+        assert!(
+            !resolved_alias.pin_allowed,
+            "Windows symlink alias must never allow stamp pinning"
+        );
+        assert_ne!(
+            resolved_alias.path, canonical_target,
+            "Windows VFS path resolution must keep symlink alias when alias.db-wal is active"
+        );
+        assert!(
+            resolved_alias
+                .path
+                .to_string_lossy()
+                .ends_with(r"\alias.db"),
+            "resolved alias path must keep alias filename: {}",
+            resolved_alias.path.display()
         );
 
         std::thread::sleep(Duration::from_millis(120));
@@ -1580,22 +1673,23 @@ mod tests {
             .unwrap();
         assert!(matches!(first, CacheCheck::Reloaded(ref v) if v == "v1b"));
         assert!(
-            cache.has_pinned_stamp(),
-            "symlink alias read must verify handle and pin stamp"
+            !cache.has_pinned_stamp(),
+            "Windows symlink alias read must remain unpinned"
         );
 
+        // Even after the quiet window elapses, symlinked Windows reads stay
+        // unpinned so sidecar spelling switches cannot serve stale data.
         std::thread::sleep(Duration::from_millis(120));
-        let unchanged = cache
+        let second = cache
             .read_if_changed(
                 true,
-                |_c, _| -> Result<String, String> {
-                    panic!("expected quiet Unchanged hit on Windows symlink alias cache")
-                },
+                |c, _| read_kv(c),
                 |e| e.to_string(),
                 |e| e.to_string(),
             )
             .unwrap();
-        assert!(matches!(unchanged, CacheCheck::Unchanged));
+        assert!(matches!(second, CacheCheck::Reloaded(ref v) if v == "v1b"));
+        assert!(!cache.has_pinned_stamp());
 
         // Commit through the live alias writer (updates alias.db-wal while
         // target.db itself stays unchanged).
@@ -1614,6 +1708,116 @@ mod tests {
             matches!(after_commit, CacheCheck::Reloaded(ref v) if v == "v2"),
             "Windows symlink alias cache must observe live WAL commit through alias.db-wal"
         );
+        assert!(!cache.has_pinned_stamp());
+
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sqlite_cache_symlink_target_writer_sees_live_wal_commit() {
+        const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+
+        let dir = temp_dir("win-symlink-target-wal");
+        let real_dir = dir.join("real");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let target_db = real_dir.join("target.db");
+        init_kv_db(&target_db, "WAL", "v1");
+
+        let alias_db = dir.join("alias.db");
+        match std::os::windows::fs::symlink_file(&target_db, &alias_db) {
+            Ok(()) => {}
+            Err(err) if err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {
+                eprintln!(
+                    "skipping Windows symlink target-writer test: Windows denied SeCreateSymbolicLinkPrivilege"
+                );
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            Err(err) => panic!("create symlink {}: {err}", alias_db.display()),
+        }
+
+        // First poll before any WAL writer opens `target.db` must succeed and
+        // stay unpinned so a subsequent writer on `target.db` is never masked.
+        let mut cache = SqliteReadCache::new(alias_db.clone(), Duration::from_millis(100));
+        let initial = cache
+            .read_if_changed(
+                false,
+                |c, replaced| {
+                    assert!(replaced);
+                    read_kv(c)
+                },
+                |e| e.to_string(),
+                |e| e.to_string(),
+            )
+            .unwrap();
+        assert!(matches!(initial, CacheCheck::Reloaded(ref v) if v == "v1"));
+        assert!(
+            !cache.has_pinned_stamp(),
+            "Windows symlink read must stay unpinned"
+        );
+
+        // Open a live WAL writer directly on the physical `real/target.db`
+        // (creating `target.db-wal` while `alias.db-wal` does not exist).
+        let writer = Connection::open(&target_db).unwrap();
+        writer
+            .execute("UPDATE kv SET v = 'v1b' WHERE k = 'x'", [])
+            .unwrap();
+        assert!(
+            sidecar_path_for(&target_db, "-wal").exists(),
+            "Windows WAL writer opened on target.db must create target.db-wal"
+        );
+        assert!(
+            !sidecar_path_for(&alias_db, "-wal").exists(),
+            "alias.db-wal must not exist when writer opened target.db directly"
+        );
+
+        let resolved = resolve_vfs_db_path(&alias_db).unwrap();
+        let canonical_target = std::fs::canonicalize(&target_db).unwrap();
+        assert!(
+            !resolved.pin_allowed,
+            "Windows symlink target-writer resolution must remain unpinned"
+        );
+        assert_eq!(
+            resolved.path, canonical_target,
+            "resolve_vfs_db_path must switch to canonical target when only target.db-wal exists"
+        );
+
+        std::thread::sleep(Duration::from_millis(120));
+
+        let after_open = cache
+            .read_if_changed(
+                true,
+                |c, _| read_kv(c),
+                |e| e.to_string(),
+                |e| e.to_string(),
+            )
+            .unwrap();
+        assert!(
+            matches!(after_open, CacheCheck::Reloaded(ref v) if v == "v1b"),
+            "symlink cache must observe live WAL commit written via real/target.db"
+        );
+        assert!(!cache.has_pinned_stamp());
+
+        // Commit another WAL update directly on `real/target.db` and confirm
+        // the next poll on `alias.db` sees it immediately.
+        writer
+            .execute("UPDATE kv SET v = 'v2' WHERE k = 'x'", [])
+            .unwrap();
+        let after_commit = cache
+            .read_if_changed(
+                true,
+                |c, _| read_kv(c),
+                |e| e.to_string(),
+                |e| e.to_string(),
+            )
+            .unwrap();
+        assert!(
+            matches!(after_commit, CacheCheck::Reloaded(ref v) if v == "v2"),
+            "symlink cache must observe subsequent live WAL commit on real/target.db"
+        );
+        assert!(!cache.has_pinned_stamp());
 
         drop(writer);
         let _ = std::fs::remove_dir_all(&dir);
