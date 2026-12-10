@@ -265,6 +265,13 @@ fn config_base() -> PathBuf {
     crate::config::config_dir()
 }
 
+/// Directory containing the active `gram.json` store. Exposed so callers
+/// capturing the store directory for background updates cannot drift from
+/// [`append`].
+pub(crate) fn store_dir() -> PathBuf {
+    config_base()
+}
+
 fn registry_path_in(dir: &Path) -> PathBuf {
     dir.join("gram.json")
 }
@@ -490,6 +497,41 @@ pub(crate) fn update_notification_in(
         (true, true)
     })?;
     Ok(updated)
+}
+
+const STALE_PENDING_NOTIFICATION_DETAIL: &str = "notification interrupted by server restart";
+
+pub(crate) fn reconcile_stale_pending_notifications_in(
+    dir: &Path,
+    now_ms: u64,
+) -> std::io::Result<usize> {
+    let (reconciled, _) = update_in_checked(dir, move |items| {
+        let mut count = 0usize;
+        for item in items.iter_mut() {
+            if let Some(notification) = item.notification.as_mut() {
+                if notification.status == GramNotificationState::Pending {
+                    notification.status = GramNotificationState::Failed;
+                    notification.detail = Some(STALE_PENDING_NOTIFICATION_DETAIL.to_string());
+                    notification.updated_unix_ms = now_ms;
+                    count += 1;
+                }
+            }
+        }
+        (count, count > 0)
+    })?;
+    Ok(reconciled)
+}
+
+/// Flip any persisted `Pending` gram notifications to `Failed` once at daemon
+/// startup or handoff import, since in-flight notification workers live only in
+/// process memory. Rewrites `gram.json` atomically only when at least one
+/// `Pending` item exists.
+pub(crate) fn reconcile_stale_pending_notifications() -> std::io::Result<usize> {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0);
+    reconcile_stale_pending_notifications_in(&config_base(), now_ms)
 }
 
 fn try_load_in(dir: &Path) -> std::io::Result<Vec<GramItem>> {
@@ -873,6 +915,86 @@ mod tests {
 
         let persisted = try_load_in(&dir).unwrap();
         assert_eq!(persisted[0].notification, Some(delivered));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_stale_pending_notifications_flips_only_pending_and_skips_clean_rewrite() {
+        let dir = unique_temp_dir("reconcile-stale-pending");
+
+        // No file yet: returns 0 and does not create `gram.json`.
+        assert_eq!(
+            reconcile_stale_pending_notifications_in(&dir, 500).unwrap(),
+            0
+        );
+        assert!(!registry_path_in(&dir).exists());
+
+        let mut pending = item("gram-pending", 10);
+        pending.notification = Some(GramNotificationStatus {
+            status: GramNotificationState::Pending,
+            target: Some("alpha".into()),
+            via: None,
+            detail: None,
+            updated_unix_ms: 10,
+        });
+        let mut delivered = item("gram-delivered", 20);
+        delivered.notification = Some(GramNotificationStatus {
+            status: GramNotificationState::DeliveredPrompt,
+            target: Some("beta".into()),
+            via: Some("pane_prompt".into()),
+            detail: None,
+            updated_unix_ms: 20,
+        });
+        let plain = item("gram-plain", 30);
+        append_in(&dir, pending).unwrap();
+        append_in(&dir, delivered.clone()).unwrap();
+        append_in(&dir, plain).unwrap();
+
+        assert_eq!(
+            reconcile_stale_pending_notifications_in(&dir, 999).unwrap(),
+            1
+        );
+        let persisted = try_load_in(&dir).unwrap();
+        let reconciled = persisted
+            .iter()
+            .find(|item| item.id == "gram-pending")
+            .unwrap();
+        assert_eq!(
+            reconciled.notification,
+            Some(GramNotificationStatus {
+                status: GramNotificationState::Failed,
+                target: Some("alpha".into()),
+                via: None,
+                detail: Some(STALE_PENDING_NOTIFICATION_DETAIL.to_string()),
+                updated_unix_ms: 999,
+            })
+        );
+        // Settled and non-notified items remain untouched.
+        let kept_delivered = persisted
+            .iter()
+            .find(|item| item.id == "gram-delivered")
+            .unwrap();
+        assert_eq!(kept_delivered.notification, delivered.notification);
+        let kept_plain = persisted
+            .iter()
+            .find(|item| item.id == "gram-plain")
+            .unwrap();
+        assert_eq!(kept_plain.notification, None);
+
+        // Second run finds zero pending items and does not rewrite timestamps.
+        assert_eq!(
+            reconcile_stale_pending_notifications_in(&dir, 1234).unwrap(),
+            0
+        );
+        let persisted_again = try_load_in(&dir).unwrap();
+        assert_eq!(
+            persisted_again[0]
+                .notification
+                .as_ref()
+                .unwrap()
+                .updated_unix_ms,
+            999
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

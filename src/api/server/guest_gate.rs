@@ -1254,6 +1254,7 @@ fn serve_request(
                             reply_to: None,
                             notify: Some(false),
                             from: Some(guest.post_from()),
+                            local_only: false,
                         }),
                     };
                     dispatch_to_app_with_timeout(request, api_tx, None)

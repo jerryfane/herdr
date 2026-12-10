@@ -13,6 +13,8 @@ mod agents;
 pub(crate) use agents::{AGENT_START_SETTLE_DELAY, MAX_AGENT_START_TIMEOUT};
 mod api;
 #[cfg(test)]
+pub(crate) use api::gram_notify::{GramNotifyJob, GramNotifyRunner};
+#[cfg(test)]
 pub(crate) use api::test_support::exiting_test_command;
 #[cfg(unix)]
 pub(crate) use api::{gram_push_notification, registered_device};
@@ -134,13 +136,10 @@ pub struct App {
     /// no-op.
     pub(crate) federation_manager:
         Option<Arc<crate::api::federation_manager::FederationPeerManager>>,
-    /// Sender into this server's API loop + shutdown flag, set on production
-    /// startup so background Gram notification workers can dispatch
-    /// `agent.prompt` off the main loop. `None` in unit tests unless set.
-    pub(crate) api_tx: Option<crate::api::ApiRequestSender>,
-    pub(crate) api_running: Option<Arc<std::sync::atomic::AtomicBool>>,
-    #[cfg(test)]
-    pub(crate) gram_notify_override: Option<Arc<dyn api::gram_notify::GramNotifyRunner>>,
+    /// Notification dispatcher for owner Gram posts. Set to the production
+    /// worker-pool runner by [`Self::set_api_server_channels`], or overridden
+    /// in unit tests. `None` when no API server loop is attached.
+    pub(crate) gram_notify_runner: Option<Arc<dyn api::gram_notify::GramNotifyRunner>>,
     /// Direct fast-path PTY input registry shared with the API server so raw
     /// keystrokes bypass `HeadlessServer::run()`.
     pub(crate) direct_input: Option<Arc<crate::api::input_registry::DirectInputRegistry>>,
@@ -796,10 +795,7 @@ impl App {
             // Shared in on production startup via `set_federation_manager`; the
             // no-federation path and every test keep this `None`.
             federation_manager: None,
-            api_tx: None,
-            api_running: None,
-            #[cfg(test)]
-            gram_notify_override: None,
+            gram_notify_runner: None,
             direct_input: None,
             direct_input_meta_queue,
             byte_zero_attribution_queue,
@@ -941,16 +937,20 @@ impl App {
         api_tx: crate::api::ApiRequestSender,
         running: Arc<std::sync::atomic::AtomicBool>,
     ) {
-        self.api_tx = Some(api_tx);
-        self.api_running = Some(running);
+        self.gram_notify_runner =
+            Some(Arc::new(api::gram_notify::ProductionGramNotifyRunner::new(
+                api_tx,
+                self.federation_manager.clone(),
+                running,
+            )));
     }
 
     #[cfg(test)]
-    pub(crate) fn set_gram_notify_override(
+    pub(crate) fn set_gram_notify_runner(
         &mut self,
         runner: Arc<dyn api::gram_notify::GramNotifyRunner>,
     ) {
-        self.gram_notify_override = Some(runner);
+        self.gram_notify_runner = Some(runner);
     }
 
     pub(crate) fn set_direct_input_registry(

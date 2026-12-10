@@ -934,6 +934,7 @@ mod tests {
                 reply_to: None,
                 notify: None,
                 from: None,
+                local_only: false,
             }),
         };
 

@@ -191,6 +191,13 @@ impl ServerHandle {
     }
 }
 
+/// Maximum time an internal Gram notification waits for local `agent.prompt`
+/// submission confirmation (comfortably above survey dismissal + submit delay +
+/// slow PTY writes so deferred submissions return their real outcome).
+const INTERNAL_AGENT_PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
+const INTERNAL_AGENT_PROMPT_TIMEOUT_MESSAGE: &str =
+    "timed out waiting for prompt confirmation; delivery uncertain";
+
 /// Dispatch an internal owner-origin `agent.prompt` (used by Gram reply/direct
 /// notifications) to either a local pane or a federated peer, returning the raw
 /// JSON response line.
@@ -202,7 +209,19 @@ pub(crate) fn dispatch_internal_agent_prompt(
     text: &str,
 ) -> String {
     let request_id = format!("gram-notify:{}", crate::persist::gram::new_id());
-    if let Some((alias, remote_target)) = target.split_once('/') {
+    let remote = target.split_once('/');
+    let prompt_target = remote.map_or(target, |(_, remote_target)| remote_target);
+    let request = Request {
+        id: request_id.clone(),
+        method: Method::AgentPrompt(crate::api::schema::AgentPromptParams {
+            target: prompt_target.to_string(),
+            text: text.to_string(),
+            wait: None,
+            input_source: Some(crate::api::schema::InputSource::App),
+            guest_prompt: None,
+        }),
+    };
+    if let Some((alias, _)) = remote {
         let peers = federation_manager.map(|manager| manager.registry_snapshot());
         let Some(route) = peers.as_ref().and_then(|map| map.get(alias)).cloned() else {
             return error_response_json(
@@ -212,29 +231,15 @@ pub(crate) fn dispatch_internal_agent_prompt(
             );
         };
         let stamp = route.stamp();
-        let request = Request {
-            id: request_id,
-            method: Method::AgentPrompt(crate::api::schema::AgentPromptParams {
-                target: remote_target.to_string(),
-                text: text.to_string(),
-                wait: None,
-                input_source: Some(crate::api::schema::InputSource::App),
-                guest_prompt: None,
-            }),
-        };
         return proxy_federated_response(&route, &stamp, &request, running);
     }
-    let request = Request {
-        id: request_id,
-        method: Method::AgentPrompt(crate::api::schema::AgentPromptParams {
-            target: target.to_string(),
-            text: text.to_string(),
-            wait: None,
-            input_source: Some(crate::api::schema::InputSource::App),
-            guest_prompt: None,
-        }),
-    };
-    dispatch_to_app_with_timeout(request, api_tx, Some(Duration::from_secs(15)))
+    dispatch_to_app(
+        request,
+        api_tx,
+        Some(INTERNAL_AGENT_PROMPT_TIMEOUT),
+        None,
+        Some(("timeout", INTERNAL_AGENT_PROMPT_TIMEOUT_MESSAGE)),
+    )
 }
 
 pub(crate) fn start_server_with_stop_control(
@@ -3762,6 +3767,35 @@ fn caller_timeout_dispatch_uses_timeout_error() {
     );
     let error: ErrorResponse = serde_json::from_str(&response).unwrap();
     assert_eq!(error.error.code, "timeout");
+}
+
+#[cfg(test)]
+#[test]
+fn internal_agent_prompt_timeout_reports_uncertain_delivery() {
+    assert!(INTERNAL_AGENT_PROMPT_TIMEOUT >= Duration::from_secs(60));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let response = dispatch_to_app(
+        Request {
+            id: "gram-notify:timeout".into(),
+            method: Method::AgentPrompt(crate::api::schema::AgentPromptParams {
+                input_source: Some(crate::api::schema::InputSource::App),
+                guest_prompt: None,
+                target: "ws1:p1".into(),
+                text: "ping".into(),
+                wait: None,
+            }),
+        },
+        &tx,
+        Some(Duration::ZERO),
+        None,
+        Some(("timeout", INTERNAL_AGENT_PROMPT_TIMEOUT_MESSAGE)),
+    );
+    let error: ErrorResponse = serde_json::from_str(&response).unwrap();
+    assert_eq!(error.error.code, "timeout");
+    assert_eq!(
+        error.error.message,
+        "timed out waiting for prompt confirmation; delivery uncertain"
+    );
 }
 
 fn error_response_json(id: String, code: &str, message: String) -> String {

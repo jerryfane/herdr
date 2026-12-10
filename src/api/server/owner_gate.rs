@@ -586,7 +586,7 @@ fn serve_request(
         // reverse socket through the same path as the owner's own clients,
         // which keeps this machine's guest copies in step (a delete drops
         // theirs too).
-        method @ (Method::GramList(_)
+        mut method @ (Method::GramList(_)
         | Method::GramMarkRead(_)
         | Method::GramGetFile(_)
         | Method::GramGetFileChunk(_)
@@ -594,6 +594,12 @@ fn serve_request(
         | Method::GramUploadChunk(_)
         | Method::GramUploadDiscard(_)
         | Method::GramDelete(_)) => {
+            if let Method::GramPost(params) = &mut method {
+                // Confine owner-browser posts/replies to this machine: never
+                // reply to relayed remote grams, dispatch federated prompts,
+                // or invoke `gitmoot message send`.
+                params.local_only = true;
+            }
             let request = Request {
                 id: id.clone(),
                 method,

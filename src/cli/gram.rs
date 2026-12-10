@@ -106,7 +106,27 @@ fn gram_post(args: &[String]) -> std::io::Result<i32> {
         }
     };
 
-    super::print_response(&super::send_request(&Request {
+    let response = gram_post_request(parsed, super::send_request, |request, supported| {
+        super::send_request_if_supported(request, supported)
+    })?;
+    super::print_response(&response)
+}
+
+type CapabilityCheck = fn(&crate::api::schema::ServerCapabilities) -> bool;
+
+/// Send `gram.post`. When `--reply-to` or `--no-notify` is used, require the
+/// server's `gram_reply` capability so an older daemon does not silently ignore
+/// those fields and post to the shared queue.
+fn gram_post_request(
+    parsed: PostArgs,
+    send: impl FnOnce(&Request) -> std::io::Result<serde_json::Value>,
+    send_if_supported: impl FnOnce(
+        &Request,
+        CapabilityCheck,
+    ) -> std::io::Result<Option<serde_json::Value>>,
+) -> std::io::Result<serde_json::Value> {
+    let needs_gram_reply = parsed.reply_to.is_some() || parsed.notify.is_some();
+    let request = Request {
         id: "cli:gram:post".into(),
         method: Method::GramPost(GramPostParams {
             text: parsed.text,
@@ -115,8 +135,26 @@ fn gram_post(args: &[String]) -> std::io::Result<i32> {
             reply_to: parsed.reply_to,
             notify: parsed.notify,
             from: None,
+            local_only: false,
         }),
-    })?)
+    };
+    if !needs_gram_reply {
+        return send(&request);
+    }
+    if let Some(response) = send_if_supported(&request, |capabilities| capabilities.gram_reply)? {
+        return Ok(response);
+    }
+    serde_json::to_value(crate::api::schema::ErrorResponse {
+        id: request.id,
+        error: crate::api::schema::ErrorBody {
+            code: "gram_reply_unsupported".into(),
+            message: format!(
+                "the server at {} does not support --reply-to/--no-notify; update it",
+                super::target::socket_label()
+            ),
+        },
+    })
+    .map_err(std::io::Error::other)
 }
 
 /// Read a file and upload it in chunks over the local socket, returning the
@@ -701,7 +739,7 @@ fn parse_get_file_args(args: &[String]) -> Result<(String, String, bool), String
     Ok((id, out, reveal))
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct PostArgs {
     text: String,
     to: Option<String>,
@@ -1217,6 +1255,62 @@ mod tests {
             }
         );
         assert!(parse_post_args(&args(&["hi", "--reply-to"])).is_err());
+    }
+
+    #[test]
+    fn gram_post_checks_gram_reply_capability_when_reply_or_notify_set() {
+        // Plain post without --reply-to or --no-notify uses `send` directly.
+        let mut used_plain = false;
+        let resp = gram_post_request(
+            parse_post_args(&args(&["shared work"])).unwrap(),
+            |_req| {
+                used_plain = true;
+                Ok(serde_json::json!({"id": "cli:gram:post", "result": {"type": "gram_sent"}}))
+            },
+            |_req, _check| panic!("plain post must not require gram_reply capability"),
+        )
+        .unwrap();
+        assert!(used_plain);
+        assert_eq!(resp["result"]["type"], "gram_sent");
+
+        // `--reply-to` and `--no-notify` both gate on `capabilities.gram_reply`
+        // and refuse against an older daemon instead of posting to the shared queue.
+        let mut caps_old = crate::api::default_capabilities().unwrap();
+        caps_old.gram_reply = false;
+        let caps_new = crate::api::default_capabilities().unwrap();
+        for cli_args in [
+            vec!["ack", "--reply-to", "gram-1"],
+            vec!["quiet", "--to", "alpha", "--no-notify"],
+        ] {
+            let parsed = parse_post_args(&args(&cli_args)).unwrap();
+            let unsupported = gram_post_request(
+                parsed.clone(),
+                |_req| panic!("must check capability first"),
+                |_req, check| {
+                    assert!(!check(&caps_old));
+                    assert!(check(&caps_new));
+                    Ok(None)
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                unsupported["error"]["code"], "gram_reply_unsupported",
+                "{unsupported}"
+            );
+
+            let supported = gram_post_request(
+                parsed,
+                |_req| panic!("must check capability first"),
+                |_req, check| {
+                    assert!(check(&caps_new));
+                    Ok(Some(
+                        serde_json::json!({"id": "cli:gram:post", "result": {"type": "gram_sent"}}),
+                    ))
+                },
+            )
+            .unwrap();
+            assert_eq!(supported["result"]["type"], "gram_sent");
+        }
     }
 
     #[test]

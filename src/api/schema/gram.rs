@@ -119,13 +119,20 @@ pub struct GramPostParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
     /// Whether to notify the target agent. Defaults to `true` for owner posts
-    /// with `reply_to` or `to`; ignored for guests and shared-queue posts.
+    /// with `reply_to` or direct `to` (pass `false` to opt out); ignored for
+    /// guests and shared-queue posts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify: Option<bool>,
     /// Internal only: the guest gate's sender label. Never read from the wire.
     #[serde(skip)]
     #[schemars(skip)]
     pub from: Option<String>,
+    /// Internal only: set by the owner-browser gate (`owner_gate`) to confine
+    /// `gram.post` to this machine (no relayed/remote replies, no federated
+    /// prompts, and no `gitmoot` dispatch). Never read from the wire.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub local_only: bool,
 }
 
 /// `gram.list` — read messages. The audience is chosen by `caller_pane_id`:

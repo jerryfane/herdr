@@ -41,21 +41,11 @@ const GITMOOT_MAX_OUTPUT_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_CONCURRENT_GRAM_NOTIFICATIONS: usize = 4;
 const MAX_QUEUED_GRAM_NOTIFICATIONS: usize = 64;
 
-/// One persisted owner Gram post waiting for asynchronous agent notification.
+/// Resolved delivery target embedded inside [`GramNotifyJob`].
 #[derive(Debug, Clone)]
-pub(crate) struct GramNotifyJob {
-    /// Directory containing `gram.json` (captured at post time so background
-    /// updates always land in the exact store that accepted the message).
-    pub store_dir: PathBuf,
-    pub message_id: String,
-    pub reply_to: Option<String>,
-    pub text: String,
-    pub file_name: Option<String>,
+pub(crate) struct PendingNotifyTarget {
     /// Display target name reported in `notification.target`.
     pub display_target: String,
-    /// Security boundary: ONLY true for authenticated owner posts
-    /// (`params.from.is_none()`). Guests must never trigger `gitmoot --role owner`.
-    pub allow_gitmoot: bool,
     /// Whether the target lives on a federated remote peer (`<alias>/...`).
     pub is_remote: bool,
     /// Local agent name for Gitmoot org-chart matching.
@@ -68,6 +58,23 @@ pub(crate) struct GramNotifyJob {
     /// Terminal state recorded if Gitmoot does not match and `prompt_target` is `None`.
     pub missing_pane_state: StoredNotificationState,
     pub missing_pane_detail: String,
+}
+
+/// One persisted owner Gram post waiting for asynchronous agent notification.
+#[derive(Debug, Clone)]
+pub(crate) struct GramNotifyJob {
+    /// Directory containing `gram.json` (captured at post time so background
+    /// updates always land in the exact store that accepted the message).
+    pub store_dir: PathBuf,
+    pub message_id: String,
+    pub reply_to: Option<String>,
+    pub text: String,
+    pub file_name: Option<String>,
+    /// Security boundary: ONLY true for authenticated local-socket owner posts
+    /// (`params.from.is_none() && !params.local_only`). Guests and owner
+    /// browsers must never trigger `gitmoot --role owner`.
+    pub allow_gitmoot: bool,
+    pub target: PendingNotifyTarget,
 }
 
 /// Entry from `gitmoot org chart --json`.
@@ -93,11 +100,42 @@ pub(crate) trait AgentPromptClient: Send + Sync {
     fn prompt(&self, target: &str, text: &str) -> String;
 }
 
-/// Injection hook used by unit tests to intercept notification delivery without
-/// spawning real `gitmoot` processes.
-#[cfg(test)]
+/// Dispatcher for background Gram notifications. Production startup wires
+/// [`ProductionGramNotifyRunner`]; tests may inject a recording runner.
 pub(crate) trait GramNotifyRunner: Send + Sync {
     fn submit(&self, job: GramNotifyJob);
+}
+
+/// Production [`GramNotifyRunner`] backed by the bounded background worker pool.
+pub(crate) struct ProductionGramNotifyRunner {
+    api_tx: ApiRequestSender,
+    federation_manager: Option<Arc<FederationPeerManager>>,
+    running: Arc<AtomicBool>,
+}
+
+impl ProductionGramNotifyRunner {
+    pub(crate) fn new(
+        api_tx: ApiRequestSender,
+        federation_manager: Option<Arc<FederationPeerManager>>,
+        running: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            api_tx,
+            federation_manager,
+            running,
+        }
+    }
+}
+
+impl GramNotifyRunner for ProductionGramNotifyRunner {
+    fn submit(&self, job: GramNotifyJob) {
+        submit_production_notification(
+            job,
+            self.api_tx.clone(),
+            self.federation_manager.clone(),
+            Arc::clone(&self.running),
+        );
+    }
 }
 
 /// Validate a wire `reply_to` message id: non-empty printable ASCII, bounded
@@ -233,13 +271,33 @@ pub(crate) fn format_notification_text(job: &GramNotifyJob) -> String {
     msg
 }
 
+/// Whether an org entry's `pane` binding explicitly points to a different
+/// agent name or different live pane than the reply target.
+fn pane_binding_conflicts(
+    entry_pane: Option<&str>,
+    local_agent_name: &str,
+    local_pane_id: Option<&str>,
+) -> bool {
+    let Some(bound) = entry_pane.map(str::trim).filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    if let Some(bound_agent) = bound.strip_prefix("agent:") {
+        let bound_agent = bound_agent.trim();
+        return !bound_agent.is_empty() && bound_agent != local_agent_name;
+    }
+    // Concrete pane id (e.g. `ws2:p3`): conflicts when targeting a different
+    // live pane, so a role bound to another pane never hijacks this pane's reply.
+    local_pane_id.is_some_and(|pane_id| bound != pane_id)
+}
+
 /// Resolve a local agent name / pane id to a registered Gitmoot org role
 /// (excluding `"owner"` itself).
 ///
 /// Priority:
 /// 1. Exact `pane == format!("agent:{local_agent_name}")`
 /// 2. Exact `pane == local_pane_id`
-/// 3. Exact `role == local_agent_name`
+/// 3. Exact `role == local_agent_name` (only when the entry has no conflicting
+///    pane/agent binding)
 pub(crate) fn match_gitmoot_role(
     entries: &[GitmootOrgEntry],
     local_agent_name: Option<&str>,
@@ -264,10 +322,11 @@ pub(crate) fn match_gitmoot_role(
     }
     if let Some(name) = local_agent_name {
         if name != "owner" {
-            if let Some(entry) = entries
-                .iter()
-                .find(|entry| entry.role != "owner" && entry.role == name)
-            {
+            if let Some(entry) = entries.iter().find(|entry| {
+                entry.role != "owner"
+                    && entry.role == name
+                    && !pane_binding_conflicts(entry.pane.as_deref(), name, local_pane_id)
+            }) {
                 return Some(entry.role.clone());
             }
         }
@@ -357,12 +416,12 @@ pub(crate) fn execute_notification(
 
     // Step 1: Gitmoot inbox (authenticated owner posts targeting local fleet roles only).
     if job.allow_gitmoot
-        && !job.is_remote
-        && (job.local_agent_name.is_some() || job.local_pane_id.is_some())
+        && !job.target.is_remote
+        && (job.target.local_agent_name.is_some() || job.target.local_pane_id.is_some())
     {
         if let Some(role) = gitmoot.lookup_role(
-            job.local_agent_name.as_deref(),
-            job.local_pane_id.as_deref(),
+            job.target.local_agent_name.as_deref(),
+            job.target.local_pane_id.as_deref(),
         ) {
             if role != "owner" {
                 match gitmoot.send_message(&role, &formatted) {
@@ -389,22 +448,27 @@ pub(crate) fn execute_notification(
     }
 
     // Step 2: Fallback to Herdr `agent.prompt` (local or federated).
-    if let Some(target) = job.prompt_target.as_deref() {
+    if let Some(target) = job.target.prompt_target.as_deref() {
         let raw = prompt.prompt(target, &formatted);
-        return map_agent_prompt_response(&raw, &job.display_target, super::unix_millis_now());
+        return map_agent_prompt_response(
+            &raw,
+            &job.target.display_target,
+            super::unix_millis_now(),
+        );
     }
 
     // No Gitmoot role matched and no live pane existed at post time.
-    let target = if job.missing_pane_state == StoredNotificationState::NoTarget {
+    let target = if job.target.missing_pane_state == StoredNotificationState::NoTarget {
         None
     } else {
-        Some(job.display_target.clone())
+        Some(job.target.display_target.clone())
     };
     StoredNotificationStatus {
-        status: job.missing_pane_state,
+        status: job.target.missing_pane_state,
         target,
         via: None,
-        detail: (!job.missing_pane_detail.is_empty()).then(|| job.missing_pane_detail.clone()),
+        detail: (!job.target.missing_pane_detail.is_empty())
+            .then(|| job.target.missing_pane_detail.clone()),
         updated_unix_ms: now_ms,
     }
 }
@@ -510,6 +574,9 @@ impl GitmootClient for CliGitmootClient {
     }
 
     fn send_message(&self, role: &str, text: &str) -> Result<Option<String>, String> {
+        // `gitmoot message send` currently only accepts positional `ROLE TEXT`
+        // arguments (no stdin or file input flag), so the message is passed
+        // directly in argv without a shell.
         let stdout = run_gitmoot_command(
             &self.binary,
             &["message", "send", role, text, "--role", "owner", "--json"],
@@ -820,7 +887,7 @@ impl GramNotifyPool {
                             );
                             StoredNotificationStatus {
                                 status: StoredNotificationState::Failed,
-                                target: Some(job.display_target.clone()),
+                                target: Some(job.target.display_target.clone()),
                                 via: None,
                                 detail: Some("notification worker panicked".to_string()),
                                 updated_unix_ms: super::unix_millis_now(),
@@ -847,7 +914,7 @@ impl GramNotifyPool {
 fn persist_failed_notification(job: &GramNotifyJob, detail: String) {
     let status = StoredNotificationStatus {
         status: StoredNotificationState::Failed,
-        target: Some(job.display_target.clone()),
+        target: Some(job.target.display_target.clone()),
         via: None,
         detail: Some(truncate_detail(&detail)),
         updated_unix_ms: super::unix_millis_now(),
@@ -973,14 +1040,16 @@ mod tests {
             reply_to: Some("gram-parent".into()),
             text: "looks good, ship it".into(),
             file_name: None,
-            display_target: "enyo".into(),
             allow_gitmoot: true,
-            is_remote: false,
-            local_agent_name: Some("enyo".into()),
-            local_pane_id: Some("ws1:p2".into()),
-            prompt_target: Some("ws1:p2".into()),
-            missing_pane_state: StoredNotificationState::AgentOffline,
-            missing_pane_detail: "agent is offline".into(),
+            target: PendingNotifyTarget {
+                display_target: "enyo".into(),
+                is_remote: false,
+                local_agent_name: Some("enyo".into()),
+                local_pane_id: Some("ws1:p2".into()),
+                prompt_target: Some("ws1:p2".into()),
+                missing_pane_state: StoredNotificationState::AgentOffline,
+                missing_pane_detail: "agent is offline".into(),
+            },
         }
     }
 
@@ -1046,6 +1115,53 @@ mod tests {
         assert_eq!(
             match_gitmoot_role(&entries, Some("standalone"), Some("ws9:p9")),
             None
+        );
+    }
+
+    #[test]
+    fn match_gitmoot_role_does_not_hijack_live_pane_when_role_bound_to_different_pane() {
+        let entries = vec![
+            GitmootOrgEntry {
+                role: "worker".into(),
+                pane: Some("ws2:p3".into()),
+            },
+            GitmootOrgEntry {
+                role: "reviewer".into(),
+                pane: Some("agent:real-reviewer".into()),
+            },
+            GitmootOrgEntry {
+                role: "unbound".into(),
+                pane: None,
+            },
+        ];
+
+        // A live pane `ws1:p1` named `worker` must NOT be hijacked into the
+        // `worker` role that is explicitly bound to a different pane `ws2:p3`.
+        assert_eq!(
+            match_gitmoot_role(&entries, Some("worker"), Some("ws1:p1")),
+            None
+        );
+        // The actual bound pane `ws2:p3` still matches.
+        assert_eq!(
+            match_gitmoot_role(&entries, Some("worker"), Some("ws2:p3")).as_deref(),
+            Some("worker")
+        );
+        // An offline role lookup (no live pane) can still reach `worker`'s inbox.
+        assert_eq!(
+            match_gitmoot_role(&entries, Some("worker"), None).as_deref(),
+            Some("worker")
+        );
+        // A role explicitly bound to `agent:real-reviewer` must NOT match a
+        // pane named `reviewer` (whether live or offline).
+        assert_eq!(
+            match_gitmoot_role(&entries, Some("reviewer"), Some("ws1:p4")),
+            None
+        );
+        assert_eq!(match_gitmoot_role(&entries, Some("reviewer"), None), None);
+        // An unbound role (`pane: None`) matches by role name.
+        assert_eq!(
+            match_gitmoot_role(&entries, Some("unbound"), Some("ws1:p5")).as_deref(),
+            Some("unbound")
         );
     }
 
@@ -1147,9 +1263,9 @@ mod tests {
         assert!(gitmoot.calls().is_empty());
 
         let mut remote = sample_job();
-        remote.is_remote = true;
-        remote.prompt_target = Some("studio/ws1:p2".into());
-        remote.display_target = "studio/enyo".into();
+        remote.target.is_remote = true;
+        remote.target.prompt_target = Some("studio/ws1:p2".into());
+        remote.target.display_target = "studio/enyo".into();
         let prompt2 = FakePrompt::returning(prompted_ok_json());
         let status = execute_notification(&remote, &gitmoot, &prompt2);
         assert_eq!(status.status, StoredNotificationState::DeliveredPrompt);

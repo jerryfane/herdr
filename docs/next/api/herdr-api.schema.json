@@ -3667,7 +3667,7 @@
               "description": "An optional file to attach, previously uploaded in chunks via\n`gram.upload_chunk` under `file.upload_id`."
             },
             "notify": {
-              "description": "Whether to notify the target agent. Defaults to `true` for owner posts\nwith `reply_to` or `to`; ignored for guests and shared-queue posts.",
+              "description": "Whether to notify the target agent. Defaults to `true` for owner posts\nwith `reply_to` or direct `to` (pass `false` to opt out); ignored for\nguests and shared-queue posts.",
               "type": [
                 "boolean",
                 "null"

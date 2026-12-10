@@ -114,6 +114,7 @@ pub fn run_server() -> io::Result<()> {
         // success for a start that then fails (or loses to a running server).
         #[cfg(unix)]
         crate::update::state::settle_restart_later_on_start();
+        reconcile_stale_gram_notifications_on_startup();
 
         info!(
             api_socket = %api::socket_path().display(),
@@ -279,6 +280,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             return Err(err);
         }
         server.app.assume_handoff_ownership();
+        reconcile_stale_gram_notifications_on_startup();
         // Before commit a stop signal still kills this importer so the old
         // server rolls back; once it owns the panes, stop cleanly instead.
         spawn_quit_signal_monitor(server.server_stop.clone(), server.server_event_tx.clone());
@@ -333,4 +335,18 @@ fn print_ready_message(api_socket: &Path, client_socket: &Path) {
 /// Initialize logging for the server process.
 fn init_logging() {
     crate::logging::init_file_logging("herdr-server.log");
+}
+
+fn reconcile_stale_gram_notifications_on_startup() {
+    match crate::persist::gram::reconcile_stale_pending_notifications() {
+        Ok(0) => {}
+        Ok(count) => info!(
+            count,
+            "marked stale pending gram notifications as failed after server restart"
+        ),
+        Err(err) => warn!(
+            err = %err,
+            "failed to reconcile stale pending gram notifications on startup"
+        ),
+    }
 }
