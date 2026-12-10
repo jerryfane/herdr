@@ -939,7 +939,6 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
                 Some(&child_path),
                 child.model.clone(),
                 None,
-                false,
             )
         });
     }
@@ -955,8 +954,7 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
     }
 
     with_conversation(path, |conv| {
-        let include_ci = !request.guest;
-        let precomputed_ci = include_ci.then(|| conv.collect_ci_mentions());
+        let precomputed_ci = (!request.guest).then(|| conv.collect_ci_mentions());
         // The model goes in before the page admits origin updates, so the reply
         // it measures is the reply sent.
         page_steps_with_db(
@@ -967,7 +965,6 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
             Some(path),
             conv.model.clone(),
             precomputed_ci,
-            include_ci,
         )
     })
 }
@@ -1431,8 +1428,8 @@ fn read_page_uncached(path: &Path, request: &PageRequest) -> Result<Page, Transc
     let session_id = load_session_id(&conn, path);
     let model = load_conversation_model(&conn);
     let conv = load_conversation_from_conn(&conn, session_id, model, None)?;
-    let include_ci = !request.guest;
-    let precomputed_ci = include_ci.then(|| conv.collect_ci_mentions());
+    let precomputed_ci = (!request.guest && request.subagent.is_none() && request.review.is_none())
+        .then(|| conv.collect_ci_mentions());
     page_steps_with_db(
         &conv.session_id,
         &conv.steps,
@@ -1441,7 +1438,6 @@ fn read_page_uncached(path: &Path, request: &PageRequest) -> Result<Page, Transc
         Some(path),
         conv.model.clone(),
         precomputed_ci,
-        include_ci,
     )
 }
 
@@ -1545,6 +1541,8 @@ fn parse_agy_model_slug(raw: &str) -> Option<(String, Option<String>)> {
     Some((trimmed.to_owned(), None))
 }
 
+type PrecomputedCiInputs = (Vec<super::ci_checks::Mention>, Option<usize>, u64);
+
 #[cfg(test)]
 fn page_steps(
     session_id: &str,
@@ -1553,10 +1551,9 @@ fn page_steps(
     limit: usize,
 ) -> Result<Page, TranscriptError> {
     let shared = CachedDecodedStep::wrap_steps(steps);
-    page_steps_with_db(session_id, &shared, request, limit, None, None, None, false)
+    page_steps_with_db(session_id, &shared, request, limit, None, None, None)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn page_steps_with_db(
     session_id: &str,
     steps: &[Arc<CachedDecodedStep>],
@@ -1564,8 +1561,7 @@ fn page_steps_with_db(
     limit: usize,
     db_path: Option<&Path>,
     model: Option<TranscriptModel>,
-    precomputed_ci: Option<(Vec<super::ci_checks::Mention>, Option<usize>, u64)>,
-    include_ci_checks: bool,
+    precomputed_ci: Option<PrecomputedCiInputs>,
 ) -> Result<Page, TranscriptError> {
     let brokered_prompts = request.brokered_prompts.as_slice();
     let origins = request.fingerprint(brokered_prompts);
@@ -1934,16 +1930,13 @@ fn page_steps_with_db(
             None,
         ),
     };
-    let ci_checks = if include_ci_checks
-        && !request.guest
-        && request.subagent.is_none()
-        && request.review.is_none()
-    {
-        let (mentions, newest_prompt, newest_record_ms) =
-            precomputed_ci.unwrap_or_else(|| collect_agy_ci_mentions(steps, &[]));
-        super::ci_checks::current_agy_checks(mentions, newest_prompt, newest_record_ms)
-    } else {
-        Vec::new()
+    let ci_checks = match precomputed_ci {
+        Some((mentions, newest_prompt, newest_record_ms))
+            if !request.guest && request.subagent.is_none() && request.review.is_none() =>
+        {
+            super::ci_checks::current_agy_checks(mentions, newest_prompt, newest_record_ms)
+        }
+        _ => Vec::new(),
     };
     let mut page = Page {
         session_id: session_id.to_owned(),
@@ -2009,32 +2002,6 @@ fn extract_step_command_ci_seeds(step: &DecodedStep) -> Vec<super::ci_checks::Me
         });
     cmd.map(super::ci_checks::extract_from_command)
         .unwrap_or_default()
-}
-
-fn collect_agy_ci_mentions(
-    steps: &[Arc<CachedDecodedStep>],
-    output_mentions: &[super::ci_checks::Mention],
-) -> (Vec<super::ci_checks::Mention>, Option<usize>, u64) {
-    let mut mentions = output_mentions.to_vec();
-    let mut newest_prompt = None;
-    let mut newest_record_ms = 0u64;
-    for (pos, step) in steps.iter().enumerate() {
-        let ts_ms = step.completed_ms.unwrap_or(step.created_ms);
-        newest_record_ms = newest_record_ms.max(ts_ms);
-        if step.is_user() {
-            newest_prompt = Some(pos);
-            continue;
-        }
-        for seed in extract_step_command_ci_seeds(&step.step) {
-            mentions.push(super::ci_checks::Mention {
-                key: seed.key,
-                head_sha: seed.head_sha,
-                updated_ms: ts_ms,
-                position: pos,
-            });
-        }
-    }
-    (mentions, newest_prompt, newest_record_ms)
 }
 
 /// The steps as origin updates walk them.
@@ -7065,12 +7032,54 @@ mod tests {
             None,
             Some(model),
             None,
-            false,
         )
         .unwrap();
         assert!(page.model.is_some());
         assert_eq!(page.origin_updates.len(), 1, "{:?}", page.origin_updates);
         assert!((limit.measure)(&page) <= limit.max_bytes);
+    }
+
+    #[test]
+    fn page_steps_with_db_uses_precomputed_ci_as_sole_switch() {
+        let steps = two_user_steps();
+        let shared = CachedDecodedStep::wrap_steps(&steps);
+        let owner_req = PageRequest::default();
+        let guest_req = PageRequest {
+            guest: true,
+            ..PageRequest::default()
+        };
+
+        // Absent precomputed inputs: returns no CI cards.
+        let without_ci =
+            page_steps_with_db("s-ci", &shared, &owner_req, 20, None, None, None).unwrap();
+        assert!(without_ci.ci_checks.is_empty());
+
+        // Present precomputed inputs with guest=true: guest never receives CI cards.
+        let precomputed = (Vec::new(), Some(2), 4_000);
+        let guest_page = page_steps_with_db(
+            "s-ci",
+            &shared,
+            &guest_req,
+            20,
+            None,
+            None,
+            Some(precomputed.clone()),
+        )
+        .unwrap();
+        assert!(guest_page.ci_checks.is_empty());
+
+        // Present precomputed inputs for owner: passes through cleanly without error.
+        let owner_page = page_steps_with_db(
+            "s-ci",
+            &shared,
+            &owner_req,
+            20,
+            None,
+            None,
+            Some(precomputed),
+        )
+        .unwrap();
+        assert!(owner_page.ci_checks.is_empty());
     }
 
     /// A guest polling with a cursor from before #666, shaped like the
