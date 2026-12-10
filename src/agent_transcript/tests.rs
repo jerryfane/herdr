@@ -5270,7 +5270,7 @@ fn review_requests_cache_stores_parsed_args_not_raw_command_and_preserves_active
         .unwrap();
     assert_eq!(single_entry.calls.len(), 1);
     assert_eq!(single_entry.calls[0].0, "call-review-1");
-    let cached_args = &single_entry.calls[0].1.args;
+    let cached_args = &single_entry.calls[0].1.dispatches[0].args;
     assert_eq!(cached_args.repo.as_deref(), Some("acme/widget"));
     assert_eq!(cached_args.pull_request, Some(77));
     assert_eq!(cached_args.head_sha.as_deref(), Some("deadbeef"));

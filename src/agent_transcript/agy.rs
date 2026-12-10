@@ -121,9 +121,13 @@ pub(crate) fn resolve_db_path(
         if preferred_id.is_none() {
             preferred_id = argv_id;
         }
-        if let Some(path) = open_conversation_db(pid, &fg_pids, preferred_id.as_deref()) {
-            return Some(path);
-        }
+        return resolve_db_with_process_evidence(
+            pid,
+            &fg_pids,
+            preferred_id.as_deref(),
+            reported_session_path,
+            antigravity_app_data_dir,
+        );
     }
 
     reported_conversation_db(
@@ -172,7 +176,7 @@ pub(crate) fn resolve_live_db_path(shell_pid: Option<u32>) -> Option<PathBuf> {
     for &proc_pid in &fg_pids {
         fg_files.extend(crate::platform::process_open_files(proc_pid));
     }
-    let fg = collect_open_db_evidence(&fg_files);
+    let fg = OpenDbEvidence::from_paths(&fg_files);
     if let Some(found) = sole_locked_conversation(&fg) {
         return found;
     }
@@ -182,7 +186,7 @@ pub(crate) fn resolve_live_db_path(shell_pid: Option<u32>) -> Option<PathBuf> {
             session_files.extend(crate::platform::process_open_files(proc_pid));
         }
     }
-    let session = collect_open_db_evidence(&session_files);
+    let session = OpenDbEvidence::from_paths(&session_files);
     if let Some(found) = sole_locked_conversation(&session) {
         return found;
     }
@@ -192,19 +196,16 @@ pub(crate) fn resolve_live_db_path(shell_pid: Option<u32>) -> Option<PathBuf> {
     sole_open_conversation(&session).flatten()
 }
 
-/// The open-file evidence [`collect_open_db_evidence`] gathers.
-type OpenDbEvidence = (Vec<(String, PathBuf)>, HashMap<String, PathBuf>);
-
 /// The conversation whose presence lock `evidence` holds: `None` without a
 /// lock, `Some(None)` when locks name more than one conversation.
 fn sole_locked_conversation(evidence: &OpenDbEvidence) -> Option<Option<PathBuf>> {
-    let (db_candidates, presence_locks) = evidence;
-    let mut locks = presence_locks.iter();
+    let mut locks = evidence.presence_locks.iter();
     let (id, lock_db) = locks.next()?;
     if locks.next().is_some() {
         return Some(None);
     }
-    let open_db = db_candidates
+    let open_db = evidence
+        .db_candidates
         .iter()
         .find(|(open_id, _)| open_id == id)
         .map(|(_, path)| path);
@@ -214,7 +215,7 @@ fn sole_locked_conversation(evidence: &OpenDbEvidence) -> Option<Option<PathBuf>
 /// The one conversation `.db` `evidence` holds open: `None` without one,
 /// `Some(None)` when it holds more than one open.
 fn sole_open_conversation(evidence: &OpenDbEvidence) -> Option<Option<PathBuf>> {
-    match evidence.0.as_slice() {
+    match evidence.db_candidates.as_slice() {
         [] => None,
         [(_, path)] => Some(Some(path.clone())),
         _ => Some(None),
@@ -248,21 +249,32 @@ fn foreground_processes(shell_pid: u32, find_argv_id: bool) -> (Vec<u32>, Option
     (agy_procs, argv_id)
 }
 
-/// The conversation `.db` the pane's foreground processes `fg_pids` or another
-/// process in the pane's session (e.g. a child language server or wrapper)
-/// holds open, preferring a live presence lock over unlocked open `.db` files
-/// and using `preferred_id` only as a tie-breaker among equally strong live
-/// candidates so confirmed live evidence always beats a stale reported ID.
-fn open_conversation_db(
+/// Resolves the live conversation `.db` from process open-file descriptors and
+/// an optional reported root session, collecting each descriptor list once and
+/// ranking strictly:
+/// 1. Confirmed live presence lock (foreground, then session) — beats a stale
+///    reported ID.
+/// 2. Open `.db` descriptor matching the reported root ID (foreground, then
+///    session).
+/// 3. Reported root `.db` file existing on disk — outranks an unrelated
+///    unlocked child `.db` descriptor.
+/// 4. Unrelated unlocked open `.db` descriptor fallback (foreground, then
+///    session) when no existing reported root `.db` is on disk.
+/// 5. Directory-only reported root fallback for newly created conversations
+///    when no open `.db` descriptors exist.
+fn resolve_db_with_process_evidence<P: AsRef<Path>>(
     shell_pid: u32,
     fg_pids: &[u32],
     preferred_id: Option<&str>,
+    reported_path: Option<&Path>,
+    app_data_dir: impl FnOnce() -> Option<P>,
 ) -> Option<PathBuf> {
-    let mut open_files = Vec::new();
+    let mut fg_files = Vec::new();
     for &proc_pid in fg_pids {
-        open_files.extend(crate::platform::process_open_files(proc_pid));
+        fg_files.extend(crate::platform::process_open_files(proc_pid));
     }
-    if let Some(path) = extract_locked_db_from_open_files(&open_files, preferred_id) {
+    let fg_evidence = OpenDbEvidence::from_paths(&fg_files);
+    if let Some(path) = fg_evidence.locked_db(preferred_id) {
         return Some(path);
     }
 
@@ -273,13 +285,46 @@ fn open_conversation_db(
             session_files.extend(crate::platform::process_open_files(proc_pid));
         }
     }
-    if let Some(path) = extract_locked_db_from_open_files(&session_files, preferred_id) {
+    let session_evidence = OpenDbEvidence::from_paths(&session_files);
+
+    rank_db_evidence(
+        &fg_evidence,
+        &session_evidence,
+        preferred_id,
+        reported_path,
+        app_data_dir,
+    )
+}
+
+fn rank_db_evidence<P: AsRef<Path>>(
+    fg_evidence: &OpenDbEvidence,
+    session_evidence: &OpenDbEvidence,
+    preferred_id: Option<&str>,
+    reported_path: Option<&Path>,
+    app_data_dir: impl FnOnce() -> Option<P>,
+) -> Option<PathBuf> {
+    if let Some(path) = fg_evidence
+        .locked_db(preferred_id)
+        .or_else(|| session_evidence.locked_db(preferred_id))
+    {
         return Some(path);
     }
-    if let Some(path) = extract_db_from_open_files(&open_files, preferred_id) {
-        return Some(path);
+    if let Some(pref) = preferred_id {
+        if let Some(path) = fg_evidence
+            .open_db_matching(pref)
+            .or_else(|| session_evidence.open_db_matching(pref))
+        {
+            return Some(path);
+        }
     }
-    extract_db_from_open_files(&session_files, preferred_id)
+    let reported = reported_conversation_db(preferred_id, reported_path, app_data_dir);
+    if reported.as_ref().is_some_and(|path| path.is_file()) {
+        return reported;
+    }
+    fg_evidence
+        .any_open_db()
+        .or_else(|| session_evidence.any_open_db())
+        .or(reported)
 }
 
 /// Resolve the live Antigravity conversation ID for a pane from its open
@@ -384,75 +429,96 @@ fn is_valid_conversation_id(value: &str) -> bool {
         && !value.chars().any(char::is_control)
 }
 
-fn collect_open_db_evidence(paths: &[PathBuf]) -> OpenDbEvidence {
-    let mut db_candidates: Vec<(String, PathBuf)> = Vec::new();
-    let mut presence_locks: HashMap<String, PathBuf> = HashMap::new();
+/// Single-pass parsed conversation `.db` and presence `.lock` evidence from a
+/// list of open file descriptors.
+#[derive(Debug, Default)]
+struct OpenDbEvidence {
+    db_candidates: Vec<(String, PathBuf)>,
+    presence_locks: HashMap<String, PathBuf>,
+}
 
-    for path in paths {
-        let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let parent_name = path
-            .parent()
-            .and_then(Path::file_name)
-            .and_then(|s| s.to_str());
+impl OpenDbEvidence {
+    fn from_paths(paths: &[PathBuf]) -> Self {
+        let mut db_candidates: Vec<(String, PathBuf)> = Vec::new();
+        let mut presence_locks: HashMap<String, PathBuf> = HashMap::new();
 
-        if parent_name == Some("conversations") {
-            if let Some(stem) = file_name.strip_suffix(".db") {
-                if is_valid_conversation_id(stem)
-                    && !db_candidates.iter().any(|(_, existing)| existing == path)
-                {
-                    db_candidates.push((stem.to_owned(), path.clone()));
+        for path in paths {
+            let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let parent_name = path
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|s| s.to_str());
+
+            if parent_name == Some("conversations") {
+                if let Some(stem) = file_name.strip_suffix(".db") {
+                    if is_valid_conversation_id(stem)
+                        && !db_candidates.iter().any(|(_, existing)| existing == path)
+                    {
+                        db_candidates.push((stem.to_owned(), path.clone()));
+                    }
                 }
-            }
-        } else if parent_name == Some("presence") {
-            if let Some(stem) = file_name.strip_suffix(".lock") {
-                if is_valid_conversation_id(stem) {
-                    if let Some(app_dir) = path.parent().and_then(Path::parent) {
-                        presence_locks.insert(
-                            stem.to_owned(),
-                            app_dir.join("conversations").join(format!("{stem}.db")),
-                        );
+            } else if parent_name == Some("presence") {
+                if let Some(stem) = file_name.strip_suffix(".lock") {
+                    if is_valid_conversation_id(stem) {
+                        if let Some(app_dir) = path.parent().and_then(Path::parent) {
+                            presence_locks.insert(
+                                stem.to_owned(),
+                                app_dir.join("conversations").join(format!("{stem}.db")),
+                            );
+                        }
                     }
                 }
             }
         }
-    }
-    (db_candidates, presence_locks)
-}
-
-/// Picks a presence-locked conversation DB from `paths` (confirmed live UI
-/// conversation), using `preferred_id` only to break ties among live locks.
-fn extract_locked_db_from_open_files(
-    paths: &[PathBuf],
-    preferred_id: Option<&str>,
-) -> Option<PathBuf> {
-    let (db_candidates, presence_locks) = collect_open_db_evidence(paths);
-    if presence_locks.is_empty() {
-        return None;
-    }
-    if let Some(pref) = preferred_id {
-        if presence_locks.contains_key(pref) {
-            if let Some((_, path)) = db_candidates.iter().find(|(id, _)| id == pref) {
-                return Some(path.clone());
-            }
-            return presence_locks.get(pref).cloned();
+        Self {
+            db_candidates,
+            presence_locks,
         }
     }
-    if let Some((_, path)) = db_candidates
-        .iter()
-        .find(|(id, _)| presence_locks.contains_key(id))
-    {
-        return Some(path.clone());
+
+    /// Picks a presence-locked conversation DB (confirmed live UI
+    /// conversation), using `preferred_id` only to break ties among live locks.
+    fn locked_db(&self, preferred_id: Option<&str>) -> Option<PathBuf> {
+        if self.presence_locks.is_empty() {
+            return None;
+        }
+        if let Some(pref) = preferred_id {
+            if self.presence_locks.contains_key(pref) {
+                if let Some((_, path)) = self.db_candidates.iter().find(|(id, _)| id == pref) {
+                    return Some(path.clone());
+                }
+                return self.presence_locks.get(pref).cloned();
+            }
+        }
+        if let Some((_, path)) = self
+            .db_candidates
+            .iter()
+            .find(|(id, _)| self.presence_locks.contains_key(id))
+        {
+            return Some(path.clone());
+        }
+        // agy holds the presence lock of the conversation its UI shows.
+        // Subagents run in the same process and keep their own `.db` open
+        // without a lock, and the root's `.db` may be closed while one works,
+        // so a lock outranks an unlocked open `.db`.
+        self.presence_locks
+            .iter()
+            .min_by(|a, b| a.0.cmp(b.0))
+            .map(|(_, path)| path.clone())
     }
-    // agy holds the presence lock of the conversation its UI shows. Subagents
-    // run in the same process and keep their own `.db` open without a lock,
-    // and the root's `.db` may be closed while one works, so a lock outranks
-    // an unlocked open `.db`.
-    presence_locks
-        .iter()
-        .min_by(|a, b| a.0.cmp(b.0))
-        .map(|(_, path)| path.clone())
+
+    fn open_db_matching(&self, preferred_id: &str) -> Option<PathBuf> {
+        self.db_candidates
+            .iter()
+            .find(|(id, _)| id == preferred_id)
+            .map(|(_, path)| path.clone())
+    }
+
+    fn any_open_db(&self) -> Option<PathBuf> {
+        self.db_candidates.first().map(|(_, path)| path.clone())
+    }
 }
 
 /// Pick the conversation `.db` path from a list of open file paths.
@@ -462,20 +528,16 @@ fn extract_locked_db_from_open_files(
 /// presence locks over unlocked open `.db` descriptors and using `preferred_id`
 /// only as a tie-breaker among equally strong live candidates (never letting a
 /// stale reported ID discard a live open conversation).
+#[cfg(test)]
 pub(crate) fn extract_db_from_open_files(
     paths: &[PathBuf],
     preferred_id: Option<&str>,
 ) -> Option<PathBuf> {
-    if let Some(path) = extract_locked_db_from_open_files(paths, preferred_id) {
-        return Some(path);
-    }
-    let (db_candidates, _) = collect_open_db_evidence(paths);
-    if let Some(pref) = preferred_id {
-        if let Some((_, path)) = db_candidates.iter().find(|(id, _)| id == pref) {
-            return Some(path.clone());
-        }
-    }
-    db_candidates.into_iter().next().map(|(_, path)| path)
+    let evidence = OpenDbEvidence::from_paths(paths);
+    evidence
+        .locked_db(preferred_id)
+        .or_else(|| preferred_id.and_then(|pref| evidence.open_db_matching(pref)))
+        .or_else(|| evidence.any_open_db())
 }
 
 /// The Antigravity app data directory: `ANTIGRAVITY_APP_DATA_DIR`, else
@@ -1139,6 +1201,7 @@ fn read_page_uncounted_with(
                 Some(&child_path),
                 child.model.clone(),
                 PrecomputedPageData::default(),
+                gitmoot,
             )
         });
     }
@@ -1168,6 +1231,7 @@ fn read_page_uncounted_with(
             Some(path),
             conv.model.clone(),
             precomputed,
+            gitmoot,
         )
     })
 }
@@ -1472,21 +1536,11 @@ impl CachedConversation {
             let Some(cmd) = cmd_opt else {
                 continue;
             };
-            let selected_runs = cached.review_output_runs.select(cmd.output);
-            if selected_runs.is_empty() {
-                continue;
-            }
-            let single = selected_runs.len() == 1;
-            let parsed_args = if single {
-                cmd.args.clone()
-            } else {
-                super::gitmoot_reviews::RequestArgs::default()
-            };
-            for run_id in selected_runs {
+            for (run_id, parsed_args) in cached.review_output_runs.select(cmd) {
                 requests.retain(|req| req.run_id != run_id);
                 requests.push(super::gitmoot_reviews::Request {
                     run_id,
-                    args: parsed_args.clone(),
+                    args: parsed_args,
                     requested_ms,
                     position: pos,
                 });
@@ -1757,6 +1811,7 @@ fn read_page_uncached(path: &Path, request: &PageRequest) -> Result<Page, Transc
         Some(path),
         conv.model.clone(),
         precomputed,
+        super::gitmoot_reviews::default_gitmoot(),
     )
 }
 
@@ -1885,9 +1940,11 @@ fn page_steps(
         None,
         None,
         PrecomputedPageData::default(),
+        super::gitmoot_reviews::default_gitmoot(),
     )
 }
 
+#[allow(clippy::too_many_arguments)] // Page assembly bundles precomputed step metadata with the injected Gitmoot runner.
 fn page_steps_with_db(
     session_id: &str,
     steps: &[Arc<CachedDecodedStep>],
@@ -1896,6 +1953,7 @@ fn page_steps_with_db(
     db_path: Option<&Path>,
     model: Option<TranscriptModel>,
     precomputed: PrecomputedPageData,
+    gitmoot: &Arc<super::gitmoot_reviews::Gitmoot>,
 ) -> Result<Page, TranscriptError> {
     let brokered_prompts = request.brokered_prompts.as_slice();
     let origins = request.fingerprint(brokered_prompts);
@@ -2272,7 +2330,12 @@ fn page_steps_with_db(
     };
     let (reviews, review_tally) = match precomputed.reviews {
         Some((requests, newest_prompt, newest_record_ms)) => {
-            super::gitmoot_reviews::current_agy_reviews(requests, newest_prompt, newest_record_ms)
+            super::gitmoot_reviews::select_reviews_with(
+                gitmoot,
+                requests,
+                newest_prompt,
+                newest_record_ms,
+            )
         }
         None => Default::default(),
     };
@@ -7521,6 +7584,7 @@ mod tests {
             None,
             Some(model),
             PrecomputedPageData::default(),
+            super::super::gitmoot_reviews::default_gitmoot(),
         )
         .unwrap();
         assert!(page.model.is_some());
@@ -7566,6 +7630,7 @@ mod tests {
             None,
             None,
             PrecomputedPageData::default(),
+            super::super::gitmoot_reviews::default_gitmoot(),
         )
         .unwrap();
         assert!(without_ci.ci_checks.is_empty());
@@ -7581,6 +7646,7 @@ mod tests {
                 ci: Some(precomputed),
                 reviews: None,
             },
+            super::super::gitmoot_reviews::default_gitmoot(),
         )
         .unwrap();
         assert_eq!(with_ci.ci_checks.len(), 1, "{:?}", with_ci.ci_checks);
@@ -9162,6 +9228,21 @@ mod tests {
         );
         assert!(listed[0].has_transcript);
 
+        // Normal page listing through `read_page_uncounted_with` must also use
+        // the injected Gitmoot instance consistently (not the global default).
+        let normal_page = read_page_uncounted_with(&db_path, &PageRequest::default(), &gm).unwrap();
+        assert_eq!(normal_page.background_work.work.reviews, 1);
+        let page_reviews = normal_page
+            .reviews
+            .as_deref()
+            .expect("normal page listing must include injected runner's running review");
+        assert_eq!(page_reviews.len(), 1);
+        assert_eq!(page_reviews[0].run_id, "local-review-agy-live-1");
+        assert_eq!(
+            page_reviews[0].status,
+            crate::api::schema::TranscriptReviewStatus::Running
+        );
+
         // Opening the review conversation transcript goes through agy's
         // ownership-checked production path (`read_page_uncounted_with`).
         let rev_page = read_page_uncounted_with(
@@ -9201,7 +9282,7 @@ mod tests {
         let app = Path::new("/data/agy");
         let db = |id: &str| app.join("conversations").join(format!("{id}.db"));
         let lock = |id: &str| app.join("presence").join(format!("{id}.lock"));
-        let evidence = |paths: &[PathBuf]| collect_open_db_evidence(paths);
+        let evidence = |paths: &[PathBuf]| OpenDbEvidence::from_paths(paths);
 
         let root_and_child = evidence(&[db("child"), lock("root"), db("root")]);
         assert_eq!(
@@ -9330,6 +9411,180 @@ mod tests {
         let bg = background_work(&resolved_path).unwrap();
         assert_eq!(bg.work.reviews, 0);
         assert!(!bg.unresolved);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn agy_resolve_db_path_keeps_reported_root_over_unrelated_unlocked_child_db() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        let unique = format!(
+            "herdr-agy-unlocked-child-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let conv_dir = root.join("conversations");
+        let pres_dir = root.join("presence");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        std::fs::create_dir_all(&pres_dir).unwrap();
+
+        let root_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let child_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let root_db = conv_dir.join(format!("{root_id}.db"));
+        let child_db = conv_dir.join(format!("{child_id}.db"));
+        let root_brain_path = root
+            .join("brain")
+            .join(root_id)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+
+        {
+            let conn = init_agy_db(&root_db, root_id);
+            insert_user_step(&conn, 0, "u0", 1_000, "Root conversation");
+        }
+        {
+            let conn = init_agy_db(&child_db, child_id);
+            insert_user_step(&conn, 0, "u0", 2_000, "Subagent child conversation");
+        }
+
+        // Spawn a live process holding ONLY an unlocked FD to the subagent child DB
+        // (neither root.db nor any presence lock is open).
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg("exec 3< \"$1\"; echo READY; read line")
+            .arg("sh")
+            .arg(&child_db)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().expect("spawn sh child");
+        let child_pid = child.id();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "READY");
+
+        let resolved = resolve_db_path(Some(child_pid), Some(root_id), Some(&root_brain_path));
+        let resolved_live = resolve_live_db_path(Some(child_pid));
+        // Without a reported root id, the unlocked open DB FD fallback still works.
+        let resolved_unreported = resolve_db_path(Some(child_pid), None, None);
+
+        let _ = writeln!(stdin, "exit");
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert_eq!(
+            resolved.as_deref(),
+            Some(root_db.as_path()),
+            "reported root DB on disk must outrank an unrelated unlocked child DB FD"
+        );
+        assert_eq!(
+            resolved_live.as_deref(),
+            Some(child_db.as_path()),
+            "live resolver must trust only the sole open DB descriptor, never reported root"
+        );
+        assert_eq!(
+            resolved_unreported.as_deref(),
+            Some(child_db.as_path()),
+            "unreported session should still fall back to an unlocked open DB FD"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rank_db_evidence_orders_presence_lock_preferred_fd_reported_root_and_unlocked_fallback() {
+        let root = std::env::temp_dir().join(format!(
+            "herdr-agy-rank-evidence-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let conv_dir = root.join("conversations");
+        let pres_dir = root.join("presence");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        std::fs::create_dir_all(&pres_dir).unwrap();
+
+        let root_id = "11111111-1111-4111-8111-111111111111";
+        let child_id = "22222222-2222-4222-8222-222222222222";
+        let live_id = "33333333-3333-4333-8333-333333333333";
+        let root_db = conv_dir.join(format!("{root_id}.db"));
+        let child_db = conv_dir.join(format!("{child_id}.db"));
+        let live_db = conv_dir.join(format!("{live_id}.db"));
+        let live_lock = pres_dir.join(format!("{live_id}.lock"));
+        std::fs::write(&root_db, b"root").unwrap();
+        std::fs::write(&child_db, b"child").unwrap();
+        std::fs::write(&live_db, b"live").unwrap();
+        std::fs::write(&live_lock, b"lock").unwrap();
+
+        let empty = OpenDbEvidence::default();
+
+        // 1) Presence lock beats stale reported root AND unlocked child DB.
+        let lock_ev = OpenDbEvidence::from_paths(&[child_db.clone(), live_lock.clone()]);
+        assert_eq!(
+            rank_db_evidence(&lock_ev, &empty, Some(root_id), None, || Some(
+                root.as_path()
+            )),
+            Some(live_db.clone())
+        );
+
+        // 2) Open FD matching reported root beats unrelated unlocked child DB.
+        let root_fd_ev = OpenDbEvidence::from_paths(&[child_db.clone(), root_db.clone()]);
+        assert_eq!(
+            rank_db_evidence(&root_fd_ev, &empty, Some(root_id), None, || Some(
+                root.as_path()
+            )),
+            Some(root_db.clone())
+        );
+
+        // 3) Reported root DB existing on disk beats unrelated unlocked child DB FD.
+        let child_only_ev = OpenDbEvidence::from_paths(std::slice::from_ref(&child_db));
+        assert_eq!(
+            rank_db_evidence(&child_only_ev, &empty, Some(root_id), None, || Some(
+                root.as_path()
+            )),
+            Some(root_db.clone())
+        );
+
+        // 4) Unrelated unlocked DB FD fallback works when no reported root exists on disk.
+        let missing_id = "44444444-4444-4444-8444-444444444444";
+        assert_eq!(
+            rank_db_evidence(&child_only_ev, &empty, Some(missing_id), None, || Some(
+                root.as_path()
+            )),
+            Some(child_db.clone())
+        );
+        assert_eq!(
+            rank_db_evidence(&child_only_ev, &empty, None, None, || Some(root.as_path())),
+            Some(child_db.clone())
+        );
+
+        // 5) Dir-only fallback still works for a brand-new reported session when no DB FD is open.
+        assert_eq!(
+            rank_db_evidence(&empty, &empty, Some(missing_id), None, || Some(
+                root.as_path()
+            )),
+            Some(conv_dir.join(format!("{missing_id}.db")))
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
