@@ -132,6 +132,18 @@ pub struct GramNotificationStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     pub updated_unix_ms: u64,
+    /// PID of the daemon instance that queued a `Pending` notification.
+    /// Persisted only (never exposed on the wire) so another named daemon
+    /// sharing `config_dir` does not mark a live daemon's in-flight job as
+    /// failed on startup. Cleared once settled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_pid: Option<u32>,
+    /// API socket path of the daemon instance that queued a `Pending`
+    /// notification. Persisted only (never exposed on the wire) so a restart
+    /// or handoff of the SAME named daemon reconciles its predecessor's
+    /// pending jobs even if the PID was recycled or is still exiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_socket: Option<String>,
 }
 
 /// One stored gram message. Field order is the wire/JSON order; new optional
@@ -211,6 +223,13 @@ pub struct GramItem {
     /// rename. Persisted only (never exposed on the wire).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relayed_pane_id: Option<String>,
+    /// Verified remote sender identity (remote `terminal_id`, agent kind, and
+    /// harness session) captured from the federation roster at `gram.relay`
+    /// time. Persisted only (never exposed on the wire, and kept separate from
+    /// local `sender` so guest-visibility checks never confuse relayed Grams
+    /// with local ones).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relayed_sender: Option<GramSender>,
     /// ID of the Gram message this post replies to, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
@@ -243,6 +262,7 @@ impl GramItem {
         self.direction == GramDirection::OwnerToAgent
             && self.to.is_none()
             && self.grabbed_by.is_none()
+            && self.reply_to.is_none()
     }
 }
 
@@ -501,18 +521,66 @@ pub(crate) fn update_notification_in(
 
 const STALE_PENDING_NOTIFICATION_DETAIL: &str = "notification interrupted by server restart";
 
-pub(crate) fn reconcile_stale_pending_notifications_in(
+/// Decide whether a persisted `Pending` notification belongs to a dead or
+/// superseded daemon instance and should be flipped to `Failed`.
+///
+/// Multiple named daemons share `config_dir` / `gram.json`, so starting daemon
+/// B on another socket must NEVER clobber a live pending job owned by daemon A.
+fn pending_notification_is_stale(
+    notification: &GramNotificationStatus,
+    current_pid: u32,
+    current_socket: Option<&str>,
+    predecessor_pid: Option<u32>,
+    is_pid_alive: &impl Fn(u32) -> bool,
+) -> bool {
+    if notification.status != GramNotificationState::Pending {
+        return false;
+    }
+    let Some(owner_pid) = notification.owner_pid else {
+        // Legacy pending record without an owner tag: treat as stale.
+        return true;
+    };
+    if owner_pid == current_pid {
+        return false;
+    }
+    if predecessor_pid == Some(owner_pid) {
+        return true;
+    }
+    if let (Some(current), Some(owner_socket)) =
+        (current_socket, notification.owner_socket.as_deref())
+    {
+        if current == owner_socket {
+            return true;
+        }
+    }
+    !is_pid_alive(owner_pid)
+}
+
+pub(crate) fn reconcile_stale_pending_notifications_in_with(
     dir: &Path,
     now_ms: u64,
+    current_pid: u32,
+    current_socket: Option<&str>,
+    predecessor_pid: Option<u32>,
+    is_pid_alive: impl Fn(u32) -> bool,
 ) -> std::io::Result<usize> {
+    let current_socket = current_socket.map(str::to_string);
     let (reconciled, _) = update_in_checked(dir, move |items| {
         let mut count = 0usize;
         for item in items.iter_mut() {
             if let Some(notification) = item.notification.as_mut() {
-                if notification.status == GramNotificationState::Pending {
+                if pending_notification_is_stale(
+                    notification,
+                    current_pid,
+                    current_socket.as_deref(),
+                    predecessor_pid,
+                    &is_pid_alive,
+                ) {
                     notification.status = GramNotificationState::Failed;
                     notification.detail = Some(STALE_PENDING_NOTIFICATION_DETAIL.to_string());
                     notification.updated_unix_ms = now_ms;
+                    notification.owner_pid = None;
+                    notification.owner_socket = None;
                     count += 1;
                 }
             }
@@ -522,16 +590,27 @@ pub(crate) fn reconcile_stale_pending_notifications_in(
     Ok(reconciled)
 }
 
-/// Flip any persisted `Pending` gram notifications to `Failed` once at daemon
-/// startup or handoff import, since in-flight notification workers live only in
-/// process memory. Rewrites `gram.json` atomically only when at least one
-/// `Pending` item exists.
-pub(crate) fn reconcile_stale_pending_notifications() -> std::io::Result<usize> {
+/// Flip any stale persisted `Pending` gram notifications to `Failed` once at
+/// daemon startup or handoff import, since in-flight notification workers live
+/// only in process memory. Leaves `Pending` items owned by another live named
+/// daemon untouched. Rewrites `gram.json` atomically only when at least one
+/// stale `Pending` item exists.
+pub(crate) fn reconcile_stale_pending_notifications(
+    predecessor_pid: Option<u32>,
+) -> std::io::Result<usize> {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0);
-    reconcile_stale_pending_notifications_in(&config_base(), now_ms)
+    let current_socket = crate::api::socket_path().to_string_lossy().into_owned();
+    reconcile_stale_pending_notifications_in_with(
+        &config_base(),
+        now_ms,
+        std::process::id(),
+        Some(&current_socket),
+        predecessor_pid,
+        crate::platform::process_exists,
+    )
 }
 
 fn try_load_in(dir: &Path) -> std::io::Result<Vec<GramItem>> {
@@ -606,6 +685,7 @@ mod tests {
             sender: None,
             relayed_from: None,
             relayed_pane_id: None,
+            relayed_sender: None,
             reply_to: None,
             reply_preview: None,
             notification: None,
@@ -850,6 +930,7 @@ mod tests {
         let items: Vec<GramItem> = serde_json::from_str(legacy).unwrap();
         assert_eq!(items.len(), 1);
         assert!(items[0].relayed_pane_id.is_none());
+        assert!(items[0].relayed_sender.is_none());
         assert!(items[0].reply_to.is_none());
         assert!(items[0].reply_preview.is_none());
         assert!(items[0].notification.is_none());
@@ -857,6 +938,7 @@ mod tests {
         let reserialized = serde_json::to_string(&items[0]).unwrap();
         for absent in [
             "relayed_pane_id",
+            "relayed_sender",
             "reply_to",
             "reply_preview",
             "notification",
@@ -882,6 +964,8 @@ mod tests {
             via: Some("gitmoot".into()),
             detail: Some("message 7".into()),
             updated_unix_ms: 99,
+            owner_pid: None,
+            owner_socket: None,
         });
         let round: GramItem =
             serde_json::from_str(&serde_json::to_string(&reply).unwrap()).unwrap();
@@ -898,6 +982,8 @@ mod tests {
             via: None,
             detail: None,
             updated_unix_ms: 10,
+            owner_pid: Some(std::process::id()),
+            owner_socket: Some("/tmp/herdr-test.sock".into()),
         });
         append_in(&dir, msg).unwrap();
 
@@ -907,6 +993,8 @@ mod tests {
             via: Some("pane_prompt".into()),
             detail: None,
             updated_unix_ms: 20,
+            owner_pid: None,
+            owner_socket: None,
         };
         assert!(update_notification_in(&dir, "gram-1", delivered.clone()).unwrap());
         // Idempotent repeat does not report a change.
@@ -919,24 +1007,75 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_stale_pending_notifications_flips_only_pending_and_skips_clean_rewrite() {
+    fn reconcile_stale_pending_notifications_preserves_other_live_daemon_and_flips_stale() {
         let dir = unique_temp_dir("reconcile-stale-pending");
+        let my_pid = std::process::id();
+        let other_live_pid = my_pid.wrapping_add(1000).max(1);
+        let dead_pid = my_pid.wrapping_add(2000).max(2);
+        let predecessor_pid = my_pid.wrapping_add(3000).max(3);
+        let is_alive =
+            move |pid: u32| pid == other_live_pid || pid == predecessor_pid || pid == my_pid;
 
         // No file yet: returns 0 and does not create `gram.json`.
         assert_eq!(
-            reconcile_stale_pending_notifications_in(&dir, 500).unwrap(),
+            reconcile_stale_pending_notifications_in_with(
+                &dir,
+                500,
+                my_pid,
+                Some("/tmp/herdr-b.sock"),
+                None,
+                is_alive,
+            )
+            .unwrap(),
             0
         );
         assert!(!registry_path_in(&dir).exists());
 
-        let mut pending = item("gram-pending", 10);
-        pending.notification = Some(GramNotificationStatus {
+        // 1. Legacy pending record (no owner_pid) -> reconciled.
+        let mut legacy_pending = item("gram-legacy-pending", 10);
+        legacy_pending.notification = Some(GramNotificationStatus {
             status: GramNotificationState::Pending,
             target: Some("alpha".into()),
             via: None,
             detail: None,
             updated_unix_ms: 10,
+            owner_pid: None,
+            owner_socket: None,
         });
+        // 2. Pending record owned by another live named daemon on a different socket -> PRESERVED.
+        let mut live_other = item("gram-live-other", 15);
+        live_other.notification = Some(GramNotificationStatus {
+            status: GramNotificationState::Pending,
+            target: Some("gamma".into()),
+            via: None,
+            detail: None,
+            updated_unix_ms: 15,
+            owner_pid: Some(other_live_pid),
+            owner_socket: Some("/tmp/herdr-a.sock".into()),
+        });
+        // 3. Pending record owned by a dead daemon -> reconciled.
+        let mut dead_other = item("gram-dead-other", 16);
+        dead_other.notification = Some(GramNotificationStatus {
+            status: GramNotificationState::Pending,
+            target: Some("delta".into()),
+            via: None,
+            detail: None,
+            updated_unix_ms: 16,
+            owner_pid: Some(dead_pid),
+            owner_socket: Some("/tmp/herdr-c.sock".into()),
+        });
+        // 4. Pending record owned by a still-exiting handoff predecessor on the same socket -> reconciled.
+        let mut handoff_prev = item("gram-handoff-prev", 17);
+        handoff_prev.notification = Some(GramNotificationStatus {
+            status: GramNotificationState::Pending,
+            target: Some("epsilon".into()),
+            via: None,
+            detail: None,
+            updated_unix_ms: 17,
+            owner_pid: Some(predecessor_pid),
+            owner_socket: Some("/tmp/herdr-b.sock".into()),
+        });
+        // 5. Already settled record -> untouched.
         let mut delivered = item("gram-delivered", 20);
         delivered.notification = Some(GramNotificationStatus {
             status: GramNotificationState::DeliveredPrompt,
@@ -944,31 +1083,59 @@ mod tests {
             via: Some("pane_prompt".into()),
             detail: None,
             updated_unix_ms: 20,
+            owner_pid: None,
+            owner_socket: None,
         });
         let plain = item("gram-plain", 30);
-        append_in(&dir, pending).unwrap();
+        append_in(&dir, legacy_pending).unwrap();
+        append_in(&dir, live_other.clone()).unwrap();
+        append_in(&dir, dead_other).unwrap();
+        append_in(&dir, handoff_prev).unwrap();
         append_in(&dir, delivered.clone()).unwrap();
         append_in(&dir, plain).unwrap();
 
         assert_eq!(
-            reconcile_stale_pending_notifications_in(&dir, 999).unwrap(),
-            1
+            reconcile_stale_pending_notifications_in_with(
+                &dir,
+                999,
+                my_pid,
+                Some("/tmp/herdr-b.sock"),
+                Some(predecessor_pid),
+                is_alive,
+            )
+            .unwrap(),
+            3
         );
         let persisted = try_load_in(&dir).unwrap();
-        let reconciled = persisted
+        for id in [
+            "gram-legacy-pending",
+            "gram-dead-other",
+            "gram-handoff-prev",
+        ] {
+            let notif = persisted
+                .iter()
+                .find(|item| item.id == id)
+                .unwrap()
+                .notification
+                .as_ref()
+                .unwrap();
+            assert_eq!(notif.status, GramNotificationState::Failed, "{id}");
+            assert_eq!(
+                notif.detail.as_deref(),
+                Some(STALE_PENDING_NOTIFICATION_DETAIL),
+                "{id}"
+            );
+            assert_eq!(notif.updated_unix_ms, 999, "{id}");
+            assert_eq!(notif.owner_pid, None, "{id}");
+            assert_eq!(notif.owner_socket, None, "{id}");
+        }
+        // Live other daemon's pending item must NOT be clobbered.
+        let kept_live_other = persisted
             .iter()
-            .find(|item| item.id == "gram-pending")
+            .find(|item| item.id == "gram-live-other")
             .unwrap();
-        assert_eq!(
-            reconciled.notification,
-            Some(GramNotificationStatus {
-                status: GramNotificationState::Failed,
-                target: Some("alpha".into()),
-                via: None,
-                detail: Some(STALE_PENDING_NOTIFICATION_DETAIL.to_string()),
-                updated_unix_ms: 999,
-            })
-        );
+        assert_eq!(kept_live_other.notification, live_other.notification);
+
         // Settled and non-notified items remain untouched.
         let kept_delivered = persisted
             .iter()
@@ -981,20 +1148,68 @@ mod tests {
             .unwrap();
         assert_eq!(kept_plain.notification, None);
 
-        // Second run finds zero pending items and does not rewrite timestamps.
+        // Second run finds zero stale pending items and does not rewrite timestamps.
         assert_eq!(
-            reconcile_stale_pending_notifications_in(&dir, 1234).unwrap(),
+            reconcile_stale_pending_notifications_in_with(
+                &dir,
+                1234,
+                my_pid,
+                Some("/tmp/herdr-b.sock"),
+                Some(predecessor_pid),
+                is_alive,
+            )
+            .unwrap(),
             0
         );
         let persisted_again = try_load_in(&dir).unwrap();
         assert_eq!(
-            persisted_again[0]
+            persisted_again
+                .iter()
+                .find(|item| item.id == "gram-legacy-pending")
+                .unwrap()
                 .notification
                 .as_ref()
                 .unwrap()
                 .updated_unix_ms,
             999
         );
+
+        // Real OS check: an item owned by our own live PID on another socket is
+        // preserved when another daemon PID starts up using `process_exists`.
+        let real_dir = unique_temp_dir("reconcile-real-live-pid");
+        let mut real_live = item("gram-real-live", 40);
+        real_live.notification = Some(GramNotificationStatus {
+            status: GramNotificationState::Pending,
+            target: Some("live".into()),
+            via: None,
+            detail: None,
+            updated_unix_ms: 40,
+            owner_pid: Some(std::process::id()),
+            owner_socket: Some("/tmp/herdr-live-a.sock".into()),
+        });
+        append_in(&real_dir, real_live.clone()).unwrap();
+        assert_eq!(
+            reconcile_stale_pending_notifications_in_with(
+                &real_dir,
+                2000,
+                std::process::id().wrapping_add(99999),
+                Some("/tmp/herdr-live-b.sock"),
+                None,
+                crate::platform::process_exists,
+            )
+            .unwrap(),
+            0
+        );
+        let after_real = try_load_in(&real_dir).unwrap();
+        assert_eq!(
+            after_real
+                .iter()
+                .find(|item| item.id == "gram-real-live")
+                .unwrap()
+                .notification,
+            real_live.notification
+        );
+        let _ = std::fs::remove_dir_all(&real_dir);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -185,6 +185,12 @@ pub struct GramListParams {
     /// page 1 forever while the reader scrolled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_id: Option<String>,
+    /// Internal only: set by the owner-browser gate (`owner_gate`) so
+    /// `gram.list` omits `reply_target` on relayed/remote rows that an owner
+    /// browser is forbidden from replying to. Never read from the wire.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub local_only: bool,
 }
 
 /// `gram.grab` — an agent claims a shared-queue item. The claim is first-wins and

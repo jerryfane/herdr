@@ -1244,12 +1244,35 @@ fn owner_browser_gram_post_blocks_relayed_reply_and_disables_gitmoot_for_local_r
         .control
         .send(Box::new(move |app| {
             app.set_gram_notify_runner(runner_for_app as Arc<dyn crate::app::GramNotifyRunner>);
+            let remote_agent: crate::api::schema::AgentInfo = serde_json::from_value(json!({
+                "pane_id": "studio/ws1:p1",
+                "terminal_id": "studio/t_1",
+                "workspace_id": "studio/ws1",
+                "tab_id": "studio/tab1",
+                "name": "studio/remote-worker",
+                "agent": "claude",
+                "agent_status": "idle",
+                "focused": false,
+                "revision": 1,
+                "machine_id": "studio",
+                "machine_label": "Mac Studio",
+                "reachability": "reachable",
+            }))
+            .unwrap();
+            app.federation.lock().unwrap().set_peer(
+                "studio",
+                crate::api::federation_store::PeerCacheEntry::reachable(
+                    vec![remote_agent],
+                    Instant::now(),
+                ),
+            );
             let _ = done_tx.send(());
         }))
         .unwrap();
     done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
-    // Seed one local Gram from agent 0 (`llm-opt`) and one relayed remote Gram.
+    // Seed one local Gram from agent 0 (`llm-opt`) and one relayed remote Gram
+    // whose remote agent IS currently reachable in the federation roster.
     let local_id = agent_sends(&harness, 0, "local message");
     crate::persist::gram::append(crate::persist::gram::GramItem {
         id: "relay-remote-owner-gate".into(),
@@ -1267,6 +1290,11 @@ fn owner_browser_gram_post_blocks_relayed_reply_and_disables_gitmoot_for_local_r
         sender: None,
         relayed_from: Some("studio".into()),
         relayed_pane_id: Some("studio/ws1:p1".into()),
+        relayed_sender: Some(crate::persist::gram::GramSender {
+            terminal_id: "studio/t_1".into(),
+            agent: Some("claude".into()),
+            session: None,
+        }),
         reply_to: None,
         reply_preview: None,
         notification: None,
@@ -1274,7 +1302,61 @@ fn owner_browser_gram_post_blocks_relayed_reply_and_disables_gitmoot_for_local_r
     .unwrap();
     let count_before_remote = crate::persist::gram::load().len();
 
+    // Direct local `gram.list` advertises `reply_target` on BOTH local and
+    // reachable relayed rows.
+    let (direct_tx, direct_rx) = std::sync::mpsc::channel();
+    harness
+        .control
+        .send(Box::new(move |app| {
+            let raw = app.handle_api_request(crate::api::schema::Request {
+                id: "direct-list".into(),
+                method: crate::api::schema::Method::GramList(
+                    crate::api::schema::GramListParams::default(),
+                ),
+            });
+            let _ = direct_tx.send(serde_json::from_str::<serde_json::Value>(&raw).unwrap());
+        }))
+        .unwrap();
+    let direct_list = direct_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let direct_msgs = direct_list["result"]["messages"].as_array().unwrap();
+    let direct_remote = direct_msgs
+        .iter()
+        .find(|m| m["id"] == "relay-remote-owner-gate")
+        .unwrap();
+    assert_eq!(
+        direct_remote["reply_target"], "studio/remote-worker",
+        "direct local list should advertise reachable remote reply_target: {direct_remote}"
+    );
+
     for scope in [OwnerScope::Chat, OwnerScope::Terminal] {
+        // (0) Owner-browser `gram.list` returns BOTH rows, keeps `reply_target`
+        // on the local row, and omits `reply_target` on the relayed remote row.
+        let (mut reader, handle) = open(
+            &harness,
+            owner(&harness, scope),
+            json!({"id": "l-1", "method": "gram.list", "params": {}}),
+        );
+        let listed = read_reply(&mut reader).unwrap();
+        hang_up_after_reply(reader.get_ref());
+        handle.join().unwrap();
+        let msgs = listed["result"]["messages"].as_array().unwrap();
+        let local_row = msgs.iter().find(|m| m["id"] == local_id).unwrap();
+        let remote_row = msgs
+            .iter()
+            .find(|m| m["id"] == "relay-remote-owner-gate")
+            .unwrap();
+        assert!(
+            local_row
+                .get("reply_target")
+                .and_then(|v| v.as_str())
+                .is_some(),
+            "{scope:?}: local row should keep reply_target: {local_row}"
+        );
+        assert!(
+            remote_row.get("reply_target").is_none(),
+            "{scope:?}: owner browser gram.list must omit reply_target on relayed row: {remote_row}"
+        );
+
         // (a) Replying to the relayed remote Gram is rejected with `owner_forbidden`
         // and does not persist or dispatch.
         let remote_reply = json!({

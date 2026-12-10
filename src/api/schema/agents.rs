@@ -490,6 +490,13 @@ cli_params! {
         #[serde(skip)]
         #[schemars(skip)]
         pub(crate) guest_prompt: Option<super::GuestPromptContext> => Field::new(None::<super::GuestPromptContext>),
+        /// Server-only expected-occupant pin attached by internal Gram
+        /// notifications so a queued prompt cannot land on a pane whose
+        /// terminal, agent kind, or harness session changed after post time.
+        /// Never on the wire.
+        #[serde(skip)]
+        #[schemars(skip)]
+        pub(crate) expected_sender: Option<crate::persist::gram::GramSender> => Field::new(None::<crate::persist::gram::GramSender>),
     }
 }
 

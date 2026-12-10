@@ -191,22 +191,26 @@ impl ServerHandle {
     }
 }
 
-/// Maximum time an internal Gram notification waits for local `agent.prompt`
-/// submission confirmation (comfortably above survey dismissal + submit delay +
-/// slow PTY writes so deferred submissions return their real outcome).
-const INTERNAL_AGENT_PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
-const INTERNAL_AGENT_PROMPT_TIMEOUT_MESSAGE: &str =
-    "timed out waiting for prompt confirmation; delivery uncertain";
+/// Poll interval while an internal Gram notification waits on the app's
+/// deferred `agent.prompt` completion channel so shutdown never hangs.
+const INTERNAL_AGENT_PROMPT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const INTERNAL_AGENT_PROMPT_SHUTDOWN_MESSAGE: &str =
+    "server shutting down before prompt confirmation; delivery uncertain";
 
 /// Dispatch an internal owner-origin `agent.prompt` (used by Gram reply/direct
 /// notifications) to either a local pane or a federated peer, returning the raw
 /// JSON response line.
+///
+/// Local dispatches wait on the deferred `agent.prompt` completion channel
+/// rather than timing out prematurely while an accepted submission is still
+/// running, polling `running` so daemon shutdown never hangs.
 pub(crate) fn dispatch_internal_agent_prompt(
     api_tx: &ApiRequestSender,
     federation_manager: Option<&FederationPeerManager>,
     running: &Arc<AtomicBool>,
     target: &str,
     text: &str,
+    expected_sender: Option<crate::persist::gram::GramSender>,
 ) -> String {
     let request_id = format!("gram-notify:{}", crate::persist::gram::new_id());
     let remote = target.split_once('/');
@@ -219,6 +223,11 @@ pub(crate) fn dispatch_internal_agent_prompt(
             wait: None,
             input_source: Some(crate::api::schema::InputSource::App),
             guest_prompt: None,
+            expected_sender: if remote.is_some() {
+                None
+            } else {
+                expected_sender
+            },
         }),
     };
     if let Some((alias, _)) = remote {
@@ -233,13 +242,51 @@ pub(crate) fn dispatch_internal_agent_prompt(
         let stamp = route.stamp();
         return proxy_federated_response(&route, &stamp, &request, running);
     }
-    dispatch_to_app(
+    dispatch_internal_local_request(request, api_tx, running)
+}
+
+fn dispatch_internal_local_request(
+    request: Request,
+    api_tx: &ApiRequestSender,
+    running: &Arc<AtomicBool>,
+) -> String {
+    let request_id = request.id.clone();
+    let (respond_to, response_rx) = std::sync::mpsc::channel();
+    if let Err(err) = api_tx.send(ApiRequestMessage {
         request,
-        api_tx,
-        Some(INTERNAL_AGENT_PROMPT_TIMEOUT),
-        None,
-        Some(("timeout", INTERNAL_AGENT_PROMPT_TIMEOUT_MESSAGE)),
-    )
+        respond_to,
+        response_write_complete: None,
+    }) {
+        return error_response_json(
+            request_id,
+            "server_unavailable",
+            format!("failed to dispatch request: {err}"),
+        );
+    }
+    loop {
+        match response_rx.recv_timeout(INTERNAL_AGENT_PROMPT_POLL_INTERVAL) {
+            Ok(response) => return response,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return error_response_json(
+                    request_id,
+                    "server_unavailable",
+                    "request handling failed: app response channel closed".into(),
+                );
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if !running.load(Ordering::Acquire) {
+                    if let Ok(response) = response_rx.try_recv() {
+                        return response;
+                    }
+                    return error_response_json(
+                        request_id,
+                        "server_unavailable",
+                        INTERNAL_AGENT_PROMPT_SHUTDOWN_MESSAGE.into(),
+                    );
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn start_server_with_stop_control(
@@ -3757,6 +3804,7 @@ fn caller_timeout_dispatch_uses_timeout_error() {
             method: Method::AgentPrompt(crate::api::schema::AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                expected_sender: None,
                 target: "reviewer".into(),
                 text: "review this".into(),
                 wait: None,
@@ -3771,31 +3819,59 @@ fn caller_timeout_dispatch_uses_timeout_error() {
 
 #[cfg(test)]
 #[test]
-fn internal_agent_prompt_timeout_reports_uncertain_delivery() {
-    assert!(INTERNAL_AGENT_PROMPT_TIMEOUT >= Duration::from_secs(60));
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let response = dispatch_to_app(
-        Request {
-            id: "gram-notify:timeout".into(),
-            method: Method::AgentPrompt(crate::api::schema::AgentPromptParams {
-                input_source: Some(crate::api::schema::InputSource::App),
-                guest_prompt: None,
-                target: "ws1:p1".into(),
-                text: "ping".into(),
-                wait: None,
-            }),
-        },
-        &tx,
-        Some(Duration::ZERO),
-        None,
-        Some(("timeout", INTERNAL_AGENT_PROMPT_TIMEOUT_MESSAGE)),
-    );
-    let error: ErrorResponse = serde_json::from_str(&response).unwrap();
-    assert_eq!(error.error.code, "timeout");
-    assert_eq!(
-        error.error.message,
-        "timed out waiting for prompt confirmation; delivery uncertain"
-    );
+fn internal_agent_prompt_waits_for_deferred_reply_and_exits_on_shutdown() {
+    // 1. A deferred local `agent.prompt` reply arriving after multiple poll
+    //    intervals is awaited cleanly without prematurely persisting `failed`.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ApiRequestMessage>();
+    let running = Arc::new(AtomicBool::new(true));
+    let expected = crate::persist::gram::GramSender {
+        terminal_id: "t_42".into(),
+        agent: Some("claude".into()),
+        session: None,
+    };
+    let expected_for_check = expected.clone();
+    let responder = std::thread::spawn(move || {
+        let msg = rx.blocking_recv().expect("request dispatched");
+        match &msg.request.method {
+            Method::AgentPrompt(params) => {
+                assert_eq!(params.target, "ws1:p1");
+                assert_eq!(params.expected_sender.as_ref(), Some(&expected_for_check));
+            }
+            other => panic!("unexpected method: {other:?}"),
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        let _ = msg.respond_to.send(
+            serde_json::json!({
+                "id": msg.request.id,
+                "result": { "type": "agent_prompted" }
+            })
+            .to_string(),
+        );
+    });
+    let ok_response =
+        dispatch_internal_agent_prompt(&tx, None, &running, "ws1:p1", "ping", Some(expected));
+    responder.join().unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&ok_response).unwrap();
+    assert_eq!(parsed["result"]["type"], "agent_prompted", "{parsed}");
+
+    // 2. When `running` flips to false during shutdown before a reply arrives,
+    //    the waiter exits promptly with an honest uncertain-delivery error.
+    let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel::<ApiRequestMessage>();
+    let running2 = Arc::new(AtomicBool::new(true));
+    let running2_flip = Arc::clone(&running2);
+    let stopper = std::thread::spawn(move || {
+        let _held = rx2.blocking_recv().expect("request dispatched");
+        std::thread::sleep(Duration::from_millis(50));
+        running2_flip.store(false, Ordering::Release);
+        // Keep `_held` alive long enough for the waiter to observe shutdown.
+        std::thread::sleep(Duration::from_millis(250));
+    });
+    let shutdown_response =
+        dispatch_internal_agent_prompt(&tx2, None, &running2, "ws1:p1", "ping", None);
+    stopper.join().unwrap();
+    let error: ErrorResponse = serde_json::from_str(&shutdown_response).unwrap();
+    assert_eq!(error.error.code, "server_unavailable");
+    assert_eq!(error.error.message, INTERNAL_AGENT_PROMPT_SHUTDOWN_MESSAGE);
 }
 
 fn error_response_json(id: String, code: &str, message: String) -> String {
@@ -6184,6 +6260,7 @@ mod federation_tests {
             Method::AgentPrompt(AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                expected_sender: None,
                 target: "a".into(),
                 text: "hi".into(),
                 wait: None,
@@ -6279,6 +6356,7 @@ mod federation_tests {
             Method::AgentPrompt(AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                expected_sender: None,
                 target: "a".into(),
                 text: "hi".into(),
                 wait: None,
@@ -8411,6 +8489,7 @@ mod federation_tests {
         let mut prompt = Method::AgentPrompt(AgentPromptParams {
             input_source: None,
             guest_prompt: None,
+            expected_sender: None,
             target: "remote/a".into(),
             text: "hi".into(),
             wait: None,

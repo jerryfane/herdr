@@ -24,7 +24,7 @@ pub(crate) mod agent;
 mod api;
 mod completion;
 mod fence;
-mod gram;
+pub(crate) mod gram;
 mod guest;
 mod integration;
 mod machine;

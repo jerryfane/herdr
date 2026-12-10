@@ -360,6 +360,7 @@ mod tests {
             sender: None,
             relayed_from: None,
             relayed_pane_id: None,
+            relayed_sender: None,
             reply_to: None,
             reply_preview: None,
             notification: None,

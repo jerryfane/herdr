@@ -451,8 +451,11 @@ impl HeadlessServer {
 
         self.app
             .set_federation_manager(api_server.federation_manager());
-        self.app
-            .set_api_server_channels(api_tx, api_server.running());
+        self.app.set_api_server_channels(
+            api_tx,
+            Some(api_server.federation_manager()),
+            api_server.running(),
+        );
         self.app
             .set_direct_input_registry(api_server.direct_input_registry());
         self.api_server = Some(api_server);

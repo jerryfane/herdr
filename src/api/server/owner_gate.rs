@@ -594,11 +594,19 @@ fn serve_request(
         | Method::GramUploadChunk(_)
         | Method::GramUploadDiscard(_)
         | Method::GramDelete(_)) => {
-            if let Method::GramPost(params) = &mut method {
-                // Confine owner-browser posts/replies to this machine: never
-                // reply to relayed remote grams, dispatch federated prompts,
-                // or invoke `gitmoot message send`.
-                params.local_only = true;
+            match &mut method {
+                Method::GramPost(params) => {
+                    // Confine owner-browser posts/replies to this machine: never
+                    // reply to relayed remote grams, dispatch federated prompts,
+                    // or invoke `gitmoot message send`.
+                    params.local_only = true;
+                }
+                Method::GramList(params) => {
+                    // Omit `reply_target` on relayed/remote rows that this
+                    // owner browser is forbidden from replying to.
+                    params.local_only = true;
+                }
+                _ => {}
             }
             let request = Request {
                 id: id.clone(),

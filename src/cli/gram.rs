@@ -447,6 +447,7 @@ fn gram_list(args: &[String]) -> std::io::Result<i32> {
             limit: parsed.limit,
             // One-shot read: nothing here scrolls, so there is no cursor to carry.
             before_id: None,
+            local_only: false,
         }),
     })?;
     // Redact credential-looking bodies before printing so a routine `gram list`
@@ -511,13 +512,29 @@ fn redact_message_info(response: &mut serde_json::Value) {
     }
 }
 
-/// Redact the credential-looking span in one message object's `text` field, in
-/// place. Leaves every other field untouched.
+/// Redact credential-looking spans in one message object's `text` and
+/// `reply_preview.text_excerpt` fields, in place. Leaves every other field
+/// untouched.
 fn redact_message_text(message: &mut serde_json::Value) {
     if let Some(text) = message.get("text").and_then(|t| t.as_str()) {
         let redacted = redact_credentials(text);
         if redacted != text {
             message["text"] = serde_json::Value::String(redacted);
+        }
+    }
+    if let Some(excerpt) = message
+        .get("reply_preview")
+        .and_then(|preview| preview.get("text_excerpt"))
+        .and_then(|t| t.as_str())
+    {
+        let redacted = redact_credentials(excerpt);
+        if redacted != excerpt {
+            if let Some(preview) = message
+                .get_mut("reply_preview")
+                .and_then(|preview| preview.as_object_mut())
+            {
+                preview.insert("text_excerpt".into(), serde_json::Value::String(redacted));
+            }
         }
     }
 }
@@ -935,7 +952,7 @@ fn should_refuse_download(name: &str, bytes: &[u8], reveal: bool) -> bool {
 /// messages. Each detected secret becomes `[redacted credential, N chars]` (or
 /// `[redacted private key, N chars]` for a PEM block), N being the redacted
 /// length. Pure — unit-tested over the prefix set.
-fn redact_credentials(text: &str) -> String {
+pub(crate) fn redact_credentials(text: &str) -> String {
     let collapsed = redact_pem_blocks(text);
     let mut out = String::with_capacity(collapsed.len());
     let mut token = String::new();
@@ -1611,6 +1628,49 @@ mod tests {
             msgs[1]["text"], "nothing secret here",
             "clean body unchanged"
         );
+    }
+
+    #[test]
+    fn redact_gram_response_redacts_reply_preview_excerpt() {
+        let secret = format!("sk-proj-{}", filler());
+        let mut response = serde_json::json!({
+            "result": { "messages": [
+                {
+                    "id": "gram-reply",
+                    "text": "ack, rotating it now",
+                    "reply_to": "gram-parent",
+                    "reply_preview": {
+                        "id": "gram-parent",
+                        "from": "alpha",
+                        "text_excerpt": format!("token is {secret}"),
+                        "has_file": false
+                    }
+                },
+                {
+                    "id": "gram-clean",
+                    "text": "all good",
+                    "reply_preview": {
+                        "id": "gram-p2",
+                        "from": "beta",
+                        "text_excerpt": "build green",
+                        "has_file": false
+                    }
+                }
+            ], "type": "gram_list" }
+        });
+        redact_gram_response(&mut response);
+        let msgs = response["result"]["messages"].as_array().unwrap();
+        let excerpt = msgs[0]["reply_preview"]["text_excerpt"].as_str().unwrap();
+        assert!(
+            excerpt.contains("[redacted credential,"),
+            "reply_preview.text_excerpt must be redacted: {excerpt}"
+        );
+        assert!(
+            !excerpt.contains(&secret),
+            "secret must not leak in reply_preview.text_excerpt: {excerpt}"
+        );
+        assert_eq!(msgs[0]["reply_preview"]["id"], "gram-parent");
+        assert_eq!(msgs[1]["reply_preview"]["text_excerpt"], "build green");
     }
 
     #[test]

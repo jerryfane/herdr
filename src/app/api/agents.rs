@@ -1407,9 +1407,24 @@ impl App {
                 "agent prompt must not be empty",
             ));
         }
-        let resolved = match self.resolve_agent_target(&params.target) {
-            Ok(resolved) => resolved,
-            Err(err) => return Err(encode_error_body(id, self.agent_target_error_body(err))),
+        let resolved = if let Some(expected) = params
+            .expected_sender
+            .as_ref()
+            .filter(|expected| !expected.terminal_id.trim().is_empty())
+        {
+            let Some(resolved) = self.terminal_target_for_terminal_id(&expected.terminal_id) else {
+                return Err(encode_error(
+                    id,
+                    "agent_not_found",
+                    "originating pane is no longer running",
+                ));
+            };
+            resolved
+        } else {
+            match self.resolve_agent_target(&params.target) {
+                Ok(resolved) => resolved,
+                Err(err) => return Err(encode_error_body(id, self.agent_target_error_body(err))),
+            }
         };
         let Some(terminal_id) = self
             .state
@@ -1423,6 +1438,57 @@ impl App {
         let Some(terminal) = self.state.terminals.get(&terminal_id) else {
             return Err(agent_not_found(id, &params.target));
         };
+        if let Some(expected) = params.expected_sender.as_ref() {
+            if !expected.terminal_id.trim().is_empty()
+                && terminal_id.as_str().trim() != expected.terminal_id.trim()
+            {
+                return Err(encode_error(
+                    id,
+                    "agent_not_found",
+                    "originating pane now hosts a different terminal",
+                ));
+            }
+            if !terminal.is_agent_terminal() {
+                return Err(encode_error(
+                    id,
+                    "agent_not_found",
+                    "originating pane is no longer running an agent",
+                ));
+            }
+            if let Some(expected_agent) = expected
+                .agent
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                if terminal.effective_agent_label().map(str::trim) != Some(expected_agent) {
+                    return Err(encode_error(
+                        id,
+                        "agent_not_found",
+                        "originating pane now hosts a different agent or session",
+                    ));
+                }
+            }
+            if let Some(expected_session) = expected
+                .session
+                .as_ref()
+                .filter(|session| !session.value.trim().is_empty())
+            {
+                let current = crate::app::creation::terminal_agent_session_info(terminal);
+                let matches = current.as_ref().is_some_and(|current| {
+                    current.agent == expected_session.agent
+                        && current.kind == expected_session.kind
+                        && current.value == expected_session.value
+                });
+                if !matches {
+                    return Err(encode_error(
+                        id,
+                        "agent_not_found",
+                        "originating pane now hosts a different agent or session",
+                    ));
+                }
+            }
+        }
         if self.terminal_restore_failed(terminal) {
             // Listed by `agent.list`, so "not found" alone reads as a transient miss, and
             // the readiness guards below would answer `agent_not_ready` for a cold restore
@@ -3541,6 +3607,7 @@ mod tests {
                 wait: None,
                 input_source: None,
                 guest_prompt: None,
+                expected_sender: None,
             },
         );
         let success: SuccessResponse = serde_json::from_str(&response).unwrap();
@@ -3642,6 +3709,7 @@ mod tests {
             AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                expected_sender: None,
                 target: public_pane_id,
                 text: "A != B".into(),
                 wait: None,
@@ -3687,6 +3755,7 @@ mod tests {
             AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                expected_sender: None,
                 target: "reviewer".into(),
                 text: "A != B".into(),
                 wait: None,
@@ -3712,6 +3781,7 @@ mod tests {
             AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                expected_sender: None,
                 target: "opencode".into(),
                 text: "wrong target".into(),
                 wait: None,
@@ -3911,6 +3981,7 @@ mod tests {
             AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                expected_sender: None,
                 target,
                 text: "api prompt".into(),
                 wait: None,
@@ -3992,6 +4063,7 @@ mod tests {
             AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                expected_sender: None,
                 target: target.clone(),
                 text: "prompt a".into(),
                 wait: None,
@@ -4015,6 +4087,7 @@ mod tests {
             AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                expected_sender: None,
                 target,
                 text: "prompt b".into(),
                 wait: None,
@@ -4068,6 +4141,7 @@ mod tests {
             AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                expected_sender: None,
                 target,
                 text: "stranded text".into(),
                 wait: None,
@@ -4133,6 +4207,7 @@ mod tests {
             AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                expected_sender: None,
                 target: "reviewer".into(),
                 text: "hello".into(),
                 wait: None,
@@ -4169,6 +4244,7 @@ mod tests {
                 AgentPromptParams {
                     input_source: None,
                     guest_prompt: None,
+                    expected_sender: None,
                     target: target.into(),
                     text: text.into(),
                     wait: None,
@@ -4204,6 +4280,7 @@ mod tests {
             AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                expected_sender: None,
                 target: "reviewer".into(),
                 text: "unrelated prompt".into(),
                 wait: None,
@@ -4246,6 +4323,7 @@ mod tests {
             AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                expected_sender: None,
                 target: "reviewer".into(),
                 text: "A != B".into(),
                 wait: None,
@@ -4287,6 +4365,7 @@ mod tests {
             AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                expected_sender: None,
                 target: "reviewer".into(),
                 text: "hello".into(),
                 wait: None,
@@ -4341,6 +4420,7 @@ mod tests {
                 AgentPromptParams {
                     input_source: None,
                     guest_prompt: None,
+                    expected_sender: None,
                     target: "reviewer".into(),
                     text: input.into(),
                     wait: None,
@@ -4390,6 +4470,7 @@ mod tests {
                 method: crate::api::schema::Method::AgentPrompt(AgentPromptParams {
                     input_source: None,
                     guest_prompt: None,
+                    expected_sender: None,
                     target: "reviewer".into(),
                     text: "continue work".into(),
                     wait: None,
@@ -4485,6 +4566,7 @@ mod tests {
             AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                expected_sender: None,
                 target: "reviewer".into(),
                 text: "never paste into stuck survey".into(),
                 wait: None,
@@ -4531,6 +4613,7 @@ mod tests {
                 method: crate::api::schema::Method::AgentPrompt(AgentPromptParams {
                     input_source: None,
                     guest_prompt: None,
+                    expected_sender: None,
                     target: "reviewer".into(),
                     text: "do not paste into ask dialog".into(),
                     wait: None,
@@ -4605,6 +4688,7 @@ mod tests {
                     method: crate::api::schema::Method::AgentPrompt(AgentPromptParams {
                         input_source: None,
                         guest_prompt: None,
+                        expected_sender: None,
                         target: "reviewer".into(),
                         text: "never paste into unverified screen".into(),
                         wait: None,
@@ -4667,6 +4751,7 @@ mod tests {
             AgentPromptParams {
                 input_source: Some(crate::api::schema::InputSource::App),
                 guest_prompt: None,
+                expected_sender: None,
                 target: "reviewer".into(),
                 text: "owner prompt that never writes".into(),
                 wait: None,
@@ -4728,6 +4813,7 @@ mod tests {
                 method: crate::api::schema::Method::AgentPrompt(AgentPromptParams {
                     input_source: Some(crate::api::schema::InputSource::App),
                     guest_prompt: None,
+                    expected_sender: None,
                     target: "reviewer".into(),
                     text: "wait for real composer".into(),
                     wait: None,
@@ -5637,6 +5723,7 @@ mod tests {
             AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                expected_sender: None,
                 target: "reviewer".into(),
                 text: "normal prompt".into(),
                 wait: None,
@@ -5685,6 +5772,7 @@ mod tests {
                 method: crate::api::schema::Method::AgentPrompt(AgentPromptParams {
                     input_source: None,
                     guest_prompt: None,
+                    expected_sender: None,
                     target: "reviewer".into(),
                     text: "first".into(),
                     wait: None,
@@ -5698,6 +5786,7 @@ mod tests {
                 method: crate::api::schema::Method::AgentPrompt(AgentPromptParams {
                     input_source: None,
                     guest_prompt: None,
+                    expected_sender: None,
                     target: "reviewer".into(),
                     text: "second".into(),
                     wait: None,
@@ -5923,6 +6012,7 @@ mod tests {
                 wait: None,
                 input_source: None,
                 guest_prompt: None,
+                expected_sender: None,
             },
         );
         let success: SuccessResponse = serde_json::from_str(&response).unwrap();
@@ -5947,6 +6037,7 @@ mod tests {
                     wait: None,
                     input_source: None,
                     guest_prompt: None,
+                    expected_sender: None,
                 },
             );
             let success: SuccessResponse = serde_json::from_str(&response).unwrap();
@@ -6029,6 +6120,7 @@ mod tests {
                 AgentPromptParams {
                     input_source: None,
                     guest_prompt: None,
+                    expected_sender: None,
                     target: "reviewer".into(),
                     text: raw.into(),
                     wait: None,
@@ -6078,6 +6170,7 @@ mod tests {
             AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                expected_sender: None,
                 target: "reviewer".into(),
                 text: "hello".into(),
                 wait: None,
@@ -6209,6 +6302,7 @@ mod tests {
             AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                expected_sender: None,
                 target: "reviewer".into(),
                 text: "follow-up".into(),
                 wait: None,
@@ -6316,6 +6410,7 @@ mod tests {
             AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                expected_sender: None,
                 target: "reviewer".into(),
                 text: "A != B".into(),
                 wait: None,
@@ -8953,6 +9048,7 @@ mod tests {
                 wait: None,
                 input_source: None,
                 guest_prompt: None,
+                expected_sender: None,
             },
         )
         .recv_timeout(Duration::from_secs(2))
@@ -9079,6 +9175,7 @@ mod tests {
                 wait: None,
                 input_source: None,
                 guest_prompt: None,
+                expected_sender: None,
             },
         );
         assert!(response.contains("\"result\""), "{response}");
@@ -11722,6 +11819,7 @@ mod tests {
                         wait: None,
                         input_source,
                         guest_prompt: None,
+                        expected_sender: None,
                     },
                 );
                 assert!(response.contains("\"result\""), "{response}");
@@ -11818,6 +11916,7 @@ mod tests {
                         name: "Ana".into(),
                         raw_text: "fix the build".into(),
                     }),
+                    expected_sender: None,
                 },
             );
             assert!(response.contains("\"result\""), "{response}");
@@ -11929,6 +12028,7 @@ mod tests {
                     wait: None,
                     input_source: None,
                     guest_prompt: None,
+                    expected_sender: None,
                 },
             );
             assert!(response.contains("\"error\""), "{response}");
@@ -12032,6 +12132,7 @@ mod tests {
                     wait: None,
                     input_source: None,
                     guest_prompt: None,
+                    expected_sender: None,
                 },
             )
             .recv_timeout(Duration::from_secs(1))

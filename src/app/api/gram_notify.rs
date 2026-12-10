@@ -52,6 +52,10 @@ pub(crate) struct PendingNotifyTarget {
     pub local_agent_name: Option<String>,
     /// Local public pane id (`wsN:pM`) for Gitmoot org-chart `pane` matching.
     pub local_pane_id: Option<String>,
+    /// Verified local occupant (`terminal_id`, agent kind, harness session)
+    /// captured when the post was accepted, so a queued local `agent.prompt`
+    /// cannot land on a replacement occupant/session in the same pane.
+    pub expected_local_sender: Option<crate::persist::gram::GramSender>,
     /// Concrete `agent.prompt` target (`pane_id` for local, `<alias>/<pane>`
     /// for federated remote), or `None` when no live pane was found at post time.
     pub prompt_target: Option<String>,
@@ -85,6 +89,17 @@ pub(crate) struct GitmootOrgEntry {
     pub pane: Option<String>,
 }
 
+/// Error classification for `gitmoot message send`.
+///
+/// Only [`Self::DefiniteNotSent`] may fall back to `agent.prompt`;
+/// [`Self::Ambiguous`] means `gitmoot` may already have committed the inbox
+/// message, so falling back would risk duplicate delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GitmootSendError {
+    DefiniteNotSent(String),
+    Ambiguous(String),
+}
+
 /// Abstraction over Gitmoot CLI invocations for deterministic testing.
 pub(crate) trait GitmootClient: Send + Sync {
     fn lookup_role(
@@ -92,12 +107,17 @@ pub(crate) trait GitmootClient: Send + Sync {
         local_agent_name: Option<&str>,
         local_pane_id: Option<&str>,
     ) -> Option<String>;
-    fn send_message(&self, role: &str, text: &str) -> Result<Option<String>, String>;
+    fn send_message(&self, role: &str, text: &str) -> Result<Option<String>, GitmootSendError>;
 }
 
 /// Abstraction over `herdr` `agent.prompt` dispatch for deterministic testing.
 pub(crate) trait AgentPromptClient: Send + Sync {
-    fn prompt(&self, target: &str, text: &str) -> String;
+    fn prompt(
+        &self,
+        target: &str,
+        text: &str,
+        expected_sender: Option<&crate::persist::gram::GramSender>,
+    ) -> String;
 }
 
 /// Dispatcher for background Gram notifications. Production startup wires
@@ -198,11 +218,17 @@ pub(crate) fn truncate_reply_excerpt(text: &str) -> String {
 }
 
 /// Snapshot a parent `GramItem` into a bounded `GramReplyPreview`.
+///
+/// Applies default CLI credential redaction BEFORE whitespace normalization and
+/// truncation so persisted/wire reply previews never leak API keys or private
+/// keys and truncation can never slice a secret mid-token so it escapes
+/// redaction.
 pub(crate) fn build_reply_preview(parent: &GramItem) -> StoredReplyPreview {
+    let redacted = crate::cli::gram::redact_credentials(&parent.text);
     StoredReplyPreview {
         id: parent.id.clone(),
         from: parent.from.clone(),
-        text_excerpt: truncate_reply_excerpt(&parent.text),
+        text_excerpt: truncate_reply_excerpt(&redacted),
         has_file: parent.file.is_some() || parent.expired_file.is_some(),
     }
 }
@@ -246,8 +272,35 @@ pub(crate) fn sanitize_attachment_filename(name: &str) -> String {
     }
 }
 
-/// Format the concise notification message sent to Gitmoot or `agent.prompt`.
-pub(crate) fn format_notification_text(job: &GramNotifyJob) -> String {
+fn append_attachment_hint(msg: &mut String, message_id: &str, file_name: Option<&str>) {
+    if let Some(file_name) = file_name {
+        let safe_name = sanitize_attachment_filename(file_name);
+        msg.push_str(&format!(
+            "\nAttachment: {safe_name} — download with: herdr gram get-file {message_id} -o {safe_name}"
+        ));
+    }
+}
+
+/// Format a metadata-only notification for `gitmoot message send` so private
+/// Gram body text is never exposed in process command-line arguments (`argv`).
+pub(crate) fn format_gitmoot_notification_text(job: &GramNotifyJob) -> String {
+    let mut msg = match &job.reply_to {
+        Some(parent_id) => format!(
+            "Owner replied to Gram {parent_id} (new msg {}). Read with: herdr gram list",
+            job.message_id
+        ),
+        None => format!(
+            "New owner Gram ({}). Read with: herdr gram list",
+            job.message_id
+        ),
+    };
+    append_attachment_hint(&mut msg, &job.message_id, job.file_name.as_deref());
+    msg
+}
+
+/// Format the concise notification message sent via in-process `agent.prompt`
+/// (never passed on process `argv`).
+pub(crate) fn format_prompt_notification_text(job: &GramNotifyJob) -> String {
     let body = sanitize_notification_body(&job.text, MAX_NOTIFICATION_TEXT_CHARS);
     let mut msg = match (&job.reply_to, body.is_empty()) {
         (Some(parent_id), false) => format!(
@@ -261,13 +314,7 @@ pub(crate) fn format_notification_text(job: &GramNotifyJob) -> String {
         (None, false) => format!("Owner Gram ({}): {body}", job.message_id),
         (None, true) => format!("Owner Gram ({}) with an attachment.", job.message_id),
     };
-    if let Some(file_name) = &job.file_name {
-        let safe_name = sanitize_attachment_filename(file_name);
-        msg.push_str(&format!(
-            "\nAttachment: {safe_name} — download with: herdr gram get-file {} -o /tmp/herdr-gram-{}-{safe_name}",
-            job.message_id, job.message_id
-        ));
-    }
+    append_attachment_hint(&mut msg, &job.message_id, job.file_name.as_deref());
     msg
 }
 
@@ -352,6 +399,8 @@ pub(crate) fn map_agent_prompt_response(
             via: Some("pane_prompt".to_string()),
             detail: Some("unexpected response from agent.prompt".to_string()),
             updated_unix_ms: now_ms,
+            owner_pid: None,
+            owner_socket: None,
         };
     };
     if value
@@ -366,6 +415,8 @@ pub(crate) fn map_agent_prompt_response(
             via: Some("pane_prompt".to_string()),
             detail: None,
             updated_unix_ms: now_ms,
+            owner_pid: None,
+            owner_socket: None,
         };
     }
     if let Some(error) = value.get("error") {
@@ -393,6 +444,8 @@ pub(crate) fn map_agent_prompt_response(
             via: Some("pane_prompt".to_string()),
             detail: (!detail.is_empty()).then_some(detail),
             updated_unix_ms: now_ms,
+            owner_pid: None,
+            owner_socket: None,
         };
     }
     StoredNotificationStatus {
@@ -401,17 +454,19 @@ pub(crate) fn map_agent_prompt_response(
         via: Some("pane_prompt".to_string()),
         detail: Some("unexpected response from agent.prompt".to_string()),
         updated_unix_ms: now_ms,
+        owner_pid: None,
+        owner_socket: None,
     }
 }
 
 /// Execute the full notification delivery pipeline (Gitmoot inbox first for
-/// registered local fleet roles on owner posts, falling back to `agent.prompt`).
+/// registered local fleet roles on owner posts, falling back to `agent.prompt`
+/// only when Gitmoot is not matched or definitely did not deliver).
 pub(crate) fn execute_notification(
     job: &GramNotifyJob,
     gitmoot: &dyn GitmootClient,
     prompt: &dyn AgentPromptClient,
 ) -> StoredNotificationStatus {
-    let formatted = format_notification_text(job);
     let now_ms = super::unix_millis_now();
 
     // Step 1: Gitmoot inbox (authenticated owner posts targeting local fleet roles only).
@@ -424,7 +479,8 @@ pub(crate) fn execute_notification(
             job.target.local_pane_id.as_deref(),
         ) {
             if role != "owner" {
-                match gitmoot.send_message(&role, &formatted) {
+                let gitmoot_text = format_gitmoot_notification_text(job);
+                match gitmoot.send_message(&role, &gitmoot_text) {
                     Ok(msg_id) => {
                         return StoredNotificationStatus {
                             status: StoredNotificationState::DeliveredInbox,
@@ -432,15 +488,34 @@ pub(crate) fn execute_notification(
                             via: Some("gitmoot".to_string()),
                             detail: msg_id.map(|id| format!("message {id}")),
                             updated_unix_ms: super::unix_millis_now(),
+                            owner_pid: None,
+                            owner_socket: None,
                         };
                     }
-                    Err(err) => {
+                    Err(GitmootSendError::DefiniteNotSent(err)) => {
                         warn!(
                             role = %role,
                             message_id = %job.message_id,
                             err = %err,
-                            "gitmoot message send failed; falling back to agent.prompt"
+                            "gitmoot message send failed before delivery; falling back to agent.prompt"
                         );
+                    }
+                    Err(GitmootSendError::Ambiguous(err)) => {
+                        warn!(
+                            role = %role,
+                            message_id = %job.message_id,
+                            err = %err,
+                            "gitmoot message send outcome uncertain; skipping agent.prompt fallback"
+                        );
+                        return StoredNotificationStatus {
+                            status: StoredNotificationState::Failed,
+                            target: Some(role),
+                            via: Some("gitmoot".to_string()),
+                            detail: Some(truncate_detail(&err)),
+                            updated_unix_ms: super::unix_millis_now(),
+                            owner_pid: None,
+                            owner_socket: None,
+                        };
                     }
                 }
             }
@@ -449,7 +524,12 @@ pub(crate) fn execute_notification(
 
     // Step 2: Fallback to Herdr `agent.prompt` (local or federated).
     if let Some(target) = job.target.prompt_target.as_deref() {
-        let raw = prompt.prompt(target, &formatted);
+        let prompt_text = format_prompt_notification_text(job);
+        let raw = prompt.prompt(
+            target,
+            &prompt_text,
+            job.target.expected_local_sender.as_ref(),
+        );
         return map_agent_prompt_response(
             &raw,
             &job.target.display_target,
@@ -470,6 +550,8 @@ pub(crate) fn execute_notification(
         detail: (!job.target.missing_pane_detail.is_empty())
             .then(|| job.target.missing_pane_detail.clone()),
         updated_unix_ms: now_ms,
+        owner_pid: None,
+        owner_socket: None,
     }
 }
 
@@ -546,7 +628,7 @@ impl CliGitmootClient {
                     None
                 }
             },
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Err(GitmootCommandError::NotFound(_)) => {
                 let mut guard = GITMOOT_ORG_CACHE
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
@@ -555,7 +637,9 @@ impl CliGitmootClient {
                 });
                 None
             }
-            Err(err) => {
+            Err(
+                GitmootCommandError::DefiniteNotSent(err) | GitmootCommandError::Ambiguous(err),
+            ) => {
                 warn!(err = %err, "gitmoot org chart lookup failed");
                 None
             }
@@ -573,16 +657,21 @@ impl GitmootClient for CliGitmootClient {
         match_gitmoot_role(&entries, local_agent_name, local_pane_id)
     }
 
-    fn send_message(&self, role: &str, text: &str) -> Result<Option<String>, String> {
-        // `gitmoot message send` currently only accepts positional `ROLE TEXT`
-        // arguments (no stdin or file input flag), so the message is passed
-        // directly in argv without a shell.
+    fn send_message(&self, role: &str, text: &str) -> Result<Option<String>, GitmootSendError> {
+        // `gitmoot message send` only accepts positional `ROLE TEXT` arguments,
+        // so `text` is strictly metadata-only (message IDs + CLI hints, never
+        // private Gram body text) and is invoked directly in argv without a shell.
         let stdout = run_gitmoot_command(
             &self.binary,
             &["message", "send", role, text, "--role", "owner", "--json"],
             GITMOOT_COMMAND_TIMEOUT,
         )
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| match err {
+            GitmootCommandError::NotFound(msg) | GitmootCommandError::DefiniteNotSent(msg) => {
+                GitmootSendError::DefiniteNotSent(msg)
+            }
+            GitmootCommandError::Ambiguous(msg) => GitmootSendError::Ambiguous(msg),
+        })?;
         Ok(parse_gitmoot_message_id(&stdout))
     }
 }
@@ -618,9 +707,23 @@ fn drain_bounded(
     Ok(rx)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GitmootCommandError {
+    NotFound(String),
+    DefiniteNotSent(String),
+    Ambiguous(String),
+}
+
+const GITMOOT_TIMEOUT_UNCERTAIN_DETAIL: &str =
+    "gitmoot inbox delivery timed out; delivery uncertain";
+
 /// Run `gitmoot <args>` directly (never through a shell) with a bounded timeout
 /// and bounded stdout/stderr capture.
-fn run_gitmoot_command(binary: &PathBuf, args: &[&str], timeout: Duration) -> io::Result<Vec<u8>> {
+fn run_gitmoot_command(
+    binary: &PathBuf,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Vec<u8>, GitmootCommandError> {
     let mut command = Command::new(binary);
     command
         .args(args)
@@ -630,19 +733,29 @@ fn run_gitmoot_command(binary: &PathBuf, args: &[&str], timeout: Duration) -> io
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     crate::platform::configure_status_command(&mut command);
-    let mut child = command.spawn()?;
+    let mut child = command.spawn().map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            GitmootCommandError::NotFound(err.to_string())
+        } else {
+            GitmootCommandError::DefiniteNotSent(err.to_string())
+        }
+    })?;
     let mut group = match crate::platform::StatusCommandGuard::from_std(&child) {
         Ok(group) => group,
         Err(err) => {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(err);
+            return Err(GitmootCommandError::Ambiguous(format!(
+                "gitmoot process tracking failed; delivery uncertain: {err}"
+            )));
         }
     };
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(io::Error::other("gitmoot pipes were not captured"));
+        return Err(GitmootCommandError::Ambiguous(
+            "gitmoot pipes were not captured; delivery uncertain".to_string(),
+        ));
     };
     let (stdout_rx, stderr_rx) =
         match drain_bounded(stdout).and_then(|o| Ok((o, drain_bounded(stderr)?))) {
@@ -650,26 +763,33 @@ fn run_gitmoot_command(binary: &PathBuf, args: &[&str], timeout: Duration) -> io
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(err);
+                return Err(GitmootCommandError::Ambiguous(format!(
+                    "gitmoot output capture failed; delivery uncertain: {err}"
+                )));
             }
         };
 
     let deadline = Instant::now() + timeout;
-    let timed_out = || {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("gitmoot did not exit within {}s", timeout.as_secs()),
-        )
-    };
     let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                group.terminate();
+                return Err(GitmootCommandError::Ambiguous(format!(
+                    "failed waiting for gitmoot; delivery uncertain: {err}"
+                )));
+            }
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
             group.terminate();
-            return Err(timed_out());
+            return Err(GitmootCommandError::Ambiguous(
+                GITMOOT_TIMEOUT_UNCERTAIN_DETAIL.to_string(),
+            ));
         }
         std::thread::sleep(Duration::from_millis(25));
     };
@@ -689,13 +809,25 @@ fn run_gitmoot_command(binary: &PathBuf, args: &[&str], timeout: Duration) -> io
         } else {
             format!("gitmoot exited with {status}: {}", truncate_detail(detail))
         };
-        return Err(io::Error::other(msg));
+        if status.code().is_some() {
+            return Err(GitmootCommandError::DefiniteNotSent(msg));
+        }
+        return Err(GitmootCommandError::Ambiguous(format!(
+            "{msg}; delivery uncertain"
+        )));
     }
     match stdout_rx.recv_timeout(remaining()) {
-        Ok(res) => res,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(timed_out()),
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(err)) => Err(GitmootCommandError::Ambiguous(format!(
+            "gitmoot output read failed; delivery uncertain: {err}"
+        ))),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(GitmootCommandError::Ambiguous(
+            GITMOOT_TIMEOUT_UNCERTAIN_DETAIL.to_string(),
+        )),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            Err(io::Error::other("gitmoot stdout reader panicked"))
+            Err(GitmootCommandError::Ambiguous(
+                "gitmoot stdout reader panicked; delivery uncertain".to_string(),
+            ))
         }
     }
 }
@@ -725,13 +857,19 @@ impl HerdrPromptClient {
 }
 
 impl AgentPromptClient for HerdrPromptClient {
-    fn prompt(&self, target: &str, text: &str) -> String {
+    fn prompt(
+        &self,
+        target: &str,
+        text: &str,
+        expected_sender: Option<&crate::persist::gram::GramSender>,
+    ) -> String {
         crate::api::dispatch_internal_agent_prompt(
             &self.api_tx,
             self.federation_manager.as_deref(),
             &self.running,
             target,
             text,
+            expected_sender.cloned(),
         )
     }
 }
@@ -891,6 +1029,8 @@ impl GramNotifyPool {
                                 via: None,
                                 detail: Some("notification worker panicked".to_string()),
                                 updated_unix_ms: super::unix_millis_now(),
+                                owner_pid: None,
+                                owner_socket: None,
                             }
                         }
                     };
@@ -918,6 +1058,8 @@ fn persist_failed_notification(job: &GramNotifyJob, detail: String) {
         via: None,
         detail: Some(truncate_detail(&detail)),
         updated_unix_ms: super::unix_millis_now(),
+        owner_pid: None,
+        owner_socket: None,
     };
     if let Err(err) =
         crate::persist::gram::update_notification_in(&job.store_dir, &job.message_id, status)
@@ -961,7 +1103,7 @@ mod tests {
 
     struct FakeGitmoot {
         entries: Vec<GitmootOrgEntry>,
-        send_result: Result<Option<String>, String>,
+        send_result: Result<Option<String>, GitmootSendError>,
         calls: Mutex<Vec<(String, String)>>,
     }
 
@@ -974,10 +1116,10 @@ mod tests {
             }
         }
 
-        fn err(entries: Vec<GitmootOrgEntry>, message: &str) -> Self {
+        fn err(entries: Vec<GitmootOrgEntry>, err: GitmootSendError) -> Self {
             Self {
                 entries,
-                send_result: Err(message.to_string()),
+                send_result: Err(err),
                 calls: Mutex::new(Vec::new()),
             }
         }
@@ -996,7 +1138,7 @@ mod tests {
             match_gitmoot_role(&self.entries, local_agent_name, local_pane_id)
         }
 
-        fn send_message(&self, role: &str, text: &str) -> Result<Option<String>, String> {
+        fn send_message(&self, role: &str, text: &str) -> Result<Option<String>, GitmootSendError> {
             self.calls
                 .lock()
                 .unwrap()
@@ -1005,9 +1147,11 @@ mod tests {
         }
     }
 
+    type PromptCall = (String, String, Option<crate::persist::gram::GramSender>);
+
     struct FakePrompt {
         response: String,
-        calls: Mutex<Vec<(String, String)>>,
+        calls: Mutex<Vec<PromptCall>>,
     }
 
     impl FakePrompt {
@@ -1018,17 +1162,23 @@ mod tests {
             }
         }
 
-        fn calls(&self) -> Vec<(String, String)> {
+        fn calls(&self) -> Vec<PromptCall> {
             self.calls.lock().unwrap().clone()
         }
     }
 
     impl AgentPromptClient for FakePrompt {
-        fn prompt(&self, target: &str, text: &str) -> String {
-            self.calls
-                .lock()
-                .unwrap()
-                .push((target.to_string(), text.to_string()));
+        fn prompt(
+            &self,
+            target: &str,
+            text: &str,
+            expected_sender: Option<&crate::persist::gram::GramSender>,
+        ) -> String {
+            self.calls.lock().unwrap().push((
+                target.to_string(),
+                text.to_string(),
+                expected_sender.cloned(),
+            ));
             self.response.clone()
         }
     }
@@ -1046,6 +1196,11 @@ mod tests {
                 is_remote: false,
                 local_agent_name: Some("enyo".into()),
                 local_pane_id: Some("ws1:p2".into()),
+                expected_local_sender: Some(crate::persist::gram::GramSender {
+                    terminal_id: "t_1".into(),
+                    agent: Some("claude".into()),
+                    session: None,
+                }),
                 prompt_target: Some("ws1:p2".into()),
                 missing_pane_state: StoredNotificationState::AgentOffline,
                 missing_pane_detail: "agent is offline".into(),
@@ -1166,7 +1321,7 @@ mod tests {
     }
 
     #[test]
-    fn execute_notification_delivers_via_gitmoot_for_fleet_role() {
+    fn execute_notification_delivers_metadata_only_via_gitmoot_for_fleet_role() {
         let gitmoot = FakeGitmoot::ok(
             vec![GitmootOrgEntry {
                 role: "enyo".into(),
@@ -1176,15 +1331,34 @@ mod tests {
         );
         let prompt = FakePrompt::returning(prompted_ok_json());
 
-        let status = execute_notification(&sample_job(), &gitmoot, &prompt);
+        let mut job = sample_job();
+        job.text = "TOP_SECRET_PRIVATE_BODY_DO_NOT_PUT_IN_ARGV".into();
+        job.file_name = Some("report.pdf".into());
+        let status = execute_notification(&job, &gitmoot, &prompt);
         assert_eq!(status.status, StoredNotificationState::DeliveredInbox);
         assert_eq!(status.target.as_deref(), Some("enyo"));
         assert_eq!(status.via.as_deref(), Some("gitmoot"));
         assert_eq!(status.detail.as_deref(), Some("message 42"));
         assert_eq!(gitmoot.calls().len(), 1);
-        assert!(gitmoot.calls()[0]
-            .1
-            .contains("Owner replied to Gram gram-parent (new msg gram-new): looks good, ship it"));
+        let argv_text = &gitmoot.calls()[0].1;
+        assert!(
+            argv_text.contains(
+                "Owner replied to Gram gram-parent (new msg gram-new). Read with: herdr gram list"
+            ),
+            "{argv_text}"
+        );
+        assert!(
+            argv_text.contains("herdr gram get-file gram-new -o report.pdf"),
+            "{argv_text}"
+        );
+        assert!(
+            !argv_text.contains("/tmp/"),
+            "attachment hint must be cross-platform: {argv_text}"
+        );
+        assert!(
+            !argv_text.contains("TOP_SECRET_PRIVATE_BODY_DO_NOT_PUT_IN_ARGV"),
+            "private Gram body must never be passed on gitmoot argv: {argv_text}"
+        );
         assert!(
             prompt.calls().is_empty(),
             "prompt must not run when gitmoot succeeded"
@@ -1192,30 +1366,60 @@ mod tests {
     }
 
     #[test]
-    fn execute_notification_falls_back_to_agent_prompt_when_not_in_gitmoot_or_on_failure() {
+    fn execute_notification_falls_back_only_on_definite_not_sent_and_not_on_ambiguous() {
         // Case 1: target not in gitmoot org chart (e.g. standalone claude pane).
         let gitmoot_empty = FakeGitmoot::ok(Vec::new(), None);
         let prompt_ok = FakePrompt::returning(prompted_ok_json());
-        let status = execute_notification(&sample_job(), &gitmoot_empty, &prompt_ok);
+        let job = sample_job();
+        let status = execute_notification(&job, &gitmoot_empty, &prompt_ok);
         assert_eq!(status.status, StoredNotificationState::DeliveredPrompt);
         assert_eq!(status.via.as_deref(), Some("pane_prompt"));
         assert_eq!(prompt_ok.calls().len(), 1);
         assert_eq!(prompt_ok.calls()[0].0, "ws1:p2");
+        assert!(prompt_ok.calls()[0].1.contains("looks good, ship it"));
+        assert_eq!(
+            prompt_ok.calls()[0].2,
+            job.target.expected_local_sender,
+            "local prompt fallback must carry expected_local_sender"
+        );
 
-        // Case 2: gitmoot matches role, but send fails -> fallback to agent.prompt.
+        // Case 2: gitmoot matches role, but send definitely failed before delivery -> fallback.
         let gitmoot_fail = FakeGitmoot::err(
             vec![GitmootOrgEntry {
                 role: "enyo".into(),
                 pane: Some("agent:enyo".into()),
             }],
-            "database locked",
+            GitmootSendError::DefiniteNotSent("unknown role".into()),
         );
         let prompt_ok2 = FakePrompt::returning(prompted_ok_json());
-        let status = execute_notification(&sample_job(), &gitmoot_fail, &prompt_ok2);
+        let status = execute_notification(&job, &gitmoot_fail, &prompt_ok2);
         assert_eq!(status.status, StoredNotificationState::DeliveredPrompt);
         assert_eq!(status.via.as_deref(), Some("pane_prompt"));
         assert_eq!(gitmoot_fail.calls().len(), 1);
         assert_eq!(prompt_ok2.calls().len(), 1);
+
+        // Case 3: gitmoot timed out / outcome ambiguous -> do NOT double-deliver.
+        let gitmoot_ambiguous = FakeGitmoot::err(
+            vec![GitmootOrgEntry {
+                role: "enyo".into(),
+                pane: Some("agent:enyo".into()),
+            }],
+            GitmootSendError::Ambiguous(GITMOOT_TIMEOUT_UNCERTAIN_DETAIL.into()),
+        );
+        let prompt_unused = FakePrompt::returning(prompted_ok_json());
+        let status = execute_notification(&job, &gitmoot_ambiguous, &prompt_unused);
+        assert_eq!(status.status, StoredNotificationState::Failed);
+        assert_eq!(status.target.as_deref(), Some("enyo"));
+        assert_eq!(status.via.as_deref(), Some("gitmoot"));
+        assert_eq!(
+            status.detail.as_deref(),
+            Some(GITMOOT_TIMEOUT_UNCERTAIN_DETAIL)
+        );
+        assert_eq!(gitmoot_ambiguous.calls().len(), 1);
+        assert!(
+            prompt_unused.calls().is_empty(),
+            "ambiguous gitmoot error must NOT trigger duplicate agent.prompt fallback"
+        );
     }
 
     #[test]
@@ -1274,6 +1478,74 @@ mod tests {
     }
 
     #[test]
+    fn build_reply_preview_redacts_credentials_before_truncation_and_normalization() {
+        let token = "sk-proj-abcdefghijklmnopqrstuvwxyz1234567890";
+        let make_parent = |text: String| GramItem {
+            id: "gram-secret".into(),
+            direction: crate::persist::gram::GramDirection::AgentToOwner,
+            from: "alpha".into(),
+            to: None,
+            text,
+            grabbed_by: None,
+            grabbed_unix_ms: None,
+            created_unix_ms: 1,
+            read_by_owner: false,
+            file: None,
+            expired_file: None,
+            origin_id: String::new(),
+            sender: None,
+            relayed_from: None,
+            relayed_pane_id: None,
+            relayed_sender: None,
+            reply_to: None,
+            reply_preview: None,
+            notification: None,
+        };
+
+        // 1. Direct token in short parent text is redacted.
+        let preview = build_reply_preview(&make_parent(format!("use key {token} please")));
+        assert!(
+            preview.text_excerpt.contains("[redacted credential,"),
+            "{preview:?}"
+        );
+        assert!(!preview.text_excerpt.contains("sk-proj-"), "{preview:?}");
+
+        // 2. Token straddling the 120-char and 160-char truncation boundaries
+        //    is redacted BEFORE truncation so no partial prefix/body leaks.
+        for pad_len in [110usize, 118, 150, 156] {
+            let prefix = "a".repeat(pad_len);
+            let parent = make_parent(format!("{prefix} {token} trailing"));
+            let preview = build_reply_preview(&parent);
+            assert!(
+                !preview.text_excerpt.contains("sk-proj"),
+                "pad={pad_len} leaked token prefix: {}",
+                preview.text_excerpt
+            );
+            assert!(
+                !preview.text_excerpt.contains("abcdefgh"),
+                "pad={pad_len} leaked token body: {}",
+                preview.text_excerpt
+            );
+            assert!(
+                preview.text_excerpt.chars().count() <= MAX_REPLY_PREVIEW_CHARS,
+                "pad={pad_len} exceeded excerpt cap"
+            );
+        }
+
+        // 3. Multi-line PEM private key is redacted before whitespace collapsing.
+        let pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE=\n-----END OPENSSH PRIVATE KEY-----";
+        let pem_preview = build_reply_preview(&make_parent(pem.to_string()));
+        assert!(
+            pem_preview.text_excerpt.contains("[redacted private key,"),
+            "{pem_preview:?}"
+        );
+        assert!(
+            !pem_preview.text_excerpt.contains("b3BlbnNzaC1rZXktdjE"),
+            "{pem_preview:?}"
+        );
+    }
+
+    #[test]
     fn reply_excerpt_and_notification_formatting_handle_utf8_control_chars_and_attachments() {
         // Multi-byte UTF-8 truncation never panics or splits code points.
         let long_utf8 = "🎉".repeat(200);
@@ -1281,19 +1553,54 @@ mod tests {
         assert_eq!(excerpt.chars().count(), MAX_REPLY_PREVIEW_CHARS);
         assert!(excerpt.ends_with('…'));
 
-        // NUL and control characters are stripped; attachment name is sanitized.
+        // NUL and control characters are stripped; attachment name is sanitized
+        // and uses a cross-platform relative filename (never `/tmp/...`).
         let mut job = sample_job();
         job.text = "hello\0\x07world\r\nline2".into();
         job.file_name = Some("../weird name;rm -rf.png".into());
-        let formatted = format_notification_text(&job);
+        let formatted = format_prompt_notification_text(&job);
         assert!(!formatted.contains('\0'));
         assert!(!formatted.contains('\x07'));
         assert!(formatted.contains("helloworld\nline2"), "{formatted}");
         assert!(
-            formatted.contains("herdr gram get-file gram-new -o /tmp/herdr-gram-gram-new-"),
+            formatted.contains("herdr gram get-file gram-new -o _weird_name_rm_-rf.png"),
             "{formatted}"
         );
+        assert!(!formatted.contains("/tmp/"), "{formatted}");
         assert!(!formatted.contains(";rm"), "{formatted}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_gitmoot_command_classifies_not_found_nonzero_and_timeout() {
+        let missing = run_gitmoot_command(
+            &PathBuf::from("/nonexistent/herdr-gitmoot-binary-xyz"),
+            &[],
+            Duration::from_secs(1),
+        );
+        assert!(matches!(missing, Err(GitmootCommandError::NotFound(_))));
+
+        let nonzero = run_gitmoot_command(
+            &PathBuf::from("/bin/sh"),
+            &["-c", "echo bad role >&2; exit 2"],
+            Duration::from_secs(2),
+        );
+        assert!(
+            matches!(nonzero, Err(GitmootCommandError::DefiniteNotSent(ref msg)) if msg.contains("bad role")),
+            "{nonzero:?}"
+        );
+
+        let timed_out = run_gitmoot_command(
+            &PathBuf::from("/bin/sh"),
+            &["-c", "sleep 2"],
+            Duration::from_millis(60),
+        );
+        assert_eq!(
+            timed_out,
+            Err(GitmootCommandError::Ambiguous(
+                GITMOOT_TIMEOUT_UNCERTAIN_DETAIL.to_string()
+            ))
+        );
     }
 
     #[test]
