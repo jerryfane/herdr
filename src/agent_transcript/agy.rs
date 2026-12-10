@@ -3597,7 +3597,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 /// Writes conversation `cascade_id` at `path`. With `running_subagent`, the
 /// conversation spawned that subagent, whose own database (beside `path`)
 /// still runs a command: one running subagent. Without, no background work.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn write_test_conversation_db(
     path: &Path,
     cascade_id: &str,

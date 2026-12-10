@@ -6,8 +6,11 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::api::transcript::TranscriptKind;
-use super::background_work::{count_item, BackgroundWorkResult, ProbeItem};
+use super::background_work::BackgroundWorkResult;
+#[cfg(target_os = "linux")]
+use super::background_work::{count_item, ProbeItem};
 use super::BackgroundWorkBatch;
+#[cfg(target_os = "linux")]
 use crate::agent_transcript::background_work::BackgroundWorkProbe;
 use crate::agent_transcript::tests::{call, spawn_details, text, Fixture};
 use crate::api::schema::{
