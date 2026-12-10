@@ -1185,6 +1185,47 @@ fn unknown_transcript_as_unsupported(alias: &str, line: String) -> String {
     }
 }
 
+/// Peers' background work counts are not federated (refs #824): a routed reply
+/// carrying a peer agent (`result.agent` or `result.agents`) drops its
+/// `background_work`, so `agent.get` and the merged `agent.list` agree. Other
+/// fields, including ones this build does not know, pass through untouched.
+fn strip_routed_background_work(line: String) -> String {
+    if !line.contains("\"background_work\"") {
+        return line;
+    }
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&line) else {
+        return line;
+    };
+    let Some(result) = value
+        .get_mut("result")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return line;
+    };
+    let mut stripped = false;
+    if let Some(agent) = result
+        .get_mut("agent")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        stripped |= agent.remove("background_work").is_some();
+    }
+    if let Some(agents) = result
+        .get_mut("agents")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for agent in agents
+            .iter_mut()
+            .filter_map(serde_json::Value::as_object_mut)
+        {
+            stripped |= agent.remove("background_work").is_some();
+        }
+    }
+    if !stripped {
+        return line;
+    }
+    serde_json::to_string(&value).unwrap_or(line)
+}
+
 fn qualify_routed_response(alias: &str, presentation: &PeerPresentation, line: String) -> String {
     let Ok(response) = serde_json::from_str::<SuccessResponse>(&line) else {
         return line;
@@ -2513,7 +2554,7 @@ fn maybe_route_to_peer(
     } else if method == "agent.transcript" {
         unknown_transcript_as_unsupported(&alias, response)
     } else {
-        response
+        strip_routed_background_work(response)
     };
     let result = match peer_target.with_current(&stamp, || {
         write_text_line_allow_disconnect(stream, &response)
@@ -10408,6 +10449,48 @@ mod federation_tests {
         })
         .with_presentation(build_box_presentation());
         drive_home_routes(HashMap::from([("remote".to_string(), route)]))
+    }
+
+    #[test]
+    fn routed_agent_reads_drop_the_peers_background_work() {
+        let peer = start_proxy_peer(|request, mut sock| {
+            let parsed: serde_json::Value =
+                serde_json::from_str(request).expect("peer request is json");
+            assert_eq!(parsed["method"], "agent.get");
+            let mut agent = peer_agent("w1:p1", AgentStatus::Idle);
+            agent.background_work = Some(crate::api::schema::AgentBackgroundWork {
+                subagents: 2,
+                reviews: 1,
+                ci_checks: 0,
+            });
+            let line = serde_json::to_string(&SuccessResponse {
+                id: parsed["id"].as_str().expect("request id").into(),
+                result: ResponseResult::AgentInfo { agent },
+            })
+            .unwrap();
+            writeln!(sock, "{line}").expect("peer writes response");
+            let _ = sock.flush();
+        });
+        let mut home = workspace_home(&peer);
+        home.client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let response = home_roundtrip(
+            &mut home,
+            serde_json::json!({
+                "id": "a1",
+                "method": "agent.get",
+                "params": { "target": "remote/w1:p1" },
+            }),
+        );
+        let value: serde_json::Value = serde_json::from_str(&response).unwrap();
+        let agent = &value["result"]["agent"];
+        assert_eq!(agent["pane_id"], "w1:p1", "the peer's agent came back");
+        assert!(
+            agent.get("background_work").is_none(),
+            "a routed agent.get must not report the peer's background work: {agent}"
+        );
+        assert_eq!(peer.seen.lock().unwrap().len(), 1);
     }
 
     #[test]

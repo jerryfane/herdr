@@ -406,6 +406,15 @@ impl PeerRelay {
     ) -> Option<SessionEnd> {
         let envelope = hub_envelope(payload)?;
         let event = envelope.event;
+        // Prompt logs are machine-local and background work counts are not
+        // federated (refs #824): drop those events before qualifying ids, so
+        // the invalid-id warning below only fires for real id problems.
+        if matches!(
+            envelope.data,
+            EventData::PromptLogChanged { .. } | EventData::AgentBackgroundWorkChanged { .. }
+        ) {
+            return None;
+        }
         let Some(envelope) = qualify_remote_event(&self.alias, &self.presentation(), envelope)
         else {
             warn!(
