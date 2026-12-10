@@ -169,6 +169,7 @@ const CHAT_CAPABILITIES: &[&str] = &[
     "agent_transcript_review",
     "agent_transcript_ci",
     "agent_background_work",
+    "gram_reply",
 ];
 const TERMINAL_CAPABILITIES: &[&str] = &[
     "pane_input_stream",
@@ -585,7 +586,7 @@ fn serve_request(
         // reverse socket through the same path as the owner's own clients,
         // which keeps this machine's guest copies in step (a delete drops
         // theirs too).
-        method @ (Method::GramList(_)
+        mut method @ (Method::GramList(_)
         | Method::GramMarkRead(_)
         | Method::GramGetFile(_)
         | Method::GramGetFileChunk(_)
@@ -593,6 +594,20 @@ fn serve_request(
         | Method::GramUploadChunk(_)
         | Method::GramUploadDiscard(_)
         | Method::GramDelete(_)) => {
+            match &mut method {
+                Method::GramPost(params) => {
+                    // Confine owner-browser posts/replies to this machine: never
+                    // reply to relayed remote grams, dispatch federated prompts,
+                    // or invoke `gitmoot message send`.
+                    params.local_only = true;
+                }
+                Method::GramList(params) => {
+                    // Omit `reply_target` on relayed/remote rows that this
+                    // owner browser is forbidden from replying to.
+                    params.local_only = true;
+                }
+                _ => {}
+            }
             let request = Request {
                 id: id.clone(),
                 method,
@@ -747,6 +762,7 @@ fn project_pong(id: &str, response: &str, scope: OwnerScope) -> String {
                 version,
                 protocol,
                 capabilities,
+                ..
             },
         ..
     }) = serde_json::from_str::<SuccessResponse>(response)

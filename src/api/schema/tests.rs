@@ -213,6 +213,7 @@ fn agent_start_and_prompt_requests_round_trip() {
         method: Method::AgentPrompt(AgentPromptParams {
             input_source: None,
             guest_prompt: None,
+            expected_occupant: None,
             target: "reviewer".into(),
             text: "review this".into(),
             wait: None,
@@ -230,6 +231,7 @@ fn agent_start_and_prompt_requests_round_trip() {
         method: Method::AgentPrompt(AgentPromptParams {
             input_source: None,
             guest_prompt: None,
+            expected_occupant: None,
             target: "reviewer".into(),
             text: "review this".into(),
             wait: Some(AgentPromptWaitOptions {
@@ -1273,6 +1275,7 @@ fn success_response_round_trips() {
         result: ResponseResult::Pong {
             version: "0.1.2".into(),
             protocol: 6,
+            boot_id: None,
             capabilities: Some(ServerCapabilities {
                 live_handoff: true,
                 detached_server_daemon: true,
@@ -1326,6 +1329,8 @@ fn success_response_round_trips() {
                 agent_transcript_review: false,
                 agent_transcript_ci: false,
                 agent_background_work: false,
+                gram_reply: false,
+                agent_prompt_expected_occupant: false,
             }),
         },
     };

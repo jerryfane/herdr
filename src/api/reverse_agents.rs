@@ -430,6 +430,7 @@ fn handle_request(
                 method: Method::AgentPrompt(AgentPromptParams {
                     input_source: None,
                     guest_prompt: None,
+                    expected_occupant: None,
                     target: target_agent.pane_id.clone(),
                     text,
                     wait: None,

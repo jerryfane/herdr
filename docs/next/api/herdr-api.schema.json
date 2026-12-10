@@ -2163,6 +2163,17 @@
         },
         "AgentPromptParams": {
           "properties": {
+            "expected_occupant": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/OccupantIdentity"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional occupant pin enforced atomically at delivery time against\nthe target pane's live terminal id, agent kind, and harness session\n(or incarnation). Rejects mismatches before writing to the PTY.\nPrefer `agent.prompt_pinned` across peers so older daemons reject\nthe unknown method instead of ignoring the field."
+            },
             "input_source": {
               "anyOf": [
                 {
@@ -2194,6 +2205,47 @@
           "required": [
             "target",
             "text"
+          ],
+          "type": "object"
+        },
+        "AgentPromptPinnedParams": {
+          "description": "`agent.prompt_pinned` — deliver a prompt to an agent ONLY while its live\noccupant still matches `expected_occupant`. Unlike `agent.prompt` with an\noptional field, older daemons that do not implement occupant pinning\nexplicitly reject this method at the RPC router instead of silently\nignoring an unknown field.",
+          "properties": {
+            "expected_occupant": {
+              "$ref": "#/schemas/request/$defs/OccupantIdentity",
+              "description": "Mandatory occupant pin verified against the resolved target pane before\nwriting to the PTY."
+            },
+            "input_source": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/InputSource"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "target": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "wait": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/AgentPromptWaitOptions"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "target",
+            "text",
+            "expected_occupant"
           ],
           "type": "object"
         },
@@ -2323,6 +2375,36 @@
             "keys"
           ],
           "type": "object"
+        },
+        "AgentSessionInfo": {
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/schemas/request/$defs/AgentSessionRefKind"
+            },
+            "source": {
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "agent",
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        "AgentSessionRefKind": {
+          "enum": [
+            "id",
+            "path"
+          ],
+          "type": "string"
         },
         "AgentSessionTransferHarness": {
           "enum": [
@@ -3471,6 +3553,17 @@
         "GramDeleteParams": {
           "description": "`gram.delete` — remove a message from the store for good.\n\nDeletion is deliberately destructive: the record (and any attached file bytes)\nare gone, which is what makes gram safe for a short-lived secret like a\ntemporary API key — send it, use it, delete it. Authority follows the caller:\nthe owner's app sends no `caller_pane_id` and may delete any message; an agent\nsupplies its `caller_pane_id` and may delete only a message it is involved in\n(one it sent, one addressed to it, or one it grabbed), else the call is\nrejected. A `caller_pane_id` that names no live pane is an error, not a\nfall-through to owner authority.",
           "properties": {
+            "caller_occupant": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/OccupantIdentity"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Restricted Gram relay only: live occupant identity captured by the\nsource peer daemon at request time. Ignored on local calls."
+            },
             "caller_pane_id": {
               "type": [
                 "string",
@@ -3516,6 +3609,17 @@
         "GramGetFileChunkParams": {
           "description": "Bounded file read. A response contains at most 512 KiB of decoded bytes.\n`offset == size` returns an empty chunk; a deleted file returns `not_found`.",
           "properties": {
+            "caller_occupant": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/OccupantIdentity"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Restricted Gram relay only: live occupant identity captured by the\nsource peer daemon at request time. Ignored on local calls."
+            },
             "caller_pane_id": {
               "type": [
                 "string",
@@ -3599,6 +3703,17 @@
                 "null"
               ]
             },
+            "caller_occupant": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/OccupantIdentity"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Restricted Gram relay only: live occupant identity captured by the\nsource peer daemon at request time. Ignored on local calls."
+            },
             "caller_pane_id": {
               "type": [
                 "string",
@@ -3653,7 +3768,7 @@
           "type": "object"
         },
         "GramPostParams": {
-          "description": "`gram.post` — the owner posts a message to agents (from the app).\n\n`to: Some(agent)` addresses one agent directly by its unique agent name (not\ngrabbable); the name must match a live agent or the call is rejected. `to:\nNone` posts to the shared grab-queue any agent can claim. `text` is capped\nserver-side (~8 KiB).",
+          "description": "`gram.post` — the owner posts a message to agents (from the app).\n\n`to: Some(agent)` addresses one agent directly by its unique agent name (not\ngrabbable); the name must match a live agent or the call is rejected. `to:\nNone` posts to the shared grab-queue any agent can claim. `reply_to` links\nthe post to an existing Gram message and notifies its originating agent\n(when `notify` is not explicitly `false`). `text` is capped server-side\n(~8 KiB).",
           "properties": {
             "file": {
               "anyOf": [
@@ -3665,6 +3780,20 @@
                 }
               ],
               "description": "An optional file to attach, previously uploaded in chunks via\n`gram.upload_chunk` under `file.upload_id`."
+            },
+            "notify": {
+              "description": "Whether to notify the target agent. Defaults to `true` for owner\nreplies (`reply_to` set) and `false` for direct posts without `reply_to`\n(pass `true` to opt in on direct posts, `false` to opt out on replies);\nignored for guests and shared-queue posts.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "reply_to": {
+              "description": "Optional ID of an existing Gram message this post replies to.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "text": {
               "type": "string"
@@ -3848,6 +3977,17 @@
         "GramSendParams": {
           "description": "`gram.send` — an agent sends the owner a push-notified message.\n\nThe sender identity is `from` when provided; otherwise it is resolved\nserver-side from `caller_pane_id` (the agent's `HERDR_PANE_ID`) to the agent's\nname (else the pane's public id). The agent name is the durable identity — it\nsurvives a restart or live-handoff — but it is a name: it can be renamed,\ncleared, or reused, so attribution and the \"sent by me\" view follow the\nidentity as it stands, not a fixed token. An explicit `from` overrides\nattribution entirely. `text` is capped server-side (~8 KiB); send large\ncontent as a file, not a message.\n\nTrust model: `caller_pane_id` is caller-supplied attribution on the local\nAPI, not per-process authentication (matching the existing flat local trust\nmodel where `from` is caller-supplied). Any local process with access to the\nlocal API socket can pass a granted agent's `caller_pane_id` (and `from`) to\nstamp the Gram's `sender` binding and make it guest-visible. On the\ncoordinator side, relayed (`gram.relay`) sends cannot stamp `sender` because\nthe relay path records `sender: None` on the coordinator's `GramItem`; on\nthe sending daemon, however, a local caller-supplied `caller_pane_id` can\nstill cause the sending daemon to record a local guest-visible mirror bound\nto that local pane.",
           "properties": {
+            "caller_occupant": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/OccupantIdentity"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Restricted Gram relay only: live occupant identity captured by the\nsource peer daemon at request time. Ignored on local calls; overwritten\nby the source peer before relaying so the coordinator never relies on a\nstale cached federation roster."
+            },
             "caller_pane_id": {
               "type": [
                 "string",
@@ -4460,6 +4600,39 @@
           "required": [
             "device_token"
           ],
+          "type": "object"
+        },
+        "OccupantIdentity": {
+          "description": "Runtime identity of the agent occupying a pane: its terminal's public id,\nthe agent kind running there at the time (for example `claude`), the\nharness session observed then, and a per-pane runtime incarnation token\n(`<boot_id>:<epoch>`) for state-only harnesses without native session ids.\n\nShared across Gram persistence (`GramSender` / `recipient_identity`),\nreply/visibility checks, and `agent.prompt_pinned` / `agent.prompt`'s\n`expected_occupant` delivery pin so renaming an agent preserves identity\nwhile replacing the terminal, agent harness, harness session, or state-only\nincarnation fails closed everywhere.",
+          "properties": {
+            "agent": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "agent_incarnation": {
+              "description": "Verifiable runtime occupant incarnation token (`<boot_id>:<epoch>`),\nbumped whenever an agent process starts, changes, or exits in the\nterminal. Enforced when `session` is absent so same-harness replacements\nof state-only agents (e.g. Gemini CLI) cannot match an earlier pin.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "session": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/AgentSessionInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "terminal_id": {
+              "default": "",
+              "type": "string"
+            }
+          },
           "type": "object"
         },
         "OutputMatch": {
@@ -8856,6 +9029,22 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/AgentPromptParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.prompt_pinned",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentPromptPinnedParams"
             }
           },
           "required": [
@@ -13388,6 +13577,13 @@
                 "null"
               ]
             },
+            "agent_incarnation": {
+              "description": "Runtime-scoped occupant incarnation token (`<boot_id>:<epoch>`) for the\nlive agent in this pane, distinguishing consecutive same-harness\ninstances that report no native `agent_session`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "agent_session": {
               "anyOf": [
                 {
@@ -15929,6 +16125,17 @@
                 "null"
               ]
             },
+            "notification": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/GramNotificationStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Delivery status of the agent notification triggered by this post."
+            },
             "origin_id": {
               "default": "",
               "description": "Install-stable identity of the daemon/store that wrote this message (see\n[`crate::persist::gram::GramItem::origin_id`]). Stable across daemon\nrestarts; empty for messages written by an older build.",
@@ -15937,6 +16144,31 @@
             "read_by_owner": {
               "default": false,
               "type": "boolean"
+            },
+            "reply_preview": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/GramReplyPreview"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Snapshot of the replied-to message taken at post time."
+            },
+            "reply_target": {
+              "description": "Server-computed hint naming the live agent target a reply to this\nmessage would reach, or absent when no replyable live agent is known\n(for example a non-agent script or systemd unit).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reply_to": {
+              "description": "ID of the Gram message this post replies to, if any.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "text": {
               "type": "string"
@@ -15954,6 +16186,57 @@
             "from",
             "text",
             "created_unix_ms"
+          ],
+          "type": "object"
+        },
+        "GramNotificationState": {
+          "description": "Delivery state of an agent notification triggered by an owner Gram post.",
+          "enum": [
+            "pending",
+            "delivered_inbox",
+            "delivered_prompt",
+            "agent_blocked",
+            "agent_offline",
+            "no_target",
+            "failed",
+            "uncertain",
+            "unknown"
+          ],
+          "type": "string"
+        },
+        "GramNotificationStatus": {
+          "description": "Notification delivery status attached to an `owner_to_agent` Gram message.",
+          "properties": {
+            "detail": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "$ref": "#/schemas/success_response/$defs/GramNotificationState"
+            },
+            "target": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "updated_unix_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "via": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "status",
+            "updated_unix_ms"
           ],
           "type": "object"
         },
@@ -16136,6 +16419,30 @@
               "type": "string"
             }
           ]
+        },
+        "GramReplyPreview": {
+          "description": "Snapshot of the Gram message being replied to.",
+          "properties": {
+            "from": {
+              "type": "string"
+            },
+            "has_file": {
+              "default": false,
+              "type": "boolean"
+            },
+            "id": {
+              "type": "string"
+            },
+            "text_excerpt": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "from",
+            "text_excerpt"
+          ],
+          "type": "object"
         },
         "GuestAuditEntry": {
           "description": "One `audit.jsonl` line.",
@@ -18747,6 +19054,13 @@
           "oneOf": [
             {
               "properties": {
+                "boot_id": {
+                  "description": "Unique per-process daemon boot id (`crate::api::server_boot_id()`),\nanswered directly on the connection thread without waiting on the\napp loop.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "capabilities": {
                   "anyOf": [
                     {
@@ -21708,6 +22022,11 @@
               "description": "Supports `agent.groups.get`/`agent.groups.set` (owner folders and stars).",
               "type": "boolean"
             },
+            "agent_prompt_expected_occupant": {
+              "default": false,
+              "description": "`agent.prompt` enforces `expected_occupant` atomically at delivery time\nagainst the pane's live terminal id, agent kind, and harness session,\nrejecting mismatches before writing to the PTY. Coordinators must check\nthis before dispatching a pinned federated reply so older peers never\nignore `expected_occupant` and prompt a replacement occupant.",
+              "type": "boolean"
+            },
             "agent_session_transfer": {
               "default": false,
               "description": "The server can transactionally transfer visible session history between\nClaude Code, Codex, and OMP in the same logical pane.",
@@ -21806,6 +22125,11 @@
             "gram_reachable": {
               "default": false,
               "description": "`agent.list` marks each remote agent with `gram_reachable`, whether\n`gram.post` may name it. Without this, a client cannot tell and should\nkeep offering every live agent.",
+              "type": "boolean"
+            },
+            "gram_reply": {
+              "default": false,
+              "description": "`gram.post` accepts `reply_to` and `notify`, persists `reply_preview`\nand `notification` delivery status, and `gram.list` computes\n`reply_target`. Older servers ignore `reply_to` and post to the shared\nqueue, so clients must check this flag before sending `reply_to`.",
               "type": "boolean"
             },
             "gram_thumbnails": {

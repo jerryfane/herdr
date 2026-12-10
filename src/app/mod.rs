@@ -13,6 +13,8 @@ mod agents;
 pub(crate) use agents::{AGENT_START_SETTLE_DELAY, MAX_AGENT_START_TIMEOUT};
 mod api;
 #[cfg(test)]
+pub(crate) use api::gram_notify::{GramNotifyJob, GramNotifyRunner, NotifyRoute};
+#[cfg(test)]
 pub(crate) use api::test_support::exiting_test_command;
 #[cfg(unix)]
 pub(crate) use api::{gram_push_notification, registered_device};
@@ -135,6 +137,10 @@ pub struct App {
     /// no-op.
     pub(crate) federation_manager:
         Option<Arc<crate::api::federation_manager::FederationPeerManager>>,
+    /// Notification dispatcher for owner Gram posts. Set to the production
+    /// worker-pool runner by [`Self::set_api_server_channels`], or overridden
+    /// in unit tests. `None` when no API server loop is attached.
+    pub(crate) gram_notify_runner: Option<Arc<dyn api::gram_notify::GramNotifyRunner>>,
     /// Direct fast-path PTY input registry shared with the API server so raw
     /// keystrokes bypass `HeadlessServer::run()`.
     pub(crate) direct_input: Option<Arc<crate::api::input_registry::DirectInputRegistry>>,
@@ -790,6 +796,7 @@ impl App {
             // Shared in on production startup via `set_federation_manager`; the
             // no-federation path and every test keep this `None`.
             federation_manager: None,
+            gram_notify_runner: None,
             direct_input: None,
             direct_input_meta_queue,
             byte_zero_attribution_queue,
@@ -924,6 +931,30 @@ impl App {
         manager: Arc<crate::api::federation_manager::FederationPeerManager>,
     ) {
         self.federation_manager = Some(manager);
+    }
+
+    pub(crate) fn set_api_server_channels(
+        &mut self,
+        api_tx: crate::api::ApiRequestSender,
+        federation_manager: Option<Arc<crate::api::federation_manager::FederationPeerManager>>,
+        running: Arc<std::sync::atomic::AtomicBool>,
+        shutting_down: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        self.gram_notify_runner =
+            Some(Arc::new(api::gram_notify::ProductionGramNotifyRunner::new(
+                api_tx,
+                federation_manager,
+                running,
+                shutting_down,
+            )));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_gram_notify_runner(
+        &mut self,
+        runner: Arc<dyn api::gram_notify::GramNotifyRunner>,
+    ) {
+        self.gram_notify_runner = Some(runner);
     }
 
     pub(crate) fn set_direct_input_registry(

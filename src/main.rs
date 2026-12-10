@@ -27,6 +27,7 @@ mod copy_mode;
 mod detect;
 mod events;
 mod fence;
+mod gram_redact;
 mod gram_thumbnail;
 use ghostty_vt as ghostty;
 #[cfg(unix)]

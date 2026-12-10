@@ -57,6 +57,11 @@ pub enum ResponseResult {
         protocol: u32,
         #[serde(default)]
         capabilities: Option<ServerCapabilities>,
+        /// Unique per-process daemon boot id (`crate::api::server_boot_id()`),
+        /// answered directly on the connection thread without waiting on the
+        /// app loop.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        boot_id: Option<String>,
     },
     SessionSnapshot {
         snapshot: Box<SessionSnapshot>,

@@ -931,7 +931,11 @@ mod tests {
                     mime: "application/octet-stream".into(),
                     sha256: None,
                 }),
+                reply_to: None,
+                notify: None,
                 from: None,
+                local_only: false,
+                caller_fenced: false,
             }),
         };
 

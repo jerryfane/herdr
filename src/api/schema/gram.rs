@@ -42,6 +42,12 @@ pub struct GramSendParams {
     /// `gram.upload_chunk` under `file.upload_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<GramFileUpload>,
+    /// Restricted Gram relay only: live occupant identity captured by the
+    /// source peer daemon at request time. Ignored on local calls; overwritten
+    /// by the source peer before relaying so the coordinator never relies on a
+    /// stale cached federation roster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_occupant: Option<super::OccupantIdentity>,
 }
 
 /// A staged file to attach to a `gram.send`/`gram.post`. Its bytes must already be
@@ -60,12 +66,53 @@ pub struct GramFileUpload {
     pub sha256: Option<String>,
 }
 
+/// Snapshot of the Gram message being replied to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GramReplyPreview {
+    pub id: String,
+    pub from: String,
+    pub text_excerpt: String,
+    #[serde(default)]
+    pub has_file: bool,
+}
+
+/// Delivery state of an agent notification triggered by an owner Gram post.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GramNotificationState {
+    Pending,
+    DeliveredInbox,
+    DeliveredPrompt,
+    AgentBlocked,
+    AgentOffline,
+    NoTarget,
+    Failed,
+    Uncertain,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Notification delivery status attached to an `owner_to_agent` Gram message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GramNotificationStatus {
+    pub status: GramNotificationState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub updated_unix_ms: u64,
+}
+
 /// `gram.post` — the owner posts a message to agents (from the app).
 ///
 /// `to: Some(agent)` addresses one agent directly by its unique agent name (not
 /// grabbable); the name must match a live agent or the call is rejected. `to:
-/// None` posts to the shared grab-queue any agent can claim. `text` is capped
-/// server-side (~8 KiB).
+/// None` posts to the shared grab-queue any agent can claim. `reply_to` links
+/// the post to an existing Gram message and notifies its originating agent
+/// (when `notify` is not explicitly `false`). `text` is capped server-side
+/// (~8 KiB).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GramPostParams {
     pub text: String,
@@ -75,10 +122,31 @@ pub struct GramPostParams {
     /// `gram.upload_chunk` under `file.upload_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<GramFileUpload>,
+    /// Optional ID of an existing Gram message this post replies to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    /// Whether to notify the target agent. Defaults to `true` for owner
+    /// replies (`reply_to` set) and `false` for direct posts without `reply_to`
+    /// (pass `true` to opt in on direct posts, `false` to opt out on replies);
+    /// ignored for guests and shared-queue posts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<bool>,
     /// Internal only: the guest gate's sender label. Never read from the wire.
     #[serde(skip)]
     #[schemars(skip)]
     pub from: Option<String>,
+    /// Internal only: set by the owner-browser gate (`owner_gate`) to confine
+    /// `gram.post` to this machine (no relayed/remote replies, no federated
+    /// prompts, and no `gitmoot` dispatch). Never read from the wire.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub local_only: bool,
+    /// Internal only: set by `fence_gate` when a fenced pane posts a Gram so
+    /// the post stays mail-only and never enqueues owner-authorized prompt or
+    /// `gitmoot` notification dispatch. Never read from the wire.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub caller_fenced: bool,
 }
 
 /// `gram.list` — read messages. The audience is chosen by `caller_pane_id`:
@@ -131,6 +199,16 @@ pub struct GramListParams {
     /// page 1 forever while the reader scrolled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_id: Option<String>,
+    /// Restricted Gram relay only: live occupant identity captured by the
+    /// source peer daemon at request time. Ignored on local calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_occupant: Option<super::OccupantIdentity>,
+    /// Internal only: set by the owner-browser gate (`owner_gate`) so
+    /// `gram.list` omits `reply_target` on relayed/remote rows that an owner
+    /// browser is forbidden from replying to. Never read from the wire.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub local_only: bool,
 }
 
 /// `gram.grab` — an agent claims a shared-queue item. The claim is first-wins and
@@ -183,6 +261,10 @@ pub struct GramDeleteParams {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller_pane_id: Option<String>,
+    /// Restricted Gram relay only: live occupant identity captured by the
+    /// source peer daemon at request time. Ignored on local calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_occupant: Option<super::OccupantIdentity>,
 }
 
 /// `gram.upload_chunk` — append one chunk of a file being uploaded.
@@ -258,6 +340,10 @@ pub struct GramGetFileChunkParams {
     pub offset: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller_pane_id: Option<String>,
+    /// Restricted Gram relay only: live occupant identity captured by the
+    /// source peer daemon at request time. Ignored on local calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_occupant: Option<super::OccupantIdentity>,
 }
 
 /// Internal gateway envelope. The reverse SSH gateway overwrites `peer_alias`
@@ -339,6 +425,20 @@ pub struct GramMessageInfo {
     /// Grams, for an alias without a label, and from older daemons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_label: Option<String>,
+    /// ID of the Gram message this post replies to, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    /// Snapshot of the replied-to message taken at post time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_preview: Option<GramReplyPreview>,
+    /// Delivery status of the agent notification triggered by this post.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification: Option<GramNotificationStatus>,
+    /// Server-computed hint naming the live agent target a reply to this
+    /// message would reach, or absent when no replyable live agent is known
+    /// (for example a non-agent script or systemd unit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_target: Option<String>,
 }
 
 /// Where an effective Gram relay setting came from.

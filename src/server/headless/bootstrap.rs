@@ -87,6 +87,12 @@ pub fn run_server() -> io::Result<()> {
         )?;
         app.set_federation_store(federation_store);
         app.set_federation_manager(_api_server.federation_manager());
+        app.set_api_server_channels(
+            api_tx.clone(),
+            Some(_api_server.federation_manager()),
+            _api_server.running(),
+            server_stop.flag().clone(),
+        );
         app.set_direct_input_registry(_api_server.direct_input_registry());
         seed_startup_workspace_if_empty(&mut app);
 
@@ -113,6 +119,7 @@ pub fn run_server() -> io::Result<()> {
         // success for a start that then fails (or loses to a running server).
         #[cfg(unix)]
         crate::update::state::settle_restart_later_on_start();
+        reconcile_stale_gram_notifications_on_startup(None);
 
         info!(
             api_socket = %api::socket_path().display(),
@@ -226,6 +233,12 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         )?;
         app.set_federation_store(federation_store);
         app.set_federation_manager(api_server.federation_manager());
+        app.set_api_server_channels(
+            api_tx.clone(),
+            Some(api_server.federation_manager()),
+            api_server.running(),
+            server_stop.flag().clone(),
+        );
         app.set_direct_input_registry(api_server.direct_input_registry());
         let mut server = HeadlessServer::new(
             app,
@@ -277,6 +290,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             return Err(err);
         }
         server.app.assume_handoff_ownership();
+        reconcile_stale_gram_notifications_on_startup(predecessor);
         // Before commit a stop signal still kills this importer so the old
         // server rolls back; once it owns the panes, stop cleanly instead.
         spawn_quit_signal_monitor(server.server_stop.clone(), server.server_event_tx.clone());
@@ -331,4 +345,18 @@ fn print_ready_message(api_socket: &Path, client_socket: &Path) {
 /// Initialize logging for the server process.
 fn init_logging() {
     crate::logging::init_file_logging("herdr-server.log");
+}
+
+fn reconcile_stale_gram_notifications_on_startup(predecessor_pid: Option<u32>) {
+    match crate::persist::gram::reconcile_stale_pending_notifications(predecessor_pid) {
+        Ok(0) => {}
+        Ok(count) => info!(
+            count,
+            "marked stale pending gram notifications as failed after server restart"
+        ),
+        Err(err) => warn!(
+            err = %err,
+            "failed to reconcile stale pending gram notifications on startup"
+        ),
+    }
 }

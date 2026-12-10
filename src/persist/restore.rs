@@ -612,6 +612,10 @@ fn restore_tab(
         let handoff_agent_state = imported_runtime
             .as_ref()
             .and_then(|imported| imported.state.agent_state.clone());
+        #[cfg(unix)]
+        let handoff_agent_incarnation = imported_runtime
+            .as_ref()
+            .and_then(|imported| imported.state.agent_incarnation.clone());
         let pending_native_agent_restore = if was_imported {
             None
         } else {
@@ -789,6 +793,10 @@ fn restore_tab(
                 #[cfg(unix)]
                 if let Some(agent_state) = handoff_agent_state {
                     terminal.restore_handoff_agent_state(agent_state);
+                }
+                #[cfg(unix)]
+                if let Some(agent_incarnation) = handoff_agent_incarnation {
+                    terminal.restore_handoff_agent_incarnation(agent_incarnation);
                 }
                 panes.insert(*id, PaneState::new(terminal_id.clone()));
                 terminal_runtimes.insert(terminal_id, runtime);
@@ -2650,6 +2658,169 @@ mod tests {
                 state_before_handoff == AgentState::Blocked
             );
         }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_handoff_preserves_state_only_agent_incarnation_while_respawn_rotates_it() {
+        let (snapshot, _) = snapshot_with_saved_pane_history();
+        let (events, _events_rx) = crate::events::app_event_channel(32);
+        let (workspaces, mut terminals, runtimes) = restore(
+            &snapshot,
+            None,
+            24,
+            80,
+            4096,
+            test_restore_shell(),
+            crate::config::ShellModeConfig::NonLogin,
+            false,
+            events.clone(),
+            Arc::new(Notify::new()),
+            Arc::new(RenderSignal::new()),
+        );
+        let now = std::time::Instant::now();
+        let terminal = terminals.values_mut().next().unwrap();
+        let terminal_id = terminal.id.to_string();
+        terminal.set_agent_name("gem".into());
+        terminal.set_detected_agent_process_at(crate::detect::Agent::Gemini, now);
+        terminal.set_detected_state_with_screen_signals_at(
+            Some(crate::detect::Agent::Gemini),
+            AgentState::Idle,
+            false,
+            false,
+            false,
+            false,
+            now + std::time::Duration::from_millis(10),
+        );
+        let exported_incarnation = terminal
+            .handoff_agent_incarnation()
+            .expect("live state-only agent must export handoff incarnation");
+        // Simulate a predecessor daemon with a distinct boot id.
+        let predecessor_token = format!("predecessor-boot-99:{terminal_id}:7");
+        let simulated_handoff = crate::terminal::state::HandoffAgentIncarnation {
+            token: predecessor_token.clone(),
+            detected_agent: exported_incarnation.detected_agent.clone(),
+        };
+        let pinned_before = crate::api::schema::OccupantIdentity {
+            terminal_id: terminal_id.clone(),
+            agent: Some("gemini".into()),
+            session: None,
+            agent_incarnation: Some(predecessor_token.clone()),
+        };
+
+        let runtimes = crate::terminal::TerminalRuntimeRegistry::from(runtimes);
+        let snapshot = crate::persist::capture(&workspaces, &terminals, &runtimes, Some(0), 0, &[]);
+        let pane_id = workspaces[0].tabs[0].panes.keys().next().copied().unwrap();
+        let runtime = runtimes.values().next().unwrap();
+        runtime
+            .pause_handoff_reader(std::time::Duration::from_secs(2))
+            .unwrap();
+        let mut state = runtime.handoff_runtime_state(pane_id.raw());
+        state.agent_state = terminals.values().next().unwrap().handoff_agent_state();
+        state.agent_incarnation = Some(simulated_handoff);
+        let state = serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+        let mut imports = HashMap::from([(
+            pane_id.raw(),
+            crate::handoff_runtime::ImportedHandoffRuntime {
+                master_fd: runtime.duplicate_handoff_fd().unwrap(),
+                state,
+            },
+        )]);
+        let (_, mut restored_terminals, restored_runtimes) = restore_handoff(
+            &snapshot,
+            4096,
+            test_restore_shell(),
+            crate::config::ShellModeConfig::NonLogin,
+            &mut imports,
+            events.clone(),
+            Arc::new(Notify::new()),
+            Arc::new(RenderSignal::new()),
+        )
+        .unwrap();
+        drop(restored_runtimes);
+        drop(runtimes);
+
+        let restored = restored_terminals.values_mut().next().unwrap();
+        assert_eq!(
+            restored.agent_incarnation_token().as_deref(),
+            Some(predecessor_token.as_str()),
+            "live handoff import must preserve predecessor incarnation immediately"
+        );
+        // The new daemon's initial process-detection re-attachment for the same
+        // live Gemini process must keep the preserved incarnation intact.
+        restored.set_detected_agent_process_at(
+            crate::detect::Agent::Gemini,
+            now + std::time::Duration::from_millis(20),
+        );
+        restored.set_detected_state_with_screen_signals_at(
+            Some(crate::detect::Agent::Gemini),
+            AgentState::Idle,
+            false,
+            false,
+            false,
+            false,
+            now + std::time::Duration::from_millis(30),
+        );
+        assert_eq!(
+            restored.agent_incarnation_token().as_deref(),
+            Some(predecessor_token.as_str()),
+            "initial post-handoff detector re-attachment must not rotate incarnation"
+        );
+        let actual_after_handoff = crate::api::schema::OccupantIdentity {
+            terminal_id: restored.id.to_string(),
+            agent: restored.effective_agent_label().map(str::to_string),
+            session: None,
+            agent_incarnation: restored.agent_incarnation_token(),
+        };
+        assert_eq!(
+            pinned_before.verify_live(&actual_after_handoff, restored.is_agent_terminal()),
+            Ok(())
+        );
+
+        // Respawning the terminal MUST rotate incarnation to this daemon's boot id.
+        restored.clear_agent_runtime_identity_after_respawn();
+        restored.set_agent_name("gem".into());
+        restored.set_detected_agent_process_at(
+            crate::detect::Agent::Gemini,
+            now + std::time::Duration::from_millis(40),
+        );
+        let after_respawn_token = restored
+            .agent_incarnation_token()
+            .expect("respawned agent must get a fresh incarnation token");
+        assert_ne!(
+            after_respawn_token, predecessor_token,
+            "respawn must never carry forward the pre-handoff incarnation"
+        );
+        assert!(
+            after_respawn_token.starts_with(&format!(
+                "{}:{}:",
+                crate::api::server_boot_id(),
+                restored.id
+            )),
+            "respawned incarnation must bind to current boot id and terminal id: {after_respawn_token}"
+        );
+
+        // A non-handoff cold restore of the same snapshot must NOT carry forward
+        // the predecessor incarnation either.
+        let (_, cold_terminals, cold_runtimes) = restore(
+            &snapshot,
+            None,
+            24,
+            80,
+            4096,
+            test_restore_shell(),
+            crate::config::ShellModeConfig::NonLogin,
+            false,
+            events,
+            Arc::new(Notify::new()),
+            Arc::new(RenderSignal::new()),
+        );
+        drop(cold_runtimes);
+        let cold = cold_terminals.values().next().unwrap();
+        assert_ne!(
+            cold.agent_incarnation_token().as_deref(),
+            Some(predecessor_token.as_str())
+        );
     }
 
     #[tokio::test]

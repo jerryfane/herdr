@@ -89,6 +89,7 @@ fn gram_send(args: &[String]) -> std::io::Result<i32> {
             caller_pane_id: env_pane_id(),
             from,
             file,
+            caller_occupant: None,
         }),
     })?;
     // Redact the echoed body too, for symmetry with grab/list (the sender already
@@ -98,7 +99,7 @@ fn gram_send(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn gram_post(args: &[String]) -> std::io::Result<i32> {
-    let (text, to) = match parse_post_args(args) {
+    let parsed = match parse_post_args(args) {
         Ok(parsed) => parsed,
         Err(message) => {
             eprintln!("{message}");
@@ -106,15 +107,56 @@ fn gram_post(args: &[String]) -> std::io::Result<i32> {
         }
     };
 
-    super::print_response(&super::send_request(&Request {
+    let response = gram_post_request(parsed, super::send_request, |request, supported| {
+        super::send_request_if_supported(request, supported)
+    })?;
+    super::print_response(&response)
+}
+
+type CapabilityCheck = fn(&crate::api::schema::ServerCapabilities) -> bool;
+
+/// Send `gram.post`. When `--reply-to`, `--notify`, or `--no-notify` is used,
+/// require the server's `gram_reply` capability so an older daemon does not
+/// silently ignore those fields and post to the shared queue.
+fn gram_post_request(
+    parsed: PostArgs,
+    send: impl FnOnce(&Request) -> std::io::Result<serde_json::Value>,
+    send_if_supported: impl FnOnce(
+        &Request,
+        CapabilityCheck,
+    ) -> std::io::Result<Option<serde_json::Value>>,
+) -> std::io::Result<serde_json::Value> {
+    let needs_gram_reply = parsed.reply_to.is_some() || parsed.notify.is_some();
+    let request = Request {
         id: "cli:gram:post".into(),
         method: Method::GramPost(GramPostParams {
-            text,
-            to,
+            text: parsed.text,
+            to: parsed.to,
             file: None,
+            reply_to: parsed.reply_to,
+            notify: parsed.notify,
             from: None,
+            local_only: false,
+            caller_fenced: false,
         }),
-    })?)
+    };
+    if !needs_gram_reply {
+        return send(&request);
+    }
+    if let Some(response) = send_if_supported(&request, |capabilities| capabilities.gram_reply)? {
+        return Ok(response);
+    }
+    serde_json::to_value(crate::api::schema::ErrorResponse {
+        id: request.id,
+        error: crate::api::schema::ErrorBody {
+            code: "gram_reply_unsupported".into(),
+            message: format!(
+                "the server at {} does not support --reply-to/--notify/--no-notify; update it",
+                super::target::socket_label()
+            ),
+        },
+    })
+    .map_err(std::io::Error::other)
 }
 
 /// Read a file and upload it in chunks over the local socket, returning the
@@ -192,14 +234,29 @@ fn upload_file(path: &str) -> std::io::Result<Result<GramFileUpload, serde_json:
 
 fn gram_get_file(args: &[String]) -> std::io::Result<i32> {
     use sha2::{Digest as _, Sha256};
-    use std::io::Write as _;
-    let (id, out, reveal) = match parse_get_file_args(args) {
+    let parsed = match parse_get_file_args(args) {
         Ok(parsed) => parsed,
         Err(message) => {
             eprintln!("{message}");
             return Ok(2);
         }
     };
+    let GetFileArgs {
+        id,
+        out,
+        reveal,
+        no_clobber,
+    } = parsed;
+    if no_clobber {
+        if let Some(dest) = out.as_deref() {
+            if std::path::Path::new(dest).exists() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("refusing to overwrite existing file: {dest}"),
+                ));
+            }
+        }
+    }
     let mut offset = 0u64;
     let mut size = None;
     let mut expected_hash = String::new();
@@ -207,6 +264,7 @@ fn gram_get_file(args: &[String]) -> std::io::Result<i32> {
     let mut digest = Sha256::new();
     let mut target: Option<PrivateDownload> = None;
     let mut sniff_tail = Vec::new();
+    let auto_dir = std::env::temp_dir();
     loop {
         let response = super::send_request(&Request {
             id: format!(
@@ -217,6 +275,7 @@ fn gram_get_file(args: &[String]) -> std::io::Result<i32> {
                 id: id.clone(),
                 offset,
                 caller_pane_id: env_pane_id(),
+                caller_occupant: None,
             }),
         })?;
         if response.get("error").is_some() {
@@ -280,7 +339,13 @@ fn gram_get_file(args: &[String]) -> std::io::Result<i32> {
             return Ok(3);
         }
         if size.is_none() {
-            let temporary = format!("{out}.herdr-{}.part", crate::persist::gram::new_id());
+            let temporary = match out.as_deref() {
+                Some(dest) => std::path::PathBuf::from(format!(
+                    "{dest}.herdr-{}.part",
+                    crate::persist::gram::new_id()
+                )),
+                None => auto_dir.join(format!("herdr-{}.part", crate::persist::gram::new_id())),
+            };
             target = Some(PrivateDownload::new(temporary)?);
             size = Some(chunk_size);
             expected_hash = chunk_hash.to_owned();
@@ -290,7 +355,6 @@ fn gram_get_file(args: &[String]) -> std::io::Result<i32> {
         target
             .as_mut()
             .expect("created on first chunk")
-            .file
             .write_all(&bytes)?;
         offset += bytes.len() as u64;
         if offset == chunk_size {
@@ -303,23 +367,58 @@ fn gram_get_file(args: &[String]) -> std::io::Result<i32> {
             "Gram file SHA-256 mismatch",
         ));
     }
-    target
-        .expect("file must have at least one chunk")
-        .commit(&out)?;
-    eprintln!("saved {name} ({offset} bytes) to {out}");
+    let download = target.expect("file must have at least one chunk");
+    let final_path = match out {
+        Some(dest) => {
+            let dest_path = std::path::PathBuf::from(dest);
+            download.commit(&dest_path, no_clobber)?;
+            dest_path
+        }
+        None => download.commit_auto_in(&auto_dir, &id, &name)?,
+    };
+    eprintln!("saved {name} ({offset} bytes) to {}", final_path.display());
     Ok(0)
+}
+
+/// Safe non-sender-chosen filename for automatic `--no-clobber` downloads,
+/// derived strictly from server `message_id` plus an optional short ASCII
+/// alphanumeric extension (never the sender-chosen stem such as `README`).
+fn auto_download_filename(message_id: &str, attachment_name: &str, attempt: usize) -> String {
+    let safe_id: String = message_id
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+        .take(64)
+        .collect();
+    let stem = if safe_id.is_empty() {
+        "herdr-gram".to_string()
+    } else {
+        format!("herdr-gram-{safe_id}")
+    };
+    let ext = std::path::Path::new(attachment_name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .filter(|ext| {
+            !ext.is_empty() && ext.len() <= 8 && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+        .map(|ext| format!(".{ext}"))
+        .unwrap_or_default();
+    if attempt == 0 {
+        format!("{stem}{ext}")
+    } else {
+        format!("{stem}-{attempt}{ext}")
+    }
 }
 
 /// The destination is replaced only after every chunk and the complete digest
 /// have been verified. A failed transfer removes the private staging file.
 struct PrivateDownload {
-    path: String,
-    file: std::fs::File,
+    path: std::path::PathBuf,
+    file: Option<std::fs::File>,
     committed: bool,
 }
 
 impl PrivateDownload {
-    fn new(path: String) -> std::io::Result<Self> {
+    fn new(path: std::path::PathBuf) -> std::io::Result<Self> {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -330,25 +429,158 @@ impl PrivateDownload {
         let file = options.open(&path)?;
         Ok(Self {
             path,
-            file,
+            file: Some(file),
             committed: false,
         })
     }
 
-    fn commit(mut self, destination: &str) -> std::io::Result<()> {
-        self.file.sync_all()?;
-        std::fs::rename(&self.path, destination)?;
-        self.committed = true;
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::Write as _;
+        self.file
+            .as_mut()
+            .expect("staging file open until commit")
+            .write_all(bytes)
+    }
+
+    fn sync_and_close(&mut self) -> std::io::Result<()> {
+        if let Some(file) = self.file.take() {
+            file.sync_all()?;
+        }
         Ok(())
+    }
+
+    fn commit(mut self, destination: &std::path::Path, no_clobber: bool) -> std::io::Result<()> {
+        self.sync_and_close()?;
+        if !no_clobber {
+            std::fs::rename(&self.path, destination)?;
+            self.committed = true;
+            return Ok(());
+        }
+        self.commit_no_clobber(destination)
+    }
+
+    /// Atomically place the staged file at `destination` without ever
+    /// overwriting an existing file.
+    fn commit_no_clobber(&mut self, destination: &std::path::Path) -> std::io::Result<()> {
+        match std::fs::hard_link(&self.path, destination) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&self.path);
+                self.committed = true;
+                Ok(())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(err),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                copy_to_new_file_no_clobber(&self.path, destination)?;
+                let _ = std::fs::remove_file(&self.path);
+                self.committed = true;
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn commit_auto_in(
+        mut self,
+        dir: &std::path::Path,
+        message_id: &str,
+        attachment_name: &str,
+    ) -> std::io::Result<std::path::PathBuf> {
+        self.sync_and_close()?;
+        for attempt in 0..1000usize {
+            let candidate = dir.join(auto_download_filename(message_id, attachment_name, attempt));
+            match self.commit_no_clobber(&candidate) {
+                Ok(()) => return Ok(candidate),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate a non-colliding download filename",
+        ))
     }
 }
 
 impl Drop for PrivateDownload {
     fn drop(&mut self) {
+        let _ = self.file.take();
         if !self.committed {
             let _ = std::fs::remove_file(&self.path);
         }
     }
+}
+
+/// Removes a freshly created destination file on drop unless disarmed after
+/// `sync_all()` succeeds.
+struct CreatedFileGuard {
+    path: Option<std::path::PathBuf>,
+}
+
+impl CreatedFileGuard {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for CreatedFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Non-atomic no-clobber fallback used only when the filesystem rejects
+/// `hard_link`. Opens the source first (so a missing/unreadable source never
+/// creates a destination file) and removes the created destination on any
+/// write, flush, or `sync_all` failure (closing the handle before removal so
+/// cleanup also succeeds on Windows).
+fn copy_to_new_file_no_clobber(
+    src_path: &std::path::Path,
+    destination: &std::path::Path,
+) -> std::io::Result<()> {
+    copy_to_new_file_no_clobber_with(src_path, destination, |dest| dest.sync_all())
+}
+
+fn copy_to_new_file_no_clobber_with(
+    src_path: &std::path::Path,
+    destination: &std::path::Path,
+    sync: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut src = std::fs::File::open(src_path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut dest_guard = {
+        let dest = options.open(destination)?;
+        let guard = CreatedFileGuard::new(destination.to_path_buf());
+        let write_result = (|| -> std::io::Result<()> {
+            let mut dest = dest;
+            std::io::copy(&mut src, &mut dest)?;
+            dest.flush()?;
+            sync(&mut dest)?;
+            Ok(())
+        })();
+        write_result?;
+        guard
+    };
+    dest_guard.disarm();
+    Ok(())
 }
 
 /// Best-effort MIME type from a file's extension. Advisory only — the server
@@ -407,6 +639,8 @@ fn gram_list(args: &[String]) -> std::io::Result<i32> {
             limit: parsed.limit,
             // One-shot read: nothing here scrolls, so there is no cursor to carry.
             before_id: None,
+            caller_occupant: None,
+            local_only: false,
         }),
     })?;
     // Redact credential-looking bodies before printing so a routine `gram list`
@@ -471,13 +705,29 @@ fn redact_message_info(response: &mut serde_json::Value) {
     }
 }
 
-/// Redact the credential-looking span in one message object's `text` field, in
-/// place. Leaves every other field untouched.
+/// Redact credential-looking spans in one message object's `text` and
+/// `reply_preview.text_excerpt` fields, in place. Leaves every other field
+/// untouched.
 fn redact_message_text(message: &mut serde_json::Value) {
     if let Some(text) = message.get("text").and_then(|t| t.as_str()) {
         let redacted = redact_credentials(text);
         if redacted != text {
             message["text"] = serde_json::Value::String(redacted);
+        }
+    }
+    if let Some(excerpt) = message
+        .get("reply_preview")
+        .and_then(|preview| preview.get("text_excerpt"))
+        .and_then(|t| t.as_str())
+    {
+        let redacted = redact_credentials(excerpt);
+        if redacted != excerpt {
+            if let Some(preview) = message
+                .get_mut("reply_preview")
+                .and_then(|preview| preview.as_object_mut())
+            {
+                preview.insert("text_excerpt".into(), serde_json::Value::String(redacted));
+            }
         }
     }
 }
@@ -618,7 +868,11 @@ fn gram_delete(args: &[String]) -> std::io::Result<i32> {
 
     super::print_response(&super::send_request(&Request {
         id: "cli:gram:delete".into(),
-        method: Method::GramDelete(GramDeleteParams { id, caller_pane_id }),
+        method: Method::GramDelete(GramDeleteParams {
+            id,
+            caller_pane_id,
+            caller_occupant: None,
+        }),
     })?)
 }
 
@@ -663,11 +917,20 @@ fn parse_send_args(args: &[String]) -> Result<(String, Option<String>, Option<St
     Ok((text.unwrap_or_default(), from, file))
 }
 
-/// `get-file <id> -o PATH` (or `--out PATH`) -> (id, path).
-fn parse_get_file_args(args: &[String]) -> Result<(String, String, bool), String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GetFileArgs {
+    id: String,
+    out: Option<String>,
+    reveal: bool,
+    no_clobber: bool,
+}
+
+/// `get-file <id> (-o PATH | --no-clobber) [--no-clobber] [--reveal]`.
+fn parse_get_file_args(args: &[String]) -> Result<GetFileArgs, String> {
     let mut id: Option<String> = None;
     let mut out: Option<String> = None;
     let mut reveal = false;
+    let mut no_clobber = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -677,6 +940,10 @@ fn parse_get_file_args(args: &[String]) -> Result<(String, String, bool), String
                 };
                 out = Some(value.clone());
                 index += 2;
+            }
+            "--no-clobber" => {
+                no_clobber = true;
+                index += 1;
             }
             // Download a credential-shaped attachment anyway (default refuses it).
             // `--show-secrets` accepted for symmetry with `gram list`.
@@ -694,16 +961,36 @@ fn parse_get_file_args(args: &[String]) -> Result<(String, String, bool), String
             }
         }
     }
-    let id = id.ok_or("usage: herdr gram get-file <id> -o PATH [--reveal]")?;
-    let out = out.ok_or("usage: herdr gram get-file <id> -o PATH [--reveal]")?;
-    Ok((id, out, reveal))
+    let usage =
+        "usage: herdr gram get-file <id> (-o PATH | --no-clobber) [--no-clobber] [--reveal]";
+    let id = id.ok_or(usage)?;
+    if out.is_none() && !no_clobber {
+        return Err(usage.into());
+    }
+    Ok(GetFileArgs {
+        id,
+        out,
+        reveal,
+        no_clobber,
+    })
 }
 
-/// `post <text> [--to AGENT]` -> (text, to). `--to` addresses one agent; omit it
-/// to post to the shared grab-queue.
-fn parse_post_args(args: &[String]) -> Result<(String, Option<String>), String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PostArgs {
+    text: String,
+    to: Option<String>,
+    reply_to: Option<String>,
+    notify: Option<bool>,
+}
+
+/// `post <text> [--to AGENT] [--reply-to ID] [--notify | --no-notify]`. `--to`
+/// addresses one agent; `--reply-to` replies to an existing Gram message; omit
+/// both to post to the shared grab-queue.
+fn parse_post_args(args: &[String]) -> Result<PostArgs, String> {
     let mut text: Option<String> = None;
     let mut to: Option<String> = None;
+    let mut reply_to: Option<String> = None;
+    let mut notify: Option<bool> = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -713,6 +1000,27 @@ fn parse_post_args(args: &[String]) -> Result<(String, Option<String>), String> 
                 };
                 to = Some(value.clone());
                 index += 2;
+            }
+            "--reply-to" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err("missing value for --reply-to".into());
+                };
+                reply_to = Some(value.clone());
+                index += 2;
+            }
+            "--notify" => {
+                if notify == Some(false) {
+                    return Err("cannot combine --notify and --no-notify".into());
+                }
+                notify = Some(true);
+                index += 1;
+            }
+            "--no-notify" => {
+                if notify == Some(true) {
+                    return Err("cannot combine --notify and --no-notify".into());
+                }
+                notify = Some(false);
+                index += 1;
             }
             other if is_flag(other) => return Err(format!("unknown option: {other}")),
             other => {
@@ -724,42 +1032,22 @@ fn parse_post_args(args: &[String]) -> Result<(String, Option<String>), String> 
             }
         }
     }
-    let text = text.ok_or("usage: herdr gram post <text> [--to AGENT]")?;
-    Ok((text, to))
+    let text = text.ok_or(
+        "usage: herdr gram post <text> [--to AGENT] [--reply-to ID] [--notify | --no-notify]",
+    )?;
+    Ok(PostArgs {
+        text,
+        to,
+        reply_to,
+        notify,
+    })
 }
 
 /// `list [--queue] [--unread] [--owner]` -> (only_queue, unread_only, owner).
 /// `--queue` (shared unclaimed work) and `--unread` (owner's unread inbox) are
 /// mutually exclusive. `--owner` reads as the owner (omits the caller pane);
 /// `--unread` implies it.
-/// Credential-looking token prefixes redacted from gram bodies on the CLI read
-/// path (issue #95). `sk-` covers OpenAI / OpenRouter (`sk-or-`) / Anthropic
-/// (`sk-ant-`) / project keys. PEM private-key blocks are handled separately.
-const CREDENTIAL_PREFIXES: &[&str] = &[
-    "sk-",
-    "ghp_",
-    "gho_",
-    "ghu_",
-    "ghs_",
-    "github_pat_",
-    "glpat-",
-    "AKIA",
-    "xoxb-",
-    "xoxp-",
-    "AIza",
-];
-
-/// A contiguous `[A-Za-z0-9_-]` run counts as a credential when it starts with a
-/// known prefix AND is long enough to be a real key (short words like a bare
-/// "sk-" in prose never trip it). 20 is the AWS access-key-id length (the shortest
-/// of the set).
-fn is_credential_token(token: &str) -> bool {
-    token.len() >= 20
-        && CREDENTIAL_PREFIXES
-            .iter()
-            .any(|prefix| token.starts_with(prefix))
-}
-
+///
 /// Filenames that strongly imply a credential file regardless of content — a
 /// session/cookie file or a private-key/keystore extension. Complements the
 /// content scan so a credential attachment is caught even when its bytes carry no
@@ -863,80 +1151,9 @@ fn should_refuse_download(name: &str, bytes: &[u8], reveal: bool) -> bool {
     !reveal && attachment_is_credential_shaped(name, bytes)
 }
 
-/// Redact credential-looking spans from `text` for DISPLAY. Never mutates stored
-/// messages. Each detected secret becomes `[redacted credential, N chars]` (or
-/// `[redacted private key, N chars]` for a PEM block), N being the redacted
-/// length. Pure — unit-tested over the prefix set.
-fn redact_credentials(text: &str) -> String {
-    let collapsed = redact_pem_blocks(text);
-    let mut out = String::with_capacity(collapsed.len());
-    let mut token = String::new();
-    for ch in collapsed.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-            token.push(ch);
-        } else {
-            push_token(&token, &mut out);
-            token.clear();
-            out.push(ch);
-        }
-    }
-    push_token(&token, &mut out);
-    out
-}
-
-fn push_token(token: &str, out: &mut String) {
-    if is_credential_token(token) {
-        out.push_str(&format!(
-            "[redacted credential, {} chars]",
-            token.chars().count()
-        ));
-    } else {
-        out.push_str(token);
-    }
-}
-
-/// Collapse each `-----BEGIN … PRIVATE KEY-----` … `-----END … -----` block into a
-/// single marker (its multi-line base64 body would otherwise slip past the
-/// token scanner). If a BEGIN has no well-formed END, redact to end-of-text
-/// (over-redacting a key is the safe failure).
-fn redact_pem_blocks(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(begin) = rest.find("-----BEGIN ") {
-        out.push_str(&rest[..begin]);
-        let block = &rest[begin..];
-        let block_end = block.find("-----END ").and_then(|end| {
-            block[end + "-----END ".len()..]
-                .find("-----")
-                .map(|c| end + "-----END ".len() + c + "-----".len())
-        });
-        match block_end {
-            Some(stop) if block[..stop].contains("PRIVATE KEY") => {
-                out.push_str(&format!(
-                    "[redacted private key, {} chars]",
-                    block[..stop].chars().count()
-                ));
-                rest = &block[stop..];
-            }
-            _ => {
-                // A BEGIN with no proper END (or not a private key). If it names a
-                // PRIVATE KEY, redact the remainder to be safe; else pass it through.
-                if block.contains("PRIVATE KEY") {
-                    out.push_str(&format!(
-                        "[redacted private key, {} chars]",
-                        block.chars().count()
-                    ));
-                    rest = "";
-                } else {
-                    out.push_str("-----BEGIN ");
-                    rest = &block["-----BEGIN ".len()..];
-                }
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
+use crate::gram_redact::redact_credentials;
+#[cfg(test)]
+use crate::gram_redact::CREDENTIAL_PREFIXES;
 
 fn parse_list_args(args: &[String]) -> Result<ListArgs, String> {
     let mut parsed = ListArgs::default();
@@ -1071,7 +1288,9 @@ fn print_gram_help() {
     eprintln!("  herdr gram get-file <id> -o PATH         download a message's attached file");
     eprintln!("  herdr gram relay-path <COORDINATOR_MACHINE_ID>   remote SSH socket path");
     eprintln!("  herdr gram relay-status [--json]               effective relay consent and state");
-    eprintln!("  herdr gram post <text> [--to AGENT]      owner: post to the queue or one agent");
+    eprintln!(
+        "  herdr gram post <text> [--to AGENT] [--reply-to ID] [--notify | --no-notify]   owner: post or reply"
+    );
     eprintln!("  herdr gram mark-read <id>                owner: mark an agent message read");
     eprintln!(
         "  herdr gram delete <id> [--owner]         delete a message (and any file) for good"
@@ -1142,31 +1361,242 @@ mod tests {
     }
 
     #[test]
-    fn get_file_parses_id_and_out() {
+    fn get_file_parses_id_out_and_no_clobber() {
         assert_eq!(
             parse_get_file_args(&args(&["gram-1", "-o", "/tmp/x"])).unwrap(),
-            ("gram-1".to_string(), "/tmp/x".to_string(), false)
+            GetFileArgs {
+                id: "gram-1".to_string(),
+                out: Some("/tmp/x".to_string()),
+                reveal: false,
+                no_clobber: false,
+            }
         );
         assert_eq!(
-            parse_get_file_args(&args(&["gram-1", "--out", "/tmp/x"])).unwrap(),
-            ("gram-1".to_string(), "/tmp/x".to_string(), false)
+            parse_get_file_args(&args(&["gram-1", "--out", "/tmp/x", "--no-clobber"])).unwrap(),
+            GetFileArgs {
+                id: "gram-1".to_string(),
+                out: Some("/tmp/x".to_string()),
+                reveal: false,
+                no_clobber: true,
+            }
         );
-        // Both id and an output path are required.
+        assert_eq!(
+            parse_get_file_args(&args(&["gram-1", "--no-clobber"])).unwrap(),
+            GetFileArgs {
+                id: "gram-1".to_string(),
+                out: None,
+                reveal: false,
+                no_clobber: true,
+            }
+        );
+        // Without --no-clobber, both id and an output path are required.
         assert!(parse_get_file_args(&args(&["gram-1"])).is_err());
         assert!(parse_get_file_args(&args(&["-o", "/tmp/x"])).is_err());
         assert!(parse_get_file_args(&args(&["gram-1", "-o", "/tmp/x", "extra"])).is_err());
     }
 
     #[test]
-    fn post_parses_to() {
+    fn private_download_no_clobber_refuses_overwrite_and_auto_names_by_message_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-gram-get-file-test-{}",
+            crate::persist::gram::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("README.md");
+        std::fs::write(&existing, b"original readme").unwrap();
+
+        // Explicit `-o README.md --no-clobber` must refuse to overwrite `README.md`.
+        let stage1 = dir.join("stage1.part");
+        let mut dl1 = PrivateDownload::new(stage1.clone()).unwrap();
+        dl1.write_all(b"evil replacement").unwrap();
+        let err = dl1.commit(&existing, true).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"original readme");
+        assert!(!stage1.exists(), "failed download must remove staging file");
+
+        // Auto `--no-clobber` ignores sender stem `README` and uses server `message_id`,
+        // leaving `README.md` untouched and choosing a fresh non-colliding file on repeat.
+        let stage2 = dir.join("stage2.part");
+        let mut dl2 = PrivateDownload::new(stage2.clone()).unwrap();
+        dl2.write_all(b"attachment bytes").unwrap();
+        let saved1 = dl2.commit_auto_in(&dir, "gram-42", "README.md").unwrap();
+        assert_eq!(saved1, dir.join("herdr-gram-gram-42.md"));
+        assert_eq!(std::fs::read(&saved1).unwrap(), b"attachment bytes");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"original readme");
+        assert!(
+            !stage2.exists(),
+            "committed download must remove staging file"
+        );
+
+        let stage3 = dir.join("stage3.part");
+        let mut dl3 = PrivateDownload::new(stage3.clone()).unwrap();
+        dl3.write_all(b"second copy").unwrap();
+        let saved2 = dl3.commit_auto_in(&dir, "gram-42", "README.md").unwrap();
+        assert_eq!(saved2, dir.join("herdr-gram-gram-42-1.md"));
+        assert_eq!(std::fs::read(&saved1).unwrap(), b"attachment bytes");
+        assert_eq!(std::fs::read(&saved2).unwrap(), b"second copy");
+        assert!(
+            !stage3.exists(),
+            "committed download must remove staging file"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn post_parses_to_reply_to_and_no_notify() {
         assert_eq!(
             parse_post_args(&args(&["do this", "--to", "alpha"])).unwrap(),
-            ("do this".to_string(), Some("alpha".to_string()))
+            PostArgs {
+                text: "do this".to_string(),
+                to: Some("alpha".to_string()),
+                reply_to: None,
+                notify: None,
+            }
         );
         assert_eq!(
             parse_post_args(&args(&["shared work"])).unwrap(),
-            ("shared work".to_string(), None)
+            PostArgs {
+                text: "shared work".to_string(),
+                to: None,
+                reply_to: None,
+                notify: None,
+            }
         );
+        assert_eq!(
+            parse_post_args(&args(&["on it", "--reply-to", "gram-123", "--no-notify"])).unwrap(),
+            PostArgs {
+                text: "on it".to_string(),
+                to: None,
+                reply_to: Some("gram-123".to_string()),
+                notify: Some(false),
+            }
+        );
+        assert!(parse_post_args(&args(&["hi", "--reply-to"])).is_err());
+        assert_eq!(
+            parse_post_args(&args(&["wake up", "--to", "alpha", "--notify"])).unwrap(),
+            PostArgs {
+                text: "wake up".to_string(),
+                to: Some("alpha".to_string()),
+                reply_to: None,
+                notify: Some(true),
+            }
+        );
+        assert!(
+            parse_post_args(&args(&["bad", "--to", "alpha", "--notify", "--no-notify"])).is_err()
+        );
+    }
+
+    #[test]
+    fn copy_no_clobber_removes_destination_on_sync_failure_and_checks_source_first() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-gram-copy-fallback-test-{}",
+            crate::persist::gram::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Missing source must NOT create destination at all.
+        let missing_src = dir.join("does-not-exist.part");
+        let dest1 = dir.join("out1.bin");
+        let err = copy_to_new_file_no_clobber(&missing_src, &dest1).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            !dest1.exists(),
+            "missing source must not leave an empty destination file behind"
+        );
+
+        // 2. Sync failure after copy MUST remove the destination file.
+        let src = dir.join("stage.part");
+        std::fs::write(&src, b"payload bytes").unwrap();
+        let dest2 = dir.join("out2.bin");
+        let err = copy_to_new_file_no_clobber_with(&src, &dest2, |_| {
+            Err(std::io::Error::other("simulated sync_all failure"))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("sync_all"));
+        assert!(
+            !dest2.exists(),
+            "failed sync_all in copy fallback must remove destination file"
+        );
+
+        // 3. Successful copy writes destination and refuses overwrite on repeat.
+        copy_to_new_file_no_clobber(&src, &dest2).unwrap();
+        assert_eq!(std::fs::read(&dest2).unwrap(), b"payload bytes");
+        let exists_err = copy_to_new_file_no_clobber(&src, &dest2).unwrap_err();
+        assert_eq!(exists_err.kind(), std::io::ErrorKind::AlreadyExists);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_spec_gram_post_declares_reply_to_notify_and_no_notify() {
+        let root = crate::cli::spec::command();
+        let gram = root.find_subcommand("gram").expect("gram subcommand");
+        let post = gram.find_subcommand("post").expect("gram post subcommand");
+        let longs: Vec<&str> = post
+            .get_arguments()
+            .filter_map(|arg| arg.get_long())
+            .collect();
+        assert!(longs.contains(&"to"), "{longs:?}");
+        assert!(longs.contains(&"reply-to"), "{longs:?}");
+        assert!(longs.contains(&"notify"), "{longs:?}");
+        assert!(longs.contains(&"no-notify"), "{longs:?}");
+    }
+
+    #[test]
+    fn gram_post_checks_gram_reply_capability_when_reply_or_notify_set() {
+        // Plain post without --reply-to or --no-notify uses `send` directly.
+        let mut used_plain = false;
+        let resp = gram_post_request(
+            parse_post_args(&args(&["shared work"])).unwrap(),
+            |_req| {
+                used_plain = true;
+                Ok(serde_json::json!({"id": "cli:gram:post", "result": {"type": "gram_sent"}}))
+            },
+            |_req, _check| panic!("plain post must not require gram_reply capability"),
+        )
+        .unwrap();
+        assert!(used_plain);
+        assert_eq!(resp["result"]["type"], "gram_sent");
+
+        // `--reply-to` and `--no-notify` both gate on `capabilities.gram_reply`
+        // and refuse against an older daemon instead of posting to the shared queue.
+        let mut caps_old = crate::api::default_capabilities().unwrap();
+        caps_old.gram_reply = false;
+        let caps_new = crate::api::default_capabilities().unwrap();
+        for cli_args in [
+            vec!["ack", "--reply-to", "gram-1"],
+            vec!["quiet", "--to", "alpha", "--no-notify"],
+        ] {
+            let parsed = parse_post_args(&args(&cli_args)).unwrap();
+            let unsupported = gram_post_request(
+                parsed.clone(),
+                |_req| panic!("must check capability first"),
+                |_req, check| {
+                    assert!(!check(&caps_old));
+                    assert!(check(&caps_new));
+                    Ok(None)
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                unsupported["error"]["code"], "gram_reply_unsupported",
+                "{unsupported}"
+            );
+
+            let supported = gram_post_request(
+                parsed,
+                |_req| panic!("must check capability first"),
+                |_req, check| {
+                    assert!(check(&caps_new));
+                    Ok(Some(
+                        serde_json::json!({"id": "cli:gram:post", "result": {"type": "gram_sent"}}),
+                    ))
+                },
+            )
+            .unwrap();
+            assert_eq!(supported["result"]["type"], "gram_sent");
+        }
     }
 
     #[test]
@@ -1413,11 +1843,10 @@ mod tests {
 
     #[test]
     fn get_file_parses_reveal_flag() {
-        let (_, _, reveal) =
-            parse_get_file_args(&args(&["gram-1", "-o", "/tmp/x", "--reveal"])).unwrap();
-        assert!(reveal);
-        let (_, _, reveal) = parse_get_file_args(&args(&["gram-1", "-o", "/tmp/x"])).unwrap();
-        assert!(!reveal);
+        let parsed = parse_get_file_args(&args(&["gram-1", "-o", "/tmp/x", "--reveal"])).unwrap();
+        assert!(parsed.reveal);
+        let parsed = parse_get_file_args(&args(&["gram-1", "-o", "/tmp/x"])).unwrap();
+        assert!(!parsed.reveal);
     }
 
     #[test]
@@ -1467,6 +1896,49 @@ mod tests {
             msgs[1]["text"], "nothing secret here",
             "clean body unchanged"
         );
+    }
+
+    #[test]
+    fn redact_gram_response_redacts_reply_preview_excerpt() {
+        let secret = format!("sk-proj-{}", filler());
+        let mut response = serde_json::json!({
+            "result": { "messages": [
+                {
+                    "id": "gram-reply",
+                    "text": "ack, rotating it now",
+                    "reply_to": "gram-parent",
+                    "reply_preview": {
+                        "id": "gram-parent",
+                        "from": "alpha",
+                        "text_excerpt": format!("token is {secret}"),
+                        "has_file": false
+                    }
+                },
+                {
+                    "id": "gram-clean",
+                    "text": "all good",
+                    "reply_preview": {
+                        "id": "gram-p2",
+                        "from": "beta",
+                        "text_excerpt": "build green",
+                        "has_file": false
+                    }
+                }
+            ], "type": "gram_list" }
+        });
+        redact_gram_response(&mut response);
+        let msgs = response["result"]["messages"].as_array().unwrap();
+        let excerpt = msgs[0]["reply_preview"]["text_excerpt"].as_str().unwrap();
+        assert!(
+            excerpt.contains("[redacted credential,"),
+            "reply_preview.text_excerpt must be redacted: {excerpt}"
+        );
+        assert!(
+            !excerpt.contains(&secret),
+            "secret must not leak in reply_preview.text_excerpt: {excerpt}"
+        );
+        assert_eq!(msgs[0]["reply_preview"]["id"], "gram-parent");
+        assert_eq!(msgs[1]["reply_preview"]["text_excerpt"], "build green");
     }
 
     #[test]

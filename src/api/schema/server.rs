@@ -263,4 +263,17 @@ pub struct ServerCapabilities {
     /// clients show nothing.
     #[serde(default)]
     pub agent_background_work: bool,
+    /// `gram.post` accepts `reply_to` and `notify`, persists `reply_preview`
+    /// and `notification` delivery status, and `gram.list` computes
+    /// `reply_target`. Older servers ignore `reply_to` and post to the shared
+    /// queue, so clients must check this flag before sending `reply_to`.
+    #[serde(default)]
+    pub gram_reply: bool,
+    /// `agent.prompt` enforces `expected_occupant` atomically at delivery time
+    /// against the pane's live terminal id, agent kind, and harness session,
+    /// rejecting mismatches before writing to the PTY. Coordinators must check
+    /// this before dispatching a pinned federated reply so older peers never
+    /// ignore `expected_occupant` and prompt a replacement occupant.
+    #[serde(default)]
+    pub agent_prompt_expected_occupant: bool,
 }

@@ -298,13 +298,26 @@ fn gram_command() -> Command {
                     option("out", "PATH")
                         .short('o')
                         .help("Write the file to PATH"),
+                )
+                .arg(
+                    flag("no-clobber")
+                        .help("Refuse to overwrite an existing file (or write to a fresh temp path when --out is omitted)"),
                 ),
         )
         .subcommand(
             Command::new("post")
                 .about("Owner: post to the shared queue or one agent")
                 .arg(required("text", "TEXT"))
-                .arg(option("to", "AGENT")),
+                .arg(option("to", "AGENT"))
+                .arg(option("reply-to", "ID").help("Reply to an existing Gram message"))
+                .arg(
+                    flag("notify")
+                        .help("Notify the target agent (required to opt in for direct --to posts)"),
+                )
+                .arg(
+                    flag("no-notify")
+                        .help("Store without notifying the target agent (opt out for --reply-to)"),
+                ),
         )
         .subcommand(
             Command::new("mark-read")
