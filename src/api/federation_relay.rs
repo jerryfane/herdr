@@ -19,6 +19,12 @@
 //! A changed peer boot id resets that baseline. The 5 s poll stays the
 //! backstop; it never overwrites a status the relay published after the poll
 //! started ([`FederationStore::set_polled_peer`]).
+//!
+//! Background work has one projection, the one `agent.list` returns (`null`
+//! for a peer that is not answering). The relay publishes every change of it
+//! against what subscribers were last told ([`FederationStore::take_work_changes`]),
+//! whatever store write caused it, so a count herdr cannot confirm is always
+//! retracted and a resync's correction always reaches subscribers.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -145,7 +151,7 @@ impl PeerRelay {
             connections: 0,
         };
         while !self.stopping() {
-            self.publish_work_corrections();
+            self.publish_work_changes();
             if !self.eligible() {
                 sleep_interruptible(&self.running, &self.stop, self.timing.eligibility_step);
                 continue;
@@ -172,17 +178,21 @@ impl PeerRelay {
         debug!(alias = %self.alias, "federation event relay thread exiting");
     }
 
-    /// Publish the background work counts this relay owes after the peer's
-    /// reachability changed: `null` for every count it published once the peer
-    /// stops answering (herdr cannot confirm it), the fresh counts once it
-    /// answers again.
-    fn publish_work_corrections(&self) {
-        let corrections = self
+    /// Publish every difference between the background work `agent.list`
+    /// projects for this peer's panes and what subscribers were last told
+    /// ([`FederationStore::take_work_changes`]): a new count, or `null` for one
+    /// herdr can no longer confirm (peer not answering, pane gone). Called
+    /// after each write this relay makes and on every read tick, which covers
+    /// the poll thread's writes (merges, degrade, recover). This thread is the
+    /// only publisher, so the changes reach the hub in order; they are pushed
+    /// after the store lock is released.
+    fn publish_work_changes(&self) {
+        let changes = self
             .store
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take_work_corrections(&self.alias);
-        for (pane_id, background_work) in corrections {
+            .take_work_changes(&self.alias);
+        for (pane_id, background_work) in changes {
             self.event_hub.push_relayed(EventEnvelope {
                 event: EventKind::AgentBackgroundWorkChanged,
                 data: EventData::AgentBackgroundWorkChanged {
@@ -301,7 +311,7 @@ impl PeerRelay {
     ) -> Result<String, SessionEnd> {
         let idle_deadline = Instant::now() + FEDERATION_STREAM_IDLE_TIMEOUT;
         loop {
-            self.publish_work_corrections();
+            self.publish_work_changes();
             if self.stopping() {
                 return Err(SessionEnd::Stopped);
             }
@@ -422,6 +432,7 @@ impl PeerRelay {
             }
             Some(published)
         });
+        self.publish_work_changes();
         let published = match published {
             None => return Some(SessionEnd::Stale),
             Some(None) => return Some(SessionEnd::Revoked),
@@ -519,7 +530,11 @@ impl PeerRelay {
                 EventData::AgentBackgroundWorkChanged {
                     pane_id,
                     background_work,
-                } => store.relay_background_work(&self.alias, pane_id, *background_work),
+                } => {
+                    // Published below as a change of the projection.
+                    store.relay_background_work(&self.alias, pane_id, *background_work, now);
+                    false
+                }
                 _ => true,
             };
             if publish {
@@ -527,6 +542,7 @@ impl PeerRelay {
             }
             false
         });
+        self.publish_work_changes();
         match revoked {
             None => Some(SessionEnd::Stale),
             Some(true) => Some(SessionEnd::Revoked),

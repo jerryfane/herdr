@@ -10745,6 +10745,59 @@ mod federation_tests {
             .collect()
     }
 
+    /// Cache `agents` (ids qualified) for `box` as a poll that started at
+    /// `poll_started` and still advertises `events_v2`.
+    fn cache_polled(store: &Mutex<FederationStore>, agents: Vec<AgentInfo>, poll_started: Instant) {
+        store.lock().unwrap().set_polled_peer(
+            "box",
+            PeerCacheEntry::reachable_observed(
+                agents,
+                Instant::now(),
+                PeerObservation {
+                    remote_capabilities: default_capabilities(),
+                    ..PeerObservation::default()
+                },
+            ),
+            poll_started,
+        );
+    }
+
+    /// Background work events in `hub` as `(pane_id, count)`, in hub order.
+    fn hub_work(hub: &EventHub) -> Vec<(String, Option<crate::api::schema::AgentBackgroundWork>)> {
+        hub.events_after(0)
+            .into_iter()
+            .filter_map(|(_, event)| match event.data {
+                EventData::AgentBackgroundWorkChanged {
+                    pane_id,
+                    background_work,
+                } => Some((pane_id, background_work)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn peer_work_event(
+        pane_id: &str,
+        background_work: Option<crate::api::schema::AgentBackgroundWork>,
+    ) -> EventEnvelope {
+        EventEnvelope {
+            event: EventKind::AgentBackgroundWorkChanged,
+            data: EventData::AgentBackgroundWorkChanged {
+                pane_id: pane_id.into(),
+                background_work,
+            },
+        }
+    }
+
+    fn busy_peer_agent(
+        pane_id: &str,
+        background_work: crate::api::schema::AgentBackgroundWork,
+    ) -> AgentInfo {
+        let mut agent = peer_agent(pane_id, AgentStatus::Idle);
+        agent.background_work = Some(background_work);
+        agent
+    }
+
     fn relay_baseline_has(store: &Mutex<FederationStore>, pane_id: &str) -> bool {
         store
             .lock()
@@ -11194,6 +11247,11 @@ mod federation_tests {
             &relay.store,
             "box/w1:p1"
         )));
+        cache_polled(
+            &relay.store,
+            vec![peer_agent("box/w1:p1", AgentStatus::Idle)],
+            Instant::now(),
+        );
         let work = crate::api::schema::AgentBackgroundWork {
             subagents: 2,
             reviews: 0,
@@ -11257,6 +11315,146 @@ mod federation_tests {
                 EventData::AgentBackgroundWorkChanged { pane_id, background_work }
                     if pane_id == "box/w1:p1" && *background_work == Some(work)
             ))));
+
+        relay.stop();
+        peer.shutdown();
+    }
+
+    const ONE_SUBAGENT: crate::api::schema::AgentBackgroundWork =
+        crate::api::schema::AgentBackgroundWork {
+            subagents: 1,
+            reviews: 0,
+            ci_checks: 0,
+        };
+
+    /// A subscriber that seeded its display from `agent.list` (no work event
+    /// ever relayed) is told `null` once the peer stops answering, the moment
+    /// `agent.list` stops exposing the count.
+    #[test]
+    fn relay_retracts_listed_background_work_when_peer_stops_answering() {
+        let work = crate::api::schema::AgentBackgroundWork {
+            subagents: 23,
+            reviews: 0,
+            ci_checks: 0,
+        };
+        let state = streaming_state(vec![busy_peer_agent("w1:p1", work)], "boot-1", true);
+        let peer = StreamingPeer::spawn(Arc::clone(&state));
+        let relay = start_relay(peer.addr);
+        assert!(wait_until(Duration::from_secs(5), || relay_baseline_has(
+            &relay.store,
+            "box/w1:p1"
+        )));
+        cache_polled(
+            &relay.store,
+            vec![busy_peer_agent("box/w1:p1", work)],
+            Instant::now(),
+        );
+        assert_eq!(
+            relay.store.lock().unwrap().merged_agents()[0].background_work,
+            Some(work)
+        );
+
+        relay
+            .store
+            .lock()
+            .unwrap()
+            .degrade_peer("box", Reachability::Degraded);
+        assert!(wait_until(Duration::from_secs(5), || hub_work(&relay.hub)
+            .last()
+            == Some(&("box/w1:p1".to_owned(), None))));
+
+        relay.stop();
+        peer.shutdown();
+    }
+
+    /// The reply to a poll that started before a relayed count change lands
+    /// late: the newer relayed count stays, in `agent.list` and for
+    /// subscribers.
+    #[test]
+    fn relay_keeps_newer_background_work_over_an_older_poll_reply() {
+        let state = streaming_state(vec![busy_peer_agent("w1:p1", ONE_SUBAGENT)], "boot-1", true);
+        let peer = StreamingPeer::spawn(Arc::clone(&state));
+        let relay = start_relay(peer.addr);
+        assert!(wait_until(Duration::from_secs(5), || relay_baseline_has(
+            &relay.store,
+            "box/w1:p1"
+        )));
+        let poll_started = Instant::now();
+        cache_polled(
+            &relay.store,
+            vec![busy_peer_agent("box/w1:p1", ONE_SUBAGENT)],
+            poll_started,
+        );
+        // Let a read tick tell subscribers the listed count.
+        std::thread::sleep(Duration::from_millis(300));
+        peer.event_hub.push(peer_work_event("w1:p1", None));
+        assert!(wait_until(Duration::from_secs(5), || relay
+            .store
+            .lock()
+            .unwrap()
+            .merged_agents()[0]
+            .background_work
+            .is_none()));
+
+        cache_polled(
+            &relay.store,
+            vec![busy_peer_agent("box/w1:p1", ONE_SUBAGENT)],
+            poll_started,
+        );
+        assert_eq!(
+            relay.store.lock().unwrap().merged_agents()[0].background_work,
+            None,
+            "the older poll reply does not regress the newer count"
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            hub_work(&relay.hub).last(),
+            Some(&("box/w1:p1".to_owned(), None))
+        );
+
+        relay.stop();
+        peer.shutdown();
+    }
+
+    /// A lagged peer stream drops the event that ends a remote subagent: the
+    /// resync's fresh count reaches subscribers as a correction although the
+    /// peer's reachability never changed.
+    #[test]
+    fn relay_publishes_background_work_corrected_by_a_lagged_resync() {
+        let state = streaming_state(vec![busy_peer_agent("w1:p1", ONE_SUBAGENT)], "boot-1", true);
+        let peer = StreamingPeer::spawn(Arc::clone(&state));
+        let relay = start_relay(peer.addr);
+        assert!(wait_until(Duration::from_secs(5), || relay_baseline_has(
+            &relay.store,
+            "box/w1:p1"
+        )));
+        cache_polled(
+            &relay.store,
+            vec![busy_peer_agent("box/w1:p1", ONE_SUBAGENT)],
+            Instant::now(),
+        );
+        peer.event_hub
+            .push(peer_work_event("w1:p1", Some(ONE_SUBAGENT)));
+        assert!(wait_until(Duration::from_secs(5), || hub_work(&relay.hub)
+            .contains(&("box/w1:p1".to_owned(), Some(ONE_SUBAGENT)))));
+
+        // The subagent finishes; its event is lost to a ring overrun.
+        state.agents.lock().unwrap()[0].background_work = None;
+        for index in 0..3 * EventHub::MAX_EVENTS {
+            peer.event_hub.push(EventEnvelope {
+                event: EventKind::WorkspaceFocused,
+                data: EventData::WorkspaceFocused {
+                    workspace_id: format!("w{index}"),
+                },
+            });
+        }
+        assert!(wait_until(Duration::from_secs(5), || hub_work(&relay.hub)
+            .last()
+            == Some(&("box/w1:p1".to_owned(), None))));
+        assert_eq!(
+            relay.store.lock().unwrap().merged_agents()[0].background_work,
+            None
+        );
 
         relay.stop();
         peer.shutdown();
