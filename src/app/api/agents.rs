@@ -541,6 +541,7 @@ impl App {
         let crate::api::schema::Method::AgentPrompt(params) = request.method else {
             return false;
         };
+        self.drain_direct_input_meta_up_to(u64::MAX);
         let validated = match self.validate_agent_prompt(request.id, &params) {
             Ok(validated) => validated,
             Err(response) => {
@@ -588,9 +589,6 @@ impl App {
             } = &wait_result
             {
                 if ack.text_written {
-                    if let Some(write_seq) = ack.write_seq {
-                        attribution.ensure_committed(&event_tx, write_seq);
-                    }
                     // Build the response's composer section wholesale from the
                     // committed attempt and live screen instead of patching a
                     // stale pre-write snapshot (which could retain a prior
@@ -2185,7 +2183,6 @@ struct PromptAttributionState {
     sample_composer: ComposerFrameSampler,
     attribution_queue: std::sync::Arc<crate::app::creation::ByteZeroAttributionQueue>,
     event_tx: crate::events::AppEventSender,
-    committed_sent: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl PromptAttributionState {
@@ -2215,7 +2212,6 @@ impl PromptAttributionState {
             sample_composer,
             attribution_queue,
             event_tx,
-            committed_sent: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -2232,7 +2228,6 @@ impl PromptAttributionState {
         let submit_watch = std::sync::Arc::clone(&self.submit_watch);
         let attribution_queue = std::sync::Arc::clone(&self.attribution_queue);
         let event_tx = self.event_tx.clone();
-        let committed_sent = std::sync::Arc::clone(&self.committed_sent);
         Box::new(move |write_seq| {
             let baseline = baseline_content_seq.load(std::sync::atomic::Ordering::SeqCst);
             attribution_queue.push(
@@ -2247,33 +2242,7 @@ impl PromptAttributionState {
                 },
                 &event_tx,
             );
-            committed_sent.store(true, std::sync::atomic::Ordering::Release);
         })
-    }
-
-    fn ensure_committed(&self, event_tx: &crate::events::AppEventSender, write_seq: u64) {
-        if self
-            .committed_sent
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return;
-        }
-        self.attribution_queue.push(
-            write_seq,
-            crate::app::creation::ByteZeroAttributionPayload::Prompt {
-                terminal_id: crate::terminal::TerminalId::from_persisted(self.terminal_id.clone()),
-                runtime_epoch: self.runtime_epoch,
-                attempt_id: self.attempt_id.clone(),
-                baseline_content_seq: self
-                    .baseline_content_seq
-                    .load(std::sync::atomic::Ordering::SeqCst),
-                origin: self.origin,
-                submit_watch: std::sync::Arc::clone(&self.submit_watch),
-            },
-            event_tx,
-        );
-        self.committed_sent
-            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Project the response's `ComposerInfo` once on the completion waiter
@@ -2353,6 +2322,34 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
     let dismiss_deadline = std::time::Instant::now() + AGY_SURVEY_DISMISS_TIMEOUT;
     let deadline =
         submit_deadline.map_or(dismiss_deadline, |overall| overall.min(dismiss_deadline));
+    let caller_deadline_expired =
+        |now: std::time::Instant| submit_deadline.is_some_and(|caller| now >= caller);
+    let survey_timeout_error = |now: std::time::Instant, internal_message: &str| {
+        if caller_deadline_expired(now) {
+            PromptWaitResult::Error {
+                code: "timeout",
+                message: crate::pty::actor::input_submission_timed_out().to_string(),
+            }
+        } else {
+            PromptWaitResult::Error {
+                code: "agent_prompt_failed",
+                message: internal_message.to_string(),
+            }
+        }
+    };
+
+    if caller_deadline_expired(std::time::Instant::now()) {
+        if let Some((_, permit)) = dismiss {
+            permit.settle(false);
+        }
+        submit_watch
+            .abandoned
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        return PromptWaitResult::Error {
+            code: "timeout",
+            message: crate::pty::actor::input_submission_timed_out().to_string(),
+        };
+    }
 
     if let Some((skip_key, permit)) = dismiss {
         // Bind permit ownership to the queued dismissal submission itself so a
@@ -2440,10 +2437,10 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
                 submit_watch
                     .abandoned
                     .store(true, std::sync::atomic::Ordering::SeqCst);
-                return PromptWaitResult::Error {
-                    code: "timeout",
-                    message: ack.result.unwrap_err().to_string(),
-                };
+                return survey_timeout_error(
+                    std::time::Instant::now(),
+                    "timed out sending 0 to dismiss agy's proactive feedback survey; prompt was not sent",
+                );
             }
             Ok(ack) => {
                 if let Some(permit) = weak_permit.upgrade() {
@@ -2463,10 +2460,10 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
                 submit_watch
                     .abandoned
                     .store(true, std::sync::atomic::Ordering::SeqCst);
-                return PromptWaitResult::Error {
-                    code: "timeout",
-                    message: crate::pty::actor::input_submission_timed_out().to_string(),
-                };
+                return survey_timeout_error(
+                    std::time::Instant::now(),
+                    "timed out sending 0 to dismiss agy's proactive feedback survey; prompt was not sent",
+                );
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 if let Some(permit) = weak_permit.upgrade() {
@@ -2559,7 +2556,8 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
                 };
             }
             AgyPostSurveyScreenState::SurveyStillVisible | AgyPostSurveyScreenState::NotReady => {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let now = std::time::Instant::now();
+                let remaining = deadline.saturating_duration_since(now);
                 if remaining.is_zero() {
                     submit_watch
                         .abandoned
@@ -2569,10 +2567,7 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
                     } else {
                         "agy's composer did not reappear after dismissing its proactive feedback survey; prompt was not sent"
                     };
-                    return PromptWaitResult::Error {
-                        code: "agent_prompt_failed",
-                        message: message.to_string(),
-                    };
+                    return survey_timeout_error(now, message);
                 }
                 std::thread::sleep(remaining.min(AGY_SURVEY_DISMISS_POLL_INTERVAL));
             }
@@ -5006,6 +5001,7 @@ mod tests {
                     direct_handle,
                     composer_write,
                     origins,
+                    _receipt_permit: _,
                 } => app.handle_input_attribution_committed(
                     terminal_id.as_str(),
                     runtime_epoch,
@@ -5471,6 +5467,83 @@ mod tests {
             state.last_delivered_at.is_none(),
             "cooldown must only start on acknowledged 0 delivery"
         );
+    }
+
+    #[tokio::test]
+    async fn agy_survey_caller_deadline_expiry_returns_timeout_across_redraw_and_permit_wait() {
+        // Repro for R3 P2 #8: Expiration of the caller's deadline during survey
+        // redraw polling OR while waiting on another request's dismiss permit
+        // must classify consistently as `timeout` (whereas internal survey cap
+        // expiration with no caller deadline returns `agent_prompt_failed`).
+        for hold_permit_elsewhere in [false, true] {
+            let mut app = app_with_agent();
+            let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+            let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+                .attached_terminal_id
+                .clone();
+            let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+            terminal.set_agent_name("reviewer".into());
+            terminal.set_detected_state(Some(Agent::Antigravity), AgentState::Idle);
+            if hold_permit_elsewhere {
+                terminal.agy_survey_dismiss.lock().unwrap().in_flight = true;
+            }
+            let (runtime, mut rx) =
+                crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+                    100, 24, 0, b"", 8,
+                );
+            // Survey remains visible throughout the caller's short deadline.
+            runtime.test_process_pty_bytes(
+                b"\x1b[?2004h\x1b[2J\x1b[H\
+                   How's the CLI experience so far? Help us improve:\r\n\
+                   [1] Good  [2] Fine  [3] Bad  [0] Skip\r\n",
+            );
+            app.state.insert_test_runtime(pane_id, runtime);
+            // Warm up manifest cache / agent_info before starting the short
+            // caller deadline so we exercise redraw polling (after `0` is
+            // written) rather than cold-start manifest initialization.
+            let _ = app.agent_info(0, pane_id);
+
+            let response = start_deferred_agent_prompt(
+                &mut app,
+                if hold_permit_elsewhere {
+                    "req-survey-permit-caller-timeout"
+                } else {
+                    "req-survey-redraw-caller-timeout"
+                },
+                AgentPromptParams {
+                    input_source: None,
+                    guest_prompt: None,
+                    target: "reviewer".into(),
+                    text: "hello".into(),
+                    wait: Some(crate::api::schema::AgentPromptWaitOptions {
+                        until: Vec::new(),
+                        timeout_ms: Some(250),
+                        submission_deadline: Some(
+                            std::time::Instant::now() + Duration::from_millis(250),
+                        ),
+                    }),
+                },
+            )
+            .recv_timeout(Duration::from_secs(5))
+            .expect("agent prompt responds at caller deadline");
+            let err: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+            assert_eq!(
+                err.error.code, "timeout",
+                "caller deadline expiry must return timeout (hold_permit_elsewhere={hold_permit_elsewhere}): {response}"
+            );
+            if hold_permit_elsewhere {
+                assert!(
+                    rx.try_recv().is_err(),
+                    "must not send duplicate 0 when another request holds permit"
+                );
+            } else {
+                assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"0"));
+                assert!(
+                    rx.try_recv().is_err(),
+                    "must not paste prompt after caller deadline expired during redraw polling"
+                );
+            }
+        }
     }
 
     #[tokio::test]

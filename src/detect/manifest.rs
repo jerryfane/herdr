@@ -193,6 +193,12 @@ pub(crate) struct AgentManifest {
     composer: Option<ComposerManifest>,
 }
 
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum BuiltinRuleMatcher {
+    AgyProactiveFeedbackSurvey,
+}
+
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct ManifestRule {
@@ -210,6 +216,8 @@ struct ManifestRule {
     visible_working: bool,
     #[serde(default)]
     skip_state_update: bool,
+    #[serde(default)]
+    builtin: Option<BuiltinRuleMatcher>,
     #[serde(default)]
     all: Vec<ManifestGate>,
     #[serde(default)]
@@ -529,12 +537,12 @@ fn evaluate_loaded_manifest(
         .zip(loaded.compiled_rules.iter())
     {
         let region_text = region(input, &rule.region);
-        let matched_rule = if agent == Agent::Antigravity && rule.id == "proactive_feedback_survey"
-        {
-            compiled_rule_matches(compiled_rule, region_text)
-                && crate::detect::agy_screen::screen_has_proactive_feedback_survey(input.screen)
-        } else {
-            compiled_rule_matches(compiled_rule, region_text)
+        let matched_rule = match rule.builtin {
+            Some(BuiltinRuleMatcher::AgyProactiveFeedbackSurvey) => {
+                crate::detect::agy_screen::screen_has_proactive_feedback_survey(input.screen)
+                    && compiled_rule_matches(compiled_rule, region_text)
+            }
+            None => compiled_rule_matches(compiled_rule, region_text),
         };
         evaluated_rules.push(EvaluatedRule {
             id: rule.id.clone(),
@@ -1450,6 +1458,7 @@ pub fn input_prompt_kind_label(kind: InputPromptKind) -> &'static str {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct ParsedRemoteManifest {
     pub(crate) manifest: AgentManifest,
     pub(crate) version: ManifestVersion,
@@ -1531,6 +1540,16 @@ fn validate_manifest(manifest: &AgentManifest) -> Result<(), String> {
                 rule.id, TOP_NON_EMPTY_LINES_ENGINE_VERSION
             ));
         }
+        if rule.builtin.is_some()
+            && manifest
+                .min_engine_version
+                .is_some_and(|version| version < BUILTIN_MATCHER_ENGINE_VERSION)
+        {
+            return Err(format!(
+                "rule {} uses builtin matcher but min_engine_version is below {}",
+                rule.id, BUILTIN_MATCHER_ENGINE_VERSION
+            ));
+        }
         validate_rule_gate(rule, &mut complexity)
             .map_err(|err| format!("rule {} has invalid matcher gates: {err}", rule.id))?;
     }
@@ -1561,7 +1580,13 @@ fn validate_rule_gate(
     rule: &ManifestRule,
     complexity: &mut ManifestComplexity,
 ) -> Result<(), String> {
-    validate_gate(&manifest_gate_from_rule(rule), "rule", 0, complexity)
+    validate_gate(
+        &manifest_gate_from_rule(rule),
+        "rule",
+        0,
+        rule.builtin.is_none(),
+        complexity,
+    )
 }
 
 fn validate_input_rule_gate(
@@ -1572,6 +1597,7 @@ fn validate_input_rule_gate(
         &manifest_gate_from_input_rule(rule),
         "input rule",
         0,
+        true,
         complexity,
     )
 }
@@ -1580,6 +1606,7 @@ fn validate_gate(
     gate: &ManifestGate,
     context: &str,
     depth: usize,
+    require_positive: bool,
     complexity: &mut ManifestComplexity,
 ) -> Result<(), String> {
     if depth > MAX_GATE_DEPTH {
@@ -1590,16 +1617,16 @@ fn validate_gate(
         return Err(format!("manifest exceeds max gate count {MAX_TOTAL_GATES}"));
     }
     validate_matcher_limits(gate, context, complexity)?;
-    if !gate_has_positive_matcher(gate) {
+    if require_positive && !gate_has_positive_matcher(gate) {
         return Err(format!("{context} must contain a positive matcher"));
     }
     validate_regex_patterns(&gate.regex, context, "regex")?;
     validate_regex_patterns(&gate.line_regex, context, "line_regex")?;
     for nested in &gate.all {
-        validate_gate(nested, "all gate", depth + 1, complexity)?;
+        validate_gate(nested, "all gate", depth + 1, true, complexity)?;
     }
     for nested in &gate.any {
-        validate_gate(nested, "any gate", depth + 1, complexity)?;
+        validate_gate(nested, "any gate", depth + 1, true, complexity)?;
     }
     for nested in &gate.not_gate {
         if !gate_has_any_matcher(nested) {
@@ -1629,10 +1656,10 @@ fn validate_not_gate(
     validate_regex_patterns(&gate.regex, "not gate", "regex")?;
     validate_regex_patterns(&gate.line_regex, "not gate", "line_regex")?;
     for nested in &gate.all {
-        validate_gate(nested, "not all gate", depth + 1, complexity)?;
+        validate_gate(nested, "not all gate", depth + 1, true, complexity)?;
     }
     for nested in &gate.any {
-        validate_gate(nested, "not any gate", depth + 1, complexity)?;
+        validate_gate(nested, "not any gate", depth + 1, true, complexity)?;
     }
     for nested in &gate.not_gate {
         validate_not_gate(nested, depth + 1, complexity)?;
@@ -1959,6 +1986,7 @@ fn region_count(spec: &str, name: &str) -> Option<usize> {
 }
 
 const TOP_NON_EMPTY_LINES_ENGINE_VERSION: u32 = 3;
+const BUILTIN_MATCHER_ENGINE_VERSION: u32 = 6;
 const MAX_TOP_REGION_LINE_COUNT: usize = u16::MAX as usize;
 
 fn top_region_count(spec: &str) -> Option<usize> {

@@ -2765,3 +2765,192 @@ fn agy_four_row_crlf_and_mixed_border_surveys_match_manifest_and_screen() {
         );
     }
 }
+
+#[test]
+fn custom_manifest_override_named_proactive_feedback_survey_uses_its_own_matcher_and_builtin_requires_engine_6(
+) {
+    // Repro for R3 P2 #9:
+    // 1. A custom agy override defining `id = "proactive_feedback_survey"` WITHOUT
+    //    `builtin = "agy_proactive_feedback_survey"` must run its own matcher
+    //    normally (e.g. a localized survey banner) instead of silently forcing
+    //    the bundled English parser.
+    with_manifest_dirs("agy-custom-survey-id", || {
+        let path = override_path(Agent::Antigravity).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            path,
+            r#"
+id = "agy"
+
+[[rules]]
+id = "proactive_feedback_survey"
+state = "unknown"
+priority = 310
+region = "bottom_non_empty_lines(4)"
+skip_state_update = true
+contains = ["wie gefällt dir die cli"]
+"#,
+        )
+        .unwrap();
+        reload_manifests();
+
+        let localized = "Wie gefällt dir die CLI?\n[1] Gut  [0] Überspringen\n";
+        let explained = explain(Agent::Antigravity, localized);
+        assert_eq!(
+            explained.matched_rule.as_ref().map(|r| r.id.as_str()),
+            Some("proactive_feedback_survey"),
+            "custom override without `builtin` must match via its own `contains` gate: {explained:?}"
+        );
+        assert!(explained.skip_state_update);
+    });
+
+    // 2. Explicit `builtin = "agy_proactive_feedback_survey"` MUST reject
+    //    `min_engine_version = 5` and accept `min_engine_version = 6`.
+    let too_old = r#"
+id = "agy"
+version = "2026.12.10.1"
+min_engine_version = 5
+
+[[rules]]
+id = "proactive_feedback_survey"
+state = "unknown"
+priority = 310
+region = "whole_recent"
+skip_state_update = true
+builtin = "agy_proactive_feedback_survey"
+"#;
+    let err = parse_remote_manifest_for_agent(Agent::Antigravity, too_old)
+        .expect_err("builtin matcher must require min_engine_version >= 6");
+    assert!(
+        err.contains("min_engine_version is below 6"),
+        "expected min_engine_version 6 error, got: {err}"
+    );
+
+    let engine_6 = too_old.replace("min_engine_version = 5", "min_engine_version = 6");
+    parse_remote_manifest_for_agent(Agent::Antigravity, &engine_6)
+        .expect("builtin matcher must parse cleanly under min_engine_version = 6");
+}
+
+#[test]
+fn agy_working_footer_bordered_draft_quoting_write_in_stays_text_draft() {
+    // Repro for R3 P2 #10: With normal working footer (`esc to cancel`), a
+    // bordered draft quoting `> 2. Write-in...` and `Your answer:` (cursor in
+    // draft, no internal divider) must stay Text/Draft & write_in=false.
+    let screen = "\
+────────────────────────────────────────
+> Please inspect this modal capture:
+> 2. Write-in...
+Your answer:
+────────────────────────────────────────
+esc to cancel
+";
+    assert!(
+        !crate::detect::agy_screen::screen_has_active_write_in_dialog(screen),
+        "working-footer bordered draft quoting write-in must NOT trigger write_in veto"
+    );
+    let obs = composer_visual_observation(
+        Agent::Antigravity,
+        screen,
+        Some(crate::pane::TerminalCursorState {
+            x: 12,
+            y: 3,
+            visible: true,
+            shape: 0,
+        }),
+        true,
+        110,
+    );
+    assert_eq!(
+        obs.region,
+        crate::terminal::ComposerRegionObservation::Text,
+        "working-footer bordered draft quoting write-in must remain Text: {obs:?}"
+    );
+    assert_eq!(
+        obs.cursor,
+        crate::terminal::ComposerCursorObservation::Draft,
+        "cursor inside working-footer bordered draft must report Draft: {obs:?}"
+    );
+}
+
+#[test]
+fn agy_12_col_composer_with_10_col_literal_status_ellipsis_retains_draft() {
+    // Repro for R3 P2 #11: On a 12-column composer, literal `   ● work…`
+    // occupies 10 columns (leaving 2 spare columns — room for the next char!).
+    // It must NOT be absorbed as clipped task tray chrome.
+    let screen = "\
+────────────
+> 
+────────────
+   ● work…
+────────────
+? for short
+";
+    let obs = composer_visual_observation(
+        Agent::Antigravity,
+        screen,
+        Some(crate::pane::TerminalCursorState {
+            x: 2,
+            y: 1,
+            visible: true,
+            shape: 0,
+        }),
+        true,
+        111,
+    );
+    assert_eq!(
+        obs.region,
+        crate::terminal::ComposerRegionObservation::Text,
+        "12-col composer with 10-col literal `   ● work…` (2 spare cols) must retain Text, NOT Empty: {obs:?}"
+    );
+    assert_eq!(
+        obs.cursor,
+        crate::terminal::ComposerCursorObservation::Suggestion,
+        "cursor before literal `   ● work…` must remain Suggestion: {obs:?}"
+    );
+}
+
+#[test]
+fn agy_attachment_picker_with_your_answer_filename_preserves_composer_bounds() {
+    // Repro for R3 P2 #12: An attachment picker with verified completion chrome
+    // (`Navigate/Enter Select/Tab Complete`) and a result row starting with
+    // `Your answer: notes.txt  File` must preserve underlying composer bounds
+    // while still reporting an active completion picker.
+    let screen = "\
+────────────────────────────────────────
+> attach @notes
+────────────────────────────────────────
+> report.txt               File
+  Your answer: notes.txt   File
+↑/↓ Navigate · enter Select · tab Complete
+";
+    assert!(
+        crate::detect::agy_screen::screen_has_active_completion_picker(screen),
+        "active completion picker must still be recognized"
+    );
+    assert!(
+        !crate::detect::agy_screen::screen_has_active_write_in_dialog(screen),
+        "completion filename `Your answer: notes.txt` inside picker must NOT trigger write-in veto"
+    );
+    let obs = composer_visual_observation(
+        Agent::Antigravity,
+        screen,
+        Some(crate::pane::TerminalCursorState {
+            x: 15,
+            y: 1,
+            visible: true,
+            shape: 0,
+        }),
+        true,
+        112,
+    );
+    assert_eq!(
+        obs.region,
+        crate::terminal::ComposerRegionObservation::Text,
+        "attachment picker with `Your answer: notes.txt  File` must preserve Text composer bounds: {obs:?}"
+    );
+    assert_eq!(
+        obs.cursor,
+        crate::terminal::ComposerCursorObservation::Draft,
+        "cursor inside underlying composer must report Draft: {obs:?}"
+    );
+}

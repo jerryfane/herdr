@@ -103,6 +103,7 @@ struct SharedDataQueue {
     closed: bool,
     capacity: usize,
     commands: VecDeque<PtyIoDataCommand>,
+    earliest_deadline: Option<Instant>,
 }
 
 impl SharedDataQueue {
@@ -112,7 +113,31 @@ impl SharedDataQueue {
             closed: false,
             capacity,
             commands: VecDeque::new(),
+            earliest_deadline: None,
         }))
+    }
+
+    fn note_deadline(&mut self, deadline: Option<Instant>) {
+        if let Some(deadline) = deadline {
+            self.earliest_deadline = Some(
+                self.earliest_deadline
+                    .map_or(deadline, |current| current.min(deadline)),
+            );
+        }
+    }
+
+    fn recompute_earliest_deadline(&mut self) {
+        let mut earliest: Option<Instant> = None;
+        for command in &self.commands {
+            if let PtyIoDataCommand::SubmitUserInput {
+                deadline: Some(deadline),
+                ..
+            } = command
+            {
+                earliest = Some(earliest.map_or(*deadline, |current| current.min(*deadline)));
+            }
+        }
+        self.earliest_deadline = earliest;
     }
 }
 
@@ -214,6 +239,7 @@ impl PtyIoActorHandle {
             ));
         }
         let (reply_tx, reply_rx) = std_mpsc::channel();
+        queue.note_deadline(deadline);
         queue.commands.push_back(PtyIoDataCommand::SubmitUserInput {
             text,
             enter,
@@ -586,6 +612,7 @@ impl PtyIoActorRunner {
                 .data_queue
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            queue.earliest_deadline = None;
             std::mem::take(&mut queue.commands)
         };
         for command in drained {
@@ -602,13 +629,16 @@ impl PtyIoActorRunner {
         }
     }
 
-    /// Expire both the active unwritten submission and any queued unwritten
-    /// submissions whose deadline has passed. Returns `true` when the active
-    /// submission itself expired and was aborted.
-    fn expire_submissions_if_deadline_passed(&mut self) -> bool {
-        let now = Instant::now();
+    /// Lock-free deadline check for the active unwritten submission, safe to
+    /// call immediately before the byte-0 `write()` syscall without touching
+    /// the shared admission mutex. Returns `true` when the active submission
+    /// expired and was aborted.
+    fn expire_active_submission_if_deadline_passed(&mut self) -> bool {
         let active_expired = self.active_submission.as_ref().is_some_and(|submission| {
-            !submission.text_written && submission.deadline.is_some_and(|deadline| now >= deadline)
+            !submission.text_written
+                && submission
+                    .deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
         });
         if active_expired {
             if let Some(pos) = self
@@ -634,30 +664,57 @@ impl PtyIoActorRunner {
                 ));
             }
         }
+        active_expired
+    }
 
+    /// Expire queued unwritten submissions whose deadline has passed. Skips
+    /// scanning altogether when no queued command has an overdue deadline, and
+    /// mutates the `VecDeque` in place (zero allocation) when removing expired
+    /// items.
+    fn expire_queued_submissions_if_deadline_passed(&mut self) {
         let expired = {
             let mut queue = self
                 .data_queue
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(earliest) = queue.earliest_deadline else {
+                return;
+            };
+            let now = Instant::now();
+            if now < earliest {
+                return;
+            }
             let mut expired = Vec::new();
-            if !queue.commands.is_empty() {
-                let mut retained = VecDeque::with_capacity(queue.commands.len());
-                while let Some(command) = queue.commands.pop_front() {
-                    match command {
-                        PtyIoDataCommand::SubmitUserInput {
+            let mut next_earliest: Option<Instant> = None;
+            let count = queue.commands.len();
+            for _ in 0..count {
+                let Some(command) = queue.commands.pop_front() else {
+                    break;
+                };
+                match command {
+                    PtyIoDataCommand::SubmitUserInput {
+                        deadline: Some(deadline),
+                        guard,
+                        reply,
+                        ..
+                    } if now >= deadline => {
+                        expired.push((guard, reply));
+                    }
+                    other => {
+                        if let PtyIoDataCommand::SubmitUserInput {
                             deadline: Some(deadline),
-                            guard,
-                            reply,
                             ..
-                        } if now >= deadline => {
-                            expired.push((guard, reply));
+                        } = &other
+                        {
+                            next_earliest = Some(
+                                next_earliest.map_or(*deadline, |current| current.min(*deadline)),
+                            );
                         }
-                        other => retained.push_back(other),
+                        queue.commands.push_back(other);
                     }
                 }
-                queue.commands = retained;
             }
+            queue.earliest_deadline = next_earliest;
             expired
         };
         for (guard, reply) in expired {
@@ -670,8 +727,6 @@ impl PtyIoActorRunner {
                 super::input_submission_timed_out(),
             ));
         }
-
-        active_expired
     }
 
     fn run(&mut self) {
@@ -683,7 +738,8 @@ impl PtyIoActorRunner {
             }
 
             self.apply_pending_controls();
-            let mut submission_finished = self.expire_submissions_if_deadline_passed();
+            let mut submission_finished = self.expire_active_submission_if_deadline_passed();
+            self.expire_queued_submissions_if_deadline_passed();
 
             if !self.pending_writes.is_empty() {
                 match self.flush_pending_writes_once() {
@@ -734,7 +790,8 @@ impl PtyIoActorRunner {
                     {
                         break;
                     }
-                    self.expire_submissions_if_deadline_passed();
+                    self.expire_active_submission_if_deadline_passed();
+                    self.expire_queued_submissions_if_deadline_passed();
                     if readiness.pty_write_ready && !self.pending_writes.is_empty() {
                         match self.flush_pending_writes_once() {
                             Ok(FlushOutcome::CompletedBoundary(boundary)) => {
@@ -813,7 +870,18 @@ impl PtyIoActorRunner {
                     .data_queue
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                (queue.commands.pop_front(), queue.closed)
+                let command = queue.commands.pop_front();
+                let popped_earliest = matches!(
+                    &command,
+                    Some(PtyIoDataCommand::SubmitUserInput {
+                        deadline: Some(deadline),
+                        ..
+                    }) if queue.earliest_deadline == Some(*deadline)
+                );
+                if popped_earliest || queue.commands.is_empty() {
+                    queue.recompute_earliest_deadline();
+                }
+                (command, queue.closed)
             };
             let Some(command) = command else {
                 if closed {
@@ -1195,14 +1263,8 @@ impl PtyIoActorRunner {
                 .data_queue
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for command in &queue.commands {
-                if let PtyIoDataCommand::SubmitUserInput {
-                    deadline: Some(deadline),
-                    ..
-                } = command
-                {
-                    earliest = Some(earliest.map_or(*deadline, |current| current.min(*deadline)));
-                }
+            if let Some(deadline) = queue.earliest_deadline {
+                earliest = Some(earliest.map_or(deadline, |current| current.min(deadline)));
             }
         }
         let Some(deadline) = earliest else {
@@ -1256,7 +1318,7 @@ impl PtyIoActorRunner {
             let is_text_byte_zero =
                 front_boundary == Some(SubmissionBoundary::Text) && is_byte_zero;
             if is_text_byte_zero {
-                if self.expire_submissions_if_deadline_passed() {
+                if self.expire_active_submission_if_deadline_passed() {
                     return Ok(FlushOutcome::SubmissionAborted);
                 }
                 let guard_refused = self
@@ -1291,11 +1353,6 @@ impl PtyIoActorRunner {
                     }
                     return Ok(FlushOutcome::SubmissionAborted);
                 }
-                // Recheck deadline immediately after `before_text()` returns `true`
-                // so a slow guard cannot write byte 0 past the submission deadline.
-                if self.expire_submissions_if_deadline_passed() {
-                    return Ok(FlushOutcome::SubmissionAborted);
-                }
                 if self
                     .pending_writes
                     .front()
@@ -1303,6 +1360,13 @@ impl PtyIoActorRunner {
                 {
                     self.pending_writes.pop_front();
                     return Ok(FlushOutcome::CompletedBoundary(SubmissionBoundary::Text));
+                }
+                // Check deadline with zero locking immediately before the
+                // `write()` syscall so neither a slow `before_text` guard nor
+                // shared admission mutex contention can ever write byte 0 past
+                // the submission deadline.
+                if self.expire_active_submission_if_deadline_passed() {
+                    return Ok(FlushOutcome::SubmissionAborted);
                 }
             }
             let write_result = {
@@ -2702,5 +2766,133 @@ mod tests {
         handle.shutdown();
         let _ = active_rx.recv_timeout(Duration::from_secs(1));
         drop(peer);
+    }
+
+    #[test]
+    fn held_data_queue_mutex_cannot_delay_active_byte_zero_past_deadline() {
+        // Repro for R3 P2 #4: Holding `data_queue` mutex across the submission
+        // deadline while `before_text()` runs must NOT cause the actor to write
+        // byte 0 after the deadline (the pre-write deadline check is lock-free
+        // and runs immediately before `write()`).
+        let (handle, mut peer, _read_rx) = actor_with_socket_pair(false);
+        let (entered_tx, entered_rx) = std_mpsc::channel::<()>();
+        let (release_guard_tx, release_guard_rx) = std_mpsc::channel::<()>();
+        let release_guard_rx = Mutex::new(release_guard_rx);
+
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(60);
+        let write_observed_at = Arc::new(Mutex::new(None::<Instant>));
+        let write_observed_hook = Arc::clone(&write_observed_at);
+
+        let ack_rx = handle
+            .queue_user_input_submission_guarded(
+                Bytes::from_static(b"TIMELY"),
+                Bytes::new(),
+                Duration::ZERO,
+                Some(deadline),
+                Some(super::super::SubmissionGuard {
+                    before_text: Some(Arc::new(move || {
+                        let _ = entered_tx.send(());
+                        release_guard_rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(2))
+                            .is_ok()
+                    })),
+                    on_first_byte_written: Some(Box::new(move |_| {
+                        *write_observed_hook.lock().unwrap() = Some(Instant::now());
+                    })),
+                    occupant_unchanged: Arc::new(|| true),
+                    watch: None,
+                }),
+            )
+            .expect("queue submission");
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("actor entered before_text");
+
+        // Lock `data_queue` on another thread and hold it WELL PAST `deadline` (150ms).
+        let queue_lock = Arc::clone(&handle.data_queue);
+        let (locked_tx, locked_rx) = std_mpsc::channel::<()>();
+        let (unlock_tx, unlock_rx) = std_mpsc::channel::<()>();
+        let locker = std::thread::spawn(move || {
+            let _guard = queue_lock.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = unlock_rx.recv_timeout(Duration::from_secs(2));
+        });
+        locked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("data_queue mutex locked");
+
+        // Release `before_text` while `data_queue` is still held; byte 0 must
+        // write BEFORE `deadline` without blocking on `data_queue`!
+        release_guard_tx.send(()).unwrap();
+        let ack = ack_rx
+            .recv_timeout(Duration::from_millis(200))
+            .expect("submission must not stall on held data_queue mutex");
+        ack.result.expect("submission wrote before deadline");
+        let wrote_at = write_observed_at
+            .lock()
+            .unwrap()
+            .expect("on_first_byte_written fired");
+        assert!(
+            wrote_at < deadline,
+            "byte 0 must write strictly before deadline without blocking on data_queue mutex"
+        );
+        let mut buf = [0u8; 16];
+        peer.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let n = peer.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"TIMELY");
+
+        let _ = unlock_tx.send(());
+        locker.join().unwrap();
+        handle.shutdown();
+    }
+
+    #[test]
+    fn queued_deadline_scan_fast_paths_when_no_deadline_due_and_mutates_in_place() {
+        // Repro for R3 P3 #13: Scanning `data_queue` when no queued deadline is
+        // due skips allocation/iteration; when a deadline expires, it mutates
+        // `VecDeque` in place preserving FIFO order and updating `earliest_deadline`.
+        let (handle, _peer, _read_rx) = actor_with_socket_pair(false);
+        let now = Instant::now();
+        let past_deadline = now - Duration::from_millis(10);
+        let future_deadline = now + Duration::from_secs(60);
+
+        {
+            let mut queue = handle.data_queue.lock().unwrap();
+            let (tx1, _rx1) = std_mpsc::channel();
+            queue.note_deadline(Some(future_deadline));
+            queue.commands.push_back(PtyIoDataCommand::SubmitUserInput {
+                text: Bytes::from_static(b"future"),
+                enter: Bytes::new(),
+                delay: Duration::ZERO,
+                deadline: Some(future_deadline),
+                guard: None,
+                reply: tx1,
+            });
+            assert_eq!(queue.earliest_deadline, Some(future_deadline));
+        }
+
+        // Now push an expired command behind a future command + ordinary write
+        // and verify earliest_deadline updates to the past deadline and expires it.
+        let expired_rx = handle
+            .queue_user_input_submission_guarded(
+                Bytes::from_static(b"expired"),
+                Bytes::new(),
+                Duration::ZERO,
+                Some(past_deadline),
+                None,
+            )
+            .expect("queue expired submission");
+        let ack = expired_rx
+            .recv_timeout(Duration::from_millis(300))
+            .expect("expired submission timed out promptly");
+        assert!(!ack.text_written);
+        assert_eq!(ack.result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+
+        handle.shutdown();
     }
 }

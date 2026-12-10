@@ -174,16 +174,9 @@ fn has_bracketed_clock_timestamp(text: &str) -> bool {
     })
 }
 
-fn line_reaches_clipped_right_edge(line: &str, has_ellipsis: bool, rule_width: usize) -> bool {
+fn line_reaches_clipped_right_edge(line: &str, rule_width: usize) -> bool {
     let line_width = unicode_width::UnicodeWidthStr::width(line.trim_end());
-    if line_width > rule_width {
-        return false;
-    }
-    if has_ellipsis {
-        line_width + 2 >= rule_width
-    } else {
-        line_width + 1 >= rule_width
-    }
+    line_width <= rule_width && line_width + 1 >= rule_width
 }
 
 /// True when `line` shows a narrow-pane clipped `[HH:MM:SS]` clock timestamp
@@ -194,8 +187,7 @@ fn starts_with_clipped_clock_timestamp(line: &str, after_marker: &str, rule_widt
     if rule_width > 20 {
         return false;
     }
-    let has_ellipsis = after_marker.ends_with("...") || after_marker.ends_with('…');
-    if !line_reaches_clipped_right_edge(line, has_ellipsis, rule_width) {
+    if !line_reaches_clipped_right_edge(line, rule_width) {
         return false;
     }
     let Some(rest) = after_marker.strip_prefix('[') else {
@@ -219,7 +211,12 @@ fn starts_with_clipped_clock_timestamp(line: &str, after_marker: &str, rule_widt
 }
 
 fn is_clipped_narrow_tray_status(line: &str, after_marker: &str, rule_width: usize) -> bool {
-    if rule_width > 24 || !line_reaches_clipped_right_edge(line, true, rule_width) {
+    // Only treat an ellipsis-terminated status prefix as clipped narrow tray
+    // chrome when it fills the entire `rule_width` so the next character of
+    // the word could NOT fit before the ellipsis (never misclassify literal
+    // draft text like `   ● work…` with spare columns inside a 12-col box).
+    let line_width = unicode_width::UnicodeWidthStr::width(line.trim_end());
+    if rule_width > 24 || line_width != rule_width {
         return false;
     }
     let Some(prefix) = after_marker
@@ -245,7 +242,7 @@ fn is_clipped_narrow_tray_status(line: &str, after_marker: &str, rule_width: usi
     ];
     if TRAY_STATUS_WORDS
         .iter()
-        .any(|word| word.starts_with(&lower))
+        .any(|word| lower.len() < word.len() && word.starts_with(&lower))
     {
         return true;
     }
@@ -254,7 +251,8 @@ fn is_clipped_narrow_tray_status(line: &str, after_marker: &str, rule_width: usi
         return !digits.is_empty()
             && digits.bytes().all(|b| b.is_ascii_digit())
             && !word.is_empty()
-            && ("tasks".starts_with(word) || "subagents".starts_with(word));
+            && ((word.len() < "tasks".len() && "tasks".starts_with(word))
+                || (word.len() < "subagents".len() && "subagents".starts_with(word)));
     }
     false
 }
@@ -326,6 +324,10 @@ fn agy_tail_has_normal_shortcuts_footer(tail_non_empty: &[&str]) -> bool {
         })
 }
 
+fn agy_tail_is_pure_working_footer(tail_non_empty: &[&str]) -> bool {
+    tail_non_empty.len() == 1 && is_modal_cancel_footer(strip_panel_edges(tail_non_empty[0]))
+}
+
 /// Single shared bordered `agy` composer-bounds parser used by BOTH composer
 /// observation (`manifest::agy_composer_rows`) and write-in readiness/veto
 /// (`screen_has_active_write_in_dialog`).
@@ -361,14 +363,21 @@ pub(crate) fn agy_composer_box_bounds(
     if !tail_is_footer && !tail_is_dropdown {
         return None;
     }
-    if tail_non_empty.iter().any(|line| {
-        is_write_in_prompt_line(line)
-            || (!tail_is_dropdown && is_highlighted_numbered_option_line(line))
-    }) {
+    // When verified completion-picker chrome (`Navigate / Enter Select / Tab
+    // Complete`) occupies the tail below the bottom border, treat rows inside
+    // the picker region as completion results (e.g. `Your answer: notes.txt
+    // File` or `> 1. report.txt`) rather than applying the write-in modal veto.
+    if !tail_is_dropdown
+        && tail_non_empty
+            .iter()
+            .any(|line| is_write_in_prompt_line(line) || is_highlighted_numbered_option_line(line))
+    {
         return None;
     }
     let has_shortcuts_footer =
         tail_is_footer && agy_tail_has_normal_shortcuts_footer(&tail_non_empty);
+    let has_pure_working_footer =
+        tail_is_footer && agy_tail_is_pure_working_footer(&tail_non_empty);
 
     // When agy renders its active-items tray between horizontal rules directly
     // below the composer (`───\n> ...\n───\n  ● [...] running\n───\n? for shortcuts`),
@@ -400,12 +409,18 @@ pub(crate) fn agy_composer_box_bounds(
         let Some(prompt_glyph_byte) = agy_composer_prompt_glyph_byte(lines[top_rule + 1]) else {
             continue;
         };
-        if !has_shortcuts_footer
+        let crossed_internal_rule = top_idx + 1 < composer_bottom_idx;
+        // Require independent modal evidence outside a normal composer box
+        // (either an internal divider crossed without an idle shortcuts footer,
+        // or non-footer modal/answer lines below the bottom border) before
+        // treating quoted `> N. Write-in...` + `Your answer:` text as a modal.
+        let has_outside_modal_evidence = !has_shortcuts_footer
+            && (crossed_internal_rule || (!has_pure_working_footer && !tail_is_dropdown));
+        if has_outside_modal_evidence
             && slice_has_write_in_option_pair(&lines[top_rule + 1..composer_bottom])
         {
             continue;
         }
-        let crossed_internal_rule = top_idx + 1 < composer_bottom_idx;
         if crossed_internal_rule {
             if let Some(cursor_row) = visible_cursor_row {
                 if cursor_row <= top_rule || cursor_row >= composer_bottom {

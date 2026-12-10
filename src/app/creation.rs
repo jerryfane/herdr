@@ -193,6 +193,7 @@ pub(crate) enum ByteZeroAttributionPayload {
         direct_handle: Option<crate::pane::DirectInputHandle>,
         composer_write: Option<(crate::terminal::ComposerInputSource, u64, bool, bool)>,
         origins: Vec<crate::terminal::TurnOrigin>,
+        _receipt_permit: Option<crate::api::input_registry::DirectReceiptPermit>,
     },
 }
 
@@ -245,6 +246,37 @@ impl ByteZeroAttributionQueue {
     }
 
     /// Durably record a byte-0 completion with a monotonic causal `order_seq`
+    /// without emitting a channel wake (used when the caller is about to drain
+    /// synchronously on an otherwise idle event channel).
+    pub(crate) fn push_retained(&self, write_seq: u64, payload: ByteZeroAttributionPayload) -> u64 {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut in_flight_guard = ClearAttributionInFlightOnDrop {
+            state: &self.state,
+            entries_non_empty: !entries.is_empty(),
+            armed: true,
+        };
+        self.state.fetch_or(
+            ATTRIBUTION_STATE_IN_FLIGHT,
+            std::sync::atomic::Ordering::Release,
+        );
+        let order_seq = crate::events::next_app_event_order_seq();
+        entries.push_back(SequencedByteZeroAttribution {
+            order_seq,
+            write_seq,
+            payload,
+        });
+        in_flight_guard.armed = false;
+        self.state.store(
+            ATTRIBUTION_STATE_HAS_ENTRIES,
+            std::sync::atomic::Ordering::Release,
+        );
+        order_seq
+    }
+
+    /// Durably record a byte-0 completion with a monotonic causal `order_seq`
     /// and wake the app loop. Never drops the completion on a full channel.
     pub(crate) fn push(
         &self,
@@ -252,33 +284,7 @@ impl ByteZeroAttributionQueue {
         payload: ByteZeroAttributionPayload,
         event_tx: &crate::events::AppEventSender,
     ) {
-        let order_seq = {
-            let mut entries = self
-                .entries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut in_flight_guard = ClearAttributionInFlightOnDrop {
-                state: &self.state,
-                entries_non_empty: !entries.is_empty(),
-                armed: true,
-            };
-            self.state.fetch_or(
-                ATTRIBUTION_STATE_IN_FLIGHT,
-                std::sync::atomic::Ordering::Release,
-            );
-            let order_seq = crate::events::next_app_event_order_seq();
-            entries.push_back(SequencedByteZeroAttribution {
-                order_seq,
-                write_seq,
-                payload,
-            });
-            in_flight_guard.armed = false;
-            self.state.store(
-                ATTRIBUTION_STATE_HAS_ENTRIES,
-                std::sync::atomic::Ordering::Release,
-            );
-            order_seq
-        };
+        let order_seq = self.push_retained(write_seq, payload);
         if event_tx
             .try_send_with_seq(
                 order_seq,
@@ -292,7 +298,159 @@ impl ByteZeroAttributionQueue {
         }
     }
 
-    /// Drain all retained entries causally at or before `up_to_seq`.
+    /// True when the back retained entry is a direct-input byte-0 completion
+    /// for `(terminal_id, handle)` with zero intervening `AppEvent`s since
+    /// `current_seq`, so an immediately subsequent direct byte-0 completion can
+    /// fold in-place without retaining an additional receipt.
+    pub(crate) fn can_coalesce_direct_back(
+        &self,
+        terminal_id: &crate::terminal::TerminalId,
+        handle: &crate::pane::DirectInputHandle,
+        current_seq: u64,
+    ) -> bool {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries.back().is_some_and(|back| {
+            back.order_seq == current_seq
+                && matches!(
+                    &back.payload,
+                    ByteZeroAttributionPayload::Ordinary {
+                        terminal_id: back_tid,
+                        runtime_epoch: None,
+                        direct_handle: Some(back_handle),
+                        ..
+                    } if back_tid == terminal_id && back_handle.same_runtime(handle)
+                )
+        })
+    }
+
+    /// Record a direct-input byte-0 completion, coalescing in-place into the
+    /// back entry when zero intervening events/prompts occurred on this runtime
+    /// (dropping the redundant `receipt_permit` immediately so retained memory
+    /// stays O(1)).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_direct(
+        &self,
+        write_seq: u64,
+        terminal_id: crate::terminal::TerminalId,
+        handle: crate::pane::DirectInputHandle,
+        composer_baseline: u64,
+        origins: Vec<crate::terminal::TurnOrigin>,
+        receipt_permit: crate::api::input_registry::DirectReceiptPermit,
+        event_tx: &crate::events::AppEventSender,
+    ) {
+        let wake_seq = {
+            let mut entries = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut in_flight_guard = ClearAttributionInFlightOnDrop {
+                state: &self.state,
+                entries_non_empty: !entries.is_empty(),
+                armed: true,
+            };
+            self.state.fetch_or(
+                ATTRIBUTION_STATE_IN_FLIGHT,
+                std::sync::atomic::Ordering::Release,
+            );
+            let current_seq = crate::events::current_app_event_order_seq();
+            let coalesced = entries.back_mut().is_some_and(|back| {
+                if back.order_seq != current_seq || write_seq < back.write_seq {
+                    return false;
+                }
+                let ByteZeroAttributionPayload::Ordinary {
+                    terminal_id: back_tid,
+                    runtime_epoch: None,
+                    direct_handle: Some(back_handle),
+                    composer_write: back_composer_write,
+                    origins: back_origins,
+                    ..
+                } = &mut back.payload
+                else {
+                    return false;
+                };
+                if back_tid != &terminal_id || !back_handle.same_runtime(&handle) {
+                    return false;
+                }
+                back.write_seq = write_seq;
+                *back_composer_write = Some((
+                    crate::terminal::ComposerInputSource::Api,
+                    composer_baseline,
+                    true,
+                    false,
+                ));
+                let saw_mine = back_origins.contains(&crate::terminal::TurnOrigin::Mine)
+                    || origins.contains(&crate::terminal::TurnOrigin::Mine);
+                let last = origins
+                    .last()
+                    .copied()
+                    .or_else(|| back_origins.last().copied());
+                back_origins.clear();
+                if saw_mine {
+                    back_origins.push(crate::terminal::TurnOrigin::Mine);
+                }
+                if last == Some(crate::terminal::TurnOrigin::Other) {
+                    back_origins.push(crate::terminal::TurnOrigin::Other);
+                }
+                true
+            });
+            if coalesced {
+                // Dropping `receipt_permit` here immediately releases the
+                // folded receipt slot so total retained receipts stays bounded.
+                drop(receipt_permit);
+                in_flight_guard.armed = false;
+                self.state.store(
+                    ATTRIBUTION_STATE_HAS_ENTRIES,
+                    std::sync::atomic::Ordering::Release,
+                );
+                None
+            } else {
+                let order_seq = crate::events::next_app_event_order_seq();
+                entries.push_back(SequencedByteZeroAttribution {
+                    order_seq,
+                    write_seq,
+                    payload: ByteZeroAttributionPayload::Ordinary {
+                        terminal_id,
+                        runtime_epoch: None,
+                        direct_handle: Some(handle),
+                        composer_write: Some((
+                            crate::terminal::ComposerInputSource::Api,
+                            composer_baseline,
+                            true,
+                            false,
+                        )),
+                        origins,
+                        _receipt_permit: Some(receipt_permit),
+                    },
+                });
+                in_flight_guard.armed = false;
+                self.state.store(
+                    ATTRIBUTION_STATE_HAS_ENTRIES,
+                    std::sync::atomic::Ordering::Release,
+                );
+                Some(order_seq)
+            }
+        };
+        if let Some(order_seq) = wake_seq {
+            if event_tx
+                .try_send_with_seq(
+                    order_seq,
+                    crate::events::AppEvent::ByteZeroAttributionWake {
+                        up_to_seq: order_seq,
+                    },
+                )
+                .is_err()
+            {
+                self.notify.notify_one();
+            }
+        }
+    }
+
+    /// Drain all retained entries causally at or before `up_to_seq`, ordered
+    /// strictly by ascending PTY `write_seq` so an earlier positive write can
+    /// never be suppressed by a later write's watermark.
     pub(crate) fn drain_up_to(&self, up_to_seq: u64) -> Vec<SequencedByteZeroAttribution> {
         if !self.has_entries() {
             return Vec::new();
@@ -318,6 +476,7 @@ impl ByteZeroAttributionQueue {
             },
             std::sync::atomic::Ordering::Release,
         );
+        drained.sort_by_key(|entry| entry.write_seq);
         drained
     }
 }
@@ -389,6 +548,7 @@ impl PendingByteZeroAttribution {
                             direct_handle: None,
                             composer_write: attribution.composer_write,
                             origins: attribution.origins,
+                            _receipt_permit: None,
                         },
                         &event_tx,
                     );
@@ -403,14 +563,26 @@ impl PendingByteZeroAttribution {
         match *guard {
             SyncAttributionSlot::FiredSync(write_seq) => {
                 drop(guard);
-                app.handle_input_attribution_committed(
-                    self.attribution.terminal_id.as_str(),
-                    Some(self.attribution.runtime_epoch),
-                    None,
-                    write_seq,
-                    self.attribution.composer_write,
-                    &self.attribution.origins,
-                );
+                // Always route through the unified `ByteZeroAttributionQueue`
+                // rather than committing inline so an earlier retained prompt
+                // with a smaller `write_seq` is NEVER bypassed or suppressed.
+                let payload = ByteZeroAttributionPayload::Ordinary {
+                    terminal_id: self.attribution.terminal_id,
+                    runtime_epoch: Some(self.attribution.runtime_epoch),
+                    direct_handle: None,
+                    composer_write: self.attribution.composer_write,
+                    origins: self.attribution.origins,
+                    _receipt_permit: None,
+                };
+                if app.event_rx.is_empty() && app.event_rx.min_pending_send_seq().is_none() {
+                    let order_seq = app
+                        .byte_zero_attribution_queue
+                        .push_retained(write_seq, payload);
+                    app.drain_direct_input_meta_up_to(order_seq);
+                } else {
+                    app.byte_zero_attribution_queue
+                        .push(write_seq, payload, &app.event_tx);
+                }
             }
             SyncAttributionSlot::CallerSync => {
                 *guard = SyncAttributionSlot::Async {

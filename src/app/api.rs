@@ -1579,51 +1579,8 @@ impl App {
         if !runtime.matches_direct_input_handle(&meta.handle) {
             return;
         }
-        for receipt in meta.receipts {
-            let mut guard = receipt
-                .slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match *guard {
-                crate::api::input_registry::DirectWriteSeqSlot::Written(seq) => {
-                    drop(guard);
-                    let origins = if receipt.wrote_input {
-                        &receipt.origins[..]
-                    } else {
-                        &[]
-                    };
-                    self.handle_input_attribution_committed(
-                        terminal_id.as_str(),
-                        None,
-                        Some(&meta.handle),
-                        seq,
-                        Some((
-                            crate::terminal::ComposerInputSource::Api,
-                            receipt.composer_baseline,
-                            true,
-                            false,
-                        )),
-                        origins,
-                    );
-                }
-                crate::api::input_registry::DirectWriteSeqSlot::Pending => {
-                    *guard = crate::api::input_registry::DirectWriteSeqSlot::Deferred {
-                        terminal_id: meta.terminal_id.clone(),
-                        handle: meta.handle.clone(),
-                        attribution_queue: std::sync::Arc::clone(&self.byte_zero_attribution_queue),
-                        event_tx: meta.event_tx.clone(),
-                        composer_baseline: receipt.composer_baseline,
-                        wrote_input: receipt.wrote_input,
-                        origins: receipt.origins,
-                    };
-                }
-                crate::api::input_registry::DirectWriteSeqSlot::Deferred { .. } => {}
-            }
-        }
-        if let Some(aborted_at) = meta.aborted_at {
-            if let Some(terminal) = self.state.terminals.get_mut(terminal_id) {
-                terminal.mark_turn_aborted_at(aborted_at);
-            }
+        if let Some(terminal) = self.state.terminals.get_mut(terminal_id) {
+            terminal.mark_turn_aborted_at(meta.aborted_at);
         }
     }
 
@@ -1656,6 +1613,7 @@ impl App {
                 direct_handle,
                 composer_write,
                 origins,
+                _receipt_permit: _,
             } => {
                 self.handle_input_attribution_committed(
                     terminal_id.as_str(),
@@ -1669,58 +1627,27 @@ impl App {
         }
     }
 
-    /// Apply every queued direct-input metadata and retained byte-0 attribution
-    /// entry causally at or before `up_to_seq` in merged ascending `order_seq`
-    /// order, leaving any later entries intact for subsequent events.
+    /// Apply every retained byte-0 attribution (prompt, ordinary, and direct
+    /// input — strictly in ascending PTY `write_seq` order) and direct turn-abort
+    /// entry causally at or before `up_to_seq`, leaving any later entries intact
+    /// for subsequent events.
     pub(crate) fn drain_direct_input_meta_up_to(&mut self, up_to_seq: u64) {
-        let has_direct = self.direct_input_meta_queue.has_entries();
-        let has_byte_zero = self.byte_zero_attribution_queue.has_entries();
-        if !has_direct && !has_byte_zero {
-            return;
+        if self.byte_zero_attribution_queue.has_entries() {
+            for entry in self.byte_zero_attribution_queue.drain_up_to(up_to_seq) {
+                self.apply_byte_zero_attribution(entry);
+            }
         }
-        let mut direct_iter = if has_direct {
-            self.direct_input_meta_queue
-                .drain_up_to(up_to_seq)
-                .into_iter()
-                .peekable()
-        } else {
-            Vec::new().into_iter().peekable()
-        };
-        let mut byte_zero_iter = if has_byte_zero {
-            self.byte_zero_attribution_queue
-                .drain_up_to(up_to_seq)
-                .into_iter()
-                .peekable()
-        } else {
-            Vec::new().into_iter().peekable()
-        };
-        loop {
-            match (direct_iter.peek(), byte_zero_iter.peek()) {
-                (Some(direct), Some(byte_zero)) => {
-                    if direct.first_seq <= byte_zero.order_seq {
-                        let meta = direct_iter.next().unwrap();
-                        self.apply_direct_input_meta(meta);
-                    } else {
-                        let entry = byte_zero_iter.next().unwrap();
-                        self.apply_byte_zero_attribution(entry);
-                    }
-                }
-                (Some(_), None) => {
-                    let meta = direct_iter.next().unwrap();
-                    self.apply_direct_input_meta(meta);
-                }
-                (None, Some(_)) => {
-                    let entry = byte_zero_iter.next().unwrap();
-                    self.apply_byte_zero_attribution(entry);
-                }
-                (None, None) => break,
+        if self.direct_input_meta_queue.has_entries() {
+            for meta in self.direct_input_meta_queue.drain_up_to(up_to_seq) {
+                self.apply_direct_input_meta(meta);
             }
         }
     }
 
-    /// Flush remaining direct-input metadata and retained byte-0 attributions
-    /// once `event_rx` is empty, bounded by any in-flight `AppEventSender::send().await`
-    /// whose `order_seq` was already stamped before waiting on channel space.
+    /// Flush remaining direct-input turn-abort metadata and retained byte-0
+    /// attributions once `event_rx` is empty, bounded by any in-flight
+    /// `AppEventSender::send().await` whose `order_seq` was already stamped
+    /// before waiting on channel space.
     pub(crate) fn flush_pending_direct_input_meta(&mut self) {
         if !self.direct_input_meta_queue.has_entries()
             && !self.byte_zero_attribution_queue.has_entries()
@@ -1740,7 +1667,12 @@ impl App {
         &mut self,
         request: crate::api::schema::Request,
     ) -> String {
-        self.flush_pending_direct_input_meta();
+        // Drain ALL already-written byte-0 completions (and direct turn-abort
+        // metadata) BEFORE dispatching any API request (`pane.report_agent`,
+        // `agent.get`, etc.) so an unrelated pending channel send can NEVER
+        // allow an API lifecycle report to overtake an already-written prompt
+        // or direct input attribution.
+        self.drain_direct_input_meta_up_to(u64::MAX);
         self.sync_pending_terminal_titles();
         use crate::api::schema::{
             ErrorBody, ErrorResponse, Method, ResponseResult, SuccessResponse,

@@ -35,6 +35,7 @@ pub struct SubmissionAck {
     pub text_written: bool,
     /// Monotonic write sequence assigned synchronously at byte 0 when
     /// `text_written` becomes `true`; `None` when `text_written` is `false`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub write_seq: Option<u64>,
     /// Final I/O outcome of the submission.
     pub result: std::io::Result<()>,

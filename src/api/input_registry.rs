@@ -8,7 +8,7 @@
 //! `DirectInputTarget`.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 #[cfg(test)]
 use std::sync::Condvar;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -18,7 +18,7 @@ use bytes::Bytes;
 use tokio::sync::{mpsc, Notify};
 
 use crate::api::schema::InputSource;
-use crate::app::creation::{ByteZeroAttributionPayload, ByteZeroAttributionQueue};
+use crate::app::creation::ByteZeroAttributionQueue;
 use crate::events::{
     current_app_event_order_seq, next_app_event_order_seq, AppEvent, AppEventSender,
 };
@@ -62,68 +62,70 @@ pub(crate) enum GuardedDirectSendError {
     Guard(String),
 }
 
-/// Per-write byte-0 synchronization slot linking a direct PTY write to the
-/// serialized PTY writer's monotonic `write_seq` timeline.
-pub(crate) enum DirectWriteSeqSlot {
-    /// Byte 0 has not written yet and `apply_direct_input_meta` has not run yet.
-    Pending,
-    /// Byte 0 already wrote on the serialized PTY writer with `write_seq`.
-    Written(u64),
-    /// `apply_direct_input_meta` already drained this metadata record while the
-    /// write was still buffered in the PTY actor; when byte 0 later writes,
-    /// retain ONLY this write's own attribution in `attribution_queue` and wake
-    /// `event_tx`.
-    Deferred {
-        terminal_id: TerminalId,
-        handle: DirectInputHandle,
-        attribution_queue: Arc<ByteZeroAttributionQueue>,
-        event_tx: AppEventSender,
-        composer_baseline: u64,
-        wrote_input: bool,
-        origins: Vec<TurnOrigin>,
-    },
+/// RAII accounting permit tracking one retained direct-input receipt (from
+/// admission in `DirectInputMetaQueue` through byte-0 publication in
+/// `ByteZeroAttributionQueue` until `App` drains or folds it). Dropping the
+/// permit automatically decrements `retained_receipts`, including on closed/
+/// dropped PTY writers before byte 0.
+pub(crate) struct DirectReceiptPermit {
+    counter: Arc<AtomicUsize>,
 }
 
-/// Per-write attribution receipt carried inside [`SequencedDirectInputMeta`].
-/// Coalescing contiguous direct writes shares a single wakeup entry without
-/// mixing an unwritten (`Pending`) write's origin or composer baseline into an
-/// earlier positive write.
-#[derive(Debug, Clone)]
-pub(crate) struct DirectWriteReceipt {
-    pub(crate) composer_baseline: u64,
-    pub(crate) wrote_input: bool,
-    pub(crate) origins: Vec<TurnOrigin>,
-    pub(crate) slot: Arc<Mutex<DirectWriteSeqSlot>>,
-}
-
-impl std::fmt::Debug for DirectWriteSeqSlot {
+impl std::fmt::Debug for DirectReceiptPermit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Pending => f.write_str("Pending"),
-            Self::Written(seq) => f.debug_tuple("Written").field(seq).finish(),
-            Self::Deferred { terminal_id, .. } => f
-                .debug_struct("Deferred")
-                .field("terminal_id", terminal_id)
-                .finish_non_exhaustive(),
+        f.debug_struct("DirectReceiptPermit")
+            .field("retained", &self.counter.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl DirectReceiptPermit {
+    fn acquire(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self {
+            counter: Arc::clone(counter),
         }
     }
 }
 
-/// One causally sequenced metadata record (or contiguous burst on the same
-/// runtime with zero intervening `AppEvent`s) produced by direct PTY writes.
+impl Drop for DirectReceiptPermit {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct PendingUnwrittenGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl PendingUnwrittenGuard {
+    fn acquire(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self {
+            counter: Arc::clone(counter),
+        }
+    }
+}
+
+impl Drop for PendingUnwrittenGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// One causally sequenced turn-abort metadata record produced by direct PTY
+/// writes containing Ctrl-C (`\x03`).
 ///
-/// Invariant: every integer in `first_seq..=last_seq` was allocated exclusively
-/// for direct-input writes folded into this entry, so no `AppEvent` has an
-/// `order_seq` in `[first_seq, last_seq]`.
+/// Attribution (`composer_baseline`, `origins`, `write_seq`) for EVERY direct
+/// write flows through the single unified [`ByteZeroAttributionQueue`] at byte
+/// zero, ordered strictly by PTY `write_seq`.
 #[derive(Debug, Clone)]
 pub(crate) struct SequencedDirectInputMeta {
     pub(crate) first_seq: u64,
     pub(crate) last_seq: u64,
     pub(crate) terminal_id: TerminalId,
     pub(crate) handle: DirectInputHandle,
-    pub(crate) event_tx: AppEventSender,
-    pub(crate) aborted_at: Option<Instant>,
-    pub(crate) receipts: Vec<DirectWriteReceipt>,
+    pub(crate) aborted_at: Instant,
 }
 
 enum AtomicSendError {
@@ -158,11 +160,16 @@ impl Drop for ClearInFlightOnDrop<'_> {
 /// strands pending metadata.
 pub(crate) struct DirectInputMetaQueue {
     entries: Mutex<VecDeque<SequencedDirectInputMeta>>,
-    /// Bitmask of `META_STATE_IN_FLIGHT | META_STATE_HAS_ENTRIES`.
-    /// Set to include `META_STATE_IN_FLIGHT` before `try_send_bytes` under the
-    /// `entries` lock and transitioned to `META_STATE_HAS_ENTRIES` before
-    /// releasing the lock on `Ok(())`, so `drain_up_to` never skips locking
-    /// while an accepted write's metadata is still being published.
+    attribution_queue: Arc<ByteZeroAttributionQueue>,
+    /// Total direct-input receipts currently retained (either awaiting byte 0
+    /// in a PTY writer or retained in `attribution_queue` awaiting `App`
+    /// drain). Bounded by `max_entries` before admitting new writes.
+    retained_receipts: Arc<AtomicUsize>,
+    /// Direct-input writes admitted to a PTY writer whose byte-0 hook has not
+    /// executed yet.
+    pending_unwritten: Arc<AtomicUsize>,
+    /// Bitmask of `META_STATE_IN_FLIGHT | META_STATE_HAS_ENTRIES` for
+    /// turn-abort entries in `entries`.
     state: AtomicU8,
     max_entries: usize,
     notify: Arc<Notify>,
@@ -172,6 +179,9 @@ impl Default for DirectInputMetaQueue {
     fn default() -> Self {
         Self {
             entries: Mutex::new(VecDeque::new()),
+            attribution_queue: ByteZeroAttributionQueue::new(),
+            retained_receipts: Arc::new(AtomicUsize::new(0)),
+            pending_unwritten: Arc::new(AtomicUsize::new(0)),
             state: AtomicU8::new(0),
             max_entries: MAX_PENDING_DIRECT_INPUT_META,
             notify: Arc::new(Notify::new()),
@@ -180,6 +190,16 @@ impl Default for DirectInputMetaQueue {
 }
 
 impl DirectInputMetaQueue {
+    pub(crate) fn with_attribution_queue(
+        attribution_queue: Arc<ByteZeroAttributionQueue>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            attribution_queue,
+            ..Self::default()
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
@@ -192,6 +212,16 @@ impl DirectInputMetaQueue {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn attribution_queue(&self) -> &Arc<ByteZeroAttributionQueue> {
+        &self.attribution_queue
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_receipts(&self) -> usize {
+        self.retained_receipts.load(Ordering::Acquire)
+    }
+
     pub(crate) fn notify(&self) -> Arc<Notify> {
         Arc::clone(&self.notify)
     }
@@ -201,20 +231,14 @@ impl DirectInputMetaQueue {
     }
 
     pub(crate) fn has_entries(&self) -> bool {
-        self.state.load(Ordering::Acquire) != 0
+        self.state.load(Ordering::Acquire) != 0 || self.attribution_queue.has_entries()
     }
 
-    /// Atomically admit a direct PTY write and publish its causally sequenced
-    /// metadata under the `entries` lock:
-    /// 1. Verify runtime liveness and `running`/`stream_active` flags.
-    /// 2. Enforce `max_entries` before touching the PTY (allowing in-place
-    ///    coalescing into the back entry when zero intervening `AppEvent`s
-    ///    occurred).
-    /// 3. Mark `IN_FLIGHT` and stamp `seq` BEFORE `try_send_bytes` so any
-    ///    `AppEvent` caused by the PTY bytes receives `obs_seq > seq` and any
-    ///    concurrent `drain_up_to(obs_seq)` blocks until this push completes.
-    /// 4. Publish/coalesce metadata before dropping the lock on `Ok(())`, or
-    ///    leave the queue untouched on `Full`/`Closed`.
+    /// Atomically admit a direct PTY write, enforce bounded total retained
+    /// receipts before touching the PTY, attach a byte-0 hook that publishes
+    /// attribution directly into the unified `ByteZeroAttributionQueue` ordered
+    /// strictly by PTY `write_seq`, and publish turn-abort metadata when
+    /// `aborts_turn` is set.
     #[allow(clippy::too_many_arguments)]
     fn try_send_and_push(
         &self,
@@ -239,84 +263,97 @@ impl DirectInputMetaQueue {
             return Err(AtomicSendError::Cancelled);
         }
 
-        let at_capacity = entries.len() >= self.max_entries;
-        let back_matches_target = entries.back().is_some_and(|back| {
-            &back.terminal_id == terminal_id && back.handle.same_runtime(handle)
-        });
-        if at_capacity
-            && (!back_matches_target
-                || entries
-                    .back()
-                    .is_none_or(|back| back.last_seq != current_app_event_order_seq()))
-        {
-            drop(entries);
-            self.notify_overflow();
-            return Err(AtomicSendError::Full(bytes));
+        if !bytes.is_empty() {
+            let retained = self.retained_receipts.load(Ordering::Acquire);
+            let pending = self.pending_unwritten.load(Ordering::Acquire);
+            let can_coalesce_receipt = pending == 0
+                && !aborts_turn
+                && self.attribution_queue.can_coalesce_direct_back(
+                    terminal_id,
+                    handle,
+                    current_app_event_order_seq(),
+                );
+            if retained >= self.max_entries && !can_coalesce_receipt {
+                drop(entries);
+                self.notify_overflow();
+                return Err(AtomicSendError::Full(bytes));
+            }
         }
 
-        let mut in_flight_guard = ClearInFlightOnDrop {
-            state: &self.state,
-            entries_non_empty: !entries.is_empty(),
-            armed: true,
+        let abort_at_capacity = aborts_turn && entries.len() >= self.max_entries;
+        if abort_at_capacity {
+            let back_matches_target = entries.back().is_some_and(|back| {
+                &back.terminal_id == terminal_id
+                    && back.handle.same_runtime(handle)
+                    && back.last_seq == current_app_event_order_seq()
+            });
+            if !back_matches_target {
+                drop(entries);
+                self.notify_overflow();
+                return Err(AtomicSendError::Full(bytes));
+            }
+        }
+
+        let mut in_flight_guard = if aborts_turn {
+            let guard = ClearInFlightOnDrop {
+                state: &self.state,
+                entries_non_empty: !entries.is_empty(),
+                armed: true,
+            };
+            self.state.fetch_or(META_STATE_IN_FLIGHT, Ordering::Release);
+            Some(guard)
+        } else {
+            None
         };
-        self.state.fetch_or(META_STATE_IN_FLIGHT, Ordering::Release);
 
-        let seq = next_app_event_order_seq();
-        let can_coalesce = entries.back().is_some_and(|back| {
-            back.last_seq + 1 == seq
-                && &back.terminal_id == terminal_id
-                && back.handle.same_runtime(handle)
-        });
-        if at_capacity && !can_coalesce {
-            drop(in_flight_guard);
-            drop(entries);
-            self.notify_overflow();
-            return Err(AtomicSendError::Full(bytes));
-        }
+        let abort_seq_and_coalesce = if aborts_turn {
+            let seq = next_app_event_order_seq();
+            let can_coalesce = entries.back().is_some_and(|back| {
+                back.last_seq + 1 == seq
+                    && &back.terminal_id == terminal_id
+                    && back.handle.same_runtime(handle)
+            });
+            if abort_at_capacity && !can_coalesce {
+                drop(in_flight_guard);
+                drop(entries);
+                self.notify_overflow();
+                return Err(AtomicSendError::Full(bytes));
+            }
+            Some((seq, can_coalesce))
+        } else {
+            None
+        };
 
         // Capture the screen-sequence baseline immediately before each
         // enqueue attempt so backpressure retries do not record a stale
         // baseline from before earlier screen output arrived.
         let composer_baseline = handle.detection_content_seq();
-        let (write_seq_slot, first_byte_hook) = if bytes.is_empty() {
-            (None, None)
+        let first_byte_hook: Option<Box<dyn FnOnce(u64) + Send>> = if bytes.is_empty() {
+            None
         } else {
-            let slot = Arc::new(Mutex::new(DirectWriteSeqSlot::Pending));
-            let hook_slot = Arc::clone(&slot);
-            let hook: Box<dyn FnOnce(u64) + Send> = Box::new(move |write_seq| {
-                let mut guard = hook_slot.lock().unwrap_or_else(PoisonError::into_inner);
-                match std::mem::replace(&mut *guard, DirectWriteSeqSlot::Written(write_seq)) {
-                    DirectWriteSeqSlot::Pending | DirectWriteSeqSlot::Written(_) => {}
-                    DirectWriteSeqSlot::Deferred {
-                        terminal_id,
-                        handle,
-                        attribution_queue,
-                        event_tx,
-                        composer_baseline,
-                        wrote_input,
-                        origins,
-                    } => {
-                        drop(guard);
-                        attribution_queue.push(
-                            write_seq,
-                            ByteZeroAttributionPayload::Ordinary {
-                                terminal_id,
-                                runtime_epoch: None,
-                                direct_handle: Some(handle),
-                                composer_write: Some((
-                                    crate::terminal::ComposerInputSource::Api,
-                                    composer_baseline,
-                                    true,
-                                    false,
-                                )),
-                                origins: if wrote_input { origins } else { Vec::new() },
-                            },
-                            &event_tx,
-                        );
-                    }
-                }
-            });
-            (Some(slot), Some(hook))
+            let permit = DirectReceiptPermit::acquire(&self.retained_receipts);
+            let pending_guard = PendingUnwrittenGuard::acquire(&self.pending_unwritten);
+            let attribution_queue = Arc::clone(&self.attribution_queue);
+            let hook_terminal_id = terminal_id.clone();
+            let hook_handle = handle.clone();
+            let hook_event_tx = event_tx.clone();
+            let origins: Vec<TurnOrigin> = if wrote_input {
+                origin.into_iter().collect()
+            } else {
+                Vec::new()
+            };
+            Some(Box::new(move |write_seq| {
+                drop(pending_guard);
+                attribution_queue.push_direct(
+                    write_seq,
+                    hook_terminal_id,
+                    hook_handle,
+                    composer_baseline,
+                    origins,
+                    permit,
+                    &hook_event_tx,
+                );
+            }))
         };
         match handle.try_send_bytes_with_hook(bytes, first_byte_hook) {
             Ok(()) => {
@@ -328,79 +365,31 @@ impl DirectInputMetaQueue {
                 {
                     hook();
                 }
-                let aborted_at = aborts_turn.then(Instant::now);
-                let new_receipt = write_seq_slot.map(|slot| DirectWriteReceipt {
-                    composer_baseline,
-                    wrote_input,
-                    origins: origin.into_iter().collect(),
-                    slot,
-                });
-                let wake_seq = if can_coalesce {
-                    let back = entries.back_mut().expect("verified back entry");
-                    back.last_seq = seq;
-                    if let Some(at) = aborted_at {
-                        back.aborted_at = Some(at);
+                let wake_seq = if let Some((seq, can_coalesce)) = abort_seq_and_coalesce {
+                    let aborted_at = Instant::now();
+                    let wake_seq = if can_coalesce {
+                        let back = entries.back_mut().expect("verified back entry");
+                        back.last_seq = seq;
+                        back.aborted_at = aborted_at;
+                        None
+                    } else {
+                        entries.push_back(SequencedDirectInputMeta {
+                            first_seq: seq,
+                            last_seq: seq,
+                            terminal_id: terminal_id.clone(),
+                            handle: handle.clone(),
+                            aborted_at,
+                        });
+                        Some(seq)
+                    };
+                    if let Some(mut guard) = in_flight_guard.take() {
+                        guard.armed = false;
                     }
-                    if let Some(receipt) = new_receipt {
-                        // Only fold consecutive receipts when BOTH have already
-                        // positively reached the PTY writer (`Written`). Never
-                        // mix an unwritten (`Pending`) write's origin/baseline
-                        // into an earlier positive write.
-                        let new_written_seq =
-                            match *receipt.slot.lock().unwrap_or_else(PoisonError::into_inner) {
-                                DirectWriteSeqSlot::Written(written_seq) => Some(written_seq),
-                                _ => None,
-                            };
-                        let folded = if let (Some(new_seq), Some(prev)) =
-                            (new_written_seq, back.receipts.last_mut())
-                        {
-                            let mut prev_guard =
-                                prev.slot.lock().unwrap_or_else(PoisonError::into_inner);
-                            if let DirectWriteSeqSlot::Written(prev_seq) = *prev_guard {
-                                *prev_guard = DirectWriteSeqSlot::Written(prev_seq.max(new_seq));
-                                drop(prev_guard);
-                                prev.composer_baseline = receipt.composer_baseline;
-                                prev.wrote_input |= receipt.wrote_input;
-                                let saw_mine = prev.origins.contains(&TurnOrigin::Mine)
-                                    || receipt.origins.contains(&TurnOrigin::Mine);
-                                let last = receipt
-                                    .origins
-                                    .last()
-                                    .copied()
-                                    .or_else(|| prev.origins.last().copied());
-                                prev.origins.clear();
-                                if saw_mine {
-                                    prev.origins.push(TurnOrigin::Mine);
-                                }
-                                if last == Some(TurnOrigin::Other) {
-                                    prev.origins.push(TurnOrigin::Other);
-                                }
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        };
-                        if !folded {
-                            back.receipts.push(receipt);
-                        }
-                    }
-                    None
+                    self.state.store(META_STATE_HAS_ENTRIES, Ordering::Release);
+                    wake_seq
                 } else {
-                    entries.push_back(SequencedDirectInputMeta {
-                        first_seq: seq,
-                        last_seq: seq,
-                        terminal_id: terminal_id.clone(),
-                        handle: handle.clone(),
-                        event_tx: event_tx.clone(),
-                        aborted_at,
-                        receipts: new_receipt.into_iter().collect(),
-                    });
-                    Some(seq)
+                    None
                 };
-                in_flight_guard.armed = false;
-                self.state.store(META_STATE_HAS_ENTRIES, Ordering::Release);
                 Ok(wake_seq)
             }
             Err(mpsc::error::TrySendError::Closed(_)) => Err(AtomicSendError::Closed),
@@ -408,10 +397,10 @@ impl DirectInputMetaQueue {
         }
     }
 
-    /// Drain all entries causally at or before `up_to_seq`, leaving any later
-    /// entries untouched for subsequent events.
+    /// Drain all turn-abort entries causally at or before `up_to_seq`, leaving
+    /// any later entries untouched for subsequent events.
     pub(crate) fn drain_up_to(&self, up_to_seq: u64) -> Vec<SequencedDirectInputMeta> {
-        if !self.has_entries() {
+        if self.state.load(Ordering::Acquire) == 0 {
             return Vec::new();
         }
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
@@ -935,12 +924,14 @@ mod tests {
             "dropping DirectInputRegistry with pending metadata must not retain targets via Arc cycle"
         );
         assert!(weak_target.upgrade().is_none());
-        let drained = meta_queue.drain_up_to(u64::MAX);
+        let drained = meta_queue.attribution_queue().drain_up_to(u64::MAX);
         assert_eq!(drained.len(), 1);
-        assert!(drained[0]
-            .receipts
-            .iter()
-            .any(|r| r.origins.contains(&TurnOrigin::Mine)));
+        match &drained[0].payload {
+            crate::app::creation::ByteZeroAttributionPayload::Ordinary { origins, .. } => {
+                assert!(origins.contains(&TurnOrigin::Mine));
+            }
+            other => panic!("expected Ordinary payload, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1019,12 +1010,20 @@ mod tests {
         sender.join().unwrap().unwrap();
         assert_eq!(pty_rx.try_recv().unwrap(), Bytes::from_static(b"hello"));
 
-        let drained = meta_queue.drain_up_to(u64::MAX);
+        let drained = meta_queue.attribution_queue().drain_up_to(u64::MAX);
         assert_eq!(drained.len(), 1);
-        assert_eq!(
-            drained[0].receipts[0].composer_baseline, 42,
-            "composer baseline must be sampled on the accepted enqueue attempt, not before backpressure"
-        );
+        match &drained[0].payload {
+            crate::app::creation::ByteZeroAttributionPayload::Ordinary {
+                composer_write: Some((_, baseline, _, _)),
+                ..
+            } => {
+                assert_eq!(
+                    *baseline, 42,
+                    "composer baseline must be sampled on the accepted enqueue attempt, not before backpressure"
+                );
+            }
+            other => panic!("expected Ordinary payload with composer_write, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1084,11 +1083,14 @@ mod tests {
             "drain_up_to(obs_seq) must block on in-flight publish instead of fast-pathing empty"
         );
         assert!(drained[0].last_seq < obs_seq);
-        assert!(drained[0].aborted_at.is_some());
-        assert!(drained[0]
-            .receipts
-            .iter()
-            .any(|r| r.origins.contains(&TurnOrigin::Mine)));
+        let attr_drained = meta_queue.attribution_queue().drain_up_to(obs_seq);
+        assert_eq!(attr_drained.len(), 1);
+        match &attr_drained[0].payload {
+            crate::app::creation::ByteZeroAttributionPayload::Ordinary { origins, .. } => {
+                assert!(origins.contains(&TurnOrigin::Mine));
+            }
+            other => panic!("expected Ordinary payload, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1197,17 +1199,141 @@ mod tests {
         );
 
         // Metadata for every accepted write is preserved intact.
-        let drained = meta_queue.drain_up_to(u64::MAX);
+        let drained = meta_queue.attribution_queue().drain_up_to(u64::MAX);
         assert_eq!(drained.len(), 2);
-        assert!(drained.iter().all(|m| !m.receipts.is_empty()
-            && m.receipts
-                .iter()
-                .all(|r| r.wrote_input && r.origins.contains(&TurnOrigin::Mine))));
+        assert!(drained.iter().all(|entry| matches!(
+            &entry.payload,
+            crate::app::creation::ByteZeroAttributionPayload::Ordinary { origins, .. }
+                if origins.contains(&TurnOrigin::Mine)
+        )));
+        drop(drained);
+        assert_eq!(meta_queue.retained_receipts(), 0);
 
         // After draining, new writes succeed again.
         target
             .send_text("c", Some(InputSource::App), None, None)
             .unwrap();
         assert_eq!(pty_rx.try_recv().unwrap(), Bytes::from_static(b"c"));
+    }
+
+    #[tokio::test]
+    async fn meta_queue_capacity_bounds_total_retained_receipts_when_callbacks_fire_after_admission(
+    ) {
+        // Repro for R3 P2 #6: When callbacks remain pending (or fire just after
+        // admission) with zero intervening events, total retained receipts MUST
+        // stay bounded by `max_entries` instead of accumulating unboundedly in
+        // a single coalesced deque entry.
+        let (runtime, mut pty_rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_capacity(80, 24, 16);
+        let handle = runtime.direct_input_handle();
+        let (event_tx, _event_rx) = app_event_channel(16);
+        let meta_queue = DirectInputMetaQueue::with_max_entries_for_test(2);
+        let target = DirectInputTarget::new(
+            TerminalId::from_persisted("t_cap_deferred".into()),
+            handle,
+            event_tx,
+            Arc::clone(&meta_queue),
+        );
+
+        // Hold the PTY worker inside a gated submission so subsequent direct
+        // writes queue into the PTY without firing their byte-0 callbacks yet.
+        let (gate_entered_tx, gate_entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let guard = crate::pty::actor::SubmissionGuard {
+            before_text: Some(Arc::new(move || {
+                let _ = gate_entered_tx.send(());
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2))
+                    .is_ok()
+            })),
+            on_first_byte_written: None,
+            occupant_unchanged: Arc::new(|| true),
+            watch: None,
+        };
+        let ack_rx = runtime
+            .queue_user_input_submission_guarded(
+                Bytes::from_static(b"HOLD"),
+                Bytes::new(),
+                Duration::ZERO,
+                None,
+                Some(guard),
+            )
+            .expect("queue holding submission");
+        gate_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("holding submission entered gate");
+
+        // Enqueue 2 direct writes with zero intervening events while callbacks
+        // are still deferred (pending behind HOLD). Both succeed (retained=2).
+        target
+            .send_text("w1", Some(InputSource::App), None, None)
+            .expect("write 1 admitted");
+        target
+            .send_text("w2", Some(InputSource::App), None, None)
+            .expect("write 2 admitted");
+        assert_eq!(meta_queue.retained_receipts(), 2);
+
+        // 3rd direct write with zero intervening events MUST be rejected with
+        // `Full` BEFORE touching the PTY because 2 receipts are already retained.
+        let rejected = target.send_text_with_timeout(
+            "w3",
+            Some(InputSource::App),
+            None,
+            None,
+            Duration::from_millis(20),
+        );
+        assert_eq!(
+            rejected,
+            Err(DirectSendError::Full),
+            "pending direct receipts must enforce max_entries even with zero intervening events"
+        );
+
+        // Release HOLD so w1 and w2 fire their byte-0 callbacks AFTER admission.
+        release_tx.send(()).unwrap();
+        ack_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(pty_rx.try_recv().unwrap(), Bytes::from_static(b"HOLD"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut received = Vec::new();
+        while received.len() < 2 {
+            if let Ok(bytes) = pty_rx.try_recv() {
+                received.push(bytes);
+            } else {
+                assert!(Instant::now() < deadline, "timed out waiting for w1/w2");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(
+            received,
+            vec![Bytes::from_static(b"w1"), Bytes::from_static(b"w2")]
+        );
+        assert!(
+            pty_rx.try_recv().is_err(),
+            "rejected w3 must never reach the PTY"
+        );
+
+        // Wait briefly for w2's hook to fold into w1's retained entry.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while meta_queue.retained_receipts() > 1 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            meta_queue.retained_receipts(),
+            1,
+            "consecutive post-admission direct callbacks must fold in-place into 1 retained entry"
+        );
+
+        // Draining releases the last permit cleanly.
+        let drained = meta_queue.attribution_queue().drain_up_to(u64::MAX);
+        assert_eq!(drained.len(), 1);
+        drop(drained);
+        assert_eq!(meta_queue.retained_receipts(), 0);
     }
 }

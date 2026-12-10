@@ -2197,6 +2197,7 @@ impl App {
         id: String,
         params: PaneReportAgentParams,
     ) -> String {
+        self.drain_direct_input_meta_up_to(u64::MAX);
         let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };

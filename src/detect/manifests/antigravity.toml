@@ -1,6 +1,6 @@
 id = "agy"
 version = "2026.12.09.1"
-min_engine_version = 5
+min_engine_version = 6
 updated_at = "2026-12-09T00:00:00Z"
 aliases = ["antigravity", "antigravity-cli"]
 
@@ -38,16 +38,18 @@ region = "prompt_box_body"
 # state while it occupies the bottom interactive region; never match old scrollback
 # text above a normal composer or conversation output.
 #
-# The coarse token gate below keeps the manifest schema valid while engine-5
-# delegates exact bottom-region / CRLF / border-agnostic survey recognition to
-# the single canonical parser in `detect::agy_screen::screen_has_proactive_feedback_survey`.
+# Engine-6 explicit builtin opt-in delegates exact bottom-region / CRLF /
+# border-agnostic survey recognition to the single canonical parser in
+# `detect::agy_screen::screen_has_proactive_feedback_survey`. Custom overrides
+# without `builtin = "agy_proactive_feedback_survey"` evaluate their own gates
+# normally, and older engine-5 evaluators reject `min_engine_version = 6`.
 [[rules]]
 id = "proactive_feedback_survey"
 state = "unknown"
 priority = 310
 region = "whole_recent"
 skip_state_update = true
-contains = ["how's", "[0]", "skip"]
+builtin = "agy_proactive_feedback_survey"
 
 [[rules]]
 id = "permission_prompt"

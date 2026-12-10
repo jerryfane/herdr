@@ -26,6 +26,7 @@ RULE_KEYS = {
     "visible_blocker",
     "visible_working",
     "skip_state_update",
+    "builtin",
     "all",
     "any",
     "not",
@@ -33,6 +34,8 @@ RULE_KEYS = {
     "regex",
     "line_regex",
 }
+BUILTIN_MATCHERS = {"agy_proactive_feedback_survey"}
+BUILTIN_MATCHER_ENGINE_VERSION = 6
 GATE_KEYS = {"all", "any", "not", "contains", "regex", "line_regex"}
 INPUT_RULE_KEYS = GATE_KEYS | {"id", "kind", "priority", "region"}
 INPUT_KINDS = {"confirm", "select", "free_text", "unknown"}
@@ -59,7 +62,7 @@ MAX_MATCHER_CHARS = 512
 # bundled manifest's engine ships. Maps agent id to (bundled version, published
 # version, published sha256). Remove an entry once the bundled manifest ships.
 STAGED_PUBLISHED_MANIFESTS: dict[str, tuple[str, str, str]] = {
-    # Keep engine-1 agy clients on the published manifest until engine-5 composer verification ships.
+    # Keep engine-1 agy clients on the published manifest until engine-6 ships.
     "agy": (
         "2026.12.09.1",
         "2026.12.01.2",
@@ -176,6 +179,11 @@ def validate_manifest(path: Path, engine_version: int, *, optional_version: bool
             raise CheckError(
                 f"{path}: rule {rule['id']} region {region!r} requires min_engine_version 3"
             )
+        builtin = rule.get("builtin")
+        if builtin is not None and min_engine < BUILTIN_MATCHER_ENGINE_VERSION:
+            raise CheckError(
+                f"{path}: rule {rule['id']} builtin {builtin!r} requires min_engine_version {BUILTIN_MATCHER_ENGINE_VERSION}"
+            )
 
     for index, rule in enumerate(input_rules):
         validate_input_rule(path, index, rule, complexity)
@@ -215,12 +223,23 @@ def validate_rule(path: Path, index: int, rule: object, complexity: dict[str, in
         and int(count_match.group(1)) > MAX_TOP_REGION_LINE_COUNT
     ):
         raise CheckError(f"{path}: rule {rule_id} has invalid region {region!r}")
+    builtin = rule.get("builtin")
+    if builtin is not None and (not isinstance(builtin, str) or builtin not in BUILTIN_MATCHERS):
+        raise CheckError(f"{path}: rule {rule_id} has invalid builtin {builtin!r}")
     if rule.get("skip_state_update"):
         if state != "unknown":
             raise CheckError(f"{path}: rule {rule_id} skip_state_update requires state unknown")
         if rule.get("visible_idle") or rule.get("visible_blocker") or rule.get("visible_working"):
             raise CheckError(f"{path}: rule {rule_id} skip_state_update cannot set visible flags")
-    validate_gate(path, f"rule {rule_id}", rule, require_positive=True, depth=0, complexity=complexity, allowed_fields=RULE_KEYS)
+    validate_gate(
+        path,
+        f"rule {rule_id}",
+        rule,
+        require_positive=(builtin is None),
+        depth=0,
+        complexity=complexity,
+        allowed_fields=RULE_KEYS,
+    )
 
 
 def validate_input_rule(path: Path, index: int, rule: object, complexity: dict[str, int]) -> None:

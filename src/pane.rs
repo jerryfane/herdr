@@ -7916,56 +7916,76 @@ mod tests {
             resize_tx,
         };
 
+        // Deterministically park the submission worker inside the pre-Enter
+        // guard (`occupant_unchanged`) after PROMPT is written, removing any
+        // wall-clock sleep race.
+        let (pre_enter_entered_tx, pre_enter_entered_rx) = std::sync::mpsc::channel::<()>();
+        let (allow_enter_tx, allow_enter_rx) = std::sync::mpsc::channel::<()>();
+        let allow_enter_rx = std::sync::Mutex::new(allow_enter_rx);
+        let guard = crate::pty::actor::SubmissionGuard {
+            before_text: None,
+            on_first_byte_written: None,
+            occupant_unchanged: Arc::new(move || {
+                let _ = pre_enter_entered_tx.send(());
+                allow_enter_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .is_ok()
+            }),
+            watch: None,
+        };
+
         let reply_rx = io
             .queue_user_input_submission_guarded(
                 Bytes::from_static(b"PROMPT"),
                 Bytes::from_static(b"\r"),
-                std::time::Duration::from_millis(80),
+                std::time::Duration::ZERO,
                 None,
-                None,
+                Some(guard),
             )
             .expect("queue delayed submission");
 
-        // Wait until prompt text has reached the channel while Enter is delayed.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        let first = loop {
-            match rx.try_recv() {
-                Ok(bytes) => break bytes,
-                Err(_) => {
-                    assert!(std::time::Instant::now() < deadline);
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                }
-            }
-        };
-        assert_eq!(first, Bytes::from_static(b"PROMPT"));
+        // Wait deterministically until PROMPT has written and Enter is parked.
+        pre_enter_entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("submission reached pre-Enter guard");
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"PROMPT"));
 
-        // Enqueue both a terminal protocol reply and ordinary user input during the delay.
+        // Enqueue both a terminal protocol reply and ordinary user input while
+        // Enter is deterministically parked.
+        let (user_written_tx, user_written_rx) = std::sync::mpsc::channel::<()>();
         io.write_terminal_response(|| Some(Bytes::from_static(b"\x1b[1;1R")));
-        io.try_send_bytes_with_hook(Bytes::from_static(b"USER"), None)
-            .expect("ordinary input queued");
+        io.try_send_bytes_with_hook(
+            Bytes::from_static(b"USER"),
+            Some(Box::new(move |_| {
+                let _ = user_written_tx.send(());
+            })),
+        )
+        .expect("ordinary input queued");
 
-        // The protocol reply must arrive immediately BEFORE Enter, while USER stays behind Enter.
+        // The protocol reply must arrive immediately BEFORE Enter, while USER
+        // stays strictly behind Enter.
         let response = rx
             .try_recv()
-            .expect("protocol response must interleave during delayed submission");
+            .expect("protocol response must interleave while Enter is parked");
         assert_eq!(response, Bytes::from_static(b"\x1b[1;1R"));
+        assert!(
+            rx.try_recv().is_err(),
+            "ordinary USER input must stay queued behind Enter"
+        );
 
+        // Release Enter and verify exact ordering: Enter -> USER.
+        allow_enter_tx.send(()).unwrap();
         let ack = reply_rx
-            .recv_timeout(std::time::Duration::from_secs(1))
+            .recv_timeout(std::time::Duration::from_secs(2))
             .expect("delayed submission finishes");
         ack.result.expect("submission succeeds");
 
         assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\r"));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        let trailing = loop {
-            match rx.try_recv() {
-                Ok(bytes) => break bytes,
-                Err(_) => {
-                    assert!(std::time::Instant::now() < deadline);
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                }
-            }
-        };
-        assert_eq!(trailing, Bytes::from_static(b"USER"));
+        user_written_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("USER written after Enter");
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"USER"));
     }
 }
