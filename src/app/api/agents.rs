@@ -374,14 +374,18 @@ impl App {
             {
                 Ok(crate::persist::agent_groups::FolderEnsureOutcome::Found {
                     folder_id,
-                    snapshot,
-                }) => encode_success(
-                    id,
-                    ResponseResult::GuestAgentGroups {
-                        snapshot,
-                        resolved_folder_id: Some(folder_id),
-                    },
-                ),
+                    mut snapshot,
+                }) => {
+                    snapshot.folder_member_occupants =
+                        Some(self.folder_member_occupants_map(&snapshot.groups.folders));
+                    encode_success(
+                        id,
+                        ResponseResult::GuestAgentGroups {
+                            snapshot,
+                            resolved_folder_id: Some(folder_id),
+                        },
+                    )
+                }
                 Ok(crate::persist::agent_groups::FolderEnsureOutcome::Ambiguous) => encode_error(
                     id,
                     "folder_ambiguous",
@@ -396,16 +400,97 @@ impl App {
             }
         } else {
             match self.agent_groups.try_get_snapshot() {
-                Ok(snapshot) => encode_success(
-                    id,
-                    ResponseResult::GuestAgentGroups {
-                        snapshot,
-                        resolved_folder_id: None,
-                    },
-                ),
+                Ok(mut snapshot) => {
+                    snapshot.folder_member_occupants =
+                        Some(self.folder_member_occupants_map(&snapshot.groups.folders));
+                    encode_success(
+                        id,
+                        ResponseResult::GuestAgentGroups {
+                            snapshot,
+                            resolved_folder_id: None,
+                        },
+                    )
+                }
                 Err(err) => encode_error(id, "guest_store_failed", err.to_string()),
             }
         }
+    }
+
+    /// Snapshot live non-archived local agent occupants belonging to each
+    /// folder (`folder_id -> Vec<FolderMemberOccupant>`), used by folder Gram
+    /// history and push authorization so reusing an agent name on another
+    /// terminal never leaks another terminal's Gram history and renaming a live
+    /// folder member preserves its earlier history.
+    #[cfg(unix)]
+    pub(super) fn folder_member_occupants_map(
+        &self,
+        folders: &[crate::api::schema::AgentGroupFolder],
+    ) -> std::collections::BTreeMap<String, Vec<crate::persist::agent_groups::FolderMemberOccupant>>
+    {
+        use crate::api::schema::OccupantIdentity;
+        use crate::persist::agent_groups::FolderMemberOccupant;
+        let mut map: std::collections::BTreeMap<String, Vec<FolderMemberOccupant>> = folders
+            .iter()
+            .map(|folder| (folder.id.clone(), Vec::new()))
+            .collect();
+        if folders.is_empty() {
+            return map;
+        }
+        for workspace in &self.state.workspaces {
+            for tab in &workspace.tabs {
+                for pane_id in tab.layout.pane_ids() {
+                    let Some(terminal_id) = workspace.terminal_id(pane_id) else {
+                        continue;
+                    };
+                    let Some(terminal) = self.state.terminals.get(terminal_id) else {
+                        continue;
+                    };
+                    if terminal.session_transfer.is_some() || !terminal.is_agent_terminal() {
+                        continue;
+                    }
+                    let Some(agent_name) = terminal
+                        .agent_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                    else {
+                        continue;
+                    };
+                    for folder in folders {
+                        if folder.members.iter().any(|member| member == agent_name) {
+                            let occupant = OccupantIdentity {
+                                terminal_id: terminal_id.to_string(),
+                                agent: terminal
+                                    .effective_agent_label()
+                                    .or_else(|| terminal.inactive_agent_kind())
+                                    .map(str::to_string),
+                                session: crate::app::creation::terminal_agent_session_info(
+                                    terminal,
+                                ),
+                                agent_incarnation: terminal.agent_incarnation_token(),
+                            };
+                            if let Some(entries) = map.get_mut(&folder.id) {
+                                entries.push(FolderMemberOccupant {
+                                    agent_name: agent_name.to_string(),
+                                    occupant,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        map
+    }
+
+    #[cfg(unix)]
+    pub(super) fn live_folder_member_occupants(
+        &self,
+    ) -> Option<
+        std::collections::BTreeMap<String, Vec<crate::persist::agent_groups::FolderMemberOccupant>>,
+    > {
+        let snapshot = self.agent_groups.try_get_snapshot().ok()?;
+        Some(self.folder_member_occupants_map(&snapshot.groups.folders))
     }
 
     /// Internal: atomically check `(folder_id, folder_incarnation)` and return
@@ -559,6 +644,56 @@ impl App {
             }
             GuestFolderTarget::MemberName(agent_name) => {
                 if folder.members.iter().any(|member| member == agent_name) {
+                    Ok(())
+                } else {
+                    Err(forbidden())
+                }
+            }
+            GuestFolderTarget::MemberOccupant { occupant } => {
+                let members = self.folder_member_occupants_map(&[folder]);
+                let matched = members.values().any(|entries| {
+                    entries.iter().any(|entry| {
+                        crate::guest::gram::folder_member_matches_sender(&entry.occupant, occupant)
+                    })
+                });
+                if matched {
+                    Ok(())
+                } else {
+                    Err(forbidden())
+                }
+            }
+            GuestFolderTarget::PostRecipient {
+                terminal_id,
+                agent_name,
+            } => {
+                let members = self.folder_member_occupants_map(std::slice::from_ref(&folder));
+                let live_entries = members.get(&folder.id).map(Vec::as_slice).unwrap_or(&[]);
+                if let Some(tid) = terminal_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|tid| !tid.is_empty())
+                {
+                    if live_entries
+                        .iter()
+                        .any(|entry| entry.occupant.terminal_id == tid)
+                    {
+                        return Ok(());
+                    }
+                    // If the original terminal is still alive somewhere outside
+                    // the folder, deny; if it exited, allow only while the name
+                    // stays in the folder and no different live terminal holds it.
+                    if self.state.terminals.contains_key(tid) {
+                        return Err(forbidden());
+                    }
+                    let taken_by_other = live_entries.iter().any(|entry| {
+                        entry.agent_name == *agent_name && entry.occupant.terminal_id != tid
+                    });
+                    if !taken_by_other && folder.members.iter().any(|m| m == agent_name) {
+                        Ok(())
+                    } else {
+                        Err(forbidden())
+                    }
+                } else if folder.members.iter().any(|m| m == agent_name) {
                     Ok(())
                 } else {
                     Err(forbidden())

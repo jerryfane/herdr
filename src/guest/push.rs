@@ -6,14 +6,14 @@
 //! devices of each active guest it concerns: the granted agent's status
 //! transitions, and its Grams when the guest has `share_gram`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::PushConfig;
-use crate::persist::agent_groups::AgentGroupsSnapshot;
+use crate::persist::agent_groups::{AgentGroupsSnapshot, FolderMemberOccupant};
 use crate::persist::devices::RegisteredDevice;
 use crate::push::{AlertPlan, PushNotification, Route};
 
@@ -34,7 +34,8 @@ pub(crate) enum GuestScope {
     },
     /// A new Gram to the owner, with its display `from` label, server-recorded
     /// sender identity (`sender` + `sender_agent_name`), guest-host cutoff
-    /// timestamp, and whether it originated in the default session.
+    /// timestamp, whether it originated in the default session, and the live
+    /// folder member occupants captured at send time.
     Gram {
         from: String,
         sender: Option<crate::persist::gram::GramSender>,
@@ -42,6 +43,7 @@ pub(crate) enum GuestScope {
         gram_id: String,
         created_unix_ms: u64,
         sender_default_session: bool,
+        folder_member_occupants: Option<BTreeMap<String, Vec<FolderMemberOccupant>>>,
     },
 }
 
@@ -124,29 +126,65 @@ fn reaches(scope: &GuestScope, guest: &GuestRecord, groups: Option<&AgentGroupsS
         return false;
     }
     if let Some(folder_id) = guest.grant.folder_id() {
-        let Some(folder) = groups.and_then(|snapshot| {
-            snapshot.folder_matching(folder_id, guest.folder_incarnation.as_deref())
-        }) else {
+        let Some(snapshot) = groups else {
+            return false;
+        };
+        let Some(folder) = snapshot.folder_matching(folder_id, guest.folder_incarnation.as_deref())
+        else {
             return false;
         };
         return match scope {
-            GuestScope::Agent { name, .. } => name
-                .as_deref()
-                .is_some_and(|name| folder.members.iter().any(|member| member == name)),
+            GuestScope::Agent {
+                terminal_id,
+                name,
+                kind,
+            } => {
+                if let Some(map) = snapshot.folder_member_occupants.as_ref() {
+                    map.get(folder_id).is_some_and(|members| {
+                        members.iter().any(|entry| {
+                            entry.occupant.terminal_id == *terminal_id
+                                && entry
+                                    .occupant
+                                    .agent
+                                    .as_deref()
+                                    .is_some_and(|a| super::same_kind(a, kind))
+                        })
+                    })
+                } else {
+                    name.as_deref()
+                        .is_some_and(|name| folder.members.iter().any(|member| member == name))
+                }
+            }
             GuestScope::Gram {
                 sender,
-                sender_agent_name,
                 created_unix_ms,
                 sender_default_session,
+                folder_member_occupants,
                 ..
             } => {
-                guest.share_gram
-                    && *sender_default_session
-                    && *created_unix_ms >= guest.created_ms
-                    && sender.as_ref().is_some_and(|sender| sender.agent.is_some())
-                    && sender_agent_name
-                        .as_deref()
-                        .is_some_and(|name| folder.members.iter().any(|member| member == name))
+                if !guest.share_gram
+                    || !*sender_default_session
+                    || *created_unix_ms < guest.created_ms
+                {
+                    return false;
+                }
+                let Some(sender) = sender.as_ref() else {
+                    return false;
+                };
+                // Authorize folder Gram pushes strictly by matching recorded
+                // sender identity against live folder member occupants (intersected
+                // with fresh `folder.members`), NEVER by display/former name alone.
+                let effective_members = snapshot
+                    .folder_member_occupants
+                    .as_ref()
+                    .or(folder_member_occupants.as_ref());
+                let Some(members) = effective_members.and_then(|map| map.get(folder_id)) else {
+                    return false;
+                };
+                members.iter().any(|entry| {
+                    folder.members.iter().any(|m| m == &entry.agent_name)
+                        && super::gram::folder_member_matches_sender(&entry.occupant, sender)
+                })
             }
         };
     }
@@ -423,6 +461,18 @@ mod tests {
                 stars: vec![],
             },
             folder_incarnations: BTreeMap::from([("f1".into(), "inc-1".into())]),
+            folder_member_occupants: Some(BTreeMap::from([(
+                "f1".into(),
+                vec![FolderMemberOccupant {
+                    agent_name: "agent-in".into(),
+                    occupant: OccupantIdentity {
+                        terminal_id: "term-in".into(),
+                        agent: Some("omp".into()),
+                        session: None,
+                        agent_incarnation: None,
+                    },
+                }],
+            )])),
         };
 
         let notifications = vec![
@@ -474,6 +524,7 @@ mod tests {
                     gram_id: "gram-in".into(),
                     created_unix_ms: 2000,
                     sender_default_session: true,
+                    folder_member_occupants: None,
                 }),
                 ask_source: None,
                 ask: None,
@@ -497,6 +548,7 @@ mod tests {
                     gram_id: "gram-out".into(),
                     created_unix_ms: 2000,
                     sender_default_session: true,
+                    folder_member_occupants: None,
                 }),
                 ask_source: None,
                 ask: None,
@@ -566,6 +618,18 @@ mod tests {
                 stars: vec![],
             },
             folder_incarnations: BTreeMap::from([("f1".into(), "inc-1".into())]),
+            folder_member_occupants: Some(BTreeMap::from([(
+                "f1".into(),
+                vec![FolderMemberOccupant {
+                    agent_name: "agent-in".into(),
+                    occupant: OccupantIdentity {
+                        terminal_id: "term-in".into(),
+                        agent: Some("omp".into()),
+                        session: None,
+                        agent_incarnation: None,
+                    },
+                }],
+            )])),
         };
         let make_gram =
             |gram_id: &str, created_unix_ms: u64, sender_default_session: bool| PushNotification {
@@ -586,6 +650,7 @@ mod tests {
                     gram_id: gram_id.into(),
                     created_unix_ms,
                     sender_default_session,
+                    folder_member_occupants: None,
                 }),
                 ask_source: None,
                 ask: None,
@@ -674,6 +739,7 @@ mod tests {
         let recreated = AgentGroupsSnapshot {
             groups: groups.groups.clone(),
             folder_incarnations: BTreeMap::from([("f1".into(), "inc-2".into())]),
+            folder_member_occupants: groups.folder_member_occupants.clone(),
         };
         let after_recreate = plan_for_session(
             &cfg,
@@ -707,6 +773,7 @@ mod tests {
                 gram_id: "gram-spoof".into(),
                 created_unix_ms: 2000,
                 sender_default_session: true,
+                folder_member_occupants: None,
             }),
             ask_source: None,
             ask: None,
@@ -745,6 +812,7 @@ mod tests {
                 gram_id: "gram-custom".into(),
                 created_unix_ms: 2000,
                 sender_default_session: true,
+                folder_member_occupants: None,
             }),
             ask_source: None,
             ask: None,
@@ -760,5 +828,47 @@ mod tests {
             None,
         );
         assert_eq!(custom_plan.payloads.len(), 1);
+
+        // [9] P1: A Gram from an unshared terminal `term-other` whose former
+        // name `"agent-in"` is now held by `term-in` in folder `f1` MUST NOT
+        // push to the folder guest!
+        let reused_name_gram = PushNotification {
+            title: "agent-in".into(),
+            body: "from unshared terminal that formerly used name".into(),
+            pane_id: String::new(),
+            workspace_id: String::new(),
+            kind: PushKind::Gram,
+            guest_scope: Some(GuestScope::Gram {
+                from: "agent-in".into(),
+                sender: Some(OccupantIdentity {
+                    terminal_id: "term-other".into(),
+                    agent: Some("omp".into()),
+                    session: None,
+                    agent_incarnation: None,
+                }),
+                sender_agent_name: Some("agent-in".into()),
+                gram_id: "gram-reused-name".into(),
+                created_unix_ms: 2000,
+                sender_default_session: true,
+                folder_member_occupants: None,
+            }),
+            ask_source: None,
+            ask: None,
+            turn_origin: None,
+        };
+        let reused_plan = plan_for_session(
+            &cfg,
+            &[reused_name_gram],
+            &guests,
+            &devices,
+            "host-1",
+            Some(&groups),
+            None,
+        );
+        assert!(
+            reused_plan.payloads.is_empty(),
+            "push must match sender terminal identity, not reusable name alone: {:?}",
+            reused_plan.payloads
+        );
     }
 }

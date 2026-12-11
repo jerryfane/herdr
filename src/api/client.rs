@@ -274,13 +274,8 @@ impl ApiClient {
                     })?;
                 let mut stream = ApiStream::Tcp(TcpStream::connect_timeout(addr, remaining)?);
                 if let Some(token) = token {
-                    let line = crate::api::federation::FederationHello::new(token)
-                        .with_machine_id(crate::persist::machine::get_or_create())
-                        .to_line()
-                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-                    let mut payload = line.into_bytes();
-                    payload.push(b'\n');
-                    write_all_with_deadline(&mut stream, &payload, deadline, running)?;
+                    let payload = encode_federation_hello_line(token)?;
+                    stream.write_all_with_deadline(&payload, deadline, running)?;
                 }
                 Ok(stream)
             }
@@ -581,54 +576,7 @@ fn write_request_line_with_deadline(
     let mut payload = serde_json::to_vec(request)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
     payload.push(b'\n');
-    write_all_with_deadline(stream, &payload, deadline, running)
-}
-
-fn write_all_with_deadline(
-    stream: &mut ApiStream,
-    bytes: &[u8],
-    deadline: Instant,
-    running: Option<&Arc<AtomicBool>>,
-) -> io::Result<()> {
-    stream.set_polling(true)?;
-    let mut written = 0usize;
-    while written < bytes.len() {
-        if running.is_some_and(|flag| !flag.load(Ordering::Relaxed)) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "request write interrupted by shutdown",
-            ));
-        }
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "timed out writing request",
-            ));
-        }
-        match stream.write(&bytes[written..]) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "failed to write request bytes",
-                ));
-            }
-            Ok(count) => written += count,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "timed out writing request",
-                    ));
-                }
-                let wait = BOUNDED_READ_POLL_INTERVAL.min(deadline.saturating_duration_since(now));
-                std::thread::sleep(wait);
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(())
+    stream.write_all_with_deadline(&payload, deadline, running)
 }
 
 struct DeadlineReader<'a> {
@@ -657,6 +605,18 @@ impl Read for DeadlineReader<'_> {
     }
 }
 
+/// Encode the versioned, newline-terminated `federation.hello` line shared by
+/// both ordinary and bounded TCP federation clients.
+fn encode_federation_hello_line(token: &str) -> io::Result<Vec<u8>> {
+    let mut payload = crate::api::federation::FederationHello::new(token)
+        .with_machine_id(crate::persist::machine::get_or_create())
+        .to_line()
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?
+        .into_bytes();
+    payload.push(b'\n');
+    Ok(payload)
+}
+
 /// Write the versioned `federation.hello` line. Must match the exact shape the
 /// listener expects — both sides share [`crate::api::federation::FederationHello`].
 ///
@@ -665,12 +625,8 @@ impl Read for DeadlineReader<'_> {
 /// ([`crate::persist::machine::get_or_create`]) so a receiving peer that pins an
 /// `expected_node_id` can verify it. The token remains the authenticator.
 fn write_federation_hello(stream: &mut ApiStream, token: &str) -> io::Result<()> {
-    let line = crate::api::federation::FederationHello::new(token)
-        .with_machine_id(crate::persist::machine::get_or_create())
-        .to_line()
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-    stream.write_all(line.as_bytes())?;
-    stream.write_all(b"\n")?;
+    let payload = encode_federation_hello_line(token)?;
+    stream.write_all(&payload)?;
     stream.flush()
 }
 

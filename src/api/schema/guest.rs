@@ -227,8 +227,22 @@ pub enum GuestFolderTarget {
     /// running eligible local member (e.g. `gram.upload_chunk`).
     AnyRunningMember,
     /// Folder must exist with matching incarnation and list `agent_name` in
-    /// `folder.members` (e.g. `gram.get_file*` of a member's Gram).
+    /// `folder.members` (e.g. legacy fallback check).
     MemberName(String),
+    /// Folder must exist with matching incarnation and host a live eligible
+    /// local agent matching `occupant` (terminal id, agent kind, and
+    /// session/incarnation), allowing ordinary member renames while rejecting
+    /// another terminal reusing a former name.
+    MemberOccupant { occupant: super::OccupantIdentity },
+    /// Folder must exist with matching incarnation for a guest's own post
+    /// attachment fetch: if `terminal_id` is live, it must still be an eligible
+    /// folder member (allowing rename); if `terminal_id` has exited,
+    /// `agent_name` must still be in `folder.members` and not claimed by a
+    /// different live terminal.
+    PostRecipient {
+        terminal_id: Option<String>,
+        agent_name: String,
+    },
 }
 
 /// Internal: execute `method` atomically in the app loop ONLY IF

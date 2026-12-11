@@ -383,13 +383,19 @@ pub enum GramRelayCall {
     UploadDiscard(GramUploadDiscardParams),
     GetFileChunk(GramGetFileChunkParams),
     Delete(GramDeleteParams),
-    /// A HerdrUp guest's post to an agent on the relaying machine.
+    /// A HerdrUp guest's legacy name-addressed post to an agent on the
+    /// relaying machine.
     Post(GramRelayPostParams),
+    /// A HerdrUp guest's occupant-bound post to a specific live agent on the
+    /// relaying machine. Distinct tagged variant so older coordinators that do
+    /// not enforce `recipient_occupant` fail closed at decode time instead of
+    /// silently accepting name-addressed mail.
+    BoundPost(GramRelayBoundPostParams),
 }
 
-/// A HerdrUp guest's post relayed by the machine that serves the guest: `to`
-/// must name one of that machine's agents, and the message is labeled
-/// `<guest> (via HerdrUp)`.
+/// A HerdrUp guest's legacy name-addressed post relayed by the machine that
+/// serves the guest: `to` must name one of that machine's agents, and the
+/// message is labeled `<guest> (via HerdrUp)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GramRelayPostParams {
     pub text: String,
@@ -398,12 +404,21 @@ pub struct GramRelayPostParams {
     pub guest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<GramFileUpload>,
-    /// Bound recipient occupant on the relaying machine (`terminal_id`, agent
-    /// kind, session, `agent_incarnation`) verified by the relaying peer. When
-    /// present, the coordinator binds the stored post to this exact qualified
-    /// occupant instead of delivering by reusable display name alone.
+}
+
+/// A HerdrUp guest's occupant-bound post relayed by an upgraded machine:
+/// requires a verifiable `recipient_occupant` (`terminal_id`, agent kind,
+/// session, `agent_incarnation`), enforced by the coordinator on reads,
+/// attachment fetches, and deletes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GramRelayBoundPostParams {
+    pub text: String,
+    pub to: String,
+    /// The guest's name, `^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$`.
+    pub guest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recipient_occupant: Option<super::OccupantIdentity>,
+    pub file: Option<GramFileUpload>,
+    pub recipient_occupant: super::OccupantIdentity,
 }
 /// File attached to a gram message, as returned to clients. Metadata only — fetch
 /// the bytes with `gram.get_file`.

@@ -368,6 +368,171 @@ pub(crate) fn set_local_stream_polling(stream: &mut LocalStream, enabled: bool) 
     }
 }
 
+/// Write all of `bytes` to `stream`, bounded by an absolute wall-clock
+/// `deadline` and an optional `running` shutdown flag.
+///
+/// On Unix, enables non-blocking mode and loops on `WouldBlock` until
+/// `deadline`. On Windows named pipes (`set_polling` is a no-op and `write`
+/// runs overlapped I/O in `interprocess`), enforces `deadline` and shutdown
+/// cancellation via a watchdog calling `CancelIoEx` on the pipe handle and
+/// marks the pipe flushed on abort so `Drop` never hangs waiting for a
+/// stalled server to drain it.
+pub(crate) fn write_local_stream_all_with_deadline(
+    stream: &mut LocalStream,
+    bytes: &[u8],
+    deadline: std::time::Instant,
+    running: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        stream.set_nonblocking(true)?;
+        let mut written = 0usize;
+        while written < bytes.len() {
+            if running.is_some_and(|flag| !flag.load(Ordering::Relaxed)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "request write interrupted by shutdown",
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out writing request",
+                ));
+            }
+            match stream.write(&bytes[written..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write request bytes",
+                    ));
+                }
+                Ok(count) => written += count,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "timed out writing request",
+                        ));
+                    }
+                    let wait =
+                        Duration::from_millis(5).min(deadline.saturating_duration_since(now));
+                    std::thread::sleep(wait);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        use std::io::Write as _;
+        use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Condvar, Mutex, PoisonError};
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::System::IO::CancelIoEx;
+
+        if running.is_some_and(|flag| !flag.load(Ordering::Relaxed)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "request write interrupted by shutdown",
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out writing request",
+            ));
+        }
+
+        let LocalStream::NamedPipe(pipe) = stream;
+        let raw_handle = pipe.inner().as_handle().as_raw_handle() as usize;
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let cancelled_by_timeout = Arc::new(AtomicBool::new(false));
+        let cancelled_by_shutdown = Arc::new(AtomicBool::new(false));
+
+        let watchdog_done = Arc::clone(&done);
+        let watchdog_timeout = Arc::clone(&cancelled_by_timeout);
+        let watchdog_shutdown = Arc::clone(&cancelled_by_shutdown);
+        let watchdog_running = running.cloned();
+        let watchdog = std::thread::spawn(move || {
+            let (lock, cvar) = &*watchdog_done;
+            let mut finished = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            while !*finished {
+                let shutdown = watchdog_running
+                    .as_ref()
+                    .is_some_and(|flag| !flag.load(Ordering::Relaxed));
+                let timed_out = Instant::now() >= deadline;
+                if shutdown || timed_out {
+                    if shutdown {
+                        watchdog_shutdown.store(true, Ordering::Release);
+                    } else {
+                        watchdog_timeout.store(true, Ordering::Release);
+                    }
+                    // Repeatedly cancel pending overlapped I/O until the write
+                    // thread finishes (handles multi-chunk `write_all` as well
+                    // as the brief window before the first `WriteFile` enters
+                    // overlapped wait). The main thread sets `*finished = true`
+                    // and joins this watchdog before returning or dropping
+                    // `stream`, so `raw_handle` stays valid for every call.
+                    while !*finished {
+                        let _ = unsafe { CancelIoEx(raw_handle as _, std::ptr::null()) };
+                        let (guard, _) = cvar
+                            .wait_timeout(finished, Duration::from_millis(1))
+                            .unwrap_or_else(PoisonError::into_inner);
+                        finished = guard;
+                    }
+                    break;
+                }
+                let wait = Duration::from_millis(5)
+                    .min(deadline.saturating_duration_since(Instant::now()));
+                let (guard, _) = cvar
+                    .wait_timeout(finished, wait)
+                    .unwrap_or_else(PoisonError::into_inner);
+                finished = guard;
+            }
+        });
+
+        let write_result = stream.write_all(bytes);
+        {
+            let (lock, cvar) = &*done;
+            let mut finished = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            *finished = true;
+            cvar.notify_all();
+        }
+        let _ = watchdog.join();
+
+        match write_result {
+            Ok(()) => Ok(()),
+            Err(_) if cancelled_by_shutdown.load(Ordering::Acquire) => {
+                let LocalStream::NamedPipe(pipe) = stream;
+                pipe.inner().assume_flushed();
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "request write interrupted by shutdown",
+                ))
+            }
+            Err(_) if cancelled_by_timeout.load(Ordering::Acquire) => {
+                let LocalStream::NamedPipe(pipe) = stream;
+                pipe.inner().assume_flushed();
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out writing request",
+                ))
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
 /// Binds a listener for private terminal traffic. Unix callers restrict the
 /// socket file after binding; Windows must set the named-pipe DACL at creation.
 pub(crate) fn bind_private_local_listener(path: &Path) -> io::Result<PrivateLocalListener> {
@@ -658,6 +823,40 @@ mod tests {
 
         assert!(local_stream_peer_closed(&mut server).unwrap());
 
+        let _ = fs::remove_file(path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_local_stream_all_with_deadline_times_out_when_named_pipe_server_stalls() {
+        use std::time::{Duration, Instant};
+
+        let path = temp_socket_marker_path("bounded-write-timeout");
+        let _ = fs::remove_file(&path);
+        let listener = bind_local_listener(&path).unwrap();
+        let mut client = connect_local_stream(&path).unwrap();
+        let _server = listener.accept().unwrap();
+
+        // Payload larger than the named pipe buffer while `_server` never reads.
+        let payload = vec![b'a'; 512 * 1024];
+        let started = Instant::now();
+        let err = write_local_stream_all_with_deadline(
+            &mut client,
+            &payload,
+            Instant::now() + Duration::from_millis(150),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "named pipe bounded write must abort near deadline, took {:?}",
+            started.elapsed()
+        );
+
+        drop(client);
+        drop(_server);
+        drop(listener);
         let _ = fs::remove_file(path);
     }
 

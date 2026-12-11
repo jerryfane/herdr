@@ -1519,23 +1519,27 @@ pub(crate) fn prune_mirror_for_session(
         .filter(|guest| !guest.grant.is_folder())
         .cloned()
         .collect();
-    let legacy_pruned = mirror::prune_in(dir, mirror::MirrorPartition::Legacy, |item| {
+    if let Err(err) = mirror::prune_in(dir, mirror::MirrorPartition::Legacy, |item| {
         gram::any_guest_sees(&single_guests, item, None)
-    })
-    .and_then(|()| {
-        mirror::forget_witnessed_in(dir, mirror::MirrorPartition::Legacy, |item| {
-            gram::any_guest_may_see(&single_guests, item, None)
-        })
-    });
-    if let Err(err) = legacy_pruned {
+    }) {
         tracing::warn!(err = %err, "legacy guest gram copies prune failed");
     }
+    if let Err(err) = mirror::forget_witnessed_in(dir, mirror::MirrorPartition::Legacy, |item| {
+        gram::any_guest_may_see(&single_guests, item, None)
+    }) {
+        tracing::warn!(err = %err, "legacy guest gram witness prune failed");
+    }
 
-    // Folder mirror cleanup requires a readable `agent-groups` snapshot so an
-    // unreadable/corrupt index is never mistaken for "all folders deleted",
-    // without blocking legacy single-agent cleanup above.
-    let groups = match groups_store.try_get_snapshot() {
-        Ok(snapshot) => snapshot,
+    // Folder mirror cleanup requires an existing, readable `agent-groups`
+    // snapshot so a missing (`NotFound` during restoration) or unreadable
+    // index is NEVER mistaken for "all folders deleted", without blocking
+    // legacy single-agent cleanup above.
+    let groups = match groups_store.try_get_existing_snapshot() {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => {
+            tracing::warn!("folder guest gram copies prune skipped: agent groups index is absent");
+            return;
+        }
         Err(err) => {
             tracing::warn!(
                 err = %err,
@@ -1550,16 +1554,15 @@ pub(crate) fn prune_mirror_for_session(
         .filter(|guest| guest.grant.is_folder())
         .cloned()
         .collect();
-    let folder_pruned = mirror::prune_in(dir, mirror::MirrorPartition::Folder, |item| {
-        gram::any_guest_sees(&folder_guests, item, Some(&groups))
-    })
-    .and_then(|()| {
-        mirror::forget_witnessed_in(dir, mirror::MirrorPartition::Folder, |item| {
-            gram::should_witness_relayed_for_folders(&folder_guests, item, Some(&groups))
-        })
-    });
-    if let Err(err) = folder_pruned {
+    if let Err(err) = mirror::prune_in(dir, mirror::MirrorPartition::Folder, |item| {
+        gram::any_folder_guest_may_keep_copy_without_live_roster(&folder_guests, item, &groups)
+    }) {
         tracing::warn!(err = %err, "folder guest gram copies prune failed");
+    }
+    if let Err(err) = mirror::forget_witnessed_in(dir, mirror::MirrorPartition::Folder, |item| {
+        gram::should_witness_relayed_for_folders(&folder_guests, item, Some(&groups))
+    }) {
+        tracing::warn!(err = %err, "folder guest gram witness prune failed");
     }
 }
 
@@ -2534,6 +2537,7 @@ mod tests {
                 ("f-rev".into(), "inc-rev".into()),
                 ("f-ops".into(), "inc-ops".into()),
             ]),
+            folder_member_occupants: None,
         };
 
         // Create two folder invites on the same host and verify sealed payload shape.
@@ -2653,6 +2657,7 @@ mod tests {
                 stars: vec![],
             },
             folder_incarnations: BTreeMap::from([("f-rev".into(), "inc-rev".into())]),
+            folder_member_occupants: None,
         };
         let Admission::Admitted {
             reply: r1_renamed, ..
@@ -2787,6 +2792,7 @@ mod tests {
                 stars: vec![],
             },
             folder_incarnations: BTreeMap::from([("f-team".into(), "inc-team".into())]),
+            folder_member_occupants: None,
         };
         let inv = store::create_invite_with_incarnation(
             &dir.0,
@@ -2977,6 +2983,8 @@ mod tests {
             recipient_terminal_id: None,
             recipient_occupant: None,
             local_received_unix_ms: None,
+            recipient_bound_on_coordinator: false,
+            bound_to: None,
         };
         mirror::add_in(&dir.0, mirror::MirrorPartition::Folder, item.clone(), None).unwrap();
         mirror::witness_in(&dir.0, mirror::MirrorPartition::Folder, item).unwrap();
@@ -3018,10 +3026,12 @@ mod tests {
                 stars: vec![],
             },
             folder_incarnations: std::collections::BTreeMap::from([("f1".into(), "inc-1".into())]),
+            folder_member_occupants: None,
         };
         let groups_v2 = AgentGroupsSnapshot {
             groups: groups_v1.groups.clone(),
             folder_incarnations: std::collections::BTreeMap::from([("f1".into(), "inc-2".into())]),
+            folder_member_occupants: None,
         };
 
         let stale_invite = store::create_invite_with_incarnation(
@@ -3162,6 +3172,8 @@ mod tests {
             recipient_terminal_id: None,
             recipient_occupant: None,
             local_received_unix_ms: Some(store::now_ms()),
+            recipient_bound_on_coordinator: false,
+            bound_to: None,
         };
 
         mirror::witness_in(&dir.0, mirror::MirrorPartition::Folder, item.clone()).unwrap();
@@ -3364,6 +3376,8 @@ mod tests {
             recipient_terminal_id: None,
             recipient_occupant: None,
             local_received_unix_ms: Some(store::now_ms()),
+            recipient_bound_on_coordinator: false,
+            bound_to: None,
         };
         mirror::add_in(&dir.0, mirror::MirrorPartition::Legacy, item.clone(), None).unwrap();
         mirror::add_in(&dir.0, mirror::MirrorPartition::Folder, item, None).unwrap();
@@ -3382,6 +3396,92 @@ mod tests {
                 .len(),
             1,
             "Folder partition must fail safe when agent-groups index is corrupt"
+        );
+        let _ = std::fs::remove_dir_all(&groups_root);
+    }
+
+    /// [16] P2: A missing `agent-groups/index.json` (`NotFound` during
+    /// restoration) must be treated as unavailable for destructive Folder
+    /// mirror cleanup so folder copies and witnesses are NOT erased, whereas an
+    /// explicit empty `index.json` written on folder deletion DOES prune them.
+    #[test]
+    fn prune_mirror_skips_folder_cleanup_when_index_json_is_missing() {
+        let dir = store::tests::TempDir::new("prune-folder-missing-index");
+        let groups_root = AgentGroupsStore::ephemeral_root();
+        let _ = std::fs::remove_dir_all(&groups_root);
+        let groups_store = AgentGroupsStore::open(groups_root.clone());
+
+        let item = crate::persist::gram::GramItem {
+            id: "relay-missing-idx-1".into(),
+            direction: crate::persist::gram::GramDirection::AgentToOwner,
+            from: "llm-opt".into(),
+            to: None,
+            text: "keep me during restore".into(),
+            grabbed_by: None,
+            grabbed_unix_ms: None,
+            created_unix_ms: store::now_ms(),
+            read_by_owner: false,
+            file: None,
+            expired_file: None,
+            origin_id: String::new(),
+            sender: Some(crate::persist::gram::GramSender {
+                terminal_id: "t1".into(),
+                agent: Some("claude".into()),
+                session: None,
+                agent_incarnation: Some("boot:1".into()),
+            }),
+            relayed_from: None,
+            relayed_pane_id: None,
+            relayed_sender: None,
+            recipient_identity: None,
+            reply_to: None,
+            reply_preview: None,
+            notification: None,
+            sender_default_session: Some(true),
+            sender_agent_name: Some("llm-opt".into()),
+            posted_by_guest_id: None,
+            recipient_terminal_id: None,
+            recipient_occupant: None,
+            local_received_unix_ms: Some(store::now_ms()),
+            recipient_bound_on_coordinator: false,
+            bound_to: None,
+        };
+        mirror::add_in(&dir.0, mirror::MirrorPartition::Folder, item.clone(), None).unwrap();
+        mirror::witness_in(&dir.0, mirror::MirrorPartition::Folder, item).unwrap();
+
+        // 1. `index.json` is absent -> Folder copies and witnesses MUST survive!
+        prune_mirror_for_session(&dir.0, None, &groups_store);
+        assert_eq!(
+            mirror::load_in(&dir.0, mirror::MirrorPartition::Folder)
+                .unwrap()
+                .len(),
+            1,
+            "missing index.json must NOT erase Folder mirror copies"
+        );
+        assert_eq!(
+            mirror::witnessed_with_gen_in(&dir.0, mirror::MirrorPartition::Folder)
+                .unwrap()
+                .len(),
+            1,
+            "missing index.json must NOT erase Folder witnesses"
+        );
+
+        // 2. Real folder deletion writes an explicit empty `index.json` -> NOW prune!
+        groups_store
+            .set(0, Vec::new(), Vec::new(), |_| true)
+            .unwrap();
+        prune_mirror_for_session(&dir.0, None, &groups_store);
+        assert!(
+            mirror::load_in(&dir.0, mirror::MirrorPartition::Folder)
+                .unwrap()
+                .is_empty(),
+            "explicit empty index.json must prune Folder mirror copies"
+        );
+        assert!(
+            mirror::witnessed_with_gen_in(&dir.0, mirror::MirrorPartition::Folder)
+                .unwrap()
+                .is_empty(),
+            "explicit empty index.json must prune Folder witnesses"
         );
         let _ = std::fs::remove_dir_all(&groups_root);
     }

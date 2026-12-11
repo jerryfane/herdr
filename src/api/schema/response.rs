@@ -682,6 +682,11 @@ pub enum ResponseResult {
         /// written to, so a send that lands where the owner never reads becomes
         /// visible instead of silent. See issue #98.
         store_id: String,
+        /// True when the coordinator answered an idempotent `gram.relay` send
+        /// retry with an already-stored message rather than creating a new one.
+        /// Omitted when `false` for wire compatibility.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        replayed: bool,
     },
     GramList {
         messages: Vec<GramMessageInfo>,

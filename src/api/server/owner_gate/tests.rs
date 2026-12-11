@@ -1314,6 +1314,8 @@ fn owner_browser_gram_post_blocks_relayed_reply_and_disables_gitmoot_for_local_r
         recipient_terminal_id: None,
         recipient_occupant: None,
         local_received_unix_ms: None,
+        recipient_bound_on_coordinator: false,
+        bound_to: None,
     })
     .unwrap();
     let count_before_remote = crate::persist::gram::load().len();

@@ -175,12 +175,16 @@ fn serve_one(
             Method::GramUploadDiscard(params) => Some(GramRelayCall::UploadDiscard(params)),
             Method::GramGetFileChunk(params) => Some(GramRelayCall::GetFileChunk(params)),
             Method::GramDelete(params) => Some(GramRelayCall::Delete(params)),
-            // The relay envelope carries only a guest's post; the alias is
-            // this gateway's, never the request's.
+            // The relay envelope carries only a guest's post (legacy unbound or
+            // occupant-bound); the alias is this gateway's, never the request's.
             Method::GramRelay(GramRelayParams {
                 call: GramRelayCall::Post(params),
                 ..
             }) => Some(GramRelayCall::Post(params)),
+            Method::GramRelay(GramRelayParams {
+                call: GramRelayCall::BoundPost(params),
+                ..
+            }) => Some(GramRelayCall::BoundPost(params)),
             _ => None,
         };
         match call {

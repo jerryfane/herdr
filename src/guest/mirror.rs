@@ -17,13 +17,14 @@
 //! turning sharing on (again) can bring the guest's history back from the
 //! coordinator.
 
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::persist::gram::GramItem;
+use crate::persist::gram::{GramDirection, GramItem, GramSender};
 
 use super::store;
 
@@ -31,6 +32,10 @@ const MIRROR_FILE: &str = "gram-mirror.json";
 const FILES_DIR: &str = "gram-mirror";
 /// Records (no bytes) of the Grams relayed for legacy single-agent guests.
 const WITNESS_FILE: &str = "gram-witnessed.json";
+/// Dedicated authorization sidecar for Legacy mirror & witness logs, untouched
+/// by rolled-back base binaries that strip new fields when rewriting
+/// `gram-mirror.json` or `gram-witnessed.json`.
+const LEGACY_MIRROR_AUTH_FILE: &str = "legacy-gram-mirror-auth.json";
 /// Dedicated folder-guest mirror & witness files, kept completely separate from
 /// the legacy files so rolling back to an earlier binary that does not read
 /// `folder_guests.json` cannot prune folder-only relayed history.
@@ -95,6 +100,179 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct LegacyMirrorAuthMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender: Option<GramSender>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender_default_session: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender_agent_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    posted_by_guest_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recipient_terminal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recipient_occupant: Option<GramSender>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    recipient_bound_on_coordinator: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_received_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    modern_owner_post: bool,
+}
+
+impl LegacyMirrorAuthMeta {
+    fn from_item(item: &GramItem, modern_owner_post: bool) -> Option<Self> {
+        let meta = Self {
+            sender: item.sender.clone(),
+            sender_default_session: item.sender_default_session,
+            sender_agent_name: item.sender_agent_name.clone(),
+            posted_by_guest_id: item.posted_by_guest_id.clone(),
+            recipient_terminal_id: item.recipient_terminal_id.clone(),
+            recipient_occupant: item.recipient_occupant.clone(),
+            recipient_bound_on_coordinator: item.recipient_bound_on_coordinator,
+            local_received_unix_ms: item.local_received_unix_ms,
+            modern_owner_post,
+        };
+        if meta.sender.is_none()
+            && meta.sender_default_session.is_none()
+            && meta.sender_agent_name.is_none()
+            && meta.posted_by_guest_id.is_none()
+            && meta.recipient_terminal_id.is_none()
+            && meta.recipient_occupant.is_none()
+            && !meta.recipient_bound_on_coordinator
+            && meta.local_received_unix_ms.is_none()
+            && !meta.modern_owner_post
+        {
+            None
+        } else {
+            Some(meta)
+        }
+    }
+
+    fn hydrate_missing(&self, item: &mut GramItem) {
+        if let Some(saved_sender) = &self.sender {
+            match item.sender.as_mut() {
+                None => item.sender = Some(saved_sender.clone()),
+                Some(existing) => {
+                    if existing.terminal_id.trim().is_empty()
+                        && !saved_sender.terminal_id.trim().is_empty()
+                    {
+                        existing.terminal_id = saved_sender.terminal_id.clone();
+                    }
+                    if existing.agent.is_none() {
+                        existing.agent = saved_sender.agent.clone();
+                    }
+                    if existing.session.is_none() {
+                        existing.session = saved_sender.session.clone();
+                    }
+                    if existing
+                        .agent_incarnation
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+                    {
+                        existing.agent_incarnation = saved_sender.agent_incarnation.clone();
+                    }
+                }
+            }
+        }
+        if item.sender_default_session.is_none() {
+            item.sender_default_session = self.sender_default_session;
+        }
+        if item.sender_agent_name.is_none() {
+            item.sender_agent_name = self.sender_agent_name.clone();
+        }
+        if item.posted_by_guest_id.is_none() {
+            item.posted_by_guest_id = self.posted_by_guest_id.clone();
+        }
+        if item.recipient_terminal_id.is_none() {
+            item.recipient_terminal_id = self.recipient_terminal_id.clone();
+        }
+        if item.recipient_occupant.is_none() {
+            item.recipient_occupant = self.recipient_occupant.clone();
+        }
+        if !item.recipient_bound_on_coordinator && self.recipient_bound_on_coordinator {
+            item.recipient_bound_on_coordinator = true;
+        }
+        if item.local_received_unix_ms.is_none() {
+            item.local_received_unix_ms = self.local_received_unix_ms;
+        }
+    }
+}
+
+fn is_trackable_modern_owner_post(item: &GramItem) -> bool {
+    item.direction == GramDirection::OwnerToAgent
+        && (item.posted_by_guest_id.is_some() || item.has_bound_recipient() || item.from != "owner")
+}
+
+fn load_legacy_mirror_auth_lenient_unlocked(dir: &Path) -> HashMap<String, LegacyMirrorAuthMeta> {
+    if !dir.join(LEGACY_MIRROR_AUTH_FILE).exists() {
+        return HashMap::new();
+    }
+    store::load_side_unlocked(dir, LEGACY_MIRROR_AUTH_FILE).unwrap_or_else(|err| {
+        tracing::warn!(err = %err, "legacy gram mirror auth sidecar unreadable; ignoring on read");
+        HashMap::new()
+    })
+}
+
+fn record_legacy_mirror_auth_unlocked(dir: &Path, item: &GramItem, modern_owner_post: bool) {
+    let mut auth_map = match store::load_side_unlocked::<HashMap<String, LegacyMirrorAuthMeta>>(
+        dir,
+        LEGACY_MIRROR_AUTH_FILE,
+    ) {
+        Ok(map) => map,
+        Err(err) => {
+            tracing::warn!(err = %err, "legacy gram mirror auth sidecar unreadable; refusing to clobber");
+            return;
+        }
+    };
+    let was_tracked = auth_map
+        .get(&item.id)
+        .is_some_and(|meta| meta.modern_owner_post);
+    if let Some(meta) = LegacyMirrorAuthMeta::from_item(item, was_tracked || modern_owner_post) {
+        if auth_map.get(&item.id) != Some(&meta) {
+            auth_map.insert(item.id.clone(), meta);
+            if let Err(err) = store::save_side_unlocked(dir, LEGACY_MIRROR_AUTH_FILE, &auth_map) {
+                tracing::warn!(err = %err, "failed to save legacy gram mirror auth sidecar");
+            }
+        }
+    }
+}
+
+fn prune_legacy_mirror_auth_unlocked(dir: &Path) {
+    if !dir.join(LEGACY_MIRROR_AUTH_FILE).exists() {
+        return;
+    }
+    let Ok(mut auth_map) = store::load_side_unlocked::<HashMap<String, LegacyMirrorAuthMeta>>(
+        dir,
+        LEGACY_MIRROR_AUTH_FILE,
+    ) else {
+        return;
+    };
+    let Ok(copies) = store::load_side_unlocked::<Vec<Copy>>(dir, MIRROR_FILE) else {
+        return;
+    };
+    let Ok(witnesses) = store::load_side_unlocked::<Vec<Witness>>(dir, WITNESS_FILE) else {
+        return;
+    };
+    let live_ids: HashSet<&str> = copies
+        .iter()
+        .map(|c| c.item.id.as_str())
+        .chain(witnesses.iter().map(|w| w.item.id.as_str()))
+        .collect();
+    let before = auth_map.len();
+    auth_map.retain(|id, _| live_ids.contains(id.as_str()));
+    if auth_map.len() != before {
+        let _ = store::save_side_unlocked(dir, LEGACY_MIRROR_AUTH_FILE, &auth_map);
+    }
+}
+
 fn next_record_generation(existing_max: u64) -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static LAST_GEN: AtomicU64 = AtomicU64::new(0);
@@ -143,58 +321,74 @@ struct RelaySendCutoff {
     first_sent_ms: u64,
 }
 
-/// Durably record `now_ms` as the first source-host send timestamp for
-/// `request_id`, or return the earlier timestamp already recorded for it so an
+/// Durably record `now_ms` as the first source-host send timestamp for the
+/// exact untrimmed `request_id` (matching `app/api/gram.rs`'s idempotency hash
+/// key), or return the earlier timestamp already recorded for it so an
 /// idempotent retry after a lost acknowledgement never advances the acceptance
-/// cutoff.
+/// cutoff. Returns `(cutoff_ms, existed)` where `existed` is `true` on an
+/// existing cache hit.
 pub(crate) fn record_or_get_relay_send_cutoff(
     dir: &Path,
     request_id: &str,
     now_ms: u64,
-) -> io::Result<u64> {
-    let trimmed = request_id.trim();
-    if trimmed.is_empty() {
-        return Ok(now_ms);
-    }
+) -> io::Result<(u64, bool)> {
     store::update_side(
         dir,
         RELAY_SEND_CUTOFFS_FILE,
         |entries: &mut Vec<RelaySendCutoff>| {
-            if let Some(existing) = entries.iter().find(|entry| entry.request_id == trimmed) {
-                return (existing.first_sent_ms, false);
+            if let Some(existing) = entries.iter().find(|entry| entry.request_id == request_id) {
+                return ((existing.first_sent_ms, true), false);
             }
             entries.push(RelaySendCutoff {
-                request_id: trimmed.to_string(),
+                request_id: request_id.to_string(),
                 first_sent_ms: now_ms,
             });
             while entries.len() > MAX_RELAY_SEND_CUTOFFS {
                 entries.remove(0);
             }
-            (now_ms, true)
+            ((now_ms, false), true)
         },
     )
 }
 
-/// Earliest `local_received_unix_ms` already recorded in any mirror or witness
-/// partition for `message_id`, if any.
+/// Remove a failed attempt's cutoff entry when the coordinator returned a
+/// deterministic error (not a transport timeout where delivery is unknown), so
+/// failed attempts cannot evict real sends from the bounded cutoff cache.
+pub(crate) fn forget_relay_send_cutoff(dir: &Path, request_id: &str) {
+    if !dir.join(RELAY_SEND_CUTOFFS_FILE).exists() {
+        return;
+    }
+    let _ = store::update_side(
+        dir,
+        RELAY_SEND_CUTOFFS_FILE,
+        |entries: &mut Vec<RelaySendCutoff>| {
+            let before = entries.len();
+            entries.retain(|entry| entry.request_id != request_id);
+            ((), entries.len() != before)
+        },
+    );
+}
+
+/// Earliest effective guest cutoff (`local_received_unix_ms.unwrap_or(created_unix_ms)`)
+/// already recorded in any mirror or witness partition for `message_id`, if any.
+/// Always includes pre-upgrade copies and witnesses lacking `local_received_unix_ms`
+/// so a relay retry never overwrites an existing effective cutoff with a later clock.
 pub(crate) fn earliest_local_cutoff_for_message(dir: &Path, message_id: &str) -> Option<u64> {
     let mut earliest: Option<u64> = None;
     for partition in [MirrorPartition::Legacy, MirrorPartition::Folder] {
         if let Ok(copies) = load_copies_in(dir, partition) {
             for copy in copies {
                 if copy.item.id == message_id {
-                    if let Some(ts) = copy.item.local_received_unix_ms {
-                        earliest = Some(earliest.map_or(ts, |prev| prev.min(ts)));
-                    }
+                    let ts = copy.item.guest_cutoff_unix_ms();
+                    earliest = Some(earliest.map_or(ts, |prev| prev.min(ts)));
                 }
             }
         }
         if let Ok(witnesses) = load_witnesses_in(dir, partition) {
             for witness in witnesses {
                 if witness.item.id == message_id {
-                    if let Some(ts) = witness.item.local_received_unix_ms {
-                        earliest = Some(earliest.map_or(ts, |prev| prev.min(ts)));
-                    }
+                    let ts = witness.item.guest_cutoff_unix_ms();
+                    earliest = Some(earliest.map_or(ts, |prev| prev.min(ts)));
                 }
             }
         }
@@ -236,7 +430,20 @@ fn load_copies_in(dir: &Path, partition: MirrorPartition) -> io::Result<Vec<Copy
     if !dir.join(file).exists() {
         return Ok(Vec::new());
     }
-    store::load_side(dir, file)
+    store::with_lock(dir, || {
+        let mut copies: Vec<Copy> = store::load_side_unlocked(dir, file)?;
+        if partition == MirrorPartition::Legacy && !copies.is_empty() {
+            let auth_map = load_legacy_mirror_auth_lenient_unlocked(dir);
+            if !auth_map.is_empty() {
+                for copy in &mut copies {
+                    if let Some(meta) = auth_map.get(&copy.item.id) {
+                        meta.hydrate_missing(&mut copy.item);
+                    }
+                }
+            }
+        }
+        Ok(copies)
+    })
 }
 
 fn load_witnesses_in(dir: &Path, partition: MirrorPartition) -> io::Result<Vec<Witness>> {
@@ -244,7 +451,20 @@ fn load_witnesses_in(dir: &Path, partition: MirrorPartition) -> io::Result<Vec<W
     if !dir.join(file).exists() {
         return Ok(Vec::new());
     }
-    store::load_side(dir, file)
+    store::with_lock(dir, || {
+        let mut witnesses: Vec<Witness> = store::load_side_unlocked(dir, file)?;
+        if partition == MirrorPartition::Legacy && !witnesses.is_empty() {
+            let auth_map = load_legacy_mirror_auth_lenient_unlocked(dir);
+            if !auth_map.is_empty() {
+                for witness in &mut witnesses {
+                    if let Some(meta) = auth_map.get(&witness.item.id) {
+                        meta.hydrate_missing(&mut witness.item);
+                    }
+                }
+            }
+        }
+        Ok(witnesses)
+    })
 }
 
 #[cfg(test)]
@@ -353,6 +573,38 @@ pub(crate) fn add_in(
     item: GramItem,
     bytes: Option<&[u8]>,
 ) -> io::Result<()> {
+    add_with_guard_in(dir, partition, item, bytes, None).map(|_| ())
+}
+
+/// Conditionally backfill `item` into `partition` ONLY if both the current copy
+/// generation and witness generation for `item.id` in `partition` still match
+/// the pre-query `(expected_copy_gen, expected_witness_gen)` values. Returns
+/// `Ok(true)` if written, or `Ok(false)` if a concurrent replacement or deletion
+/// invalidated the stale backfill.
+pub(crate) fn add_if_generation_matches_in(
+    dir: &Path,
+    partition: MirrorPartition,
+    item: GramItem,
+    bytes: Option<&[u8]>,
+    expected_copy_gen: Option<u64>,
+    expected_witness_gen: Option<u64>,
+) -> io::Result<bool> {
+    add_with_guard_in(
+        dir,
+        partition,
+        item,
+        bytes,
+        Some((expected_copy_gen, expected_witness_gen)),
+    )
+}
+
+fn add_with_guard_in(
+    dir: &Path,
+    partition: MirrorPartition,
+    item: GramItem,
+    bytes: Option<&[u8]>,
+    expected_gens: Option<(Option<u64>, Option<u64>)>,
+) -> io::Result<bool> {
     match (&item.file, bytes) {
         (None, None) => {}
         (Some(file), Some(bytes)) => {
@@ -375,13 +627,28 @@ pub(crate) fn add_in(
     let blob = bytes.map(|_| new_blob_name(&item.id));
     let written = blob.clone();
     let blobs_dir = partition.files_dir(dir);
-    let updated = store::update_side(dir, partition.mirror_file(), |copies: &mut Vec<Copy>| {
-        if let (Some(blob), Some(bytes)) = (&blob, bytes) {
-            let installed = store::ensure_dir(&blobs_dir)
-                .and_then(|()| store::write_private(&blobs_dir.join(blob), bytes));
-            if let Err(err) = installed {
-                return (Err(err), false);
+    let updated: io::Result<Option<Vec<Copy>>> = store::with_lock(dir, || {
+        let mut copies: Vec<Copy> = store::load_side_unlocked(dir, partition.mirror_file())?;
+        if let Some((expected_copy_gen, expected_witness_gen)) = expected_gens {
+            let current_copy_gen = copies
+                .iter()
+                .find(|c| c.item.id == item.id)
+                .map(|c| c.generation);
+            if current_copy_gen != expected_copy_gen {
+                return Ok(None);
             }
+            let witnesses: Vec<Witness> = store::load_side_unlocked(dir, partition.witness_file())?;
+            let current_witness_gen = witnesses
+                .iter()
+                .find(|w| w.item.id == item.id)
+                .map(|w| w.generation);
+            if current_witness_gen != expected_witness_gen {
+                return Ok(None);
+            }
+        }
+        if let (Some(blob), Some(bytes)) = (&blob, bytes) {
+            store::ensure_dir(&blobs_dir)?;
+            store::write_private(&blobs_dir.join(blob), bytes)?;
         }
         #[cfg(test)]
         {
@@ -404,6 +671,7 @@ pub(crate) fn add_in(
             !replaced
         });
         let generation = next_record_generation(existing_max);
+        let item_for_auth = (partition == MirrorPartition::Legacy).then(|| item.clone());
         copies.push(Copy {
             item,
             blob,
@@ -417,18 +685,24 @@ pub(crate) fn add_in(
                 .map(|file| file.size)
                 .sum()
         };
-        while copies.len() > MAX_ITEMS || file_bytes(copies) > MAX_FILE_BYTES {
+        while copies.len() > MAX_ITEMS || file_bytes(&copies) > MAX_FILE_BYTES {
             dropped.push(copies.remove(0));
         }
-        (Ok(dropped), true)
+        store::save_side_unlocked(dir, partition.mirror_file(), &copies)?;
+        if let Some(auth_item) = item_for_auth {
+            let modern = is_trackable_modern_owner_post(&auth_item);
+            record_legacy_mirror_auth_unlocked(dir, &auth_item, modern);
+        }
+        Ok(Some(dropped))
     });
-    match updated.and_then(|dropped| dropped) {
-        Ok(dropped) => {
+    match updated {
+        Ok(Some(dropped)) => {
             for copy in dropped {
                 remove_blob_in(dir, partition, &copy);
             }
-            Ok(())
+            Ok(true)
         }
+        Ok(None) => Ok(false),
         Err(err) => {
             // Only the file this call wrote goes; no record names it.
             if let Some(written) = written {
@@ -445,16 +719,23 @@ pub(crate) fn witness_in(dir: &Path, partition: MirrorPartition, item: GramItem)
         read_by_owner: false,
         ..item
     };
-    store::update_side(dir, partition.witness_file(), |items: &mut Vec<Witness>| {
+    store::with_lock(dir, || {
+        let mut items: Vec<Witness> = store::load_side_unlocked(dir, partition.witness_file())?;
         let existing_max = items.iter().map(|w| w.generation).max().unwrap_or(0);
         items.retain(|existing| existing.item.id != item.id);
         let generation = next_record_generation(existing_max);
+        let item_for_auth = (partition == MirrorPartition::Legacy).then(|| item.clone());
         items.push(Witness { item, generation });
         items.sort_by(|a, b| cmp_items(&a.item, &b.item));
         while items.len() > MAX_ITEMS {
             items.remove(0);
         }
-        ((), true)
+        store::save_side_unlocked(dir, partition.witness_file(), &items)?;
+        if let Some(auth_item) = item_for_auth {
+            let modern = is_trackable_modern_owner_post(&auth_item);
+            record_legacy_mirror_auth_unlocked(dir, &auth_item, modern);
+        }
+        Ok(())
     })
 }
 
@@ -487,10 +768,22 @@ pub(crate) fn witnessed(dir: &Path) -> io::Result<Vec<GramItem>> {
     Ok(items)
 }
 
-/// Forget every witnessed Gram `keep` rejects across both partitions.
+/// Combine two independent partition results without short-circuiting so a
+/// failure in one partition never prevents cleanup in the other.
+fn combine_io_results(first: io::Result<()>, second: io::Result<()>) -> io::Result<()> {
+    match (first, second) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(err), Ok(())) | (Ok(()), Err(err)) => Err(err),
+        (Err(a), Err(b)) => Err(io::Error::other(format!("{a}; {b}"))),
+    }
+}
+
+/// Forget every witnessed Gram `keep` rejects across both partitions
+/// independently (never short-circuiting Folder cleanup if Legacy fails).
 pub(crate) fn forget_witnessed(dir: &Path, keep: impl Fn(&GramItem) -> bool) -> io::Result<()> {
-    forget_witnessed_in(dir, MirrorPartition::Legacy, &keep)?;
-    forget_witnessed_in(dir, MirrorPartition::Folder, &keep)
+    let legacy = forget_witnessed_in(dir, MirrorPartition::Legacy, &keep);
+    let folder = forget_witnessed_in(dir, MirrorPartition::Folder, &keep);
+    combine_io_results(legacy, folder)
 }
 
 /// Forget every witnessed Gram `keep` rejects in a single partition.
@@ -513,57 +806,133 @@ pub(crate) fn forget_witnessed_with_gen_in(
     if !dir.join(file).exists() {
         return Ok(());
     }
-    store::update_side(dir, file, |items: &mut Vec<Witness>| {
+    store::with_lock(dir, || {
+        let mut items: Vec<Witness> = store::load_side_unlocked(dir, file)?;
+        if partition == MirrorPartition::Legacy && !items.is_empty() {
+            let auth_map = load_legacy_mirror_auth_lenient_unlocked(dir);
+            if !auth_map.is_empty() {
+                for witness in &mut items {
+                    if let Some(meta) = auth_map.get(&witness.item.id) {
+                        meta.hydrate_missing(&mut witness.item);
+                    }
+                }
+            }
+        }
         let before = items.len();
         items.retain(|witness| keep(&witness.item, witness.generation));
-        ((), items.len() != before)
+        if items.len() != before {
+            store::save_side_unlocked(dir, file, &items)?;
+            if partition == MirrorPartition::Legacy {
+                prune_legacy_mirror_auth_unlocked(dir);
+            }
+        }
+        Ok(())
     })
 }
 
-/// One-time migration helper: backfill `posted_by_guest_id` on pre-upgrade
-/// `owner_to_agent` items in `MirrorPartition::Legacy` (`gram-mirror.json` and
-/// `gram-witnessed.json`) under the store lock. Never touches the Folder
-/// partition.
+fn is_untracked_legacy_mirror_candidate(
+    item: &GramItem,
+    auth_map: &HashMap<String, LegacyMirrorAuthMeta>,
+) -> bool {
+    if item.direction != GramDirection::OwnerToAgent || item.posted_by_guest_id.is_some() {
+        return false;
+    }
+    if item.has_bound_recipient()
+        || item.local_received_unix_ms.is_some()
+        || item.recipient_bound_on_coordinator
+    {
+        return false;
+    }
+    if item.from == "owner" {
+        return false;
+    }
+    !auth_map
+        .get(&item.id)
+        .is_some_and(|meta| meta.modern_owner_post || meta.posted_by_guest_id.is_some())
+}
+
+/// Idempotent migration helper: backfill `posted_by_guest_id` on pre-upgrade or
+/// post-rollback legacy single-agent `owner_to_agent` items in
+/// `MirrorPartition::Legacy` (`gram-mirror.json` and `gram-witnessed.json`)
+/// under the store lock, persisting authorship in `legacy-gram-mirror-auth.json`
+/// and skipping any item already tracked as modern-authored or previously
+/// evaluated. Never touches the Folder partition.
 pub(crate) fn migrate_legacy_guest_posts(
     dir: &Path,
     resolve_guest_id: impl Fn(&GramItem) -> Option<String>,
 ) -> io::Result<usize> {
-    let mut migrated = 0usize;
     let mirror_file = MirrorPartition::Legacy.mirror_file();
-    if dir.join(mirror_file).exists() {
-        migrated += store::update_side(dir, mirror_file, |copies: &mut Vec<Copy>| {
-            let mut count = 0usize;
-            for copy in copies.iter_mut() {
-                if copy.item.direction == crate::persist::gram::GramDirection::OwnerToAgent
-                    && copy.item.posted_by_guest_id.is_none()
-                {
+    let witness_file = MirrorPartition::Legacy.witness_file();
+    if !dir.join(mirror_file).exists() && !dir.join(witness_file).exists() {
+        return Ok(0);
+    }
+    store::with_lock(dir, || {
+        let mut auth_map: HashMap<String, LegacyMirrorAuthMeta> =
+            if dir.join(LEGACY_MIRROR_AUTH_FILE).exists() {
+                store::load_side_unlocked(dir, LEGACY_MIRROR_AUTH_FILE)?
+            } else {
+                HashMap::new()
+            };
+        let mut auth_changed = false;
+        let mut migrated = 0usize;
+
+        if dir.join(mirror_file).exists() {
+            let mut copies: Vec<Copy> = store::load_side_unlocked(dir, mirror_file)?;
+            let mut copies_changed = false;
+            for copy in &mut copies {
+                if let Some(meta) = auth_map.get(&copy.item.id) {
+                    meta.hydrate_missing(&mut copy.item);
+                }
+                if is_untracked_legacy_mirror_candidate(&copy.item, &auth_map) {
                     if let Some(guest_id) = resolve_guest_id(&copy.item) {
                         copy.item.posted_by_guest_id = Some(guest_id);
-                        count += 1;
+                        copies_changed = true;
+                        migrated += 1;
+                    }
+                    if let Some(meta) = LegacyMirrorAuthMeta::from_item(&copy.item, true) {
+                        if auth_map.get(&copy.item.id) != Some(&meta) {
+                            auth_map.insert(copy.item.id.clone(), meta);
+                            auth_changed = true;
+                        }
                     }
                 }
             }
-            (count, count > 0)
-        })?;
-    }
-    let witness_file = MirrorPartition::Legacy.witness_file();
-    if dir.join(witness_file).exists() {
-        migrated += store::update_side(dir, witness_file, |witnesses: &mut Vec<Witness>| {
-            let mut count = 0usize;
-            for witness in witnesses.iter_mut() {
-                if witness.item.direction == crate::persist::gram::GramDirection::OwnerToAgent
-                    && witness.item.posted_by_guest_id.is_none()
-                {
+            if copies_changed {
+                store::save_side_unlocked(dir, mirror_file, &copies)?;
+            }
+        }
+
+        if dir.join(witness_file).exists() {
+            let mut witnesses: Vec<Witness> = store::load_side_unlocked(dir, witness_file)?;
+            let mut witnesses_changed = false;
+            for witness in &mut witnesses {
+                if let Some(meta) = auth_map.get(&witness.item.id) {
+                    meta.hydrate_missing(&mut witness.item);
+                }
+                if is_untracked_legacy_mirror_candidate(&witness.item, &auth_map) {
                     if let Some(guest_id) = resolve_guest_id(&witness.item) {
                         witness.item.posted_by_guest_id = Some(guest_id);
-                        count += 1;
+                        witnesses_changed = true;
+                        migrated += 1;
+                    }
+                    if let Some(meta) = LegacyMirrorAuthMeta::from_item(&witness.item, true) {
+                        if auth_map.get(&witness.item.id) != Some(&meta) {
+                            auth_map.insert(witness.item.id.clone(), meta);
+                            auth_changed = true;
+                        }
                     }
                 }
             }
-            (count, count > 0)
-        })?;
-    }
-    Ok(migrated)
+            if witnesses_changed {
+                store::save_side_unlocked(dir, witness_file, &witnesses)?;
+            }
+        }
+
+        if auth_changed {
+            store::save_side_unlocked(dir, LEGACY_MIRROR_AUTH_FILE, &auth_map)?;
+        }
+        Ok(migrated)
+    })
 }
 
 /// The copy with this id in a single partition.
@@ -626,10 +995,12 @@ pub(crate) fn remove(dir: &Path, message_id: &str) -> io::Result<()> {
     prune(dir, |item| item.id != message_id)
 }
 
-/// Drop every copy `keep` rejects across both partitions.
+/// Drop every copy `keep` rejects across both partitions independently (never
+/// short-circuiting Folder cleanup if Legacy fails).
 pub(crate) fn prune(dir: &Path, keep: impl Fn(&GramItem) -> bool) -> io::Result<()> {
-    prune_in(dir, MirrorPartition::Legacy, &keep)?;
-    prune_in(dir, MirrorPartition::Folder, &keep)
+    let legacy = prune_in(dir, MirrorPartition::Legacy, &keep);
+    let folder = prune_in(dir, MirrorPartition::Folder, &keep);
+    combine_io_results(legacy, folder)
 }
 
 /// Drop every copy `keep` rejects in `partition`, with its file, and reap files
@@ -655,7 +1026,18 @@ pub(crate) fn prune_with_gen_in(
     if !dir.join(mirror_file).exists() && !blobs_dir.exists() {
         return Ok(());
     }
-    let dropped = store::update_side(dir, mirror_file, |copies: &mut Vec<Copy>| {
+    let dropped = store::with_lock(dir, || {
+        let mut copies: Vec<Copy> = store::load_side_unlocked(dir, mirror_file)?;
+        if partition == MirrorPartition::Legacy && !copies.is_empty() {
+            let auth_map = load_legacy_mirror_auth_lenient_unlocked(dir);
+            if !auth_map.is_empty() {
+                for copy in &mut copies {
+                    if let Some(meta) = auth_map.get(&copy.item.id) {
+                        meta.hydrate_missing(&mut copy.item);
+                    }
+                }
+            }
+        }
         // Under the lock no write is between its file and its record, so a
         // file no record names now is left over.
         let named: std::collections::HashSet<&str> = copies
@@ -673,9 +1055,14 @@ pub(crate) fn prune_with_gen_in(
         let (kept, dropped): (Vec<_>, Vec<_>) = copies
             .drain(..)
             .partition(|copy| keep(&copy.item, copy.generation));
-        *copies = kept;
-        let changed = !dropped.is_empty();
-        (dropped, changed)
+        copies = kept;
+        if !dropped.is_empty() {
+            store::save_side_unlocked(dir, mirror_file, &copies)?;
+            if partition == MirrorPartition::Legacy {
+                prune_legacy_mirror_auth_unlocked(dir);
+            }
+        }
+        Ok(dropped)
     })?;
     for copy in dropped {
         remove_blob_in(dir, partition, &copy);
@@ -747,6 +1134,8 @@ mod tests {
             recipient_terminal_id: None,
             recipient_occupant: None,
             local_received_unix_ms: None,
+            recipient_bound_on_coordinator: false,
+            bound_to: None,
         }
     }
 
@@ -875,5 +1264,27 @@ mod tests {
                 .collect();
             assert_eq!(ids, vec!["relay-a", "relay-b", "relay-c"]);
         }
+    }
+
+    /// [10] P2: `record_or_get_relay_send_cutoff` must key on the exact
+    /// untrimmed delivery ID matching `app/api/gram.rs` so `'send'` and
+    /// `' send '` never collide or inherit each other's cutoff.
+    #[test]
+    fn relay_send_cutoff_uses_exact_untrimmed_delivery_id() {
+        let dir = store::tests::TempDir::new("cutoff-exact-id");
+        let (ts1, hit1) = record_or_get_relay_send_cutoff(&dir.0, "send", 1_000).unwrap();
+        assert_eq!((ts1, hit1), (1_000, false));
+        let (ts2, hit2) = record_or_get_relay_send_cutoff(&dir.0, " send ", 5_000).unwrap();
+        assert_eq!(
+            (ts2, hit2),
+            (5_000, false),
+            "padded delivery ID must NOT inherit trimmed ID's cutoff"
+        );
+        let (ts1_retry, hit1_retry) =
+            record_or_get_relay_send_cutoff(&dir.0, "send", 9_000).unwrap();
+        assert_eq!((ts1_retry, hit1_retry), (1_000, true));
+        let (ts2_retry, hit2_retry) =
+            record_or_get_relay_send_cutoff(&dir.0, " send ", 9_000).unwrap();
+        assert_eq!((ts2_retry, hit2_retry), (5_000, true));
     }
 }

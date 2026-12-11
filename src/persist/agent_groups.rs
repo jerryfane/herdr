@@ -18,6 +18,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use crate::api::schema::{AgentGroupFolder, AgentGroups};
 
@@ -36,10 +37,56 @@ const INDEX_FILE: &str = "index.json";
 const INCARNATIONS_FILE: &str = "folder-incarnations.json";
 const LOCK_FILE: &str = ".index.lock";
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+/// Structural fingerprint of one folder (`name` + sorted deduplicated
+/// `members`), persisted in `folder-incarnations.json` alongside the
+/// incarnation token so an untracked legacy rewrite of `index.json` during
+/// rollback preserves an incarnation ONLY when the folder's definition is
+/// structurally identical and invalidates/rotates it when changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct FolderStructuralFingerprint {
+    name: String,
+    members: Vec<String>,
+}
+
+impl FolderStructuralFingerprint {
+    fn from_folder(folder: &AgentGroupFolder) -> Self {
+        let mut members = folder.members.clone();
+        members.sort();
+        members.dedup();
+        Self {
+            name: folder.name.clone(),
+            members,
+        }
+    }
+}
+
+fn fingerprints_for(folders: &[AgentGroupFolder]) -> BTreeMap<String, FolderStructuralFingerprint> {
+    folders
+        .iter()
+        .map(|folder| {
+            (
+                folder.id.clone(),
+                FolderStructuralFingerprint::from_folder(folder),
+            )
+        })
+        .collect()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct FolderIncarnationsFile {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     incarnations: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    fingerprints: BTreeMap<String, FolderStructuralFingerprint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_index_sha256: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -64,14 +111,30 @@ struct IndexFile {
     folder_incarnations: BTreeMap<String, String>,
 }
 
+/// One live non-archived local agent belonging to a folder, carrying both its
+/// current agent name and its runtime occupant identity.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderMemberOccupant {
+    pub agent_name: String,
+    pub occupant: crate::api::schema::OccupantIdentity,
+}
+
 /// Snapshot of `agent_groups` paired with server-maintained per-folder
-/// incarnation tokens (Unix guest access only; never exposed on the wire).
+/// incarnation tokens and optional live member occupants (Unix guest access
+/// only; never exposed on the wire).
 #[cfg(unix)]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentGroupsSnapshot {
     pub groups: AgentGroups,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub folder_incarnations: BTreeMap<String, String>,
+    /// Live non-archived local agent occupants currently belonging to each
+    /// folder (`folder_id -> Vec<FolderMemberOccupant>`), populated by the app
+    /// loop when serving snapshots. `None` only when loaded directly from disk
+    /// without app-loop terminal state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_member_occupants: Option<BTreeMap<String, Vec<FolderMemberOccupant>>>,
 }
 
 #[cfg(unix)]
@@ -134,6 +197,7 @@ impl IndexFile {
         AgentGroupsSnapshot {
             groups: self.document(),
             folder_incarnations: self.folder_incarnations.clone(),
+            folder_member_occupants: None,
         }
     }
 
@@ -285,10 +349,23 @@ impl AgentGroupsStore {
     /// damaged/unavailable store for "all folders deleted".
     #[cfg(unix)]
     pub fn try_get_snapshot(&self) -> io::Result<AgentGroupsSnapshot> {
-        let mut index = read_index_strict(&self.root)?;
+        Ok(self.try_get_existing_snapshot()?.unwrap_or_default())
+    }
+
+    /// Strict snapshot read that distinguishes an absent `index.json`
+    /// (`Ok(None)`) from an existing empty index (`Ok(Some(empty))`) and from
+    /// unreadable/corrupt JSON (`Err`). Used by destructive folder mirror
+    /// cleanup so a temporarily absent `index.json` during restoration never
+    /// erases folder history.
+    #[cfg(unix)]
+    pub fn try_get_existing_snapshot(&self) -> io::Result<Option<AgentGroupsSnapshot>> {
+        let Some((mut index, index_sha256)) = read_index_existing_strict(&self.root)? else {
+            return Ok(None);
+        };
         let sidecar = read_incarnations_sidecar_strict(&self.root)?;
-        index.folder_incarnations = merge_effective_incarnations(&index, &sidecar);
-        Ok(index.snapshot())
+        index.folder_incarnations =
+            merge_effective_incarnations(&index, Some(index_sha256.as_str()), &sidecar);
+        Ok(Some(index.snapshot()))
     }
 
     /// Atomically resolve `query` (exact `folder.id` first; when
@@ -313,7 +390,9 @@ impl AgentGroupsStore {
             .write(true)
             .open(self.root.join(LOCK_FILE))?;
         lock.lock()?;
-        let mut index = read_index_strict(&self.root)?;
+        let Some((mut index, index_sha256)) = read_index_existing_strict(&self.root)? else {
+            return Ok(FolderEnsureOutcome::NotFound);
+        };
         let sidecar = read_incarnations_sidecar_strict(&self.root)?;
         let resolved_id =
             if let Some(exact) = index.folders.iter().find(|folder| folder.id == query) {
@@ -333,13 +412,19 @@ impl AgentGroupsStore {
             } else {
                 return Ok(FolderEnsureOutcome::NotFound);
             };
-        let mut effective = merge_effective_incarnations(&index, &sidecar);
+        let mut effective =
+            merge_effective_incarnations(&index, Some(index_sha256.as_str()), &sidecar);
         let needs_mint = effective.get(&resolved_id).is_none_or(|inc| inc.is_empty());
         if needs_mint {
             effective.insert(resolved_id.clone(), new_folder_incarnation());
         }
-        if needs_mint || sidecar.incarnations != effective {
-            save_incarnations_sidecar(&self.root, &effective)?;
+        let next_sidecar = FolderIncarnationsFile {
+            incarnations: effective.clone(),
+            fingerprints: fingerprints_for(&index.folders),
+            last_index_sha256: Some(index_sha256),
+        };
+        if needs_mint || sidecar != next_sidecar {
+            save_incarnations_sidecar(&self.root, &next_sidecar)?;
         }
         index.folder_incarnations = effective;
         Ok(FolderEnsureOutcome::Found {
@@ -368,16 +453,16 @@ impl AgentGroupsStore {
             .open(self.root.join(LOCK_FILE))
             .map_err(GroupsError::Io)?;
         lock.lock().map_err(GroupsError::Io)?;
-        let mut index = read_index(&self.root);
+        let (mut index, old_index_sha256) = read_index_with_sha256(&self.root);
         if index.revision != revision {
             return Err(GroupsError::Conflict(index.document()));
         }
-        let sidecar = read_incarnations_sidecar(&self.root);
-        // Only folder IDs present in the stored `index.folders` right now may
-        // carry forward their incarnation; any folder deleted during a rollback
-        // is already absent from `index.folders` and therefore gets a fresh
-        // incarnation if recreated.
-        let effective_before = merge_effective_incarnations(&index, &sidecar);
+        // Fail closed when `folder-incarnations.json` exists but is unreadable
+        // so an unrelated groups edit never treats a damaged sidecar as empty
+        // and replaces live incarnation tokens.
+        let sidecar = read_incarnations_sidecar_strict(&self.root).map_err(GroupsError::Io)?;
+        let effective_before =
+            merge_effective_incarnations(&index, old_index_sha256.as_deref(), &sidecar);
         let mut next_incarnations = BTreeMap::new();
         for folder in &folders {
             let inc = effective_before
@@ -390,9 +475,17 @@ impl AgentGroupsStore {
         for (id, inc) in &next_incarnations {
             precommit_incarnations.insert(id.clone(), inc.clone());
         }
-        if !precommit_incarnations.is_empty() && precommit_incarnations != sidecar.incarnations {
-            save_incarnations_sidecar(&self.root, &precommit_incarnations)
-                .map_err(GroupsError::Io)?;
+        let mut precommit_fingerprints = fingerprints_for(&index.folders);
+        for (id, fp) in fingerprints_for(&folders) {
+            precommit_fingerprints.entry(id).or_insert(fp);
+        }
+        let precommit_sidecar = FolderIncarnationsFile {
+            incarnations: precommit_incarnations.clone(),
+            fingerprints: precommit_fingerprints,
+            last_index_sha256: old_index_sha256,
+        };
+        if !precommit_incarnations.is_empty() && precommit_sidecar != sidecar {
+            save_incarnations_sidecar(&self.root, &precommit_sidecar).map_err(GroupsError::Io)?;
         }
         index.revision += 1;
         index.folders = folders;
@@ -412,13 +505,19 @@ impl AgentGroupsStore {
         index
             .cleared_names
             .retain(|terminal_id, _| exists(terminal_id));
-        super::devices::save_owner_only_json(&self.root.join(INDEX_FILE), &index)
-            .map_err(GroupsError::Io)?;
-        if next_incarnations != precommit_incarnations
+        let index_path = self.root.join(INDEX_FILE);
+        super::devices::save_owner_only_json(&index_path, &index).map_err(GroupsError::Io)?;
+        let new_index_sha256 = fs::read(&index_path).ok().map(|bytes| sha256_hex(&bytes));
+        let final_sidecar = FolderIncarnationsFile {
+            incarnations: next_incarnations.clone(),
+            fingerprints: fingerprints_for(&index.folders),
+            last_index_sha256: new_index_sha256,
+        };
+        if final_sidecar != precommit_sidecar
             || (next_incarnations.is_empty() && self.root.join(INCARNATIONS_FILE).exists())
         {
-            if let Err(err) = save_incarnations_sidecar(&self.root, &next_incarnations) {
-                tracing::warn!(err = %err, "failed to prune folder incarnations sidecar after commit");
+            if let Err(err) = save_incarnations_sidecar(&self.root, &final_sidecar) {
+                tracing::warn!(err = %err, "failed to update folder incarnations sidecar after commit");
             }
         }
         Ok(index.document())
@@ -498,33 +597,52 @@ impl AgentGroupsStore {
             .write(true)
             .open(self.root.join(LOCK_FILE))?;
         lock.lock()?;
-        let mut index = read_index(&self.root);
+        let (mut index, old_index_sha256) = read_index_with_sha256(&self.root);
+        let sidecar = read_incarnations_sidecar_strict(&self.root)?;
+        let effective = merge_effective_incarnations(&index, old_index_sha256.as_deref(), &sidecar);
         let changed = change(&mut index);
         let remembered = index.cleared_names.len();
         index
             .cleared_names
             .retain(|terminal_id, _| exists(terminal_id));
         if changed || index.cleared_names.len() != remembered {
-            super::devices::save_owner_only_json(&self.root.join(INDEX_FILE), &index)?;
+            let index_path = self.root.join(INDEX_FILE);
+            super::devices::save_owner_only_json(&index_path, &index)?;
+            if !effective.is_empty() || self.root.join(INCARNATIONS_FILE).exists() {
+                let new_index_sha256 = fs::read(&index_path).ok().map(|bytes| sha256_hex(&bytes));
+                let updated_sidecar = FolderIncarnationsFile {
+                    incarnations: effective,
+                    fingerprints: fingerprints_for(&index.folders),
+                    last_index_sha256: new_index_sha256,
+                };
+                if updated_sidecar != sidecar {
+                    if let Err(err) = save_incarnations_sidecar(&self.root, &updated_sidecar) {
+                        tracing::warn!(err = %err, "failed to sync folder incarnations sidecar after index mutation");
+                    }
+                }
+            }
         }
         Ok(())
     }
 }
 
-/// Strict read of the stored index: `Ok(default)` only when absent, `Err` when
-/// corrupt or unreadable.
+/// Strict read of an existing `index.json`: `Ok(None)` when absent (`NotFound`),
+/// `Ok(Some((index, sha256)))` when valid, and `Err` when corrupt or unreadable.
 #[cfg(unix)]
-fn read_index_strict(root: &Path) -> io::Result<IndexFile> {
+fn read_index_existing_strict(root: &Path) -> io::Result<Option<(IndexFile, String)>> {
     let path = root.join(INDEX_FILE);
     match fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(IndexFile::default()),
+        Ok(bytes) => {
+            let sha256 = sha256_hex(&bytes);
+            let index = serde_json::from_slice(&bytes)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            Ok(Some((index, sha256)))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
     }
 }
 
-#[cfg(unix)]
 fn read_incarnations_sidecar_strict(root: &Path) -> io::Result<FolderIncarnationsFile> {
     let path = root.join(INCARNATIONS_FILE);
     match fs::read(&path) {
@@ -535,74 +653,88 @@ fn read_incarnations_sidecar_strict(root: &Path) -> io::Result<FolderIncarnation
     }
 }
 
-fn read_incarnations_sidecar(root: &Path) -> FolderIncarnationsFile {
+fn save_incarnations_sidecar(root: &Path, sidecar: &FolderIncarnationsFile) -> io::Result<()> {
     let path = root.join(INCARNATIONS_FILE);
-    let parsed = match fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return FolderIncarnationsFile::default();
-        }
-        Err(err) => Err(err),
-    };
-    parsed.unwrap_or_else(|err| {
-        tracing::warn!(path = %path.display(), err = %err, "folder incarnations sidecar unreadable; reading as empty");
-        FolderIncarnationsFile::default()
-    })
-}
-
-fn save_incarnations_sidecar(
-    root: &Path,
-    incarnations: &BTreeMap<String, String>,
-) -> io::Result<()> {
-    let path = root.join(INCARNATIONS_FILE);
-    if incarnations.is_empty() {
+    if sidecar.incarnations.is_empty() {
         return match fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(err),
         };
     }
-    super::devices::save_owner_only_json(
-        &path,
-        &FolderIncarnationsFile {
-            incarnations: incarnations.clone(),
-        },
-    )
+    super::devices::save_owner_only_json(&path, sidecar)
 }
 
 /// Merge sidecar incarnations with any legacy inline `index.folder_incarnations`,
 /// restricted strictly to folder IDs currently present in `index.folders`.
+///
+/// When `index.json` matches `sidecar.last_index_sha256`, every saved
+/// incarnation is trusted directly. When `index.json` was rewritten outside
+/// upgraded code (e.g. by a rolled-back legacy binary), a folder's incarnation
+/// is preserved ONLY when its structural fingerprint (`name` + sorted `members`)
+/// is identical to what the upgraded binary last saved — so starring an
+/// unrelated agent during rollback keeps live shares working, while deleting
+/// and recreating a folder ID with different members invalidates the old token.
 fn merge_effective_incarnations(
     index: &IndexFile,
+    index_sha256: Option<&str>,
     sidecar: &FolderIncarnationsFile,
 ) -> BTreeMap<String, String> {
+    let index_matches_sidecar =
+        sidecar.last_index_sha256.is_some() && sidecar.last_index_sha256.as_deref() == index_sha256;
     let mut merged = BTreeMap::new();
     for folder in &index.folders {
-        let token = sidecar
+        if let Some(inc) = sidecar
             .incarnations
             .get(&folder.id)
-            .or_else(|| index.folder_incarnations.get(&folder.id))
             .map(String::as_str)
-            .filter(|inc| !inc.is_empty());
-        if let Some(inc) = token {
+            .filter(|inc| !inc.is_empty())
+        {
+            let structurally_unchanged = sidecar
+                .fingerprints
+                .get(&folder.id)
+                .is_some_and(|saved| *saved == FolderStructuralFingerprint::from_folder(folder));
+            if index_matches_sidecar || structurally_unchanged {
+                merged.insert(folder.id.clone(), inc.to_string());
+            }
+        } else if let Some(inc) = index
+            .folder_incarnations
+            .get(&folder.id)
+            .map(String::as_str)
+            .filter(|inc| !inc.is_empty())
+        {
             merged.insert(folder.id.clone(), inc.to_string());
         }
     }
     merged
 }
 
+/// The stored index paired with its raw file SHA-256; empty when missing,
+/// corrupt or unreadable.
+fn read_index_with_sha256(root: &Path) -> (IndexFile, Option<String>) {
+    let path = root.join(INDEX_FILE);
+    match fs::read(&path) {
+        Ok(bytes) => {
+            let sha256 = sha256_hex(&bytes);
+            match serde_json::from_slice(&bytes) {
+                Ok(index) => (index, Some(sha256)),
+                Err(err) => {
+                    tracing::warn!(path = %path.display(), err = %err, "agent groups index unreadable; reading it as empty");
+                    (IndexFile::default(), None)
+                }
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => (IndexFile::default(), None),
+        Err(err) => {
+            tracing::warn!(path = %path.display(), err = %err, "agent groups index unreadable; reading it as empty");
+            (IndexFile::default(), None)
+        }
+    }
+}
+
 /// The stored index; empty when missing, corrupt or unreadable.
 fn read_index(root: &Path) -> IndexFile {
-    let path = root.join(INDEX_FILE);
-    let parsed = match fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return IndexFile::default(),
-        Err(err) => Err(err),
-    };
-    parsed.unwrap_or_else(|err| {
-        tracing::warn!(path = %path.display(), err = %err, "agent groups index unreadable; reading it as empty");
-        IndexFile::default()
-    })
+    read_index_with_sha256(root).0
 }
 
 /// Check the limits and rules of a document a client sent.
@@ -1187,5 +1319,143 @@ mod tests {
                 .is_none(),
             "upgraded delete followed by legacy recreate must never reuse old incarnation"
         );
+    }
+
+    /// [5] P1: Deleting a shared folder AND recreating its ID with different
+    /// members entirely on a rolled-back legacy binary (before upgrading again)
+    /// must NEVER reattach old grants or invites, while starring an unrelated
+    /// agent during rollback must STILL preserve live shares.
+    #[cfg(unix)]
+    #[test]
+    fn rollback_delete_and_recreate_same_id_rotates_incarnation_while_unrelated_star_preserves_it()
+    {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        store
+            .set(
+                0,
+                vec![folder("f1", "Reviews", 0, &["alpha"])],
+                Vec::new(),
+                all,
+            )
+            .unwrap();
+        let FolderEnsureOutcome::Found { snapshot, .. } = store
+            .ensure_folder_incarnation_matching("f1", false)
+            .unwrap()
+        else {
+            panic!("expected folder f1");
+        };
+        let inc1 = snapshot.incarnation("f1").unwrap().to_string();
+
+        // 1. Legacy binary stars an unrelated agent: `f1` fingerprint is
+        //    identical (`Reviews`, `["alpha"]`) -> `inc1` MUST be preserved!
+        let legacy_star = serde_json::json!({
+            "revision": 2,
+            "folders": [{ "id": "f1", "name": "Reviews", "order": 0, "members": ["alpha"] }],
+            "stars": ["beta"],
+        });
+        fs::write(
+            fixture.root.join(INDEX_FILE),
+            serde_json::to_vec_pretty(&legacy_star).unwrap(),
+        )
+        .unwrap();
+        let snap_after_star = store.try_get_snapshot().unwrap();
+        assert_eq!(
+            snap_after_star.incarnation("f1"),
+            Some(inc1.as_str()),
+            "unrelated legacy star edit must preserve unchanged folder's incarnation"
+        );
+
+        // 2. While STILL rolled back, legacy binary deletes `f1` and recreates
+        //    `f1` with different members `["secret"]` (both edits on legacy!).
+        let legacy_recreated_same_id = serde_json::json!({
+            "revision": 4,
+            "folders": [{ "id": "f1", "name": "Reviews", "order": 0, "members": ["secret"] }],
+            "stars": ["beta"],
+        });
+        fs::write(
+            fixture.root.join(INDEX_FILE),
+            serde_json::to_vec_pretty(&legacy_recreated_same_id).unwrap(),
+        )
+        .unwrap();
+
+        // Upgraded binary reads snapshot: old token `inc1` MUST fail closed!
+        let snap_after_recreate = store.try_get_snapshot().unwrap();
+        assert!(
+            snap_after_recreate
+                .folder_matching("f1", Some(&inc1))
+                .is_none(),
+            "legacy delete+recreate with different members must invalidate old incarnation"
+        );
+
+        // Ensuring incarnation or saving via upgraded `set` MUST mint a fresh token != inc1.
+        let FolderEnsureOutcome::Found {
+            snapshot: ensured, ..
+        } = store
+            .ensure_folder_incarnation_matching("f1", false)
+            .unwrap()
+        else {
+            panic!("expected folder f1");
+        };
+        let inc2 = ensured.incarnation("f1").unwrap();
+        assert_ne!(
+            inc2, inc1,
+            "fresh incarnation must differ from pre-rollback token"
+        );
+    }
+
+    /// [17] P2: An unreadable `folder-incarnations.json` must fail closed on
+    /// `set()` rather than treating the sidecar as empty and replacing live
+    /// incarnation tokens.
+    #[test]
+    fn unreadable_incarnations_sidecar_fails_closed_on_set_without_replacing_file() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        store
+            .set(
+                0,
+                vec![folder("f1", "Reviews", 0, &["alpha"])],
+                Vec::new(),
+                all,
+            )
+            .unwrap();
+        let sidecar_path = fixture.root.join(INCARNATIONS_FILE);
+        assert!(sidecar_path.exists());
+        let damaged = b"{temporarily-unreadable-sidecar";
+        fs::write(&sidecar_path, damaged).unwrap();
+
+        // Owner tries to star an unrelated agent while sidecar is unreadable.
+        let res = store.set(
+            1,
+            vec![folder("f1", "Reviews", 0, &["alpha"])],
+            names(&["unrelated"]),
+            all,
+        );
+        assert!(
+            matches!(res, Err(GroupsError::Io(_))),
+            "set() must fail closed when folder-incarnations.json is unreadable"
+        );
+        assert_eq!(
+            fs::read(&sidecar_path).unwrap(),
+            damaged,
+            "unreadable folder-incarnations.json must remain untouched"
+        );
+    }
+
+    /// [16] P2: `try_get_existing_snapshot` distinguishes missing `index.json`
+    /// (`Ok(None)`) from an explicit empty `index.json` (`Ok(Some(empty))`).
+    #[cfg(unix)]
+    #[test]
+    fn try_get_existing_snapshot_distinguishes_missing_from_empty_index() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        assert_eq!(store.try_get_existing_snapshot().unwrap(), None);
+
+        store.set(0, Vec::new(), Vec::new(), all).unwrap();
+        let existing = store
+            .try_get_existing_snapshot()
+            .unwrap()
+            .expect("written empty index must return Some");
+        assert!(existing.groups.folders.is_empty());
     }
 }

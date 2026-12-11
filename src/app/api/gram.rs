@@ -546,6 +546,7 @@ impl App {
                                 false,
                             ),
                             store_id,
+                            replayed: true,
                         },
                     );
                 }
@@ -581,6 +582,8 @@ impl App {
                     recipient_terminal_id: None,
                     recipient_occupant: None,
                     local_received_unix_ms: None,
+                    recipient_bound_on_coordinator: false,
+                    bound_to: None,
                 };
                 match crate::persist::gram::append(item.clone()) {
                     Ok(_) => {
@@ -595,6 +598,7 @@ impl App {
                                     false,
                                 ),
                                 store_id,
+                                replayed: false,
                             },
                         )
                     }
@@ -646,14 +650,46 @@ impl App {
                 self.handle_gram_delete_for(id, delete.id, Some(relayed.into_caller()))
             }
             GramRelayCall::Post(post) => {
-                // Only a HerdrUp guest's post, and only to an agent of the
-                // relaying machine: that machine serves the agent's guest. It
-                // names the agent as it knows it; here that agent is
-                // `<alias>/<name>`, as the federation roster qualifies it and
-                // as the agent's own relayed list and file reads identify it.
-                // When the relaying machine supplies `recipient_occupant`, verify
-                // and bind the post to that exact `<alias>/<terminal_id>` (and
-                // verifiable occupant) instead of resolving by reusable name!
+                // Legacy name-addressed HerdrUp guest post to an agent of the
+                // relaying machine: `to` is qualified as `<alias>/<name>`.
+                let to = post.to.trim();
+                let qualified = format!("{alias}/{to}");
+                if !crate::guest::store::valid_guest_name(&post.guest)
+                    || to.is_empty()
+                    || to.contains('/')
+                    || !self.relay_agent_named(&alias, &qualified)
+                {
+                    return encode_error(
+                        id,
+                        "forbidden",
+                        "a relayed post comes from a guest to one of this machine's agents",
+                    );
+                }
+                let file = post.file.map(|mut file| {
+                    file.upload_id = relay_upload_id(&alias, &file.upload_id);
+                    file
+                });
+                let params = GramPostParams {
+                    text: post.text,
+                    to: Some(qualified),
+                    file,
+                    reply_to: None,
+                    notify: Some(false),
+                    from: Some(crate::guest::post_from(&post.guest)),
+                    posted_by_guest_id: None,
+                    target_terminal_id: None,
+                    target_occupant: None,
+                    local_only: false,
+                    caller_fenced: false,
+                };
+                self.store_gram_post(id, params, false)
+            }
+            GramRelayCall::BoundPost(post) => {
+                // Occupant-bound HerdrUp guest post: requires a verifiable
+                // `recipient_occupant` on the relaying machine so another agent
+                // reusing the display name can never read or download the post,
+                // and an older coordinator that does not implement `bound_post`
+                // fails closed at wire decode time.
                 let to = post.to.trim();
                 let qualified = format!("{alias}/{to}");
                 if !crate::guest::store::valid_guest_name(&post.guest)
@@ -666,35 +702,29 @@ impl App {
                         "a relayed post comes from a guest to one of this machine's agents",
                     );
                 }
-                let (target_terminal_id, target_occupant) = if let Some(occ) =
-                    post.recipient_occupant
-                {
-                    let Some(qualified_tid) = qualify_relayed_terminal_id(&alias, &occ.terminal_id)
-                    else {
-                        return encode_error(
-                            id,
-                            "forbidden",
-                            "a relayed post comes from a guest to one of this machine's agents",
-                        );
-                    };
-                    if !self.relay_agent_by_terminal(&alias, &qualified_tid) {
-                        return encode_error(
-                            id,
-                            "forbidden",
-                            "a relayed post comes from a guest to one of this machine's agents",
-                        );
-                    }
-                    let qualified_occ = qualify_relayed_occupant(&alias, occ);
-                    (Some(qualified_tid), qualified_occ)
-                } else {
-                    if !self.relay_agent_named(&alias, &qualified) {
-                        return encode_error(
-                            id,
-                            "forbidden",
-                            "a relayed post comes from a guest to one of this machine's agents",
-                        );
-                    }
-                    (None, None)
+                let Some(qualified_tid) =
+                    qualify_relayed_terminal_id(&alias, &post.recipient_occupant.terminal_id)
+                else {
+                    return encode_error(
+                        id,
+                        "forbidden",
+                        "a relayed post comes from a guest to one of this machine's agents",
+                    );
+                };
+                if !self.relay_agent_by_terminal(&alias, &qualified_tid) {
+                    return encode_error(
+                        id,
+                        "forbidden",
+                        "a relayed post comes from a guest to one of this machine's agents",
+                    );
+                }
+                let Some(qualified_occ) = qualify_relayed_occupant(&alias, post.recipient_occupant)
+                else {
+                    return encode_error(
+                        id,
+                        "forbidden",
+                        "bound relayed guest post requires a verifiable recipient occupant",
+                    );
                 };
                 let file = post.file.map(|mut file| {
                     file.upload_id = relay_upload_id(&alias, &file.upload_id);
@@ -708,8 +738,8 @@ impl App {
                     notify: Some(false),
                     from: Some(crate::guest::post_from(&post.guest)),
                     posted_by_guest_id: None,
-                    target_terminal_id,
-                    target_occupant,
+                    target_terminal_id: Some(qualified_tid),
+                    target_occupant: Some(qualified_occ),
                     local_only: false,
                     caller_fenced: false,
                 };
@@ -833,6 +863,8 @@ impl App {
             recipient_terminal_id: None,
             recipient_occupant: None,
             local_received_unix_ms: None,
+            recipient_bound_on_coordinator: false,
+            bound_to: None,
         };
 
         match crate::persist::gram::append(item.clone()) {
@@ -849,6 +881,7 @@ impl App {
                             false,
                         ),
                         store_id,
+                        replayed: false,
                     },
                 )
             }
@@ -914,6 +947,16 @@ impl App {
                     session: crate::app::creation::terminal_agent_session_info(terminal),
                     agent_incarnation: terminal.agent_incarnation_token(),
                 };
+                // When the caller pinned an expected occupant (e.g. a
+                // single-agent guest grant), verify the live terminal still
+                // hosts that exact occupant — allowing ordinary renames of the
+                // same agent while rejecting a replacement agent of another
+                // kind or different conversation.
+                if let Some(expected) = params.target_occupant.as_ref() {
+                    if !expected.matches_live(&local_occ, terminal.is_agent_terminal()) {
+                        return encode_error(id, "guest_paused", "the shared agent is not running");
+                    }
+                }
                 if local_occ.has_verifiable_identity() {
                     recipient_occupant = Some(local_occ);
                 }
@@ -1128,6 +1171,8 @@ impl App {
             recipient_terminal_id,
             recipient_occupant,
             local_received_unix_ms: None,
+            recipient_bound_on_coordinator: false,
+            bound_to: None,
         };
 
         match crate::persist::gram::append(item.clone()) {
@@ -1161,6 +1206,7 @@ impl App {
                             params.local_only,
                         ),
                         store_id,
+                        replayed: false,
                     },
                 )
             }
@@ -1835,11 +1881,15 @@ impl App {
             return;
         }
         let labels = self.gram_machine_labels();
+        #[cfg(unix)]
+        let folder_member_occupants = self.live_folder_member_occupants();
         crate::push::dispatch(
             self.state.push_config.clone(),
             vec![gram_push_notification(
                 item,
                 sender_machine_label(item, &labels),
+                #[cfg(unix)]
+                folder_member_occupants,
             )],
         );
     }
@@ -2571,6 +2621,9 @@ fn sender_machine_label<'a>(item: &GramItem, labels: &'a MachineLabels) -> Optio
 pub(crate) fn gram_push_notification(
     item: &GramItem,
     machine_label: Option<&str>,
+    #[cfg(unix)] folder_member_occupants: Option<
+        std::collections::BTreeMap<String, Vec<crate::persist::agent_groups::FolderMemberOccupant>>,
+    >,
 ) -> crate::push::PushNotification {
     let sender = match machine_label {
         Some(label) => {
@@ -2610,6 +2663,7 @@ pub(crate) fn gram_push_notification(
             gram_id: item.id.clone(),
             created_unix_ms: item.guest_cutoff_unix_ms(),
             sender_default_session: item.sender_default_session == Some(true),
+            folder_member_occupants,
         }),
         ask_source: None,
         ask: None,
@@ -3084,6 +3138,8 @@ mod tests {
             recipient_terminal_id: None,
             recipient_occupant: None,
             local_received_unix_ms: None,
+            recipient_bound_on_coordinator: false,
+            bound_to: None,
         }
     }
 
@@ -7760,7 +7816,6 @@ mod tests {
                             mime: "text/plain".into(),
                             sha256: None,
                         }),
-                        recipient_occupant: None,
                     }),
                 },
             ))
@@ -8578,7 +8633,7 @@ mod tests {
                 "post-rel".into(),
                 GramRelayParams {
                     peer_alias: PEER.into(),
-                    call: GramRelayCall::Post(crate::api::schema::GramRelayPostParams {
+                    call: GramRelayCall::BoundPost(crate::api::schema::GramRelayBoundPostParams {
                         text: "relayed for shared rt_1 only".into(),
                         to: "alpha".into(),
                         guest: "alice".into(),
@@ -8588,7 +8643,7 @@ mod tests {
                             mime: "text/plain".into(),
                             sha256: None,
                         }),
-                        recipient_occupant: Some(shared_occ.clone()),
+                        recipient_occupant: shared_occ.clone(),
                     }),
                 },
             ))

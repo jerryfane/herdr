@@ -1738,6 +1738,8 @@ mod tests {
             recipient_terminal_id: None,
             recipient_occupant: None,
             local_received_unix_ms: None,
+            recipient_bound_on_coordinator: false,
+            bound_to: None,
         };
 
         // 1. Direct token in short parent text is redacted.
