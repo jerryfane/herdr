@@ -563,16 +563,32 @@ fn parse_status_code(status_line: &str) -> Option<u16> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PrClosure {
-    Merged,
+enum PrState {
+    Open,
+    Draft,
     Closed,
+    Merged,
+}
+
+impl PrState {
+    fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Draft => "draft",
+            Self::Closed => "closed",
+            Self::Merged => "merged",
+        }
+    }
+
+    fn is_closed_or_merged(self) -> bool {
+        matches!(self, Self::Closed | Self::Merged)
+    }
 }
 
 #[derive(Debug, Clone)]
 struct PrMeta {
     title: Option<String>,
-    pr_state: String,
-    closure: Option<PrClosure>,
+    state: PrState,
     branch: Option<String>,
     head_sha: Option<String>,
     html_url: Option<String>,
@@ -581,7 +597,7 @@ struct PrMeta {
 
 impl PrMeta {
     fn is_closed_or_merged(&self) -> bool {
-        self.closure.is_some()
+        self.state.is_closed_or_merged()
     }
 }
 
@@ -785,7 +801,16 @@ struct ApiRunPullRef {
 #[derive(Deserialize)]
 struct ApiWorkflowJobsResponse {
     #[serde(default)]
+    total_count: Option<u32>,
+    #[serde(default)]
     jobs: Vec<ApiWorkflowJob>,
+}
+
+#[derive(Debug, Clone)]
+struct WorkflowJobsPayload {
+    snapshot: JobsSnapshot,
+    /// True when GitHub's `total_count` exceeds the jobs returned on page 1.
+    truncated: bool,
 }
 
 #[derive(Deserialize)]
@@ -828,14 +853,14 @@ fn truncate_detail(text: &str) -> Option<String> {
 fn parse_pr_meta(body: &[u8]) -> Option<PrMeta> {
     let pr: ApiPullRequest = serde_json::from_slice(body).ok()?;
     let state_raw = pr.state.as_deref().unwrap_or("open");
-    let (pr_state, closure) = if pr.merged {
-        ("merged".to_owned(), Some(PrClosure::Merged))
+    let state = if pr.merged {
+        PrState::Merged
     } else if state_raw.eq_ignore_ascii_case("closed") {
-        ("closed".to_owned(), Some(PrClosure::Closed))
+        PrState::Closed
     } else if pr.draft {
-        ("draft".to_owned(), None)
+        PrState::Draft
     } else {
-        ("open".to_owned(), None)
+        PrState::Open
     };
     let head_sha = pr
         .head
@@ -848,8 +873,7 @@ fn parse_pr_meta(body: &[u8]) -> Option<PrMeta> {
         .and_then(|head| non_empty_trimmed(head.git_ref.clone()));
     Some(PrMeta {
         title: non_empty_trimmed(pr.title),
-        pr_state,
-        closure,
+        state,
         branch,
         head_sha,
         html_url: non_empty_trimmed(pr.html_url),
@@ -917,11 +941,12 @@ fn sort_jobs(jobs: &mut [TranscriptCiJob]) {
 /// failure or truncation), unobserved checks could still be failing: cancel the
 /// observed pending rows, but preserve `Unknown` rather than promoting to
 /// `Passed` or `Cancelled`.
-fn settle_closed_pr_snapshot<'a>(
-    snapshot: Cow<'a, JobsSnapshot>,
-    closure: PrClosure,
+fn settle_closed_pr_snapshot(
+    mut snapshot: JobsSnapshot,
+    closure: PrState,
     any_source_incomplete: bool,
-) -> Cow<'a, JobsSnapshot> {
+) -> JobsSnapshot {
+    debug_assert!(closure.is_closed_or_merged());
     let has_active_status = matches!(
         snapshot.status,
         TranscriptCiCheckStatus::Running | TranscriptCiCheckStatus::Queued
@@ -936,10 +961,9 @@ fn settle_closed_pr_snapshot<'a>(
         return snapshot;
     }
 
-    let mut settled = snapshot.into_owned();
-    settled.skipped = settled.skipped.saturating_add(settled.running);
-    settled.running = 0;
-    for job in &mut settled.jobs {
+    snapshot.skipped = snapshot.skipped.saturating_add(snapshot.running);
+    snapshot.running = 0;
+    for job in &mut snapshot.jobs {
         if matches!(
             job.status,
             TranscriptCiCheckStatus::Running | TranscriptCiCheckStatus::Queued
@@ -947,23 +971,23 @@ fn settle_closed_pr_snapshot<'a>(
             job.status = TranscriptCiCheckStatus::Cancelled;
         }
     }
-    sort_jobs(&mut settled.jobs);
+    sort_jobs(&mut snapshot.jobs);
 
-    if settled.failed > 0 || settled.status == TranscriptCiCheckStatus::Failed {
-        settled.status = TranscriptCiCheckStatus::Failed;
+    if snapshot.failed > 0 || snapshot.status == TranscriptCiCheckStatus::Failed {
+        snapshot.status = TranscriptCiCheckStatus::Failed;
     } else if matches!(
-        settled.status,
+        snapshot.status,
         TranscriptCiCheckStatus::Running | TranscriptCiCheckStatus::Queued
     ) {
-        settled.status = if any_source_incomplete {
+        snapshot.status = if any_source_incomplete {
             TranscriptCiCheckStatus::Unknown
-        } else if closure == PrClosure::Merged && settled.passed > 0 {
+        } else if closure == PrState::Merged && snapshot.passed > 0 {
             TranscriptCiCheckStatus::Passed
         } else {
             TranscriptCiCheckStatus::Cancelled
         };
     }
-    Cow::Owned(settled)
+    snapshot
 }
 
 fn rollup_jobs(
@@ -1089,20 +1113,102 @@ fn parse_check_runs_page(body: &[u8]) -> Option<CheckRunsPage> {
     })
 }
 
+/// Unified collector for Check Runs ID deduplication, counting, and overlap
+/// detection shared across single-page and multi-page fetches.
+struct CheckRunCollector {
+    seen_ids: HashSet<u64>,
+    jobs: Vec<TranscriptCiJob>,
+    raw_fetched: u64,
+    missing_id: bool,
+    saw_duplicate: bool,
+}
+
+impl CheckRunCollector {
+    fn new(capacity: usize) -> Self {
+        Self {
+            seen_ids: HashSet::with_capacity(capacity),
+            jobs: Vec::with_capacity(capacity),
+            raw_fetched: 0,
+            missing_id: false,
+            saw_duplicate: false,
+        }
+    }
+
+    /// Ingests one page of check-run rows and returns how many new rows were
+    /// accepted (distinct IDs, or raw rows if an ID was missing).
+    fn ingest(&mut self, rows: Vec<CheckRunRow>) -> usize {
+        let mut added = 0usize;
+        self.raw_fetched = self.raw_fetched.saturating_add(rows.len() as u64);
+        for row in rows {
+            match row.id {
+                Some(id) => {
+                    if self.seen_ids.insert(id) {
+                        added += 1;
+                        if let Some(job) = row.job {
+                            self.jobs.push(job);
+                        }
+                    } else {
+                        self.saw_duplicate = true;
+                    }
+                }
+                None => {
+                    self.missing_id = true;
+                    added += 1;
+                    if let Some(job) = row.job {
+                        self.jobs.push(job);
+                    }
+                }
+            }
+        }
+        added
+    }
+
+    fn observed_count(&self) -> u64 {
+        if self.missing_id {
+            self.raw_fetched
+        } else {
+            self.seen_ids.len() as u64
+        }
+    }
+}
+
+type CheckRunsPageFingerprint = (
+    Option<u64>,
+    Vec<(Option<u64>, Option<TranscriptCiCheckStatus>, Option<String>)>,
+);
+
+fn check_runs_page_fingerprint(page: &CheckRunsPage) -> CheckRunsPageFingerprint {
+    let rows = page
+        .rows
+        .iter()
+        .map(|row| {
+            (
+                row.id,
+                row.job.as_ref().map(|j| j.status),
+                row.job.as_ref().and_then(|j| j.conclusion.clone()),
+            )
+        })
+        .collect();
+    (page.total_count, rows)
+}
+
 #[cfg(test)]
 fn parse_check_run_jobs(body: &[u8]) -> Option<CheckRunsPayload> {
     let page = parse_check_runs_page(body)?;
     let raw_count = page.rows.len() as u64;
-    let unshown_count = u32::try_from(
-        page.total_count
-            .map_or(0, |tc| tc.saturating_sub(raw_count)),
-    )
-    .unwrap_or(u32::MAX);
-    let jobs = page.rows.into_iter().filter_map(|r| r.job).collect();
+    let max_total_count = page.total_count.unwrap_or(raw_count).max(raw_count);
+    let mut collector = CheckRunCollector::new(page.rows.len());
+    collector.ingest(page.rows);
+    let observed = collector.observed_count();
+    let unshown_count = u32::try_from(max_total_count.saturating_sub(observed)).unwrap_or(u32::MAX);
+    let complete = !collector.missing_id
+        && !collector.saw_duplicate
+        && unshown_count == 0
+        && (collector.seen_ids.len() as u64) >= max_total_count;
     Some(CheckRunsPayload {
-        complete: unshown_count == 0,
+        complete,
         unshown_count,
-        jobs,
+        jobs: collector.jobs,
     })
 }
 
@@ -1289,8 +1395,12 @@ fn workflow_job_step_detail(
 fn parse_workflow_jobs(
     body: &[u8],
     fallback_status: TranscriptCiCheckStatus,
-) -> Option<JobsSnapshot> {
+) -> Option<WorkflowJobsPayload> {
     let parsed: ApiWorkflowJobsResponse = serde_json::from_slice(body).ok()?;
+    let raw_len = u32::try_from(parsed.jobs.len()).unwrap_or(u32::MAX);
+    let unshown_count = parsed
+        .total_count
+        .map_or(0, |tc| tc.saturating_sub(raw_len));
     let jobs = parsed
         .jobs
         .into_iter()
@@ -1315,7 +1425,22 @@ fn parse_workflow_jobs(
             }
         })
         .collect();
-    Some(rollup_jobs(jobs, fallback_status))
+    let mut snapshot = rollup_jobs(jobs, fallback_status);
+    let truncated = unshown_count > 0;
+    if truncated {
+        snapshot.total = snapshot.total.saturating_add(unshown_count);
+        snapshot.all_completed = false;
+        if matches!(
+            snapshot.status,
+            TranscriptCiCheckStatus::Passed | TranscriptCiCheckStatus::Cancelled
+        ) {
+            snapshot.status = fallback_status;
+        }
+    }
+    Some(WorkflowJobsPayload {
+        snapshot,
+        truncated,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1354,13 +1479,21 @@ impl<T> CachedEndpoint<T> {
     }
 }
 
+#[derive(Debug, Clone)]
+enum CommitEndpointData<T> {
+    Payload(T),
+    /// Explicit HTTP 403 permission denial (not rate-limited) for this SHA.
+    PermissionDenied,
+}
+
 /// Cached commit-scoped GitHub endpoint (Check Runs or Commit Statuses)
-/// storing the SHA alongside its ETag validator, payload, and confirmation time.
+/// storing the SHA alongside its ETag validator, payload (or explicit
+/// permission denial), and confirmation time.
 #[derive(Debug, Clone)]
 struct CommitEndpointCache<T> {
     sha: Option<String>,
     etag: Option<String>,
-    data: Option<T>,
+    data: Option<CommitEndpointData<T>>,
     confirmed_at: Option<Instant>,
 }
 
@@ -1377,15 +1510,27 @@ impl<T> Default for CommitEndpointCache<T> {
 
 impl<T> CommitEndpointCache<T> {
     fn etag_for(&self, sha: &str) -> Option<&str> {
-        (self.sha.as_deref() == Some(sha))
+        (self.sha.as_deref() == Some(sha) && self.has_payload())
             .then_some(self.etag.as_deref())
             .flatten()
     }
 
-    fn data_for(&self, sha: &str) -> Option<&T> {
-        (self.sha.as_deref() == Some(sha))
-            .then_some(self.data.as_ref())
-            .flatten()
+    fn has_payload(&self) -> bool {
+        matches!(self.data, Some(CommitEndpointData::Payload(_)))
+    }
+
+    fn payload_sha(&self) -> Option<&str> {
+        self.has_payload().then_some(self.sha.as_deref()).flatten()
+    }
+
+    fn payload_for(&self, sha: &str) -> Option<&T> {
+        if self.sha.as_deref() != Some(sha) {
+            return None;
+        }
+        match self.data.as_ref() {
+            Some(CommitEndpointData::Payload(payload)) => Some(payload),
+            _ => None,
+        }
     }
 
     fn confirmed_at_for(&self, sha: &str) -> Option<Instant> {
@@ -1394,17 +1539,40 @@ impl<T> CommitEndpointCache<T> {
             .flatten()
     }
 
-    fn fresh_data_for(&self, sha: &str, now: Instant) -> Option<&T> {
-        (self.sha.as_deref() == Some(sha)
+    fn is_fresh_for(&self, sha: &str, now: Instant) -> bool {
+        self.sha.as_deref() == Some(sha)
             && self
                 .confirmed_at
-                .is_some_and(|at| now.duration_since(at) < STALE_ANSWER))
-        .then_some(self.data.as_ref())
-        .flatten()
+                .is_some_and(|at| now.duration_since(at) < STALE_ANSWER)
     }
 
-    fn is_confirmed_for(&self, sha: &str) -> bool {
-        self.sha.as_deref() == Some(sha) && self.confirmed_at.is_some()
+    fn fresh_payload_for(&self, sha: &str, now: Instant) -> Option<&T> {
+        if !self.is_fresh_for(sha, now) {
+            return None;
+        }
+        match self.data.as_ref() {
+            Some(CommitEndpointData::Payload(payload)) => Some(payload),
+            _ => None,
+        }
+    }
+
+    fn is_fresh_permission_denied_for(&self, sha: &str, now: Instant) -> bool {
+        self.is_fresh_for(sha, now)
+            && matches!(self.data, Some(CommitEndpointData::PermissionDenied))
+    }
+
+    fn set_payload(&mut self, sha: &str, etag: Option<String>, payload: T, confirmed_at: Instant) {
+        self.sha = Some(sha.to_owned());
+        self.etag = etag;
+        self.data = Some(CommitEndpointData::Payload(payload));
+        self.confirmed_at = Some(confirmed_at);
+    }
+
+    fn set_permission_denied(&mut self, sha: &str, confirmed_at: Instant) {
+        self.sha = Some(sha.to_owned());
+        self.etag = None;
+        self.data = Some(CommitEndpointData::PermissionDenied);
+        self.confirmed_at = Some(confirmed_at);
     }
 
     fn clear(&mut self) {
@@ -1415,23 +1583,22 @@ impl<T> CommitEndpointCache<T> {
     }
 }
 
-/// Combined Check Runs + Commit Statuses rollup keyed by the commit SHA it represents.
+/// Combined Check Runs + Commit Statuses rollup keyed by commit SHA, source
+/// inclusion, and closed/merged settlement state.
 #[derive(Debug, Clone)]
 struct CombinedSnapshot {
     sha: String,
     snapshot: JobsSnapshot,
     /// Earliest `confirmed_at + STALE_ANSWER` across the sources merged into
-    /// `snapshot`. While `!slot.finished` and `now < valid_until`, the cached
-    /// projection is guaranteed free of expired peer sources.
+    /// `snapshot`.
     valid_until: Option<Instant>,
     includes_check_runs: bool,
     includes_commit_statuses: bool,
-    /// True if any source merged into `snapshot` was incomplete/truncated so
-    /// closed/merged settlement never promotes unobserved checks to `Passed`.
-    any_source_incomplete: bool,
-    /// True once `settle_closed_pr_snapshot` has already been applied for a
-    /// closed/merged PR so read-side projection stays O(1).
-    closed_settled: bool,
+    /// `Some(PrState::Closed | PrState::Merged)` when `snapshot` was settled
+    /// for a closed/merged PR; `None` when built for an open/draft/unknown PR.
+    /// Any state transition (including `Closed -> Open` reopen) invalidates the
+    /// cached rollup and rebuilds from raw sources.
+    settled_for: Option<PrState>,
 }
 
 fn build_combined_snapshot(
@@ -1439,17 +1606,17 @@ fn build_combined_snapshot(
     fresh_cr: Option<&CheckRunsPayload>,
     fresh_cs: Option<&CommitStatusesPayload>,
     valid_until: Option<Instant>,
-    pr_meta: Option<&PrMeta>,
+    closure: Option<PrState>,
 ) -> CombinedSnapshot {
     let any_source_incomplete = fresh_cr.is_some_and(CheckRunsPayload::is_truncated)
         || fresh_cs.is_some_and(CommitStatusesPayload::is_truncated);
     let raw = merge_pr_jobs(fresh_cr, fresh_cs);
-    let (snapshot, closed_settled) = match pr_meta.and_then(|m| m.closure) {
-        Some(closure) => (
-            settle_closed_pr_snapshot(Cow::Owned(raw), closure, any_source_incomplete).into_owned(),
-            true,
+    let (snapshot, settled_for) = match closure.filter(|s| s.is_closed_or_merged()) {
+        Some(state) => (
+            settle_closed_pr_snapshot(raw, state, any_source_incomplete),
+            Some(state),
         ),
-        None => (raw, false),
+        None => (raw, None),
     };
     CombinedSnapshot {
         sha: sha.to_owned(),
@@ -1457,8 +1624,7 @@ fn build_combined_snapshot(
         valid_until,
         includes_check_runs: fresh_cr.is_some(),
         includes_commit_statuses: fresh_cs.is_some(),
-        any_source_incomplete,
-        closed_settled,
+        settled_for,
     }
 }
 
@@ -1495,39 +1661,225 @@ impl<'a> PrHeadSha<'a> {
     }
 }
 
-fn resolve_pr_head_sha<'a>(
-    pr_meta: &'a CachedEndpoint<PrMeta>,
-    check_runs: &'a CommitEndpointCache<CheckRunsPayload>,
-    commit_statuses: &'a CommitEndpointCache<CommitStatusesPayload>,
-    combined: &'a Option<CombinedSnapshot>,
-    hint_sha: &'a Option<String>,
-) -> Option<PrHeadSha<'a>> {
-    if let Some(sha) = pr_meta.data.as_ref().and_then(|m| m.head_sha.as_deref()) {
-        return Some(PrHeadSha::ConfirmedMeta(sha));
+/// Resolution status of one PR commit endpoint (Check Runs or Commit Statuses)
+/// against the active SHA and current rollup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceResolution {
+    /// Fresh, complete payload currently merged into `combined`.
+    FreshComplete,
+    /// Fresh explicit HTTP 403 permission denial (not rate-limited) for this
+    /// SHA, excluded from `combined`.
+    FreshDenied,
+    /// Missing, expired, dropped from `combined`, or incomplete/truncated.
+    Incomplete,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PrSlotState {
+    pr_meta: CachedEndpoint<PrMeta>,
+    check_runs: CommitEndpointCache<CheckRunsPayload>,
+    commit_statuses: CommitEndpointCache<CommitStatusesPayload>,
+    combined: Option<CombinedSnapshot>,
+    hint_sha: Option<String>,
+}
+
+impl PrSlotState {
+    fn resolve_head_sha(&self) -> Option<PrHeadSha<'_>> {
+        if let Some(sha) = self
+            .pr_meta
+            .data
+            .as_ref()
+            .and_then(|m| m.head_sha.as_deref())
+        {
+            return Some(PrHeadSha::ConfirmedMeta(sha));
+        }
+        if let Some(sha) = self
+            .combined
+            .as_ref()
+            .map(|c| c.sha.as_str())
+            .or_else(|| self.check_runs.payload_sha())
+            .or_else(|| self.commit_statuses.payload_sha())
+        {
+            return Some(PrHeadSha::CachedEndpoint(sha));
+        }
+        self.hint_sha.as_deref().map(PrHeadSha::Hint)
     }
-    if let Some(sha) = combined
-        .as_ref()
-        .map(|c| c.sha.as_str())
-        .or(check_runs.sha.as_deref())
-        .or(commit_statuses.sha.as_deref())
-    {
-        return Some(PrHeadSha::CachedEndpoint(sha));
+
+    fn current_closure(&self) -> Option<PrState> {
+        self.pr_meta
+            .data
+            .as_ref()
+            .map(|m| m.state)
+            .filter(|s| s.is_closed_or_merged())
     }
-    hint_sha.as_deref().map(PrHeadSha::Hint)
+
+    /// Single owner of cached PR rollup refresh, expiry, SHA invalidation, and
+    /// closed/merged/reopen settlement. Consumed by poll, status, held, and
+    /// card projection so no caller depends on an external pre-pass.
+    fn sync_combined(
+        &mut self,
+        finished: bool,
+        now: Instant,
+        force_rebuild: bool,
+    ) -> Option<&JobsSnapshot> {
+        let Some(sha) = self
+            .resolve_head_sha()
+            .and_then(PrHeadSha::observed)
+            .map(str::to_owned)
+        else {
+            self.combined = None;
+            return None;
+        };
+        let current_closure = self.current_closure();
+
+        if finished && !force_rebuild {
+            if let Some(entry) = self.combined.as_ref() {
+                if entry.sha == sha && entry.settled_for == current_closure {
+                    return self.combined.as_ref().map(|c| &c.snapshot);
+                }
+            } else {
+                return None;
+            }
+        }
+
+        let fresh_cr = self.check_runs.fresh_payload_for(&sha, now);
+        let fresh_cs = self.commit_statuses.fresh_payload_for(&sha, now);
+        if fresh_cr.is_none() && fresh_cs.is_none() {
+            self.combined = None;
+            return None;
+        }
+        let cr_valid_at = fresh_cr.and_then(|_| self.check_runs.confirmed_at_for(&sha));
+        let cs_valid_at = fresh_cs.and_then(|_| self.commit_statuses.confirmed_at_for(&sha));
+        let valid_until = match (cr_valid_at, cs_valid_at) {
+            (Some(a), Some(b)) => Some(a.min(b) + STALE_ANSWER),
+            (Some(a), None) | (None, Some(a)) => Some(a + STALE_ANSWER),
+            (None, None) => None,
+        };
+
+        let cache_valid = !force_rebuild
+            && self.combined.as_ref().is_some_and(|c| {
+                c.sha == sha
+                    && c.includes_check_runs == fresh_cr.is_some()
+                    && c.includes_commit_statuses == fresh_cs.is_some()
+                    && c.settled_for == current_closure
+            });
+        if cache_valid {
+            if let Some(entry) = self.combined.as_mut() {
+                entry.valid_until = valid_until;
+            }
+        } else {
+            self.combined = Some(build_combined_snapshot(
+                &sha,
+                fresh_cr,
+                fresh_cs,
+                valid_until,
+                current_closure,
+            ));
+        }
+        self.combined.as_ref().map(|c| &c.snapshot)
+    }
+
+    fn source_resolutions(&self, sha: &str, now: Instant) -> (SourceResolution, SourceResolution) {
+        let cr = if self
+            .check_runs
+            .fresh_payload_for(sha, now)
+            .is_some_and(CheckRunsPayload::is_complete)
+            && self
+                .combined
+                .as_ref()
+                .is_some_and(|c| c.sha == sha && c.includes_check_runs)
+        {
+            SourceResolution::FreshComplete
+        } else if self.check_runs.is_fresh_permission_denied_for(sha, now)
+            && self
+                .combined
+                .as_ref()
+                .is_none_or(|c| c.sha == sha && !c.includes_check_runs)
+        {
+            SourceResolution::FreshDenied
+        } else {
+            SourceResolution::Incomplete
+        };
+
+        let cs = if self
+            .commit_statuses
+            .fresh_payload_for(sha, now)
+            .is_some_and(CommitStatusesPayload::is_complete)
+            && self
+                .combined
+                .as_ref()
+                .is_some_and(|c| c.sha == sha && c.includes_commit_statuses)
+        {
+            SourceResolution::FreshComplete
+        } else if self
+            .commit_statuses
+            .is_fresh_permission_denied_for(sha, now)
+            && self
+                .combined
+                .as_ref()
+                .is_none_or(|c| c.sha == sha && !c.includes_commit_statuses)
+        {
+            SourceResolution::FreshDenied
+        } else {
+            SourceResolution::Incomplete
+        };
+
+        (cr, cs)
+    }
+
+    fn sources_complete_for_open(&self, sha: &str, now: Instant) -> bool {
+        let (cr, cs) = self.source_resolutions(sha, now);
+        cr == SourceResolution::FreshComplete
+            && cs == SourceResolution::FreshComplete
+            && self
+                .check_runs
+                .fresh_payload_for(sha, now)
+                .is_some_and(|p| !p.jobs.is_empty())
+            && self.combined.as_ref().is_some_and(|c| {
+                c.sha == sha && c.settled_for.is_none() && c.snapshot.all_completed
+            })
+    }
+
+    fn sources_complete_for_closure(&self, sha: &str, now: Instant, closure: PrState) -> bool {
+        if !closure.is_closed_or_merged() {
+            return false;
+        }
+        let (cr, cs) = self.source_resolutions(sha, now);
+        if cr == SourceResolution::Incomplete || cs == SourceResolution::Incomplete {
+            return false;
+        }
+        if cr == SourceResolution::FreshComplete || cs == SourceResolution::FreshComplete {
+            self.combined
+                .as_ref()
+                .is_some_and(|c| c.sha == sha && c.settled_for == Some(closure))
+        } else {
+            self.combined.is_none()
+        }
+    }
+
+    fn has_fresh_active_check_run(&self, now: Instant) -> bool {
+        let Some(sha) = self.resolve_head_sha().and_then(PrHeadSha::observed) else {
+            return false;
+        };
+        self.check_runs
+            .fresh_payload_for(sha, now)
+            .is_some_and(|cr| {
+                cr.jobs.iter().any(|job| {
+                    matches!(
+                        job.status,
+                        TranscriptCiCheckStatus::Queued | TranscriptCiCheckStatus::Running
+                    )
+                })
+            })
+    }
 }
 
 #[derive(Debug, Clone)]
 enum SlotKind {
-    PullRequest {
-        pr_meta: CachedEndpoint<PrMeta>,
-        check_runs: CommitEndpointCache<CheckRunsPayload>,
-        commit_statuses: CommitEndpointCache<CommitStatusesPayload>,
-        combined: Option<CombinedSnapshot>,
-        hint_sha: Option<String>,
-    },
+    PullRequest(PrSlotState),
     WorkflowRun {
         run_meta: CachedEndpoint<RunMeta>,
-        run_jobs: CachedEndpoint<JobsSnapshot>,
+        run_jobs: CachedEndpoint<WorkflowJobsPayload>,
     },
 }
 
@@ -1537,13 +1889,19 @@ enum Held {
     /// Confirmed terminal (merged/closed PR, all check-runs completed,
     /// completed workflow run, or 404).
     Finished,
-    /// Positively confirmed non-active status (`Passed | Failed | Cancelled`)
-    /// within `STALE_ANSWER`, even when `slot.finished` is still `false`
-    /// (for example, a failed check alongside a stuck `PENDING` status).
+    /// Confirmed non-active status (`Passed | Failed | Cancelled`), remembered
+    /// across wire-status expiry until a fresh active status or newer head SHA
+    /// arrives.
     Inactive,
-    /// Positively confirmed active (`Queued | Running`) within `STALE_ANSWER`.
-    Current,
-    /// Evicted, never-asked, or unconfirmed for >= `STALE_ANSWER`.
+    /// Positively confirmed active (`Queued | Running`) backed by a live
+    /// WorkflowRun or CheckRun (never dropped solely for mention age).
+    CurrentLive,
+    /// Positively confirmed active (`Queued | Running`) backed ONLY by pending
+    /// external Commit Statuses (no active CheckRun); bounded by
+    /// `EARLIER_TURN_ACTIVE_FOR_MS`.
+    CurrentStatusOnly,
+    /// Evicted, never-asked, or unconfirmed for >= `STALE_ANSWER` without
+    /// confirmed-inactive retention history.
     Unknown,
 }
 
@@ -1551,6 +1909,11 @@ enum Held {
 struct CheckSlot {
     kind: SlotKind,
     finished: bool,
+    /// Earlier-turn retention history separate from wire-status freshness:
+    /// set when a fresh confirmation sees `Passed | Failed | Cancelled`,
+    /// cleared when a fresh confirmation sees `Queued | Running`, on PR reopen,
+    /// or when a newer commit SHA arrives.
+    last_confirmed_inactive: bool,
     attempted: Option<Instant>,
     confirmed: Option<Instant>,
     fetched_ms: Option<u64>,
@@ -1566,13 +1929,10 @@ struct CheckSlot {
 impl CheckSlot {
     fn new(key: &CheckKey, mention: &Mention, now: Instant) -> Self {
         let kind = match key {
-            CheckKey::PullRequest { .. } => SlotKind::PullRequest {
-                pr_meta: CachedEndpoint::default(),
-                check_runs: CommitEndpointCache::default(),
-                commit_statuses: CommitEndpointCache::default(),
-                combined: None,
+            CheckKey::PullRequest { .. } => SlotKind::PullRequest(PrSlotState {
                 hint_sha: mention.head_sha.clone(),
-            },
+                ..PrSlotState::default()
+            }),
             CheckKey::WorkflowRun { .. } => SlotKind::WorkflowRun {
                 run_meta: CachedEndpoint::default(),
                 run_jobs: CachedEndpoint::default(),
@@ -1581,6 +1941,7 @@ impl CheckSlot {
         Self {
             kind,
             finished: false,
+            last_confirmed_inactive: false,
             attempted: None,
             confirmed: None,
             fetched_ms: None,
@@ -1594,130 +1955,25 @@ impl CheckSlot {
         }
     }
 
-    /// Recomputes the cached capped PR rollup at most once per freshness or
-    /// closed/merged transition so subsequent `held`, `wire_status`, and
-    /// `project` reads under the process-wide lock stay O(1) without cloning
-    /// and sorting raw source vectors repeatedly.
-    fn expire_stale_sources(&mut self, now: Instant) {
-        let SlotKind::PullRequest {
-            pr_meta,
-            check_runs,
-            commit_statuses,
-            combined,
-            hint_sha,
-        } = &mut self.kind
-        else {
-            return;
-        };
-        let sha_mismatch = combined.as_ref().is_some_and(|entry| {
-            resolve_pr_head_sha(pr_meta, check_runs, commit_statuses, combined, hint_sha)
-                .and_then(PrHeadSha::confirmed_meta)
-                .is_some_and(|meta_sha| entry.sha != meta_sha)
-        });
-        if sha_mismatch {
-            *combined = None;
-            return;
-        }
-        let Some(entry) = combined.as_mut() else {
-            return;
-        };
-        if !self.finished && entry.valid_until.is_some_and(|until| now >= until) {
-            let sha = entry.sha.clone();
-            let fresh_cr = check_runs.fresh_data_for(&sha, now);
-            let fresh_cs = commit_statuses.fresh_data_for(&sha, now);
-            if fresh_cr.is_none() && fresh_cs.is_none() {
-                *combined = None;
-                return;
+    fn note_fresh_status(&mut self, status: TranscriptCiCheckStatus) {
+        match status {
+            TranscriptCiCheckStatus::Passed
+            | TranscriptCiCheckStatus::Failed
+            | TranscriptCiCheckStatus::Cancelled => {
+                self.last_confirmed_inactive = true;
             }
-            let cr_valid_at = fresh_cr.and_then(|_| check_runs.confirmed_at_for(&sha));
-            let cs_valid_at = fresh_cs.and_then(|_| commit_statuses.confirmed_at_for(&sha));
-            let valid_until = match (cr_valid_at, cs_valid_at) {
-                (Some(a), Some(b)) => Some(a.min(b) + STALE_ANSWER),
-                (Some(a), None) | (None, Some(a)) => Some(a + STALE_ANSWER),
-                (None, None) => None,
-            };
-            *combined = Some(build_combined_snapshot(
-                &sha,
-                fresh_cr,
-                fresh_cs,
-                valid_until,
-                pr_meta.data.as_ref(),
-            ));
-            return;
-        }
-        if let Some(closure) = pr_meta
-            .data
-            .as_ref()
-            .and_then(|m| m.closure)
-            .filter(|_| !entry.closed_settled)
-        {
-            if let Cow::Owned(settled) = settle_closed_pr_snapshot(
-                Cow::Borrowed(&entry.snapshot),
-                closure,
-                entry.any_source_incomplete,
-            ) {
-                entry.snapshot = settled;
+            TranscriptCiCheckStatus::Queued | TranscriptCiCheckStatus::Running => {
+                self.last_confirmed_inactive = false;
             }
-            entry.closed_settled = true;
+            TranscriptCiCheckStatus::Unknown => {}
         }
-    }
-
-    /// Returns the combined PR rollup only when its SHA matches the PR's
-    /// active `head_sha` (if known), and (for unfinished PRs) enforces
-    /// per-source freshness so an expired peer source is never projected as
-    /// fresh.
-    fn active_combined(&self, now: Instant) -> Option<Cow<'_, JobsSnapshot>> {
-        let SlotKind::PullRequest {
-            pr_meta,
-            check_runs,
-            commit_statuses,
-            combined,
-            hint_sha,
-        } = &self.kind
-        else {
-            return None;
-        };
-        let entry = combined.as_ref()?;
-        if let Some(meta_sha) =
-            resolve_pr_head_sha(pr_meta, check_runs, commit_statuses, combined, hint_sha)
-                .and_then(PrHeadSha::confirmed_meta)
-        {
-            if entry.sha != meta_sha {
-                return None;
-            }
-        }
-        let closure = pr_meta.data.as_ref().and_then(|m| m.closure);
-        if self.finished || entry.valid_until.is_none_or(|until| now < until) {
-            let borrowed = Cow::Borrowed(&entry.snapshot);
-            if let Some(closure) = closure.filter(|_| !entry.closed_settled) {
-                return Some(settle_closed_pr_snapshot(
-                    borrowed,
-                    closure,
-                    entry.any_source_incomplete,
-                ));
-            }
-            return Some(borrowed);
-        }
-        let sha = entry.sha.as_str();
-        let fresh_cr = check_runs.fresh_data_for(sha, now);
-        let fresh_cs = commit_statuses.fresh_data_for(sha, now);
-        if fresh_cr.is_none() && fresh_cs.is_none() {
-            return None;
-        }
-        let any_incomplete = fresh_cr.is_some_and(CheckRunsPayload::is_truncated)
-            || fresh_cs.is_some_and(CommitStatusesPayload::is_truncated);
-        let merged = Cow::Owned(merge_pr_jobs(fresh_cr, fresh_cs));
-        if let Some(closure) = closure {
-            return Some(settle_closed_pr_snapshot(merged, closure, any_incomplete));
-        }
-        Some(merged)
     }
 
     /// Returns workflow jobs only when they are authoritative: either the
     /// workflow is terminal (`finished`), or `run_jobs` is independently fresh
     /// AND confirmed at least as recently as `run_meta` (preventing stale
     /// cached jobs from overriding newer confirmed workflow metadata).
-    fn active_workflow_jobs(&self, now: Instant) -> Option<&JobsSnapshot> {
+    fn active_workflow_jobs(&self, now: Instant) -> Option<&WorkflowJobsPayload> {
         let SlotKind::WorkflowRun { run_meta, run_jobs } = &self.kind else {
             return None;
         };
@@ -1741,10 +1997,42 @@ impl CheckSlot {
         let SlotKind::WorkflowRun { run_meta, .. } = &self.kind else {
             return TranscriptCiCheckStatus::Unknown;
         };
-        if let Some(jobs) = self.active_workflow_jobs(now) {
-            return jobs.status;
+        let meta_valid = self.finished || run_meta.is_fresh(now);
+        // Terminal workflow metadata (`status == "completed"` with a concrete
+        // conclusion) is authoritative over partial/page-1 `/jobs` rollups.
+        if meta_valid {
+            if let Some(meta) = run_meta.data.as_ref() {
+                if meta.completed
+                    && matches!(
+                        meta.status,
+                        TranscriptCiCheckStatus::Passed
+                            | TranscriptCiCheckStatus::Failed
+                            | TranscriptCiCheckStatus::Cancelled
+                    )
+                {
+                    return meta.status;
+                }
+            }
         }
-        if self.finished || run_meta.is_fresh(now) {
+        if let Some(jobs) = self.active_workflow_jobs(now) {
+            if jobs.truncated
+                && matches!(
+                    jobs.snapshot.status,
+                    TranscriptCiCheckStatus::Passed | TranscriptCiCheckStatus::Cancelled
+                )
+            {
+                return if meta_valid {
+                    run_meta
+                        .data
+                        .as_ref()
+                        .map_or(TranscriptCiCheckStatus::Unknown, |m| m.status)
+                } else {
+                    TranscriptCiCheckStatus::Unknown
+                };
+            }
+            return jobs.snapshot.status;
+        }
+        if meta_valid {
             return run_meta
                 .data
                 .as_ref()
@@ -1755,17 +2043,17 @@ impl CheckSlot {
 
     /// The status a page shows: unknown once an unfinished answer no longer
     /// holds.
-    fn wire_status(&self, now: Instant) -> TranscriptCiCheckStatus {
-        match &self.kind {
-            SlotKind::PullRequest { .. } => {
-                let stale = !self.finished
-                    && self
-                        .confirmed
-                        .is_none_or(|at| now.duration_since(at) >= STALE_ANSWER);
+    fn wire_status(&mut self, now: Instant) -> TranscriptCiCheckStatus {
+        let finished = self.finished;
+        let confirmed = self.confirmed;
+        match &mut self.kind {
+            SlotKind::PullRequest(pr) => {
+                let stale =
+                    !finished && confirmed.is_none_or(|at| now.duration_since(at) >= STALE_ANSWER);
                 if stale {
                     TranscriptCiCheckStatus::Unknown
                 } else {
-                    self.active_combined(now)
+                    pr.sync_combined(finished, now, false)
                         .map_or(TranscriptCiCheckStatus::Unknown, |r| r.status)
                 }
             }
@@ -1773,9 +2061,17 @@ impl CheckSlot {
         }
     }
 
+    fn has_live_active_run_or_check(&self, now: Instant) -> bool {
+        match &self.kind {
+            SlotKind::WorkflowRun { .. } => true,
+            SlotKind::PullRequest(pr) => pr.has_fresh_active_check_run(now),
+        }
+    }
+
     fn is_permanently_closed(&self) -> bool {
         match &self.kind {
-            SlotKind::PullRequest { pr_meta, .. } => pr_meta
+            SlotKind::PullRequest(pr) => pr
+                .pr_meta
                 .data
                 .as_ref()
                 .map_or(self.finished, PrMeta::is_closed_or_merged),
@@ -1801,16 +2097,28 @@ impl CheckSlot {
             })
     }
 
-    fn held(&self, now: Instant) -> Held {
+    fn held(&mut self, now: Instant) -> Held {
         if self.finished {
             return Held::Finished;
         }
         match self.wire_status(now) {
-            TranscriptCiCheckStatus::Queued | TranscriptCiCheckStatus::Running => Held::Current,
+            TranscriptCiCheckStatus::Queued | TranscriptCiCheckStatus::Running => {
+                if self.has_live_active_run_or_check(now) {
+                    Held::CurrentLive
+                } else {
+                    Held::CurrentStatusOnly
+                }
+            }
             TranscriptCiCheckStatus::Passed
             | TranscriptCiCheckStatus::Failed
             | TranscriptCiCheckStatus::Cancelled => Held::Inactive,
-            TranscriptCiCheckStatus::Unknown => Held::Unknown,
+            TranscriptCiCheckStatus::Unknown => {
+                if self.last_confirmed_inactive {
+                    Held::Inactive
+                } else {
+                    Held::Unknown
+                }
+            }
         }
     }
 
@@ -1832,24 +2140,16 @@ impl CheckSlot {
         if newer_mention {
             self.latest_mention_ms = mention.updated_ms;
         }
-        if let SlotKind::PullRequest {
-            pr_meta,
-            check_runs,
-            commit_statuses,
-            combined,
-            hint_sha,
-        } = &mut self.kind
-        {
-            let known_sha =
-                resolve_pr_head_sha(pr_meta, check_runs, commit_statuses, combined, hint_sha)
-                    .and_then(PrHeadSha::observed);
+        if let SlotKind::PullRequest(pr) = &mut self.kind {
+            let known_sha = pr.resolve_head_sha().and_then(PrHeadSha::observed);
             let new_sha = mention.head_sha.as_ref().is_some_and(|sha| {
-                known_sha != Some(sha.as_str()) && hint_sha.as_ref() != Some(sha)
+                known_sha != Some(sha.as_str()) && pr.hint_sha.as_ref() != Some(sha)
             });
             if let Some(sha) = &mention.head_sha {
-                *hint_sha = Some(sha.clone());
+                pr.hint_sha = Some(sha.clone());
             }
-            let closed_or_merged = pr_meta
+            let closed_or_merged = pr
+                .pr_meta
                 .data
                 .as_ref()
                 .is_some_and(PrMeta::is_closed_or_merged);
@@ -1857,6 +2157,9 @@ impl CheckSlot {
             {
                 self.finished = false;
                 self.force_meta_refresh = true;
+                if new_sha {
+                    self.last_confirmed_inactive = false;
+                }
                 self.mention_generation = self.mention_generation.wrapping_add(1);
             }
         }
@@ -1876,30 +2179,23 @@ impl CheckSlot {
 
     fn pr_head_sha(&self) -> Option<&str> {
         match &self.kind {
-            SlotKind::PullRequest {
-                pr_meta,
-                check_runs,
-                commit_statuses,
-                combined,
-                hint_sha,
-            } => resolve_pr_head_sha(pr_meta, check_runs, commit_statuses, combined, hint_sha)
-                .map(PrHeadSha::as_str),
+            SlotKind::PullRequest(pr) => pr.resolve_head_sha().map(PrHeadSha::as_str),
             SlotKind::WorkflowRun { .. } => None,
         }
     }
 
     /// Snapshots only the projected/capped fields needed for transcript wire
-    /// rendering, avoiding deep clones of raw Check Runs / Commit Statuses
-    /// endpoint vectors under the poller lock and computing PR rollup at most
-    /// once for both status and card projection.
-    fn project(&self, now: Instant) -> SlotProjection {
-        match &self.kind {
-            SlotKind::PullRequest { pr_meta, .. } => {
-                let stale = !self.finished
-                    && self
-                        .confirmed
-                        .is_none_or(|at| now.duration_since(at) >= STALE_ANSWER);
-                let combined = self.active_combined(now).map(Cow::into_owned);
+    /// rendering, consuming the single `sync_combined` helper for both status
+    /// and card projection.
+    fn project(&mut self, now: Instant) -> SlotProjection {
+        let finished = self.finished;
+        let confirmed = self.confirmed;
+        let fetched_ms = self.fetched_ms;
+        match &mut self.kind {
+            SlotKind::PullRequest(pr) => {
+                let stale =
+                    !finished && confirmed.is_none_or(|at| now.duration_since(at) >= STALE_ANSWER);
+                let combined = pr.sync_combined(finished, now, false).cloned();
                 let status = if stale {
                     TranscriptCiCheckStatus::Unknown
                 } else {
@@ -1909,26 +2205,29 @@ impl CheckSlot {
                 };
                 SlotProjection {
                     kind: ProjectedKind::PullRequest {
-                        meta: pr_meta.data.clone(),
-                        head_sha: self.pr_head_sha().map(str::to_owned),
+                        meta: pr.pr_meta.data.clone(),
+                        head_sha: pr.resolve_head_sha().map(|h| h.as_str().to_owned()),
                         combined,
                     },
                     status,
-                    finished: self.finished,
-                    fetched_ms: self.fetched_ms,
+                    finished,
+                    fetched_ms,
                 }
             }
-            SlotKind::WorkflowRun { run_meta, .. } => {
+            SlotKind::WorkflowRun { .. } => {
                 let status = self.workflow_wire_status(now);
-                let jobs = self.active_workflow_jobs(now).cloned();
+                let jobs = self
+                    .active_workflow_jobs(now)
+                    .map(|payload| payload.snapshot.clone());
+                let meta = match &self.kind {
+                    SlotKind::WorkflowRun { run_meta, .. } => run_meta.data.clone(),
+                    SlotKind::PullRequest(_) => unreachable!(),
+                };
                 SlotProjection {
-                    kind: ProjectedKind::WorkflowRun {
-                        meta: run_meta.data.clone(),
-                        jobs,
-                    },
+                    kind: ProjectedKind::WorkflowRun { meta, jobs },
                     status,
-                    finished: self.finished,
-                    fetched_ms: self.fetched_ms,
+                    finished,
+                    fetched_ms,
                 }
             }
         }
@@ -2033,7 +2332,7 @@ impl SlotProjection {
                     title: meta.as_ref().and_then(|m| m.title.clone()),
                     branch: meta.as_ref().and_then(|m| m.branch.clone()),
                     head_sha: head_sha.or_else(|| mention.head_sha.clone()),
-                    pr_state: meta.as_ref().map(|m| m.pr_state.clone()),
+                    pr_state: meta.as_ref().map(|m| m.state.as_wire_str().to_owned()),
                     url: meta
                         .and_then(|m| m.html_url)
                         .or_else(|| Some(key.default_url())),
@@ -2174,6 +2473,29 @@ struct SecondaryRateLimitState {
     last_pause_duration: Duration,
 }
 
+impl SecondaryRateLimitState {
+    fn reset(&mut self) {
+        self.streak = 0;
+        self.throttled_endpoints.clear();
+        self.last_pause_until = None;
+        self.last_pause_duration = Duration::ZERO;
+    }
+
+    /// Resets the secondary backoff streak once a full quiet interval equal to
+    /// `last_pause_duration` has elapsed after the previous pause ended.
+    fn decay_if_quiet(&mut self, now: Instant) {
+        if self.streak == 0 {
+            return;
+        }
+        let quiet_elapsed = self
+            .last_pause_until
+            .is_some_and(|until| now >= until + self.last_pause_duration);
+        if quiet_elapsed {
+            self.reset();
+        }
+    }
+}
+
 /// Orthogonal rate-limit observation produced by inspecting an HTTP response.
 /// A response can BOTH deliver a valid semantic outcome (`200`, `304`, or an
 /// explicit permission `403`) AND trigger a proactive primary-quota pause
@@ -2215,8 +2537,8 @@ fn is_secondary_rate_limit_403(response: &HttpResponse) -> bool {
 }
 
 impl CiState {
-    fn held_for(&self, mention: &Mention, now: Instant) -> Held {
-        if let Some(slot) = self.slots.get(&mention.key) {
+    fn held_for(&mut self, mention: &Mention, now: Instant) -> Held {
+        if let Some(slot) = self.slots.get_mut(&mention.key) {
             slot.held(now)
         } else if self.known_finished.is_finished_for(mention) {
             Held::Finished
@@ -2283,6 +2605,9 @@ impl CiState {
             self.rate_limit_streak = self.rate_limit_streak.saturating_add(1);
             pause
         } else {
+            // Apply quiet-interval decay BEFORE choosing the next secondary
+            // backoff so an old streak never lingers across an idle day.
+            self.secondary.decay_if_quiet(now);
             self.secondary.generation = self.secondary.generation.wrapping_add(1);
             let pause = if let Some(retry_after) = response.retry_after_secs {
                 retry_after.clamp(1, MAX_SECONDARY_PAUSE_SECS)
@@ -2337,17 +2662,9 @@ impl CiState {
                     .throttled_endpoints
                     .remove(&(key.clone(), ep));
             }
-            let quiet_elapsed = self
-                .secondary
-                .last_pause_until
-                .is_some_and(|until| settled_now >= until + self.secondary.last_pause_duration);
-            if quiet_elapsed {
-                self.secondary.throttled_endpoints.clear();
-            }
+            self.secondary.decay_if_quiet(settled_now);
             if self.secondary.throttled_endpoints.is_empty() {
-                self.secondary.streak = 0;
-                self.secondary.last_pause_until = None;
-                self.secondary.last_pause_duration = Duration::ZERO;
+                self.secondary.reset();
             }
         }
     }
@@ -2374,8 +2691,6 @@ enum CommitEndpointOutcome {
     PermissionDenied,
     /// Rate-limited, transient, parse, or commit-level 404 error.
     RetryableError { needs_meta_refresh: bool },
-    /// No GitHub auth token available.
-    NoAuth,
 }
 
 /// Reason subsequent HTTP requests in the same poll must stop, orthogonal to
@@ -2403,7 +2718,9 @@ impl FetchStop {
 
 #[derive(Debug, Clone, Copy)]
 struct EndpointFetchResult {
-    outcome: CommitEndpointOutcome,
+    /// Endpoint evidence received, or `None` when stopped before any response
+    /// (for example `FetchStop::NoAuth`).
+    outcome: Option<CommitEndpointOutcome>,
     stop: FetchStop,
     partial_error: bool,
     confirmed_at: Option<Instant>,
@@ -2425,23 +2742,6 @@ enum FirstPageResponse<T> {
 struct PollOutcome {
     clean: bool,
     confirmed_endpoints: Vec<EndpointKind>,
-}
-
-fn pr_both_sources_complete(
-    check_runs: &CommitEndpointCache<CheckRunsPayload>,
-    commit_statuses: &CommitEndpointCache<CommitStatusesPayload>,
-    combined: Option<&CombinedSnapshot>,
-    sha: &str,
-) -> bool {
-    check_runs.is_confirmed_for(sha)
-        && check_runs
-            .data_for(sha)
-            .is_some_and(CheckRunsPayload::is_complete)
-        && commit_statuses.is_confirmed_for(sha)
-        && commit_statuses
-            .data_for(sha)
-            .is_some_and(CommitStatusesPayload::is_complete)
-        && combined.is_some_and(|c| c.sha == sha)
 }
 
 impl CiPoller {
@@ -2494,7 +2794,8 @@ impl CiPoller {
         let keep = |m: &Mention, held: Held| match held {
             _ if in_newest_turn(m) => true,
             Held::Finished | Held::Inactive => false,
-            Held::Current => active_recent(m),
+            Held::CurrentLive => true,
+            Held::CurrentStatusOnly => active_recent(m),
             Held::Unknown => unknown_recent(m),
         };
 
@@ -2553,15 +2854,6 @@ impl CiPoller {
         let now = self.clock.now();
         let mut state = lock(&self.state);
         let rate_limited = state.is_rate_limited(now);
-
-        // Pre-expire stale peer sources once per freshness transition so
-        // `held_for`, `wire_status`, and `project` reuse the cached capped
-        // rollup in O(1) under the lock.
-        for mention in candidates {
-            if let Some(slot) = state.slots.get_mut(&mention.key) {
-                slot.expire_stale_sources(now);
-            }
-        }
 
         // First collect PRs that will be kept so any known-duplicate workflow
         // runs can be skipped without consuming a `MAX_CI_CHECKS` slot.
@@ -2717,27 +3009,41 @@ impl CiPoller {
         if let Some(slot) = state.slots.get_mut(key) {
             let mention_moved = slot.mention_generation != snapshot.mention_generation;
             let live_hint_sha = match &slot.kind {
-                SlotKind::PullRequest { hint_sha, .. } => hint_sha.clone(),
+                SlotKind::PullRequest(pr) => pr.hint_sha.clone(),
+                SlotKind::WorkflowRun { .. } => None,
+            };
+            let snapshot_hint_sha = match &snapshot.kind {
+                SlotKind::PullRequest(pr) => pr.hint_sha.clone(),
                 SlotKind::WorkflowRun { .. } => None,
             };
             let snapshot_permanently_closed = snapshot.is_permanently_closed();
             slot.kind = snapshot.kind;
             if mention_moved {
-                if let SlotKind::PullRequest { hint_sha, .. } = &mut slot.kind {
+                let hint_changed = live_hint_sha.is_some() && live_hint_sha != snapshot_hint_sha;
+                if let SlotKind::PullRequest(pr) = &mut slot.kind {
                     if live_hint_sha.is_some() {
-                        *hint_sha = live_hint_sha;
+                        pr.hint_sha = live_hint_sha;
                     }
                 }
                 if snapshot_permanently_closed {
-                    slot.finished = true;
-                    slot.force_meta_refresh = false;
+                    // Never overwrite an incomplete poll's `finished = false`
+                    // just because the PR closed/merged.
+                    slot.finished = snapshot.finished;
+                    slot.force_meta_refresh = snapshot.force_meta_refresh;
+                    slot.last_confirmed_inactive = snapshot.last_confirmed_inactive;
                 } else {
                     slot.finished = false;
                     slot.force_meta_refresh = true;
+                    slot.last_confirmed_inactive = if hint_changed {
+                        false
+                    } else {
+                        snapshot.last_confirmed_inactive
+                    };
                 }
             } else {
                 slot.finished = snapshot.finished;
                 slot.force_meta_refresh = snapshot.force_meta_refresh;
+                slot.last_confirmed_inactive = snapshot.last_confirmed_inactive;
             }
             slot.attempted = Some(settled_now);
             slot.confirmed = snapshot.confirmed;
@@ -2793,9 +3099,9 @@ impl CiPoller {
                             stop,
                         },
                         None => FirstPageResponse::Finished(EndpointFetchResult {
-                            outcome: CommitEndpointOutcome::RetryableError {
+                            outcome: Some(CommitEndpointOutcome::RetryableError {
                                 needs_meta_refresh: false,
-                            },
+                            }),
                             stop,
                             partial_error: false,
                             confirmed_at: None,
@@ -2803,14 +3109,14 @@ impl CiPoller {
                         }),
                     },
                     304 => {
-                        if cache.data_for(sha).is_some() {
+                        if cache.payload_for(sha).is_some() {
                             if resp.etag.is_some() {
                                 cache.etag = resp.etag;
                             }
                             cache.sha = Some(sha.to_owned());
                             cache.confirmed_at = Some(resp_now);
                             FirstPageResponse::Finished(EndpointFetchResult {
-                                outcome: CommitEndpointOutcome::Confirmed { updated: false },
+                                outcome: Some(CommitEndpointOutcome::Confirmed { updated: false }),
                                 stop,
                                 partial_error: false,
                                 confirmed_at: Some(resp_now),
@@ -2819,9 +3125,9 @@ impl CiPoller {
                         } else {
                             cache.etag = None;
                             FirstPageResponse::Finished(EndpointFetchResult {
-                                outcome: CommitEndpointOutcome::RetryableError {
+                                outcome: Some(CommitEndpointOutcome::RetryableError {
                                     needs_meta_refresh: false,
-                                },
+                                }),
                                 stop,
                                 partial_error: false,
                                 confirmed_at: None,
@@ -2830,9 +3136,9 @@ impl CiPoller {
                         }
                     }
                     404 => FirstPageResponse::Finished(EndpointFetchResult {
-                        outcome: CommitEndpointOutcome::RetryableError {
+                        outcome: Some(CommitEndpointOutcome::RetryableError {
                             needs_meta_refresh: true,
-                        },
+                        }),
                         stop,
                         partial_error: false,
                         confirmed_at: None,
@@ -2840,11 +3146,12 @@ impl CiPoller {
                     }),
                     403 if !obs.response_throttled => {
                         // Explicit permission denial is orthogonal to proactive
-                        // primary-quota reserve pauses: always drop cached data
+                        // primary-quota reserve pauses: always clear any stale
+                        // payload and record `PermissionDenied` for this SHA
                         // while still propagating `stop` if reserve was crossed.
-                        cache.clear();
+                        cache.set_permission_denied(sha, resp_now);
                         FirstPageResponse::Finished(EndpointFetchResult {
-                            outcome: CommitEndpointOutcome::PermissionDenied,
+                            outcome: Some(CommitEndpointOutcome::PermissionDenied),
                             stop,
                             partial_error: false,
                             confirmed_at: None,
@@ -2852,9 +3159,9 @@ impl CiPoller {
                         })
                     }
                     _ => FirstPageResponse::Finished(EndpointFetchResult {
-                        outcome: CommitEndpointOutcome::RetryableError {
+                        outcome: Some(CommitEndpointOutcome::RetryableError {
                             needs_meta_refresh: false,
-                        },
+                        }),
                         stop,
                         partial_error: false,
                         confirmed_at: None,
@@ -2866,7 +3173,7 @@ impl CiPoller {
                 let check_now = self.clock.now();
                 lock(&self.state).auth_disabled_until = Some(check_now + TOKEN_TTL);
                 FirstPageResponse::Finished(EndpointFetchResult {
-                    outcome: CommitEndpointOutcome::NoAuth,
+                    outcome: None,
                     stop: FetchStop::NoAuth,
                     partial_error: false,
                     confirmed_at: None,
@@ -2885,9 +3192,9 @@ impl CiPoller {
                     FetchStop::None
                 };
                 FirstPageResponse::Finished(EndpointFetchResult {
-                    outcome: CommitEndpointOutcome::RetryableError {
+                    outcome: Some(CommitEndpointOutcome::RetryableError {
                         needs_meta_refresh: false,
-                    },
+                    }),
                     stop,
                     partial_error: false,
                     confirmed_at: None,
@@ -2920,12 +3227,9 @@ impl CiPoller {
                 unix_ms,
                 stop,
             } => {
-                cache.sha = Some(sha.to_owned());
-                cache.etag = etag;
-                cache.data = Some(parsed);
-                cache.confirmed_at = Some(at);
+                cache.set_payload(sha, etag, parsed, at);
                 EndpointFetchResult {
-                    outcome: CommitEndpointOutcome::Confirmed { updated: true },
+                    outcome: Some(CommitEndpointOutcome::Confirmed { updated: true }),
                     stop,
                     partial_error: false,
                     confirmed_at: Some(at),
@@ -2938,8 +3242,8 @@ impl CiPoller {
 
     /// Fetches `/commits/{sha}/check-runs`, preserving 1-page ETag 304 caching
     /// for complete single-page commits and paginating up to
-    /// `MAX_CHECK_RUN_PAGES` with check-run ID deduplication and overlap
-    /// detection when `total_count > 100`.
+    /// `MAX_CHECK_RUN_PAGES` with unified check-run ID collection, overlap
+    /// detection, and page-1 snapshot revalidation when `total_count > 100`.
     fn fetch_check_runs(
         &self,
         key: &CheckKey,
@@ -2972,54 +3276,32 @@ impl CiPoller {
             .total_count
             .unwrap_or(page1_raw_len)
             .max(page1_raw_len);
+        let is_multipage = max_total_count > page1_raw_len;
+        let page1_fingerprint = is_multipage.then(|| check_runs_page_fingerprint(&page1));
 
-        if max_total_count <= page1_raw_len {
-            // Single-page fast path: deduplicate by ID if IDs are present, and
-            // keep ETag 304 caching when the single page is complete.
-            let mut seen_ids: HashSet<u64> = HashSet::new();
-            let mut any_id = false;
-            let mut missing_id = false;
-            let mut saw_dup = false;
-            let mut jobs = Vec::with_capacity(page1.rows.len());
-            for row in page1.rows {
-                match row.id {
-                    Some(id) => {
-                        any_id = true;
-                        if seen_ids.insert(id) {
-                            if let Some(job) = row.job {
-                                jobs.push(job);
-                            }
-                        } else {
-                            saw_dup = true;
-                        }
-                    }
-                    None => {
-                        missing_id = true;
-                        if let Some(job) = row.job {
-                            jobs.push(job);
-                        }
-                    }
-                }
-            }
-            let mixed_ids = any_id && missing_id;
-            let observed = if any_id && !missing_id {
-                seen_ids.len() as u64
-            } else {
-                page1_raw_len
-            };
+        let mut collector = CheckRunCollector::new(page1.rows.len());
+        collector.ingest(page1.rows);
+
+        if !is_multipage {
+            let observed = collector.observed_count();
             let unshown_count =
                 u32::try_from(max_total_count.saturating_sub(observed)).unwrap_or(u32::MAX);
-            let complete = !saw_dup && !mixed_ids && unshown_count == 0;
-            cache.sha = Some(sha.to_owned());
-            cache.etag = complete.then_some(page1_etag).flatten();
-            cache.data = Some(CheckRunsPayload {
-                complete,
-                unshown_count,
-                jobs,
-            });
-            cache.confirmed_at = Some(page1_at);
+            let complete = !collector.missing_id
+                && !collector.saw_duplicate
+                && unshown_count == 0
+                && (collector.seen_ids.len() as u64) >= max_total_count;
+            cache.set_payload(
+                sha,
+                complete.then_some(page1_etag).flatten(),
+                CheckRunsPayload {
+                    complete,
+                    unshown_count,
+                    jobs: collector.jobs,
+                },
+                page1_at,
+            );
             return EndpointFetchResult {
-                outcome: CommitEndpointOutcome::Confirmed { updated: true },
+                outcome: Some(CommitEndpointOutcome::Confirmed { updated: true }),
                 stop,
                 partial_error: false,
                 confirmed_at: Some(page1_at),
@@ -3027,46 +3309,14 @@ impl CiPoller {
             };
         }
 
-        // Multi-page commit (>100 check runs): deduplicate by `id: u64`, track
-        // `max_total_count`, and treat any overlap, missing ID, or page error
-        // as incomplete (`complete = false`).
-        let mut seen_ids: HashSet<u64> = HashSet::new();
-        let mut jobs: Vec<TranscriptCiJob> = Vec::with_capacity(page1.rows.len());
-        let mut raw_fetched: u64 = page1_raw_len;
-        let mut missing_id = false;
-        let mut saw_overlap = false;
-        for row in page1.rows {
-            match row.id {
-                Some(id) => {
-                    if seen_ids.insert(id) {
-                        if let Some(job) = row.job {
-                            jobs.push(job);
-                        }
-                    } else {
-                        saw_overlap = true;
-                    }
-                }
-                None => {
-                    missing_id = true;
-                    if let Some(job) = row.job {
-                        jobs.push(job);
-                    }
-                }
-            }
-        }
-
         let mut partial_error = false;
         let mut stopped_early = false;
+        let mut pages_fetched = 1usize;
         let mut last_at = page1_at;
         let mut last_unix_ms = page1_unix_ms;
 
         for page in 2..=MAX_CHECK_RUN_PAGES {
-            let progress = if missing_id {
-                raw_fetched
-            } else {
-                seen_ids.len() as u64
-            };
-            if progress >= max_total_count {
+            if collector.observed_count() >= max_total_count {
                 break;
             }
             if stop.should_stop_further_requests() {
@@ -3094,6 +3344,7 @@ impl CiPoller {
                     }
                     if page_resp.status == 200 {
                         if let Some(parsed) = parse_check_runs_page(&page_resp.body) {
+                            pages_fetched += 1;
                             last_at = p_now;
                             last_unix_ms = p_unix_ms;
                             if let Some(tc) = parsed.total_count {
@@ -3103,30 +3354,8 @@ impl CiPoller {
                             if page_len == 0 {
                                 break;
                             }
-                            let mut new_distinct = 0usize;
-                            for row in parsed.rows {
-                                match row.id {
-                                    Some(id) => {
-                                        if seen_ids.insert(id) {
-                                            new_distinct += 1;
-                                            if let Some(job) = row.job {
-                                                jobs.push(job);
-                                            }
-                                        } else {
-                                            saw_overlap = true;
-                                        }
-                                    }
-                                    None => {
-                                        missing_id = true;
-                                        new_distinct += 1;
-                                        if let Some(job) = row.job {
-                                            jobs.push(job);
-                                        }
-                                    }
-                                }
-                            }
-                            raw_fetched = raw_fetched.saturating_add(page_len as u64);
-                            if page_len < 100 || new_distinct == 0 {
+                            let added = collector.ingest(parsed.rows);
+                            if page_len < 100 || added == 0 {
                                 break;
                             }
                         } else {
@@ -3159,32 +3388,102 @@ impl CiPoller {
             }
         }
 
-        let observed_count = if missing_id {
-            raw_fetched
-        } else {
-            seen_ids.len() as u64
-        };
+        let observed_count = collector.observed_count();
         let unshown_count =
             u32::try_from(max_total_count.saturating_sub(observed_count)).unwrap_or(u32::MAX);
-        let complete = !partial_error
+        let tentative_complete = !partial_error
             && !stopped_early
-            && !missing_id
-            && !saw_overlap
+            && !collector.missing_id
+            && !collector.saw_duplicate
             && unshown_count == 0
-            && (seen_ids.len() as u64) >= max_total_count;
+            && (collector.seen_ids.len() as u64) >= max_total_count;
 
-        cache.sha = Some(sha.to_owned());
+        // Multi-page offset traversal can miss a same-count latest-attempt
+        // replacement on page 1 (e.g., rerun replacing ID 101 with queued ID
+        // 102 before page 2). Revalidate page 1 via `If-None-Match` (0 quota on
+        // 304) to confirm snapshot consistency before marking complete.
+        let complete = if tentative_complete && pages_fetched > 1 {
+            if stop.should_stop_further_requests() {
+                false
+            } else {
+                match self.client.get(&page1_path, page1_etag.as_deref()) {
+                    Ok(reval_resp) => {
+                        let r_now = self.clock.now();
+                        let r_unix_ms = self.clock.unix_ms();
+                        let obs = {
+                            let mut state = lock(&self.state);
+                            state.record_rate_limit_headers(
+                                key,
+                                EndpointKind::CheckRuns,
+                                &reval_resp,
+                                r_now,
+                                r_unix_ms,
+                            )
+                        };
+                        if obs.global_paused {
+                            stop = stop.merge(FetchStop::RateLimited);
+                        }
+                        match reval_resp.status {
+                            304 => {
+                                last_at = r_now;
+                                last_unix_ms = r_unix_ms;
+                                true
+                            }
+                            200 => {
+                                last_at = r_now;
+                                last_unix_ms = r_unix_ms;
+                                if let Some(reval_page) = parse_check_runs_page(&reval_resp.body) {
+                                    page1_fingerprint.as_ref().is_some_and(|fp| {
+                                        check_runs_page_fingerprint(&reval_page) == *fp
+                                    })
+                                } else {
+                                    partial_error = true;
+                                    false
+                                }
+                            }
+                            _ => {
+                                partial_error = true;
+                                false
+                            }
+                        }
+                    }
+                    Err(HttpError::NoAuth) => {
+                        lock(&self.state).auth_disabled_until = Some(self.clock.now() + TOKEN_TTL);
+                        stop = FetchStop::NoAuth;
+                        partial_error = true;
+                        false
+                    }
+                    Err(HttpError::Transient(err)) => {
+                        tracing::debug!(
+                            error = %err,
+                            "ci checks: transient GitHub check-runs page-1 revalidation error"
+                        );
+                        if lock(&self.state).is_rate_limited(self.clock.now()) {
+                            stop = stop.merge(FetchStop::RateLimited);
+                        }
+                        partial_error = true;
+                        false
+                    }
+                }
+            }
+        } else {
+            tentative_complete
+        };
+
         // Do not cache a page-1 ETag across multi-page results: page 2+
         // can change while page 1's ETag stays identical.
-        cache.etag = None;
-        cache.data = Some(CheckRunsPayload {
-            complete,
-            unshown_count,
-            jobs,
-        });
-        cache.confirmed_at = Some(last_at);
+        cache.set_payload(
+            sha,
+            None,
+            CheckRunsPayload {
+                complete,
+                unshown_count,
+                jobs: collector.jobs,
+            },
+            last_at,
+        );
         EndpointFetchResult {
-            outcome: CommitEndpointOutcome::Confirmed { updated: true },
+            outcome: Some(CommitEndpointOutcome::Confirmed { updated: true }),
             stop,
             partial_error,
             confirmed_at: Some(last_at),
@@ -3199,21 +3498,15 @@ impl CiPoller {
         number: u64,
         slot: &mut CheckSlot,
     ) -> PollOutcome {
-        let SlotKind::PullRequest {
-            pr_meta,
-            check_runs,
-            commit_statuses,
-            combined,
-            hint_sha,
-        } = &mut slot.kind
-        else {
+        let SlotKind::PullRequest(pr) = &mut slot.kind else {
             return PollOutcome::default();
         };
 
         let start_now = self.clock.now();
-        let need_pr_meta = pr_meta.data.is_none()
+        let need_pr_meta = pr.pr_meta.data.is_none()
             || slot.force_meta_refresh
-            || pr_meta
+            || pr
+                .pr_meta
                 .fetched_at
                 .is_none_or(|at| start_now.duration_since(at) >= PR_META_REFRESH);
 
@@ -3222,7 +3515,7 @@ impl CiPoller {
 
         if need_pr_meta {
             let path = format!("/repos/{repo}/pulls/{number}");
-            match self.client.get(&path, pr_meta.etag.as_deref()) {
+            match self.client.get(&path, pr.pr_meta.etag.as_deref()) {
                 Ok(resp) => {
                     let resp_now = self.clock.now();
                     let resp_unix_ms = self.clock.unix_ms();
@@ -3239,30 +3532,33 @@ impl CiPoller {
                     match resp.status {
                         200 => {
                             if let Some(meta) = parse_pr_meta(&resp.body) {
-                                let prev_sha = resolve_pr_head_sha(
-                                    pr_meta,
-                                    check_runs,
-                                    commit_statuses,
-                                    combined,
-                                    hint_sha,
-                                )
-                                .and_then(PrHeadSha::observed);
+                                let prev_sha = pr.resolve_head_sha().and_then(PrHeadSha::observed);
+                                let prev_closed = pr
+                                    .pr_meta
+                                    .data
+                                    .as_ref()
+                                    .is_some_and(PrMeta::is_closed_or_merged);
                                 let head_moved = meta.head_sha.as_deref().is_some_and(|new_sha| {
                                     prev_sha.is_some_and(|old| old != new_sha)
                                 });
+                                let reopened = prev_closed && !meta.is_closed_or_merged();
                                 if head_moved {
                                     // Commit SHA moved: immediately invalidate old endpoint
-                                    // caches, combined rollup, and confirmation timestamps so
-                                    // old SHA jobs can never be published under the new SHA.
-                                    check_runs.clear();
-                                    commit_statuses.clear();
-                                    *combined = None;
+                                    // caches, combined rollup, confirmation timestamps, and
+                                    // earlier-turn inactive retention so old SHA jobs never
+                                    // bleed into the new SHA.
+                                    pr.check_runs.clear();
+                                    pr.commit_statuses.clear();
+                                    pr.combined = None;
                                     slot.confirmed = None;
                                     slot.fetched_ms = None;
+                                    slot.last_confirmed_inactive = false;
+                                } else if reopened {
+                                    slot.last_confirmed_inactive = false;
                                 }
-                                pr_meta.etag = resp.etag;
-                                pr_meta.data = Some(meta);
-                                pr_meta.fetched_at = Some(resp_now);
+                                pr.pr_meta.etag = resp.etag;
+                                pr.pr_meta.data = Some(meta);
+                                pr.pr_meta.fetched_at = Some(resp_now);
                                 slot.force_meta_refresh = false;
                                 confirmed_endpoints.push(EndpointKind::PrMeta);
                             } else {
@@ -3270,27 +3566,28 @@ impl CiPoller {
                             }
                         }
                         304 => {
-                            if pr_meta.data.is_some() {
+                            if pr.pr_meta.data.is_some() {
                                 if resp.etag.is_some() {
-                                    pr_meta.etag = resp.etag;
+                                    pr.pr_meta.etag = resp.etag;
                                 }
-                                pr_meta.fetched_at = Some(resp_now);
+                                pr.pr_meta.fetched_at = Some(resp_now);
                                 slot.force_meta_refresh = false;
                                 confirmed_endpoints.push(EndpointKind::PrMeta);
                             } else {
-                                pr_meta.etag = None;
+                                pr.pr_meta.etag = None;
                                 meta_error = true;
                             }
                         }
                         404 => {
                             // Clear any stale positive snapshot before stamping the
                             // terminal 404 negative result as fresh.
-                            pr_meta.clear();
-                            check_runs.clear();
-                            commit_statuses.clear();
-                            *combined = None;
+                            pr.pr_meta.clear();
+                            pr.check_runs.clear();
+                            pr.commit_statuses.clear();
+                            pr.combined = None;
                             slot.confirmed = None;
                             slot.finished = true;
+                            slot.last_confirmed_inactive = false;
                             slot.force_meta_refresh = false;
                             slot.fetched_ms = Some(resp_unix_ms);
                             slot.consecutive_errors = 0;
@@ -3301,48 +3598,21 @@ impl CiPoller {
                         }
                     }
                     if obs.global_paused || meta_error {
-                        // If the PR just transitioned to closed/merged, settle
-                        // any existing combined rollup once in place.
-                        if let (Some(closure), Some(entry)) = (
-                            pr_meta.data.as_ref().and_then(|m| m.closure),
-                            combined.as_mut().filter(|e| !e.closed_settled),
-                        ) {
-                            if let Cow::Owned(settled) = settle_closed_pr_snapshot(
-                                Cow::Borrowed(&entry.snapshot),
-                                closure,
-                                entry.any_source_incomplete,
-                            ) {
-                                entry.snapshot = settled;
-                            }
-                            entry.closed_settled = true;
-                        }
-                        // Never advance `confirmed` or `fetched_ms` from PR metadata alone,
-                        // and ONLY mark a closed/merged PR permanently finished when BOTH
-                        // commit sources are confirmed AND complete for `sha`.
-                        let both_complete = resolve_pr_head_sha(
-                            pr_meta,
-                            check_runs,
-                            commit_statuses,
-                            combined,
-                            hint_sha,
-                        )
-                        .and_then(PrHeadSha::confirmed_meta)
-                        .is_some_and(|sha| {
-                            pr_both_sources_complete(
-                                check_runs,
-                                commit_statuses,
-                                combined.as_ref(),
-                                sha,
-                            )
+                        // Refresh/settle (or invalidate on reopen) via the single
+                        // rollup owner before checking whether a closed/merged PR
+                        // can legally become terminal.
+                        let _ = pr.sync_combined(slot.finished, resp_now, false);
+                        let closed_complete = pr.current_closure().is_some_and(|closure| {
+                            pr.resolve_head_sha()
+                                .and_then(PrHeadSha::confirmed_meta)
+                                .is_some_and(|sha| {
+                                    pr.sources_complete_for_closure(sha, resp_now, closure)
+                                })
                         });
                         if obs.global_paused
                             && !meta_error
                             && !slot.force_meta_refresh
-                            && pr_meta
-                                .data
-                                .as_ref()
-                                .is_some_and(PrMeta::is_closed_or_merged)
-                            && both_complete
+                            && closed_complete
                         {
                             slot.finished = true;
                         }
@@ -3366,13 +3636,10 @@ impl CiPoller {
             }
         }
 
-        let head_sha =
-            resolve_pr_head_sha(pr_meta, check_runs, commit_statuses, combined, hint_sha).and_then(
-                |resolved| match resolved {
-                    PrHeadSha::ConfirmedMeta(sha) | PrHeadSha::Hint(sha) => Some(sha.to_owned()),
-                    PrHeadSha::CachedEndpoint(_) => hint_sha.clone(),
-                },
-            );
+        let head_sha = pr.resolve_head_sha().and_then(|resolved| match resolved {
+            PrHeadSha::ConfirmedMeta(sha) | PrHeadSha::Hint(sha) => Some(sha.to_owned()),
+            PrHeadSha::CachedEndpoint(_) => pr.hint_sha.clone(),
+        });
 
         let mut stop = if lock(&self.state).is_rate_limited(self.clock.now()) {
             FetchStop::RateLimited
@@ -3385,12 +3652,12 @@ impl CiPoller {
             let mut cs_res: Option<EndpointFetchResult> = None;
 
             if !stop.should_stop_further_requests() {
-                let res = self.fetch_check_runs(key, repo, sha, check_runs);
+                let res = self.fetch_check_runs(key, repo, sha, &mut pr.check_runs);
                 if matches!(
                     res.outcome,
-                    CommitEndpointOutcome::RetryableError {
+                    Some(CommitEndpointOutcome::RetryableError {
                         needs_meta_refresh: true
-                    }
+                    })
                 ) {
                     slot.force_meta_refresh = true;
                 }
@@ -3399,12 +3666,12 @@ impl CiPoller {
             }
 
             if !stop.should_stop_further_requests() {
-                let res = self.fetch_commit_statuses(key, repo, sha, commit_statuses);
+                let res = self.fetch_commit_statuses(key, repo, sha, &mut pr.commit_statuses);
                 if matches!(
                     res.outcome,
-                    CommitEndpointOutcome::RetryableError {
+                    Some(CommitEndpointOutcome::RetryableError {
                         needs_meta_refresh: true
-                    }
+                    })
                 ) {
                     slot.force_meta_refresh = true;
                 }
@@ -3412,22 +3679,22 @@ impl CiPoller {
                 cs_res = Some(res);
             }
 
-            let cr_confirmed = cr_res
-                .as_ref()
-                .is_some_and(|r| matches!(r.outcome, CommitEndpointOutcome::Confirmed { .. }));
-            let cs_confirmed = cs_res
-                .as_ref()
-                .is_some_and(|r| matches!(r.outcome, CommitEndpointOutcome::Confirmed { .. }));
+            let cr_confirmed = cr_res.as_ref().is_some_and(|r| {
+                matches!(r.outcome, Some(CommitEndpointOutcome::Confirmed { .. }))
+            });
+            let cs_confirmed = cs_res.as_ref().is_some_and(|r| {
+                matches!(r.outcome, Some(CommitEndpointOutcome::Confirmed { .. }))
+            });
             let cr_updated = cr_res.as_ref().is_some_and(|r| {
                 matches!(
                     r.outcome,
-                    CommitEndpointOutcome::Confirmed { updated: true }
+                    Some(CommitEndpointOutcome::Confirmed { updated: true })
                 )
             });
             let cs_updated = cs_res.as_ref().is_some_and(|r| {
                 matches!(
                     r.outcome,
-                    CommitEndpointOutcome::Confirmed { updated: true }
+                    Some(CommitEndpointOutcome::Confirmed { updated: true })
                 )
             });
             let cr_partial_err = cr_res.as_ref().is_some_and(|r| r.partial_error);
@@ -3438,70 +3705,34 @@ impl CiPoller {
                 confirmed_endpoints.push(EndpointKind::CommitStatuses);
             }
 
-            // Evaluate per-source freshness against the post-response clock so
-            // slow multi-page polls never publish already-expired data.
+            // Evaluate per-source freshness against the post-response clock via
+            // the single rollup owner (handling updates, expiry, and state
+            // transitions including `Closed -> Open` reopen).
             let eval_now = self.clock.now();
-            let fresh_cr = check_runs.fresh_data_for(sha, eval_now);
-            let fresh_cs = commit_statuses.fresh_data_for(sha, eval_now);
-            let cr_valid_at = fresh_cr.and_then(|_| check_runs.confirmed_at_for(sha));
-            let cs_valid_at = fresh_cs.and_then(|_| commit_statuses.confirmed_at_for(sha));
-            let valid_until = match (cr_valid_at, cs_valid_at) {
-                (Some(a), Some(b)) => Some(a.min(b) + STALE_ANSWER),
-                (Some(a), None) | (None, Some(a)) => Some(a + STALE_ANSWER),
-                (None, None) => None,
-            };
-            let pr_closed = pr_meta
-                .data
-                .as_ref()
-                .is_some_and(PrMeta::is_closed_or_merged);
-
-            if fresh_cr.is_none() && fresh_cs.is_none() {
-                *combined = None;
-            } else {
-                let needs_rebuild = cr_updated
-                    || cs_updated
-                    || combined.as_ref().is_none_or(|c| {
-                        c.sha != sha
-                            || c.includes_check_runs != fresh_cr.is_some()
-                            || c.includes_commit_statuses != fresh_cs.is_some()
-                            || (pr_closed && !c.closed_settled)
-                    });
-                if needs_rebuild {
-                    *combined = Some(build_combined_snapshot(
-                        sha,
-                        fresh_cr,
-                        fresh_cs,
-                        valid_until,
-                        pr_meta.data.as_ref(),
-                    ));
-                } else if let Some(entry) = combined.as_mut() {
-                    entry.valid_until = valid_until;
-                }
-            }
+            let _ = pr.sync_combined(slot.finished, eval_now, cr_updated || cs_updated);
 
             let confirmed_any_source = cr_confirmed || cs_confirmed;
-            let cr_retryable_err = cr_res
-                .as_ref()
-                .is_some_and(|r| matches!(r.outcome, CommitEndpointOutcome::RetryableError { .. }));
-            let cs_retryable_err = cs_res
-                .as_ref()
-                .is_some_and(|r| matches!(r.outcome, CommitEndpointOutcome::RetryableError { .. }));
+            let cr_retryable_err = cr_res.as_ref().is_some_and(|r| {
+                matches!(
+                    r.outcome,
+                    Some(CommitEndpointOutcome::RetryableError { .. })
+                )
+            });
+            let cs_retryable_err = cs_res.as_ref().is_some_and(|r| {
+                matches!(
+                    r.outcome,
+                    Some(CommitEndpointOutcome::RetryableError { .. })
+                )
+            });
             let any_retryable_err = cr_retryable_err || cr_partial_err || cs_retryable_err;
-            let any_no_auth = matches!(stop, FetchStop::NoAuth)
-                || cr_res
-                    .as_ref()
-                    .is_some_and(|r| matches!(r.outcome, CommitEndpointOutcome::NoAuth))
-                || cs_res
-                    .as_ref()
-                    .is_some_and(|r| matches!(r.outcome, CommitEndpointOutcome::NoAuth));
-            let both_denied = cr_res
-                .as_ref()
-                .is_some_and(|r| matches!(r.outcome, CommitEndpointOutcome::PermissionDenied))
-                && cs_res
-                    .as_ref()
-                    .is_some_and(|r| matches!(r.outcome, CommitEndpointOutcome::PermissionDenied));
+            let any_no_auth = matches!(stop, FetchStop::NoAuth);
+            let both_denied = cr_res.as_ref().is_some_and(|r| {
+                matches!(r.outcome, Some(CommitEndpointOutcome::PermissionDenied))
+            }) && cs_res.as_ref().is_some_and(|r| {
+                matches!(r.outcome, Some(CommitEndpointOutcome::PermissionDenied))
+            });
 
-            if confirmed_any_source {
+            let fresh_status = if confirmed_any_source {
                 let latest_at = [
                     cr_res.as_ref().and_then(|r| r.confirmed_at),
                     cs_res.as_ref().and_then(|r| r.confirmed_at),
@@ -3521,47 +3752,48 @@ impl CiPoller {
                 slot.confirmed = Some(latest_at);
                 slot.fetched_ms = Some(latest_unix_ms);
                 slot.consecutive_errors = 0;
-            } else if any_retryable_err || both_denied {
-                if combined.is_none() {
-                    slot.confirmed = None;
+                pr.combined.as_ref().map(|c| c.snapshot.status)
+            } else {
+                if any_retryable_err || both_denied {
+                    if pr.combined.is_none() {
+                        slot.confirmed = None;
+                    }
+                    slot.consecutive_errors = slot.consecutive_errors.saturating_add(1);
                 }
-                slot.consecutive_errors = slot.consecutive_errors.saturating_add(1);
-            }
-
-            let both_complete =
-                pr_both_sources_complete(check_runs, commit_statuses, combined.as_ref(), sha);
+                None
+            };
 
             // An open PR settles only when BOTH Check Runs (non-empty,
             // complete) and Commit Statuses (complete) were confirmed on this
-            // poll and all merged jobs completed. Note that a proactive quota
-            // pause triggered by the final successful response pauses further
-            // requests without blocking terminal completion!
-            let open_pr_done = pr_meta.data.is_some()
-                && both_complete
+            // poll and are currently fresh in `combined` with all jobs done.
+            let open_pr_done = pr.pr_meta.data.is_some()
+                && pr.current_closure().is_none()
                 && cr_confirmed
                 && cs_confirmed
-                && check_runs
-                    .data_for(sha)
-                    .is_some_and(|cr| !cr.jobs.is_empty())
-                && combined
-                    .as_ref()
-                    .is_some_and(|c| c.sha == sha && c.snapshot.all_completed);
+                && pr.sources_complete_for_open(sha, eval_now);
 
-            // A closed/merged PR settles only when BOTH sources are confirmed
-            // and complete for `sha` (never from a recoverably partial rollup).
-            let closed_pr_done = pr_closed && both_complete;
+            // A closed/merged PR settles only when BOTH sources are currently
+            // resolved (fresh & complete in `combined`, or explicitly
+            // `PermissionDenied`) — never from an expired/dropped or partial
+            // source.
+            let closed_pr_done = pr
+                .current_closure()
+                .is_some_and(|closure| pr.sources_complete_for_closure(sha, eval_now, closure));
 
             slot.finished = !any_retryable_err
                 && !any_no_auth
                 && !slot.force_meta_refresh
                 && (closed_pr_done || open_pr_done);
 
-            let any_permission_denied = cr_res
-                .as_ref()
-                .is_some_and(|r| matches!(r.outcome, CommitEndpointOutcome::PermissionDenied))
-                || cs_res
-                    .as_ref()
-                    .is_some_and(|r| matches!(r.outcome, CommitEndpointOutcome::PermissionDenied));
+            if let Some(status) = fresh_status {
+                slot.note_fresh_status(status);
+            }
+
+            let any_permission_denied = cr_res.as_ref().is_some_and(|r| {
+                matches!(r.outcome, Some(CommitEndpointOutcome::PermissionDenied))
+            }) || cs_res.as_ref().is_some_and(|r| {
+                matches!(r.outcome, Some(CommitEndpointOutcome::PermissionDenied))
+            });
 
             PollOutcome {
                 clean: !confirmed_endpoints.is_empty()
@@ -3573,10 +3805,7 @@ impl CiPoller {
                 confirmed_endpoints,
             }
         } else {
-            let pr_closed = pr_meta
-                .data
-                .as_ref()
-                .is_some_and(PrMeta::is_closed_or_merged);
+            let pr_closed = pr.current_closure().is_some();
             slot.finished = !meta_error && !slot.force_meta_refresh && pr_closed;
             PollOutcome {
                 clean: !confirmed_endpoints.is_empty()
@@ -3655,6 +3884,7 @@ impl CiPoller {
                         run_jobs.clear();
                         slot.confirmed = None;
                         slot.finished = true;
+                        slot.last_confirmed_inactive = false;
                         slot.fetched_ms = Some(resp_unix_ms);
                         slot.consecutive_errors = 0;
                         return PollOutcome::default();
@@ -3664,15 +3894,19 @@ impl CiPoller {
                     }
                 }
                 if paused_during_run || meta_error {
-                    if let Some((at, unix_ms)) = meta_confirmed_at {
+                    let meta_status = meta_confirmed_at.and_then(|(at, unix_ms)| {
                         slot.confirmed = Some(at);
                         slot.fetched_ms = Some(unix_ms);
-                    }
+                        run_meta.data.as_ref().map(|m| m.status)
+                    });
                     slot.consecutive_errors = if meta_error {
                         slot.consecutive_errors.saturating_add(1)
                     } else {
                         0
                     };
+                    if let Some(status) = meta_status {
+                        slot.note_fresh_status(status);
+                    }
                     return PollOutcome::default();
                 }
             }
@@ -3723,8 +3957,16 @@ impl CiPoller {
                             if resp.etag.is_some() {
                                 run_jobs.etag = resp.etag;
                             }
-                            if jobs.total == 0 {
-                                jobs.status = fallback_status;
+                            if jobs.snapshot.total == 0
+                                || (jobs.truncated
+                                    && matches!(
+                                        jobs.snapshot.status,
+                                        TranscriptCiCheckStatus::Passed
+                                            | TranscriptCiCheckStatus::Cancelled
+                                            | TranscriptCiCheckStatus::Unknown
+                                    ))
+                            {
+                                jobs.snapshot.status = fallback_status;
                             }
                             run_jobs.fetched_at = Some(resp_now);
                             jobs_confirmed_at = Some((resp_now, resp_unix_ms));
@@ -3769,17 +4011,33 @@ impl CiPoller {
             slot.consecutive_errors = 0;
         }
 
-        // A completed workflow becomes terminal once BOTH `run_meta` (completed)
-        // and `run_jobs` are confirmed on this poll, even if the final `/jobs`
-        // response also crossed the proactive primary-quota reserve.
+        // A completed workflow becomes terminal once `run_jobs` is confirmed
+        // and EITHER `run_meta` carries a confirmed terminal conclusion
+        // (`Passed`/`Failed`/`Cancelled`, authoritative even if `/jobs` page 1
+        // was truncated) OR `run_meta` is completed and `/jobs` is complete.
         let meta_completed = run_meta.data.as_ref().is_some_and(|meta| meta.completed);
+        let meta_terminal = run_meta.data.as_ref().is_some_and(|meta| {
+            meta.completed
+                && matches!(
+                    meta.status,
+                    TranscriptCiCheckStatus::Passed
+                        | TranscriptCiCheckStatus::Failed
+                        | TranscriptCiCheckStatus::Cancelled
+                )
+        });
+        let jobs_complete = run_jobs.data.as_ref().is_some_and(|jobs| !jobs.truncated);
         slot.finished = !meta_error
             && !jobs_error
             && !jobs_no_auth
             && !jobs_permission_denied
-            && meta_completed
             && jobs_confirmed_at.is_some()
-            && run_jobs.data.is_some();
+            && run_jobs.data.is_some()
+            && (meta_terminal || (meta_completed && jobs_complete));
+
+        if jobs_confirmed_at.is_some() || meta_confirmed_at.is_some() {
+            let wf_status = slot.workflow_wire_status(self.clock.now());
+            slot.note_fresh_status(wf_status);
+        }
 
         PollOutcome {
             clean: !confirmed_endpoints.is_empty()
@@ -4735,13 +4993,12 @@ pub(super) fn seed_finished_pr_for_test(
     };
     let now = CI_POLLER.clock.now();
     let slot = CheckSlot {
-        kind: SlotKind::PullRequest {
+        kind: SlotKind::PullRequest(PrSlotState {
             pr_meta: CachedEndpoint {
                 etag: None,
                 data: Some(PrMeta {
                     title: Some(title.to_owned()),
-                    pr_state: "merged".to_owned(),
-                    closure: Some(PrClosure::Merged),
+                    state: PrState::Merged,
                     branch: Some("test-branch".to_owned()),
                     head_sha: Some("deadbeef1234".to_owned()),
                     html_url: Some(key.default_url()),
@@ -4752,21 +5009,21 @@ pub(super) fn seed_finished_pr_for_test(
             check_runs: CommitEndpointCache {
                 sha: Some("deadbeef1234".to_owned()),
                 etag: None,
-                data: Some(CheckRunsPayload {
+                data: Some(CommitEndpointData::Payload(CheckRunsPayload {
                     complete: true,
                     unshown_count: 0,
                     jobs: Vec::new(),
-                }),
+                })),
                 confirmed_at: Some(now),
             },
             commit_statuses: CommitEndpointCache {
                 sha: Some("deadbeef1234".to_owned()),
                 etag: None,
-                data: Some(CommitStatusesPayload {
+                data: Some(CommitEndpointData::Payload(CommitStatusesPayload {
                     aggregate_state: Some(TranscriptCiCheckStatus::Passed),
                     unshown_count: 0,
                     jobs: Vec::new(),
-                }),
+                })),
                 confirmed_at: Some(now),
             },
             combined: Some(CombinedSnapshot {
@@ -4785,12 +5042,12 @@ pub(super) fn seed_finished_pr_for_test(
                 valid_until: Some(now + STALE_ANSWER),
                 includes_check_runs: true,
                 includes_commit_statuses: true,
-                any_source_incomplete: false,
-                closed_settled: true,
+                settled_for: Some(PrState::Merged),
             }),
             hint_sha: Some("deadbeef1234".to_owned()),
-        },
+        }),
         finished: true,
+        last_confirmed_inactive: true,
         attempted: Some(now),
         confirmed: Some(now),
         fetched_ms: Some(updated_ms),
@@ -5052,6 +5309,7 @@ mod tests {
                     json!({
                         "check_runs": [
                             {
+                                "id": 1,
                                 "name": "cargo-test",
                                 "status": "in_progress",
                                 "conclusion": null,
@@ -5059,6 +5317,7 @@ mod tests {
                                 "html_url": "https://github.com/jerryfane/herdr/runs/1"
                             },
                             {
+                                "id": 2,
                                 "name": "clippy",
                                 "status": "completed",
                                 "conclusion": "success",
@@ -5210,14 +5469,14 @@ mod tests {
                 return ok_json(
                     "\"c1\"",
                     4800,
-                    json!({"check_runs": [{"name": "build", "status": "in_progress"}]}),
+                    json!({"check_runs": [{"id": 1, "name": "build", "status": "in_progress"}]}),
                 );
             }
             if path.starts_with("/repos/o/r/commits/2222222b/check-runs") {
                 return ok_json(
                     "\"c2\"",
                     4800,
-                    json!({"check_runs": [{"name": "build", "status": "completed", "conclusion": "success"}]}),
+                    json!({"check_runs": [{"id": 2, "name": "build", "status": "completed", "conclusion": "success"}]}),
                 );
             }
             if path.starts_with("/repos/o/r/commits/1111111a/status")
@@ -5273,7 +5532,7 @@ mod tests {
                 return ok_json(
                     "\"ok\"",
                     4900,
-                    json!({"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}),
+                    json!({"check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}]}),
                 );
             }
             if path.starts_with("/repos/o/r/commits/cccc3333/status")
@@ -5346,7 +5605,7 @@ mod tests {
                 return ok_json(
                     "\"c\"",
                     4900,
-                    json!({"check_runs": [{"name": "ci", "status": "in_progress", "conclusion": null}]}),
+                    json!({"check_runs": [{"id": 1, "name": "ci", "status": "in_progress", "conclusion": null}]}),
                 );
             }
             if path.starts_with("/repos/o/r/commits/aaaa") && path.contains("/status") {
@@ -5389,7 +5648,7 @@ mod tests {
                 return ok_json(
                     "\"c\"",
                     4900,
-                    json!({"check_runs": [{"name": "ci", "status": "in_progress", "conclusion": null}]}),
+                    json!({"check_runs": [{"id": 1, "name": "ci", "status": "in_progress", "conclusion": null}]}),
                 );
             }
             if path.starts_with("/repos/o/r/commits/aaaa") && path.contains("/status") {
@@ -5425,14 +5684,14 @@ mod tests {
                 return ok_json(
                     "\"c\"",
                     4900,
-                    json!({"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}),
+                    json!({"check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}]}),
                 );
             }
             if path.starts_with("/repos/o/r/commits/aaaa") && path.contains("/check-runs") {
                 return ok_json(
                     "\"c\"",
                     4900,
-                    json!({"check_runs": [{"name": "ci", "status": "in_progress", "conclusion": null}]}),
+                    json!({"check_runs": [{"id": 1, "name": "ci", "status": "in_progress", "conclusion": null}]}),
                 );
             }
             if path.starts_with("/repos/o/r/commits/aaaa") && path.contains("/status") {
@@ -5496,7 +5755,7 @@ mod tests {
                 return ok_json(
                     "\"cr\"",
                     4900,
-                    json!({"check_runs": [{"name": "test", "status": "completed", "conclusion": "success"}]}),
+                    json!({"check_runs": [{"id": 1, "name": "test", "status": "completed", "conclusion": "success"}]}),
                 );
             }
             if path.starts_with("/repos/o/r/commits/eeee5555/status") {
@@ -5622,7 +5881,7 @@ mod tests {
                 return ok_json(
                     "\"c\"",
                     4900,
-                    json!({"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}),
+                    json!({"check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}]}),
                 );
             }
             if path.contains("/status") {
@@ -5697,7 +5956,7 @@ mod tests {
                 return ok_json(
                     "\"c\"",
                     4900,
-                    json!({"check_runs": [{"name": "ci", "status": "in_progress"}]}),
+                    json!({"check_runs": [{"id": 1, "name": "ci", "status": "in_progress"}]}),
                 );
             }
             if path.starts_with("/repos/o/r/commits/abcd1234/status") {
@@ -5728,7 +5987,7 @@ mod tests {
     }
 
     #[test]
-    fn confirmed_running_item_stays_listed_within_6h_and_expires_after_6h() {
+    fn confirmed_running_item_older_than_24h_stays_listed_until_it_finishes() {
         let clock = FakeClock::new(1_765_000_000_000);
         let (client, _, _, _) = MockGitHub::build(|path, inm, _| {
             if path == "/repos/o/r/pulls/88" {
@@ -5748,7 +6007,7 @@ mod tests {
                 return ok_json(
                     "\"c\"",
                     4900,
-                    json!({"check_runs": [{"name": "long-job", "status": "in_progress"}]}),
+                    json!({"check_runs": [{"id": 88, "name": "long-job", "status": "in_progress"}]}),
                 );
             }
             if path.starts_with("/repos/o/r/commits/beef1234/status") {
@@ -5776,20 +6035,19 @@ mod tests {
         let first = poller.select_and_build(vec![mention.clone()], Some(0), t0);
         assert_eq!(first[0].status, TranscriptCiCheckStatus::Running);
 
-        // Within EARLIER_TURN_ACTIVE_FOR_MS (5h < 6h), the confirmed active PR stays listed.
+        // Even when the conversation moves to an earlier turn 7h or 30h later,
+        // a freshly confirmed active CheckRun stays listed until it finishes.
         clock.advance(Duration::from_secs(30));
-        let within_window = poller.select_and_build(vec![mention.clone()], Some(10), t0 + 5 * hour);
-        assert_eq!(within_window.len(), 1);
-        assert_eq!(within_window[0].id, "pr:o/r#88");
-        assert_eq!(within_window[0].status, TranscriptCiCheckStatus::Running);
+        let at_7h = poller.select_and_build(vec![mention.clone()], Some(10), t0 + 7 * hour);
+        assert_eq!(at_7h.len(), 1);
+        assert_eq!(at_7h[0].id, "pr:o/r#88");
+        assert_eq!(at_7h[0].status, TranscriptCiCheckStatus::Running);
 
-        // Past EARLIER_TURN_ACTIVE_FOR_MS (7h > 6h), an earlier-turn PR expires cleanly.
         clock.advance(Duration::from_secs(30));
-        let expired = poller.select_and_build(vec![mention], Some(20), t0 + 7 * hour);
-        assert!(
-            expired.is_empty(),
-            "expected >6h earlier-turn active PR to expire: {expired:?}"
-        );
+        let at_30h = poller.select_and_build(vec![mention], Some(20), t0 + 30 * hour);
+        assert_eq!(at_30h.len(), 1);
+        assert_eq!(at_30h[0].id, "pr:o/r#88");
+        assert_eq!(at_30h[0].status, TranscriptCiCheckStatus::Running);
     }
 
     #[test]
@@ -5971,7 +6229,7 @@ mod tests {
                 return ok_json(
                     "\"c1\"",
                     4900,
-                    json!({"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}),
+                    json!({"check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}]}),
                 );
             }
             if path.starts_with("/repos/o/r/commits/1111aaaa/status") {
@@ -6016,10 +6274,10 @@ mod tests {
         );
         assert!(settled.force_meta_refresh, "must force PR metadata refresh");
         assert_eq!(settled.pr_head_sha(), Some("1111aaaa"));
-        let SlotKind::PullRequest { hint_sha, .. } = &settled.kind else {
+        let SlotKind::PullRequest(pr) = &settled.kind else {
             panic!("expected PR slot");
         };
-        assert_eq!(hint_sha.as_deref(), Some("2222bbbb"));
+        assert_eq!(pr.hint_sha.as_deref(), Some("2222bbbb"));
     }
 
     #[test]
@@ -6033,7 +6291,7 @@ mod tests {
                 return ok_json(
                     "\"c\"",
                     4900,
-                    json!({"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}),
+                    json!({"check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}]}),
                 );
             }
             if path.contains("/status") {
@@ -6255,6 +6513,7 @@ mod tests {
                     format!("job-{j}")
                 };
                 check_runs.push(json!({
+                    "id": (j as u64) + 1,
                     "name": name,
                     "status": st,
                     "conclusion": conc,
@@ -6297,7 +6556,8 @@ mod tests {
 
             let wf_body = json!({ "jobs": wf_jobs }).to_string();
             let wsnap = parse_workflow_jobs(wf_body.as_bytes(), TranscriptCiCheckStatus::Unknown)
-                .expect("valid JSON");
+                .expect("valid JSON")
+                .snapshot;
             assert!(wsnap.jobs.len() <= MAX_JOBS_PER_CHECK);
             assert!(wsnap.passed + wsnap.failed + wsnap.running + wsnap.skipped <= wsnap.total);
 
@@ -6377,7 +6637,7 @@ mod tests {
                         ok_json(
                             "\"e\"",
                             4500,
-                            json!({"check_runs": [{"name": "ci", "status": "in_progress"}]}),
+                            json!({"check_runs": [{"id": 1, "name": "ci", "status": "in_progress"}]}),
                         )
                     } else if path.contains("/status") {
                         ok_json(
@@ -6406,7 +6666,7 @@ mod tests {
                         ok_json(
                             "\"f\"",
                             4500,
-                            json!({"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}),
+                            json!({"check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}]}),
                         )
                     } else if path.contains("/status") {
                         ok_json(
@@ -6712,6 +6972,7 @@ mod tests {
                     json!({
                         "check_runs": [
                             {
+                                "id": 1,
                                 "name": "clippy",
                                 "status": "completed",
                                 "conclusion": "success",
@@ -6719,6 +6980,7 @@ mod tests {
                                 "completed_at": "2026-12-10T10:00:30Z"
                             },
                             {
+                                "id": 2,
                                 "name": "shared-ci",
                                 "status": "in_progress",
                                 "started_at": "2026-12-10T10:00:10Z"
@@ -6767,11 +7029,13 @@ mod tests {
                     json!({
                         "check_runs": [
                             {
+                                "id": 1,
                                 "name": "cargo-test",
                                 "status": "completed",
                                 "conclusion": "success"
                             },
                             {
+                                "id": 2,
                                 "name": "deploy-preview",
                                 "status": "in_progress"
                             }
@@ -6880,7 +7144,7 @@ mod tests {
                     "W/\"cr-b\"",
                     4900,
                     json!({
-                        "check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]
+                        "check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}]
                     }),
                 );
             }
@@ -6962,7 +7226,7 @@ mod tests {
                 return ok_json(
                     "\"c\"",
                     4900,
-                    json!({"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}),
+                    json!({"check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}]}),
                 );
             }
             if path.contains("/status") {
@@ -7222,6 +7486,7 @@ mod tests {
                     format!("cr-{j}")
                 };
                 check_runs.push(json!({
+                    "id": (j as u64) + 1,
                     "name": name,
                     "status": cr_statuses[(r as usize) % cr_statuses.len()],
                     "conclusion": cr_conclusions[((r >> 4) as usize) % cr_conclusions.len()],
@@ -7348,7 +7613,7 @@ mod tests {
                     return ok_json(
                         "\"cr1-run\"",
                         4900,
-                        json!({"check_runs": [{"name": "ci", "status": "in_progress"}]}),
+                        json!({"check_runs": [{"id": 1, "name": "ci", "status": "in_progress"}]}),
                     );
                 }
                 if p == 1 && inm == Some("\"cr1-run\"") {
@@ -7357,7 +7622,7 @@ mod tests {
                 return ok_json(
                     "\"cr1-done\"",
                     4900,
-                    json!({"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}),
+                    json!({"check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}]}),
                 );
             }
             if path.starts_with("/repos/private/repo/commits/aaaa1111/status")
@@ -7506,6 +7771,7 @@ mod tests {
                     4900,
                     json!({
                         "check_runs": [{
+                            "id": 1,
                             "name": "build",
                             "status": "completed",
                             "conclusion": "failure",
@@ -7535,6 +7801,7 @@ mod tests {
                     4900,
                     json!({
                         "check_runs": [{
+                            "id": 1,
                             "name": "build",
                             "status": "completed",
                             "conclusion": "success",
@@ -7604,6 +7871,7 @@ mod tests {
                     4900,
                     json!({
                         "check_runs": [{
+                            "id": 1,
                             "name": "ci",
                             "status": "completed",
                             "conclusion": "failure"
@@ -7902,7 +8170,7 @@ mod tests {
                 return ok_json(
                     "\"cr1\"",
                     4900,
-                    json!({"check_runs": [{"name": "ci", "status": "in_progress"}]}),
+                    json!({"check_runs": [{"id": 1, "name": "ci", "status": "in_progress"}]}),
                 );
             }
             if path.starts_with("/repos/o/r/commits/aaaa1111/status") {
@@ -8042,7 +8310,7 @@ mod tests {
                 return ok_json(
                     "\"cr\"",
                     4900,
-                    json!({"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}),
+                    json!({"check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}]}),
                 );
             }
             if path.starts_with("/repos/o/r/commits/1111aaaa/status") {
@@ -8140,7 +8408,7 @@ mod tests {
                     return ok_json(
                         "\"cr-run\"",
                         4900,
-                        json!({"check_runs": [{"name": "ci", "status": "in_progress"}]}),
+                        json!({"check_runs": [{"id": 1, "name": "ci", "status": "in_progress"}]}),
                     );
                 }
                 if inm == Some("\"cr-pass\"") {
@@ -8149,7 +8417,7 @@ mod tests {
                 return ok_json(
                     "\"cr-pass\"",
                     4900,
-                    json!({"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}),
+                    json!({"check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}]}),
                 );
             }
             if path.starts_with("/repos/o/r/commits/aaaa1111/status") {
@@ -8258,7 +8526,7 @@ mod tests {
                     return ok_json(
                         "\"cr-run\"",
                         4900,
-                        json!({"check_runs": [{"name": "ci", "status": "in_progress"}]}),
+                        json!({"check_runs": [{"id": 1, "name": "ci", "status": "in_progress"}]}),
                     );
                 }
                 if path.starts_with("/repos/o/r/commits/bbbb2222/status") {
@@ -8356,7 +8624,7 @@ mod tests {
                     return ok_json(
                         "\"cr1\"",
                         4900,
-                        json!({"check_runs": [{"name": "ci", "status": "in_progress"}]}),
+                        json!({"check_runs": [{"id": 1, "name": "ci", "status": "in_progress"}]}),
                     );
                 }
                 if path.starts_with("/repos/o/r/commits/aaaa1111/status") {
@@ -8597,7 +8865,7 @@ mod tests {
                     return ok_json(
                         "\"cr1\"",
                         4900,
-                        json!({"check_runs": [{"name": "ci", "status": "in_progress"}]}),
+                        json!({"check_runs": [{"id": 1, "name": "ci", "status": "in_progress"}]}),
                     );
                 }
                 if path.starts_with("/repos/o/r/commits/aaaa1111/status") {
@@ -8697,9 +8965,9 @@ mod tests {
                     json!({
                         "total_count": 3,
                         "check_runs": [
-                            {"name": "build", "status": "completed", "conclusion": "success", "started_at": "2026-12-09T00:00:00Z", "completed_at": "2026-12-09T00:01:00Z"},
-                            {"name": "lint", "status": "completed", "conclusion": "success", "started_at": "2026-12-09T00:00:00Z", "completed_at": "2026-12-09T00:00:30Z"},
-                            {"name": "test", "status": "completed", "conclusion": "success", "started_at": "2026-12-09T00:00:00Z", "completed_at": "2026-12-09T00:02:00Z"}
+                            {"id": 1, "name": "build", "status": "completed", "conclusion": "success", "started_at": "2026-12-09T00:00:00Z", "completed_at": "2026-12-09T00:01:00Z"},
+                            {"id": 2, "name": "lint", "status": "completed", "conclusion": "success", "started_at": "2026-12-09T00:00:00Z", "completed_at": "2026-12-09T00:00:30Z"},
+                            {"id": 3, "name": "test", "status": "completed", "conclusion": "success", "started_at": "2026-12-09T00:00:00Z", "completed_at": "2026-12-09T00:02:00Z"}
                         ]
                     }),
                 );
@@ -8855,7 +9123,7 @@ mod tests {
                     json!({
                         "total_count": 1,
                         "check_runs": [
-                            {"name": "ci", "status": "completed", "conclusion": "success"}
+                            {"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}
                         ]
                     }),
                 );
@@ -8881,8 +9149,8 @@ mod tests {
                     json!({
                         "total_count": 2,
                         "check_runs": [
-                            {"name": "build", "status": "completed", "conclusion": "success"},
-                            {"name": "test", "status": "completed", "conclusion": "success"}
+                            {"id": 1, "name": "build", "status": "completed", "conclusion": "success"},
+                            {"id": 2, "name": "test", "status": "completed", "conclusion": "success"}
                         ]
                     }),
                 );
@@ -8981,8 +9249,8 @@ mod tests {
                     json!({
                         "total_count": 2,
                         "check_runs": [
-                            {"name": "unit-tests", "status": "completed", "conclusion": "failure"},
-                            {"name": "lint", "status": "completed", "conclusion": "success"}
+                            {"id": 1, "name": "unit-tests", "status": "completed", "conclusion": "failure"},
+                            {"id": 2, "name": "lint", "status": "completed", "conclusion": "success"}
                         ]
                     }),
                 );
@@ -9054,9 +9322,9 @@ mod tests {
                     json!({
                         "total_count": 3,
                         "check_runs": [
-                            {"name": "build", "status": "completed", "conclusion": "success"},
-                            {"name": "lint", "status": "completed", "conclusion": "success"},
-                            {"name": "test", "status": "completed", "conclusion": "success"}
+                            {"id": 1, "name": "build", "status": "completed", "conclusion": "success"},
+                            {"id": 2, "name": "lint", "status": "completed", "conclusion": "success"},
+                            {"id": 3, "name": "test", "status": "completed", "conclusion": "success"}
                         ]
                     }),
                 );
@@ -9173,7 +9441,7 @@ mod tests {
                     json!({
                         "total_count": 1,
                         "check_runs": [
-                            {"name": "ci", "status": "completed", "conclusion": "success"}
+                            {"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}
                         ]
                     }),
                 );
@@ -10370,18 +10638,19 @@ mod tests {
         let mention = pr_mentions(1).pop().unwrap();
 
         let cards = poller.select_and_build(vec![mention], Some(0), 1_765_000_000_010);
-        assert_eq!(calls.load(Ordering::SeqCst), 7);
+        // 8 requests total: meta + 5 check-runs pages + page-1 revalidation + commit statuses (112s > 90s).
+        assert_eq!(calls.load(Ordering::SeqCst), 8);
         assert_eq!(
             cards[0].status,
             TranscriptCiCheckStatus::Running,
-            "slow 7-request poll must stamp source confirmation from response completion time, not poll start: {:?}",
+            "slow 8-request poll must stamp source confirmation from response completion time, not poll start: {:?}",
             cards[0]
         );
         assert_eq!(cards[0].passed, 500);
         assert_eq!(cards[0].running, 1);
         assert_eq!(cards[0].total, 501);
         assert!(!cards[0].jobs.is_empty());
-        assert_eq!(cards[0].fetched_ms, Some(1_765_000_098_000));
+        assert_eq!(cards[0].fetched_ms, Some(1_765_000_112_000));
     }
 
     #[test]
@@ -10488,18 +10757,29 @@ mod tests {
         let _ = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_010);
 
         // t=95s (within ERROR_BACKOFF so no poll runs, just read-side projection!):
-        // expire_stale_sources drops Commit Statuses ONCE and advances valid_until to t=150s,
-        // so subsequent reads hit Cow::Borrowed with zero recomputation!
+        // sync_combined drops Commit Statuses ONCE and advances valid_until to t=150s,
+        // so subsequent reads reuse the cached surviving rollup without recomputation!
         clock.advance(Duration::from_secs(35));
         let cards = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_010);
         assert_eq!(cards[0].status, TranscriptCiCheckStatus::Running);
         assert_eq!(cards[0].total, 1);
         let now = clock.now();
-        let state = lock(&poller.state);
-        let slot = &state.slots[&mention.key];
-        assert!(
-            matches!(slot.active_combined(now), Some(Cow::Borrowed(_))),
-            "after freshness transition, read-side projection must reuse cached surviving rollup via Cow::Borrowed"
+        let mut state = lock(&poller.state);
+        let slot = state.slots.get_mut(&mention.key).unwrap();
+        let SlotKind::PullRequest(pr) = &mut slot.kind else {
+            panic!("expected PR slot");
+        };
+        let cached = pr.combined.as_ref().expect("surviving combined rollup");
+        assert!(cached.includes_check_runs);
+        assert!(!cached.includes_commit_statuses);
+        let before_ptr = cached.snapshot.jobs.as_ptr();
+        let after = pr
+            .sync_combined(slot.finished, now, false)
+            .expect("cached surviving rollup");
+        assert_eq!(
+            after.jobs.as_ptr(),
+            before_ptr,
+            "after freshness transition, read-side sync_combined must reuse cached surviving rollup in place"
         );
     }
 
@@ -10574,7 +10854,7 @@ mod tests {
 
                 if path.contains("/check-runs") {
                     let is_page2 = path.contains("&page=2");
-                    match r_src1 % 9 {
+                    match r_src1 % 10 {
                         0 => return Err(HttpError::NoAuth),
                         1 => {
                             return Ok(HttpResponse {
@@ -10648,6 +10928,39 @@ mod tests {
                                 }))
                                 .unwrap(),
                             });
+                        }
+                        6 => {
+                            // Multi-page same-count latest-attempt replacement detected on page-1 revalidation.
+                            if !is_page2 {
+                                if inm == Some("\"cr-rep1\"") {
+                                    let mut runs = vec![
+                                        json!({"id": 102, "name": "j101", "status": "queued"}),
+                                    ];
+                                    runs.extend((2..=100).rev().map(|id| json!({"id": id, "name": format!("j{id}"), "status": "completed", "conclusion": "success"})));
+                                    return ok_json(
+                                        "\"cr-rep2\"",
+                                        rem,
+                                        json!({"total_count": 101, "check_runs": runs}),
+                                    );
+                                }
+                                let runs: Vec<serde_json::Value> = (2..=101)
+                                    .rev()
+                                    .map(|id| json!({"id": id, "name": format!("j{id}"), "status": "completed", "conclusion": "success"}))
+                                    .collect();
+                                return ok_json(
+                                    "\"cr-rep1\"",
+                                    rem,
+                                    json!({"total_count": 101, "check_runs": runs}),
+                                );
+                            }
+                            return ok_json(
+                                "\"cr-rep-p2\"",
+                                rem,
+                                json!({
+                                    "total_count": 101,
+                                    "check_runs": [{"id": 1, "name": "j1", "status": "completed", "conclusion": "success"}]
+                                }),
+                            );
                         }
                         _ => {
                             return Ok(HttpResponse {
@@ -10792,10 +11105,16 @@ mod tests {
                             return Err(HttpError::Transient("500".into()));
                         }
                         _ => {
+                            let truncated_101 = (r_src1 % 5) == 4;
                             let st = if (r_src2 & 1) == 0 {
                                 json!({"name": "j", "status": "completed", "conclusion": "success"})
                             } else {
                                 json!({"name": "j", "status": "in_progress"})
+                            };
+                            let body = if truncated_101 {
+                                json!({"total_count": 101, "jobs": [st]})
+                            } else {
+                                json!({"total_count": 1, "jobs": [st]})
                             };
                             return Ok(HttpResponse {
                                 status: 200,
@@ -10803,7 +11122,7 @@ mod tests {
                                 rate_limit_remaining: Some(rem),
                                 rate_limit_reset_secs: Some(reset_secs),
                                 retry_after_secs: None,
-                                body: serde_json::to_vec(&json!({"jobs": [st]})).unwrap(),
+                                body: serde_json::to_vec(&body).unwrap(),
                             });
                         }
                     }
@@ -10857,20 +11176,15 @@ mod tests {
                 let slot = &state.slots[&mention.key];
 
                 // Invariant 1: Never finish a PR when Check Runs is incomplete.
-                if let SlotKind::PullRequest {
-                    pr_meta,
-                    check_runs,
-                    commit_statuses,
-                    ..
-                } = &slot.kind
-                {
-                    if pr_meta
+                if let SlotKind::PullRequest(pr) = &slot.kind {
+                    if pr
+                        .pr_meta
                         .data
                         .as_ref()
                         .and_then(|m| m.head_sha.as_deref())
                         .is_some_and(|sha| {
-                            check_runs
-                                .data_for(sha)
+                            pr.check_runs
+                                .payload_for(sha)
                                 .is_some_and(CheckRunsPayload::is_truncated)
                         })
                     {
@@ -10884,15 +11198,16 @@ mod tests {
                             "iter={iter} step={step}: incomplete Check Runs must NEVER report Passed: {card:?}"
                         );
                     }
-                    // Invariant 2: Explicitly denied Commit Statuses must be cleared from cache.
+                    // Invariant 2: Explicitly denied Commit Statuses must have no cached payload.
                     if denied_cs_this_step.load(Ordering::SeqCst) == 1 {
                         assert!(
-                            commit_statuses.data.is_none(),
-                            "iter={iter} step={step}: denied Commit Statuses must be cleared even under quota pause"
+                            !pr.commit_statuses.has_payload(),
+                            "iter={iter} step={step}: denied Commit Statuses must clear stale payload even under quota pause"
                         );
                     }
                     // Invariant 3: Closed/merged PR must NEVER report Running/Queued.
-                    if pr_meta
+                    if pr
+                        .pr_meta
                         .data
                         .as_ref()
                         .is_some_and(PrMeta::is_closed_or_merged)
@@ -10905,10 +11220,36 @@ mod tests {
                             "iter={iter} step={step}: closed/merged PR must never report active status: {card:?}"
                         );
                     }
+                    // Invariant 3b: Open PR must never keep a closed-PR settlement in `combined`.
+                    if pr
+                        .pr_meta
+                        .data
+                        .as_ref()
+                        .is_some_and(|m| !m.is_closed_or_merged())
+                    {
+                        assert!(
+                            pr.combined
+                                .as_ref()
+                                .is_none_or(|c| c.settled_for.is_none()),
+                            "iter={iter} step={step}: open/reopened PR must never retain closed settlement"
+                        );
+                    }
                 }
 
-                // Invariant 4: For WorkflowRun, newer confirmed meta must not be overridden by older unconfirmed jobs.
+                // Invariant 4: For WorkflowRun, confirmed terminal failure in run_meta is authoritative.
                 if let SlotKind::WorkflowRun { run_meta, run_jobs } = &slot.kind {
+                    if wf_meta_status_this_step.load(Ordering::SeqCst) == 2
+                        && (slot.finished || run_meta.is_fresh(clock.now()))
+                        && run_meta.data.as_ref().is_some_and(|m| {
+                            m.completed && m.status == TranscriptCiCheckStatus::Failed
+                        })
+                    {
+                        assert_eq!(
+                            card.status,
+                            TranscriptCiCheckStatus::Failed,
+                            "iter={iter} step={step}: terminal workflow failure in run_meta must not be overridden by jobs: {card:?}"
+                        );
+                    }
                     if wf_jobs_failed_this_step.load(Ordering::SeqCst) == 1
                         && !slot.finished
                         && wf_meta_status_this_step.load(Ordering::SeqCst) == 2
@@ -10924,5 +11265,1037 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn r2_p1_1_stale_dropped_source_never_finishes_merged_pr_under_quota_pause() {
+        // Review [1] P1: At t=0 open PR has failed Check Run + pending external status.
+        // At t=30 Check Runs returns HTTP 500, external status succeeds.
+        // At t=95 PR metadata reports merged with remaining=499 (pausing further requests)
+        // after the failed Check Runs snapshot has expired. Must NOT mark finished=true
+        // from the partial green rollup; after quota pause lifts it must recover Failed.
+        let clock = FakeClock::new(1_765_000_000_000);
+        let phase = Arc::new(AtomicUsize::new(0));
+        let phase_c = Arc::clone(&phase);
+        let (client, _, _, _) = MockGitHub::build(move |path, inm, _| {
+            let p = phase_c.load(Ordering::SeqCst);
+            if path == "/repos/o/r/pulls/1" {
+                if p < 2 {
+                    if inm.is_some() {
+                        return not_modified("\"p1-open\"", 4900);
+                    }
+                    return ok_json(
+                        "\"p1-open\"",
+                        4900,
+                        pr_body("Stale Source PR", "open", false, "aaaa1111"),
+                    );
+                }
+                if p == 2 {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        etag: Some("\"p1-merged\"".into()),
+                        rate_limit_remaining: Some(499),
+                        rate_limit_reset_secs: Some(1_765_000_140),
+                        retry_after_secs: None,
+                        body: serde_json::to_vec(&pr_body(
+                            "Stale Source PR",
+                            "closed",
+                            true,
+                            "aaaa1111",
+                        ))
+                        .unwrap(),
+                    });
+                }
+                return not_modified("\"p1-merged\"", 4900);
+            }
+            if path.starts_with("/repos/o/r/commits/aaaa1111/check-runs") {
+                if p == 1 {
+                    return Ok(HttpResponse {
+                        status: 500,
+                        etag: None,
+                        rate_limit_remaining: Some(4900),
+                        rate_limit_reset_secs: Some(2_000_000_000),
+                        retry_after_secs: None,
+                        body: b"{\"message\":\"Internal Server Error\"}".to_vec(),
+                    });
+                }
+                if p == 3 && inm == Some("\"cr-fail\"") {
+                    return not_modified("\"cr-fail\"", 4900);
+                }
+                return ok_json(
+                    "\"cr-fail\"",
+                    4900,
+                    json!({
+                        "total_count": 1,
+                        "check_runs": [{
+                            "id": 1,
+                            "name": "unit-tests",
+                            "status": "completed",
+                            "conclusion": "failure"
+                        }]
+                    }),
+                );
+            }
+            if path.starts_with("/repos/o/r/commits/aaaa1111/status") {
+                if p == 0 {
+                    return ok_json(
+                        "\"cs-pend\"",
+                        4900,
+                        json!({
+                            "state": "pending",
+                            "total_count": 1,
+                            "statuses": [{"context": "ext/gate", "state": "pending"}]
+                        }),
+                    );
+                }
+                if inm == Some("\"cs-ok\"") {
+                    return not_modified("\"cs-ok\"", 4900);
+                }
+                return ok_json(
+                    "\"cs-ok\"",
+                    4900,
+                    json!({
+                        "state": "success",
+                        "total_count": 1,
+                        "statuses": [{"context": "ext/gate", "state": "success"}]
+                    }),
+                );
+            }
+            panic!("unexpected path: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        let mention = pr_mentions(1).pop().unwrap();
+
+        // t=0: failed Check Run + pending external status.
+        let p0 = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_010);
+        assert_eq!(p0[0].status, TranscriptCiCheckStatus::Failed);
+
+        // t=30: Check Runs returns 500, external status succeeds.
+        phase.store(1, Ordering::SeqCst);
+        clock.advance(Duration::from_secs(30));
+        let p1 = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_010);
+        assert_eq!(p1[0].status, TranscriptCiCheckStatus::Failed);
+
+        // t=95: Check Runs from t=0 has expired (>=90s); PR metadata reports merged with remaining=499.
+        phase.store(2, Ordering::SeqCst);
+        clock.advance(Duration::from_secs(65));
+        let p2 = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_010);
+        assert!(
+            !lock(&poller.state).slots[&mention.key].finished,
+            "merged PR must NOT finish when Check Runs was dropped/expired before metadata pause: {:?}",
+            p2[0]
+        );
+        assert!(p2[0].rate_limited, "{:?}", p2[0]);
+
+        // t=160 (after quota reset at t=140): Check Runs recovers and settles accurately as Failed.
+        phase.store(3, Ordering::SeqCst);
+        clock.advance(Duration::from_secs(65));
+        let (p3, tally3) = poller.select_tallied(vec![mention.clone()], Some(0), 1_765_000_000_010);
+        assert_eq!(p3[0].status, TranscriptCiCheckStatus::Failed, "{:?}", p3[0]);
+        assert_eq!(p3[0].failed, 1);
+        assert!(lock(&poller.state).slots[&mention.key].finished);
+        assert_eq!(tally3.unresolved, 0);
+    }
+
+    #[test]
+    fn r2_p1_2_completed_101_job_workflow_uses_authoritative_run_meta_conclusion() {
+        // Review [2] P1: Completed 101-job matrix workflow reports conclusion=failure;
+        // page 1 of /jobs returns 100 passing jobs with total_count=101 and crosses
+        // primary reserve (500 -> 499). Authoritative run_meta conclusion (Failed) must
+        // win over partial page-1 jobs both immediately and at t=91s.
+        let clock = FakeClock::new(1_765_000_000_000);
+        let (client, calls, _, _) = MockGitHub::build(|path, _, _| {
+            if path == "/repos/o/r/actions/runs/601" {
+                return ok_json(
+                    "\"r601\"",
+                    500,
+                    json!({
+                        "name": "Matrix CI",
+                        "display_title": "Matrix CI",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "head_branch": "main",
+                        "head_sha": "aaaa1111",
+                        "pull_requests": []
+                    }),
+                );
+            }
+            if path.starts_with("/repos/o/r/actions/runs/601/jobs") {
+                let jobs: Vec<serde_json::Value> = (1..=100)
+                    .map(|i| {
+                        json!({
+                            "name": format!("matrix-{i:03}"),
+                            "status": "completed",
+                            "conclusion": "success"
+                        })
+                    })
+                    .collect();
+                return Ok(HttpResponse {
+                    status: 200,
+                    etag: Some("\"j601\"".into()),
+                    rate_limit_remaining: Some(499),
+                    rate_limit_reset_secs: Some(1_765_000_300),
+                    retry_after_secs: None,
+                    body: serde_json::to_vec(&json!({
+                        "total_count": 101,
+                        "jobs": jobs
+                    }))
+                    .unwrap(),
+                });
+            }
+            panic!("unexpected path: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        let mention = Mention {
+            key: CheckKey::WorkflowRun {
+                repo: "o/r".into(),
+                run_id: 601,
+            },
+            head_sha: None,
+            updated_ms: 1_765_000_000_000,
+            position: 1,
+        };
+
+        let first = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_010);
+        assert_eq!(
+            first[0].status,
+            TranscriptCiCheckStatus::Failed,
+            "completed workflow run_meta conclusion=failure must override partial passing page-1 jobs: {:?}",
+            first[0]
+        );
+        assert_eq!(first[0].total, 101, "{:?}", first[0]);
+        assert!(lock(&poller.state).slots[&mention.key].finished);
+        assert!(!first[0].rate_limited);
+
+        // At t=91s: must still report Failed with zero extra GETs.
+        clock.advance(Duration::from_secs(91));
+        let later = poller.select_and_build(vec![mention], Some(0), 1_765_000_000_010);
+        assert_eq!(
+            later[0].status,
+            TranscriptCiCheckStatus::Failed,
+            "{:?}",
+            later[0]
+        );
+        assert_eq!(later[0].total, 101);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn r2_p1_3_reopened_pr_invalidates_cached_closed_settlement_on_304_with_503_status() {
+        // Review [3] P1: Unmerged PR closes while deploy check is in progress and
+        // Commit Statuses returns 503. PR reopens on the same SHA, Check Runs returns
+        // 304 for the still-running deploy, and Commit Statuses still returns 503.
+        // Must report open/Running and tally.running == 1 at t=65 and t=130.
+        let clock = FakeClock::new(1_765_000_000_000);
+        let reopened = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reopened_c = Arc::clone(&reopened);
+        let (client, _, _, _) = MockGitHub::build(move |path, inm, _| {
+            if path == "/repos/o/r/pulls/1" {
+                if reopened_c.load(Ordering::SeqCst) {
+                    if inm == Some("\"p1-open\"") {
+                        return not_modified("\"p1-open\"", 4900);
+                    }
+                    return ok_json(
+                        "\"p1-open\"",
+                        4900,
+                        pr_body("Reopened PR", "open", false, "aaaa1111"),
+                    );
+                }
+                return ok_json(
+                    "\"p1-closed\"",
+                    4900,
+                    pr_body("Reopened PR", "closed", false, "aaaa1111"),
+                );
+            }
+            if path.starts_with("/repos/o/r/commits/aaaa1111/check-runs") {
+                if inm == Some("\"cr1\"") {
+                    return not_modified("\"cr1\"", 4900);
+                }
+                return ok_json(
+                    "\"cr1\"",
+                    4900,
+                    json!({
+                        "total_count": 1,
+                        "check_runs": [{
+                            "id": 1,
+                            "name": "deploy",
+                            "status": "in_progress"
+                        }]
+                    }),
+                );
+            }
+            if path.starts_with("/repos/o/r/commits/aaaa1111/status") {
+                return Ok(HttpResponse {
+                    status: 503,
+                    etag: None,
+                    rate_limit_remaining: Some(4900),
+                    rate_limit_reset_secs: Some(2_000_000_000),
+                    retry_after_secs: None,
+                    body: b"{\"message\":\"Service Unavailable\"}".to_vec(),
+                });
+            }
+            panic!("unexpected path: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        let mention = pr_mentions(1).pop().unwrap();
+
+        // t=0: Closed while deploy is in progress and /status returns 503.
+        let (closed_cards, closed_tally) =
+            poller.select_tallied(vec![mention.clone()], Some(0), 1_765_000_000_010);
+        assert_eq!(closed_cards[0].pr_state.as_deref(), Some("closed"));
+        assert_eq!(closed_cards[0].status, TranscriptCiCheckStatus::Cancelled);
+        assert_eq!(closed_tally.running, 0);
+        assert!(!lock(&poller.state).slots[&mention.key].finished);
+
+        // t=65: Reopened on same SHA; Check Runs returns 304, Commit Statuses still 503.
+        reopened.store(true, Ordering::SeqCst);
+        clock.advance(Duration::from_secs(65));
+        let (open_65, tally_65) =
+            poller.select_tallied(vec![mention.clone()], Some(0), 1_765_000_000_010);
+        assert_eq!(open_65[0].pr_state.as_deref(), Some("open"));
+        assert_eq!(
+            open_65[0].status,
+            TranscriptCiCheckStatus::Running,
+            "reopened PR must invalidate cached closed Cancelled settlement on 304: {:?}",
+            open_65[0]
+        );
+        assert_eq!(open_65[0].running, 1);
+        assert_eq!(tally_65.running, 1);
+
+        // t=130: Successive 304 confirmation continues to report open/Running.
+        clock.advance(Duration::from_secs(65));
+        let (open_130, tally_130) =
+            poller.select_tallied(vec![mention], Some(0), 1_765_000_000_010);
+        assert_eq!(open_130[0].pr_state.as_deref(), Some("open"));
+        assert_eq!(open_130[0].status, TranscriptCiCheckStatus::Running);
+        assert_eq!(open_130[0].running, 1);
+        assert_eq!(tally_130.running, 1);
+    }
+
+    #[test]
+    fn r2_p1_4_closed_merged_pr_with_denied_status_settles_and_survives_cooldown() {
+        // Review [4] P1: Fine-grained token reads merged PR + failed Check Run, while
+        // /status consistently returns ordinary HTTP 403 (PermissionDenied). Must settle
+        // after initial 3 GETs as Failed + finished=true, make zero extra GETs at t=30,
+        // and retain Failed at t=121 during a process-wide cooldown triggered by another run.
+        let clock = FakeClock::new(1_765_000_000_000);
+        let (client, calls, _, _) = MockGitHub::build(|path, _, _| {
+            if path == "/repos/o/r/pulls/1" {
+                return ok_json(
+                    "\"p1\"",
+                    4900,
+                    pr_body("Denied Status Merged PR", "closed", true, "aaaa1111"),
+                );
+            }
+            if path.starts_with("/repos/o/r/commits/aaaa1111/check-runs") {
+                return ok_json(
+                    "\"cr1\"",
+                    4900,
+                    json!({
+                        "total_count": 1,
+                        "check_runs": [{
+                            "id": 1,
+                            "name": "ci",
+                            "status": "completed",
+                            "conclusion": "failure"
+                        }]
+                    }),
+                );
+            }
+            if path.starts_with("/repos/o/r/commits/aaaa1111/status") {
+                return Ok(HttpResponse {
+                    status: 403,
+                    etag: None,
+                    rate_limit_remaining: Some(4900),
+                    rate_limit_reset_secs: Some(2_000_000_000),
+                    retry_after_secs: None,
+                    body: b"{\"message\":\"Resource not accessible by integration\"}".to_vec(),
+                });
+            }
+            if path == "/repos/o/r/actions/runs/700" {
+                return Ok(HttpResponse {
+                    status: 429,
+                    etag: None,
+                    rate_limit_remaining: Some(4900),
+                    rate_limit_reset_secs: Some(2_000_000_000),
+                    retry_after_secs: Some(120),
+                    body: b"{\"message\":\"You have exceeded a secondary rate limit\"}".to_vec(),
+                });
+            }
+            panic!("unexpected path: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        let pr_mention = pr_mentions(1).pop().unwrap();
+        let wf_mention = Mention {
+            key: CheckKey::WorkflowRun {
+                repo: "o/r".into(),
+                run_id: 700,
+            },
+            head_sha: None,
+            updated_ms: 1_765_000_000_005,
+            position: 2,
+        };
+
+        // t=0: initial 3 GETs settle Failed + finished=true.
+        let p0 = poller.select_and_build(vec![pr_mention.clone()], Some(0), 1_765_000_000_010);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(p0[0].status, TranscriptCiCheckStatus::Failed, "{:?}", p0[0]);
+        assert_eq!(p0[0].failed, 1);
+        assert!(
+            lock(&poller.state).slots[&pr_mention.key].finished,
+            "merged PR with complete Check Runs and explicit 403 Commit Statuses must finish"
+        );
+
+        // t=30: zero extra GETs for the settled merged PR; another run triggers a 120s cooldown.
+        clock.advance(Duration::from_secs(30));
+        let p30 = poller.select_and_build(
+            vec![pr_mention.clone(), wf_mention],
+            Some(0),
+            1_765_000_000_010,
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            4,
+            "merged PR must not re-poll at t=30 (only 1 GET for run 700 expected)"
+        );
+        let pr_card_30 = p30.iter().find(|c| c.pull_request == Some(1)).unwrap();
+        assert_eq!(pr_card_30.status, TranscriptCiCheckStatus::Failed);
+
+        // t=121 (during cooldown, past STALE_ANSWER): must still retain Failed with failed=1!
+        clock.advance(Duration::from_secs(91));
+        let p121 = poller.select_and_build(vec![pr_mention], Some(0), 1_765_000_000_010);
+        assert_eq!(
+            p121[0].status,
+            TranscriptCiCheckStatus::Failed,
+            "settled merged PR must retain Failed during cooldown at t=121: {:?}",
+            p121[0]
+        );
+        assert_eq!(p121[0].failed, 1);
+        assert!(!p121[0].rate_limited);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn r2_p1_5_concurrent_mention_during_incomplete_merged_poll_preserves_unfinished() {
+        // Review [5] P1: User re-mentions PR while fetch is in flight; response reports
+        // merge, Check Runs page 1 has 100 successes, page 2 returns HTTP 500 once,
+        // Commit Statuses has pending merge gate. Must NOT overwrite finished=false or
+        // record a permanent known_finished marker; retry must discover page-2 failure.
+        let clock = FakeClock::new(1_765_000_000_000);
+        let phase = Arc::new(AtomicUsize::new(0));
+        let phase_c = Arc::clone(&phase);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(Mutex::new(release_rx));
+
+        let (client, calls, _, _) = MockGitHub::build(move |path, inm, _| {
+            let p = phase_c.load(Ordering::SeqCst);
+            if path == "/repos/o/r/pulls/1" {
+                if p == 0 {
+                    if let Some(tx) = lock(&entered_tx).take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = lock(&release_rx).recv_timeout(Duration::from_secs(5));
+                }
+                if inm == Some("\"p1-merged\"") {
+                    return not_modified("\"p1-merged\"", 4900);
+                }
+                return ok_json(
+                    "\"p1-merged\"",
+                    4900,
+                    pr_body("Concurrent Mention Merged", "closed", true, "aaaa1111"),
+                );
+            }
+            if path == "/repos/o/r/commits/aaaa1111/check-runs?per_page=100" {
+                let runs: Vec<serde_json::Value> = (1..=100)
+                    .map(|id| {
+                        json!({
+                            "id": id,
+                            "name": format!("job-{id:03}"),
+                            "status": "completed",
+                            "conclusion": "success"
+                        })
+                    })
+                    .collect();
+                return ok_json(
+                    "\"cr-p1\"",
+                    4900,
+                    json!({"total_count": 101, "check_runs": runs}),
+                );
+            }
+            if path == "/repos/o/r/commits/aaaa1111/check-runs?per_page=100&page=2" {
+                if p == 0 {
+                    return Ok(HttpResponse {
+                        status: 500,
+                        etag: None,
+                        rate_limit_remaining: Some(4900),
+                        rate_limit_reset_secs: Some(2_000_000_000),
+                        retry_after_secs: None,
+                        body: b"{\"message\":\"Internal Server Error\"}".to_vec(),
+                    });
+                }
+                return ok_json(
+                    "\"cr-p2\"",
+                    4900,
+                    json!({
+                        "total_count": 101,
+                        "check_runs": [{
+                            "id": 101,
+                            "name": "required-check",
+                            "status": "completed",
+                            "conclusion": "failure"
+                        }]
+                    }),
+                );
+            }
+            if path.starts_with("/repos/o/r/commits/aaaa1111/status") {
+                if inm == Some("\"cs1\"") {
+                    return not_modified("\"cs1\"", 4900);
+                }
+                return ok_json(
+                    "\"cs1\"",
+                    4900,
+                    json!({
+                        "state": "pending",
+                        "total_count": 1,
+                        "statuses": [{"context": "gitmoot/merge-gate", "state": "pending"}]
+                    }),
+                );
+            }
+            panic!("unexpected path: {path}");
+        });
+
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        let m1 = Mention {
+            key: CheckKey::PullRequest {
+                repo: "o/r".into(),
+                number: 1,
+            },
+            head_sha: None,
+            updated_ms: 1_765_000_000_000,
+            position: 1,
+        };
+        let m2 = Mention {
+            key: m1.key.clone(),
+            head_sha: None,
+            updated_ms: 1_765_000_005_000,
+            position: 3,
+        };
+
+        let poller_bg = Arc::clone(&poller);
+        let m1_bg = m1.clone();
+        let handle = std::thread::spawn(move || {
+            poller_bg.select_tallied(vec![m1_bg], Some(0), 1_765_000_000_010)
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker entered /pulls/1");
+
+        // Re-mention the PR while the fetch is in flight (bumps mention_generation).
+        let _ = poller.list(std::slice::from_ref(&m2), &|_, _| true, false);
+        release_tx.send(()).expect("release worker");
+        let _ = handle.join().expect("worker joined");
+
+        // Poll 1 settled with incomplete page 2 -> MUST stay Unknown, finished=false, unresolved=1,
+        // and NOT recorded in known_finished!
+        let (after_p1, tally_p1) =
+            poller.select_tallied(vec![m2.clone()], Some(0), 1_765_000_005_010);
+        assert_eq!(after_p1[0].status, TranscriptCiCheckStatus::Unknown);
+        assert!(
+            !lock(&poller.state).slots[&m1.key].finished,
+            "newer-mention merge must preserve finished=false from incomplete merged poll"
+        );
+        assert!(
+            !lock(&poller.state).known_finished.is_finished_for(&m2),
+            "incomplete merged poll must not record a permanent known_finished marker"
+        );
+        assert_eq!(tally_p1.unresolved, 1);
+        let calls_after_p1 = calls.load(Ordering::SeqCst);
+
+        // Retry after backoff (65s): page 2 succeeds and reveals the failed required check!
+        phase.store(1, Ordering::SeqCst);
+        clock.advance(Duration::from_secs(65));
+        let (after_p2, tally_p2) = poller.select_tallied(vec![m2], Some(0), 1_765_000_005_010);
+        assert!(
+            calls.load(Ordering::SeqCst) > calls_after_p1,
+            "must retry page 2 after backoff"
+        );
+        assert_eq!(
+            after_p2[0].status,
+            TranscriptCiCheckStatus::Failed,
+            "{:?}",
+            after_p2[0]
+        );
+        assert_eq!(after_p2[0].failed, 1);
+        assert!(lock(&poller.state).slots[&m1.key].finished);
+        assert_eq!(tally_p2.unresolved, 0);
+    }
+
+    #[test]
+    fn r2_p1_6_multipage_check_runs_latest_attempt_replacement_revalidates_page1() {
+        // Review [6] P1: 101-check PR returns successful IDs 101..=2 on page 1. Before
+        // page 2, rerunning check 101 replaces ID 101 with queued ID 102 in latest-only
+        // view; page 2 returns ID 1 with total_count=101. Page-1 revalidation detects
+        // the mutation -> incomplete (Unknown, finished=false), retrying at t=30s to
+        // observe queued ID 102, then finishing Passed once consistent (304).
+        let clock = FakeClock::new(1_765_000_000_000);
+        let page1_calls = Arc::new(AtomicUsize::new(0));
+        let page1_calls_c = Arc::clone(&page1_calls);
+        let phase = Arc::new(AtomicUsize::new(0));
+        let phase_c = Arc::clone(&phase);
+
+        let (client, _, _, _) = MockGitHub::build(move |path, inm, _| {
+            let p = phase_c.load(Ordering::SeqCst);
+            if path == "/repos/o/r/pulls/1" {
+                if inm.is_some() {
+                    return not_modified("\"p1\"", 4900);
+                }
+                return ok_json(
+                    "\"p1\"",
+                    4900,
+                    pr_body("Rerun Replacement PR", "open", false, "aaaa1111"),
+                );
+            }
+            if path == "/repos/o/r/commits/aaaa1111/check-runs?per_page=100" {
+                let n = page1_calls_c.fetch_add(1, Ordering::SeqCst);
+                if p == 0 {
+                    if n == 0 {
+                        // Initial page 1: IDs 101..=2 all completed/success.
+                        let runs: Vec<serde_json::Value> = (2..=101)
+                            .rev()
+                            .map(|id| {
+                                json!({
+                                    "id": id,
+                                    "name": format!("job-{id:03}"),
+                                    "status": "completed",
+                                    "conclusion": "success"
+                                })
+                            })
+                            .collect();
+                        return ok_json(
+                            "\"cr-p1-v1\"",
+                            4900,
+                            json!({"total_count": 101, "check_runs": runs}),
+                        );
+                    }
+                    // Revalidation of page 1 after page 2: ID 101 was replaced by queued ID 102!
+                    let mut runs: Vec<serde_json::Value> = vec![json!({
+                        "id": 102,
+                        "name": "job-101",
+                        "status": "queued"
+                    })];
+                    runs.extend((2..=100).rev().map(|id| {
+                        json!({
+                            "id": id,
+                            "name": format!("job-{id:03}"),
+                            "status": "completed",
+                            "conclusion": "success"
+                        })
+                    }));
+                    return ok_json(
+                        "\"cr-p1-v2\"",
+                        4900,
+                        json!({"total_count": 101, "check_runs": runs}),
+                    );
+                }
+                if p == 1 {
+                    // Steady snapshot with queued ID 102 (revalidation hits 304!).
+                    if inm == Some("\"cr-p1-v2\"") {
+                        return not_modified("\"cr-p1-v2\"", 4900);
+                    }
+                    let mut runs: Vec<serde_json::Value> = vec![json!({
+                        "id": 102,
+                        "name": "job-101",
+                        "status": "queued"
+                    })];
+                    runs.extend((2..=100).rev().map(|id| {
+                        json!({
+                            "id": id,
+                            "name": format!("job-{id:03}"),
+                            "status": "completed",
+                            "conclusion": "success"
+                        })
+                    }));
+                    return ok_json(
+                        "\"cr-p1-v2\"",
+                        4900,
+                        json!({"total_count": 101, "check_runs": runs}),
+                    );
+                }
+                // Phase 2: ID 102 finished success; revalidation hits 304!
+                if inm == Some("\"cr-p1-v3\"") {
+                    return not_modified("\"cr-p1-v3\"", 4900);
+                }
+                let mut runs: Vec<serde_json::Value> = vec![json!({
+                    "id": 102,
+                    "name": "job-101",
+                    "status": "completed",
+                    "conclusion": "success"
+                })];
+                runs.extend((2..=100).rev().map(|id| {
+                    json!({
+                        "id": id,
+                        "name": format!("job-{id:03}"),
+                        "status": "completed",
+                        "conclusion": "success"
+                    })
+                }));
+                return ok_json(
+                    "\"cr-p1-v3\"",
+                    4900,
+                    json!({"total_count": 101, "check_runs": runs}),
+                );
+            }
+            if path == "/repos/o/r/commits/aaaa1111/check-runs?per_page=100&page=2" {
+                return ok_json(
+                    "\"cr-p2\"",
+                    4900,
+                    json!({
+                        "total_count": 101,
+                        "check_runs": [{
+                            "id": 1,
+                            "name": "job-001",
+                            "status": "completed",
+                            "conclusion": "success"
+                        }]
+                    }),
+                );
+            }
+            if path.starts_with("/repos/o/r/commits/aaaa1111/status") {
+                if inm == Some("\"cs1\"") {
+                    return not_modified("\"cs1\"", 4900);
+                }
+                return ok_json(
+                    "\"cs1\"",
+                    4900,
+                    json!({"state": "success", "total_count": 0, "statuses": []}),
+                );
+            }
+            panic!("unexpected path: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        let mention = pr_mentions(1).pop().unwrap();
+
+        // Poll 1: page 1 mutated mid-traversal (101 replaced by queued 102) -> MUST NOT report Passed or finish!
+        let p0 = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_010);
+        assert_eq!(
+            p0[0].status,
+            TranscriptCiCheckStatus::Unknown,
+            "mutated multi-page traversal must stay Unknown (not Passed): {:?}",
+            p0[0]
+        );
+        assert!(
+            !lock(&poller.state).slots[&mention.key].finished,
+            "mutated multi-page traversal must not cache terminal finished=true"
+        );
+
+        // Poll 2 (t=30s): consistent traversal sees queued ID 102 -> Running, unfinished.
+        phase.store(1, Ordering::SeqCst);
+        clock.advance(Duration::from_secs(30));
+        let p1 = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_010);
+        assert_eq!(
+            p1[0].status,
+            TranscriptCiCheckStatus::Running,
+            "{:?}",
+            p1[0]
+        );
+        assert_eq!(p1[0].running, 1);
+        assert!(!lock(&poller.state).slots[&mention.key].finished);
+
+        // Poll 3 (t=60s): ID 102 completed success, consistent 304 revalidation -> Passed & finished!
+        phase.store(2, Ordering::SeqCst);
+        clock.advance(Duration::from_secs(30));
+        let p2 = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_010);
+        assert_eq!(p2[0].status, TranscriptCiCheckStatus::Passed, "{:?}", p2[0]);
+        assert_eq!(p2[0].passed, 101);
+        assert!(lock(&poller.state).slots[&mention.key].finished);
+    }
+
+    #[test]
+    fn r2_p1_7_long_running_actions_job_past_6h_mention_age_stays_listed_and_tallied() {
+        // Review [7] P1: A self-hosted GitHub Actions job (WorkflowRun or active PR CheckRun)
+        // is still running 7 hours after mention, and the user sends a new prompt just after
+        // Herdr reconfirms it is in progress. Must stay listed and tallied (running == 1).
+        let hour = 60 * 60 * 1000u64;
+        let t0 = 1_765_000_000_000u64;
+        let clock = FakeClock::new(t0);
+        let (client, _, _, _) = MockGitHub::build(|path, inm, _| {
+            if path == "/repos/o/r/actions/runs/9001" {
+                if inm.is_some() {
+                    return not_modified("\"wf9001\"", 4900);
+                }
+                return ok_json(
+                    "\"wf9001\"",
+                    4900,
+                    json!({
+                        "name": "Self-Hosted Train",
+                        "display_title": "Self-Hosted Train",
+                        "status": "in_progress",
+                        "head_branch": "main",
+                        "head_sha": "aaaa1111",
+                        "pull_requests": []
+                    }),
+                );
+            }
+            if path.starts_with("/repos/o/r/actions/runs/9001/jobs") {
+                if inm.is_some() {
+                    return not_modified("\"wfj9001\"", 4900);
+                }
+                return ok_json(
+                    "\"wfj9001\"",
+                    4900,
+                    json!({
+                        "total_count": 1,
+                        "jobs": [{"name": "gpu-train", "status": "in_progress"}]
+                    }),
+                );
+            }
+            if path == "/repos/o/r/pulls/9002" {
+                if inm.is_some() {
+                    return not_modified("\"p9002\"", 4900);
+                }
+                return ok_json(
+                    "\"p9002\"",
+                    4900,
+                    pr_body("Long Self-Hosted PR", "open", false, "bbbb2222"),
+                );
+            }
+            if path.starts_with("/repos/o/r/commits/bbbb2222/check-runs") {
+                if inm.is_some() {
+                    return not_modified("\"cr9002\"", 4900);
+                }
+                return ok_json(
+                    "\"cr9002\"",
+                    4900,
+                    json!({
+                        "total_count": 1,
+                        "check_runs": [{"id": 9002, "name": "self-hosted-job", "status": "in_progress"}]
+                    }),
+                );
+            }
+            if path.starts_with("/repos/o/r/commits/bbbb2222/status") {
+                if inm.is_some() {
+                    return not_modified("\"cs9002\"", 4900);
+                }
+                return ok_json(
+                    "\"cs9002\"",
+                    4900,
+                    json!({"state": "success", "total_count": 0, "statuses": []}),
+                );
+            }
+            panic!("unexpected path: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        let wf_mention = Mention {
+            key: CheckKey::WorkflowRun {
+                repo: "o/r".into(),
+                run_id: 9001,
+            },
+            head_sha: None,
+            updated_ms: t0,
+            position: 1,
+        };
+        let pr_mention = Mention {
+            key: CheckKey::PullRequest {
+                repo: "o/r".into(),
+                number: 9002,
+            },
+            head_sha: None,
+            updated_ms: t0,
+            position: 2,
+        };
+
+        // Reconfirmed running immediately before the new prompt at t0 + 7h.
+        let (before, before_tally) = poller.select_tallied(
+            vec![wf_mention.clone(), pr_mention.clone()],
+            Some(0),
+            t0 + 7 * hour,
+        );
+        assert_eq!(before.len(), 2);
+        assert_eq!(before_tally.running, 2);
+
+        // New user prompt arrives (position 10 > mention positions) at t0 + 7h!
+        clock.advance(Duration::from_secs(5));
+        let (after, after_tally) = poller.select_tallied(
+            vec![wf_mention, pr_mention],
+            Some(10),
+            t0 + 7 * hour + 5_000,
+        );
+        assert_eq!(
+            after.len(),
+            2,
+            "freshly confirmed running WorkflowRun and active CheckRun PR must NOT be dropped at 7h mention age: {after:?}"
+        );
+        assert_eq!(after_tally.running, 2);
+    }
+
+    #[test]
+    fn r2_p2_8_secondary_rate_limit_quiet_interval_decays_before_next_429() {
+        // Review [8] P2: After 60s and 120s secondary cooldowns and almost a day without
+        // requests (no intervening clean poll!), a different PR's first 429 must start a
+        // fresh 60s cooldown (NOT inherit streak=2 -> 240s).
+        let clock = FakeClock::new(1_765_000_000_000);
+        let (client, calls, _, _) = MockGitHub::build(|path, _, _| {
+            if path == "/repos/o/r/pulls/1" || path == "/repos/o/r/pulls/2" {
+                return Ok(HttpResponse {
+                    status: 429,
+                    etag: None,
+                    rate_limit_remaining: Some(4900),
+                    rate_limit_reset_secs: Some(2_000_000_000),
+                    retry_after_secs: None,
+                    body: b"{\"message\":\"You have exceeded a secondary rate limit\"}".to_vec(),
+                });
+            }
+            panic!("unexpected path: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        let pr1 = pr_mentions(1).pop().unwrap();
+        let pr2 = Mention {
+            key: CheckKey::PullRequest {
+                repo: "o/r".into(),
+                number: 2,
+            },
+            head_sha: None,
+            updated_ms: 1_765_000_000_005,
+            position: 2,
+        };
+
+        // 1st 429 on PR #1 -> 60s cooldown (streak = 1).
+        let _ = poller.select_and_build(vec![pr1.clone()], Some(0), 1_765_000_000_010);
+        assert_eq!(lock(&poller.state).secondary.streak, 1);
+
+        // 2nd 429 on PR #1 at t=61s -> 120s cooldown (streak = 2).
+        clock.advance(Duration::from_secs(61));
+        let _ = poller.select_and_build(vec![pr1], Some(0), 1_765_000_000_010);
+        assert_eq!(lock(&poller.state).secondary.streak, 2);
+
+        // Wait almost a day (20 hours) with NO requests or clean polls, then PR #2 hits 429.
+        clock.advance(Duration::from_secs(20 * 3600));
+        let _ = poller.select_and_build(vec![pr2.clone()], Some(0), 1_765_000_000_010);
+        assert_eq!(
+            lock(&poller.state).secondary.streak,
+            1,
+            "quiet interval must decay secondary streak BEFORE choosing next 429 cooldown"
+        );
+        let calls_after_pr2 = calls.load(Ordering::SeqCst);
+
+        // At +59s: still paused (60s cooldown).
+        clock.advance(Duration::from_secs(59));
+        assert!(lock(&poller.state).is_rate_limited(clock.now()));
+
+        // At +61s: pause MUST have lifted (would still be paused if 240s cooldown was chosen!).
+        clock.advance(Duration::from_secs(2));
+        assert!(
+            !lock(&poller.state).is_rate_limited(clock.now()),
+            "after quiet decay, first 429 must use 60s cooldown (not 240s)"
+        );
+        let _ = poller.select_and_build(vec![pr2], Some(0), 1_765_000_000_010);
+        assert!(calls.load(Ordering::SeqCst) > calls_after_pr2);
+    }
+
+    #[test]
+    fn r2_p2_9_earlier_turn_failed_plus_pending_never_resurrects_after_expiry_during_cooldown() {
+        // Review [9] P2: Earlier-turn Failed-plus-pending PR (#1917) hidden while fresh
+        // must NOT resurrect as Unknown with unresolved=1 at t=91s during a cooldown on
+        // the same transcript.
+        let t0 = 1_765_000_000_000u64;
+        let clock = FakeClock::new(t0);
+        let (client, _, _, _) = MockGitHub::build(|path, inm, _| {
+            if path == "/repos/jerryfane/energy-finance-map/pulls/1917" {
+                if inm.is_some() {
+                    return not_modified("\"p1917\"", 4900);
+                }
+                return ok_json(
+                    "\"p1917\"",
+                    4900,
+                    pr_body("PR 1917", "open", false, "dead1917"),
+                );
+            }
+            if path.starts_with("/repos/jerryfane/energy-finance-map/commits/dead1917/check-runs") {
+                return ok_json(
+                    "\"cr1917\"",
+                    4900,
+                    json!({
+                        "total_count": 1,
+                        "check_runs": [{"id": 1, "name": "all-checks", "status": "completed", "conclusion": "failure"}]
+                    }),
+                );
+            }
+            if path.starts_with("/repos/jerryfane/energy-finance-map/commits/dead1917/status") {
+                return ok_json(
+                    "\"cs1917\"",
+                    4900,
+                    json!({
+                        "state": "pending",
+                        "total_count": 1,
+                        "statuses": [{"context": "gitmoot/review-level", "state": "pending"}]
+                    }),
+                );
+            }
+            if path == "/repos/o/r/actions/runs/800" {
+                return Ok(HttpResponse {
+                    status: 429,
+                    etag: None,
+                    rate_limit_remaining: Some(4900),
+                    rate_limit_reset_secs: Some(2_000_000_000),
+                    retry_after_secs: Some(120),
+                    body: b"{\"message\":\"You have exceeded a secondary rate limit\"}".to_vec(),
+                });
+            }
+            panic!("unexpected path: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        let pr1917 = Mention {
+            key: CheckKey::PullRequest {
+                repo: "jerryfane/energy-finance-map".into(),
+                number: 1917,
+            },
+            head_sha: None,
+            updated_ms: t0,
+            position: 1,
+        };
+        let wf800 = Mention {
+            key: CheckKey::WorkflowRun {
+                repo: "o/r".into(),
+                run_id: 800,
+            },
+            head_sha: None,
+            updated_ms: t0 + 1_000,
+            position: 2,
+        };
+
+        // t=0: confirmed Failed in newest turn.
+        let (t0_cards, _) = poller.select_tallied(vec![pr1917.clone()], Some(0), t0 + 500);
+        assert_eq!(t0_cards[0].status, TranscriptCiCheckStatus::Failed);
+
+        // t=10s: new prompt moves PR #1917 to an earlier turn -> hidden, unresolved=0;
+        // another run triggers a 120s process-wide cooldown.
+        clock.advance(Duration::from_secs(10));
+        let (t10_cards, t10_tally) =
+            poller.select_tallied(vec![pr1917.clone(), wf800], Some(10), t0 + 10_000);
+        assert!(
+            !t10_cards.iter().any(|c| c.pull_request == Some(1917)),
+            "fresh Failed PR #1917 must be hidden on earlier turn: {t10_cards:?}"
+        );
+        assert_eq!(t10_tally.running, 0);
+
+        // t=91s (> STALE_ANSWER, during cooldown) on the SAME transcript:
+        // MUST stay hidden (NOT resurrect as Unknown with unresolved=1!).
+        clock.advance(Duration::from_secs(81));
+        let (t91_cards, t91_tally) =
+            poller.select_tallied(vec![pr1917.clone()], Some(10), t0 + 91_000);
+        assert!(
+            t91_cards.is_empty(),
+            "earlier-turn Failed-plus-pending PR must NOT resurrect after expiry during cooldown: {t91_cards:?}"
+        );
+        assert_eq!(t91_tally.unresolved, 0);
+        assert_eq!(t91_tally.running, 0);
+
+        // Wire freshness is still preserved if PR #1917 IS in the newest turn at t=91s.
+        let (newest_at_91, _) = poller.select_tallied(vec![pr1917], Some(0), t0 + 91_000);
+        assert_eq!(newest_at_91.len(), 1);
+        assert_eq!(newest_at_91[0].status, TranscriptCiCheckStatus::Unknown);
     }
 }
