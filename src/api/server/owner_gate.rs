@@ -634,7 +634,9 @@ fn serve_request(
             write_text_line_allow_disconnect(stream, &response)?;
             Ok(false)
         }
-        method @ (Method::PromptLogList(_) | Method::PromptLogMarkRead(_)) => {
+        method @ (Method::PromptLogList(_)
+        | Method::PromptLogMarkRead(_)
+        | Method::AgentGroupsGet(_)) => {
             if routes_to_machine(&method) {
                 return forbidden(stream);
             }
@@ -689,6 +691,7 @@ fn routes_to_machine(method: &Method) -> bool {
         Method::GuestAudit(params) => params.machine.is_some(),
         Method::PromptLogList(params) => params.machine.is_some(),
         Method::PromptLogMarkRead(params) => params.machine.is_some(),
+        Method::AgentGroupsGet(params) => params.machine.is_some(),
         _ => false,
     }
 }

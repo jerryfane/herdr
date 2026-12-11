@@ -365,6 +365,8 @@ mod tests {
             reply_to: None,
             reply_preview: None,
             notification: None,
+            sender_default_session: None,
+            posted_by_guest_id: None,
         }
     }
 

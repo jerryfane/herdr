@@ -136,6 +136,7 @@ fn gram_post_request(
             reply_to: parsed.reply_to,
             notify: parsed.notify,
             from: None,
+            posted_by_guest_id: None,
             local_only: false,
             caller_fenced: false,
         }),

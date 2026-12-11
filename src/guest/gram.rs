@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::path::Path;
 
-use crate::api::schema::AgentGroups;
+use crate::persist::agent_groups::AgentGroupsSnapshot;
 use crate::persist::gram::{GramDirection, GramItem};
 
 use super::{store, GuestPrincipal};
@@ -27,10 +27,12 @@ type ReadMarks = BTreeMap<String, BTreeSet<String>>;
 pub(crate) fn visible_with_groups(
     guest: &GuestPrincipal,
     item: &GramItem,
-    groups: Option<&AgentGroups>,
+    groups: Option<&AgentGroupsSnapshot>,
 ) -> bool {
     visible_in(
+        &guest.guest_id,
         &guest.grant,
+        guest.folder_incarnation.as_deref(),
         &guest.former_names,
         &guest.former_terminals,
         &guest.terminal_sessions,
@@ -45,10 +47,12 @@ pub(crate) fn visible_with_groups(
 pub(crate) fn visible_to(
     guest: &store::GuestRecord,
     item: &GramItem,
-    groups: Option<&AgentGroups>,
+    groups: Option<&AgentGroupsSnapshot>,
 ) -> bool {
     visible_in(
+        &guest.guest_id,
         &guest.grant,
+        guest.folder_incarnation.as_deref(),
         &guest.former_names,
         &guest.former_terminals,
         &guest.terminal_sessions,
@@ -61,35 +65,45 @@ pub(crate) fn visible_to(
 
 #[allow(clippy::too_many_arguments)]
 fn visible_in(
+    guest_id: &str,
     grant: &crate::api::schema::GuestGrantInfo,
+    folder_incarnation: Option<&str>,
     former_names: &[store::FormerName],
     former_terminals: &[store::FormerTerminal],
     terminal_sessions: &[crate::api::schema::AgentSessionInfo],
     created_ms: u64,
     name: &str,
     item: &GramItem,
-    groups: Option<&AgentGroups>,
+    groups: Option<&AgentGroupsSnapshot>,
 ) -> bool {
     if item.created_unix_ms < created_ms {
         return false;
     }
     if let Some(folder_id) = grant.folder_id() {
         let Some(folder) =
-            groups.and_then(|groups| groups.folders.iter().find(|folder| folder.id == folder_id))
+            groups.and_then(|snapshot| snapshot.folder_matching(folder_id, folder_incarnation))
         else {
             return false;
         };
         let in_folder = |agent: &str| folder.members.iter().any(|member| member == agent);
         return match item.direction {
             GramDirection::AgentToOwner => {
-                in_folder(&item.from)
+                // Fail closed on any Gram not explicitly recorded by the
+                // guest-serving (default) daemon session, isolating named
+                // sessions that share `gram.json`.
+                item.sender_default_session == Some(true)
+                    && in_folder(&item.from)
                     && item
                         .sender
                         .as_ref()
                         .is_some_and(|sender| sender.agent.is_some())
             }
             GramDirection::OwnerToAgent => {
-                item.to.as_deref().is_some_and(in_folder) && item.from == super::post_from(name)
+                // Bind visibility strictly to the posting guest's authenticated
+                // `guest_id`, never display `from`, so two guests sharing a
+                // display name cannot see each other's posts.
+                item.to.as_deref().is_some_and(in_folder)
+                    && item.posted_by_guest_id.as_deref() == Some(guest_id)
             }
         };
     }
@@ -116,7 +130,11 @@ fn visible_in(
                 )
         }
         GramDirection::OwnerToAgent => {
-            item.to.as_deref().is_some_and(names_agent) && item.from == super::post_from(name)
+            let authored_by_guest = match item.posted_by_guest_id.as_deref() {
+                Some(author_id) => author_id == guest_id,
+                None => item.from == super::post_from(name),
+            };
+            item.to.as_deref().is_some_and(names_agent) && authored_by_guest
         }
     }
 }
@@ -125,7 +143,7 @@ fn visible_in(
 pub(crate) fn any_guest_may_see(
     guests: &[store::GuestRecord],
     item: &GramItem,
-    groups: Option<&AgentGroups>,
+    groups: Option<&AgentGroupsSnapshot>,
 ) -> bool {
     guests
         .iter()
@@ -136,11 +154,35 @@ pub(crate) fn any_guest_may_see(
 pub(crate) fn any_guest_sees(
     guests: &[store::GuestRecord],
     item: &GramItem,
-    groups: Option<&AgentGroups>,
+    groups: Option<&AgentGroupsSnapshot>,
 ) -> bool {
     guests
         .iter()
         .any(|guest| !guest.revoked && guest.share_gram && visible_to(guest, item, groups))
+}
+
+/// Whether a relayed Gram should be retained in the bounded `gram-witnessed.json`
+/// witness log: either an active guest could see it right now, OR an active
+/// folder guest exists whose acceptance cutoff (`created_ms`) precedes this
+/// default-session agent Gram so adding that agent to the shared folder later
+/// can backfill its post-acceptance relayed Grams.
+pub(crate) fn should_witness_relayed(
+    guests: &[store::GuestRecord],
+    item: &GramItem,
+    groups: Option<&AgentGroupsSnapshot>,
+) -> bool {
+    any_guest_may_see(guests, item, groups)
+        || (item.direction == GramDirection::AgentToOwner
+            && item.sender_default_session == Some(true)
+            && item
+                .sender
+                .as_ref()
+                .is_some_and(|sender| sender.agent.is_some())
+            && guests.iter().any(|guest| {
+                !guest.revoked
+                    && guest.grant.is_folder()
+                    && item.created_unix_ms >= guest.created_ms
+            }))
 }
 
 /// The guest's Gram: this machine's store and, on a Gram-relay remote, the
@@ -161,7 +203,7 @@ pub(crate) fn items(guest: &GuestPrincipal) -> Vec<GramItem> {
 pub(crate) fn list(
     guest: &GuestPrincipal,
     items: &[GramItem],
-    groups: Option<&AgentGroups>,
+    groups: Option<&AgentGroupsSnapshot>,
     limit: Option<usize>,
     before_id: Option<&str>,
 ) -> Result<(Vec<serde_json::Value>, bool), &'static str> {

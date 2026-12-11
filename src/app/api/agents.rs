@@ -207,15 +207,66 @@ impl App {
         )
     }
 
+    /// Whether `agent` is an eligible live local member of `folder`: local
+    /// (never federated), non-archived, not mid-transfer, named, and its
+    /// current live name is listed in `folder.members`.
+    #[cfg(unix)]
+    fn is_folder_agent_eligible(
+        folder: &crate::api::schema::AgentGroupFolder,
+        agent: &crate::api::schema::AgentInfo,
+    ) -> bool {
+        agent.machine_id.is_none()
+            && agent.archived.is_none()
+            && agent.session_transfer.is_none()
+            && agent
+                .name
+                .as_deref()
+                .is_some_and(|name| folder.members.iter().any(|member| member == name))
+    }
+
     /// Internal guest-gate lookup. `running` is the same live-agent check
     /// `agent.prompt` applies: a known agent, no launch pending, and the agent
-    /// still the pane's foreground process.
+    /// still the pane's foreground process. When `folder_id` is set, checks
+    /// folder membership and `folder_incarnation` atomically in the same app
+    /// turn so target resolution cannot race with `agent.groups.set`.
     #[cfg(unix)]
     pub(super) fn handle_guest_agent_probe(
         &mut self,
         id: String,
         params: crate::api::schema::GuestAgentProbeParams,
     ) -> String {
+        let folder = if let Some(folder_id) = params.folder_id.as_deref() {
+            let Ok(snapshot) = self.agent_groups.try_get_snapshot() else {
+                return encode_success(
+                    id,
+                    ResponseResult::GuestAgentProbed {
+                        pane_id: String::new(),
+                        agent: None,
+                        running: false,
+                        avatar: None,
+                        folder_denied: true,
+                    },
+                );
+            };
+            let Some(folder) = snapshot
+                .folder_matching(folder_id, params.folder_incarnation.as_deref())
+                .cloned()
+            else {
+                return encode_success(
+                    id,
+                    ResponseResult::GuestAgentProbed {
+                        pane_id: String::new(),
+                        agent: None,
+                        running: false,
+                        avatar: None,
+                        folder_denied: true,
+                    },
+                );
+            };
+            Some(folder)
+        } else {
+            None
+        };
         let label = params
             .terminal_id
             .as_deref()
@@ -224,10 +275,25 @@ impl App {
             .to_string();
         let resolved = match (&params.terminal_id, &params.target) {
             (Some(terminal_id), _) => self.terminal_target_for_terminal_id(terminal_id),
-            (None, Some(target)) => self.resolve_agent_target(target).ok(),
+            (None, Some(target)) => self
+                .resolve_agent_target(target)
+                .ok()
+                .or_else(|| self.terminal_target_for_terminal_id(target)),
             (None, None) => None,
         };
         let Some(resolved) = resolved else {
+            if folder.is_some() && params.terminal_id.is_none() {
+                return encode_success(
+                    id,
+                    ResponseResult::GuestAgentProbed {
+                        pane_id: String::new(),
+                        agent: None,
+                        running: false,
+                        avatar: None,
+                        folder_denied: true,
+                    },
+                );
+            }
             return agent_not_found(id, &label);
         };
         let Some(pane_id) = self.public_pane_id(resolved.ws_idx, resolved.pane_id) else {
@@ -235,6 +301,48 @@ impl App {
         };
         self.refresh_agy_agent_session(resolved.ws_idx, resolved.pane_id, true);
         let agent = self.agent_info(resolved.ws_idx, resolved.pane_id);
+        if let Some(folder) = &folder {
+            match &agent {
+                Some(agent) if Self::is_folder_agent_eligible(folder, agent) => {}
+                Some(_) => {
+                    return encode_success(
+                        id,
+                        ResponseResult::GuestAgentProbed {
+                            pane_id,
+                            agent: None,
+                            running: false,
+                            avatar: None,
+                            folder_denied: true,
+                        },
+                    );
+                }
+                None => {
+                    // For stream watching (terminal_id lookup), an agent that
+                    // exited to shell while its terminal's agent_name is still
+                    // in the folder pauses; otherwise (or for target lookups)
+                    // fail closed as `folder_denied`.
+                    let still_named_in_folder = params.terminal_id.is_some()
+                        && self
+                            .state
+                            .terminals
+                            .get(resolved.terminal_id.as_str())
+                            .and_then(|terminal| terminal.agent_name.as_deref())
+                            .is_some_and(|name| folder.members.iter().any(|member| member == name));
+                    if !still_named_in_folder {
+                        return encode_success(
+                            id,
+                            ResponseResult::GuestAgentProbed {
+                                pane_id,
+                                agent: None,
+                                running: false,
+                                avatar: None,
+                                folder_denied: true,
+                            },
+                        );
+                    }
+                }
+            }
+        }
         let running =
             agent.is_some() && self.agent_pane_runs_agent(resolved.ws_idx, resolved.pane_id);
         let avatar = self.agent_avatars.get(&resolved.terminal_id).cloned();
@@ -245,8 +353,196 @@ impl App {
                 agent,
                 running,
                 avatar,
+                folder_denied: false,
             },
         )
+    }
+
+    /// Internal: fetch `agent_groups` with server-maintained folder
+    /// incarnations (and optionally ensure a folder's incarnation is persisted).
+    #[cfg(unix)]
+    pub(super) fn handle_guest_agent_groups_get(
+        &mut self,
+        id: String,
+        params: crate::api::schema::GuestAgentGroupsGetParams,
+    ) -> String {
+        if let Some(folder_id) = params.ensure_folder_id {
+            match self.agent_groups.ensure_folder_incarnation(&folder_id) {
+                Ok(Some(snapshot)) => {
+                    encode_success(id, ResponseResult::GuestAgentGroups { snapshot })
+                }
+                Ok(None) => encode_error(
+                    id,
+                    "folder_not_found",
+                    format!("no folder with id {folder_id:?}"),
+                ),
+                Err(err) => encode_error(id, "guest_store_failed", err.to_string()),
+            }
+        } else {
+            match self.agent_groups.try_get_snapshot() {
+                Ok(snapshot) => encode_success(id, ResponseResult::GuestAgentGroups { snapshot }),
+                Err(err) => encode_error(id, "guest_store_failed", err.to_string()),
+            }
+        }
+    }
+
+    /// Internal: atomically check `(folder_id, folder_incarnation)` and return
+    /// every eligible live local agent in the folder paired with its live
+    /// foreground `running` status.
+    #[cfg(unix)]
+    pub(super) fn handle_guest_folder_agents(
+        &mut self,
+        id: String,
+        params: crate::api::schema::GuestFolderAgentsParams,
+    ) -> String {
+        let Ok(snapshot) = self.agent_groups.try_get_snapshot() else {
+            return encode_success(
+                id,
+                ResponseResult::GuestFolderAgents {
+                    folder: None,
+                    agents: Vec::new(),
+                },
+            );
+        };
+        let Some(folder) = snapshot
+            .folder_matching(&params.folder_id, Some(&params.folder_incarnation))
+            .cloned()
+        else {
+            return encode_success(
+                id,
+                ResponseResult::GuestFolderAgents {
+                    folder: None,
+                    agents: Vec::new(),
+                },
+            );
+        };
+        let pane_coords: Vec<(usize, crate::layout::PaneId)> = self
+            .state
+            .workspaces
+            .iter()
+            .enumerate()
+            .flat_map(|(ws_idx, ws)| {
+                ws.tabs.iter().flat_map(move |tab| {
+                    tab.layout
+                        .pane_ids()
+                        .into_iter()
+                        .map(move |pane_id| (ws_idx, pane_id))
+                })
+            })
+            .collect();
+        let mut visible = Vec::new();
+        for (ws_idx, pane_id) in pane_coords {
+            self.refresh_agy_agent_session(ws_idx, pane_id, true);
+            let Some(agent) = self.agent_info(ws_idx, pane_id) else {
+                continue;
+            };
+            if !Self::is_folder_agent_eligible(&folder, &agent) {
+                continue;
+            }
+            let running = self.agent_pane_runs_agent(ws_idx, pane_id);
+            visible.push((agent, running));
+        }
+        encode_success(
+            id,
+            ResponseResult::GuestFolderAgents {
+                folder: Some(folder),
+                agents: visible,
+            },
+        )
+    }
+
+    /// Internal: atomically verify folder membership and `folder_incarnation`
+    /// right before executing a folder guest's protected operation in the app
+    /// loop. Fails closed on missing/deleted folder, incarnation mismatch, or
+    /// removed/ineligible target.
+    #[cfg(unix)]
+    pub(crate) fn check_guest_folder_scope(
+        &mut self,
+        id: &str,
+        scoped: &crate::api::schema::GuestFolderScopedParams,
+    ) -> Result<(), String> {
+        use crate::api::schema::GuestFolderTarget;
+        let forbidden = || {
+            encode_error(
+                id.to_string(),
+                "guest_forbidden",
+                "guests may not call this method",
+            )
+        };
+        let paused = || {
+            encode_error(
+                id.to_string(),
+                "guest_paused",
+                "the shared agent is not running",
+            )
+        };
+        let Ok(snapshot) = self.agent_groups.try_get_snapshot() else {
+            return Err(forbidden());
+        };
+        let Some(folder) = snapshot
+            .folder_matching(&scoped.folder_id, Some(&scoped.folder_incarnation))
+            .cloned()
+        else {
+            return Err(forbidden());
+        };
+        match &scoped.target {
+            GuestFolderTarget::Terminal {
+                terminal_id,
+                require_running,
+            } => {
+                let Some(resolved) = self.terminal_target_for_terminal_id(terminal_id) else {
+                    return Err(forbidden());
+                };
+                self.refresh_agy_agent_session(resolved.ws_idx, resolved.pane_id, true);
+                let Some(agent) = self.agent_info(resolved.ws_idx, resolved.pane_id) else {
+                    return Err(forbidden());
+                };
+                if !Self::is_folder_agent_eligible(&folder, &agent) {
+                    return Err(forbidden());
+                }
+                if *require_running
+                    && !self.agent_pane_runs_agent(resolved.ws_idx, resolved.pane_id)
+                {
+                    return Err(paused());
+                }
+                Ok(())
+            }
+            GuestFolderTarget::AnyRunningMember => {
+                let pane_coords: Vec<(usize, crate::layout::PaneId)> = self
+                    .state
+                    .workspaces
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(ws_idx, ws)| {
+                        ws.tabs.iter().flat_map(move |tab| {
+                            tab.layout
+                                .pane_ids()
+                                .into_iter()
+                                .map(move |pane_id| (ws_idx, pane_id))
+                        })
+                    })
+                    .collect();
+                for (ws_idx, pane_id) in pane_coords {
+                    self.refresh_agy_agent_session(ws_idx, pane_id, true);
+                    let Some(agent) = self.agent_info(ws_idx, pane_id) else {
+                        continue;
+                    };
+                    if Self::is_folder_agent_eligible(&folder, &agent)
+                        && self.agent_pane_runs_agent(ws_idx, pane_id)
+                    {
+                        return Ok(());
+                    }
+                }
+                Err(paused())
+            }
+            GuestFolderTarget::MemberName(agent_name) => {
+                if folder.members.iter().any(|member| member == agent_name) {
+                    Ok(())
+                } else {
+                    Err(forbidden())
+                }
+            }
+        }
     }
 
     #[cfg(unix)]

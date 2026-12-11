@@ -2121,6 +2121,19 @@
           ],
           "type": "object"
         },
+        "AgentGroupsGetParams": {
+          "description": "`agent.groups.get` — read the owner's agent folders and stars. With\n`machine`, the coordinator routes the call to that saved SSH machine.",
+          "properties": {
+            "machine": {
+              "description": "Saved SSH machine alias to route this call to.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "AgentGroupsSetParams": {
           "description": "`agent.groups.set` — replace the whole folders-and-stars document. Owner\nonly. Answers `groups_conflict`, with the stored document in\n`error.current`, when `revision` is not the stored revision, and\n`invalid_groups` when the document breaks a limit: at most 64 folders, 256\nmembers in total and 256 stars, no duplicate folder ids, an agent in at\nmost one folder and starred at most once.",
           "properties": {
@@ -8893,7 +8906,7 @@
               "type": "string"
             },
             "params": {
-              "$ref": "#/schemas/request/$defs/EmptyParams"
+              "$ref": "#/schemas/request/$defs/AgentGroupsGetParams"
             }
           },
           "required": [

@@ -1162,19 +1162,19 @@ impl App {
     }
 
     #[cfg(unix)]
-    /// Internal: drop one viewer's width lease wherever it holds one, with the
-    /// same debounced shrink as that viewer's `pane.stream` closing.
+    /// Internal: drop one viewer's width lease on `params.terminal_id` (or
+    /// across all panes when `None`), with the same debounced shrink as that
+    /// viewer's `pane.stream` closing.
     pub(super) fn handle_pane_pty_lease_release(
         &mut self,
         id: String,
         params: crate::api::schema::PanePtyLeaseReleaseParams,
     ) -> String {
-        let released: std::collections::HashSet<_> = self
-            .state
-            .pty_width_leases
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>()
+        let targets: Vec<crate::terminal::TerminalId> = match params.terminal_id {
+            Some(terminal_id) => vec![crate::terminal::TerminalId::from_persisted(terminal_id)],
+            None => self.state.pty_width_leases.keys().cloned().collect(),
+        };
+        let released: std::collections::HashSet<_> = targets
             .into_iter()
             .filter(|terminal_id| {
                 self.state

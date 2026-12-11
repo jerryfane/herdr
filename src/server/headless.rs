@@ -3413,6 +3413,16 @@ impl HeadlessServer {
         };
 
         self.sync_foreground_client_state();
+        #[cfg(unix)]
+        let mut msg = msg;
+        #[cfg(unix)]
+        if let api::schema::Method::GuestFolderScoped(scoped) = msg.request.method {
+            if let Err(err_response) = self.app.check_guest_folder_scope(&msg.request.id, &scoped) {
+                let _ = msg.respond_to.send(err_response);
+                return changed;
+            }
+            msg.request.method = *scoped.method;
+        }
         if let Some(error) = self.agent_read_not_idle_error(&msg.request) {
             let response = serde_json::to_string(&api::schema::ErrorResponse {
                 id: msg.request.id.clone(),

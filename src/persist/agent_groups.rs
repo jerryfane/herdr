@@ -48,6 +48,69 @@ struct IndexFile {
     /// next write. Never sent to clients.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     cleared_names: BTreeMap<String, String>,
+    /// Server-assigned incarnation token per live folder id. Minted when a
+    /// folder id is created, preserved across edits/renames while the id stays
+    /// present, and discarded when the id is deleted — so recreating a folder
+    /// with the same id mints a new incarnation and never re-grants old folder
+    /// shares. Never sent to clients.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    folder_incarnations: BTreeMap<String, String>,
+}
+
+/// Snapshot of `agent_groups` paired with server-maintained per-folder
+/// incarnation tokens (Unix guest access only; never exposed on the wire).
+#[cfg(unix)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentGroupsSnapshot {
+    pub groups: AgentGroups,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub folder_incarnations: BTreeMap<String, String>,
+}
+
+#[cfg(unix)]
+impl AgentGroupsSnapshot {
+    pub fn incarnation(&self, folder_id: &str) -> Option<&str> {
+        self.folder_incarnations
+            .get(folder_id)
+            .map(String::as_str)
+            .filter(|inc| !inc.is_empty())
+    }
+
+    /// Find the live folder matching BOTH `folder_id` and
+    /// `expected_incarnation`. Fails closed if `expected_incarnation` is
+    /// missing, empty, or differs from the folder's current incarnation.
+    pub fn folder_matching(
+        &self,
+        folder_id: &str,
+        expected_incarnation: Option<&str>,
+    ) -> Option<&AgentGroupFolder> {
+        let expected = expected_incarnation.filter(|inc| !inc.is_empty())?;
+        let current = self.incarnation(folder_id)?;
+        if current != expected {
+            return None;
+        }
+        self.groups
+            .folders
+            .iter()
+            .find(|folder| folder.id == folder_id)
+    }
+}
+
+fn new_folder_incarnation() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::getrandom(&mut bytes).is_ok() {
+        return bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    }
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_nanos())
+        .unwrap_or_default();
+    format!(
+        "fi-{nanos:x}-{:x}-{:x}",
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
 }
 
 impl IndexFile {
@@ -56,6 +119,14 @@ impl IndexFile {
             revision: self.revision,
             folders: self.folders.clone(),
             stars: self.stars.clone(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn snapshot(&self) -> AgentGroupsSnapshot {
+        AgentGroupsSnapshot {
+            groups: self.document(),
+            folder_incarnations: self.folder_incarnations.clone(),
         }
     }
 
@@ -182,6 +253,52 @@ impl AgentGroupsStore {
         read_index(&self.root).document()
     }
 
+    /// Strict snapshot read: returns `Ok(default)` only when `index.json` does
+    /// not exist, and `Err` when the file is unreadable or corrupt — so callers
+    /// never mistake a damaged/unavailable store for "all folders deleted".
+    #[cfg(unix)]
+    pub fn try_get_snapshot(&self) -> io::Result<AgentGroupsSnapshot> {
+        read_index_strict(&self.root).map(|index| index.snapshot())
+    }
+
+    /// Ensure `folder_id` exists in the stored document and has a persisted
+    /// incarnation token (backfilling one without bumping `revision` for
+    /// legacy pre-incarnation indexes). Returns `Ok(None)` when `folder_id`
+    /// does not exist.
+    #[cfg(unix)]
+    pub fn ensure_folder_incarnation(
+        &self,
+        folder_id: &str,
+    ) -> io::Result<Option<AgentGroupsSnapshot>> {
+        let path = self.root.join(INDEX_FILE);
+        if !path.exists() {
+            return Ok(None);
+        }
+        create_private_dir(&self.root)?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.root.join(LOCK_FILE))?;
+        lock.lock()?;
+        let mut index = read_index_strict(&self.root)?;
+        if !index.folders.iter().any(|folder| folder.id == folder_id) {
+            return Ok(None);
+        }
+        let needs_mint = index
+            .folder_incarnations
+            .get(folder_id)
+            .is_none_or(|inc| inc.is_empty());
+        if needs_mint {
+            index
+                .folder_incarnations
+                .insert(folder_id.to_string(), new_folder_incarnation());
+            super::devices::save_owner_only_json(&path, &index)?;
+        }
+        Ok(Some(index.snapshot()))
+    }
+
     /// Replace the document when `revision` is the stored one, and return it
     /// at the next revision. `exists` says whether a terminal id is still
     /// held by this server (live or archived).
@@ -200,6 +317,17 @@ impl AgentGroupsStore {
                 return false;
             }
             index.revision += 1;
+            let next_ids: BTreeSet<&str> =
+                folders.iter().map(|folder| folder.id.as_str()).collect();
+            index
+                .folder_incarnations
+                .retain(|id, inc| next_ids.contains(id.as_str()) && !inc.is_empty());
+            for folder in &folders {
+                index
+                    .folder_incarnations
+                    .entry(folder.id.clone())
+                    .or_insert_with(new_folder_incarnation);
+            }
             index.folders = folders;
             index.stars = stars;
             // A remembered clear whose name the owner has since unfiled must
@@ -304,6 +432,19 @@ impl AgentGroupsStore {
             super::devices::save_owner_only_json(&self.root.join(INDEX_FILE), &index)?;
         }
         Ok(())
+    }
+}
+
+/// Strict read of the stored index: `Ok(default)` only when absent, `Err` when
+/// corrupt or unreadable.
+#[cfg(unix)]
+fn read_index_strict(root: &Path) -> io::Result<IndexFile> {
+    let path = root.join(INDEX_FILE);
+    match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(IndexFile::default()),
+        Err(err) => Err(err),
     }
 }
 

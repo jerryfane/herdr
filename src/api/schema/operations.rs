@@ -110,6 +110,9 @@ mod tests {
 
     const SCHEMA_HIDDEN_OPERATIONS: &[&str] = &[
         "guest.agent_probe",
+        "guest.agent_groups.get",
+        "guest.folder_agents",
+        "guest.folder_scoped",
         "fence.scoped",
         "pane.stream",
         "pane.stream.open",

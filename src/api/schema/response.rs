@@ -561,6 +561,23 @@ pub enum ResponseResult {
         /// grant still shows it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         avatar: Option<super::agents::AgentAvatar>,
+        /// True when a folder-scoped probe failed folder/incarnation/member
+        /// authorization (`guest_forbidden`).
+        #[serde(default)]
+        folder_denied: bool,
+    },
+    /// Internal: `agent_groups` with server-maintained folder incarnations.
+    #[cfg(unix)]
+    #[schemars(skip)]
+    GuestAgentGroups {
+        snapshot: crate::persist::agent_groups::AgentGroupsSnapshot,
+    },
+    /// Internal: atomic live folder agent listing for `guest_gate`.
+    #[cfg(unix)]
+    #[schemars(skip)]
+    GuestFolderAgents {
+        folder: Option<super::agents::AgentGroupFolder>,
+        agents: Vec<(AgentInfo, bool)>,
     },
     /// Effective Gram relay policy for both roles. Never includes secrets.
     GramRelayStatus {

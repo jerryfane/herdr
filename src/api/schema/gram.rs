@@ -135,6 +135,11 @@ pub struct GramPostParams {
     #[serde(skip)]
     #[schemars(skip)]
     pub from: Option<String>,
+    /// Internal only: authenticated `guest_id` for guest-authored posts. Never
+    /// read from the wire.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub posted_by_guest_id: Option<String>,
     /// Internal only: set by the owner-browser gate (`owner_gate`) to confine
     /// `gram.post` to this machine (no relayed/remote replies, no federated
     /// prompts, and no `gitmoot` dispatch). Never read from the wire.

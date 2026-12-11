@@ -570,6 +570,8 @@ impl App {
                     reply_to: None,
                     reply_preview: None,
                     notification: None,
+                    sender_default_session: None,
+                    posted_by_guest_id: None,
                 };
                 match crate::persist::gram::append(item.clone()) {
                     Ok(_) => {
@@ -664,6 +666,7 @@ impl App {
                     reply_to: None,
                     notify: Some(false),
                     from: Some(crate::guest::post_from(&post.guest)),
+                    posted_by_guest_id: None,
                     local_only: false,
                     caller_fenced: false,
                 };
@@ -735,6 +738,7 @@ impl App {
                 sender.session.as_ref(),
             );
         }
+        let sender_default_session = Some(crate::session::active_name().is_none());
         let item = GramItem {
             expired_file: None,
             id: message_id,
@@ -756,6 +760,8 @@ impl App {
             reply_to: None,
             reply_preview: None,
             notification: None,
+            sender_default_session,
+            posted_by_guest_id: None,
         };
 
         match crate::persist::gram::append(item.clone()) {
@@ -1002,6 +1008,8 @@ impl App {
             reply_to,
             reply_preview,
             notification: initial_notification,
+            sender_default_session: None,
+            posted_by_guest_id: params.posted_by_guest_id,
         };
 
         match crate::persist::gram::append(item.clone()) {
@@ -2481,6 +2489,8 @@ pub(crate) fn gram_push_notification(
             from: item.from.clone(),
             sender: item.sender.clone(),
             gram_id: item.id.clone(),
+            created_unix_ms: item.created_unix_ms,
+            sender_default_session: item.sender_default_session == Some(true),
         }),
         ask_source: None,
         ask: None,
@@ -2922,6 +2932,8 @@ mod tests {
             reply_to: None,
             reply_preview: None,
             notification: None,
+            sender_default_session: None,
+            posted_by_guest_id: None,
         }
     }
 
@@ -5588,6 +5600,7 @@ mod tests {
                     reply_to: None,
                     notify: Some(true),
                     from: Some("alice (via HerdrUp)".into()),
+                    posted_by_guest_id: None,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -5616,6 +5629,7 @@ mod tests {
                     reply_to: Some("gram-1".into()),
                     notify: Some(true),
                     from: Some("alice (via HerdrUp)".into()),
+                    posted_by_guest_id: None,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -6239,6 +6253,7 @@ mod tests {
                     reply_to: Some("relay-remote-1".into()),
                     notify: Some(true),
                     from: None,
+                    posted_by_guest_id: None,
                     local_only: true,
                     caller_fenced: false,
                 },
@@ -6259,6 +6274,7 @@ mod tests {
                     reply_to: Some(local_parent_id),
                     notify: Some(true),
                     from: None,
+                    posted_by_guest_id: None,
                     local_only: true,
                     caller_fenced: false,
                 },
@@ -6289,6 +6305,7 @@ mod tests {
                     reply_to: Some("gram-offline-role".into()),
                     notify: Some(true),
                     from: None,
+                    posted_by_guest_id: None,
                     local_only: true,
                     caller_fenced: false,
                 },
@@ -6597,6 +6614,7 @@ mod tests {
                         reply_to: Some(blank.into()),
                         notify: None,
                         from: None,
+                        posted_by_guest_id: None,
                         local_only: false,
                         caller_fenced: false,
                     },
@@ -6739,6 +6757,7 @@ mod tests {
                     reply_to: None,
                     notify: Some(true),
                     from: None,
+                    posted_by_guest_id: None,
                     local_only: false,
                     caller_fenced: true,
                 },
@@ -6762,6 +6781,7 @@ mod tests {
                     reply_to: Some(parent_id),
                     notify: Some(true),
                     from: None,
+                    posted_by_guest_id: None,
                     local_only: false,
                     caller_fenced: true,
                 },
@@ -6785,6 +6805,7 @@ mod tests {
                         reply_to: None,
                         notify: Some(true),
                         from: None,
+                        posted_by_guest_id: None,
                         local_only: false,
                         caller_fenced: true,
                     },
@@ -6880,6 +6901,7 @@ mod tests {
                     reply_to: Some(g1_id),
                     notify: Some(true),
                     from: None,
+                    posted_by_guest_id: None,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -7031,6 +7053,7 @@ mod tests {
                     reply_to: Some(g2_id),
                     notify: Some(true),
                     from: None,
+                    posted_by_guest_id: None,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -7377,6 +7400,7 @@ mod tests {
                     reply_to: None,
                     notify: None,
                     from: None,
+                    posted_by_guest_id: None,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -7396,6 +7420,7 @@ mod tests {
                     reply_to: None,
                     notify: Some(true),
                     from: None,
+                    posted_by_guest_id: None,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -7692,6 +7717,7 @@ mod tests {
                     reply_to: Some(g1_id),
                     notify: None,
                     from: None,
+                    posted_by_guest_id: None,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -7761,6 +7787,7 @@ mod tests {
                     reply_to: Some("gram-legacy-remote-parent".into()),
                     notify: None,
                     from: None,
+                    posted_by_guest_id: None,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -7782,6 +7809,7 @@ mod tests {
                     reply_to: Some("gram-legacy-remote-parent".into()),
                     notify: Some(true),
                     from: None,
+                    posted_by_guest_id: None,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -7883,6 +7911,7 @@ mod tests {
                     reply_to: Some("gram-pre-handoff-gem".into()),
                     notify: None,
                     from: None,
+                    posted_by_guest_id: None,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -7929,6 +7958,7 @@ mod tests {
                     reply_to: Some("gram-pre-handoff-gem".into()),
                     notify: None,
                     from: None,
+                    posted_by_guest_id: None,
                     local_only: false,
                     caller_fenced: false,
                 },

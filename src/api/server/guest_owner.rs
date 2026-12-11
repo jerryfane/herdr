@@ -35,6 +35,7 @@ pub(super) fn maybe_handle(
         Method::GuestAudit(params) => params.machine.take(),
         Method::PromptLogList(params) => Some(params.machine.take()?),
         Method::PromptLogMarkRead(params) => Some(params.machine.take()?),
+        Method::AgentGroupsGet(params) => Some(params.machine.take()?),
         _ => return None,
     };
     let method = api_method_name(&request.method);
@@ -101,24 +102,17 @@ pub(super) fn handle_local(request: &Request, api_tx: &ApiRequestSender) -> Stri
 
     let id = request.id.clone();
     let result = match &request.method {
-        Method::GuestInviteCreate(params) => {
-            let target = params
-                .target
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty());
-            let folder_id = params
-                .folder_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty());
-            match (target, folder_id) {
-                (Some(_), Some(_)) => Err((
-                    "invalid_params",
-                    "pass either target or folder_id, not both".into(),
-                )),
-                (None, None) => Err(("invalid_params", "pass target or folder_id".into())),
-                (Some(target), None) => {
+        Method::GuestInviteCreate(params) => match (&params.target, &params.folder_id) {
+            (Some(_), Some(_)) => Err((
+                "invalid_params",
+                "pass either target or folder_id, not both".into(),
+            )),
+            (None, None) => Err(("invalid_params", "pass target or folder_id".into())),
+            (Some(raw_target), None) => {
+                let target = raw_target.trim();
+                if target.is_empty() {
+                    Err(("invalid_params", "target must not be empty".into()))
+                } else {
                     match super::remote_gate::probe_target(api_tx, None, Some(target)) {
                         Err(response) => return response,
                         Ok(super::remote_gate::Probe { agent: None, .. }) => {
@@ -148,39 +142,45 @@ pub(super) fn handle_local(request: &Request, api_tx: &ApiRequestSender) -> Stri
                         }),
                     }
                 }
-                (None, Some(folder_id)) => match super::remote_gate::load_agent_groups(api_tx) {
-                    None => Err(("guest_store_failed", "agent groups unavailable".into())),
-                    Some(groups) => crate::guest::create_folder_invite(
-                        &groups,
-                        folder_id,
-                        &params.name,
-                        &params.owner_name,
-                        &params.machine_label,
-                        params.machine_label_rev.unwrap_or(0),
-                        params.ttl_secs,
-                        params.share_gram,
-                        &crate::guest::InviteRelay::configured(),
-                    )
-                    .map(|(invite, url, web_url)| {
-                        ResponseResult::GuestInviteCreated {
-                            invite,
-                            url,
-                            web_url,
-                        }
-                    }),
-                },
             }
-        }
-        Method::GuestList(_) => {
-            let groups = super::remote_gate::load_agent_groups(api_tx);
-            crate::guest::list_with_groups(groups.as_ref()).map(|(guests, invites, link)| {
-                ResponseResult::GuestList {
-                    guests,
-                    invites,
-                    link,
+            (None, Some(folder_id)) => {
+                // Match `folder_id` verbatim without `.trim()` so distinct
+                // folder IDs like `"reviews"` and `"reviews "` never collide.
+                if folder_id.trim().is_empty() {
+                    Err(("invalid_params", "folder_id must not be empty".into()))
+                } else {
+                    match super::remote_gate::ensure_folder_groups_snapshot(api_tx, folder_id) {
+                        Err(err) => Err(err),
+                        Ok(groups) => crate::guest::create_folder_invite(
+                            &groups,
+                            folder_id,
+                            &params.name,
+                            &params.owner_name,
+                            &params.machine_label,
+                            params.machine_label_rev.unwrap_or(0),
+                            params.ttl_secs,
+                            params.share_gram,
+                            &crate::guest::InviteRelay::configured(),
+                        )
+                        .map(|(invite, url, web_url)| {
+                            ResponseResult::GuestInviteCreated {
+                                invite,
+                                url,
+                                web_url,
+                            }
+                        }),
+                    }
                 }
-            })
-        }
+            }
+        },
+        Method::GuestList(_) => crate::guest::list_with_groups_loader(|| {
+            super::remote_gate::load_agent_groups_snapshot(api_tx)
+        })
+        .map(|(guests, invites, link)| ResponseResult::GuestList {
+            guests,
+            invites,
+            link,
+        }),
         Method::GuestRevoke(params) => {
             match crate::guest::revoke(
                 params.guest_id.as_deref(),
@@ -202,17 +202,15 @@ pub(super) fn handle_local(request: &Request, api_tx: &ApiRequestSender) -> Stri
         }
         Method::GuestUpdate(params) => update_guest(params, api_tx),
         Method::GuestRemoveDevice(params) => {
-            let groups = super::remote_gate::load_agent_groups(api_tx);
-            match crate::guest::remove_device(&params.guest_id, &params.fingerprint) {
-                Ok(Some((mut guest, closed_streams))) => {
-                    if let Some(groups) = groups.as_ref() {
-                        crate::guest::enrich_folder_grant(&mut guest.grant, groups);
-                    }
-                    Ok(ResponseResult::GuestDeviceRemoved {
-                        guest,
-                        closed_streams,
-                    })
-                }
+            match crate::guest::remove_device_with_groups_loader(
+                &params.guest_id,
+                &params.fingerprint,
+                || super::remote_gate::load_agent_groups_snapshot(api_tx),
+            ) {
+                Ok(Some((guest, closed_streams))) => Ok(ResponseResult::GuestDeviceRemoved {
+                    guest,
+                    closed_streams,
+                }),
                 Ok(None) => Err((
                     "guest_not_found",
                     "no active guest with that id".to_string(),
@@ -233,7 +231,9 @@ pub(super) fn handle_local(request: &Request, api_tx: &ApiRequestSender) -> Stri
 }
 
 /// `guest.update`: exactly one of `share_gram` (with `guest_id`) or
-/// `machine_label`, so each call is a single store write.
+/// `machine_label`, so each call is a single store write. Validates and applies
+/// the update first, then fetches `agent_groups` ONLY when the successful
+/// response contains folder grants.
 #[cfg(unix)]
 fn update_guest(
     params: &crate::api::schema::GuestUpdateParams,
@@ -243,7 +243,6 @@ fn update_guest(
     use crate::guest::store::RelabelScope;
     use crate::guest::Relabeled;
 
-    let groups = super::remote_gate::load_agent_groups(api_tx);
     let invalid = |message: &str| Err(("invalid_params", message.to_string()));
     match (params.share_gram, &params.machine_label) {
         (Some(_), Some(_)) => invalid("give share_gram or machine_label, not both"),
@@ -255,13 +254,10 @@ fn update_guest(
             let (Some(guest_id), None) = (&params.guest_id, &params.invite_id) else {
                 return invalid("share_gram needs guest_id and no invite_id");
             };
-            match crate::guest::update(guest_id, share_gram)? {
-                Some(mut guest) => {
-                    if let Some(groups) = groups.as_ref() {
-                        crate::guest::enrich_folder_grant(&mut guest.grant, groups);
-                    }
-                    Ok(ResponseResult::GuestUpdated { guest })
-                }
+            match crate::guest::update_with_groups_loader(guest_id, share_gram, || {
+                super::remote_gate::load_agent_groups_snapshot(api_tx)
+            })? {
+                Some(guest) => Ok(ResponseResult::GuestUpdated { guest }),
                 None => Err((
                     "guest_not_found",
                     "no active guest with that id".to_string(),
@@ -276,25 +272,14 @@ fn update_guest(
                 (None, None) => RelabelScope::All,
             };
             Ok(
-                match crate::guest::relabel(scope, label, params.machine_label_rev)? {
-                    Relabeled::Guest(mut guest) => {
-                        if let Some(groups) = groups.as_ref() {
-                            crate::guest::enrich_folder_grant(&mut guest.grant, groups);
-                        }
-                        ResponseResult::GuestUpdated { guest: *guest }
-                    }
-                    Relabeled::Shares {
-                        mut guests,
-                        mut invites,
-                    } => {
-                        if let Some(groups) = groups.as_ref() {
-                            for guest in &mut guests {
-                                crate::guest::enrich_folder_grant(&mut guest.grant, groups);
-                            }
-                            for invite in &mut invites {
-                                crate::guest::enrich_folder_grant(&mut invite.grant, groups);
-                            }
-                        }
+                match crate::guest::relabel_with_groups_loader(
+                    scope,
+                    label,
+                    params.machine_label_rev,
+                    || super::remote_gate::load_agent_groups_snapshot(api_tx),
+                )? {
+                    Relabeled::Guest(guest) => ResponseResult::GuestUpdated { guest: *guest },
+                    Relabeled::Shares { guests, invites } => {
                         ResponseResult::GuestRelabeled { guests, invites }
                     }
                 },
@@ -465,5 +450,69 @@ mod tests {
         let grant_json = serde_json::to_value(&grant).unwrap();
         assert_eq!(grant_json["folder_id"], "f1");
         assert_eq!(grant_json["folder_name"], "Reviews");
+    }
+
+    /// [12] P1: `agent.groups.get { machine: "studio" }` routes over the saved
+    /// SSH bridge (stripping `machine`) while local `agent.groups.get {}` falls
+    /// through to the local app loop.
+    #[test]
+    fn agent_groups_get_machine_routing_forwards_over_saved_ssh_bridge() {
+        use std::os::unix::net::UnixStream;
+
+        let running = Arc::new(AtomicBool::new(true));
+        let (api_tx, mut api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (client, server) = UnixStream::pair().unwrap();
+        let mut stream = ApiStream::Local(crate::ipc::LocalStream::from(
+            interprocess::os::unix::uds_local_socket::Stream::from(server),
+        ));
+        let parse = |json: &str| serde_json::from_str::<Request>(json).unwrap();
+
+        let mut local = parse(r#"{"id":"ag-local","method":"agent.groups.get","params":{}}"#);
+        assert!(maybe_handle(
+            &mut stream,
+            &mut local,
+            &HashMap::new(),
+            &api_tx,
+            &running,
+            false
+        )
+        .is_none());
+
+        let path = std::env::temp_dir().join(format!(
+            "herdr-groups-route-{}-{}",
+            std::process::id(),
+            crate::guest::store::now_ms()
+        ));
+        let listener = crate::ipc::bind_local_listener(&path).unwrap();
+        let remote = std::thread::spawn(move || {
+            use interprocess::local_socket::traits::Listener as _;
+            let mut stream = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut stream).read_line(&mut line).unwrap();
+            writeln!(
+                stream,
+                r#"{{"id":"ag-remote","result":{{"type":"agent_groups","revision":2,"folders":[{{"id":"f-remote","name":"Remote Reviews","order":0,"members":["agent-a"]}}],"stars":[]}}}}"#
+            )
+            .unwrap();
+            line
+        });
+        let saved = PeerRoute::for_test(ConnectionTarget::SocketPath(path.clone()));
+        let peers = HashMap::from([("studio".to_string(), saved)]);
+        let mut routed = parse(
+            r#"{"id":"ag-remote","method":"agent.groups.get","params":{"machine":"studio"}}"#,
+        );
+        maybe_handle(&mut stream, &mut routed, &peers, &api_tx, &running, false)
+            .expect("machine-routed agent.groups.get must be handled here")
+            .unwrap();
+
+        let mut response = String::new();
+        BufReader::new(client).read_line(&mut response).unwrap();
+        assert!(response.contains(r#""f-remote""#), "{response}");
+        assert!(response.contains(r#""Remote Reviews""#), "{response}");
+        let forwarded: serde_json::Value = serde_json::from_str(&remote.join().unwrap()).unwrap();
+        assert_eq!(forwarded["method"], "agent.groups.get");
+        assert!(forwarded["params"].get("machine").is_none(), "{forwarded}");
+        assert!(api_rx.try_recv().is_err(), "nothing reached the local app");
+        let _ = std::fs::remove_file(path);
     }
 }

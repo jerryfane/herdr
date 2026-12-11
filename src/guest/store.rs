@@ -20,6 +20,8 @@ use crate::api::schema::{
 
 const DIR_MODE: u32 = 0o700;
 const FILE_MODE: u32 = 0o600;
+const GUESTS_FILE: &str = "guests.json";
+const FOLDER_GUESTS_FILE: &str = "folder_guests.json";
 pub(crate) const DEFAULT_INVITE_TTL_SECS: u64 = 24 * 60 * 60;
 pub(crate) const MIN_INVITE_TTL_SECS: u64 = 60;
 pub(crate) const MAX_INVITE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
@@ -37,6 +39,11 @@ pub(crate) const REVOKED_LINK_GRACE_MS: u64 = 24 * 60 * 60 * 1000;
 
 pub(crate) fn guest_dir() -> PathBuf {
     crate::config::config_dir().join("guest")
+}
+
+/// Whether either `guests.json` or `folder_guests.json` exists in `dir`.
+pub(crate) fn has_store_files(dir: &Path) -> bool {
+    dir.join(GUESTS_FILE).exists() || dir.join(FOLDER_GUESTS_FILE).exists()
 }
 
 pub(crate) fn b64url(bytes: &[u8]) -> String {
@@ -306,6 +313,13 @@ pub(crate) struct GuestRecord {
     /// with a valid statement; it may name `device_pub` itself.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub devices: Vec<AccountDevice>,
+    /// For dynamic folder grants (`grant.is_folder()`): the server-maintained
+    /// folder incarnation token at invite creation time. Stored only in
+    /// `folder_guests.json`, never exposed on the wire. Deleting and recreating
+    /// a folder with the same `folder_id` mints a new incarnation, so this
+    /// record stays permanently revoked/deleted (`folder_deleted: true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_incarnation: Option<String>,
 }
 
 /// One more device of an account-bound share's person.
@@ -369,6 +383,11 @@ pub(crate) struct InviteRecord {
     /// [`GuestRecord::terminal_sessions`] for the guest who accepts it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub terminal_sessions: Vec<AgentSessionInfo>,
+    /// For dynamic folder invites: server-maintained folder incarnation token
+    /// bound at invite creation and copied to [`GuestRecord::folder_incarnation`]
+    /// on redemption. Stored only in `folder_guests.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_incarnation: Option<String>,
 }
 
 /// Where a short invite's sealed blob lives. Its key is never stored: it
@@ -380,6 +399,17 @@ pub(crate) struct ShortInvite {
     /// The relay holding the blob: the owner may change `relay_url` before
     /// the invite is redeemed or revoked.
     pub relay: String,
+}
+
+/// Dynamic folder invites and grants persisted in `folder_guests.json` beside
+/// `guests.json` so `guests.json` stays 100% rollback-compatible with older
+/// binaries whose `GuestGrantInfo::agent_session` is non-optional.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct FolderGuestStore {
+    #[serde(default)]
+    guests: Vec<GuestRecord>,
+    #[serde(default)]
+    invites: Vec<InviteRecord>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -503,8 +533,14 @@ impl StoreFileStamp {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CombinedStoreStamp {
+    guests: Option<StoreFileStamp>,
+    folder_guests: Option<StoreFileStamp>,
+}
+
 struct CachedGuestStore {
-    stamp: Option<StoreFileStamp>,
+    stamp: CombinedStoreStamp,
     store: Arc<GuestStore>,
     last_used: u64,
 }
@@ -599,15 +635,83 @@ fn read_store_and_verified_stamp(
     }
 }
 
+fn read_folder_store_and_verified_stamp(
+    path: &Path,
+) -> io::Result<(FolderGuestStore, Option<Option<StoreFileStamp>>)> {
+    repair_mode(path, FILE_MODE)?;
+    match fs::File::open(path) {
+        Ok(mut file) => {
+            let meta = file.metadata()?;
+            if meta.permissions().mode() & 0o777 != FILE_MODE {
+                file.set_permissions(fs::Permissions::from_mode(FILE_MODE))?;
+            }
+            let stamp_before = StoreFileStamp::from_metadata(&file.metadata()?);
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            let stamp_after = StoreFileStamp::from_metadata(&file.metadata()?);
+            let store = serde_json::from_slice(&bytes)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            let path_stamp = store_file_stamp(path)?;
+            let cacheable_stamp = (stamp_before == stamp_after && path_stamp == Some(stamp_after))
+                .then_some(Some(stamp_after));
+            Ok((store, cacheable_stamp))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let path_stamp = store_file_stamp(path)?;
+            let cacheable_stamp = path_stamp.is_none().then_some(None);
+            Ok((FolderGuestStore::default(), cacheable_stamp))
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn load_store_unlocked(dir: &Path) -> io::Result<GuestStore> {
-    let Some(bytes) = read_private(&dir.join("guests.json"))? else {
-        return Ok(GuestStore::default());
+    let mut store = match read_private(&dir.join(GUESTS_FILE))? {
+        Some(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?,
+        None => GuestStore::default(),
     };
-    serde_json::from_slice(&bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    if let Some(bytes) = read_private(&dir.join(FOLDER_GUESTS_FILE))? {
+        let folder_store: FolderGuestStore = serde_json::from_slice(&bytes)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        store.guests.extend(folder_store.guests);
+        store.invites.extend(folder_store.invites);
+    }
+    Ok(store)
 }
 
 fn write_store_unlocked(dir: &Path, store: &GuestStore) -> io::Result<()> {
-    write_private(&dir.join("guests.json"), &serde_json::to_vec_pretty(store)?)?;
+    let (folder_guests, single_guests): (Vec<_>, Vec<_>) = store
+        .guests
+        .iter()
+        .cloned()
+        .partition(|guest| guest.grant.is_folder());
+    let (folder_invites, single_invites): (Vec<_>, Vec<_>) = store
+        .invites
+        .iter()
+        .cloned()
+        .partition(|invite| invite.grant.is_folder());
+    let legacy = GuestStore {
+        guests: single_guests,
+        invites: single_invites,
+        owners: store.owners.clone(),
+    };
+    let folder = FolderGuestStore {
+        guests: folder_guests,
+        invites: folder_invites,
+    };
+    let folder_path = dir.join(FOLDER_GUESTS_FILE);
+    if !folder.guests.is_empty() || !folder.invites.is_empty() || folder_path.exists() {
+        write_private(&folder_path, &serde_json::to_vec_pretty(&folder)?)?;
+    }
+    let guests_path = dir.join(GUESTS_FILE);
+    if !legacy.guests.is_empty()
+        || !legacy.invites.is_empty()
+        || !legacy.owners.is_empty()
+        || guests_path.exists()
+    {
+        write_private(&guests_path, &serde_json::to_vec_pretty(&legacy)?)?;
+    }
     invalidate_store_cache(dir);
     Ok(())
 }
@@ -616,11 +720,12 @@ pub(crate) fn load_store(dir: &Path) -> io::Result<GuestStore> {
     with_lock(dir, || load_store_unlocked(dir))
 }
 
-/// Cached read of `guests.json` validated against the file's metadata stamp
-/// (`dev`, `ino`, `len`, `mtime`, `ctime`, `mode`) and invalidated on every
-/// local store write. Avoids lock + open + JSON parse on hot paths such as
-/// per-frame `pane.input.stream` owner-gate checks while observing revocations,
-/// scope changes, and external file replacements immediately.
+/// Cached read of `guests.json` (and `folder_guests.json`) validated against
+/// each file's metadata stamp (`dev`, `ino`, `len`, `mtime`, `ctime`, `mode`)
+/// and invalidated on every local store write. Avoids lock + open + JSON parse
+/// on hot paths such as per-frame `pane.input.stream` owner-gate checks while
+/// observing revocations, scope changes, and external file replacements
+/// immediately.
 pub(crate) fn load_store_cached(dir: &Path) -> io::Result<Arc<GuestStore>> {
     load_store_cached_with_hooks(dir, || {}, || {})
 }
@@ -634,9 +739,19 @@ fn load_store_cached_with_hooks(
     // before statting `guests.json` or serving a warm cache hit (handles both
     // missing search bit `0000` and widened modes like `0755`).
     ensure_dir(dir)?;
-    let path = dir.join("guests.json");
-    let current_stamp = store_file_stamp(&path)?;
-    if current_stamp.is_none_or(|stamp| stamp.mode == FILE_MODE) {
+    let path = dir.join(GUESTS_FILE);
+    let folder_path = dir.join(FOLDER_GUESTS_FILE);
+    let current_stamp = CombinedStoreStamp {
+        guests: store_file_stamp(&path)?,
+        folder_guests: store_file_stamp(&folder_path)?,
+    };
+    if current_stamp
+        .guests
+        .is_none_or(|stamp| stamp.mode == FILE_MODE)
+        && current_stamp
+            .folder_guests
+            .is_none_or(|stamp| stamp.mode == FILE_MODE)
+    {
         let mut cache = STORE_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = cache.get_mut(dir) {
             if entry.stamp == current_stamp {
@@ -647,7 +762,18 @@ fn load_store_cached_with_hooks(
     }
 
     let (store, cacheable_stamp) = with_lock(dir, || {
-        read_store_and_verified_stamp(dir, &path, before_open, after_fd_read)
+        let (mut store, guests_stamp) =
+            read_store_and_verified_stamp(dir, &path, before_open, after_fd_read)?;
+        let (folder_store, folder_stamp) = read_folder_store_and_verified_stamp(&folder_path)?;
+        store.guests.extend(folder_store.guests);
+        store.invites.extend(folder_store.invites);
+        let combined = guests_stamp
+            .zip(folder_stamp)
+            .map(|(guests, folder_guests)| CombinedStoreStamp {
+                guests,
+                folder_guests,
+            });
+        Ok((store, combined))
     })?;
 
     let store = Arc::new(store);
@@ -972,11 +1098,39 @@ pub(crate) struct NewInvite {
     pub secret: String,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_invite(
     dir: &Path,
     name: &str,
     grant: GuestGrantInfo,
+    owner_name: &str,
+    machine_label: &str,
+    machine_label_rev: u64,
+    ttl_secs: u64,
+    share_gram: bool,
+    now: u64,
+) -> io::Result<NewInvite> {
+    create_invite_with_incarnation(
+        dir,
+        name,
+        grant,
+        None,
+        owner_name,
+        machine_label,
+        machine_label_rev,
+        ttl_secs,
+        share_gram,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_invite_with_incarnation(
+    dir: &Path,
+    name: &str,
+    grant: GuestGrantInfo,
+    folder_incarnation: Option<String>,
     owner_name: &str,
     machine_label: &str,
     machine_label_rev: u64,
@@ -999,6 +1153,7 @@ pub(crate) fn create_invite(
         share_gram,
         short: None,
         terminal_sessions: Vec::new(),
+        folder_incarnation,
     };
     let stored = record.clone();
     update_store(dir, move |store| {
@@ -1350,6 +1505,7 @@ pub(crate) fn admit_in(
             terminal_sessions: invite.terminal_sessions.clone(),
             account: bound,
             devices: Vec::new(),
+            folder_incarnation: invite.folder_incarnation.clone(),
         };
         store.invites[index].used_by = Some(guest_id);
         let short = store.invites[index].short.take();

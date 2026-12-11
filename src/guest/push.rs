@@ -12,8 +12,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::api::schema::AgentGroups;
 use crate::config::PushConfig;
+use crate::persist::agent_groups::AgentGroupsSnapshot;
 use crate::persist::devices::RegisteredDevice;
 use crate::push::{AlertPlan, PushNotification, Route};
 
@@ -32,11 +32,14 @@ pub(crate) enum GuestScope {
         name: Option<String>,
         kind: String,
     },
-    /// A new Gram to the owner, with its `from` label and recorded sender.
+    /// A new Gram to the owner, with its `from` label, recorded sender,
+    /// creation timestamp, and whether it originated in the default session.
     Gram {
         from: String,
         sender: Option<crate::persist::gram::GramSender>,
         gram_id: String,
+        created_unix_ms: u64,
+        sender_default_session: bool,
     },
 }
 
@@ -112,22 +115,32 @@ fn remove_tokens(dir: &Path, tokens: &HashSet<String>) -> io::Result<()> {
 }
 
 /// Whether `scope` concerns this guest: its granted agent (same terminal, name
-/// and kind), an agent currently in its shared folder, or a Gram from such an
-/// agent while the guest has `share_gram`.
-fn reaches(scope: &GuestScope, guest: &GuestRecord, groups: &AgentGroups) -> bool {
+/// and kind), an agent currently in its shared folder (matching incarnation),
+/// or a post-acceptance Gram from such an agent while the guest has `share_gram`.
+fn reaches(scope: &GuestScope, guest: &GuestRecord, groups: Option<&AgentGroupsSnapshot>) -> bool {
     if guest.revoked {
         return false;
     }
     if let Some(folder_id) = guest.grant.folder_id() {
-        let Some(folder) = groups.folders.iter().find(|folder| folder.id == folder_id) else {
+        let Some(folder) = groups.and_then(|snapshot| {
+            snapshot.folder_matching(folder_id, guest.folder_incarnation.as_deref())
+        }) else {
             return false;
         };
         return match scope {
             GuestScope::Agent { name, .. } => name
                 .as_deref()
                 .is_some_and(|name| folder.members.iter().any(|member| member == name)),
-            GuestScope::Gram { from, sender, .. } => {
+            GuestScope::Gram {
+                from,
+                sender,
+                created_unix_ms,
+                sender_default_session,
+                ..
+            } => {
                 guest.share_gram
+                    && *sender_default_session
+                    && *created_unix_ms >= guest.created_ms
                     && sender.as_ref().is_some_and(|sender| sender.agent.is_some())
                     && folder.members.iter().any(|member| member == from)
             }
@@ -139,8 +152,15 @@ fn reaches(scope: &GuestScope, guest: &GuestRecord, groups: &AgentGroups) -> boo
             name,
             kind,
         } => super::grant_names(&guest.grant, terminal_id, name.as_deref(), kind),
-        GuestScope::Gram { from, sender, .. } => {
-            guest.share_gram && super::grant_sent(&guest.grant, from, sender.as_ref())
+        GuestScope::Gram {
+            from,
+            sender,
+            created_unix_ms,
+            ..
+        } => {
+            guest.share_gram
+                && *created_unix_ms >= guest.created_ms
+                && super::grant_sent(&guest.grant, from, sender.as_ref())
         }
     }
 }
@@ -198,30 +218,28 @@ pub(crate) fn plan<'a>(
     devices: &'a [GuestDevice],
     host_id: &str,
 ) -> AlertPlan<'a> {
-    plan_with_groups(
-        cfg,
-        notifications,
-        guests,
-        devices,
-        host_id,
-        &AgentGroups::default(),
-    )
+    plan_for_session(cfg, notifications, guests, devices, host_id, None, None)
 }
 
-/// [`plan`] with live owner folder membership for dynamic folder grants.
-pub(crate) fn plan_with_groups<'a>(
+/// [`plan`] with live owner folder snapshot and explicit session guard:
+/// non-default (named) sessions never route pushes to default-session guests.
+pub(crate) fn plan_for_session<'a>(
     cfg: &PushConfig,
     notifications: &[PushNotification],
     guests: &[GuestRecord],
     devices: &'a [GuestDevice],
     host_id: &str,
-    groups: &AgentGroups,
+    groups: Option<&AgentGroupsSnapshot>,
+    session: Option<&str>,
 ) -> AlertPlan<'a> {
     let mut plan = AlertPlan {
         payloads: Vec::new(),
         direct: Vec::new(),
         relayed: Vec::new(),
     };
+    if !super::session_serves_guests(session) {
+        return plan;
+    }
     for notification in notifications {
         let Some(scope) = &notification.guest_scope else {
             continue;
@@ -259,6 +277,10 @@ pub(crate) fn plan_with_groups<'a>(
 /// Deliver `notifications` to the guests they concern. Runs on the push
 /// sender thread after the owner's devices; best-effort like them.
 pub(crate) fn deliver(cfg: &PushConfig, notifications: &[PushNotification]) {
+    let active_session = crate::session::active_name();
+    if !super::session_serves_guests(active_session.as_deref()) {
+        return;
+    }
     if notifications
         .iter()
         .all(|notification| notification.guest_scope.is_none())
@@ -289,8 +311,17 @@ pub(crate) fn deliver(cfg: &PushConfig, notifications: &[PushNotification]) {
     let groups = crate::persist::agent_groups::AgentGroupsStore::open(
         crate::persist::agent_groups::AgentGroupsStore::default_root(),
     )
-    .get();
-    let plan = plan_with_groups(cfg, notifications, &guests, &devices, &host_id, &groups);
+    .try_get_snapshot()
+    .ok();
+    let plan = plan_for_session(
+        cfg,
+        notifications,
+        &guests,
+        &devices,
+        &host_id,
+        groups.as_ref(),
+        active_session.as_deref(),
+    );
     let gone = crate::push::send_plan(cfg, &plan);
     if !gone.is_empty() {
         if let Err(err) = remove_tokens(&dir, &gone) {
@@ -301,11 +332,18 @@ pub(crate) fn deliver(cfg: &PushConfig, notifications: &[PushNotification]) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
-    use crate::api::schema::{AgentGroupFolder, GuestGrantInfo, OccupantIdentity};
+    use crate::api::schema::{AgentGroupFolder, AgentGroups, GuestGrantInfo, OccupantIdentity};
     use crate::push::PushKind;
 
-    fn folder_guest(guest_id: &str, folder_id: &str, share_gram: bool) -> GuestRecord {
+    fn folder_guest(
+        guest_id: &str,
+        folder_id: &str,
+        incarnation: &str,
+        share_gram: bool,
+    ) -> GuestRecord {
         GuestRecord {
             guest_id: guest_id.into(),
             name: "alice".into(),
@@ -327,6 +365,7 @@ mod tests {
             terminal_sessions: vec![],
             account: None,
             devices: vec![],
+            folder_incarnation: Some(incarnation.into()),
         }
     }
 
@@ -356,22 +395,25 @@ mod tests {
             ..PushConfig::default()
         };
         let guests = vec![
-            folder_guest("g-with-gram", "f1", true),
-            folder_guest("g-no-gram", "f1", false),
+            folder_guest("g-with-gram", "f1", "inc-1", true),
+            folder_guest("g-no-gram", "f1", "inc-1", false),
         ];
         let devices = vec![
             guest_device("g-with-gram", "tok-1"),
             guest_device("g-no-gram", "tok-2"),
         ];
-        let groups = AgentGroups {
-            revision: 1,
-            folders: vec![AgentGroupFolder {
-                id: "f1".into(),
-                name: "Reviews".into(),
-                order: 0,
-                members: vec!["agent-in".into()],
-            }],
-            stars: vec![],
+        let groups = AgentGroupsSnapshot {
+            groups: AgentGroups {
+                revision: 1,
+                folders: vec![AgentGroupFolder {
+                    id: "f1".into(),
+                    name: "Reviews".into(),
+                    order: 0,
+                    members: vec!["agent-in".into()],
+                }],
+                stars: vec![],
+            },
+            folder_incarnations: BTreeMap::from([("f1".into(), "inc-1".into())]),
         };
 
         let notifications = vec![
@@ -420,6 +462,8 @@ mod tests {
                         agent_incarnation: None,
                     }),
                     gram_id: "gram-in".into(),
+                    created_unix_ms: 2000,
+                    sender_default_session: true,
                 }),
                 ask_source: None,
                 ask: None,
@@ -440,6 +484,8 @@ mod tests {
                         agent_incarnation: None,
                     }),
                     gram_id: "gram-out".into(),
+                    created_unix_ms: 2000,
+                    sender_default_session: true,
                 }),
                 ask_source: None,
                 ask: None,
@@ -447,7 +493,15 @@ mod tests {
             },
         ];
 
-        let planned = plan_with_groups(&cfg, &notifications, &guests, &devices, "host-1", &groups);
+        let planned = plan_for_session(
+            &cfg,
+            &notifications,
+            &guests,
+            &devices,
+            "host-1",
+            Some(&groups),
+            None,
+        );
         // Expected: 2 status pushes (both folder guests for agent-in) + 1 gram push (g-with-gram only).
         assert_eq!(planned.payloads.len(), 3, "{:?}", planned.payloads);
         let parsed: Vec<serde_json::Value> = planned
@@ -467,9 +521,157 @@ mod tests {
         assert_eq!(parsed[2]["herdr_guest"]["folder_id"], "f1");
 
         // Removing agent-in or deleting the folder stops all pushes immediately.
-        let empty = AgentGroups::default();
-        let after_delete =
-            plan_with_groups(&cfg, &notifications, &guests, &devices, "host-1", &empty);
+        let empty = AgentGroupsSnapshot::default();
+        let after_delete = plan_for_session(
+            &cfg,
+            &notifications,
+            &guests,
+            &devices,
+            "host-1",
+            Some(&empty),
+            None,
+        );
         assert!(after_delete.payloads.is_empty());
+    }
+
+    #[test]
+    fn folder_gram_push_enforces_acceptance_cutoff_incarnation_and_default_session_isolation() {
+        let cfg = PushConfig {
+            enabled: true,
+            relay_url: "https://push.test".into(),
+            ..PushConfig::default()
+        };
+        let guests = vec![folder_guest("g-folder", "f1", "inc-1", true)];
+        let devices = vec![guest_device("g-folder", "tok-1")];
+        let groups = AgentGroupsSnapshot {
+            groups: AgentGroups {
+                revision: 1,
+                folders: vec![AgentGroupFolder {
+                    id: "f1".into(),
+                    name: "Reviews".into(),
+                    order: 0,
+                    members: vec!["agent-in".into()],
+                }],
+                stars: vec![],
+            },
+            folder_incarnations: BTreeMap::from([("f1".into(), "inc-1".into())]),
+        };
+        let make_gram =
+            |gram_id: &str, created_unix_ms: u64, sender_default_session: bool| PushNotification {
+                title: "agent-in".into(),
+                body: "update".into(),
+                pane_id: String::new(),
+                workspace_id: String::new(),
+                kind: PushKind::Gram,
+                guest_scope: Some(GuestScope::Gram {
+                    from: "agent-in".into(),
+                    sender: Some(OccupantIdentity {
+                        terminal_id: "term-in".into(),
+                        agent: Some("omp".into()),
+                        session: None,
+                        agent_incarnation: None,
+                    }),
+                    gram_id: gram_id.into(),
+                    created_unix_ms,
+                    sender_default_session,
+                }),
+                ask_source: None,
+                ask: None,
+                turn_origin: None,
+            };
+        let agent_status = PushNotification {
+            title: "agent-in is waiting".into(),
+            body: "needs answer".into(),
+            pane_id: "w1:p1".into(),
+            workspace_id: "w1".into(),
+            kind: PushKind::NeedsInput,
+            guest_scope: Some(GuestScope::Agent {
+                terminal_id: "term-in".into(),
+                name: Some("agent-in".into()),
+                kind: "omp".into(),
+            }),
+            ask_source: None,
+            ask: None,
+            turn_origin: None,
+        };
+
+        // [4] Pre-acceptance Gram (`created_unix_ms < guest.created_ms = 1000`)
+        // delayed in the push queue MUST NOT push to the newly accepted folder guest.
+        let pre_accept = plan_for_session(
+            &cfg,
+            &[make_gram("gram-before", 999, true)],
+            &guests,
+            &devices,
+            "host-1",
+            Some(&groups),
+            None,
+        );
+        assert!(
+            pre_accept.payloads.is_empty(),
+            "pre-acceptance gram must not push: {:?}",
+            pre_accept.payloads
+        );
+
+        // Post-acceptance Gram (`created_unix_ms >= 1000`) in default session DOES push.
+        let post_accept = plan_for_session(
+            &cfg,
+            &[make_gram("gram-after", 1000, true)],
+            &guests,
+            &devices,
+            "host-1",
+            Some(&groups),
+            None,
+        );
+        assert_eq!(post_accept.payloads.len(), 1);
+
+        // [5] A named daemon (`session = Some("private")`) with the EXACT SAME
+        // folder ID & incarnation MUST NOT route ANY agent or Gram pushes to
+        // default-session folder guests.
+        let named_session = plan_for_session(
+            &cfg,
+            &[
+                agent_status.clone(),
+                make_gram("gram-named-daemon", 2000, true),
+            ],
+            &guests,
+            &devices,
+            "host-1",
+            Some(&groups),
+            Some("private"),
+        );
+        assert!(
+            named_session.payloads.is_empty(),
+            "named daemon must never push to default-session folder guests: {:?}",
+            named_session.payloads
+        );
+
+        // Non-default-session Gram (`sender_default_session = false`) never pushes either.
+        let non_default_gram = plan_for_session(
+            &cfg,
+            &[make_gram("gram-private-sender", 2000, false)],
+            &guests,
+            &devices,
+            "host-1",
+            Some(&groups),
+            None,
+        );
+        assert!(non_default_gram.payloads.is_empty());
+
+        // [10] Recreated folder with same ID `"f1"` but different incarnation `"inc-2"`
+        // stops both agent and Gram pushes immediately.
+        let recreated = AgentGroupsSnapshot {
+            groups: groups.groups.clone(),
+            folder_incarnations: BTreeMap::from([("f1".into(), "inc-2".into())]),
+        };
+        let after_recreate = plan_for_session(
+            &cfg,
+            &[agent_status, make_gram("gram-recreated", 2000, true)],
+            &guests,
+            &devices,
+            "host-1",
+            Some(&recreated),
+            None,
+        );
+        assert!(after_recreate.payloads.is_empty());
     }
 }

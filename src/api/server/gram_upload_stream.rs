@@ -934,6 +934,7 @@ mod tests {
                 reply_to: None,
                 notify: None,
                 from: None,
+                posted_by_guest_id: None,
                 local_only: false,
                 caller_fenced: false,
             }),

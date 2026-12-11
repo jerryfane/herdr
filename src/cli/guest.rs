@@ -1,6 +1,7 @@
 use crate::api::schema::{
-    AgentGroupFolder, EmptyParams, GuestAuditParams, GuestInviteCreateParams, GuestListParams,
-    GuestRemoveDeviceParams, GuestRevokeParams, GuestUpdateParams, Method, Request,
+    AgentGroupFolder, AgentGroupsGetParams, GuestAuditParams, GuestInviteCreateParams,
+    GuestListParams, GuestRemoveDeviceParams, GuestRevokeParams, GuestUpdateParams, Method,
+    Request,
 };
 
 const HELP: &str = "Usage:
@@ -115,13 +116,13 @@ pub(super) fn send(id: &str, method: Method) -> std::io::Result<i32> {
 }
 
 fn invite(args: &[String]) -> Result<i32, String> {
-    let params = invite_params(args, resolve_local_folder_id)?;
+    let params = invite_params(args, resolve_folder_id)?;
     send("cli:guest:invite", Method::GuestInviteCreate(params)).map_err(|err| err.to_string())
 }
 
 fn invite_params(
     args: &[String],
-    resolve_folder: impl FnOnce(&str) -> Result<String, String>,
+    resolve_folder: impl FnOnce(&str, Option<&str>) -> Result<String, String>,
 ) -> Result<GuestInviteCreateParams, String> {
     let parsed = parse(
         args,
@@ -140,11 +141,7 @@ fn invite_params(
     let (target, folder_id) = match (parsed.positional.as_slice(), folder) {
         ([target], None) => (Some(target.clone()), None),
         ([], Some(folder_ref)) => {
-            let folder_id = if machine.is_some() {
-                folder_ref
-            } else {
-                resolve_folder(&folder_ref)?
-            };
+            let folder_id = resolve_folder(&folder_ref, machine.as_deref())?;
             (None, Some(folder_id))
         }
         ([_, ..], Some(_)) => return Err("invite takes an agent or --folder, not both".into()),
@@ -176,12 +173,21 @@ fn invite_params(
     })
 }
 
-fn resolve_local_folder_id(query: &str) -> Result<String, String> {
+fn resolve_folder_id(query: &str, machine: Option<&str>) -> Result<String, String> {
     let response = super::send_request(&Request {
         id: "cli:guest:invite:groups".into(),
-        method: Method::AgentGroupsGet(EmptyParams::default()),
+        method: Method::AgentGroupsGet(AgentGroupsGetParams {
+            machine: machine.map(str::to_string),
+        }),
     })
     .map_err(|err| err.to_string())?;
+    if let Some(err) = response.get("error") {
+        let message = err
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("failed to query agent folders");
+        return Err(message.to_string());
+    }
     let folders: Vec<AgentGroupFolder> = response
         .get("result")
         .and_then(|result| result.get("folders"))
@@ -438,7 +444,7 @@ mod tests {
         ];
 
         // Single-agent invite remains unchanged.
-        let single = invite_params(&args(&["llm-opt", "--name", "alice"]), |_| {
+        let single = invite_params(&args(&["llm-opt", "--name", "alice"]), |_, _| {
             panic!("should not resolve folder for single agent")
         })
         .unwrap();
@@ -449,7 +455,10 @@ mod tests {
         // Folder invite by display name resolves to folder id.
         let by_name = invite_params(
             &args(&["--folder", "Reviews", "--name", "bob", "--share-gram"]),
-            |q| resolve_folder_ref(q, &folders),
+            |q, m| {
+                assert_eq!(m, None);
+                resolve_folder_ref(q, &folders)
+            },
         )
         .unwrap();
         assert_eq!(by_name.target, None);
@@ -457,30 +466,40 @@ mod tests {
         assert!(by_name.share_gram);
 
         // Folder invite by exact id resolves directly.
-        let by_id = invite_params(&args(&["--folder", "f-rev", "--name", "bob"]), |q| {
+        let by_id = invite_params(&args(&["--folder", "f-rev", "--name", "bob"]), |q, m| {
+            assert_eq!(m, None);
             resolve_folder_ref(q, &folders)
         })
         .unwrap();
         assert_eq!(by_id.folder_id.as_deref(), Some("f-rev"));
 
         // Ambiguous folder display name is rejected with a clear error.
-        let dup = invite_params(&args(&["--folder", "Dup", "--name", "bob"]), |q| {
+        let dup = invite_params(&args(&["--folder", "Dup", "--name", "bob"]), |q, _| {
             resolve_folder_ref(q, &folders)
         })
         .unwrap_err();
         assert!(dup.contains("multiple folders named"), "{dup}");
 
-        // Remote --machine passes --folder directly without local lookup.
+        // Remote --machine routes folder lookup to that target machine and resolves display names!
+        let remote_folders = vec![AgentGroupFolder {
+            id: "remote-f1".into(),
+            name: "Remote Reviews".into(),
+            order: 0,
+            members: vec!["agent-remote".into()],
+        }];
         let remote = invite_params(
             &args(&[
                 "--folder",
-                "remote-f1",
+                "Remote Reviews",
                 "--name",
                 "bob",
                 "--machine",
                 "studio",
             ]),
-            |_| panic!("should not query local groups when --machine is set"),
+            |q, m| {
+                assert_eq!(m, Some("studio"));
+                resolve_folder_ref(q, &remote_folders)
+            },
         )
         .unwrap();
         assert_eq!(remote.folder_id.as_deref(), Some("remote-f1"));
@@ -489,9 +508,44 @@ mod tests {
         // Both positional agent and --folder, or neither, are rejected.
         assert!(invite_params(
             &args(&["llm-opt", "--folder", "f-rev", "--name", "bob"]),
-            |q| Ok(q.to_string()),
+            |q, _| Ok(q.to_string()),
         )
         .is_err());
-        assert!(invite_params(&args(&["--name", "bob"]), |q| Ok(q.to_string())).is_err());
+        assert!(invite_params(&args(&["--name", "bob"]), |q, _| Ok(q.to_string())).is_err());
+    }
+
+    /// [14] P3: `cli::spec` help/completions align with the parser (`--folder`
+    /// optional without positional `<AGENT>`).
+    #[test]
+    fn cli_spec_guest_invite_accepts_folder_without_positional_agent() {
+        let cmd = crate::cli::spec::command();
+        let matches = cmd
+            .try_get_matches_from([
+                "herdr",
+                "guest",
+                "invite",
+                "--folder",
+                "Reviews",
+                "--name",
+                "alice",
+                "--share-gram",
+                "--machine",
+                "studio",
+            ])
+            .expect("spec must accept --folder without positional agent");
+        let ("guest", guest_matches) = matches.subcommand().unwrap() else {
+            panic!("expected guest subcommand");
+        };
+        let ("invite", invite_matches) = guest_matches.subcommand().unwrap() else {
+            panic!("expected invite subcommand");
+        };
+        assert_eq!(
+            invite_matches
+                .get_one::<String>("folder")
+                .map(String::as_str),
+            Some("Reviews")
+        );
+        assert!(invite_matches.get_one::<String>("agent").is_none());
+        assert!(invite_matches.get_flag("share-gram"));
     }
 }

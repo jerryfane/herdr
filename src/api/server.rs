@@ -3906,12 +3906,76 @@ pub(super) enum DispatchOutcome {
     Disconnected,
 }
 
+#[cfg(unix)]
+#[derive(Clone)]
+pub(super) struct ActiveGuestFolderScope {
+    pub(super) folder_id: String,
+    pub(super) folder_incarnation: String,
+    pub(super) target: crate::api::schema::GuestFolderTarget,
+}
+
+#[cfg(unix)]
+thread_local! {
+    static GUEST_FOLDER_SCOPE: std::cell::RefCell<Option<ActiveGuestFolderScope>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Bind every protected app-loop dispatch made on this thread inside `run` to
+/// an atomic `GuestFolderScoped` membership + incarnation check in the app
+/// loop (eliminating TOCTOU between folder checks and execution).
+#[cfg(unix)]
+pub(super) fn with_guest_folder_scope<R>(
+    scope: Option<ActiveGuestFolderScope>,
+    run: impl FnOnce() -> R,
+) -> R {
+    struct Guard(Option<ActiveGuestFolderScope>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            GUEST_FOLDER_SCOPE.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = GUEST_FOLDER_SCOPE.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), scope));
+    let _guard = Guard(prev);
+    run()
+}
+
 fn dispatch_to_app_raw(
     request: Request,
     api_tx: &ApiRequestSender,
     timeout: Option<Duration>,
     response_write_complete: Option<std::sync::mpsc::Receiver<()>>,
 ) -> DispatchOutcome {
+    #[cfg(unix)]
+    let request = {
+        let scope = GUEST_FOLDER_SCOPE.with(|slot| slot.borrow().clone());
+        match scope {
+            Some(scope)
+                if !matches!(
+                    request.method,
+                    Method::GuestFolderScoped(_)
+                        | Method::GuestAgentProbe(_)
+                        | Method::GuestAgentGroupsGet(_)
+                        | Method::GuestFolderAgents(_)
+                        | Method::PaneStreamClose(_)
+                        | Method::PaneAskLeaseRelease(_)
+                        | Method::PanePtyLeaseRelease(_)
+                ) =>
+            {
+                Request {
+                    id: request.id,
+                    method: Method::GuestFolderScoped(
+                        crate::api::schema::GuestFolderScopedParams {
+                            folder_id: scope.folder_id,
+                            folder_incarnation: scope.folder_incarnation,
+                            target: scope.target,
+                            method: Box::new(request.method),
+                        },
+                    ),
+                }
+            }
+            _ => request,
+        }
+    };
     let (respond_to, response_rx) = std::sync::mpsc::channel();
     if let Err(err) = api_tx.send(ApiRequestMessage {
         request,

@@ -15,8 +15,9 @@ use super::{
     write_json_line_allow_disconnect, ApiRequestSender, EventHub,
 };
 use crate::api::schema::{
-    AgentInfo, GuestAgentProbeParams, GuestAuditEvent, InputSource, Method, PaneSendKeysParams,
-    Request, ResponseResult, SuccessResponse,
+    AgentGroupFolder, AgentInfo, GuestAgentGroupsGetParams, GuestAgentProbeParams, GuestAuditEvent,
+    GuestFolderAgentsParams, InputSource, Method, PaneSendKeysParams, Request, ResponseResult,
+    SuccessResponse,
 };
 use crate::api::transport::{ApiStream, ApiStreamRead};
 
@@ -117,6 +118,8 @@ pub(super) struct Probe {
     pub running: bool,
     /// The terminal's picture, agent or not.
     pub avatar: Option<crate::api::schema::AgentAvatar>,
+    /// True when a folder-scoped probe failed folder/incarnation/member check.
+    pub folder_denied: bool,
 }
 
 /// Probe by terminal id (any pane) or by agent target (agent panes only).
@@ -126,12 +129,26 @@ pub(super) fn probe_target(
     terminal_id: Option<&str>,
     target: Option<&str>,
 ) -> Result<Probe, String> {
+    probe_target_in_folder(api_tx, terminal_id, target, None, None)
+}
+
+/// Atomic folder-scoped probe: checks `(folder_id, folder_incarnation)` and
+/// resolves `terminal_id` / `target` in one app-loop turn.
+pub(super) fn probe_target_in_folder(
+    api_tx: &ApiRequestSender,
+    terminal_id: Option<&str>,
+    target: Option<&str>,
+    folder_id: Option<&str>,
+    folder_incarnation: Option<&str>,
+) -> Result<Probe, String> {
     let response = dispatch_to_app_with_timeout(
         Request {
             id: "guest:probe".into(),
             method: Method::GuestAgentProbe(GuestAgentProbeParams {
                 terminal_id: terminal_id.map(str::to_string),
                 target: target.map(str::to_string),
+                folder_id: folder_id.map(str::to_string),
+                folder_incarnation: folder_incarnation.map(str::to_string),
             }),
         },
         api_tx,
@@ -145,6 +162,7 @@ pub(super) fn probe_target(
                     agent,
                     running,
                     avatar,
+                    folder_denied,
                 },
             ..
         }) => Ok(Probe {
@@ -152,20 +170,84 @@ pub(super) fn probe_target(
             agent,
             running,
             avatar,
+            folder_denied,
         }),
         _ => Err(response),
     }
 }
 
-/// Fetch the live owner `agent_groups` document from the app loop.
-/// Returns `None` if the app fails to answer (callers fail closed).
-pub(super) fn load_agent_groups(
+/// Fetch the live owner `agent_groups` snapshot (with server-maintained folder
+/// incarnations) from the app loop. Returns `None` if unavailable/corrupt
+/// (callers fail closed).
+pub(super) fn load_agent_groups_snapshot(
     api_tx: &ApiRequestSender,
-) -> Option<crate::api::schema::AgentGroups> {
+) -> Option<crate::persist::agent_groups::AgentGroupsSnapshot> {
     let response = dispatch_to_app_with_timeout(
         Request {
             id: "guest:groups".into(),
-            method: Method::AgentGroupsGet(crate::api::schema::EmptyParams::default()),
+            method: Method::GuestAgentGroupsGet(GuestAgentGroupsGetParams::default()),
+        },
+        api_tx,
+        Some(PROBE_TIMEOUT),
+    );
+    match serde_json::from_str::<SuccessResponse>(&response) {
+        Ok(SuccessResponse {
+            result: ResponseResult::GuestAgentGroups { snapshot },
+            ..
+        }) => Some(snapshot),
+        _ => None,
+    }
+}
+
+/// Ensure `folder_id` exists in `agent_groups` and has a persisted incarnation,
+/// returning either the snapshot or the app's error `(code, message)`.
+pub(super) fn ensure_folder_groups_snapshot(
+    api_tx: &ApiRequestSender,
+    folder_id: &str,
+) -> Result<crate::persist::agent_groups::AgentGroupsSnapshot, crate::guest::OwnerError> {
+    let response = dispatch_to_app_with_timeout(
+        Request {
+            id: "guest:groups:ensure".into(),
+            method: Method::GuestAgentGroupsGet(GuestAgentGroupsGetParams {
+                ensure_folder_id: Some(folder_id.to_string()),
+            }),
+        },
+        api_tx,
+        Some(PROBE_TIMEOUT),
+    );
+    match serde_json::from_str::<SuccessResponse>(&response) {
+        Ok(SuccessResponse {
+            result: ResponseResult::GuestAgentGroups { snapshot },
+            ..
+        }) => Ok(snapshot),
+        _ => {
+            if let Ok(err) = serde_json::from_str::<crate::api::schema::ErrorResponse>(&response) {
+                if err.error.code == "folder_not_found" {
+                    return Err(("folder_not_found", err.error.message));
+                }
+                return Err(("guest_store_failed", err.error.message));
+            }
+            Err(("guest_store_failed", "agent groups unavailable".into()))
+        }
+    }
+}
+
+/// Atomically verify `(folder_id, folder_incarnation)` and return live eligible
+/// local agents paired with their foreground `running` status in one app-loop
+/// turn. Returns `None` if the folder was deleted, recreated with a different
+/// incarnation, or the store is unavailable.
+pub(super) fn load_folder_agents(
+    api_tx: &ApiRequestSender,
+    folder_id: &str,
+    folder_incarnation: &str,
+) -> Option<(AgentGroupFolder, Vec<(AgentInfo, bool)>)> {
+    let response = dispatch_to_app_with_timeout(
+        Request {
+            id: "guest:folder_agents".into(),
+            method: Method::GuestFolderAgents(GuestFolderAgentsParams {
+                folder_id: folder_id.to_string(),
+                folder_incarnation: folder_incarnation.to_string(),
+            }),
         },
         api_tx,
         Some(PROBE_TIMEOUT),
@@ -173,17 +255,12 @@ pub(super) fn load_agent_groups(
     match serde_json::from_str::<SuccessResponse>(&response) {
         Ok(SuccessResponse {
             result:
-                ResponseResult::AgentGroups {
-                    revision,
-                    folders,
-                    stars,
+                ResponseResult::GuestFolderAgents {
+                    folder: Some(folder),
+                    agents,
                 },
             ..
-        }) => Some(crate::api::schema::AgentGroups {
-            revision,
-            folders,
-            stars,
-        }),
+        }) => Some((folder, agents)),
         _ => None,
     }
 }

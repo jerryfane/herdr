@@ -130,7 +130,9 @@ pub struct GuestAuditParams {
     pub machine: Option<String>,
 }
 
-/// Internal probe: `terminal_id` wins over `target`.
+/// Internal probe: `terminal_id` wins over `target`. When `folder_id` is set,
+/// the app loop checks folder membership and `folder_incarnation` atomically in
+/// the same turn as target resolution.
 #[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GuestAgentProbeParams {
@@ -138,6 +140,58 @@ pub struct GuestAgentProbeParams {
     pub terminal_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_incarnation: Option<String>,
+}
+
+/// Internal: fetch `agent_groups` with server-maintained folder incarnations.
+/// When `ensure_folder_id` is set, ensures that folder exists and has a
+/// persisted incarnation (for `guest.invite.create`).
+#[cfg(unix)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GuestAgentGroupsGetParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ensure_folder_id: Option<String>,
+}
+
+/// Internal: atomically verify `(folder_id, folder_incarnation)` and return
+/// eligible live local agents with their foreground running flags.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GuestFolderAgentsParams {
+    pub folder_id: String,
+    pub folder_incarnation: String,
+}
+
+/// Target check enforced atomically inside the app loop by `GuestFolderScoped`.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub enum GuestFolderTarget {
+    /// Specific terminal must exist, host an eligible local non-archived agent
+    /// in the folder, and (when `require_running`) pass the live-agent check.
+    Terminal {
+        terminal_id: String,
+        require_running: bool,
+    },
+    /// Folder must exist with matching incarnation and have at least one
+    /// running eligible local member (e.g. `gram.upload_chunk`).
+    AnyRunningMember,
+    /// Folder must exist with matching incarnation and list `agent_name` in
+    /// `folder.members` (e.g. `gram.get_file*` of a member's Gram).
+    MemberName(String),
+}
+
+/// Internal: execute `method` atomically in the app loop ONLY IF
+/// `(folder_id, folder_incarnation)` still matches and `target` is authorized.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GuestFolderScopedParams {
+    pub folder_id: String,
+    pub folder_incarnation: String,
+    pub target: GuestFolderTarget,
+    pub method: Box<super::Method>,
 }
 
 /// What a guest may use: either one agent (the agent with this name and kind

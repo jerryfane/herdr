@@ -335,15 +335,20 @@ fn gram_command() -> Command {
 fn guest_command() -> Command {
     let machine = || option("machine", "ALIAS").help("Run on this saved SSH machine");
     Command::new("guest")
-        .about("Share one agent with an outside person through HerdrUp")
+        .about("Share an agent or owner folder with an outside person through HerdrUp")
         .subcommand(
             Command::new("invite")
-                .about("Create a single-use invite for one named, running agent")
-                .arg(required("agent", "AGENT"))
+                .about("Create a single-use invite for one named, running agent or an owner folder")
+                .arg(Arg::new("agent").value_name("AGENT"))
+                .arg(
+                    option("folder", "ID-OR-NAME")
+                        .help("Dynamically share an owner folder (mutually exclusive with AGENT)"),
+                )
                 .arg(option("name", "NAME").help("Guest name shown in prompt labels"))
                 .arg(option("owner-name", "NAME"))
                 .arg(option("machine-label", "LABEL"))
                 .arg(option("ttl", "SECS").help("Invite lifetime (default 86400)"))
+                .arg(flag("share-gram").help("Also share the agent's or folder's Gram"))
                 .arg(machine()),
         )
         .subcommand(

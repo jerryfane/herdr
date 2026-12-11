@@ -70,6 +70,8 @@ pub(crate) fn request_changes_ui(request: &Request) -> bool {
     match &request.method {
         // A fenced caller's request changes the UI exactly when the wrapped one does.
         schema::Method::FenceScoped(params) => params.method.operation().changes_ui,
+        #[cfg(unix)]
+        schema::Method::GuestFolderScoped(params) => params.method.operation().changes_ui,
         method => method.operation().changes_ui,
     }
 }

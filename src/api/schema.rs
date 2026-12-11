@@ -129,6 +129,18 @@ operations::define_operations! {
     #[serde(skip)]
     #[schemars(skip)]
     GuestAgentProbe(GuestAgentProbeParams) => "guest.agent_probe", false, false, cfg(unix);
+    /// Internal only: read `agent_groups` with folder incarnations for guest access.
+    #[serde(skip)]
+    #[schemars(skip)]
+    GuestAgentGroupsGet(GuestAgentGroupsGetParams) => "guest.agent_groups.get", false, false, cfg(unix);
+    /// Internal only: atomically list live eligible agents in a shared folder.
+    #[serde(skip)]
+    #[schemars(skip)]
+    GuestFolderAgents(GuestFolderAgentsParams) => "guest.folder_agents", false, false, cfg(unix);
+    /// Internal only: atomically check folder membership + incarnation in the app loop before executing `method`.
+    #[serde(skip)]
+    #[schemars(skip)]
+    GuestFolderScoped(GuestFolderScopedParams) => "guest.folder_scoped", false, false, cfg(unix);
     /// Owner only: prompt history log (`prompt_log.list`, `prompt_log.mark_read`).
     PromptLogList(PromptLogListParams) => "prompt_log.list", false, false;
     PromptLogMarkRead(PromptLogMarkReadParams) => "prompt_log.mark_read", false, false;
@@ -167,7 +179,7 @@ operations::define_operations! {
     AgentRename(AgentRenameParams) => "agent.rename", true, false;
     AgentAvatarSet(AgentAvatarSetParams) => "agent.avatar.set", false, false;
     AgentAvatarGet(AgentAvatarGetParams) => "agent.avatar.get", false, false;
-    AgentGroupsGet(EmptyParams) => "agent.groups.get", false, false;
+    AgentGroupsGet(AgentGroupsGetParams) => "agent.groups.get", false, false;
     AgentGroupsSet(AgentGroupsSetParams) => "agent.groups.set", false, false;
     AgentArchive(AgentArchiveParams) => "agent.archive", false, false;
     AgentUnarchive(AgentUnarchiveParams) => "agent.unarchive", false, false;

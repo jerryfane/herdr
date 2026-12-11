@@ -370,10 +370,14 @@ pub struct PaneSetPtySizeParams {
 }
 
 /// Internal: the viewer whose width leases to drop (guest gate, unix-only).
+/// When `terminal_id` is `Some`, releases only that terminal's lease (leaving
+/// leases on other terminals intact); when `None`, releases all terminals.
 #[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PanePtyLeaseReleaseParams {
     pub viewer_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_id: Option<String>,
 }
 
 /// Internal: atomically acquire a scoped temporary viewport lease while

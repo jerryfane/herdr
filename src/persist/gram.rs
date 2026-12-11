@@ -265,6 +265,20 @@ pub struct GramItem {
     /// Delivery status of the agent notification triggered by this post.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notification: Option<GramNotificationStatus>,
+    /// Whether this local `agent_to_owner` Gram was recorded by the
+    /// guest-serving (default) daemon session (`session::active_name().is_none()`),
+    /// or mirrored on the default session. Persisted in `gram.json` and
+    /// `gram-meta.json` (never exposed on the wire). Folder guests fail closed
+    /// unless this is `Some(true)`, isolating private named sessions that share
+    /// `gram.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_default_session: Option<bool>,
+    /// Authenticated `guest_id` that authored a guest `owner_to_agent` post.
+    /// Persisted in `gram.json` and `gram-meta.json` (never exposed on the
+    /// wire), so distinct guests sharing a display name cannot read each
+    /// other's posts or attachments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posted_by_guest_id: Option<String>,
 }
 
 /// Who sent (or received) a Gram: unified runtime pane occupant identity
@@ -334,6 +348,10 @@ struct GramItemMeta {
     reply_preview: Option<GramReplyPreview>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     notification: Option<GramNotificationStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender_default_session: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    posted_by_guest_id: Option<String>,
 }
 
 impl GramItemMeta {
@@ -359,6 +377,8 @@ impl GramItemMeta {
             reply_to: item.reply_to.clone(),
             reply_preview: item.reply_preview.clone(),
             notification: item.notification.clone(),
+            sender_default_session: item.sender_default_session,
+            posted_by_guest_id: item.posted_by_guest_id.clone(),
         };
         if meta.pinned_to.is_none()
             && meta.sender_agent_incarnation.is_none()
@@ -368,6 +388,8 @@ impl GramItemMeta {
             && meta.reply_to.is_none()
             && meta.reply_preview.is_none()
             && meta.notification.is_none()
+            && meta.sender_default_session.is_none()
+            && meta.posted_by_guest_id.is_none()
         {
             None
         } else {
@@ -414,6 +436,12 @@ impl GramItemMeta {
         }
         if item.notification.is_none() {
             item.notification = self.notification.clone();
+        }
+        if item.sender_default_session.is_none() {
+            item.sender_default_session = self.sender_default_session;
+        }
+        if item.posted_by_guest_id.is_none() {
+            item.posted_by_guest_id = self.posted_by_guest_id.clone();
         }
     }
 }
@@ -1073,6 +1101,8 @@ mod tests {
             reply_to: None,
             reply_preview: None,
             notification: None,
+            sender_default_session: None,
+            posted_by_guest_id: None,
         }
     }
 
