@@ -571,7 +571,10 @@ impl App {
                     reply_preview: None,
                     notification: None,
                     sender_default_session: None,
+                    sender_agent_name: None,
                     posted_by_guest_id: None,
+                    recipient_terminal_id: None,
+                    local_received_unix_ms: None,
                 };
                 match crate::persist::gram::append(item.clone()) {
                     Ok(_) => {
@@ -667,6 +670,7 @@ impl App {
                     notify: Some(false),
                     from: Some(crate::guest::post_from(&post.guest)),
                     posted_by_guest_id: None,
+                    target_terminal_id: None,
                     local_only: false,
                     caller_fenced: false,
                 };
@@ -724,16 +728,21 @@ impl App {
             .caller_pane_id
             .as_deref()
             .and_then(|pane| self.caller_sender(pane));
+        let sender_agent_name = sender.as_ref().and_then(|sender| {
+            self.state
+                .terminals
+                .get(sender.terminal_id.as_str())
+                .and_then(|terminal| terminal.agent_name.clone())
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty())
+        });
         // A guest grant that followed the agent to this terminal takes the
         // session before the Gram is stored, as on the relay path.
         #[cfg(unix)]
         if let Some(sender) = &sender {
             crate::guest::note_sending_session(
                 &sender.terminal_id,
-                self.state
-                    .terminals
-                    .get(sender.terminal_id.as_str())
-                    .and_then(|terminal| terminal.agent_name.as_deref()),
+                sender_agent_name.as_deref(),
                 sender.agent.as_deref(),
                 sender.session.as_ref(),
             );
@@ -761,7 +770,10 @@ impl App {
             reply_preview: None,
             notification: None,
             sender_default_session,
+            sender_agent_name,
             posted_by_guest_id: None,
+            recipient_terminal_id: None,
+            local_received_unix_ms: None,
         };
 
         match crate::persist::gram::append(item.clone()) {
@@ -814,12 +826,33 @@ impl App {
         // invoke the owner notification pipeline (especially `gitmoot --role owner`).
         let is_owner_post = params.from.is_none();
 
-        let explicit_to = params
-            .to
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
+        let recipient_terminal_id = params.target_terminal_id.clone();
+        // When a guest post pins `target_terminal_id`, derive the recipient's
+        // live `to` label directly from that terminal inside the app loop so a
+        // rename after the earlier probe cannot commit the post/attachment to
+        // an unshared agent that reused the old name.
+        let explicit_to = if let Some(tid) = recipient_terminal_id.as_deref() {
+            let Some(terminal) = self.state.terminals.get(tid) else {
+                return encode_error(id, "guest_paused", "the shared agent is not running");
+            };
+            let Some(live_name) = terminal
+                .is_agent_terminal()
+                .then_some(terminal.agent_name.as_deref())
+                .flatten()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            else {
+                return encode_error(id, "guest_paused", "the shared agent is not running");
+            };
+            Some(live_name.to_string())
+        } else {
+            params
+                .to
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        };
         if !is_owner_post && params.reply_to.is_some() {
             return encode_error(id, "forbidden", "guests may not post gram replies");
         }
@@ -1009,7 +1042,10 @@ impl App {
             reply_preview,
             notification: initial_notification,
             sender_default_session: None,
+            sender_agent_name: None,
             posted_by_guest_id: params.posted_by_guest_id,
+            recipient_terminal_id,
+            local_received_unix_ms: None,
         };
 
         match crate::persist::gram::append(item.clone()) {
@@ -2488,8 +2524,9 @@ pub(crate) fn gram_push_notification(
         guest_scope: Some(crate::guest::push::GuestScope::Gram {
             from: item.from.clone(),
             sender: item.sender.clone(),
+            sender_agent_name: item.sender_agent_name.clone(),
             gram_id: item.id.clone(),
-            created_unix_ms: item.created_unix_ms,
+            created_unix_ms: item.guest_cutoff_unix_ms(),
             sender_default_session: item.sender_default_session == Some(true),
         }),
         ask_source: None,
@@ -2834,8 +2871,23 @@ fn apply_delete(
 fn agent_can_see(item: &GramItem, caller: AgentCaller<'_>) -> bool {
     let addressed_to_me = addressed_to_caller(item, caller);
     let grabbed_by_me = item.grabbed_by.as_deref() == Some(caller.identity);
-    let sent_by_me =
-        item.direction == StoredDirection::AgentToOwner && item.from == caller.identity;
+    let sent_by_relayed_occupant = item.direction == StoredDirection::AgentToOwner
+        && item.relayed_from.as_deref().is_some_and(|alias| {
+            caller
+                .identity
+                .split_once('/')
+                .is_some_and(|(caller_alias, _)| caller_alias == alias)
+        })
+        && item.relayed_sender.as_ref().is_some_and(|expected| {
+            caller.occupant.is_some_and(|(actual, is_agent)| {
+                is_agent
+                    && !expected.terminal_id.is_empty()
+                    && expected.terminal_id == actual.terminal_id
+                    && expected.agent == actual.agent
+            })
+        });
+    let sent_by_me = item.direction == StoredDirection::AgentToOwner
+        && (item.from == caller.identity || sent_by_relayed_occupant);
     item.is_open_shared_queue() || addressed_to_me || grabbed_by_me || sent_by_me
 }
 
@@ -2933,7 +2985,10 @@ mod tests {
             reply_preview: None,
             notification: None,
             sender_default_session: None,
+            sender_agent_name: None,
             posted_by_guest_id: None,
+            recipient_terminal_id: None,
+            local_received_unix_ms: None,
         }
     }
 
@@ -5601,6 +5656,7 @@ mod tests {
                     notify: Some(true),
                     from: Some("alice (via HerdrUp)".into()),
                     posted_by_guest_id: None,
+                    target_terminal_id: None,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -5630,6 +5686,7 @@ mod tests {
                     notify: Some(true),
                     from: Some("alice (via HerdrUp)".into()),
                     posted_by_guest_id: None,
+                    target_terminal_id: None,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -6254,6 +6311,7 @@ mod tests {
                     notify: Some(true),
                     from: None,
                     posted_by_guest_id: None,
+                    target_terminal_id: None,
                     local_only: true,
                     caller_fenced: false,
                 },
@@ -6275,6 +6333,7 @@ mod tests {
                     notify: Some(true),
                     from: None,
                     posted_by_guest_id: None,
+                    target_terminal_id: None,
                     local_only: true,
                     caller_fenced: false,
                 },
@@ -6306,6 +6365,7 @@ mod tests {
                     notify: Some(true),
                     from: None,
                     posted_by_guest_id: None,
+                    target_terminal_id: None,
                     local_only: true,
                     caller_fenced: false,
                 },
@@ -6615,6 +6675,7 @@ mod tests {
                         notify: None,
                         from: None,
                         posted_by_guest_id: None,
+                        target_terminal_id: None,
                         local_only: false,
                         caller_fenced: false,
                     },
@@ -6758,6 +6819,7 @@ mod tests {
                     notify: Some(true),
                     from: None,
                     posted_by_guest_id: None,
+                    target_terminal_id: None,
                     local_only: false,
                     caller_fenced: true,
                 },
@@ -6782,6 +6844,7 @@ mod tests {
                     notify: Some(true),
                     from: None,
                     posted_by_guest_id: None,
+                    target_terminal_id: None,
                     local_only: false,
                     caller_fenced: true,
                 },
@@ -6806,6 +6869,7 @@ mod tests {
                         notify: Some(true),
                         from: None,
                         posted_by_guest_id: None,
+                        target_terminal_id: None,
                         local_only: false,
                         caller_fenced: true,
                     },
@@ -6902,6 +6966,7 @@ mod tests {
                     notify: Some(true),
                     from: None,
                     posted_by_guest_id: None,
+                    target_terminal_id: None,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -7054,6 +7119,7 @@ mod tests {
                     notify: Some(true),
                     from: None,
                     posted_by_guest_id: None,
+                    target_terminal_id: None,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -7401,6 +7467,7 @@ mod tests {
                     notify: None,
                     from: None,
                     posted_by_guest_id: None,
+                    target_terminal_id: None,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -7421,6 +7488,7 @@ mod tests {
                     notify: Some(true),
                     from: None,
                     posted_by_guest_id: None,
+                    target_terminal_id: None,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -7718,6 +7786,7 @@ mod tests {
                     notify: None,
                     from: None,
                     posted_by_guest_id: None,
+                    target_terminal_id: None,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -7788,6 +7857,7 @@ mod tests {
                     notify: None,
                     from: None,
                     posted_by_guest_id: None,
+                    target_terminal_id: None,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -7810,6 +7880,7 @@ mod tests {
                     notify: Some(true),
                     from: None,
                     posted_by_guest_id: None,
+                    target_terminal_id: None,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -7912,6 +7983,7 @@ mod tests {
                     notify: None,
                     from: None,
                     posted_by_guest_id: None,
+                    target_terminal_id: None,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -7959,6 +8031,7 @@ mod tests {
                     notify: None,
                     from: None,
                     posted_by_guest_id: None,
+                    target_terminal_id: None,
                     local_only: false,
                     caller_fenced: false,
                 },

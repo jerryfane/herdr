@@ -2121,19 +2121,6 @@
           ],
           "type": "object"
         },
-        "AgentGroupsGetParams": {
-          "description": "`agent.groups.get` — read the owner's agent folders and stars. With\n`machine`, the coordinator routes the call to that saved SSH machine.",
-          "properties": {
-            "machine": {
-              "description": "Saved SSH machine alias to route this call to.",
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          "type": "object"
-        },
         "AgentGroupsSetParams": {
           "description": "`agent.groups.set` — replace the whole folders-and-stars document. Owner\nonly. Answers `groups_conflict`, with the stored document in\n`error.current`, when `revision` is not the stored revision, and\n`invalid_groups` when the document breaks a limit: at most 64 folders, 256\nmembers in total and 256 stars, no duplicate folder ids, an agent in at\nmost one folder and starred at most once.",
           "properties": {
@@ -4120,9 +4107,37 @@
         },
         "GuestInviteCreateParams": {
           "description": "`guest.invite.create`: invite one named guest to one live local agent\n(`target`) or dynamically to one owner folder (`folder_id`). Pass either\n`target` or `folder_id`, never both or neither. With `machine`, the\ncoordinator routes the call to that saved SSH machine and `target` /\n`folder_id` names the agent or folder there.",
+          "oneOf": [
+            {
+              "properties": {
+                "folder_id": {
+                  "type": "null"
+                },
+                "target": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "target"
+              ]
+            },
+            {
+              "properties": {
+                "folder_id": {
+                  "type": "string"
+                },
+                "target": {
+                  "type": "null"
+                }
+              },
+              "required": [
+                "folder_id"
+              ]
+            }
+          ],
           "properties": {
             "folder_id": {
-              "description": "Owner folder id (`AgentGroupFolder::id`) to share dynamically. Live\nfolder membership in `agent_groups` decides which agents the guest may\nuse; adding or removing agents takes effect immediately. Mutually\nexclusive with `target`. Served where ping reports `guest_folder_share`.",
+              "description": "Owner folder id (`AgentGroupFolder::id`) to share dynamically (or folder\ndisplay name when `resolve_folder_name` is `true`). Live folder\nmembership in `agent_groups` decides which agents the guest may use;\nadding or removing agents takes effect immediately. Mutually exclusive\nwith `target`. Served where ping reports `guest_folder_share`.",
               "type": [
                 "string",
                 "null"
@@ -4153,6 +4168,10 @@
             },
             "owner_name": {
               "type": "string"
+            },
+            "resolve_folder_name": {
+              "description": "When `true` (valid only with `folder_id`), atomically resolve `folder_id`\non the destination host by exact `folder.id` first, then unique exact\n`folder.name`, and bind its live incarnation in one call. Default:\n`false` (verbatim `folder.id` match only).",
+              "type": "boolean"
             },
             "share_gram": {
               "default": false,
@@ -4186,6 +4205,10 @@
         "GuestListParams": {
           "description": "`guest.list`: guests, invites and relay link state.",
           "properties": {
+            "include_folders": {
+              "description": "Include dynamic folder shares and folder invites in `guests` and\n`invites`. Omitted or `false` returns only legacy single-agent shares\n(every grant carries `agent_session`) so older typed owner clients keep\ndecoding `guest.list` without breaking when a folder share exists.",
+              "type": "boolean"
+            },
             "machine": {
               "type": [
                 "string",
@@ -8906,7 +8929,7 @@
               "type": "string"
             },
             "params": {
-              "$ref": "#/schemas/request/$defs/AgentGroupsGetParams"
+              "$ref": "#/schemas/request/$defs/EmptyParams"
             }
           },
           "required": [

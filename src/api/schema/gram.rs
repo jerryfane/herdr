@@ -140,6 +140,14 @@ pub struct GramPostParams {
     #[serde(skip)]
     #[schemars(skip)]
     pub posted_by_guest_id: Option<String>,
+    /// Internal only: resolved recipient terminal id for guest-authored posts.
+    /// Forces `store_gram_post` to derive the committed recipient directly from
+    /// this live terminal (preventing a post-probe rename from delivering to an
+    /// unshared agent reusing the old name) and records the recipient terminal
+    /// for attachment download audits. Never read from the wire.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub target_terminal_id: Option<String>,
     /// Internal only: set by the owner-browser gate (`owner_gate`) to confine
     /// `gram.post` to this machine (no relayed/remote replies, no federated
     /// prompts, and no `gitmoot` dispatch). Never read from the wire.

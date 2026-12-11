@@ -3118,7 +3118,14 @@ impl HeadlessServer {
     }
 
     fn alt_screen_read_conflict(&self, request: &api::schema::Request) -> AltScreenReadConflict {
-        let (target, source, lines, format) = match &request.method {
+        #[cfg(unix)]
+        let method = match &request.method {
+            api::schema::Method::GuestFolderScoped(scoped) => scoped.method.as_ref(),
+            other => other,
+        };
+        #[cfg(not(unix))]
+        let method = &request.method;
+        let (target, source, lines, format) = match method {
             api::schema::Method::AgentRead(params) => (
                 self.app.resolve_agent_target(&params.target).ok(),
                 params.source,

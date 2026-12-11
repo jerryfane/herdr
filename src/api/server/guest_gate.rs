@@ -17,23 +17,24 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::{
-    answer_agent, answer_agent_form, dismiss_agent_ask, dispatch_to_app_with_timeout,
-    error_response_json, finish_wait_response, handle_request, pane_output_stream, prompt_agent,
-    with_guest_folder_scope, write_text_line_allow_disconnect, ActiveGuestFolderScope,
-    ApiRequestSender, ConnectionPrincipal, EventHub,
+    answer_agent_form_scoped, answer_agent_scoped, api_response_outcome, dismiss_agent_ask_scoped,
+    dispatch_scoped_to_app_with_timeout, dispatch_to_app_with_timeout, error_response_json,
+    finish_wait_response, handle_request, pane_output_stream, prompt_agent_scoped,
+    write_text_line_allow_disconnect, ActiveGuestFolderScope, ApiRequestSender,
+    ConnectionPrincipal, EventHub,
 };
 use crate::api::schema::{
-    AgentGroupFolder, AgentInfo, AgentTranscriptParams, ErrorResponse, GramGetFileChunkParams,
-    GramGetFileParams, GramPostParams, GramRelayCall, GramRelayParams, GramRelayPostParams,
-    GramUploadChunkParams, GramUploadDiscardParams, GuestAuditEvent, GuestAuditFile,
-    GuestFolderTarget, GuestGrantInfo, Method, PaneHistoryParams, PanePtyLeaseReleaseParams,
-    PaneReadParams, PaneSetPtySizeParams, ReadIntent, ReadSource, Request, ResponseResult,
-    SuccessResponse, TranscriptEntry,
+    AgentGroupFolder, AgentInfo, AgentTranscriptParams, EmptyParams, ErrorResponse,
+    GramGetFileChunkParams, GramGetFileParams, GramPostParams, GramRelayCall, GramRelayParams,
+    GramRelayPostParams, GramUploadChunkParams, GramUploadDiscardParams, GuestAgentProbeParams,
+    GuestAuditEvent, GuestAuditFile, GuestFolderTarget, GuestGrantInfo, Method, PaneHistoryParams,
+    PanePtyLeaseReleaseParams, PaneReadParams, PaneSetPtySizeParams, ReadIntent, ReadSource,
+    Request, ResponseResult, SuccessResponse, TranscriptEntry,
 };
 use crate::api::transport::ApiStream;
 use crate::guest::GuestPrincipal;
@@ -61,6 +62,10 @@ fn guest_viewer_id(guest_id: &str) -> String {
     format!("guest:{guest_id}")
 }
 
+/// Monotonic server-owned token tying each guest resize request to the exact
+/// width lease it installed so stale cleanup never releases a newer lease.
+static NEXT_GUEST_RESIZE_LEASE_TOKEN: AtomicU64 = AtomicU64::new(1);
+
 /// Drop all of a guest's width leases now, for a resize that landed after a
 /// full guest revoke: its streams close on their own, but only at their next
 /// watch.
@@ -71,6 +76,7 @@ fn release_lease(api_tx: &ApiRequestSender, guest_id: &str) {
             method: Method::PanePtyLeaseRelease(PanePtyLeaseReleaseParams {
                 viewer_id: guest_viewer_id(guest_id),
                 terminal_id: None,
+                lease_token: None,
             }),
         },
         api_tx,
@@ -78,21 +84,97 @@ fn release_lease(api_tx: &ApiRequestSender, guest_id: &str) {
     );
 }
 
-/// Drop a guest's width lease on ONE specific terminal (used when a single
-/// agent is removed from a shared folder so active streams on OTHER shared
-/// members keep their width leases).
-fn release_terminal_lease(api_tx: &ApiRequestSender, guest_id: &str, terminal_id: &str) {
+/// Drop a guest's width lease on ONE specific terminal ONLY if it matches the
+/// exact `lease_token` installed by this request (so active streams on OTHER
+/// shared members keep theirs, and a newer resize on the SAME terminal is
+/// never cleared by stale cleanup from an earlier request).
+fn release_terminal_lease(
+    api_tx: &ApiRequestSender,
+    guest_id: &str,
+    terminal_id: &str,
+    lease_token: Option<u64>,
+) {
     dispatch_to_app_with_timeout(
         Request {
             id: "guest:release_terminal".into(),
             method: Method::PanePtyLeaseRelease(PanePtyLeaseReleaseParams {
                 viewer_id: guest_viewer_id(guest_id),
                 terminal_id: Some(terminal_id.to_string()),
+                lease_token,
             }),
         },
         api_tx,
         Some(PROBE_TIMEOUT),
     );
+}
+
+/// Atomically verify a folder guest's live `scope` in the app loop before a
+/// non-app-loop operation (relayed upload, mirrored file/thumbnail/chunk reply).
+/// Returns `Ok(())` when authorized or `Err(error_json)` when rejected.
+fn verify_folder_scope(
+    id: &str,
+    scope: &ActiveGuestFolderScope,
+    api_tx: &ApiRequestSender,
+) -> Result<(), String> {
+    let response = dispatch_scoped_to_app_with_timeout(
+        Request {
+            id: id.to_string(),
+            method: Method::AgentGroupsGet(EmptyParams::default()),
+        },
+        Some(scope),
+        api_tx,
+        Some(PROBE_TIMEOUT),
+    );
+    if api_response_outcome(&response) == "ok" {
+        Ok(())
+    } else {
+        Err(response)
+    }
+}
+
+/// Atomically verify a folder guest's live `Terminal` scope in the app loop
+/// right before forwarding a relayed `gram.post`, returning the live agent
+/// (with its current post-rename name) or `Err(error_json)` when rejected.
+fn verify_folder_terminal_for_relay_post(
+    id: &str,
+    scope: &ActiveGuestFolderScope,
+    terminal_id: &str,
+    api_tx: &ApiRequestSender,
+) -> Result<AgentInfo, String> {
+    let response = dispatch_scoped_to_app_with_timeout(
+        Request {
+            id: id.to_string(),
+            method: Method::GuestAgentProbe(GuestAgentProbeParams {
+                terminal_id: Some(terminal_id.to_string()),
+                target: None,
+                folder_id: None,
+                folder_incarnation: None,
+            }),
+        },
+        Some(scope),
+        api_tx,
+        Some(PROBE_TIMEOUT),
+    );
+    match serde_json::from_str::<SuccessResponse>(&response) {
+        Ok(SuccessResponse {
+            result:
+                ResponseResult::GuestAgentProbed {
+                    agent: Some(agent),
+                    running: true,
+                    folder_denied: false,
+                    ..
+                },
+            ..
+        }) if agent
+            .name
+            .as_deref()
+            .is_some_and(|name| !name.trim().is_empty()) =>
+        {
+            Ok(agent)
+        }
+        Ok(_) => Err(guest_error(id, "guest_paused")),
+        Err(_) => Err(response),
+    }
 }
 
 /// Build an atomic app-loop folder authorization scope for a folder guest.
@@ -1117,9 +1199,8 @@ fn serve_request(
                         sha256: params.sha256,
                     }),
                 };
-                let response = with_guest_folder_scope(scope, || {
-                    dispatch_to_app_with_timeout(request, api_tx, None)
-                });
+                let response =
+                    dispatch_scoped_to_app_with_timeout(request, scope.as_ref(), api_tx, None);
                 note_scoped_gate_rejection(&response, guest, method, ends);
                 write_text_line_allow_disconnect(
                     stream,
@@ -1156,9 +1237,8 @@ fn serve_request(
                     intent: ReadIntent::Passive,
                 }),
             };
-            let response = with_guest_folder_scope(scope, || {
-                dispatch_to_app_with_timeout(request, api_tx, None)
-            });
+            let response =
+                dispatch_scoped_to_app_with_timeout(request, scope.as_ref(), api_tx, None);
             note_scoped_gate_rejection(&response, guest, method, ends);
             write_text_line_allow_disconnect(stream, &guest_reply(&id, &response, project_read))
         }
@@ -1184,9 +1264,8 @@ fn serve_request(
                     ..params
                 }),
             };
-            let response = with_guest_folder_scope(scope, || {
-                dispatch_to_app_with_timeout(request, api_tx, None)
-            });
+            let response =
+                dispatch_scoped_to_app_with_timeout(request, scope.as_ref(), api_tx, None);
             note_scoped_gate_rejection(&response, guest, method, ends);
             write_text_line_allow_disconnect(stream, &guest_reply(&id, &response, project_history))
         }
@@ -1255,9 +1334,8 @@ fn serve_request(
                 id: id.clone(),
                 method: topics,
             };
-            let response = with_guest_folder_scope(scope, || {
-                dispatch_to_app_with_timeout(request, api_tx, None)
-            });
+            let response =
+                dispatch_scoped_to_app_with_timeout(request, scope.as_ref(), api_tx, None);
             note_scoped_gate_rejection(&response, guest, method, ends);
             write_text_line_allow_disconnect(stream, &guest_reply(&id, &response, project_topics))
         }
@@ -1291,9 +1369,8 @@ fn serve_request(
                     ..params
                 }),
             };
-            let response = with_guest_folder_scope(scope, || {
-                dispatch_to_app_with_timeout(request, api_tx, None)
-            });
+            let response =
+                dispatch_scoped_to_app_with_timeout(request, scope.as_ref(), api_tx, None);
             note_scoped_gate_rejection(&response, guest, method, ends);
             write_text_line_allow_disconnect(
                 stream,
@@ -1318,6 +1395,9 @@ fn serve_request(
             // Only while one of the guest's streams watches the grant: the lease
             // then ends with the guest's last stream, and a revoke closes those.
             let (cols, rows, ttl_ms) = clamp_resize(params.cols, params.rows, params.ttl_ms);
+            let lease_token = params
+                .lock
+                .then(|| NEXT_GUEST_RESIZE_LEASE_TOKEN.fetch_add(1, Ordering::Relaxed));
             let request = Request {
                 id: id.clone(),
                 method: Method::PaneSetPtySize(PaneSetPtySizeParams {
@@ -1327,31 +1407,58 @@ fn serve_request(
                     viewer_id: Some(guest_viewer_id(&guest.guest_id)),
                     ttl_ms: Some(ttl_ms),
                     require_stream: true,
+                    lease_token,
                     ..params
                 }),
             };
-            let response = with_guest_folder_scope(scope, || {
-                dispatch_to_app_with_timeout(request, api_tx, None)
-            });
+            let response =
+                dispatch_scoped_to_app_with_timeout(request, scope.as_ref(), api_tx, None);
             // Revoked while the resize was in flight: take all leases back now.
             if is_revoked(guest, live) {
                 release_lease(api_tx, &guest.guest_id);
                 return revoked(stream);
             }
+            // Handle definitive app refusals (`guest_paused`, `guest_forbidden`,
+            // `guest_no_stream`, etc.) BEFORE any post-check conversion: a
+            // refused resize never installed a lease and must preserve its
+            // exact refusal code.
+            if api_response_outcome(&response) != "ok" {
+                note_scoped_gate_rejection(&response, guest, method, ends);
+                return write_text_line_allow_disconnect(
+                    stream,
+                    &guest_reply(&id, &response, project_pty_size),
+                );
+            }
             if let Some(folder_id) = guest.grant.folder_id() {
-                if !matches!(
-                    folder_terminal_state(
-                        folder_id,
-                        guest.folder_incarnation.as_deref(),
-                        &agent_terminal_id,
-                        api_tx,
-                    ),
-                    TargetState::Live(_)
+                match folder_terminal_state(
+                    folder_id,
+                    guest.folder_incarnation.as_deref(),
+                    &agent_terminal_id,
+                    api_tx,
                 ) {
-                    // Release ONLY this affected terminal's lease so active
-                    // streams on OTHER shared members of the folder keep theirs.
-                    release_terminal_lease(api_tx, &guest.guest_id, &agent_terminal_id);
-                    return forbidden(stream);
+                    TargetState::Live(_) => {}
+                    TargetState::Forbidden => {
+                        if lease_token.is_some() {
+                            release_terminal_lease(
+                                api_tx,
+                                &guest.guest_id,
+                                &agent_terminal_id,
+                                lease_token,
+                            );
+                        }
+                        return forbidden(stream);
+                    }
+                    TargetState::Paused { .. } | TargetState::Gone => {
+                        if lease_token.is_some() {
+                            release_terminal_lease(
+                                api_tx,
+                                &guest.guest_id,
+                                &agent_terminal_id,
+                                lease_token,
+                            );
+                        }
+                        return paused(stream);
+                    }
                 }
             }
             note_scoped_gate_rejection(&response, guest, method, ends);
@@ -1441,16 +1548,15 @@ fn serve_request(
                 }
                 None
             };
-            with_guest_folder_scope(scope, || {
-                pane_output_stream::serve_watched(
-                    stream,
-                    id.clone(),
-                    params,
-                    api_tx,
-                    running,
-                    Some(&mut watch),
-                )
-            })
+            pane_output_stream::serve_watched_scoped(
+                stream,
+                id.clone(),
+                params,
+                scope.as_ref(),
+                api_tx,
+                running,
+                Some(&mut watch),
+            )
         }
         Method::AgentPrompt(mut params) => {
             // Guests never supply `expected_occupant` pins; reject explicitly
@@ -1496,9 +1602,15 @@ fn serve_request(
                 name: guest.name.clone(),
                 raw_text,
             });
-            let response = with_guest_folder_scope(scope, || {
-                prompt_agent(id.clone(), params, stream, api_tx, event_hub, running)
-            })?
+            let response = prompt_agent_scoped(
+                id.clone(),
+                params,
+                scope.as_ref(),
+                stream,
+                api_tx,
+                event_hub,
+                running,
+            )?
             .map(|response| {
                 note_scoped_gate_rejection(&response, guest, method, ends);
                 guest_reply(&id, &response, project_prompted)
@@ -1528,8 +1640,7 @@ fn serve_request(
                 &agent,
             );
             params.target = agent.pane_id;
-            let response =
-                with_guest_folder_scope(scope, || answer_agent(id.clone(), params, api_tx));
+            let response = answer_agent_scoped(id.clone(), params, scope.as_ref(), api_tx);
             note_scoped_gate_rejection(&response, guest, method, ends);
             let reply = guest_reply(&id, &response, project_answer);
             finish_wait_response(stream, Some(reply), &id, method, false)
@@ -1557,8 +1668,7 @@ fn serve_request(
                 &agent,
             );
             params.target = agent.pane_id;
-            let response =
-                with_guest_folder_scope(scope, || answer_agent_form(id.clone(), params, api_tx));
+            let response = answer_agent_form_scoped(id.clone(), params, scope.as_ref(), api_tx);
             note_scoped_gate_rejection(&response, guest, method, ends);
             let reply = guest_reply(&id, &response, project_answer_form);
             finish_wait_response(stream, Some(reply), &id, method, false)
@@ -1586,8 +1696,7 @@ fn serve_request(
                 &agent,
             );
             params.target = agent.pane_id;
-            let response =
-                with_guest_folder_scope(scope, || dismiss_agent_ask(id.clone(), params, api_tx));
+            let response = dismiss_agent_ask_scoped(id.clone(), params, scope.as_ref(), api_tx);
             note_scoped_gate_rejection(&response, guest, method, ends);
             let reply = guest_reply(&id, &response, project_dismissed);
             finish_wait_response(stream, Some(reply), &id, method, false)
@@ -1610,8 +1719,15 @@ fn serve_request(
                     require_running: true,
                 },
             );
-            let sent = with_guest_folder_scope(scope, || {
-                send_menu_keys(api_tx, &guest.dir, &agent, keys, &id, None, |keys| {
+            let sent = send_menu_keys(
+                api_tx,
+                &guest.dir,
+                &agent,
+                keys,
+                &id,
+                None,
+                scope.as_ref(),
+                |keys| {
                     audit_agent_action(
                         guest,
                         GuestAuditEvent::Prompt,
@@ -1620,8 +1736,8 @@ fn serve_request(
                         None,
                         &agent,
                     );
-                })
-            });
+                },
+            );
             let Some(response) = sent else {
                 return forbidden(stream);
             };
@@ -1658,11 +1774,25 @@ fn serve_request(
             };
             // On a Gram-relay remote the post goes to the coordinator, where
             // the agent reads its Gram, so its upload is staged there too.
-            let response = crate::api::reverse::forward_relay(&request).unwrap_or_else(|| {
-                with_guest_folder_scope(scope, || {
-                    dispatch_to_app_with_timeout(request, api_tx, None)
+            // Always verify the live folder scope in the app loop BEFORE
+            // forwarding to the coordinator (the coordinator checks its peer
+            // roster, not this host's folder grant).
+            let response = if crate::api::gram_relay::policy().remote_socket().is_some() {
+                if let Some(scope) = scope.as_ref() {
+                    if let Err(err_response) = verify_folder_scope(&id, scope, api_tx) {
+                        note_scoped_gate_rejection(&err_response, guest, method, ends);
+                        return write_text_line_allow_disconnect(
+                            stream,
+                            &guest_reply(&id, &err_response, project_ok),
+                        );
+                    }
+                }
+                crate::api::reverse::forward_relay(&request).unwrap_or_else(|| {
+                    dispatch_scoped_to_app_with_timeout(request, scope.as_ref(), api_tx, None)
                 })
-            });
+            } else {
+                dispatch_scoped_to_app_with_timeout(request, scope.as_ref(), api_tx, None)
+            };
             note_scoped_gate_rejection(&response, guest, method, ends);
             write_text_line_allow_disconnect(stream, &guest_reply(&id, &response, project_ok))
         }
@@ -1735,21 +1865,12 @@ fn serve_request(
                 file
             });
             // On a Gram-relay remote the agent reads the coordinator's Gram:
-            // post there, and keep the guest's own copy here.
-            let relayed = Request {
-                id: id.clone(),
-                method: Method::GramRelay(GramRelayParams {
-                    peer_alias: String::new(),
-                    call: GramRelayCall::Post(GramRelayPostParams {
-                        text: params.text.clone(),
-                        to: agent.name.clone().unwrap_or_default(),
-                        guest: guest.name.clone(),
-                        file: file.clone(),
-                    }),
-                }),
-            };
+            // verify the live folder scope (and current post-rename name) in
+            // the app loop BEFORE forwarding to the coordinator, stamp the
+            // cutoff timestamp on this host's clock, and keep the guest's own
+            // copy here.
             let audit_terminal_id = agent.terminal_id.clone();
-            let audit_agent_name = agent.name.clone();
+            let mut audit_agent_name = agent.name.clone();
             let scope = folder_scope(
                 guest,
                 GuestFolderTarget::Terminal {
@@ -1757,40 +1878,101 @@ fn serve_request(
                     require_running: true,
                 },
             );
-            let response = match crate::api::reverse::forward_relay(&relayed) {
-                Some(response) => {
-                    let local = agent.name.as_deref().unwrap_or_default();
-                    mirror_relayed(
-                        &guest.dir,
-                        &response,
-                        &agent.pane_id,
-                        local,
-                        Some(live_occupant_from_agent(&agent)),
-                        None,
-                        Some(guest.guest_id.as_str()),
-                        groups_for_mirror.as_ref(),
-                    );
-                    localize_sent(&response, local)
-                }
-                None => {
-                    let request = Request {
-                        id: id.clone(),
-                        method: Method::GramPost(GramPostParams {
-                            text: params.text,
-                            to: agent.name,
-                            file,
-                            reply_to: None,
-                            notify: Some(false),
-                            from: Some(guest.post_from()),
-                            posted_by_guest_id: Some(guest.guest_id.clone()),
-                            local_only: false,
-                            caller_fenced: false,
+            let response = if crate::api::gram_relay::policy().remote_socket().is_some() {
+                let live_agent = if let Some(scope) = scope.as_ref() {
+                    match verify_folder_terminal_for_relay_post(
+                        &id,
+                        scope,
+                        &audit_terminal_id,
+                        api_tx,
+                    ) {
+                        Ok(live_agent) => {
+                            audit_agent_name = live_agent.name.clone();
+                            live_agent
+                        }
+                        Err(err_response) => {
+                            note_scoped_gate_rejection(&err_response, guest, method, ends);
+                            return write_text_line_allow_disconnect(
+                                stream,
+                                &guest_reply(&id, &err_response, project_gram_sent),
+                            );
+                        }
+                    }
+                } else {
+                    *agent
+                };
+                let relayed = Request {
+                    id: id.clone(),
+                    method: Method::GramRelay(GramRelayParams {
+                        peer_alias: String::new(),
+                        call: GramRelayCall::Post(GramRelayPostParams {
+                            text: params.text.clone(),
+                            to: live_agent.name.clone().unwrap_or_default(),
+                            guest: guest.name.clone(),
+                            file: file.clone(),
                         }),
-                    };
-                    with_guest_folder_scope(scope, || {
-                        dispatch_to_app_with_timeout(request, api_tx, None)
-                    })
+                    }),
+                };
+                let posted_at_ms = crate::guest::store::now_ms();
+                match crate::api::reverse::forward_relay(&relayed) {
+                    Some(response) => {
+                        let local = live_agent.name.as_deref().unwrap_or_default();
+                        let fresh_groups = guest
+                            .grant
+                            .is_folder()
+                            .then(|| load_agent_groups_snapshot(api_tx))
+                            .flatten()
+                            .or(groups_for_mirror);
+                        mirror_relayed(
+                            &guest.dir,
+                            &response,
+                            &live_agent.pane_id,
+                            local,
+                            Some(live_occupant_from_agent(&live_agent)),
+                            None,
+                            Some(guest.guest_id.as_str()),
+                            Some(&audit_terminal_id),
+                            Some(posted_at_ms),
+                            fresh_groups.as_ref(),
+                        );
+                        localize_sent(&response, local)
+                    }
+                    None => {
+                        let request = Request {
+                            id: id.clone(),
+                            method: Method::GramPost(GramPostParams {
+                                text: params.text,
+                                to: live_agent.name,
+                                file,
+                                reply_to: None,
+                                notify: Some(false),
+                                from: Some(guest.post_from()),
+                                posted_by_guest_id: Some(guest.guest_id.clone()),
+                                target_terminal_id: Some(audit_terminal_id.clone()),
+                                local_only: false,
+                                caller_fenced: false,
+                            }),
+                        };
+                        dispatch_scoped_to_app_with_timeout(request, scope.as_ref(), api_tx, None)
+                    }
                 }
+            } else {
+                let request = Request {
+                    id: id.clone(),
+                    method: Method::GramPost(GramPostParams {
+                        text: params.text,
+                        to: agent.name,
+                        file,
+                        reply_to: None,
+                        notify: Some(false),
+                        from: Some(guest.post_from()),
+                        posted_by_guest_id: Some(guest.guest_id.clone()),
+                        target_terminal_id: Some(audit_terminal_id.clone()),
+                        local_only: false,
+                        caller_fenced: false,
+                    }),
+                };
+                dispatch_scoped_to_app_with_timeout(request, scope.as_ref(), api_tx, None)
             };
             note_scoped_gate_rejection(&response, guest, method, ends);
             audit_post(
@@ -1813,9 +1995,12 @@ fn serve_request(
                 .then(|| load_agent_groups_snapshot(api_tx))
                 .flatten();
             reconcile_copies(guest, api_tx, groups.as_ref());
-            // Re-verify revocation and reload live folder membership +
-            // incarnation AFTER the blocking relay call so an agent removed
-            // (or folder deleted/recreated) during reconcile never leaks Grams.
+            // Read the Gram store FIRST, then re-verify revocation and load
+            // live folder membership + incarnation AFTER reading messages so
+            // any message written after an agent was removed (or folder
+            // deleted/recreated) can never be evaluated against a stale
+            // pre-removal membership snapshot.
+            let items = crate::guest::gram::items(guest);
             if is_revoked(guest, live) {
                 return revoked(stream);
             }
@@ -1824,7 +2009,6 @@ fn serve_request(
                 .is_folder()
                 .then(|| load_agent_groups_snapshot(api_tx))
                 .flatten();
-            let items = crate::guest::gram::items(guest);
             let reply = match crate::guest::gram::list(
                 guest,
                 &items,
@@ -1852,12 +2036,14 @@ fn serve_request(
                     &error_response_json(id, "invalid_params", "pass id or ids".into()),
                 );
             }
+            // Read messages BEFORE loading live folder membership so a Gram
+            // written after removal cannot be matched against a stale snapshot.
+            let items = crate::guest::gram::items(guest);
             let groups = guest
                 .grant
                 .is_folder()
                 .then(|| load_agent_groups_snapshot(api_tx))
                 .flatten();
-            let items = crate::guest::gram::items(guest);
             let visible: HashSet<&str> = items
                 .iter()
                 .filter(|item| {
@@ -1876,25 +2062,42 @@ fn serve_request(
             write_text_line_allow_disconnect(stream, &reply)
         }
         Method::GramGetFile(params) if guest.shares_gram() => {
+            let items = crate::guest::gram::items(guest);
             let groups = guest
                 .grant
                 .is_folder()
                 .then(|| load_agent_groups_snapshot(api_tx))
                 .flatten();
             let Some((item, authorized_agent)) =
-                may_fetch(guest, method, &params.id, groups.as_ref(), api_tx)
+                find_authorized_gram(guest, &params.id, &items, groups.as_ref())
             else {
                 return forbidden(stream);
             };
-            if let Some(thumbnail) = params.thumbnail {
-                if let Some(reply) = mirrored_thumbnail(guest, &id, &item, thumbnail.max_px) {
+            let scope = authorized_agent
+                .as_ref()
+                .and_then(|name| folder_scope(guest, GuestFolderTarget::MemberName(name.clone())));
+            if crate::guest::mirror::get(&guest.dir, &item.id).is_some() {
+                if let Some(scope) = scope.as_ref() {
+                    if let Err(err_response) = verify_folder_scope(&id, scope, api_tx) {
+                        note_scoped_gate_rejection(&err_response, guest, method, ends);
+                        return write_text_line_allow_disconnect(
+                            stream,
+                            &guest_reply(&id, &err_response, project_file),
+                        );
+                    }
+                }
+                if is_revoked(guest, live) {
+                    return revoked(stream);
+                }
+                audit_gram_file_fetch(guest, method, &item, authorized_agent.as_deref());
+                if let Some(thumbnail) = params.thumbnail {
+                    if let Some(reply) = mirrored_thumbnail(guest, &id, &item, thumbnail.max_px) {
+                        return write_text_line_allow_disconnect(stream, &reply);
+                    }
+                } else if let Some(reply) = mirrored_file(guest, &id, &item, None) {
                     return write_text_line_allow_disconnect(stream, &reply);
                 }
-            } else if let Some(reply) = mirrored_file(guest, &id, &item, None) {
-                return write_text_line_allow_disconnect(stream, &reply);
             }
-            let scope = authorized_agent
-                .and_then(|name| folder_scope(guest, GuestFolderTarget::MemberName(name)));
             let request = Request {
                 id: id.clone(),
                 method: Method::GramGetFile(GramGetFileParams {
@@ -1903,28 +2106,47 @@ fn serve_request(
                     thumbnail: params.thumbnail,
                 }),
             };
-            let response = with_guest_folder_scope(scope, || {
-                dispatch_to_app_with_timeout(request, api_tx, None)
-            });
+            let response =
+                dispatch_scoped_to_app_with_timeout(request, scope.as_ref(), api_tx, None);
             note_scoped_gate_rejection(&response, guest, method, ends);
+            if api_response_outcome(&response) == "ok" {
+                audit_gram_file_fetch(guest, method, &item, authorized_agent.as_deref());
+            }
             write_text_line_allow_disconnect(stream, &guest_reply(&id, &response, project_file))
         }
         Method::GramGetFileChunk(params) if guest.shares_gram() => {
+            let items = crate::guest::gram::items(guest);
             let groups = guest
                 .grant
                 .is_folder()
                 .then(|| load_agent_groups_snapshot(api_tx))
                 .flatten();
             let Some((item, authorized_agent)) =
-                may_fetch(guest, method, &params.id, groups.as_ref(), api_tx)
+                find_authorized_gram(guest, &params.id, &items, groups.as_ref())
             else {
                 return forbidden(stream);
             };
-            if let Some(reply) = mirrored_file(guest, &id, &item, Some(params.offset)) {
-                return write_text_line_allow_disconnect(stream, &reply);
-            }
             let scope = authorized_agent
-                .and_then(|name| folder_scope(guest, GuestFolderTarget::MemberName(name)));
+                .as_ref()
+                .and_then(|name| folder_scope(guest, GuestFolderTarget::MemberName(name.clone())));
+            if crate::guest::mirror::get(&guest.dir, &item.id).is_some() {
+                if let Some(scope) = scope.as_ref() {
+                    if let Err(err_response) = verify_folder_scope(&id, scope, api_tx) {
+                        note_scoped_gate_rejection(&err_response, guest, method, ends);
+                        return write_text_line_allow_disconnect(
+                            stream,
+                            &guest_reply(&id, &err_response, project_file),
+                        );
+                    }
+                }
+                if is_revoked(guest, live) {
+                    return revoked(stream);
+                }
+                audit_gram_file_fetch(guest, method, &item, authorized_agent.as_deref());
+                if let Some(reply) = mirrored_file(guest, &id, &item, Some(params.offset)) {
+                    return write_text_line_allow_disconnect(stream, &reply);
+                }
+            }
             let request = Request {
                 id: id.clone(),
                 method: Method::GramGetFileChunk(GramGetFileChunkParams {
@@ -1932,10 +2154,12 @@ fn serve_request(
                     ..params
                 }),
             };
-            let response = with_guest_folder_scope(scope, || {
-                dispatch_to_app_with_timeout(request, api_tx, None)
-            });
+            let response =
+                dispatch_scoped_to_app_with_timeout(request, scope.as_ref(), api_tx, None);
             note_scoped_gate_rejection(&response, guest, method, ends);
+            if api_response_outcome(&response) == "ok" {
+                audit_gram_file_fetch(guest, method, &item, authorized_agent.as_deref());
+            }
             write_text_line_allow_disconnect(stream, &guest_reply(&id, &response, project_file))
         }
         Method::NotificationsRegisterDevice(params) => {
@@ -2002,30 +2226,42 @@ fn audit_agent_action(
     }
 }
 
-/// Message `message_id` when it is in the guest's shared Gram, together with
-/// the authorized target agent name for folder grants. The first fetch of its
-/// file, at whatever offset, is audited as the guest opening it; further
-/// fetches of the same file within a minute are not.
-fn may_fetch(
+/// Locate `message_id` in `items` when visible to `guest` under `groups`,
+/// together with the authorized target agent name for folder grants (derived
+/// from recorded sender identity `sender_agent_name` for `AgentToOwner`, never
+/// display `from`, and from `to` for `OwnerToAgent`).
+fn find_authorized_gram(
     guest: &GuestPrincipal,
-    method: &str,
     message_id: &str,
+    items: &[GramItem],
     groups: Option<&AgentGroupsSnapshot>,
-    api_tx: &ApiRequestSender,
 ) -> Option<(GramItem, Option<String>)> {
-    let item = crate::guest::gram::items(guest)
-        .into_iter()
+    let item = items
+        .iter()
         .find(|item| item.id == message_id)
-        .filter(|item| crate::guest::gram::visible_with_groups(guest, item, groups))?;
+        .filter(|item| crate::guest::gram::visible_with_groups(guest, item, groups))?
+        .clone();
     let authorized_agent = guest
         .grant
         .is_folder()
         .then(|| match item.direction {
-            crate::persist::gram::GramDirection::AgentToOwner => Some(item.from.clone()),
+            crate::persist::gram::GramDirection::AgentToOwner => item.sender_agent_name.clone(),
             crate::persist::gram::GramDirection::OwnerToAgent => item.to.clone(),
         })
         .flatten();
-    let key = format!("{}\0{message_id}", guest.guest_id);
+    Some((item, authorized_agent))
+}
+
+/// Record a `GramFile` audit entry once a file fetch is authorized. Uses the
+/// persisted sender/recipient terminal identity on the Gram (never re-probing
+/// by display name, which can be empty after exit or wrong after name reuse).
+fn audit_gram_file_fetch(
+    guest: &GuestPrincipal,
+    method: &str,
+    item: &GramItem,
+    authorized_agent: Option<&str>,
+) {
+    let key = format!("{}\0{}", guest.guest_id, item.id);
     if let Some(file) = item
         .file
         .clone()
@@ -2037,32 +2273,28 @@ fn may_fetch(
             sha256: file.sha256,
         });
         if guest.grant.is_folder() {
-            let terminal_id = item
-                .sender
-                .as_ref()
-                .map(|sender| sender.terminal_id.clone())
-                .or_else(|| {
-                    authorized_agent.as_deref().and_then(|agent_name| {
-                        probe_target(api_tx, None, Some(agent_name))
-                            .ok()
-                            .and_then(|probe| probe.agent)
-                            .map(|agent| agent.terminal_id)
-                    })
-                })
-                .unwrap_or_default();
+            let terminal_id = match item.direction {
+                crate::persist::gram::GramDirection::AgentToOwner => item
+                    .sender
+                    .as_ref()
+                    .map(|sender| sender.terminal_id.clone()),
+                crate::persist::gram::GramDirection::OwnerToAgent => {
+                    item.recipient_terminal_id.clone()
+                }
+            }
+            .unwrap_or_default();
             guest.audit_for_agent(
                 GuestAuditEvent::GramFile,
                 Some(method),
                 None,
                 file_meta,
                 &terminal_id,
-                authorized_agent.as_deref(),
+                authorized_agent,
             );
         } else {
             guest.audit(GuestAuditEvent::GramFile, Some(method), None, file_meta);
         }
     }
-    Some((item, authorized_agent))
 }
 
 /// The reply for a file kept as a guest copy (see `crate::guest::mirror`):
@@ -2217,15 +2449,20 @@ fn prepare_relayed_gram_request(
                 .filter(|probe| probe.running)
                 .and_then(|probe| probe.agent.as_ref())
                 .map(live_occupant_from_agent);
+            let sent_at_ms = crate::guest::store::now_ms();
             if crate::guest::session_serves_guests(crate::session::active_name().as_deref())
                 && crate::guest::store::has_store_files(&crate::guest::store::guest_dir())
             {
-                sent_from = probe
-                    .and_then(|probe| probe.agent)
-                    .map(|agent| RelaySender {
+                sent_from = probe.and_then(|probe| {
+                    probe.agent.map(|agent| RelaySender {
                         terminal_id: agent.terminal_id,
+                        agent_name: agent.name,
+                        agent_kind: agent.agent,
                         session: agent.agent_session,
-                    });
+                        agent_incarnation: agent.agent_incarnation,
+                        sent_at_ms,
+                    })
+                });
             }
         }
         Method::GramList(params) => {
@@ -2288,35 +2525,72 @@ fn after_relayed_gram(
     let Some(pane) = params.caller_pane_id.as_deref() else {
         return;
     };
-    let Ok(Probe {
-        agent: Some(agent),
-        running,
-        ..
-    }) = probe_target(api_tx, None, Some(pane))
-    else {
-        return;
-    };
-    let Some(local) = agent.name else {
-        return;
-    };
-    // The session this machine saw the pane run before the coordinator
-    // accepted the Gram, and still runs now; otherwise none (see
-    // `GramSender::session`). The coordinator's clock decides nothing here.
-    let session = sent_from
-        .filter(|before| before.terminal_id == agent.terminal_id)
-        .and_then(|before| before.session)
-        .filter(|before| agent.agent_session.as_ref() == Some(before));
+    let post_probe = probe_target(api_tx, None, Some(pane)).ok();
+    let (terminal_id, local, agent_kind, session, agent_incarnation, running, sent_at_ms) =
+        match post_probe.and_then(|probe| {
+            let running = probe.running;
+            probe.agent.map(|agent| (agent, running))
+        }) {
+            Some((agent, running)) => {
+                let sent_at_ms = sent_from
+                    .as_ref()
+                    .map(|before| before.sent_at_ms)
+                    .unwrap_or_else(crate::guest::store::now_ms);
+                let local = agent
+                    .name
+                    .or_else(|| sent_from.as_ref().and_then(|b| b.agent_name.clone()));
+                let Some(local) = local else {
+                    return;
+                };
+                // The session this machine saw the pane run before the coordinator
+                // accepted the Gram, and still runs now; otherwise none (see
+                // `GramSender::session`). The coordinator's clock decides nothing here.
+                let session = sent_from
+                    .filter(|before| before.terminal_id == agent.terminal_id)
+                    .and_then(|before| before.session)
+                    .filter(|before| agent.agent_session.as_ref() == Some(before));
+                (
+                    agent.terminal_id,
+                    local,
+                    agent.agent,
+                    session,
+                    agent.agent_incarnation,
+                    running,
+                    sent_at_ms,
+                )
+            }
+            // Pane or agent exited during the relay round trip: retain the
+            // sender identity and name captured BEFORE forwarding so the
+            // accepted send still records witness/backfill evidence.
+            None => {
+                let Some(before) = sent_from else {
+                    return;
+                };
+                let Some(local) = before.agent_name else {
+                    return;
+                };
+                (
+                    before.terminal_id,
+                    local,
+                    before.agent_kind,
+                    before.session,
+                    before.agent_incarnation,
+                    false,
+                    before.sent_at_ms,
+                )
+            }
+        };
     crate::guest::note_sending_session(
-        &agent.terminal_id,
+        &terminal_id,
         Some(&local),
-        agent.agent.as_deref(),
+        agent_kind.as_deref(),
         session.as_ref(),
     );
     let sender = crate::persist::gram::GramSender {
-        terminal_id: agent.terminal_id,
-        agent: agent.agent,
+        terminal_id,
+        agent: agent_kind,
         session,
-        agent_incarnation: agent.agent_incarnation,
+        agent_incarnation,
     };
     let caller_occupant = running.then(|| sender.clone());
     let groups = load_agent_groups_snapshot(api_tx);
@@ -2328,6 +2602,8 @@ fn after_relayed_gram(
         caller_occupant,
         Some(sender),
         None,
+        None,
+        Some(sent_at_ms),
         groups.as_ref(),
     ) {
         let cfg = crate::config::Config::load().config.push;
@@ -2336,16 +2612,24 @@ fn after_relayed_gram(
     }
 }
 
-/// The terminal and harness session behind a relayed `gram.send`'s pane
-/// before it leaves this machine.
+/// The terminal, agent identity, harness session, and guest-host timestamp
+/// behind a relayed `gram.send`'s pane captured before it leaves this machine.
 pub(super) struct RelaySender {
     terminal_id: String,
+    agent_name: Option<String>,
+    agent_kind: Option<String>,
     session: Option<crate::api::schema::AgentSessionInfo>,
+    agent_incarnation: Option<String>,
+    sent_at_ms: u64,
 }
 
 /// Most pages of the agent's coordinator Gram one check reads.
 const RECONCILE_MAX_PAGES: usize = 20;
 const RECONCILE_PAGE: usize = 500;
+/// Shared wall-clock budget for one `reconcile_copies` pass across all folder
+/// members so a stalled coordinator never multiplies per-request timeouts by
+/// member count.
+const RECONCILE_TOTAL_BUDGET: Duration = Duration::from_secs(30);
 /// A guest's copies are checked against the coordinator at most this often.
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 static RECONCILED: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
@@ -2358,25 +2642,19 @@ const RECONCILE_MAX_IMPORTS: usize = 50;
 /// owner or the agent), and bring back the guest's Grams it has but this
 /// machine kept no copy of (sent or posted while the guest did not share the
 /// Gram, or dropped when sharing was turned off).
-///
-/// It reads the shared agent's own view of the coordinator's Gram, which
-/// holds the Grams it sent and those addressed to it, page by page. Anything
-/// short of the whole view (the agent not running, the relay down, the page
-/// bound hit) changes nothing.
-///
-/// Only Grams this machine witnessed relaying (see
-/// `crate::guest::mirror::witnessed`) are brought back. The coordinator's
-/// view cannot tell this machine's agent apart: its records carry a bare
-/// `from` name, which an agent on another machine or on the coordinator may
-/// share, and no sender binding. The witnessed record carries the binding
-/// taken from the sending pane when it was relayed, so what comes back meets
-/// the same rule as a live copy (`grant_sent`); the coordinator only
-/// confirms the Gram still exists unchanged and serves its file, which is
-/// checked against the witnessed size and SHA-256.
 fn reconcile_copies(
     guest: &GuestPrincipal,
     api_tx: &ApiRequestSender,
     groups: Option<&AgentGroupsSnapshot>,
+) {
+    reconcile_copies_with_budget(guest, api_tx, groups, RECONCILE_TOTAL_BUDGET);
+}
+
+fn reconcile_copies_with_budget(
+    guest: &GuestPrincipal,
+    api_tx: &ApiRequestSender,
+    groups: Option<&AgentGroupsSnapshot>,
+    total_budget: Duration,
 ) {
     let Ok(copies) = crate::guest::mirror::load_verified(&guest.dir) else {
         return;
@@ -2385,6 +2663,13 @@ fn reconcile_copies(
         tracing::warn!(err = %err, "witnessed guest grams unavailable");
         Vec::new()
     });
+    // Record the exact set of copy and witness IDs observed BEFORE the
+    // coordinator mailbox query starts so destructive reconciliation pruning
+    // never deletes a Gram mirrored concurrently while the query is in flight.
+    let observed_copy_ids: HashSet<String> =
+        copies.iter().map(|(item, _)| item.id.clone()).collect();
+    let observed_witness_ids: HashSet<String> =
+        witnessed.iter().map(|item| item.id.clone()).collect();
     // A copy whose file is gone or damaged counts as not copied: it is
     // fetched again, from its witnessed record or else its own.
     let copied: HashSet<&str> = copies
@@ -2434,38 +2719,61 @@ fn reconcile_copies(
         }
         reconciled.push((throttle_key, now));
     }
-    let pull_agents: Vec<(String, String, Option<crate::api::schema::OccupantIdentity>)> =
-        if guest.grant.is_folder() {
-            let Some((_, entries)) = folder_live_agents(guest, api_tx) else {
-                return;
-            };
-            let live: Vec<_> = entries
-                .into_iter()
-                .filter(|(_, running)| *running)
-                .filter_map(|(agent, _)| {
-                    let name = agent.name.clone()?;
-                    let occ = Some(live_occupant_from_agent(&agent));
-                    Some((name, agent.pane_id, occ))
-                })
-                .collect();
-            if live.is_empty() {
-                return;
-            }
-            live
-        } else {
-            let GrantState::Live(agent) = grant_state(guest, api_tx) else {
-                return;
-            };
-            let occ = Some(live_occupant_from_agent(&agent));
-            vec![(agent.name.unwrap_or_default(), agent.pane_id, occ)]
+    // `(agent_name, terminal_id, pane_id, caller_occupant)`
+    let pull_agents: Vec<(
+        String,
+        String,
+        String,
+        Option<crate::api::schema::OccupantIdentity>,
+    )> = if guest.grant.is_folder() {
+        let Some((_, entries)) = folder_live_agents(guest, api_tx) else {
+            return;
         };
+        let live: Vec<_> = entries
+            .into_iter()
+            .filter(|(_, running)| *running)
+            .filter_map(|(agent, _)| {
+                let name = agent.name.clone()?;
+                let occ = Some(live_occupant_from_agent(&agent));
+                Some((name, agent.terminal_id, agent.pane_id, occ))
+            })
+            .collect();
+        if live.is_empty() {
+            return;
+        }
+        live
+    } else {
+        let GrantState::Live(agent) = grant_state(guest, api_tx) else {
+            return;
+        };
+        let occ = Some(live_occupant_from_agent(&agent));
+        vec![(
+            agent.name.unwrap_or_default(),
+            agent.terminal_id,
+            agent.pane_id,
+            occ,
+        )]
+    };
+    let deadline = Instant::now() + total_budget;
     let mut present: HashMap<String, crate::api::schema::GramMessageInfo> = HashMap::new();
-    let mut authoritatively_queried: HashSet<String> = HashSet::new();
-    for (agent_name, pane_id, caller_occupant) in &pull_agents {
+    let mut authoritatively_queried_names: HashSet<String> = HashSet::new();
+    let mut authoritatively_queried_terminals: HashSet<String> = HashSet::new();
+    let mut budget_exhausted = false;
+    for (agent_name, terminal_id, pane_id, caller_occupant) in &pull_agents {
+        if budget_exhausted {
+            break;
+        }
         let mut before_id = None;
         let mut completed = false;
         let mut agent_messages: Vec<crate::api::schema::GramMessageInfo> = Vec::new();
         for _ in 0..RECONCILE_MAX_PAGES {
+            let Some(remaining) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|rem| !rem.is_zero())
+            else {
+                budget_exhausted = true;
+                break;
+            };
             let request = Request {
                 id: "guest:reconcile".into(),
                 method: Method::GramList(crate::api::schema::GramListParams {
@@ -2476,7 +2784,9 @@ fn reconcile_copies(
                     ..Default::default()
                 }),
             };
-            let Some(response) = crate::api::reverse::forward_relay(&request) else {
+            let Some(response) =
+                crate::api::reverse::forward_relay_with_timeout(&request, remaining)
+            else {
                 break;
             };
             let Ok(SuccessResponse {
@@ -2487,6 +2797,9 @@ fn reconcile_copies(
                 ..
             }) = serde_json::from_str::<SuccessResponse>(&response)
             else {
+                if Instant::now() >= deadline {
+                    budget_exhausted = true;
+                }
                 break;
             };
             before_id = messages.last().map(|message| message.id.clone());
@@ -2500,7 +2813,8 @@ fn reconcile_copies(
             }
         }
         if completed {
-            authoritatively_queried.insert(agent_name.clone());
+            authoritatively_queried_names.insert(agent_name.clone());
+            authoritatively_queried_terminals.insert(terminal_id.clone());
             present.extend(
                 agent_messages
                     .into_iter()
@@ -2508,49 +2822,89 @@ fn reconcile_copies(
             );
         }
     }
-    if authoritatively_queried.is_empty() {
+    if authoritatively_queried_names.is_empty() {
         return;
     }
     apply_reconcile(
         guest,
         groups,
         &pull_agents,
-        &authoritatively_queried,
+        &authoritatively_queried_names,
+        &authoritatively_queried_terminals,
+        &observed_copy_ids,
+        &observed_witness_ids,
         &present,
         &missing,
+        deadline,
     );
 }
 
 /// With each authoritatively queried agent's full coordinator view in
-/// `present`: drop ONLY copies and witnessed records whose sender/recipient was
-/// covered by a complete authoritative query in this pass and confirmed absent
-/// from the coordinator, and bring back the `missing` ones. Never prunes a
-/// paused/offline member's or unrelated guest's records.
+/// `present`: drop ONLY pre-query copies and witnessed records whose
+/// sender/recipient was covered by a complete authoritative query in this pass
+/// and confirmed absent from the coordinator, and bring back the `missing`
+/// ones. Never prunes a paused/offline member's, concurrently-mirrored, or
+/// unrelated guest's records.
+#[allow(clippy::too_many_arguments)]
 fn apply_reconcile(
     guest: &GuestPrincipal,
     groups: Option<&AgentGroupsSnapshot>,
-    pull_agents: &[(String, String, Option<crate::api::schema::OccupantIdentity>)],
-    authoritatively_queried: &HashSet<String>,
+    pull_agents: &[(
+        String,
+        String,
+        String,
+        Option<crate::api::schema::OccupantIdentity>,
+    )],
+    authoritatively_queried_names: &HashSet<String>,
+    authoritatively_queried_terminals: &HashSet<String>,
+    observed_copy_ids: &HashSet<String>,
+    observed_witness_ids: &HashSet<String>,
     present: &HashMap<String, crate::api::schema::GramMessageInfo>,
     missing: &[&GramItem],
+    deadline: Instant,
 ) {
     let visible = |item: &GramItem| crate::guest::gram::visible_with_groups(guest, item, groups);
-    let covered_by_query = |item: &GramItem| match item.direction {
-        crate::persist::gram::GramDirection::AgentToOwner => {
-            authoritatively_queried.contains(&item.from)
+    let covered_by_query = |item: &GramItem| {
+        if !guest.grant.is_folder() {
+            // Single-agent grant: its sole granted agent was authoritatively
+            // queried, covering both current and former-name history bound to
+            // this grant's sender/recipient.
+            return !authoritatively_queried_names.is_empty();
         }
-        crate::persist::gram::GramDirection::OwnerToAgent => item
-            .to
-            .as_deref()
-            .is_some_and(|to| authoritatively_queried.contains(to)),
+        match item.direction {
+            crate::persist::gram::GramDirection::AgentToOwner => {
+                item.sender_agent_name
+                    .as_deref()
+                    .is_some_and(|name| authoritatively_queried_names.contains(name))
+                    || item.sender.as_ref().is_some_and(|sender| {
+                        authoritatively_queried_terminals.contains(&sender.terminal_id)
+                    })
+            }
+            crate::persist::gram::GramDirection::OwnerToAgent => {
+                item.to
+                    .as_deref()
+                    .is_some_and(|to| authoritatively_queried_names.contains(to))
+                    || item
+                        .recipient_terminal_id
+                        .as_deref()
+                        .is_some_and(|tid| authoritatively_queried_terminals.contains(tid))
+            }
+        }
     };
     let may_prune = |item: &GramItem| visible(item) && covered_by_query(item);
-    let pruned = crate::guest::mirror::prune(&guest.dir, |item| {
-        !may_prune(item) || present.contains_key(&item.id)
+    let partition = if guest.grant.is_folder() {
+        crate::guest::mirror::MirrorPartition::Folder
+    } else {
+        crate::guest::mirror::MirrorPartition::Legacy
+    };
+    let pruned = crate::guest::mirror::prune_in(&guest.dir, partition, |item| {
+        !observed_copy_ids.contains(&item.id) || !may_prune(item) || present.contains_key(&item.id)
     })
     .and_then(|()| {
-        crate::guest::mirror::forget_witnessed(&guest.dir, |item| {
-            !may_prune(item) || present.contains_key(&item.id)
+        crate::guest::mirror::forget_witnessed_in(&guest.dir, partition, |item| {
+            !observed_witness_ids.contains(&item.id)
+                || !may_prune(item)
+                || present.contains_key(&item.id)
         })
     });
     if let Err(err) = pruned {
@@ -2596,31 +2950,42 @@ fn apply_reconcile(
             item.expired_file = item.file.take().or(item.expired_file);
         }
         let target_agent_name = match item.direction {
-            crate::persist::gram::GramDirection::AgentToOwner => Some(item.from.as_str()),
+            crate::persist::gram::GramDirection::AgentToOwner => item
+                .sender_agent_name
+                .as_deref()
+                .or(Some(item.from.as_str())),
             crate::persist::gram::GramDirection::OwnerToAgent => item.to.as_deref(),
         };
         let pull_source = if guest.grant.is_folder() {
             target_agent_name.and_then(|name| {
                 pull_agents
                     .iter()
-                    .find(|(agent_name, _, _)| agent_name == name)
+                    .find(|(agent_name, _, _, _)| agent_name == name)
             })
         } else {
             pull_agents.first()
         };
         let bytes = match &item.file {
             Some(file) => {
-                let Some((_, pane, caller_occupant)) = pull_source else {
+                let Some((_, _, pane, caller_occupant)) = pull_source else {
                     continue;
                 };
-                match pull_relayed_file(&item.id, file.size, pane, caller_occupant) {
+                match pull_relayed_file_until(
+                    &item.id,
+                    file.size,
+                    pane,
+                    caller_occupant,
+                    Some(deadline),
+                ) {
                     Some(bytes) => Some(bytes),
                     None => continue,
                 }
             }
             None => None,
         };
-        if let Err(err) = crate::guest::mirror::add(&guest.dir, item, bytes.as_deref()) {
+        if let Err(err) =
+            crate::guest::mirror::add_in(&guest.dir, partition, item, bytes.as_deref())
+        {
             tracing::warn!(err = %err, "guest gram copy failed");
         }
     }
@@ -2668,6 +3033,8 @@ fn mirror_relayed(
     caller_occupant: Option<crate::api::schema::OccupantIdentity>,
     sender: Option<crate::persist::gram::GramSender>,
     posted_by_guest_id: Option<&str>,
+    recipient_terminal_id: Option<&str>,
+    local_received_unix_ms: Option<u64>,
     groups: Option<&AgentGroupsSnapshot>,
 ) -> Option<GramItem> {
     let Ok(SuccessResponse {
@@ -2707,6 +3074,9 @@ fn mirror_relayed(
     let sender_default_session = (direction == crate::persist::gram::GramDirection::AgentToOwner
         && sender.is_some())
     .then_some(true);
+    let sender_agent_name = (direction == crate::persist::gram::GramDirection::AgentToOwner
+        && sender.is_some())
+    .then(|| local.to_string());
     let item = GramItem {
         expired_file: message
             .expired_file
@@ -2741,19 +3111,51 @@ fn mirror_relayed(
         reply_preview: None,
         notification: None,
         sender_default_session,
+        sender_agent_name,
         posted_by_guest_id: posted_by_guest_id.map(str::to_string),
+        recipient_terminal_id: recipient_terminal_id.map(str::to_string),
+        local_received_unix_ms,
     };
     let guests = crate::guest::store::load_store(dir).ok()?.guests;
-    // Witnessed for any guest the Gram is meant for, sharing or not, AND for
-    // active folder shares so adding a member later can backfill its
-    // post-acceptance relayed Grams (see `reconcile_copies`).
-    if !crate::guest::gram::should_witness_relayed(&guests, &item, groups) {
+    let single_guests: Vec<_> = guests
+        .iter()
+        .filter(|guest| !guest.grant.is_folder())
+        .cloned()
+        .collect();
+    let folder_guests: Vec<_> = guests
+        .iter()
+        .filter(|guest| guest.grant.is_folder())
+        .cloned()
+        .collect();
+
+    let witness_legacy = crate::guest::gram::any_guest_may_see(&single_guests, &item, None);
+    let witness_folder =
+        crate::guest::gram::should_witness_relayed_for_folders(&folder_guests, &item, groups);
+    if !witness_legacy && !witness_folder {
         return None;
     }
-    if let Err(err) = crate::guest::mirror::witness(dir, item.clone()) {
-        tracing::warn!(err = %err, "witnessed guest gram record failed");
+    if witness_legacy {
+        if let Err(err) = crate::guest::mirror::witness_in(
+            dir,
+            crate::guest::mirror::MirrorPartition::Legacy,
+            item.clone(),
+        ) {
+            tracing::warn!(err = %err, "witnessed legacy guest gram record failed");
+        }
     }
-    if !crate::guest::gram::any_guest_sees(&guests, &item, groups) {
+    if witness_folder {
+        if let Err(err) = crate::guest::mirror::witness_in(
+            dir,
+            crate::guest::mirror::MirrorPartition::Folder,
+            item.clone(),
+        ) {
+            tracing::warn!(err = %err, "witnessed folder guest gram record failed");
+        }
+    }
+
+    let copy_legacy = crate::guest::gram::any_guest_sees(&single_guests, &item, None);
+    let copy_folder = crate::guest::gram::any_guest_sees(&folder_guests, &item, groups);
+    if !copy_legacy && !copy_folder {
         return None;
     }
     let bytes = match &item.file {
@@ -2765,13 +3167,30 @@ fn mirror_relayed(
         )?),
         None => None,
     };
-    match crate::guest::mirror::add(dir, item.clone(), bytes.as_deref()) {
-        Ok(()) => Some(item),
-        Err(err) => {
-            tracing::warn!(err = %err, "guest gram copy failed");
-            None
+    let mut stored_any = false;
+    if copy_legacy {
+        match crate::guest::mirror::add_in(
+            dir,
+            crate::guest::mirror::MirrorPartition::Legacy,
+            item.clone(),
+            bytes.as_deref(),
+        ) {
+            Ok(()) => stored_any = true,
+            Err(err) => tracing::warn!(err = %err, "legacy guest gram copy failed"),
         }
     }
+    if copy_folder {
+        match crate::guest::mirror::add_in(
+            dir,
+            crate::guest::mirror::MirrorPartition::Folder,
+            item.clone(),
+            bytes.as_deref(),
+        ) {
+            Ok(()) => stored_any = true,
+            Err(err) => tracing::warn!(err = %err, "folder guest gram copy failed"),
+        }
+    }
+    stored_any.then_some(item)
 }
 
 /// A relayed Gram's file bytes, fetched chunk by chunk from the coordinator
@@ -2781,6 +3200,16 @@ fn pull_relayed_file(
     size: u64,
     pane: &str,
     caller_occupant: &Option<crate::api::schema::OccupantIdentity>,
+) -> Option<Vec<u8>> {
+    pull_relayed_file_until(message_id, size, pane, caller_occupant, None)
+}
+
+fn pull_relayed_file_until(
+    message_id: &str,
+    size: u64,
+    pane: &str,
+    caller_occupant: &Option<crate::api::schema::OccupantIdentity>,
+    deadline: Option<Instant>,
 ) -> Option<Vec<u8>> {
     use base64::Engine as _;
     let mut bytes = Vec::new();
@@ -2794,7 +3223,15 @@ fn pull_relayed_file(
                 caller_occupant: caller_occupant.clone(),
             }),
         };
-        let response = crate::api::reverse::forward_relay(&request)?;
+        let response = match deadline {
+            Some(deadline) => {
+                let remaining = deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|rem| !rem.is_zero())?;
+                crate::api::reverse::forward_relay_with_timeout(&request, remaining)?
+            }
+            None => crate::api::reverse::forward_relay(&request)?,
+        };
         let Ok(SuccessResponse {
             result: ResponseResult::GramFileChunk { data_base64, .. },
             ..
@@ -2857,8 +3294,9 @@ fn audit_post(
         ),
         None => (GuestAuditEvent::Prompt, None),
     };
+    let committed_name = message.to.as_deref().or(agent_name);
     if guest.grant.is_folder() {
-        guest.audit_for_agent(event, Some(method), text, file, terminal_id, agent_name);
+        guest.audit_for_agent(event, Some(method), text, file, terminal_id, committed_name);
     } else {
         guest.audit(event, Some(method), text, file);
     }
@@ -6297,7 +6735,10 @@ pub(super) mod tests {
             reply_preview: None,
             notification: None,
             sender_default_session: None,
+            sender_agent_name: None,
             posted_by_guest_id: None,
+            recipient_terminal_id: None,
+            local_received_unix_ms: None,
         })
         .unwrap();
         send_gram(&harness, "llm-opt", "the granted agent");
@@ -7294,8 +7735,12 @@ pub(super) mod tests {
         lists: usize,
         /// Added to this coordinator's clock for the Grams it stores.
         skew_ms: i64,
+        /// Optional one-shot hook run inside `GramRelayCall::Send` after storing.
+        on_send: Option<Box<dyn FnOnce() + Send>>,
         /// Optional one-shot hook run inside `GramRelayCall::List` before returning.
         on_list: Option<Box<dyn FnOnce() + Send>>,
+        /// Optional repeating hook run inside every `GramRelayCall::List` before returning.
+        on_every_list: Option<Box<dyn FnMut() + Send>>,
     }
 
     /// A coordinator behind the production gateway (`serve_one`) that answers
@@ -7434,6 +7879,10 @@ pub(super) mod tests {
                                 stored["file"] = file;
                             }
                             state.messages.push((stored.clone(), bytes));
+                            if let Some(hook) = state.on_send.take() {
+                                drop(state);
+                                hook();
+                            }
                             json!({"type": "gram_sent", "message": stored, "store_id": "coordinator"})
                         }
                         GramRelayCall::Post(post) => {
@@ -7450,6 +7899,10 @@ pub(super) mod tests {
                                 stored["file"] = file;
                             }
                             state.messages.push((stored.clone(), bytes));
+                            if let Some(hook) = state.on_send.take() {
+                                drop(state);
+                                hook();
+                            }
                             json!({"type": "gram_sent", "message": stored, "store_id": "coordinator"})
                         }
                         GramRelayCall::GetFileChunk(fetch) => {
@@ -7489,6 +7942,12 @@ pub(super) mod tests {
                                 drop(state);
                                 hook();
                                 state = handled.lock().unwrap();
+                            }
+                            if let Some(mut hook) = state.on_every_list.take() {
+                                drop(state);
+                                hook();
+                                state = handled.lock().unwrap();
+                                state.on_every_list = Some(hook);
                             }
                             let view: Vec<&Value> = state
                                 .messages
@@ -7546,9 +8005,19 @@ pub(super) mod tests {
             self.state.lock().unwrap().skew_ms = skew_ms;
         }
 
+        /// Run `hook` once during the next relayed `gram.send` call.
+        fn on_next_send(&self, hook: impl FnOnce() + Send + 'static) {
+            self.state.lock().unwrap().on_send = Some(Box::new(hook));
+        }
+
         /// Run `hook` once during the next relayed `gram.list` call.
         fn on_next_list(&self, hook: impl FnOnce() + Send + 'static) {
             self.state.lock().unwrap().on_list = Some(Box::new(hook));
+        }
+
+        /// Run `hook` on every relayed `gram.list` call.
+        fn on_every_list(&self, hook: impl FnMut() + Send + 'static) {
+            self.state.lock().unwrap().on_every_list = Some(Box::new(hook));
         }
 
         /// The roster now names the remote's `pane` as `name`.

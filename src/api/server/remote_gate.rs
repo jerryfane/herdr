@@ -11,8 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::{
-    dispatch_to_app_with_timeout, parse_request_line, read_initial_request_line,
-    write_json_line_allow_disconnect, ApiRequestSender, EventHub,
+    dispatch_scoped_to_app_with_timeout, dispatch_to_app_with_timeout, parse_request_line,
+    read_initial_request_line, write_json_line_allow_disconnect, ActiveGuestFolderScope,
+    ApiRequestSender, EventHub,
 };
 use crate::api::schema::{
     AgentGroupFolder, AgentInfo, GuestAgentGroupsGetParams, GuestAgentProbeParams, GuestAuditEvent,
@@ -192,24 +193,28 @@ pub(super) fn load_agent_groups_snapshot(
     );
     match serde_json::from_str::<SuccessResponse>(&response) {
         Ok(SuccessResponse {
-            result: ResponseResult::GuestAgentGroups { snapshot },
+            result: ResponseResult::GuestAgentGroups { snapshot, .. },
             ..
         }) => Some(snapshot),
         _ => None,
     }
 }
 
-/// Ensure `folder_id` exists in `agent_groups` and has a persisted incarnation,
-/// returning either the snapshot or the app's error `(code, message)`.
+/// Atomically resolve `folder_query` (verbatim `folder.id` when
+/// `resolve_folder_name` is false; exact `folder.id` or unique exact
+/// `folder.name` when true) and ensure it has a persisted incarnation in
+/// `agent_groups`. Returns `(resolved_folder_id, snapshot)` or `(code, message)`.
 pub(super) fn ensure_folder_groups_snapshot(
     api_tx: &ApiRequestSender,
-    folder_id: &str,
-) -> Result<crate::persist::agent_groups::AgentGroupsSnapshot, crate::guest::OwnerError> {
+    folder_query: &str,
+    resolve_folder_name: bool,
+) -> Result<(String, crate::persist::agent_groups::AgentGroupsSnapshot), crate::guest::OwnerError> {
     let response = dispatch_to_app_with_timeout(
         Request {
             id: "guest:groups:ensure".into(),
             method: Method::GuestAgentGroupsGet(GuestAgentGroupsGetParams {
-                ensure_folder_id: Some(folder_id.to_string()),
+                ensure_folder_id: Some(folder_query.to_string()),
+                resolve_folder_name,
             }),
         },
         api_tx,
@@ -217,13 +222,23 @@ pub(super) fn ensure_folder_groups_snapshot(
     );
     match serde_json::from_str::<SuccessResponse>(&response) {
         Ok(SuccessResponse {
-            result: ResponseResult::GuestAgentGroups { snapshot },
+            result:
+                ResponseResult::GuestAgentGroups {
+                    snapshot,
+                    resolved_folder_id,
+                },
             ..
-        }) => Ok(snapshot),
+        }) => Ok((
+            resolved_folder_id.unwrap_or_else(|| folder_query.to_string()),
+            snapshot,
+        )),
         _ => {
             if let Ok(err) = serde_json::from_str::<crate::api::schema::ErrorResponse>(&response) {
                 if err.error.code == "folder_not_found" {
                     return Err(("folder_not_found", err.error.message));
+                }
+                if err.error.code == "folder_ambiguous" {
+                    return Err(("folder_ambiguous", err.error.message));
                 }
                 return Err(("guest_store_failed", err.error.message));
             }
@@ -353,6 +368,7 @@ fn menu_commit(marker: MenuMarker) -> MenuCommit {
 /// before the write (the caller's audit). `input_source` is the gate's own
 /// decision for this principal: `Some(App)` for an owner browser, `None` for a
 /// guest. Returns the app's reply, or `None` when the batch is refused.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn send_menu_keys(
     api_tx: &ApiRequestSender,
     dir: &std::path::Path,
@@ -360,6 +376,7 @@ pub(super) fn send_menu_keys(
     keys: Vec<&'static str>,
     id: &str,
     input_source: Option<InputSource>,
+    scope: Option<&ActiveGuestFolderScope>,
     accepted: impl FnOnce(&[&'static str]),
 ) -> Option<String> {
     let commit = menu_commit((dir.to_path_buf(), agent.terminal_id.clone()));
@@ -370,7 +387,6 @@ pub(super) fn send_menu_keys(
     if stale || !awaits_menu_input(agent) {
         return None;
     }
-    *committed_at = None;
     accepted(&keys);
     let commits_choice = keys.last().is_some_and(|key| commits_menu(key));
     let request = Request {
@@ -381,9 +397,26 @@ pub(super) fn send_menu_keys(
             input_source,
         }),
     };
-    let response = dispatch_to_app_with_timeout(request, api_tx, None);
-    if commits_choice {
-        *committed_at = Some(agent.state_change_seq);
+    let response = dispatch_scoped_to_app_with_timeout(request, scope, api_tx, None);
+    // Only advance the commit marker when the operation could actually have
+    // written a key to the terminal. Pre-write rejections (such as folder scope
+    // loss `guest_forbidden`/`guest_paused`, missing pane, or invalid params)
+    // never wrote a key and must not consume the owner's menu choice.
+    let rejected_before_write =
+        serde_json::from_str::<crate::api::schema::ErrorResponse>(&response)
+            .ok()
+            .is_some_and(|err| {
+                matches!(
+                    err.error.code.as_str(),
+                    "guest_forbidden"
+                        | "guest_paused"
+                        | "pane_not_found"
+                        | "invalid_params"
+                        | "server_unavailable"
+                )
+            });
+    if !rejected_before_write {
+        *committed_at = commits_choice.then_some(agent.state_change_seq);
     }
     Some(response)
 }

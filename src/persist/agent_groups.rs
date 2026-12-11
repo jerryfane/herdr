@@ -208,6 +208,18 @@ impl IndexFile {
     }
 }
 
+/// Outcome of resolving and ensuring a folder's incarnation token atomically.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderEnsureOutcome {
+    Found {
+        folder_id: String,
+        snapshot: AgentGroupsSnapshot,
+    },
+    NotFound,
+    Ambiguous,
+}
+
 /// Why `agent.groups.set` refused a document.
 #[derive(Debug)]
 pub enum GroupsError {
@@ -229,6 +241,13 @@ impl AgentGroupsStore {
     /// session's.
     pub fn default_root() -> PathBuf {
         crate::session::data_dir().join("agent-groups")
+    }
+
+    /// Root of the guest-serving (default) session's `agent-groups` store,
+    /// independent of the current process's named session.
+    #[cfg(unix)]
+    pub fn default_session_root() -> PathBuf {
+        crate::session::data_dir_for(None).join("agent-groups")
     }
 
     /// A unique, not-yet-created root under the temp dir, for a daemon that
@@ -261,18 +280,19 @@ impl AgentGroupsStore {
         read_index_strict(&self.root).map(|index| index.snapshot())
     }
 
-    /// Ensure `folder_id` exists in the stored document and has a persisted
-    /// incarnation token (backfilling one without bumping `revision` for
-    /// legacy pre-incarnation indexes). Returns `Ok(None)` when `folder_id`
-    /// does not exist.
+    /// Atomically resolve `query` (exact `folder.id` first; when
+    /// `allow_display_name` is true, falling back to a unique exact
+    /// `folder.name`) and ensure the matched folder has a persisted incarnation
+    /// token, all under the `agent-groups` file lock.
     #[cfg(unix)]
-    pub fn ensure_folder_incarnation(
+    pub fn ensure_folder_incarnation_matching(
         &self,
-        folder_id: &str,
-    ) -> io::Result<Option<AgentGroupsSnapshot>> {
+        query: &str,
+        allow_display_name: bool,
+    ) -> io::Result<FolderEnsureOutcome> {
         let path = self.root.join(INDEX_FILE);
         if !path.exists() {
-            return Ok(None);
+            return Ok(FolderEnsureOutcome::NotFound);
         }
         create_private_dir(&self.root)?;
         let lock = OpenOptions::new()
@@ -283,20 +303,38 @@ impl AgentGroupsStore {
             .open(self.root.join(LOCK_FILE))?;
         lock.lock()?;
         let mut index = read_index_strict(&self.root)?;
-        if !index.folders.iter().any(|folder| folder.id == folder_id) {
-            return Ok(None);
-        }
+        let resolved_id =
+            if let Some(exact) = index.folders.iter().find(|folder| folder.id == query) {
+                exact.id.clone()
+            } else if allow_display_name {
+                let named: Vec<&str> = index
+                    .folders
+                    .iter()
+                    .filter(|folder| folder.name == query)
+                    .map(|folder| folder.id.as_str())
+                    .collect();
+                match named.as_slice() {
+                    [only] => (*only).to_string(),
+                    [_, _, ..] => return Ok(FolderEnsureOutcome::Ambiguous),
+                    [] => return Ok(FolderEnsureOutcome::NotFound),
+                }
+            } else {
+                return Ok(FolderEnsureOutcome::NotFound);
+            };
         let needs_mint = index
             .folder_incarnations
-            .get(folder_id)
+            .get(&resolved_id)
             .is_none_or(|inc| inc.is_empty());
         if needs_mint {
             index
                 .folder_incarnations
-                .insert(folder_id.to_string(), new_folder_incarnation());
+                .insert(resolved_id.clone(), new_folder_incarnation());
             super::devices::save_owner_only_json(&path, &index)?;
         }
-        Ok(Some(index.snapshot()))
+        Ok(FolderEnsureOutcome::Found {
+            folder_id: resolved_id,
+            snapshot: index.snapshot(),
+        })
     }
 
     /// Replace the document when `revision` is the stored one, and return it

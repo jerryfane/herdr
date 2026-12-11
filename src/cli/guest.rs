@@ -1,7 +1,6 @@
 use crate::api::schema::{
-    AgentGroupFolder, AgentGroupsGetParams, GuestAuditParams, GuestInviteCreateParams,
-    GuestListParams, GuestRemoveDeviceParams, GuestRevokeParams, GuestUpdateParams, Method,
-    Request,
+    GuestAuditParams, GuestInviteCreateParams, GuestListParams, GuestRemoveDeviceParams,
+    GuestRevokeParams, GuestUpdateParams, Method, Request,
 };
 
 const HELP: &str = "Usage:
@@ -116,14 +115,11 @@ pub(super) fn send(id: &str, method: Method) -> std::io::Result<i32> {
 }
 
 fn invite(args: &[String]) -> Result<i32, String> {
-    let params = invite_params(args, resolve_folder_id)?;
+    let params = invite_params(args)?;
     send("cli:guest:invite", Method::GuestInviteCreate(params)).map_err(|err| err.to_string())
 }
 
-fn invite_params(
-    args: &[String],
-    resolve_folder: impl FnOnce(&str, Option<&str>) -> Result<String, String>,
-) -> Result<GuestInviteCreateParams, String> {
+fn invite_params(args: &[String]) -> Result<GuestInviteCreateParams, String> {
     let parsed = parse(
         args,
         &[
@@ -138,12 +134,9 @@ fn invite_params(
     )?;
     let folder = parsed.option("folder");
     let machine = parsed.option("machine");
-    let (target, folder_id) = match (parsed.positional.as_slice(), folder) {
-        ([target], None) => (Some(target.clone()), None),
-        ([], Some(folder_ref)) => {
-            let folder_id = resolve_folder(&folder_ref, machine.as_deref())?;
-            (None, Some(folder_id))
-        }
+    let (target, folder_id, resolve_folder_name) = match (parsed.positional.as_slice(), folder) {
+        ([target], None) => (Some(target.clone()), None, false),
+        ([], Some(folder_ref)) => (None, Some(folder_ref), true),
         ([_, ..], Some(_)) => return Err("invite takes an agent or --folder, not both".into()),
         ([], None) => return Err("invite takes an agent or --folder".into()),
         ([_, _, ..], None) => return Err("invite takes exactly one agent".into()),
@@ -163,6 +156,7 @@ fn invite_params(
     Ok(GuestInviteCreateParams {
         target,
         folder_id,
+        resolve_folder_name,
         name,
         owner_name,
         machine_label,
@@ -171,47 +165,6 @@ fn invite_params(
         share_gram: parsed.flag("share-gram"),
         machine,
     })
-}
-
-fn resolve_folder_id(query: &str, machine: Option<&str>) -> Result<String, String> {
-    let response = super::send_request(&Request {
-        id: "cli:guest:invite:groups".into(),
-        method: Method::AgentGroupsGet(AgentGroupsGetParams {
-            machine: machine.map(str::to_string),
-        }),
-    })
-    .map_err(|err| err.to_string())?;
-    if let Some(err) = response.get("error") {
-        let message = err
-            .get("message")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("failed to query agent folders");
-        return Err(message.to_string());
-    }
-    let folders: Vec<AgentGroupFolder> = response
-        .get("result")
-        .and_then(|result| result.get("folders"))
-        .cloned()
-        .and_then(|value| serde_json::from_value(value).ok())
-        .unwrap_or_default();
-    resolve_folder_ref(query, &folders)
-}
-
-fn resolve_folder_ref(query: &str, folders: &[AgentGroupFolder]) -> Result<String, String> {
-    if let Some(exact) = folders.iter().find(|folder| folder.id == query) {
-        return Ok(exact.id.clone());
-    }
-    let named: Vec<&AgentGroupFolder> = folders
-        .iter()
-        .filter(|folder| folder.name == query)
-        .collect();
-    match named.as_slice() {
-        [only] => Ok(only.id.clone()),
-        [_, _, ..] => Err(format!(
-            "multiple folders named {query:?}; pass the folder id instead"
-        )),
-        [] => Ok(query.to_string()),
-    }
 }
 
 /// Turn Gram sharing on or off for an accepted guest.
@@ -282,6 +235,7 @@ fn list(args: &[String]) -> Result<i32, String> {
         "cli:guest:list",
         Method::GuestList(GuestListParams {
             machine: parsed.option("machine"),
+            include_folders: true,
         }),
     )
     .map_err(|err| err.to_string())
@@ -421,97 +375,47 @@ mod tests {
     }
 
     #[test]
-    fn invite_supports_single_agent_or_folder_and_resolves_folder_names() {
-        let folders = vec![
-            AgentGroupFolder {
-                id: "f-rev".into(),
-                name: "Reviews".into(),
-                order: 0,
-                members: vec!["llm-opt".into()],
-            },
-            AgentGroupFolder {
-                id: "f-dup-1".into(),
-                name: "Dup".into(),
-                order: 1,
-                members: vec![],
-            },
-            AgentGroupFolder {
-                id: "f-dup-2".into(),
-                name: "Dup".into(),
-                order: 2,
-                members: vec![],
-            },
-        ];
-
-        // Single-agent invite remains unchanged.
-        let single = invite_params(&args(&["llm-opt", "--name", "alice"]), |_, _| {
-            panic!("should not resolve folder for single agent")
-        })
-        .unwrap();
+    fn invite_supports_single_agent_or_folder_and_defers_atomic_resolution_to_destination() {
+        // Single-agent invite remains unchanged (never sets resolve_folder_name).
+        let single = invite_params(&args(&["llm-opt", "--name", "alice"])).unwrap();
         assert_eq!(single.target.as_deref(), Some("llm-opt"));
         assert_eq!(single.folder_id, None);
+        assert!(!single.resolve_folder_name);
         assert_eq!(single.name, "alice");
 
-        // Folder invite by display name resolves to folder id.
-        let by_name = invite_params(
-            &args(&["--folder", "Reviews", "--name", "bob", "--share-gram"]),
-            |q, m| {
-                assert_eq!(m, None);
-                resolve_folder_ref(q, &folders)
-            },
-        )
+        // Folder invite passes the selector verbatim with `resolve_folder_name: true`
+        // so the destination host resolves id-or-name and binds its incarnation
+        // atomically in one RPC (eliminating two-RPC lookup->create races).
+        let by_name = invite_params(&args(&[
+            "--folder",
+            "Reviews",
+            "--name",
+            "bob",
+            "--share-gram",
+        ]))
         .unwrap();
         assert_eq!(by_name.target, None);
-        assert_eq!(by_name.folder_id.as_deref(), Some("f-rev"));
+        assert_eq!(by_name.folder_id.as_deref(), Some("Reviews"));
+        assert!(by_name.resolve_folder_name);
         assert!(by_name.share_gram);
 
-        // Folder invite by exact id resolves directly.
-        let by_id = invite_params(&args(&["--folder", "f-rev", "--name", "bob"]), |q, m| {
-            assert_eq!(m, None);
-            resolve_folder_ref(q, &folders)
-        })
+        // Remote --machine routes the atomic invite creation directly to that machine.
+        let remote = invite_params(&args(&[
+            "--folder",
+            "Remote Reviews",
+            "--name",
+            "bob",
+            "--machine",
+            "studio",
+        ]))
         .unwrap();
-        assert_eq!(by_id.folder_id.as_deref(), Some("f-rev"));
-
-        // Ambiguous folder display name is rejected with a clear error.
-        let dup = invite_params(&args(&["--folder", "Dup", "--name", "bob"]), |q, _| {
-            resolve_folder_ref(q, &folders)
-        })
-        .unwrap_err();
-        assert!(dup.contains("multiple folders named"), "{dup}");
-
-        // Remote --machine routes folder lookup to that target machine and resolves display names!
-        let remote_folders = vec![AgentGroupFolder {
-            id: "remote-f1".into(),
-            name: "Remote Reviews".into(),
-            order: 0,
-            members: vec!["agent-remote".into()],
-        }];
-        let remote = invite_params(
-            &args(&[
-                "--folder",
-                "Remote Reviews",
-                "--name",
-                "bob",
-                "--machine",
-                "studio",
-            ]),
-            |q, m| {
-                assert_eq!(m, Some("studio"));
-                resolve_folder_ref(q, &remote_folders)
-            },
-        )
-        .unwrap();
-        assert_eq!(remote.folder_id.as_deref(), Some("remote-f1"));
+        assert_eq!(remote.folder_id.as_deref(), Some("Remote Reviews"));
+        assert!(remote.resolve_folder_name);
         assert_eq!(remote.machine.as_deref(), Some("studio"));
 
         // Both positional agent and --folder, or neither, are rejected.
-        assert!(invite_params(
-            &args(&["llm-opt", "--folder", "f-rev", "--name", "bob"]),
-            |q, _| Ok(q.to_string()),
-        )
-        .is_err());
-        assert!(invite_params(&args(&["--name", "bob"]), |q, _| Ok(q.to_string())).is_err());
+        assert!(invite_params(&args(&["llm-opt", "--folder", "f-rev", "--name", "bob"])).is_err());
+        assert!(invite_params(&args(&["--name", "bob"])).is_err());
     }
 
     /// [14] P3: `cli::spec` help/completions align with the parser (`--folder`
@@ -547,5 +451,28 @@ mod tests {
         );
         assert!(invite_matches.get_one::<String>("agent").is_none());
         assert!(invite_matches.get_flag("share-gram"));
+
+        // [14] P3: Spec rejects dual selector, neither selector, and missing --name.
+        for invalid in [
+            &[
+                "herdr", "guest", "invite", "llm-opt", "--folder", "Reviews", "--name", "alice",
+            ][..],
+            &["herdr", "guest", "invite", "--name", "alice"][..],
+            &["herdr", "guest", "invite", "llm-opt"][..],
+            &["herdr", "guest", "invite", "--folder", "Reviews"][..],
+        ] {
+            assert!(
+                crate::cli::spec::command()
+                    .try_get_matches_from(invalid)
+                    .is_err(),
+                "spec must reject invalid args: {invalid:?}"
+            );
+        }
+        assert!(
+            crate::cli::spec::command()
+                .try_get_matches_from(["herdr", "guest", "invite", "llm-opt", "--name", "alice"])
+                .is_ok(),
+            "spec must accept positional AGENT with --name"
+        );
     }
 }

@@ -32,11 +32,13 @@ pub(crate) enum GuestScope {
         name: Option<String>,
         kind: String,
     },
-    /// A new Gram to the owner, with its `from` label, recorded sender,
-    /// creation timestamp, and whether it originated in the default session.
+    /// A new Gram to the owner, with its display `from` label, server-recorded
+    /// sender identity (`sender` + `sender_agent_name`), guest-host cutoff
+    /// timestamp, and whether it originated in the default session.
     Gram {
         from: String,
         sender: Option<crate::persist::gram::GramSender>,
+        sender_agent_name: Option<String>,
         gram_id: String,
         created_unix_ms: u64,
         sender_default_session: bool,
@@ -132,8 +134,8 @@ fn reaches(scope: &GuestScope, guest: &GuestRecord, groups: Option<&AgentGroupsS
                 .as_deref()
                 .is_some_and(|name| folder.members.iter().any(|member| member == name)),
             GuestScope::Gram {
-                from,
                 sender,
+                sender_agent_name,
                 created_unix_ms,
                 sender_default_session,
                 ..
@@ -142,7 +144,9 @@ fn reaches(scope: &GuestScope, guest: &GuestRecord, groups: Option<&AgentGroupsS
                     && *sender_default_session
                     && *created_unix_ms >= guest.created_ms
                     && sender.as_ref().is_some_and(|sender| sender.agent.is_some())
-                    && folder.members.iter().any(|member| member == from)
+                    && sender_agent_name
+                        .as_deref()
+                        .is_some_and(|name| folder.members.iter().any(|member| member == name))
             }
         };
     }
@@ -155,12 +159,17 @@ fn reaches(scope: &GuestScope, guest: &GuestRecord, groups: Option<&AgentGroupsS
         GuestScope::Gram {
             from,
             sender,
+            sender_agent_name,
             created_unix_ms,
             ..
         } => {
             guest.share_gram
                 && *created_unix_ms >= guest.created_ms
-                && super::grant_sent(&guest.grant, from, sender.as_ref())
+                && super::grant_sent(
+                    &guest.grant,
+                    sender_agent_name.as_deref().unwrap_or(from),
+                    sender.as_ref(),
+                )
         }
     }
 }
@@ -461,6 +470,7 @@ mod tests {
                         session: None,
                         agent_incarnation: None,
                     }),
+                    sender_agent_name: Some("agent-in".into()),
                     gram_id: "gram-in".into(),
                     created_unix_ms: 2000,
                     sender_default_session: true,
@@ -483,6 +493,7 @@ mod tests {
                         session: None,
                         agent_incarnation: None,
                     }),
+                    sender_agent_name: Some("agent-out".into()),
                     gram_id: "gram-out".into(),
                     created_unix_ms: 2000,
                     sender_default_session: true,
@@ -571,6 +582,7 @@ mod tests {
                         session: None,
                         agent_incarnation: None,
                     }),
+                    sender_agent_name: Some("agent-in".into()),
                     gram_id: gram_id.into(),
                     created_unix_ms,
                     sender_default_session,
@@ -673,5 +685,80 @@ mod tests {
             None,
         );
         assert!(after_recreate.payloads.is_empty());
+
+        // [17] An unshared same-session agent spoofing `--from agent-in` MUST
+        // NOT trigger a push to the folder guest, while the real shared member
+        // sending with a custom display `--from` label DOES push.
+        let spoofed = PushNotification {
+            title: "agent-in".into(),
+            body: "spoofed secret".into(),
+            pane_id: String::new(),
+            workspace_id: String::new(),
+            kind: PushKind::Gram,
+            guest_scope: Some(GuestScope::Gram {
+                from: "agent-in".into(),
+                sender: Some(OccupantIdentity {
+                    terminal_id: "term-unshared".into(),
+                    agent: Some("omp".into()),
+                    session: None,
+                    agent_incarnation: None,
+                }),
+                sender_agent_name: Some("unshared-agent".into()),
+                gram_id: "gram-spoof".into(),
+                created_unix_ms: 2000,
+                sender_default_session: true,
+            }),
+            ask_source: None,
+            ask: None,
+            turn_origin: None,
+        };
+        let spoofed_plan = plan_for_session(
+            &cfg,
+            &[spoofed],
+            &guests,
+            &devices,
+            "host-1",
+            Some(&groups),
+            None,
+        );
+        assert!(
+            spoofed_plan.payloads.is_empty(),
+            "spoofed from label must not push to folder guest: {:?}",
+            spoofed_plan.payloads
+        );
+
+        let custom_label = PushNotification {
+            title: "alias".into(),
+            body: "real member with custom label".into(),
+            pane_id: String::new(),
+            workspace_id: String::new(),
+            kind: PushKind::Gram,
+            guest_scope: Some(GuestScope::Gram {
+                from: "custom-display-label".into(),
+                sender: Some(OccupantIdentity {
+                    terminal_id: "term-in".into(),
+                    agent: Some("omp".into()),
+                    session: None,
+                    agent_incarnation: None,
+                }),
+                sender_agent_name: Some("agent-in".into()),
+                gram_id: "gram-custom".into(),
+                created_unix_ms: 2000,
+                sender_default_session: true,
+            }),
+            ask_source: None,
+            ask: None,
+            turn_origin: None,
+        };
+        let custom_plan = plan_for_session(
+            &cfg,
+            &[custom_label],
+            &guests,
+            &devices,
+            "host-1",
+            Some(&groups),
+            None,
+        );
+        assert_eq!(custom_plan.payloads.len(), 1);
     }
 }

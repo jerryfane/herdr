@@ -4856,6 +4856,97 @@ fn terminal_control_rejects_attach_during_alt_screen_read() {
     });
 }
 
+/// [31] P2: `GuestFolderScoped` reads MUST be classified by the alternate-screen
+/// conflict detector (returning `Frozen` for text and `Defer` for formatted
+/// reads) and preserve their `GuestFolderScoped` authorization while deferred.
+#[cfg(unix)]
+#[test]
+fn scoped_pane_read_classifies_alt_screen_conflict_and_preserves_scope_when_deferred() {
+    with_terminal_session_test_server(|server, terminal_id, terminal_id_string, _| {
+        let pane_id = "w1:p1".to_string();
+        let (respond_to, _response_rx) = std::sync::mpsc::channel();
+        server.pending_alt_screen_reads.push(
+            crate::server::alt_screen_read::PendingAltScreenRead::start(
+                terminal_id,
+                "owner-read".into(),
+                respond_to,
+                "fallback".into(),
+                api::schema::PaneReadResult {
+                    pane_id: pane_id.clone(),
+                    workspace_id: "w1".into(),
+                    tab_id: "w1:t1".into(),
+                    source: api::schema::ReadSource::Recent,
+                    format: api::schema::ReadFormat::Text,
+                    text: String::new(),
+                    revision: 0,
+                    truncated: false,
+                },
+                120,
+                false,
+                crate::terminal::ScreenSnapshot {
+                    cols: 80,
+                    rows: Vec::new(),
+                },
+                0,
+                Instant::now(),
+            ),
+        );
+
+        let scoped_read = |format: api::schema::ReadFormat| api::schema::Request {
+            id: "guest-scoped-read".into(),
+            method: api::schema::Method::GuestFolderScoped(api::schema::GuestFolderScopedParams {
+                folder_id: "f1".into(),
+                folder_incarnation: "inc-1".into(),
+                target: api::schema::GuestFolderTarget::Terminal {
+                    terminal_id: terminal_id_string.clone(),
+                    require_running: true,
+                },
+                method: Box::new(api::schema::Method::PaneRead(api::schema::PaneReadParams {
+                    pane_id: pane_id.clone(),
+                    source: api::schema::ReadSource::Recent,
+                    lines: Some(50),
+                    format,
+                    strip_ansi: false,
+                    intent: api::schema::ReadIntent::Passive,
+                })),
+            }),
+        };
+
+        // 1. Text format -> classified as `Frozen` (never bypasses into transient screen).
+        assert!(matches!(
+            server.alt_screen_read_conflict(&scoped_read(api::schema::ReadFormat::Text)),
+            AltScreenReadConflict::Frozen(_)
+        ));
+
+        // 2. Formatted (`Ansi`) read -> classified as `Defer`, queued with its
+        //    `GuestFolderScoped` wrapper intact so draining after pending read
+        //    finishes STILL enforces folder scope and rejects with `guest_forbidden`!
+        let (defer_tx, defer_rx) = std::sync::mpsc::channel();
+        server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
+            request: scoped_read(api::schema::ReadFormat::Ansi),
+            respond_to: defer_tx,
+            response_write_complete: None,
+        });
+        assert_eq!(server.deferred_alt_screen_reads.len(), 1);
+        assert!(
+            defer_rx.try_recv().is_err(),
+            "formatted scoped read must be deferred while alt-screen capture is pending"
+        );
+        assert!(matches!(
+            server.deferred_alt_screen_reads[0].request.method,
+            api::schema::Method::GuestFolderScoped(_)
+        ));
+
+        // Finish the pending alt-screen read and drain deferred reads; folder `f1`
+        // does not exist, so the deferred read MUST fail closed with `guest_forbidden`.
+        server.pending_alt_screen_reads.clear();
+        server.process_deferred_alt_screen_reads();
+        let reply = defer_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(value["error"]["code"], "guest_forbidden", "{value}");
+    });
+}
+
 #[test]
 fn terminal_control_rejects_second_controller_without_takeover() {
     with_terminal_session_test_server(|server, _terminal_id, terminal_id_string, _| {

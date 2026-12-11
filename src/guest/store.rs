@@ -22,6 +22,9 @@ const DIR_MODE: u32 = 0o700;
 const FILE_MODE: u32 = 0o600;
 const GUESTS_FILE: &str = "guests.json";
 const FOLDER_GUESTS_FILE: &str = "folder_guests.json";
+/// Recoverable write-ahead commit journal used ONLY for mixed-scope writes
+/// that must update both `guests.json` and `folder_guests.json` atomically.
+const STORE_TX_FILE: &str = "store-tx.json";
 pub(crate) const DEFAULT_INVITE_TTL_SECS: u64 = 24 * 60 * 60;
 pub(crate) const MIN_INVITE_TTL_SECS: u64 = 60;
 pub(crate) const MAX_INVITE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
@@ -404,7 +407,7 @@ pub(crate) struct ShortInvite {
 /// Dynamic folder invites and grants persisted in `folder_guests.json` beside
 /// `guests.json` so `guests.json` stays 100% rollback-compatible with older
 /// binaries whose `GuestGrantInfo::agent_session` is non-optional.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct FolderGuestStore {
     #[serde(default)]
     guests: Vec<GuestRecord>,
@@ -412,7 +415,15 @@ struct FolderGuestStore {
     invites: Vec<InviteRecord>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Write-ahead commit journal for mixed-scope store mutations touching both
+/// `guests.json` and `folder_guests.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingStoreTx {
+    legacy: GuestStore,
+    folder: FolderGuestStore,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct GuestStore {
     #[serde(default)]
     pub guests: Vec<GuestRecord>,
@@ -537,6 +548,7 @@ impl StoreFileStamp {
 struct CombinedStoreStamp {
     guests: Option<StoreFileStamp>,
     folder_guests: Option<StoreFileStamp>,
+    store_tx: Option<StoreFileStamp>,
 }
 
 struct CachedGuestStore {
@@ -665,7 +677,76 @@ fn read_folder_store_and_verified_stamp(
     }
 }
 
+#[cfg(test)]
+pub(crate) static FAIL_STORE_WRITE_PATH: LazyLock<Mutex<Option<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+fn write_store_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    #[cfg(test)]
+    {
+        let mut fail = FAIL_STORE_WRITE_PATH
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if fail.as_ref().is_some_and(|target| target == path) {
+            fail.take();
+            return Err(io::Error::other("injected store write failure"));
+        }
+    }
+    write_private(path, bytes)
+}
+
+fn partition_store(store: &GuestStore) -> (GuestStore, FolderGuestStore) {
+    let (folder_guests, single_guests): (Vec<_>, Vec<_>) = store
+        .guests
+        .iter()
+        .cloned()
+        .partition(|guest| guest.grant.is_folder());
+    let (folder_invites, single_invites): (Vec<_>, Vec<_>) = store
+        .invites
+        .iter()
+        .cloned()
+        .partition(|invite| invite.grant.is_folder());
+    (
+        GuestStore {
+            guests: single_guests,
+            invites: single_invites,
+            owners: store.owners.clone(),
+        },
+        FolderGuestStore {
+            guests: folder_guests,
+            invites: folder_invites,
+        },
+    )
+}
+
+/// Complete any interrupted mixed-scope transaction recorded in `store-tx.json`
+/// under the store lock before reading or modifying either store file.
+fn recover_pending_tx_unlocked(dir: &Path) -> io::Result<()> {
+    let tx_path = dir.join(STORE_TX_FILE);
+    let Some(bytes) = read_private(&tx_path)? else {
+        return Ok(());
+    };
+    let tx: PendingStoreTx = serde_json::from_slice(&bytes)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    let guests_path = dir.join(GUESTS_FILE);
+    let folder_path = dir.join(FOLDER_GUESTS_FILE);
+    if !tx.legacy.guests.is_empty()
+        || !tx.legacy.invites.is_empty()
+        || !tx.legacy.owners.is_empty()
+        || guests_path.exists()
+    {
+        write_store_file(&guests_path, &serde_json::to_vec_pretty(&tx.legacy)?)?;
+    }
+    if !tx.folder.guests.is_empty() || !tx.folder.invites.is_empty() || folder_path.exists() {
+        write_store_file(&folder_path, &serde_json::to_vec_pretty(&tx.folder)?)?;
+    }
+    let _ = fs::remove_file(&tx_path);
+    invalidate_store_cache(dir);
+    Ok(())
+}
+
 fn load_store_unlocked(dir: &Path) -> io::Result<GuestStore> {
+    recover_pending_tx_unlocked(dir)?;
     let mut store = match read_private(&dir.join(GUESTS_FILE))? {
         Some(bytes) => serde_json::from_slice(&bytes)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?,
@@ -680,40 +761,81 @@ fn load_store_unlocked(dir: &Path) -> io::Result<GuestStore> {
     Ok(store)
 }
 
-fn write_store_unlocked(dir: &Path, store: &GuestStore) -> io::Result<()> {
-    let (folder_guests, single_guests): (Vec<_>, Vec<_>) = store
-        .guests
-        .iter()
-        .cloned()
-        .partition(|guest| guest.grant.is_folder());
-    let (folder_invites, single_invites): (Vec<_>, Vec<_>) = store
-        .invites
-        .iter()
-        .cloned()
-        .partition(|invite| invite.grant.is_folder());
-    let legacy = GuestStore {
-        guests: single_guests,
-        invites: single_invites,
-        owners: store.owners.clone(),
-    };
-    let folder = FolderGuestStore {
-        guests: folder_guests,
-        invites: folder_invites,
-    };
-    let folder_path = dir.join(FOLDER_GUESTS_FILE);
-    if !folder.guests.is_empty() || !folder.invites.is_empty() || folder_path.exists() {
-        write_private(&folder_path, &serde_json::to_vec_pretty(&folder)?)?;
-    }
+/// Write only the store file(s) whose content actually changed. Single-scope
+/// mutations write a single file via atomic rename without ever touching the
+/// unaffected store file; mixed-scope mutations journal both target states into
+/// `store-tx.json` first and roll back cleanly on second-file failure (or roll
+/// forward on crash recovery).
+fn write_store_diff_unlocked(
+    dir: &Path,
+    legacy_before: &GuestStore,
+    folder_before: &FolderGuestStore,
+    legacy_after: &GuestStore,
+    folder_after: &FolderGuestStore,
+) -> io::Result<()> {
     let guests_path = dir.join(GUESTS_FILE);
-    if !legacy.guests.is_empty()
-        || !legacy.invites.is_empty()
-        || !legacy.owners.is_empty()
-        || guests_path.exists()
-    {
-        write_private(&guests_path, &serde_json::to_vec_pretty(&legacy)?)?;
+    let folder_path = dir.join(FOLDER_GUESTS_FILE);
+    let legacy_changed = legacy_after != legacy_before
+        || (!legacy_after.guests.is_empty()
+            || !legacy_after.invites.is_empty()
+            || !legacy_after.owners.is_empty())
+            && !guests_path.exists();
+    let folder_changed = folder_after != folder_before
+        || (!folder_after.guests.is_empty() || !folder_after.invites.is_empty())
+            && !folder_path.exists();
+
+    match (legacy_changed, folder_changed) {
+        (false, false) => Ok(()),
+        (true, false) => {
+            write_store_file(&guests_path, &serde_json::to_vec_pretty(legacy_after)?)?;
+            invalidate_store_cache(dir);
+            Ok(())
+        }
+        (false, true) => {
+            write_store_file(&folder_path, &serde_json::to_vec_pretty(folder_after)?)?;
+            invalidate_store_cache(dir);
+            Ok(())
+        }
+        (true, true) => {
+            let legacy_bytes = serde_json::to_vec_pretty(legacy_after)?;
+            let folder_bytes = serde_json::to_vec_pretty(folder_after)?;
+            let guests_existed_before = guests_path.exists();
+            let legacy_before_bytes = if guests_existed_before {
+                Some(serde_json::to_vec_pretty(legacy_before)?)
+            } else {
+                None
+            };
+            let tx_path = dir.join(STORE_TX_FILE);
+            let tx_bytes = serde_json::to_vec_pretty(&PendingStoreTx {
+                legacy: legacy_after.clone(),
+                folder: folder_after.clone(),
+            })?;
+            write_store_file(&tx_path, &tx_bytes)?;
+            if let Err(err) = write_store_file(&guests_path, &legacy_bytes) {
+                let _ = fs::remove_file(&tx_path);
+                invalidate_store_cache(dir);
+                return Err(err);
+            }
+            if let Err(err) = write_store_file(&folder_path, &folder_bytes) {
+                // Attempt clean rollback of `guests.json` so neither file
+                // reflects a partial commit. If rollback itself fails, leave
+                // `store-tx.json` in place so the next reader rolls forward to
+                // the consistent committed pair.
+                let rolled_back = match legacy_before_bytes {
+                    Some(bytes) => write_private(&guests_path, &bytes).is_ok(),
+                    None => fs::remove_file(&guests_path).is_ok(),
+                };
+                if rolled_back {
+                    let _ = fs::remove_file(&tx_path);
+                }
+                invalidate_store_cache(dir);
+                return Err(err);
+            }
+            let _ = fs::remove_file(&tx_path);
+            invalidate_store_cache(dir);
+            Ok(())
+        }
     }
-    invalidate_store_cache(dir);
-    Ok(())
 }
 
 pub(crate) fn load_store(dir: &Path) -> io::Result<GuestStore> {
@@ -741,13 +863,16 @@ fn load_store_cached_with_hooks(
     ensure_dir(dir)?;
     let path = dir.join(GUESTS_FILE);
     let folder_path = dir.join(FOLDER_GUESTS_FILE);
+    let tx_path = dir.join(STORE_TX_FILE);
     let current_stamp = CombinedStoreStamp {
         guests: store_file_stamp(&path)?,
         folder_guests: store_file_stamp(&folder_path)?,
+        store_tx: store_file_stamp(&tx_path)?,
     };
-    if current_stamp
-        .guests
-        .is_none_or(|stamp| stamp.mode == FILE_MODE)
+    if current_stamp.store_tx.is_none()
+        && current_stamp
+            .guests
+            .is_none_or(|stamp| stamp.mode == FILE_MODE)
         && current_stamp
             .folder_guests
             .is_none_or(|stamp| stamp.mode == FILE_MODE)
@@ -762,17 +887,25 @@ fn load_store_cached_with_hooks(
     }
 
     let (store, cacheable_stamp) = with_lock(dir, || {
+        recover_pending_tx_unlocked(dir)?;
         let (mut store, guests_stamp) =
             read_store_and_verified_stamp(dir, &path, before_open, after_fd_read)?;
         let (folder_store, folder_stamp) = read_folder_store_and_verified_stamp(&folder_path)?;
         store.guests.extend(folder_store.guests);
         store.invites.extend(folder_store.invites);
-        let combined = guests_stamp
-            .zip(folder_stamp)
-            .map(|(guests, folder_guests)| CombinedStoreStamp {
-                guests,
-                folder_guests,
-            });
+        let tx_stamp = store_file_stamp(&tx_path)?;
+        let combined = tx_stamp
+            .is_none()
+            .then(|| {
+                guests_stamp
+                    .zip(folder_stamp)
+                    .map(|(guests, folder_guests)| CombinedStoreStamp {
+                        guests,
+                        folder_guests,
+                        store_tx: None,
+                    })
+            })
+            .flatten();
         Ok((store, combined))
     })?;
 
@@ -810,6 +943,7 @@ pub(crate) fn update_store<T>(
 ) -> io::Result<T> {
     with_lock(dir, || {
         let mut store = load_store_unlocked(dir)?;
+        let (legacy_before, folder_before) = partition_store(&store);
         let (value, changed) = mutate(&mut store);
         if changed {
             let now = now_ms();
@@ -821,7 +955,14 @@ pub(crate) fn update_store<T>(
                         > now
             });
             super::owner::prune(&mut store.owners, now);
-            write_store_unlocked(dir, &store)?;
+            let (legacy_after, folder_after) = partition_store(&store);
+            write_store_diff_unlocked(
+                dir,
+                &legacy_before,
+                &folder_before,
+                &legacy_after,
+                &folder_after,
+            )?;
         }
         Ok(value)
     })
@@ -1383,12 +1524,24 @@ struct Arriving<'a> {
 /// any of the account's devices: one the share has not seen is added to it
 /// (`added`), and a device the owner removed stays out. Plain shares work
 /// exactly as before and ignore `account`.
+#[cfg(test)]
 pub(crate) fn admit_in(
     dir: &Path,
     device_pub: &[u8; 32],
     hello: &serde_json::Value,
     account: &AccountHello,
     now: u64,
+) -> io::Result<AdmitOutcome> {
+    admit_in_with_folder_check(dir, device_pub, hello, account, now, |_, _| true)
+}
+
+pub(crate) fn admit_in_with_folder_check(
+    dir: &Path,
+    device_pub: &[u8; 32],
+    hello: &serde_json::Value,
+    account: &AccountHello,
+    now: u64,
+    folder_is_live: impl Fn(&str, Option<&str>) -> bool,
 ) -> io::Result<AdmitOutcome> {
     if hello.get("v").and_then(serde_json::Value::as_u64) != Some(1) {
         return Ok(AdmitOutcome::Refused("invite_invalid"));
@@ -1449,6 +1602,13 @@ pub(crate) fn admit_in(
         if now >= invite.expires_ms {
             return (AdmitOutcome::Refused("invite_expired"), false);
         }
+        // Reject stale folder invites BEFORE consuming the invite or revoking
+        // any live grant for a replacement folder incarnation.
+        if let Some(folder_id) = invite.grant.folder_id() {
+            if !folder_is_live(folder_id, invite.folder_incarnation.as_deref()) {
+                return (AdmitOutcome::Refused("folder_deleted"), false);
+            }
+        }
         // "Add to my account": the invite stays unused when the statement
         // fails, so the guest can retry or accept for this device only. The
         // redeeming device is new to the account's share, so it needs keys
@@ -1468,9 +1628,9 @@ pub(crate) fn admit_in(
             Ok(bytes) => b64url(&bytes),
             Err(_) => return (AdmitOutcome::Refused("invite_invalid"), false),
         };
-        // Re-inviting the same scope (same terminal or same folder) replaces
-        // that grant, not the device's (or the account's) independently
-        // authorized access to other agents or folders on this host.
+        // Re-inviting the same scope (same terminal, or same folder AND
+        // incarnation) replaces that grant without touching independently
+        // authorized shares or a replacement incarnation of the same folder id.
         let mut replaced = Vec::new();
         for existing in store.guests.iter_mut().filter(|guest| {
             (guest.device_pub == device
@@ -1479,6 +1639,8 @@ pub(crate) fn admit_in(
                     .is_some_and(|sub| guest.account.as_ref() == Some(sub)))
                 && !guest.revoked
                 && guest.grant.same_scope(&invite.grant)
+                && (!guest.grant.is_folder()
+                    || guest.folder_incarnation == invite.folder_incarnation)
         }) {
             existing.revoked = true;
             existing.revoked_ms = Some(now);
@@ -2641,6 +2803,132 @@ pub(crate) mod tests {
             fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777,
             DIR_MODE,
             "guest directory mode 0000 must be repaired to 0700"
+        );
+    }
+
+    /// [24] P1: Single-scope folder mutations never touch `guests.json` (a
+    /// failure there cannot consume a folder invite); mixed-scope mutations
+    /// (person-wide revoke across both stores) roll back cleanly on second
+    /// write failure; an interrupted `store-tx.json` recovers on next load.
+    #[test]
+    fn split_store_isolates_single_scope_writes_and_recovers_mixed_scope_commits() {
+        let dir = TempDir::new("split-store-atomicity");
+        let single_inv = invite(&dir.0, at(1_000));
+        let AdmitOutcome::Accepted {
+            guest: single_guest,
+            ..
+        } = accept(&single_inv, &[41; 32], at(2_000), &dir.0)
+        else {
+            panic!("expected single guest acceptance");
+        };
+
+        let folder_inv = create_invite_with_incarnation(
+            &dir.0,
+            "folder-guest",
+            GuestGrantInfo::folder("f1".into(), "Reviews".into()),
+            Some("inc-1".into()),
+            "Jerry",
+            "Mac",
+            0,
+            3600,
+            true,
+            at(3_000),
+        )
+        .unwrap();
+
+        // 1. Inject a write failure on `guests.json` while redeeming the folder
+        //    invite: single-scope folder redemption MUST NOT touch `guests.json`
+        //    and MUST succeed cleanly!
+        *FAIL_STORE_WRITE_PATH
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(dir.0.join(GUESTS_FILE));
+        let folder_hello = serde_json::json!({
+            "v": 1,
+            "invite_id": folder_inv.record.invite_id,
+            "secret": folder_inv.secret,
+            "device": "iPhone"
+        });
+        let AdmitOutcome::Accepted {
+            guest: folder_guest,
+            ..
+        } = admit_in(
+            &dir.0,
+            &[41; 32],
+            &folder_hello,
+            &AccountHello::Absent,
+            at(4_000),
+        )
+        .expect("single-scope folder redemption must not touch guests.json")
+        else {
+            panic!("expected folder guest acceptance");
+        };
+        // The injected fault on `guests.json` was never even triggered!
+        assert_eq!(
+            FAIL_STORE_WRITE_PATH
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+            Some(dir.0.join(GUESTS_FILE)),
+            "guests.json must not have been written during folder redemption"
+        );
+
+        // 2. Person-wide revoke modifies BOTH `guests.json` (single_guest) and
+        //    `folder_guests.json` (folder_guest, same device fingerprint).
+        //    Injecting a write failure on the second file (`folder_guests.json`)
+        //    must return Err AND roll back `guests.json` so NEITHER store is
+        //    half-committed!
+        *FAIL_STORE_WRITE_PATH
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(dir.0.join(FOLDER_GUESTS_FILE));
+        let revoke_err = revoke_in(
+            &dir.0,
+            RevokeTarget::Person(&single_guest.fingerprint),
+            at(5_000),
+        );
+        assert!(
+            revoke_err.is_err(),
+            "mixed-scope revoke must report error when second store write fails"
+        );
+        assert!(!dir.0.join(STORE_TX_FILE).exists());
+        let after_rollback = load_store(&dir.0).unwrap();
+        assert!(
+            after_rollback.guests.iter().all(|guest| !guest.revoked),
+            "both single and folder grants must remain unrevoked after rollback: {:?}",
+            after_rollback.guests
+        );
+
+        // 3. Simulate a crash after writing `store-tx.json` and `guests.json`
+        //    (before `folder_guests.json` updated): the next load must recover
+        //    both stores cleanly and delete `store-tx.json`.
+        let mut target_store = after_rollback.clone();
+        for guest in &mut target_store.guests {
+            if guest.guest_id == single_guest.guest_id || guest.guest_id == folder_guest.guest_id {
+                guest.revoked = true;
+                guest.revoked_ms = Some(at(6_000));
+            }
+        }
+        let (target_legacy, target_folder) = partition_store(&target_store);
+        write_private(
+            &dir.0.join(STORE_TX_FILE),
+            &serde_json::to_vec_pretty(&PendingStoreTx {
+                legacy: target_legacy.clone(),
+                folder: target_folder,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        // Write only the legacy half on disk to simulate mid-commit crash.
+        write_private(
+            &dir.0.join(GUESTS_FILE),
+            &serde_json::to_vec_pretty(&target_legacy).unwrap(),
+        )
+        .unwrap();
+        let recovered = load_store_cached(&dir.0).unwrap();
+        assert!(!dir.0.join(STORE_TX_FILE).exists());
+        assert!(
+            recovered.guests.iter().all(|guest| guest.revoked),
+            "crash recovery must roll forward both legacy and folder stores: {:?}",
+            recovered.guests
         );
     }
 }

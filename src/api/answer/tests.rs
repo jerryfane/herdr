@@ -2406,6 +2406,7 @@ async fn short_pane_does_not_collide_with_external_herdr_ask_viewer_id() {
                     viewer_id: Some("herdr:ask:probe".into()),
                     ttl_ms: Some(60_000),
                     require_stream: false,
+                    lease_token: None,
                 }),
             });
             assert_eq!(pane_size(real_app, pane_id), (8, 200));

@@ -1,6 +1,6 @@
 use std::io::Write;
 
-use clap::{Arg, ArgAction, Command, ValueHint};
+use clap::{Arg, ArgAction, ArgGroup, Command, ValueHint};
 
 mod completion;
 mod machine;
@@ -344,7 +344,17 @@ fn guest_command() -> Command {
                     option("folder", "ID-OR-NAME")
                         .help("Dynamically share an owner folder (mutually exclusive with AGENT)"),
                 )
-                .arg(option("name", "NAME").help("Guest name shown in prompt labels"))
+                .group(
+                    ArgGroup::new("selector")
+                        .args(["agent", "folder"])
+                        .required(true)
+                        .multiple(false),
+                )
+                .arg(
+                    option("name", "NAME")
+                        .required(true)
+                        .help("Guest name shown in prompt labels"),
+                )
                 .arg(option("owner-name", "NAME"))
                 .arg(option("machine-label", "LABEL"))
                 .arg(option("ttl", "SECS").help("Invite lifetime (default 86400)"))

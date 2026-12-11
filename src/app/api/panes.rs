@@ -934,6 +934,7 @@ impl App {
                     cell_width_px: params.cell_width_px.unwrap_or(0),
                     cell_height_px: params.cell_height_px.unwrap_or(0),
                     expires_at,
+                    token: params.lease_token,
                 },
             );
             // An explicit `lock:true` set applies the arbiter's effective size
@@ -1177,8 +1178,11 @@ impl App {
         let released: std::collections::HashSet<_> = targets
             .into_iter()
             .filter(|terminal_id| {
-                self.state
-                    .remove_pty_width_lease(terminal_id, &params.viewer_id)
+                self.state.remove_pty_width_lease_matching(
+                    terminal_id,
+                    &params.viewer_id,
+                    params.lease_token,
+                )
             })
             .collect();
         let now = std::time::Instant::now();
@@ -3491,6 +3495,7 @@ mod tests {
             viewer_id: viewer_id.map(str::to_string),
             ttl_ms: None,
             require_stream: false,
+            lease_token: None,
         }
     }
 
@@ -3542,6 +3547,7 @@ mod tests {
                 cell_width_px: 7,
                 cell_height_px: 15,
                 expires_at: far,
+                token: None,
             },
         );
         state.upsert_pty_width_lease(
@@ -3553,6 +3559,7 @@ mod tests {
                 cell_width_px: 9,
                 cell_height_px: 18,
                 expires_at: far,
+                token: None,
             },
         );
 
@@ -3584,6 +3591,7 @@ mod tests {
                 cell_width_px: 0,
                 cell_height_px: 0,
                 expires_at: far,
+                token: None,
             },
         );
         state.assert_invariants_for_test();
@@ -3611,6 +3619,7 @@ mod tests {
                 cell_width_px: 0,
                 cell_height_px: 0,
                 expires_at: far,
+                token: None,
             },
         );
         assert!(state.pty_geometry_externally_owned(&terminal_id));
@@ -4539,6 +4548,7 @@ mod tests {
                 cell_width_px: 0,
                 cell_height_px: 0,
                 expires_at: far,
+                token: None,
             },
         );
         assert!(app

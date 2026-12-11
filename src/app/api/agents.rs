@@ -359,28 +359,50 @@ impl App {
     }
 
     /// Internal: fetch `agent_groups` with server-maintained folder
-    /// incarnations (and optionally ensure a folder's incarnation is persisted).
+    /// incarnations (and optionally resolve + ensure a folder's incarnation is
+    /// persisted).
     #[cfg(unix)]
     pub(super) fn handle_guest_agent_groups_get(
         &mut self,
         id: String,
         params: crate::api::schema::GuestAgentGroupsGetParams,
     ) -> String {
-        if let Some(folder_id) = params.ensure_folder_id {
-            match self.agent_groups.ensure_folder_incarnation(&folder_id) {
-                Ok(Some(snapshot)) => {
-                    encode_success(id, ResponseResult::GuestAgentGroups { snapshot })
-                }
-                Ok(None) => encode_error(
+        if let Some(folder_query) = params.ensure_folder_id {
+            match self
+                .agent_groups
+                .ensure_folder_incarnation_matching(&folder_query, params.resolve_folder_name)
+            {
+                Ok(crate::persist::agent_groups::FolderEnsureOutcome::Found {
+                    folder_id,
+                    snapshot,
+                }) => encode_success(
+                    id,
+                    ResponseResult::GuestAgentGroups {
+                        snapshot,
+                        resolved_folder_id: Some(folder_id),
+                    },
+                ),
+                Ok(crate::persist::agent_groups::FolderEnsureOutcome::Ambiguous) => encode_error(
+                    id,
+                    "folder_ambiguous",
+                    format!("multiple folders named {folder_query:?}; pass the folder id instead"),
+                ),
+                Ok(crate::persist::agent_groups::FolderEnsureOutcome::NotFound) => encode_error(
                     id,
                     "folder_not_found",
-                    format!("no folder with id {folder_id:?}"),
+                    format!("no folder with id {folder_query:?}"),
                 ),
                 Err(err) => encode_error(id, "guest_store_failed", err.to_string()),
             }
         } else {
             match self.agent_groups.try_get_snapshot() {
-                Ok(snapshot) => encode_success(id, ResponseResult::GuestAgentGroups { snapshot }),
+                Ok(snapshot) => encode_success(
+                    id,
+                    ResponseResult::GuestAgentGroups {
+                        snapshot,
+                        resolved_folder_id: None,
+                    },
+                ),
                 Err(err) => encode_error(id, "guest_store_failed", err.to_string()),
             }
         }
@@ -432,6 +454,9 @@ impl App {
             .collect();
         let mut visible = Vec::new();
         for (ws_idx, pane_id) in pane_coords {
+            if !self.terminal_matches_folder(ws_idx, pane_id, &folder) {
+                continue;
+            }
             self.refresh_agy_agent_session(ws_idx, pane_id, true);
             let Some(agent) = self.agent_info(ws_idx, pane_id) else {
                 continue;
@@ -523,13 +548,10 @@ impl App {
                     })
                     .collect();
                 for (ws_idx, pane_id) in pane_coords {
-                    self.refresh_agy_agent_session(ws_idx, pane_id, true);
-                    let Some(agent) = self.agent_info(ws_idx, pane_id) else {
+                    if !self.terminal_matches_folder(ws_idx, pane_id, &folder) {
                         continue;
-                    };
-                    if Self::is_folder_agent_eligible(&folder, &agent)
-                        && self.agent_pane_runs_agent(ws_idx, pane_id)
-                    {
+                    }
+                    if self.agent_pane_runs_agent(ws_idx, pane_id) {
                         return Ok(());
                     }
                 }
@@ -543,6 +565,35 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Cheap terminal-state pre-filter for folder queries: skips non-member,
+    /// shell, and transferring panes before running `refresh_agy_agent_session`
+    /// or building full `AgentInfo` payloads.
+    #[cfg(unix)]
+    fn terminal_matches_folder(
+        &self,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+        folder: &crate::api::schema::AgentGroupFolder,
+    ) -> bool {
+        let Some(terminal_id) = self
+            .state
+            .workspaces
+            .get(ws_idx)
+            .and_then(|workspace| workspace.terminal_id(pane_id))
+        else {
+            return false;
+        };
+        let Some(terminal) = self.state.terminals.get(terminal_id) else {
+            return false;
+        };
+        terminal.session_transfer.is_none()
+            && terminal.is_agent_terminal()
+            && terminal
+                .agent_name
+                .as_deref()
+                .is_some_and(|name| folder.members.iter().any(|member| member == name))
     }
 
     #[cfg(unix)]

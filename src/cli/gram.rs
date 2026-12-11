@@ -137,6 +137,7 @@ fn gram_post_request(
             notify: parsed.notify,
             from: None,
             posted_by_guest_id: None,
+            target_terminal_id: None,
             local_only: false,
             caller_fenced: false,
         }),

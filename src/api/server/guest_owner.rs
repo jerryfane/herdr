@@ -35,7 +35,6 @@ pub(super) fn maybe_handle(
         Method::GuestAudit(params) => params.machine.take(),
         Method::PromptLogList(params) => Some(params.machine.take()?),
         Method::PromptLogMarkRead(params) => Some(params.machine.take()?),
-        Method::AgentGroupsGet(params) => Some(params.machine.take()?),
         _ => return None,
     };
     let method = api_method_name(&request.method);
@@ -94,6 +93,31 @@ fn handle_local(request: &Request, _api_tx: &ApiRequestSender) -> String {
     )
 }
 
+/// Load folder metadata for owner `guest.*` RPCs strictly from the
+/// guest-serving (default) session's `agent_groups` authority.
+///
+/// In the default session, reads via the app loop (preserving ephemeral test
+/// stores). In a named session, NEVER reads the named app's separate
+/// `agent_groups` (which would fabricate `folder_deleted=true` for live
+/// default-session shares); instead reads the default session's persisted
+/// `agent-groups/index.json` when present, or returns `None` to omit folder
+/// metadata cleanly when that authority is unavailable.
+#[cfg(unix)]
+fn load_owner_folder_groups(
+    api_tx: &ApiRequestSender,
+) -> Option<crate::persist::agent_groups::AgentGroupsSnapshot> {
+    if crate::guest::session_serves_guests(crate::session::active_name().as_deref()) {
+        return super::remote_gate::load_agent_groups_snapshot(api_tx);
+    }
+    let root = crate::persist::agent_groups::AgentGroupsStore::default_session_root();
+    if !root.join("index.json").exists() {
+        return None;
+    }
+    crate::persist::agent_groups::AgentGroupsStore::open(root)
+        .try_get_snapshot()
+        .ok()
+}
+
 /// Runs one `guest.*` call on this machine. Also the owner gate's path for an
 /// owner browser with terminal access.
 #[cfg(unix)]
@@ -108,6 +132,10 @@ pub(super) fn handle_local(request: &Request, api_tx: &ApiRequestSender) -> Stri
                 "pass either target or folder_id, not both".into(),
             )),
             (None, None) => Err(("invalid_params", "pass target or folder_id".into())),
+            (Some(_), None) if params.resolve_folder_name => Err((
+                "invalid_params",
+                "resolve_folder_name is only valid with folder_id".into(),
+            )),
             (Some(raw_target), None) => {
                 let target = raw_target.trim();
                 if target.is_empty() {
@@ -149,11 +177,15 @@ pub(super) fn handle_local(request: &Request, api_tx: &ApiRequestSender) -> Stri
                 if folder_id.trim().is_empty() {
                     Err(("invalid_params", "folder_id must not be empty".into()))
                 } else {
-                    match super::remote_gate::ensure_folder_groups_snapshot(api_tx, folder_id) {
+                    match super::remote_gate::ensure_folder_groups_snapshot(
+                        api_tx,
+                        folder_id,
+                        params.resolve_folder_name,
+                    ) {
                         Err(err) => Err(err),
-                        Ok(groups) => crate::guest::create_folder_invite(
+                        Ok((resolved_folder_id, groups)) => crate::guest::create_folder_invite(
                             &groups,
-                            folder_id,
+                            &resolved_folder_id,
                             &params.name,
                             &params.owner_name,
                             &params.machine_label,
@@ -162,25 +194,27 @@ pub(super) fn handle_local(request: &Request, api_tx: &ApiRequestSender) -> Stri
                             params.share_gram,
                             &crate::guest::InviteRelay::configured(),
                         )
-                        .map(|(invite, url, web_url)| {
-                            ResponseResult::GuestInviteCreated {
+                        .map(
+                            |(invite, url, web_url)| ResponseResult::GuestInviteCreated {
                                 invite,
                                 url,
                                 web_url,
-                            }
-                        }),
+                            },
+                        ),
                     }
                 }
             }
         },
-        Method::GuestList(_) => crate::guest::list_with_groups_loader(|| {
-            super::remote_gate::load_agent_groups_snapshot(api_tx)
-        })
-        .map(|(guests, invites, link)| ResponseResult::GuestList {
-            guests,
-            invites,
-            link,
-        }),
+        Method::GuestList(params) => {
+            crate::guest::list_with_groups_loader(params.include_folders, || {
+                load_owner_folder_groups(api_tx)
+            })
+            .map(|(guests, invites, link)| ResponseResult::GuestList {
+                guests,
+                invites,
+                link,
+            })
+        }
         Method::GuestRevoke(params) => {
             match crate::guest::revoke(
                 params.guest_id.as_deref(),
@@ -205,7 +239,7 @@ pub(super) fn handle_local(request: &Request, api_tx: &ApiRequestSender) -> Stri
             match crate::guest::remove_device_with_groups_loader(
                 &params.guest_id,
                 &params.fingerprint,
-                || super::remote_gate::load_agent_groups_snapshot(api_tx),
+                || load_owner_folder_groups(api_tx),
             ) {
                 Ok(Some((guest, closed_streams))) => Ok(ResponseResult::GuestDeviceRemoved {
                     guest,
@@ -255,7 +289,7 @@ fn update_guest(
                 return invalid("share_gram needs guest_id and no invite_id");
             };
             match crate::guest::update_with_groups_loader(guest_id, share_gram, || {
-                super::remote_gate::load_agent_groups_snapshot(api_tx)
+                load_owner_folder_groups(api_tx)
             })? {
                 Some(guest) => Ok(ResponseResult::GuestUpdated { guest }),
                 None => Err((
@@ -276,7 +310,7 @@ fn update_guest(
                     scope,
                     label,
                     params.machine_label_rev,
-                    || super::remote_gate::load_agent_groups_snapshot(api_tx),
+                    || load_owner_folder_groups(api_tx),
                 )? {
                     Relabeled::Guest(guest) => ResponseResult::GuestUpdated { guest: *guest },
                     Relabeled::Shares { guests, invites } => {
@@ -452,11 +486,12 @@ mod tests {
         assert_eq!(grant_json["folder_name"], "Reviews");
     }
 
-    /// [12] P1: `agent.groups.get { machine: "studio" }` routes over the saved
-    /// SSH bridge (stripping `machine`) while local `agent.groups.get {}` falls
-    /// through to the local app loop.
+    /// [12] & [29] & [30]: `guest.invite.create { folder_id, resolve_folder_name: true,
+    /// machine: "studio" }` forwards atomically over the saved SSH bridge
+    /// (stripping `machine`) while `agent.groups.get` remains `EmptyParams` and
+    /// is never overloaded with a `machine` selector.
     #[test]
-    fn agent_groups_get_machine_routing_forwards_over_saved_ssh_bridge() {
+    fn guest_invite_folder_name_machine_routing_forwards_atomically_over_saved_ssh_bridge() {
         use std::os::unix::net::UnixStream;
 
         let running = Arc::new(AtomicBool::new(true));
@@ -491,7 +526,7 @@ mod tests {
             BufReader::new(&mut stream).read_line(&mut line).unwrap();
             writeln!(
                 stream,
-                r#"{{"id":"ag-remote","result":{{"type":"agent_groups","revision":2,"folders":[{{"id":"f-remote","name":"Remote Reviews","order":0,"members":["agent-a"]}}],"stars":[]}}}}"#
+                r#"{{"id":"inv-remote","result":{{"type":"guest_invite_created","invite":{{"invite_id":"inv1","name":"bob","grant":{{"terminal_id":"","agent_name":null,"folder_id":"f-remote","folder_name":"Remote Reviews","folder_members":["agent-a"]}},"owner_name":"Jerry","machine_label":"Studio","machine_label_rev":0,"created_ms":1,"expires_ms":2,"used_by":null,"share_gram":false}},"url":"herdrup://x","web_url":"https://x"}}}}"#
             )
             .unwrap();
             line
@@ -499,10 +534,10 @@ mod tests {
         let saved = PeerRoute::for_test(ConnectionTarget::SocketPath(path.clone()));
         let peers = HashMap::from([("studio".to_string(), saved)]);
         let mut routed = parse(
-            r#"{"id":"ag-remote","method":"agent.groups.get","params":{"machine":"studio"}}"#,
+            r#"{"id":"inv-remote","method":"guest.invite.create","params":{"folder_id":"Remote Reviews","resolve_folder_name":true,"name":"bob","owner_name":"Jerry","machine_label":"Studio","machine":"studio"}}"#,
         );
         maybe_handle(&mut stream, &mut routed, &peers, &api_tx, &running, false)
-            .expect("machine-routed agent.groups.get must be handled here")
+            .expect("machine-routed guest.invite.create must be handled here")
             .unwrap();
 
         let mut response = String::new();
@@ -510,9 +545,224 @@ mod tests {
         assert!(response.contains(r#""f-remote""#), "{response}");
         assert!(response.contains(r#""Remote Reviews""#), "{response}");
         let forwarded: serde_json::Value = serde_json::from_str(&remote.join().unwrap()).unwrap();
-        assert_eq!(forwarded["method"], "agent.groups.get");
+        assert_eq!(forwarded["method"], "guest.invite.create");
+        assert_eq!(forwarded["params"]["folder_id"], "Remote Reviews");
+        assert_eq!(forwarded["params"]["resolve_folder_name"], true);
         assert!(forwarded["params"].get("machine").is_none(), "{forwarded}");
         assert!(api_rx.try_recv().is_err(), "nothing reached the local app");
         let _ = std::fs::remove_file(path);
+    }
+
+    /// [28] P1: Legacy `guest.list {}` (with `include_folders` omitted/false)
+    /// omits folder grants/invites so older typed owner clients that require
+    /// `agent_session` on every grant never fail to decode when a folder share
+    /// exists. Opting in with `include_folders: true` returns both scopes.
+    #[test]
+    fn guest_list_preserves_legacy_projection_unless_include_folders_is_true() {
+        let _config = crate::api::server::guest_gate::tests::ConfigHome::new("guest-list-legacy");
+        let dir = crate::guest::store::guest_dir();
+        let now = crate::guest::store::now_ms();
+
+        // Create one legacy single-agent invite and one folder invite.
+        let single = crate::guest::store::create_invite(
+            &dir,
+            "solo",
+            crate::api::schema::GuestGrantInfo {
+                terminal_id: "term-1".into(),
+                agent_name: Some("alpha".into()),
+                agent_kind: Some("claude".into()),
+                agent_session: Some(crate::api::schema::AgentSessionInfo {
+                    source: "herdr".into(),
+                    agent: "claude".into(),
+                    kind: crate::agent_resume::AgentSessionRefKind::Id,
+                    value: "sess-1".into(),
+                }),
+                folder_id: None,
+                folder_name: None,
+                folder_members: None,
+                folder_deleted: None,
+            },
+            "Jerry",
+            "Mac",
+            0,
+            3600,
+            false,
+            now,
+        )
+        .unwrap();
+        let folder = crate::guest::store::create_invite_with_incarnation(
+            &dir,
+            "folder-guest",
+            crate::api::schema::GuestGrantInfo::folder("f1".into(), "Reviews".into()),
+            Some("inc-1".into()),
+            "Jerry",
+            "Mac",
+            0,
+            3600,
+            true,
+            now,
+        )
+        .unwrap();
+
+        let (api_tx, mut api_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        // Legacy call (`include_folders` omitted): returns ONLY single-agent
+        // shares, every grant has non-null `agent_session`, and does NOT query
+        // `agent_groups`.
+        let legacy_req = Request {
+            id: "gl-legacy".into(),
+            method: Method::GuestList(GuestListParams::default()),
+        };
+        let legacy_resp: serde_json::Value =
+            serde_json::from_str(&handle_local(&legacy_req, &api_tx)).unwrap();
+        let legacy_invites = legacy_resp["result"]["invites"].as_array().unwrap();
+        assert_eq!(legacy_invites.len(), 1, "{legacy_resp}");
+        assert_eq!(legacy_invites[0]["invite_id"], single.record.invite_id);
+        assert!(legacy_invites[0]["grant"]["agent_session"].is_object());
+        assert!(
+            api_rx.try_recv().is_err(),
+            "legacy guest.list must not query agent_groups"
+        );
+
+        // Opt-in call (`include_folders: true`): includes BOTH single-agent and
+        // folder shares!
+        let responder = std::thread::spawn(move || {
+            if let Some(msg) = api_rx.blocking_recv() {
+                let _ = msg.respond_to.send(
+                    r#"{"id":"guest:groups","result":{"type":"guest_agent_groups","snapshot":{"groups":{"revision":1,"folders":[{"id":"f1","name":"Reviews","order":0,"members":["alpha"]}],"stars":[]},"folder_incarnations":{"f1":"inc-1"}}}}"#.to_string(),
+                );
+            }
+        });
+        let full_req = Request {
+            id: "gl-full".into(),
+            method: Method::GuestList(GuestListParams {
+                machine: None,
+                include_folders: true,
+            }),
+        };
+        let full_resp: serde_json::Value =
+            serde_json::from_str(&handle_local(&full_req, &api_tx)).unwrap();
+        responder.join().unwrap();
+        let full_invites = full_resp["result"]["invites"].as_array().unwrap();
+        assert_eq!(full_invites.len(), 2, "{full_resp}");
+        let folder_entry = full_invites
+            .iter()
+            .find(|inv| inv["invite_id"] == folder.record.invite_id)
+            .expect("folder invite present when include_folders=true");
+        assert_eq!(folder_entry["grant"]["folder_id"], "f1");
+        assert_eq!(
+            folder_entry["grant"]["folder_members"],
+            serde_json::json!(["alpha"])
+        );
+    }
+
+    /// [27] P1: Named-session owner RPCs MUST enrich folder metadata from the
+    /// default session's `agent-groups` store (or omit metadata when absent)
+    /// and NEVER query the named app's `agent_groups` or fabricate
+    /// `folder_deleted = true`.
+    #[test]
+    fn named_session_owner_rpcs_enrich_from_default_session_and_never_fabricate_deleted() {
+        struct SessionGuard(Option<std::ffi::OsString>);
+        impl Drop for SessionGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var(crate::session::SESSION_ENV_VAR, v),
+                    None => std::env::remove_var(crate::session::SESSION_ENV_VAR),
+                }
+            }
+        }
+        let _config =
+            crate::api::server::guest_gate::tests::ConfigHome::new("named-session-owner-rpc");
+        let _session = SessionGuard(std::env::var_os(crate::session::SESSION_ENV_VAR));
+        std::env::set_var(crate::session::SESSION_ENV_VAR, "named-private");
+
+        let dir = crate::guest::store::guest_dir();
+        let now = crate::guest::store::now_ms();
+        crate::guest::store::create_invite_with_incarnation(
+            &dir,
+            "folder-guest",
+            crate::api::schema::GuestGrantInfo::folder("f1".into(), "Reviews".into()),
+            Some("inc-1".into()),
+            "Jerry",
+            "Mac",
+            0,
+            3600,
+            true,
+            now,
+        )
+        .unwrap();
+
+        let (api_tx, mut api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let req = Request {
+            id: "gl-named-1".into(),
+            method: Method::GuestList(GuestListParams {
+                machine: None,
+                include_folders: true,
+            }),
+        };
+
+        // 1. Default session `agent-groups/index.json` does not exist yet:
+        //    named session MUST NOT touch `api_tx` (the named app) and MUST
+        //    omit `folder_deleted` / `folder_members` rather than fabricating
+        //    `folder_deleted = true`!
+        let resp_unavail: serde_json::Value =
+            serde_json::from_str(&handle_local(&req, &api_tx)).unwrap();
+        assert!(
+            api_rx.try_recv().is_err(),
+            "named session must never query named app's agent_groups"
+        );
+        let grant_unavail = &resp_unavail["result"]["invites"][0]["grant"];
+        assert_eq!(grant_unavail["folder_id"], "f1");
+        assert!(
+            grant_unavail.get("folder_deleted").is_none(),
+            "must not fabricate folder_deleted=true when default authority is absent: {grant_unavail}"
+        );
+        assert!(
+            grant_unavail.get("folder_members").is_none(),
+            "must omit folder_members when default authority is absent: {grant_unavail}"
+        );
+
+        // 2. Populate the DEFAULT session's `agent-groups` with live `f1` + `inc-1`:
+        //    named session enriches directly from default session's authority!
+        let default_groups_root =
+            crate::persist::agent_groups::AgentGroupsStore::default_session_root();
+        let default_groups =
+            crate::persist::agent_groups::AgentGroupsStore::open(default_groups_root);
+        default_groups
+            .set(
+                0,
+                vec![crate::api::schema::AgentGroupFolder {
+                    id: "f1".into(),
+                    name: "Live Reviews".into(),
+                    order: 0,
+                    members: vec!["alpha".into()],
+                }],
+                vec![],
+                |_| true,
+            )
+            .unwrap();
+        let real_inc = default_groups
+            .try_get_snapshot()
+            .unwrap()
+            .incarnation("f1")
+            .unwrap()
+            .to_string();
+        // Update stored invite incarnation to match default session's live incarnation.
+        crate::guest::store::update_store(&dir, |store| {
+            store.invites[0].folder_incarnation = Some(real_inc.clone());
+            ((), true)
+        })
+        .unwrap();
+
+        let resp_live: serde_json::Value =
+            serde_json::from_str(&handle_local(&req, &api_tx)).unwrap();
+        assert!(api_rx.try_recv().is_err());
+        let grant_live = &resp_live["result"]["invites"][0]["grant"];
+        assert_eq!(grant_live["folder_name"], "Live Reviews");
+        assert_eq!(grant_live["folder_members"], serde_json::json!(["alpha"]));
+        assert!(
+            grant_live.get("folder_deleted").is_none(),
+            "live default-session folder must not be reported deleted: {grant_live}"
+        );
     }
 }

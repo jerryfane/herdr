@@ -5,23 +5,53 @@ use serde::{Deserialize, Serialize};
 
 use super::agents::AgentSessionInfo;
 
+fn guest_invite_selector_one_of(schema: &mut schemars::Schema) {
+    schema.insert(
+        "oneOf".into(),
+        serde_json::json!([
+            {
+                "required": ["target"],
+                "properties": {
+                    "target": { "type": "string" },
+                    "folder_id": { "type": "null" }
+                }
+            },
+            {
+                "required": ["folder_id"],
+                "properties": {
+                    "folder_id": { "type": "string" },
+                    "target": { "type": "null" }
+                }
+            }
+        ]),
+    );
+}
+
 /// `guest.invite.create`: invite one named guest to one live local agent
 /// (`target`) or dynamically to one owner folder (`folder_id`). Pass either
 /// `target` or `folder_id`, never both or neither. With `machine`, the
 /// coordinator routes the call to that saved SSH machine and `target` /
 /// `folder_id` names the agent or folder there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(transform = guest_invite_selector_one_of)]
 pub struct GuestInviteCreateParams {
     /// Agent pane id or agent name. The agent must be named, running and have a
     /// stable harness session. Mutually exclusive with `folder_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
-    /// Owner folder id (`AgentGroupFolder::id`) to share dynamically. Live
-    /// folder membership in `agent_groups` decides which agents the guest may
-    /// use; adding or removing agents takes effect immediately. Mutually
-    /// exclusive with `target`. Served where ping reports `guest_folder_share`.
+    /// Owner folder id (`AgentGroupFolder::id`) to share dynamically (or folder
+    /// display name when `resolve_folder_name` is `true`). Live folder
+    /// membership in `agent_groups` decides which agents the guest may use;
+    /// adding or removing agents takes effect immediately. Mutually exclusive
+    /// with `target`. Served where ping reports `guest_folder_share`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder_id: Option<String>,
+    /// When `true` (valid only with `folder_id`), atomically resolve `folder_id`
+    /// on the destination host by exact `folder.id` first, then unique exact
+    /// `folder.name`, and bind its live incarnation in one call. Default:
+    /// `false` (verbatim `folder.id` match only).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resolve_folder_name: bool,
     /// Guest name, `^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$`. Prompts arrive labeled
     /// `<name> (via HerdrUp): `.
     pub name: String,
@@ -85,6 +115,12 @@ pub struct GuestUpdateParams {
 pub struct GuestListParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
+    /// Include dynamic folder shares and folder invites in `guests` and
+    /// `invites`. Omitted or `false` returns only legacy single-agent shares
+    /// (every grant carries `agent_session`) so older typed owner clients keep
+    /// decoding `guest.list` without breaking when a folder share exists.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_folders: bool,
 }
 
 /// `guest.revoke`: exactly one of `guest_id`, `invite_id` or `person`.
@@ -154,6 +190,10 @@ pub struct GuestAgentProbeParams {
 pub struct GuestAgentGroupsGetParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ensure_folder_id: Option<String>,
+    /// When `true` alongside `ensure_folder_id`, match exact `folder.id` first,
+    /// else unique exact `folder.name`.
+    #[serde(default)]
+    pub resolve_folder_name: bool,
 }
 
 /// Internal: atomically verify `(folder_id, folder_incarnation)` and return

@@ -29,14 +29,55 @@ use super::store;
 
 const MIRROR_FILE: &str = "gram-mirror.json";
 const FILES_DIR: &str = "gram-mirror";
-/// Records (no bytes) of the Grams relayed for guests; see [`witnessed`].
+/// Records (no bytes) of the Grams relayed for legacy single-agent guests.
 const WITNESS_FILE: &str = "gram-witnessed.json";
-/// Most copies kept.
+/// Dedicated folder-guest mirror & witness files, kept completely separate from
+/// the legacy files so rolling back to an earlier binary that does not read
+/// `folder_guests.json` cannot prune folder-only relayed history.
+const FOLDER_MIRROR_FILE: &str = "folder-gram-mirror.json";
+const FOLDER_FILES_DIR: &str = "folder-gram-mirror";
+const FOLDER_WITNESS_FILE: &str = "folder-gram-witnessed.json";
+/// Most copies kept per partition.
 const MAX_ITEMS: usize = 500;
-/// Most file bytes kept across all copies.
+/// Most file bytes kept across all copies per partition.
 const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
-/// One kept copy: the Gram and the name of its file in `gram-mirror/`.
+/// Which mirror/witness partition a record belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MirrorPartition {
+    /// Legacy single-agent guest files (`gram-mirror.json`, `gram-mirror/`,
+    /// `gram-witnessed.json`), readable by previous binaries.
+    Legacy,
+    /// Dynamic folder guest files (`folder-gram-mirror.json`,
+    /// `folder-gram-mirror/`, `folder-gram-witnessed.json`), untouched by
+    /// previous binaries on rollback.
+    Folder,
+}
+
+impl MirrorPartition {
+    fn mirror_file(self) -> &'static str {
+        match self {
+            Self::Legacy => MIRROR_FILE,
+            Self::Folder => FOLDER_MIRROR_FILE,
+        }
+    }
+
+    fn files_dir(self, dir: &Path) -> PathBuf {
+        match self {
+            Self::Legacy => dir.join(FILES_DIR),
+            Self::Folder => dir.join(FOLDER_FILES_DIR),
+        }
+    }
+
+    fn witness_file(self) -> &'static str {
+        match self {
+            Self::Legacy => WITNESS_FILE,
+            Self::Folder => FOLDER_WITNESS_FILE,
+        }
+    }
+}
+
+/// One kept copy: the Gram and the name of its file in its partition's files dir.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Copy {
     #[serde(flatten)]
@@ -45,8 +86,10 @@ struct Copy {
     blob: Option<String>,
 }
 
-fn files_dir(dir: &Path) -> PathBuf {
-    dir.join(FILES_DIR)
+/// Keep a copy of `item` in the legacy partition (single-agent guests / tests).
+#[cfg(test)]
+pub(crate) fn add(dir: &Path, item: GramItem, bytes: Option<&[u8]>) -> io::Result<()> {
+    add_in(dir, MirrorPartition::Legacy, item, bytes)
 }
 
 /// A name no other write uses: the message's digest plus a unique suffix.
@@ -72,8 +115,17 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+fn load_copies_in(dir: &Path, partition: MirrorPartition) -> io::Result<Vec<Copy>> {
+    let file = partition.mirror_file();
+    if partition == MirrorPartition::Folder && !dir.join(file).exists() {
+        return Ok(Vec::new());
+    }
+    store::load_side(dir, file)
+}
+
+#[cfg(test)]
 fn load_copies(dir: &Path) -> io::Result<Vec<Copy>> {
-    store::load_side(dir, MIRROR_FILE)
+    load_copies_in(dir, MirrorPartition::Legacy)
 }
 
 /// Runs between a copy's bytes being written and its record being saved,
@@ -83,43 +135,70 @@ pub(crate) type AddHook = (PathBuf, Box<dyn FnOnce() + Send>);
 #[cfg(test)]
 pub(crate) static DURING_ADD: std::sync::Mutex<Option<AddHook>> = std::sync::Mutex::new(None);
 
-/// Every copy, oldest first.
+/// Every copy across both legacy and folder partitions, deduplicated by id and
+/// oldest first.
 pub(crate) fn load(dir: &Path) -> io::Result<Vec<GramItem>> {
-    Ok(load_copies(dir)?
-        .into_iter()
-        .map(|copy| copy.item)
-        .collect())
+    let mut by_id: std::collections::HashMap<String, GramItem> = std::collections::HashMap::new();
+    for partition in [MirrorPartition::Legacy, MirrorPartition::Folder] {
+        for copy in load_copies_in(dir, partition)? {
+            by_id.entry(copy.item.id.clone()).or_insert(copy.item);
+        }
+    }
+    let mut items: Vec<GramItem> = by_id.into_values().collect();
+    items.sort_by_key(|item| item.created_unix_ms);
+    Ok(items)
 }
 
-/// Every copy, oldest first, each with whether its file is there with the
-/// recorded size and SHA-256 (always true for a copy without a file).
+fn copy_blob_intact(dir: &Path, partition: MirrorPartition, copy: &Copy) -> bool {
+    match (&copy.item.file, &copy.blob) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(file), Some(blob)) => {
+            std::fs::read(partition.files_dir(dir).join(blob)).is_ok_and(|bytes| {
+                bytes.len() as u64 == file.size
+                    && sha256_hex(&bytes).eq_ignore_ascii_case(&file.sha256)
+            })
+        }
+    }
+}
+
+/// Every copy across both partitions, oldest first, each with whether its file
+/// is intact in at least one partition (always true for a copy without a file).
 pub(crate) fn load_verified(dir: &Path) -> io::Result<Vec<(GramItem, bool)>> {
-    Ok(load_copies(dir)?
-        .into_iter()
-        .map(|copy| {
-            let intact = match (&copy.item.file, &copy.blob) {
-                (None, _) => true,
-                (Some(_), None) => false,
-                (Some(file), Some(blob)) => {
-                    std::fs::read(files_dir(dir).join(blob)).is_ok_and(|bytes| {
-                        bytes.len() as u64 == file.size
-                            && sha256_hex(&bytes).eq_ignore_ascii_case(&file.sha256)
-                    })
-                }
-            };
-            (copy.item, intact)
-        })
-        .collect())
+    let mut by_id: std::collections::HashMap<String, (GramItem, bool)> =
+        std::collections::HashMap::new();
+    for partition in [MirrorPartition::Legacy, MirrorPartition::Folder] {
+        for copy in load_copies_in(dir, partition)? {
+            let intact = copy_blob_intact(dir, partition, &copy);
+            by_id
+                .entry(copy.item.id.clone())
+                .and_modify(|existing| {
+                    if !existing.1 && intact {
+                        *existing = (copy.item.clone(), true);
+                    }
+                })
+                .or_insert((copy.item, intact));
+        }
+    }
+    let mut items: Vec<(GramItem, bool)> = by_id.into_values().collect();
+    items.sort_by_key(|(item, _)| item.created_unix_ms);
+    Ok(items)
 }
 
-/// Keep a copy of `item` with its file `bytes`, which must match the
-/// recorded size and SHA-256. Replaces an earlier copy with the same id.
+/// Keep a copy of `item` in `partition` with its file `bytes`, which must match
+/// the recorded size and SHA-256. Replaces an earlier copy with the same id in
+/// that partition.
 ///
 /// Under the store lock, the bytes are written under a fresh name and then
 /// the record naming them is saved. A failed call removes only the file it
 /// wrote and leaves an earlier copy of the same id, record and file, as it
 /// was; the earlier file goes only once the new record is saved.
-pub(crate) fn add(dir: &Path, item: GramItem, bytes: Option<&[u8]>) -> io::Result<()> {
+pub(crate) fn add_in(
+    dir: &Path,
+    partition: MirrorPartition,
+    item: GramItem,
+    bytes: Option<&[u8]>,
+) -> io::Result<()> {
     match (&item.file, bytes) {
         (None, None) => {}
         (Some(file), Some(bytes)) => {
@@ -141,10 +220,11 @@ pub(crate) fn add(dir: &Path, item: GramItem, bytes: Option<&[u8]>) -> io::Resul
     }
     let blob = bytes.map(|_| new_blob_name(&item.id));
     let written = blob.clone();
-    let updated = store::update_side(dir, MIRROR_FILE, |copies: &mut Vec<Copy>| {
+    let blobs_dir = partition.files_dir(dir);
+    let updated = store::update_side(dir, partition.mirror_file(), |copies: &mut Vec<Copy>| {
         if let (Some(blob), Some(bytes)) = (&blob, bytes) {
-            let installed = store::ensure_dir(&files_dir(dir))
-                .and_then(|()| store::write_private(&files_dir(dir).join(blob), bytes));
+            let installed = store::ensure_dir(&blobs_dir)
+                .and_then(|()| store::write_private(&blobs_dir.join(blob), bytes));
             if let Err(err) = installed {
                 return (Err(err), false);
             }
@@ -185,62 +265,84 @@ pub(crate) fn add(dir: &Path, item: GramItem, bytes: Option<&[u8]>) -> io::Resul
     match updated.and_then(|dropped| dropped) {
         Ok(dropped) => {
             for copy in dropped {
-                remove_blob(dir, &copy);
+                remove_blob_in(dir, partition, &copy);
             }
             Ok(())
         }
         Err(err) => {
             // Only the file this call wrote goes; no record names it.
             if let Some(written) = written {
-                let _ = std::fs::remove_file(files_dir(dir).join(written));
+                let _ = std::fs::remove_file(blobs_dir.join(written));
             }
             Err(err)
         }
     }
 }
 
-/// Record that this machine relayed `item` from a pane a guest's grant names
-/// (see `witnessed`). Kept whether or not the guest shares the Gram now.
-pub(crate) fn witness(dir: &Path, item: GramItem) -> io::Result<()> {
+/// Record that this machine relayed `item` into `partition`'s witness log.
+pub(crate) fn witness_in(dir: &Path, partition: MirrorPartition, item: GramItem) -> io::Result<()> {
     let item = GramItem {
         read_by_owner: false,
         ..item
     };
-    store::update_side(dir, WITNESS_FILE, |items: &mut Vec<GramItem>| {
-        items.retain(|existing| existing.id != item.id);
-        items.push(item);
-        items.sort_by_key(|item| item.created_unix_ms);
-        while items.len() > MAX_ITEMS {
-            items.remove(0);
-        }
-        ((), true)
-    })
+    store::update_side(
+        dir,
+        partition.witness_file(),
+        |items: &mut Vec<GramItem>| {
+            items.retain(|existing| existing.id != item.id);
+            items.push(item);
+            items.sort_by_key(|item| item.created_unix_ms);
+            while items.len() > MAX_ITEMS {
+                items.remove(0);
+            }
+            ((), true)
+        },
+    )
 }
 
-/// Grams this machine relayed to the coordinator for a guest's shared agent
-/// or from a guest: the agents' sends with the sender binding taken from the
-/// pane that sent them, and the guests' own posts. Only these are brought
-/// back from the coordinator when Gram sharing is turned on (again).
+/// Grams this machine relayed to the coordinator across both legacy and folder
+/// witness logs, deduplicated by id.
 pub(crate) fn witnessed(dir: &Path) -> io::Result<Vec<GramItem>> {
-    if !dir.join(WITNESS_FILE).exists() {
-        return Ok(Vec::new());
+    let mut by_id: std::collections::HashMap<String, GramItem> = std::collections::HashMap::new();
+    for partition in [MirrorPartition::Legacy, MirrorPartition::Folder] {
+        let file = partition.witness_file();
+        if !dir.join(file).exists() {
+            continue;
+        }
+        let items: Vec<GramItem> = store::load_side(dir, file)?;
+        for item in items {
+            by_id.entry(item.id.clone()).or_insert(item);
+        }
     }
-    store::load_side(dir, WITNESS_FILE)
+    let mut items: Vec<GramItem> = by_id.into_values().collect();
+    items.sort_by_key(|item| item.created_unix_ms);
+    Ok(items)
 }
 
-/// Forget every witnessed Gram `keep` rejects.
+/// Forget every witnessed Gram `keep` rejects across both partitions.
 pub(crate) fn forget_witnessed(dir: &Path, keep: impl Fn(&GramItem) -> bool) -> io::Result<()> {
-    if !dir.join(WITNESS_FILE).exists() {
+    forget_witnessed_in(dir, MirrorPartition::Legacy, &keep)?;
+    forget_witnessed_in(dir, MirrorPartition::Folder, &keep)
+}
+
+/// Forget every witnessed Gram `keep` rejects in a single partition.
+pub(crate) fn forget_witnessed_in(
+    dir: &Path,
+    partition: MirrorPartition,
+    keep: impl Fn(&GramItem) -> bool,
+) -> io::Result<()> {
+    let file = partition.witness_file();
+    if !dir.join(file).exists() {
         return Ok(());
     }
-    store::update_side(dir, WITNESS_FILE, |items: &mut Vec<GramItem>| {
+    store::update_side(dir, file, |items: &mut Vec<GramItem>| {
         let before = items.len();
         items.retain(|item| keep(item));
         ((), items.len() != before)
     })
 }
 
-/// The copy with this id, if kept.
+/// The copy with this id, if kept in either partition.
 pub(crate) fn get(dir: &Path, message_id: &str) -> Option<GramItem> {
     load(dir)
         .ok()?
@@ -248,7 +350,8 @@ pub(crate) fn get(dir: &Path, message_id: &str) -> Option<GramItem> {
         .find(|item| item.id == message_id)
 }
 
-/// `len` bytes of a copy's file from `offset` (fewer at its end).
+/// `len` bytes of a copy's file from `offset` (fewer at its end), searching
+/// both legacy and folder mirror partitions.
 pub(crate) fn read_file(
     dir: &Path,
     message_id: &str,
@@ -256,12 +359,25 @@ pub(crate) fn read_file(
     len: u64,
 ) -> io::Result<Vec<u8>> {
     use std::io::{Read as _, Seek as _, SeekFrom};
-    let blob = load_copies(dir)?
-        .into_iter()
-        .find(|copy| copy.item.id == message_id)
-        .and_then(|copy| copy.blob)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no kept file"))?;
-    let mut file = std::fs::File::open(files_dir(dir).join(blob))?;
+    let mut found = None;
+    for partition in [MirrorPartition::Legacy, MirrorPartition::Folder] {
+        if let Some(blob) = load_copies_in(dir, partition)?
+            .into_iter()
+            .find(|copy| copy.item.id == message_id)
+            .and_then(|copy| copy.blob)
+        {
+            let path = partition.files_dir(dir).join(blob);
+            if path.exists() {
+                found = Some(path);
+                break;
+            }
+            if found.is_none() {
+                found = Some(path);
+            }
+        }
+    }
+    let path = found.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no kept file"))?;
+    let mut file = std::fs::File::open(path)?;
     let length = file.metadata()?.len();
     if offset > length {
         return Err(io::Error::new(
@@ -275,25 +391,37 @@ pub(crate) fn read_file(
     Ok(bytes)
 }
 
-/// Drop the copy of `message_id`, if kept.
+/// Drop the copy of `message_id`, if kept in either partition.
 pub(crate) fn remove(dir: &Path, message_id: &str) -> io::Result<()> {
     prune(dir, |item| item.id != message_id)
 }
 
-/// Drop every copy `keep` rejects, with its file, and reap the files no
-/// record names (left by a write that stopped before its record was saved).
+/// Drop every copy `keep` rejects across both partitions.
 pub(crate) fn prune(dir: &Path, keep: impl Fn(&GramItem) -> bool) -> io::Result<()> {
-    if !dir.join(MIRROR_FILE).exists() && !files_dir(dir).exists() {
+    prune_in(dir, MirrorPartition::Legacy, &keep)?;
+    prune_in(dir, MirrorPartition::Folder, &keep)
+}
+
+/// Drop every copy `keep` rejects in `partition`, with its file, and reap files
+/// no record in that partition names.
+pub(crate) fn prune_in(
+    dir: &Path,
+    partition: MirrorPartition,
+    keep: impl Fn(&GramItem) -> bool,
+) -> io::Result<()> {
+    let mirror_file = partition.mirror_file();
+    let blobs_dir = partition.files_dir(dir);
+    if !dir.join(mirror_file).exists() && !blobs_dir.exists() {
         return Ok(());
     }
-    let dropped = store::update_side(dir, MIRROR_FILE, |copies: &mut Vec<Copy>| {
+    let dropped = store::update_side(dir, mirror_file, |copies: &mut Vec<Copy>| {
         // Under the lock no write is between its file and its record, so a
         // file no record names now is left over.
         let named: std::collections::HashSet<&str> = copies
             .iter()
             .filter_map(|copy| copy.blob.as_deref())
             .collect();
-        if let Ok(entries) = std::fs::read_dir(files_dir(dir)) {
+        if let Ok(entries) = std::fs::read_dir(&blobs_dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 if !named.contains(name.to_string_lossy().as_ref()) {
@@ -307,26 +435,31 @@ pub(crate) fn prune(dir: &Path, keep: impl Fn(&GramItem) -> bool) -> io::Result<
         (dropped, changed)
     })?;
     for copy in dropped {
-        remove_blob(dir, &copy);
+        remove_blob_in(dir, partition, &copy);
     }
     Ok(())
 }
 
-fn remove_blob(dir: &Path, copy: &Copy) {
+fn remove_blob_in(dir: &Path, partition: MirrorPartition, copy: &Copy) {
     if let Some(blob) = &copy.blob {
-        let _ = std::fs::remove_file(files_dir(dir).join(blob));
+        let _ = std::fs::remove_file(partition.files_dir(dir).join(blob));
     }
 }
 
 /// The path of a copy's file, for tests that damage it.
 #[cfg(test)]
 pub(crate) fn file_of(dir: &Path, message_id: &str) -> Option<PathBuf> {
-    load_copies(dir)
-        .ok()?
-        .into_iter()
-        .find(|copy| copy.item.id == message_id)
-        .and_then(|copy| copy.blob)
-        .map(|blob| files_dir(dir).join(blob))
+    for partition in [MirrorPartition::Legacy, MirrorPartition::Folder] {
+        if let Some(blob) = load_copies_in(dir, partition)
+            .ok()?
+            .into_iter()
+            .find(|copy| copy.item.id == message_id)
+            .and_then(|copy| copy.blob)
+        {
+            return Some(partition.files_dir(dir).join(blob));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -366,7 +499,10 @@ mod tests {
             reply_preview: None,
             notification: None,
             sender_default_session: None,
+            sender_agent_name: None,
             posted_by_guest_id: None,
+            recipient_terminal_id: None,
+            local_received_unix_ms: None,
         }
     }
 

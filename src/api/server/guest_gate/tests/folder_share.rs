@@ -42,7 +42,13 @@ fn admit_folder_guest_named(
         "secret": invite.secret,
         "device": "iPhone"
     });
-    match admit_in(harness.dir.0.clone(), [device; 32], &hello) {
+    match crate::guest::admit_with_groups(
+        harness.dir.0.clone(),
+        &crate::guest::account::Env::PRODUCTION,
+        [device; 32],
+        &hello,
+        Some(&snapshot),
+    ) {
         Admission::Admitted { principal, .. } => principal,
         Admission::Refused(error) => panic!("refused: {error}"),
     }
@@ -230,9 +236,12 @@ fn folder_invite_owner_rpc_validation_and_live_guest_list() {
 
     // Point relay_url at a fast local stub so `create_folder_invite` never hits network.
     let stub = crate::guest::link::invite::tests::StubInviteRelay::start(201);
-    let groups =
-        crate::api::server::remote_gate::ensure_folder_groups_snapshot(&harness.api_tx, "f1")
-            .expect("folder snapshot");
+    let (_, groups) = crate::api::server::remote_gate::ensure_folder_groups_snapshot(
+        &harness.api_tx,
+        "f1",
+        false,
+    )
+    .expect("folder snapshot");
     let relay = crate::guest::InviteRelay {
         url: stub.url.clone(),
         link_wait: Duration::ZERO,
@@ -263,7 +272,9 @@ fn folder_invite_owner_rpc_validation_and_live_guest_list() {
         serde_json::from_slice(&crate::guest::store::b64url_decode(encoded).unwrap()).unwrap();
     assert_eq!(payload["folder_id"], "f1");
     assert_eq!(payload["folder_name"], "Reviews");
-    let admitted = crate::guest::admit(
+    let admitted = crate::guest::admit_with_groups(
+        crate::guest::store::guest_dir(),
+        &crate::guest::account::Env::PRODUCTION,
         [15; 32],
         &json!({
             "v": 1,
@@ -271,14 +282,15 @@ fn folder_invite_owner_rpc_validation_and_live_guest_list() {
             "secret": payload["secret"],
             "device": "iPhone"
         }),
+        Some(&groups),
     );
     let guest_id = match admitted {
-        LinkAdmission::Admitted { reply, .. } => {
+        Admission::Admitted { reply, .. } => {
             assert_eq!(reply["features"]["folder"], true);
             assert_eq!(reply["folder"]["id"], "f1");
             reply["guest_id"].as_str().unwrap().to_string()
         }
-        LinkAdmission::Refused(err) => panic!("refused: {err}"),
+        Admission::Refused(err) => panic!("refused: {err}"),
     };
 
     // Rename folder and add a member -> `guest.list` shows live name & members!
@@ -290,7 +302,7 @@ fn folder_invite_owner_rpc_validation_and_live_guest_list() {
     );
     let list = owner_guest_rpc(
         &harness,
-        json!({"id": "l1", "method": "guest.list", "params": {}}),
+        json!({"id": "l1", "method": "guest.list", "params": {"include_folders": true}}),
     );
     let g = &list["result"]["guests"][0];
     assert_eq!(g["guest_id"], guest_id);
@@ -322,7 +334,7 @@ fn folder_invite_owner_rpc_validation_and_live_guest_list() {
     let _rev = set_groups(&harness, rev, json!([]), json!([]));
     let list_deleted = owner_guest_rpc(
         &harness,
-        json!({"id": "l2", "method": "guest.list", "params": {}}),
+        json!({"id": "l2", "method": "guest.list", "params": {"include_folders": true}}),
     );
     let g_del = &list_deleted["result"]["guests"][0];
     assert_eq!(g_del["grant"]["folder_id"], "f1");
@@ -1162,9 +1174,9 @@ fn folder_share_seeded_property_test_250_steps_fail_closed() {
                     )
                     .unwrap();
                     revoked = true;
-                } else if revoked {
+                } else if revoked && f1_exists {
                     guest = admit_folder_guest(&harness, "f1", "Shared", false, 30);
-                    f1_incarnation_alive = f1_exists;
+                    f1_incarnation_alive = true;
                     revoked = false;
                 }
             }
@@ -1342,7 +1354,10 @@ fn named_session_gram_and_attachment_are_hidden_from_default_session_folder_gues
             reply_preview: None,
             notification: None,
             sender_default_session: default_flag,
+            sender_agent_name: Some("llm-opt".into()),
             posted_by_guest_id: None,
+            recipient_terminal_id: None,
+            local_received_unix_ms: None,
         })
         .unwrap();
     }
@@ -1861,9 +1876,12 @@ fn deleting_and_recreating_folder_with_same_id_does_not_regrant_access() {
 
     // Create & admit via real `create_folder_invite` -> binds incarnation #1.
     let stub = crate::guest::link::invite::tests::StubInviteRelay::start(201);
-    let snap =
-        crate::api::server::remote_gate::ensure_folder_groups_snapshot(&harness.api_tx, "reviews")
-            .unwrap();
+    let (_, snap) = crate::api::server::remote_gate::ensure_folder_groups_snapshot(
+        &harness.api_tx,
+        "reviews",
+        false,
+    )
+    .unwrap();
     let relay = crate::guest::InviteRelay {
         url: stub.url.clone(),
         link_wait: Duration::ZERO,
@@ -1876,15 +1894,17 @@ fn deleting_and_recreating_folder_with_same_id_does_not_regrant_access() {
     let encoded = url.rsplit('#').next().unwrap();
     let payload: Value =
         serde_json::from_slice(&crate::guest::store::b64url_decode(encoded).unwrap()).unwrap();
-    let guest = match crate::guest::admit(
+    let guest = match crate::guest::admit_with_groups(
+        crate::guest::store::guest_dir(),
+        &crate::guest::account::Env::PRODUCTION,
         [60; 32],
         &json!({"v": 1, "invite_id": invite.invite_id, "secret": payload["secret"], "device": "iPhone"}),
+        Some(&snap),
     ) {
-        LinkAdmission::Admitted {
-            principal: crate::guest::Principal::Guest(guest),
-            ..
-        } => guest,
-        _ => panic!("expected folder guest admission"),
+        crate::guest::Admission::Admitted { principal, .. } => principal,
+        crate::guest::Admission::Refused(err) => {
+            panic!("expected folder guest admission, got {err}")
+        }
     };
 
     // Rename & edit members -> incarnation stays identical, access continues!
@@ -1912,7 +1932,7 @@ fn deleting_and_recreating_folder_with_same_id_does_not_regrant_access() {
     // Owner `guest.list` reports `folder_deleted: true` and `folder_members: []`.
     let list = owner_guest_rpc(
         &harness,
-        json!({"id": "gl", "method": "guest.list", "params": {}}),
+        json!({"id": "gl", "method": "guest.list", "params": {"include_folders": true}}),
     );
     let g = &list["result"]["guests"][0];
     assert_eq!(g["grant"]["folder_deleted"], true, "{list}");
@@ -2110,9 +2130,12 @@ fn folder_id_matches_verbatim_without_trimming_and_rejects_both_present() {
 
     // Requesting `"reviews "` matches ONLY `"reviews "` (NOT trimmed to `"reviews"`)!
     let stub = crate::guest::link::invite::tests::StubInviteRelay::start(201);
-    let snap =
-        crate::api::server::remote_gate::ensure_folder_groups_snapshot(&harness.api_tx, "reviews ")
-            .unwrap();
+    let (_, snap) = crate::api::server::remote_gate::ensure_folder_groups_snapshot(
+        &harness.api_tx,
+        "reviews ",
+        false,
+    )
+    .unwrap();
     let relay = crate::guest::InviteRelay {
         url: stub.url.clone(),
         link_wait: Duration::ZERO,
@@ -2230,5 +2253,976 @@ fn guest_update_fetches_agent_groups_only_after_success_and_only_for_folder_gran
     assert!(
         api_rx.try_recv().is_err(),
         "single-agent guest.update must not query agent_groups"
+    );
+}
+
+/// Reads the `terminal_id` string for workspace `ws_idx`'s root pane.
+fn terminal_id(harness: &Harness, ws_idx: usize) -> String {
+    let (tx, rx) = std_mpsc::channel();
+    harness
+        .control
+        .send(Box::new(move |app: &mut App| {
+            let pane = app.state.workspaces[ws_idx].tabs[0].root_pane;
+            let tid = app.state.workspaces[ws_idx].tabs[0].panes[&pane]
+                .attached_terminal_id
+                .as_str()
+                .to_string();
+            let _ = tx.send(tid);
+        }))
+        .unwrap();
+    rx.recv_timeout(Duration::from_secs(5)).unwrap()
+}
+
+/// [2] P1: Relayed `gram.upload_chunk` and `gram.post` verify live folder scope
+/// in the app loop BEFORE forwarding to the coordinator; mirrored full-file,
+/// thumbnail, and chunk replies also enforce live folder scope before returning.
+#[test]
+fn relayed_post_upload_and_mirrored_file_replies_enforce_live_folder_scope() {
+    use base64::Engine as _;
+
+    let (_config, harness, _coordinator) = relay_remote("folder-relay-stale-auth");
+    let rev = set_groups(
+        &harness,
+        0,
+        json!([{"id": "f1", "name": "Reviews", "order": 0, "members": ["llm-opt"]}]),
+        json!([]),
+    );
+    let guest = admit_folder_guest(&harness, "f1", "Reviews", true, 63);
+
+    // 1. Seed a mirrored image attachment in the folder partition for `llm-opt`.
+    let png_bytes: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
+        0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    let sha: String = {
+        use sha2::{Digest as _, Sha256};
+        Sha256::digest(png_bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let mirrored_item = crate::persist::gram::GramItem {
+        id: "relay-img-1".into(),
+        direction: crate::persist::gram::GramDirection::AgentToOwner,
+        from: "llm-opt".into(),
+        to: None,
+        text: "image".into(),
+        grabbed_by: None,
+        grabbed_unix_ms: None,
+        created_unix_ms: now_ms() + 100,
+        read_by_owner: false,
+        file: Some(crate::persist::gram::GramFile {
+            name: "dot.png".into(),
+            size: png_bytes.len() as u64,
+            mime: "image/png".into(),
+            sha256: sha,
+        }),
+        expired_file: None,
+        origin_id: String::new(),
+        sender: Some(crate::persist::gram::GramSender {
+            terminal_id: terminal_id(&harness, 0),
+            agent: Some("pi".into()),
+            session: None,
+            agent_incarnation: None,
+        }),
+        relayed_from: None,
+        relayed_pane_id: None,
+        relayed_sender: None,
+        recipient_identity: None,
+        reply_to: None,
+        reply_preview: None,
+        notification: None,
+        sender_default_session: Some(true),
+        sender_agent_name: Some("llm-opt".into()),
+        posted_by_guest_id: None,
+        recipient_terminal_id: None,
+        local_received_unix_ms: Some(now_ms() + 100),
+    };
+    crate::guest::mirror::add_in(
+        &guest.dir,
+        crate::guest::mirror::MirrorPartition::Folder,
+        mirrored_item,
+        Some(png_bytes),
+    )
+    .unwrap();
+
+    // 2. Remove `llm-opt` right before the scoped check for mirrored full file,
+    //    thumbnail, and chunk replies: EVERY ONE MUST return `guest_forbidden`!
+    let mut current_rev = rev;
+    for (req_id, method, params) in [
+        ("mf1", "gram.get_file", json!({"id": "relay-img-1"})),
+        (
+            "mf2",
+            "gram.get_file",
+            json!({"id": "relay-img-1", "thumbnail": {"max_px": 64}}),
+        ),
+        (
+            "mf3",
+            "gram.get_file_chunk",
+            json!({"id": "relay-img-1", "offset": 0}),
+        ),
+    ] {
+        // Restore membership before each call, then drop it atomically right
+        // before the `GuestFolderScoped` verification in the app loop!
+        current_rev = set_groups(
+            &harness,
+            current_rev,
+            json!([{"id": "f1", "name": "Reviews", "order": 0, "members": ["llm-opt"]}]),
+            json!([]),
+        );
+        let r = current_rev;
+        *harness.before_protected.lock().unwrap() = Some(Box::new(move |app: &mut App| {
+            app.agent_groups
+                .set(
+                    r,
+                    vec![AgentGroupFolder {
+                        id: "f1".into(),
+                        name: "Reviews".into(),
+                        order: 0,
+                        members: vec![],
+                    }],
+                    vec![],
+                    |_| true,
+                )
+                .unwrap();
+        }));
+        let reply = harness.call(
+            &guest,
+            json!({"id": req_id, "method": method, "params": params}),
+        );
+        assert_eq!(
+            code(&reply),
+            "guest_forbidden",
+            "{req_id} mirrored reply must fail closed on live scope loss: {reply:?}"
+        );
+        current_rev += 1;
+    }
+
+    // 3. Relayed `gram.upload_chunk`:
+    //    (a) emptying the folder right before scoped check -> `guest_paused`
+    //        (live folder, zero running members) BEFORE forwarding to coordinator!
+    current_rev = set_groups(
+        &harness,
+        current_rev,
+        json!([{"id": "f1", "name": "Reviews", "order": 0, "members": ["llm-opt"]}]),
+        json!([]),
+    );
+    let r = current_rev;
+    *harness.before_protected.lock().unwrap() = Some(Box::new(move |app: &mut App| {
+        app.agent_groups
+            .set(
+                r,
+                vec![AgentGroupFolder {
+                    id: "f1".into(),
+                    name: "Reviews".into(),
+                    order: 0,
+                    members: vec![],
+                }],
+                vec![],
+                |_| true,
+            )
+            .unwrap();
+    }));
+    let up_paused = harness.call(
+        &guest,
+        json!({
+            "id": "ru1",
+            "method": "gram.upload_chunk",
+            "params": {
+                "upload_id": "u-stale",
+                "offset": 0,
+                "data_base64": base64::engine::general_purpose::STANDARD.encode(b"hi")
+            }
+        }),
+    );
+    assert_eq!(code(&up_paused), "guest_paused", "{up_paused:?}");
+    current_rev += 1;
+
+    //    (b) deleting the folder right before scoped check -> `guest_forbidden`
+    //        BEFORE forwarding to coordinator! (Tested below on a fresh guest so
+    //        `f1`'s incarnation stays intact for step 4.)
+    let guest_for_del = admit_folder_guest(&harness, "f1", "Reviews", true, 72);
+
+    // 4. Relayed `gram.post`: remove member right before scoped check ->
+    //    must reject `guest_forbidden` BEFORE forwarding to coordinator!
+    current_rev = set_groups(
+        &harness,
+        current_rev,
+        json!([{"id": "f1", "name": "Reviews", "order": 0, "members": ["llm-opt"]}]),
+        json!([]),
+    );
+    let r = current_rev;
+    *harness.before_protected.lock().unwrap() = Some(Box::new(move |app: &mut App| {
+        app.agent_groups
+            .set(
+                r,
+                vec![AgentGroupFolder {
+                    id: "f1".into(),
+                    name: "Reviews".into(),
+                    order: 0,
+                    members: vec![],
+                }],
+                vec![],
+                |_| true,
+            )
+            .unwrap();
+    }));
+    let post_reply = harness.call(
+        &guest,
+        json!({
+            "id": "rp1",
+            "method": "gram.post",
+            "params": {"text": "must not relay", "to": "llm-opt"}
+        }),
+    );
+    assert_eq!(code(&post_reply), "guest_forbidden", "{post_reply:?}");
+    current_rev += 1;
+
+    // 5. Relayed `gram.upload_chunk` when folder is deleted right before scoped check -> `guest_forbidden`!
+    current_rev = set_groups(
+        &harness,
+        current_rev,
+        json!([{"id": "f1", "name": "Reviews", "order": 0, "members": ["llm-opt"]}]),
+        json!([]),
+    );
+    let r = current_rev;
+    *harness.before_protected.lock().unwrap() = Some(Box::new(move |app: &mut App| {
+        app.agent_groups.set(r, vec![], vec![], |_| true).unwrap();
+    }));
+    let up_forb = harness.call(
+        &guest_for_del,
+        json!({
+            "id": "ru2",
+            "method": "gram.upload_chunk",
+            "params": {
+                "upload_id": "u-deleted",
+                "offset": 0,
+                "data_base64": base64::engine::general_purpose::STANDARD.encode(b"hi")
+            }
+        }),
+    );
+    assert_eq!(code(&up_forb), "guest_forbidden", "{up_forb:?}");
+}
+
+/// [6] P1: If the sending pane/agent exits DURING the coordinator relay round
+/// trip, `after_relayed_gram` still records backfill witness evidence using the
+/// pre-send `RelaySender` identity and name captured before forwarding.
+#[test]
+fn relayed_send_records_witness_even_when_sender_exits_during_relay() {
+    let (_config, harness, coordinator) = relay_remote("folder-relay-exit-witness");
+    set_groups(
+        &harness,
+        0,
+        json!([{"id": "f1", "name": "Reviews", "order": 0, "members": ["llm-opt"]}]),
+        json!([]),
+    );
+    let guest = admit_folder_guest(&harness, "f1", "Reviews", true, 64);
+
+    // Clear `other-agent` pane's terminal inside coordinator send handling so
+    // the post-send `probe_target` finds NO agent after the relay returns!
+    let control = harness.control.clone();
+    let other_tid = terminal_id(&harness, 1);
+    coordinator.on_next_send(move || {
+        let (tx, rx) = std_mpsc::channel();
+        control
+            .send(Box::new(move |app: &mut App| {
+                app.state.terminals.remove(other_tid.as_str());
+                let _ = tx.send(());
+            }))
+            .unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+
+    let sent = local_call(
+        &harness,
+        json!({
+            "id": "s-exit",
+            "method": "gram.send",
+            "params": {"text": "last words before exit", "caller_pane_id": harness.pane_ids[1]}
+        }),
+    );
+    let msg_id = sent["result"]["message"]["id"]
+        .as_str()
+        .expect("relayed send must succeed")
+        .to_string();
+
+    // Witness MUST have been recorded in `folder-gram-witnessed.json` despite exit!
+    let witnessed = crate::guest::mirror::witnessed(&guest.dir).unwrap();
+    let rec = witnessed
+        .iter()
+        .find(|item| item.id == msg_id)
+        .expect("witness must be recorded from pre-send RelaySender evidence");
+    assert_eq!(rec.sender_agent_name.as_deref(), Some("other-agent"));
+    assert_eq!(rec.sender_default_session, Some(true));
+}
+
+/// [18] P1 & [15] P3: Local `gram.post` pins `target_terminal_id` so if the
+/// scoped terminal renames between probe and commit (and an unshared agent
+/// steals the old name), the post commits to the scoped terminal's live name
+/// (never the unshared agent!) and preserves `recipient_terminal_id` for
+/// attachment download audits even after the member exits.
+#[test]
+fn local_gram_post_follows_scoped_terminal_on_rename_and_audits_persisted_recipient() {
+    use base64::Engine as _;
+
+    let _config = ConfigHome::new("folder-post-rename-audit");
+    let harness = start("folder-post-rename-audit");
+    set_groups(
+        &harness,
+        0,
+        json!([{"id": "f1", "name": "Reviews", "order": 0, "members": ["llm-opt"]}]),
+        json!([]),
+    );
+    let guest = admit_folder_guest(&harness, "f1", "Reviews", true, 65);
+    let shared_tid = terminal_id(&harness, 0);
+    let unshared_tid = terminal_id(&harness, 1);
+
+    // Stage an attachment first.
+    let up = harness.call(
+        &guest,
+        json!({
+            "id": "u1",
+            "method": "gram.upload_chunk",
+            "params": {
+                "upload_id": "up-rename",
+                "offset": 0,
+                "data_base64": base64::engine::general_purpose::STANDARD.encode(b"audit-payload")
+            }
+        }),
+    );
+    assert_eq!(code(&up), "<success>", "{up:?}");
+
+    // Right before `GramPost` executes in the app loop: rename `shared_tid`
+    // (`llm-opt` -> `llm-renamed`, folder follows!) and rename `unshared_tid`
+    // (`other-agent` -> `llm-opt`, stealing the old name!).
+    let s_tid = shared_tid.clone();
+    let u_tid = unshared_tid.clone();
+    *harness.before_protected.lock().unwrap() = Some(Box::new(move |app: &mut App| {
+        if let Some(t) = app.state.terminals.get_mut(s_tid.as_str()) {
+            t.agent_name = Some("llm-renamed".into());
+        }
+        let _ =
+            app.agent_groups
+                .follow_rename(&s_tid, Some("llm-opt"), Some("llm-renamed"), |_| true);
+        if let Some(t) = app.state.terminals.get_mut(u_tid.as_str()) {
+            t.agent_name = Some("llm-opt".into());
+        }
+    }));
+
+    let posted = harness.call(
+        &guest,
+        json!({
+            "id": "p1",
+            "method": "gram.post",
+            "params": {
+                "text": "for shared agent only",
+                "to": "llm-opt",
+                "file": {
+                    "upload_id": "up-rename",
+                    "name": "a.txt",
+                    "mime": "text/plain"
+                }
+            }
+        }),
+    );
+    assert_eq!(code(&posted), "<success>", "{posted:?}");
+    let msg_id = posted[0]["result"]["message"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Committed to `llm-renamed` (`shared_tid`), NEVER unshared `llm-opt`!
+    assert_eq!(posted[0]["result"]["message"]["to"], "llm-renamed");
+    let stored = crate::persist::gram::load()
+        .into_iter()
+        .find(|item| item.id == msg_id)
+        .unwrap();
+    assert_eq!(stored.to.as_deref(), Some("llm-renamed"));
+    assert_eq!(
+        stored.recipient_terminal_id.as_deref(),
+        Some(shared_tid.as_str())
+    );
+
+    // [15] Remove `shared_tid` completely from terminals, then download our own
+    // attachment: audit entry MUST still record `pane == shared_tid`!
+    let (tx, rx) = std_mpsc::channel();
+    let s_tid2 = shared_tid.clone();
+    harness
+        .control
+        .send(Box::new(move |app: &mut App| {
+            app.state.terminals.remove(s_tid2.as_str());
+            let _ = tx.send(());
+        }))
+        .unwrap();
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let dl = harness.call(
+        &guest,
+        json!({"id": "dl1", "method": "gram.get_file", "params": {"id": msg_id}}),
+    );
+    assert_eq!(code(&dl), "<success>", "{dl:?}");
+    let entries = crate::guest::audit::read(&guest.dir, Some(&guest.guest_id), None, 50).unwrap();
+    let file_audit = entries
+        .iter()
+        .find(|e| e.event == GuestAuditEvent::GramFile)
+        .expect("GramFile audit entry must be logged");
+    assert_eq!(
+        file_audit.pane, shared_tid,
+        "audit must use persisted recipient_terminal_id even after member exits"
+    );
+}
+
+/// [20] P1: Destructive reconciliation pruning MUST NOT delete a Gram that was
+/// mirrored and witnessed AFTER the coordinator mailbox query began.
+#[test]
+fn reconciliation_preserves_gram_mirrored_while_mailbox_query_is_in_flight() {
+    let (_config, harness, coordinator) = relay_remote("folder-reconcile-concurrent-mirror");
+    set_groups(
+        &harness,
+        0,
+        json!([{"id": "f1", "name": "Reviews", "order": 0, "members": ["llm-opt"]}]),
+        json!([]),
+    );
+    let guest = admit_folder_guest(&harness, "f1", "Reviews", true, 66);
+
+    // Seed an older relayed Gram so `reconcile_copies` actually queries coordinator.
+    let first = local_call(
+        &harness,
+        json!({"id": "s1", "method": "gram.send", "params": {"text": "older msg", "caller_pane_id": harness.pane_ids[0]}}),
+    );
+    assert!(first["result"]["message"]["id"].as_str().is_some());
+
+    // While coordinator `gram.list` is running, mirror & witness a brand-new
+    // Gram locally that is NOT in the coordinator's response!
+    let guest_dir = guest.dir.clone();
+    let tid = terminal_id(&harness, 0);
+    coordinator.on_next_list(move || {
+        let new_item = crate::persist::gram::GramItem {
+            id: "relay-inflight-new".into(),
+            direction: crate::persist::gram::GramDirection::AgentToOwner,
+            from: "llm-opt".into(),
+            to: None,
+            text: "mirrored during mailbox read".into(),
+            grabbed_by: None,
+            grabbed_unix_ms: None,
+            created_unix_ms: now_ms() + 50,
+            read_by_owner: false,
+            file: None,
+            expired_file: None,
+            origin_id: String::new(),
+            sender: Some(crate::persist::gram::GramSender {
+                terminal_id: tid,
+                agent: Some("pi".into()),
+                session: None,
+                agent_incarnation: None,
+            }),
+            relayed_from: None,
+            relayed_pane_id: None,
+            relayed_sender: None,
+            recipient_identity: None,
+            reply_to: None,
+            reply_preview: None,
+            notification: None,
+            sender_default_session: Some(true),
+            sender_agent_name: Some("llm-opt".into()),
+            posted_by_guest_id: None,
+            recipient_terminal_id: None,
+            local_received_unix_ms: Some(now_ms() + 50),
+        };
+        crate::guest::mirror::witness_in(
+            &guest_dir,
+            crate::guest::mirror::MirrorPartition::Folder,
+            new_item.clone(),
+        )
+        .unwrap();
+        crate::guest::mirror::add_in(
+            &guest_dir,
+            crate::guest::mirror::MirrorPartition::Folder,
+            new_item,
+            None,
+        )
+        .unwrap();
+    });
+
+    let listed = guest_list(&harness, &guest, json!({}));
+    assert!(
+        texts(&listed).contains(&"mirrored during mailbox read".to_string()),
+        "concurrently mirrored Gram must NOT be pruned by older mailbox query: {listed}"
+    );
+    assert!(
+        crate::guest::mirror::witnessed(&guest.dir)
+            .unwrap()
+            .iter()
+            .any(|item| item.id == "relay-inflight-new"),
+        "concurrently witnessed Gram must NOT be forgotten"
+    );
+}
+
+/// [21] P1: After a single-agent grant renames, reconciliation MUST prune
+/// former-name Grams that were deleted on the coordinator (along with their
+/// mirrored attachments and witnesses).
+#[test]
+fn reconciliation_prunes_coordinator_deleted_single_agent_gram_after_rename() {
+    let (_config, harness, coordinator) = relay_remote("single-reconcile-rename-delete");
+    let guest = harness.admit_with(0, true);
+
+    // Send a relayed Gram under original name `llm-opt`.
+    let sent = local_call(
+        &harness,
+        json!({"id": "s-pre-rename", "method": "gram.send", "params": {"text": "old name msg", "caller_pane_id": harness.pane_ids[0]}}),
+    );
+    let msg_id = sent["result"]["message"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        texts(&guest_list(&harness, &guest, json!({}))),
+        ["old name msg"]
+    );
+
+    // Rename `llm-opt` -> `llm-renamed` (guest grant follows via `former_names`).
+    let renamed = owner(
+        &harness,
+        json!({"id": "rn", "method": "agent.rename", "params": {"target": "llm-opt", "name": "llm-renamed"}}),
+    );
+    assert!(renamed.get("result").is_some(), "{renamed}");
+    let updated_guest = guest.current().expect("grant still active after rename");
+
+    // Delete `msg_id` on the coordinator and clear reconcile throttle.
+    coordinator.names(&harness.pane_ids[0], "mac-studio/llm-renamed");
+    coordinator.owner_deletes(&msg_id);
+    RECONCILED.lock().unwrap().clear();
+
+    // Next `gram.list` reconciles under `llm-renamed` and MUST prune the
+    // coordinator-deleted former-name Gram and its witness!
+    let after = guest_list(&harness, &updated_guest, json!({}));
+    assert!(
+        texts(&after).is_empty(),
+        "coordinator-deleted former-name Gram must be pruned after rename: {after}"
+    );
+    assert!(
+        crate::guest::mirror::witnessed(&updated_guest.dir)
+            .unwrap()
+            .iter()
+            .all(|item| item.id != msg_id),
+        "deleted former-name witness must also be forgotten"
+    );
+}
+
+/// [22] P1: A stalled coordinator is bounded by a shared request-wide reconcile
+/// budget (stopping before querying remaining members) while keeping partial
+/// successful results from members queried before the budget expired.
+#[test]
+fn stalled_coordinator_respects_shared_reconcile_budget_and_keeps_partial_results() {
+    let (_config, harness, coordinator) = relay_remote("folder-reconcile-shared-budget");
+    set_groups(
+        &harness,
+        0,
+        json!([{"id": "f1", "name": "Reviews", "order": 0, "members": ["llm-opt", "other-agent"]}]),
+        json!([]),
+    );
+    let guest = admit_folder_guest(&harness, "f1", "Reviews", true, 67);
+
+    // Seed a mirrored Gram for `llm-opt` and drop it on coordinator so we can
+    // observe member 1's partial result being applied!
+    let s1 = local_call(
+        &harness,
+        json!({"id": "s1", "method": "gram.send", "params": {"text": "deleted on coord", "caller_pane_id": harness.pane_ids[0]}}),
+    );
+    let m1 = s1["result"]["message"]["id"].as_str().unwrap().to_string();
+    let s2 = local_call(
+        &harness,
+        json!({"id": "s2", "method": "gram.send", "params": {"text": "stalled member", "caller_pane_id": harness.pane_ids[1]}}),
+    );
+    let m2 = s2["result"]["message"]["id"].as_str().unwrap().to_string();
+    coordinator.owner_deletes(&m1);
+    coordinator.owner_deletes(&m2);
+
+    // Delay the SECOND coordinator `gram.list` call longer than the budget.
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&calls);
+    coordinator.on_every_list(move || {
+        if calls_ref.fetch_add(1, Ordering::SeqCst) >= 1 {
+            std::thread::sleep(Duration::from_millis(600));
+        }
+    });
+
+    let groups = load_agent_groups_snapshot(&harness.api_tx);
+    RECONCILED.lock().unwrap().clear();
+    let started = Instant::now();
+    reconcile_copies_with_budget(
+        &guest,
+        &harness.api_tx,
+        groups.as_ref(),
+        Duration::from_millis(200),
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(550),
+        "reconcile must stop at shared budget (took {elapsed:?})"
+    );
+    // Member 1 (`m1`) succeeded before budget expired -> pruned; stalled
+    // member 2 (`m2`) did NOT complete -> safely retained!
+    let remaining_ids: Vec<String> = crate::guest::mirror::load(&guest.dir)
+        .unwrap()
+        .into_iter()
+        .map(|item| item.id)
+        .collect();
+    assert!(
+        !remaining_ids.contains(&m1),
+        "partial member 1 result applied"
+    );
+    assert!(
+        remaining_ids.contains(&m2),
+        "stalled member 2 record must not be pruned without authoritative completion"
+    );
+}
+
+/// [30] P2: `guest.invite.create { folder_id, resolve_folder_name: true }`
+/// atomically resolves unique display names and rejects ambiguous duplicate
+/// names on the destination in one RPC without a separate pre-lookup.
+#[test]
+fn guest_invite_create_resolves_folder_display_name_atomically_on_destination() {
+    let _config = ConfigHome::new("folder-atomic-name-resolve");
+    let harness = start("folder-atomic-name-resolve");
+    set_groups(
+        &harness,
+        0,
+        json!([
+            {"id": "f-unique", "name": "Unique Reviews", "order": 0, "members": ["llm-opt"]},
+            {"id": "f-dup-1", "name": "Shared Name", "order": 1, "members": []},
+            {"id": "f-dup-2", "name": "Shared Name", "order": 2, "members": []}
+        ]),
+        json!([]),
+    );
+
+    // 1. Unique display name resolves atomically to `f-unique` and binds its incarnation.
+    let (resolved_id, snap) = crate::api::server::remote_gate::ensure_folder_groups_snapshot(
+        &harness.api_tx,
+        "Unique Reviews",
+        true,
+    )
+    .expect("unique display name must resolve");
+    assert_eq!(resolved_id, "f-unique");
+    assert!(snap.incarnation("f-unique").is_some());
+
+    // 2. Ambiguous display name fails closed with `folder_ambiguous`.
+    let (code, _) = crate::api::server::remote_gate::ensure_folder_groups_snapshot(
+        &harness.api_tx,
+        "Shared Name",
+        true,
+    )
+    .expect_err("ambiguous display name must fail");
+    assert_eq!(code, "folder_ambiguous");
+
+    // 3. Without `resolve_folder_name`, display name does NOT match (verbatim id only).
+    let (code, _) = crate::api::server::remote_gate::ensure_folder_groups_snapshot(
+        &harness.api_tx,
+        "Unique Reviews",
+        false,
+    )
+    .expect_err("verbatim folder_id mode must not match display name");
+    assert_eq!(code, "folder_not_found");
+}
+
+/// [32] P2: A folder guest's `pane.send_keys` batch rejected by
+/// `GuestFolderScoped` before writing any key MUST NOT advance `MENU_COMMITS`
+/// and consume the menu choice.
+#[test]
+fn rejected_folder_guest_menu_keys_do_not_consume_menu_commit_marker() {
+    let _config = ConfigHome::new("folder-menu-commit-reject");
+    let harness = start("folder-menu-commit-reject");
+    let rev = set_groups(
+        &harness,
+        0,
+        json!([{"id": "f1", "name": "Reviews", "order": 0, "members": ["llm-opt"]}]),
+        json!([]),
+    );
+    let guest = admit_folder_guest(&harness, "f1", "Reviews", false, 68);
+
+    // Put `llm-opt` into Blocked (awaiting menu input).
+    let (tx, rx) = std_mpsc::channel();
+    let tid = terminal_id(&harness, 0);
+    harness
+        .control
+        .send(Box::new(move |app: &mut App| {
+            if let Some(t) = app.state.terminals.get_mut(tid.as_str()) {
+                t.state = crate::detect::AgentState::Blocked;
+                t.input_prompt_kind = Some(crate::detect::InputPromptKind::Select);
+            }
+            let _ = tx.send(());
+        }))
+        .unwrap();
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Remove `llm-opt` right before `PaneSendKeys` executes -> scope rejects!
+    *harness.before_protected.lock().unwrap() = Some(Box::new(move |app: &mut App| {
+        app.agent_groups
+            .set(
+                rev,
+                vec![AgentGroupFolder {
+                    id: "f1".into(),
+                    name: "Reviews".into(),
+                    order: 0,
+                    members: vec![],
+                }],
+                vec![],
+                |_| true,
+            )
+            .unwrap();
+    }));
+    let rejected = harness.call(
+        &guest,
+        json!({"id": "k1", "method": "pane.send_keys", "params": {"pane_id": "llm-opt", "keys": ["Enter"]}}),
+    );
+    assert_eq!(code(&rejected), "guest_forbidden", "{rejected:?}");
+
+    // Re-add `llm-opt` at the EXACT SAME `state_change_seq`: a valid menu batch
+    // MUST still be accepted because the rejected attempt did not advance the
+    // commit marker!
+    set_groups(
+        &harness,
+        rev + 1,
+        json!([{"id": "f1", "name": "Reviews", "order": 0, "members": ["llm-opt"]}]),
+        json!([]),
+    );
+    let accepted = harness.call(
+        &guest,
+        json!({"id": "k2", "method": "pane.send_keys", "params": {"pane_id": "llm-opt", "keys": ["Enter"]}}),
+    );
+    assert_eq!(
+        code(&accepted),
+        "<success>",
+        "rejected folder guest key batch must not have consumed menu choice: {accepted:?}"
+    );
+}
+
+/// [33] P2: Losing folder scope during a post-prompt `--wait` status probe
+/// stops observing without disclosing further status and retains the
+/// established prompt delivery receipt instead of returning `guest_forbidden`.
+#[test]
+fn losing_folder_scope_during_post_prompt_wait_retains_delivery_receipt() {
+    let _config = ConfigHome::new("folder-prompt-wait-scope-loss");
+    let harness = start("folder-prompt-wait-scope-loss");
+    let rev = set_groups(
+        &harness,
+        0,
+        json!([{"id": "f1", "name": "Reviews", "order": 0, "members": ["llm-opt"]}]),
+        json!([]),
+    );
+    let guest = admit_folder_guest(&harness, "f1", "Reviews", false, 69);
+
+    // As soon as `AgentPrompt` writes bytes to `llm-opt`'s PTY (establishing the
+    // delivery receipt), deterministically remove `llm-opt` from the folder and
+    // transition its state to `Blocked` so any post-prompt wait probe sees scope
+    // loss without relying on wall-clock sleeps.
+    let tid = terminal_id(&harness, 0);
+    let removed = Arc::new(AtomicBool::new(false));
+    let removed_ref = Arc::clone(&removed);
+    *harness.pty_hook.lock().unwrap() = Some(Box::new(move |app: &mut App, index: usize, _| {
+        if index != 0 || removed_ref.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let _ = app.agent_groups.set(
+            rev,
+            vec![AgentGroupFolder {
+                id: "f1".into(),
+                name: "Reviews".into(),
+                order: 0,
+                members: vec![],
+            }],
+            vec![],
+            |_| true,
+        );
+        if let Some(t) = app.state.terminals.get_mut(tid.as_str()) {
+            t.state = crate::detect::AgentState::Blocked;
+        }
+    }));
+
+    let reply = harness.call(
+        &guest,
+        json!({
+            "id": "pw1",
+            "method": "agent.prompt",
+            "params": {
+                "target": "llm-opt",
+                "text": "hello during wait",
+                "wait": {"until": ["idle"], "timeout_ms": 2000}
+            }
+        }),
+    );
+    assert!(
+        removed.load(Ordering::SeqCst),
+        "pty_hook must have removed llm-opt right after PTY write"
+    );
+    assert_eq!(
+        code(&reply),
+        "<success>",
+        "confirmed prompt receipt must NOT be replaced with guest_forbidden on later scope loss: {reply:?}"
+    );
+    assert_eq!(reply[0]["result"]["type"], "agent_prompted");
+    assert_ne!(
+        reply[0]["result"]["agent"]["agent_status"], "blocked",
+        "post-loss status transition must NOT be disclosed: {reply:?}"
+    );
+    assert!(
+        matches!(
+            reply[0]["result"]["delivery"].as_str(),
+            Some("written_to_pty" | "submitted")
+        ),
+        "{reply:?}"
+    );
+}
+
+/// [34] P2: `pane.set_pty_size` handles definitive app refusals (`guest_paused`)
+/// before post-check conversion, AND lease cleanup tied to `lease_token` never
+/// releases a newer lease installed on the same `(terminal_id, viewer_id)`.
+#[test]
+fn resize_preserves_guest_paused_and_lease_token_protects_newer_lease() {
+    let _config = ConfigHome::new("folder-resize-token");
+    let harness = start("folder-resize-token");
+    set_groups(
+        &harness,
+        0,
+        json!([{"id": "f1", "name": "Reviews", "order": 0, "members": ["llm-opt"]}]),
+        json!([]),
+    );
+    let guest = admit_folder_guest(&harness, "f1", "Reviews", false, 70);
+    let tid = terminal_id(&harness, 0);
+
+    // 1. Agent pauses right before `PaneSetPtySize` executes -> app returns
+    //    `guest_paused`, which MUST NOT be converted to `guest_forbidden`!
+    let tid_pause = tid.clone();
+    *harness.before_resize.lock().unwrap() = Some(Box::new(move |app: &mut App| {
+        if let Some(t) = app.state.terminals.get_mut(tid_pause.as_str()) {
+            t.set_detected_state(None, crate::detect::AgentState::Idle);
+        }
+    }));
+    let paused_reply = harness.call(
+        &guest,
+        json!({
+            "id": "rs-paused",
+            "method": "pane.set_pty_size",
+            "params": {"pane_id": "llm-opt", "cols": 100, "rows": 30, "lock": true}
+        }),
+    );
+    assert_eq!(
+        code(&paused_reply),
+        "guest_paused",
+        "definitive guest_paused refusal must not be masked as guest_forbidden: {paused_reply:?}"
+    );
+
+    // 2. Lease token isolation: install a lease with token=2 on `(tid, viewer)`,
+    //    then send `PanePtyLeaseRelease` with stale `lease_token: Some(1)` ->
+    //    newer lease MUST remain intact; releasing with `Some(2)` drops it!
+    let viewer = guest_viewer_id(&guest.guest_id);
+    let (tx, rx) = std_mpsc::channel();
+    let tid_ins = tid.clone();
+    let viewer_ins = viewer.clone();
+    harness
+        .control
+        .send(Box::new(move |app: &mut App| {
+            app.state.upsert_pty_width_lease(
+                &crate::terminal::TerminalId::from_persisted(tid_ins),
+                viewer_ins,
+                crate::app::state::WidthLease {
+                    cols: 120,
+                    rows: 40,
+                    cell_width_px: 0,
+                    cell_height_px: 0,
+                    expires_at: Instant::now() + Duration::from_secs(60),
+                    token: Some(2),
+                },
+            );
+            let _ = tx.send(());
+        }))
+        .unwrap();
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Stale token=1 cleanup MUST NOT release token=2 lease!
+    release_terminal_lease(&harness.api_tx, &guest.guest_id, &tid, Some(1));
+    let (tx2, rx2) = std_mpsc::channel();
+    let tid_chk = tid.clone();
+    harness
+        .control
+        .send(Box::new(move |app: &mut App| {
+            let still_held = app
+                .state
+                .has_any_pty_lease(&crate::terminal::TerminalId::from_persisted(tid_chk));
+            let _ = tx2.send(still_held);
+        }))
+        .unwrap();
+    assert!(
+        rx2.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "stale lease_token=1 cleanup must NOT clear newer lease_token=2"
+    );
+
+    // Matching token=2 cleanup DOES release it!
+    release_terminal_lease(&harness.api_tx, &guest.guest_id, &tid, Some(2));
+    let (tx3, rx3) = std_mpsc::channel();
+    let tid_chk2 = tid.clone();
+    harness
+        .control
+        .send(Box::new(move |app: &mut App| {
+            let still_held = app
+                .state
+                .has_any_pty_lease(&crate::terminal::TerminalId::from_persisted(tid_chk2));
+            let _ = tx3.send(still_held);
+        }))
+        .unwrap();
+    assert!(
+        !rx3.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "matching lease_token=2 cleanup must release the lease"
+    );
+}
+
+/// [19] P1: Relayed Gram visibility uses the guest-serving daemon's local clock
+/// (`local_received_unix_ms`) rather than the coordinator's skewed clock: a
+/// post-acceptance relayed Gram from a behind coordinator MUST still be visible,
+/// and a pre-acceptance relayed Gram from an ahead coordinator MUST stay hidden.
+#[test]
+fn relayed_folder_gram_cutoff_uses_guest_host_clock_under_coordinator_skew() {
+    let (_config, harness, coordinator) = relay_remote("folder-relay-clock-skew");
+    set_groups(
+        &harness,
+        0,
+        json!([{"id": "f1", "name": "Reviews", "order": 0, "members": ["llm-opt"]}]),
+        json!([]),
+    );
+
+    // 1. Coordinator clock is 10 minutes AHEAD; send BEFORE guest is admitted.
+    //    Its coordinator `created_unix_ms` is in the future (after guest's
+    //    `accepted_ms`), but our local `local_received_unix_ms` is BEFORE
+    //    acceptance -> MUST stay hidden from the guest!
+    coordinator.skew(600_000);
+    let pre = local_call(
+        &harness,
+        json!({"id": "s-pre", "method": "gram.send", "params": {"text": "pre-accept ahead skew", "caller_pane_id": harness.pane_ids[0]}}),
+    );
+    assert!(pre["result"]["message"]["id"].as_str().is_some(), "{pre}");
+
+    // Ensure guest acceptance timestamp is strictly after `s-pre`'s local send.
+    std::thread::sleep(Duration::from_millis(5));
+    let guest = admit_folder_guest(&harness, "f1", "Reviews", true, 71);
+    std::thread::sleep(Duration::from_millis(5));
+
+    // 2. Coordinator clock is 10 minutes BEHIND; send AFTER guest is admitted.
+    //    Its coordinator `created_unix_ms` is in the past (before guest's
+    //    `accepted_ms`), but our local `local_received_unix_ms` is AFTER
+    //    acceptance -> MUST be visible to the guest!
+    coordinator.skew(-600_000);
+    let post = local_call(
+        &harness,
+        json!({"id": "s-post", "method": "gram.send", "params": {"text": "post-accept behind skew", "caller_pane_id": harness.pane_ids[0]}}),
+    );
+    assert!(post["result"]["message"]["id"].as_str().is_some(), "{post}");
+
+    let listed = guest_list(&harness, &guest, json!({}));
+    assert_eq!(
+        texts(&listed),
+        ["post-accept behind skew"],
+        "relayed Gram cutoff must compare guest-host clock, not coordinator clock: {listed}"
     );
 }

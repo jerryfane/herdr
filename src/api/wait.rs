@@ -9,8 +9,9 @@ use crate::api::schema::{
     SubscriptionEventEnvelope, SuccessResponse,
 };
 use crate::api::server::{
-    dispatch_to_app_outcome, dispatch_to_app_with_caller_timeout, dispatch_to_app_with_timeout,
-    should_stop_connection, DispatchOutcome, APP_RESPONSE_TIMEOUT, CONNECTION_POLL_INTERVAL,
+    dispatch_scoped_to_app_outcome, dispatch_scoped_to_app_with_caller_timeout,
+    dispatch_scoped_to_app_with_timeout, dispatch_to_app_with_timeout, should_stop_connection,
+    ActiveGuestFolderScope, DispatchOutcome, APP_RESPONSE_TIMEOUT, CONNECTION_POLL_INTERVAL,
 };
 use crate::api::subscriptions::ActiveSubscription;
 use crate::api::subscriptions::{match_output, output_match_read_source};
@@ -162,12 +163,16 @@ pub(super) fn wait_for_agent(
             accept_transient_status: true,
             timeout_kind: AgentWaitTimeoutKind::Status,
         },
+        None,
         stream,
         api_tx,
         event_hub,
         running,
     )? {
         Some(AgentWaitOutcome::Matched(agent)) => agent_wait_success(request_id, *agent).map(Some),
+        Some(AgentWaitOutcome::ScopeLost(agent)) => {
+            agent_wait_success(request_id, *agent).map(Some)
+        }
         Some(AgentWaitOutcome::Response(response)) => Ok(Some(response)),
         None => Ok(None),
     }
@@ -181,9 +186,22 @@ pub(super) fn prompt_agent(
     event_hub: &EventHub,
     running: &Arc<AtomicBool>,
 ) -> std::io::Result<Option<String>> {
-    prompt_agent_with_effect_timeout(
+    prompt_agent_scoped(request_id, params, None, stream, api_tx, event_hub, running)
+}
+
+pub(super) fn prompt_agent_scoped(
+    request_id: String,
+    params: crate::api::schema::AgentPromptParams,
+    scope: Option<&ActiveGuestFolderScope>,
+    stream: &mut ApiStream,
+    api_tx: &ApiRequestSender,
+    event_hub: &EventHub,
+    running: &Arc<AtomicBool>,
+) -> std::io::Result<Option<String>> {
+    prompt_agent_with_effect_timeout_scoped(
         request_id,
         params,
+        scope,
         stream,
         api_tx,
         event_hub,
@@ -192,9 +210,40 @@ pub(super) fn prompt_agent(
     )
 }
 
+#[cfg(test)]
 fn prompt_agent_with_effect_timeout(
     request_id: String,
+    params: crate::api::schema::AgentPromptParams,
+    stream: &mut ApiStream,
+    api_tx: &ApiRequestSender,
+    event_hub: &EventHub,
+    running: &Arc<AtomicBool>,
+    effect_timeout_cap_ms: u64,
+) -> std::io::Result<Option<String>> {
+    prompt_agent_with_effect_timeout_scoped(
+        request_id,
+        params,
+        None,
+        stream,
+        api_tx,
+        event_hub,
+        running,
+        effect_timeout_cap_ms,
+    )
+}
+
+fn is_guest_scope_loss_error(response: &ErrorResponse) -> bool {
+    matches!(
+        response.error.code.as_str(),
+        "guest_forbidden" | "guest_paused"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prompt_agent_with_effect_timeout_scoped(
+    request_id: String,
     mut params: crate::api::schema::AgentPromptParams,
+    scope: Option<&ActiveGuestFolderScope>,
     stream: &mut ApiStream,
     api_tx: &ApiRequestSender,
     event_hub: &EventHub,
@@ -202,11 +251,12 @@ fn prompt_agent_with_effect_timeout(
     effect_timeout_cap_ms: u64,
 ) -> std::io::Result<Option<String>> {
     let Some(wait) = params.wait.clone() else {
-        return Ok(Some(dispatch_to_app_with_timeout(
+        return Ok(Some(dispatch_scoped_to_app_with_timeout(
             Request {
                 id: request_id,
                 method: Method::AgentPrompt(params),
             },
+            scope,
             api_tx,
             None,
         )));
@@ -216,6 +266,7 @@ fn prompt_agent_with_effect_timeout(
     let before_prompt = match agent_get_for_prompt(
         &request_id,
         &params.target,
+        scope,
         api_tx,
         wait.timeout_ms,
         wait_started,
@@ -241,13 +292,14 @@ fn prompt_agent_with_effect_timeout(
         method: Method::AgentPrompt(params),
     };
     #[cfg(windows)]
-    let prompt_response = dispatch_to_app_with_caller_timeout(
+    let prompt_response = dispatch_scoped_to_app_with_caller_timeout(
         prompt_request,
+        scope,
         api_tx,
         remaining_timeout_ms(wait.timeout_ms, wait_started).map(std::time::Duration::from_millis),
     );
     #[cfg(not(windows))]
-    let prompt_response = dispatch_to_app_with_timeout(prompt_request, api_tx, None);
+    let prompt_response = dispatch_scoped_to_app_with_timeout(prompt_request, scope, api_tx, None);
     // Only the app's explicit PTY-write receipt authorizes a later
     // WrittenToPty result. A generic agent-shaped success is not evidence.
     let prompted = match serde_json::from_str::<SuccessResponse>(&prompt_response) {
@@ -310,6 +362,7 @@ fn prompt_agent_with_effect_timeout(
         prompted,
         composer_attempt_id.as_deref(),
         effect_deadline,
+        scope,
         stream,
         api_tx,
         running,
@@ -362,20 +415,29 @@ fn prompt_agent_with_effect_timeout(
             }
             None => (APP_RESPONSE_TIMEOUT, false),
         };
-        let refreshed = match dispatch_to_app_outcome(
+        let refreshed = match dispatch_scoped_to_app_outcome(
             Request {
                 id: format!("{request_id}:agent"),
                 method: Method::AgentGet(crate::api::schema::AgentTarget {
                     target: target.clone(),
                 }),
             },
+            scope,
             api_tx,
             Some(probe_timeout),
         ) {
             DispatchOutcome::Response(response) => {
                 match agent_from_response(&request_id, &response) {
                     Ok(agent) => agent,
-                    Err(response) => return agent_wait_probe_error(response).map(Some),
+                    Err(response) => {
+                        // The prompt was already submitted; losing folder scope
+                        // during post-prompt observation stops further status
+                        // disclosure while retaining the established receipt.
+                        if scope.is_some() && is_guest_scope_loss_error(&response) {
+                            return agent_prompt_success(request_id, initial, delivery).map(Some);
+                        }
+                        return agent_wait_probe_error(response).map(Some);
+                    }
                 }
             }
             DispatchOutcome::TimedOut(elapsed) => {
@@ -473,6 +535,7 @@ fn prompt_agent_with_effect_timeout(
                 accept_transient_status: true,
                 timeout_kind: AgentWaitTimeoutKind::AfterSubmitted,
             },
+            scope,
             stream,
             api_tx,
             event_hub,
@@ -483,6 +546,9 @@ fn prompt_agent_with_effect_timeout(
         };
         initial = match outcome {
             AgentWaitOutcome::Matched(agent) => *agent,
+            AgentWaitOutcome::ScopeLost(last_authorized) => {
+                return agent_prompt_success(request_id, *last_authorized, delivery).map(Some);
+            }
             AgentWaitOutcome::Response(response) => return Ok(Some(response)),
         };
     }
@@ -502,6 +568,7 @@ fn prompt_agent_with_effect_timeout(
             accept_transient_status: false,
             timeout_kind: AgentWaitTimeoutKind::AfterSubmitted,
         },
+        scope,
         stream,
         api_tx,
         event_hub,
@@ -512,6 +579,9 @@ fn prompt_agent_with_effect_timeout(
     };
     let agent = match outcome {
         AgentWaitOutcome::Matched(agent) => *agent,
+        AgentWaitOutcome::ScopeLost(last_authorized) => {
+            return agent_prompt_success(request_id, *last_authorized, delivery).map(Some);
+        }
         AgentWaitOutcome::Response(response) => return Ok(Some(response)),
     };
     agent_prompt_success(request_id, agent, delivery).map(Some)
@@ -587,6 +657,7 @@ fn observe_prompt_effect(
     mut current: crate::api::schema::AgentInfo,
     composer_attempt_id: Option<&str>,
     deadline: std::time::Instant,
+    scope: Option<&ActiveGuestFolderScope>,
     stream: &mut ApiStream,
     api_tx: &ApiRequestSender,
     running: &Arc<AtomicBool>,
@@ -668,6 +739,7 @@ fn observe_prompt_effect(
         let next = match agent_get_with_timeout(
             request_id,
             target,
+            scope,
             api_tx,
             probe_budget.min(APP_RESPONSE_TIMEOUT),
         ) {
@@ -723,12 +795,16 @@ enum AgentWaitTimeoutKind {
 
 enum AgentWaitOutcome {
     Matched(Box<crate::api::schema::AgentInfo>),
+    /// Scoped post-prompt observation lost access; retain the last authorized
+    /// snapshot without disclosing further status.
+    ScopeLost(Box<crate::api::schema::AgentInfo>),
     Response(String),
 }
 
 fn wait_for_resolved_agent(
     request_id: String,
     wait: ResolvedAgentWait,
+    scope: Option<&ActiveGuestFolderScope>,
     stream: &mut ApiStream,
     api_tx: &ApiRequestSender,
     event_hub: &EventHub,
@@ -746,6 +822,7 @@ fn wait_for_resolved_agent(
         .cloned();
     let expected_agent = wait.initial.agent.clone();
     let pane_id = wait.initial.pane_id.clone();
+    let mut last_authorized = wait.initial.clone();
     let mut last_event_sequence = wait.last_event_sequence;
 
     loop {
@@ -766,6 +843,19 @@ fn wait_for_resolved_agent(
                     ..
                 } if event_pane == pane_id => {
                     if released {
+                        if scope.is_some() {
+                            // Verify the guest still holds folder scope before
+                            // disclosing any terminal status transition.
+                            if let Err(response) =
+                                agent_get_scoped(&request_id, &wait.target, scope, api_tx)
+                            {
+                                if is_guest_scope_loss_error(&response) {
+                                    return Ok(Some(AgentWaitOutcome::ScopeLost(Box::new(
+                                        last_authorized,
+                                    ))));
+                                }
+                            }
+                        }
                         if let Some(status) = final_status
                             .filter(|status| wait.until.contains(status))
                             .or(matched_event_status)
@@ -820,14 +910,18 @@ fn wait_for_resolved_agent(
         }
 
         if should_probe {
-            let current = match agent_get(&request_id, &wait.target, api_tx) {
+            let current = match agent_get_scoped(&request_id, &wait.target, scope, api_tx) {
                 Ok(agent) => agent,
                 Err(response) => {
+                    if scope.is_some() && is_guest_scope_loss_error(&response) {
+                        return Ok(Some(AgentWaitOutcome::ScopeLost(Box::new(last_authorized))));
+                    }
                     return agent_wait_probe_error(response)
                         .map(AgentWaitOutcome::Response)
                         .map(Some);
                 }
             };
+            last_authorized = current.clone();
             if !agent_wait_identity_matches(
                 &current,
                 &expected_terminal_id,
@@ -849,9 +943,12 @@ fn wait_for_resolved_agent(
         }
 
         if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
-            let current = match agent_get(&request_id, &wait.target, api_tx) {
+            let current = match agent_get_scoped(&request_id, &wait.target, scope, api_tx) {
                 Ok(agent) => agent,
                 Err(response) => {
+                    if scope.is_some() && is_guest_scope_loss_error(&response) {
+                        return Ok(Some(AgentWaitOutcome::ScopeLost(Box::new(last_authorized))));
+                    }
                     return agent_wait_probe_error(response)
                         .map(AgentWaitOutcome::Response)
                         .map(Some);
@@ -927,22 +1024,33 @@ pub(super) fn agent_get(
     target: &str,
     api_tx: &ApiRequestSender,
 ) -> Result<crate::api::schema::AgentInfo, ErrorResponse> {
-    agent_get_with_timeout(request_id, target, api_tx, APP_RESPONSE_TIMEOUT)
+    agent_get_scoped(request_id, target, None, api_tx)
+}
+
+pub(super) fn agent_get_scoped(
+    request_id: &str,
+    target: &str,
+    scope: Option<&ActiveGuestFolderScope>,
+    api_tx: &ApiRequestSender,
+) -> Result<crate::api::schema::AgentInfo, ErrorResponse> {
+    agent_get_with_timeout(request_id, target, scope, api_tx, APP_RESPONSE_TIMEOUT)
 }
 
 fn agent_get_with_timeout(
     request_id: &str,
     target: &str,
+    scope: Option<&ActiveGuestFolderScope>,
     api_tx: &ApiRequestSender,
     timeout: std::time::Duration,
 ) -> Result<crate::api::schema::AgentInfo, ErrorResponse> {
-    let response = dispatch_to_app_with_timeout(
+    let response = dispatch_scoped_to_app_with_timeout(
         Request {
             id: format!("{request_id}:agent"),
             method: Method::AgentGet(crate::api::schema::AgentTarget {
                 target: target.to_string(),
             }),
         },
+        scope,
         api_tx,
         Some(timeout),
     );
@@ -952,6 +1060,7 @@ fn agent_get_with_timeout(
 fn agent_get_for_prompt(
     request_id: &str,
     target: &str,
+    scope: Option<&ActiveGuestFolderScope>,
     api_tx: &ApiRequestSender,
     total_timeout_ms: Option<u64>,
     started: std::time::Instant,
@@ -965,13 +1074,16 @@ fn agent_get_for_prompt(
     let remaining_ms = remaining_timeout_ms(total_timeout_ms, started);
     let response = match remaining_ms {
         Some(timeout_ms) if timeout_ms <= APP_RESPONSE_TIMEOUT.as_millis() as u64 => {
-            dispatch_to_app_with_caller_timeout(
+            dispatch_scoped_to_app_with_caller_timeout(
                 request,
+                scope,
                 api_tx,
                 Some(std::time::Duration::from_millis(timeout_ms)),
             )
         }
-        _ => dispatch_to_app_with_timeout(request, api_tx, Some(APP_RESPONSE_TIMEOUT)),
+        _ => {
+            dispatch_scoped_to_app_with_timeout(request, scope, api_tx, Some(APP_RESPONSE_TIMEOUT))
+        }
     };
     agent_from_response(request_id, &response)
 }

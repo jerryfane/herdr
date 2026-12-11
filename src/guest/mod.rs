@@ -595,7 +595,25 @@ pub(crate) fn admit_with_groups(
 ) -> Admission {
     let now = store::now_ms();
     let statement = account_hello(&dir, env, &device_pub, hello, now);
-    let outcome = match store::admit_in(&dir, &device_pub, hello, &statement, now) {
+    let loaded_groups = if groups.is_none() && hello.get("invite_id").is_some() {
+        AgentGroupsStore::open(AgentGroupsStore::default_session_root())
+            .try_get_snapshot()
+            .ok()
+    } else {
+        None
+    };
+    let groups_for_admit = groups.or(loaded_groups.as_ref());
+    let outcome = match store::admit_in_with_folder_check(
+        &dir,
+        &device_pub,
+        hello,
+        &statement,
+        now,
+        |folder_id, incarnation| {
+            groups_for_admit
+                .is_some_and(|snapshot| snapshot.folder_matching(folder_id, incarnation).is_some())
+        },
+    ) {
         Ok(outcome) => outcome,
         Err(err) => {
             tracing::warn!(err = %err, "guest store unavailable; refusing guest");
@@ -665,14 +683,14 @@ pub(crate) fn admit_with_groups(
         "features": {"gram": record.share_gram, "push": true, "multi_request": true},
     });
     if let Some(folder_id) = record.grant.folder_id() {
-        let loaded;
-        let snapshot = match groups {
+        let loaded_post;
+        let snapshot = match groups_for_admit {
             Some(snapshot) => Some(snapshot),
             None => {
-                loaded = AgentGroupsStore::open(AgentGroupsStore::default_root())
+                loaded_post = AgentGroupsStore::open(AgentGroupsStore::default_session_root())
                     .try_get_snapshot()
                     .ok();
-                loaded.as_ref()
+                loaded_post.as_ref()
             }
         };
         let live_folder = snapshot.and_then(|snapshot| {
@@ -1281,19 +1299,22 @@ pub(crate) fn enrich_folder_grant(
 
 #[cfg(test)]
 pub(crate) fn list() -> Result<(Vec<GuestInfo>, Vec<GuestInviteInfo>, GuestLinkInfo), OwnerError> {
-    list_with_groups_loader(|| None)
+    list_with_groups_loader(true, || None)
 }
 
 pub(crate) fn list_with_groups_loader(
+    include_folders: bool,
     load_groups: impl FnOnce() -> Option<AgentGroupsSnapshot>,
 ) -> Result<(Vec<GuestInfo>, Vec<GuestInviteInfo>, GuestLinkInfo), OwnerError> {
     let store = store::load_store(&store::guest_dir()).map_err(io_error)?;
-    let has_folder = store.guests.iter().any(|guest| guest.grant.is_folder())
-        || store.invites.iter().any(|invite| invite.grant.is_folder());
+    let has_folder = include_folders
+        && (store.guests.iter().any(|guest| guest.grant.is_folder())
+            || store.invites.iter().any(|invite| invite.grant.is_folder()));
     let groups = has_folder.then(load_groups).flatten();
     let guests: Vec<GuestInfo> = store
         .guests
         .iter()
+        .filter(|record| include_folders || !record.grant.is_folder())
         .map(|record| {
             let mut info = record.info();
             if let Some(groups) = groups.as_ref() {
@@ -1309,6 +1330,7 @@ pub(crate) fn list_with_groups_loader(
     let invites: Vec<GuestInviteInfo> = store
         .invites
         .iter()
+        .filter(|record| include_folders || !record.grant.is_folder())
         .map(|record| {
             let mut info = record.info();
             if let Some(groups) = groups.as_ref() {
@@ -1490,11 +1512,29 @@ pub(crate) fn prune_mirror_for_session(
         }
     };
     let pruned = store::load_store(dir).and_then(|store| {
-        mirror::prune(dir, |item| {
-            gram::any_guest_sees(&store.guests, item, Some(&groups))
+        let single_guests: Vec<_> = store
+            .guests
+            .iter()
+            .filter(|guest| !guest.grant.is_folder())
+            .cloned()
+            .collect();
+        let folder_guests: Vec<_> = store
+            .guests
+            .iter()
+            .filter(|guest| guest.grant.is_folder())
+            .cloned()
+            .collect();
+        mirror::prune_in(dir, mirror::MirrorPartition::Legacy, |item| {
+            gram::any_guest_sees(&single_guests, item, None)
         })?;
-        mirror::forget_witnessed(dir, |item| {
-            gram::should_witness_relayed(&store.guests, item, Some(&groups))
+        mirror::forget_witnessed_in(dir, mirror::MirrorPartition::Legacy, |item| {
+            gram::any_guest_may_see(&single_guests, item, None)
+        })?;
+        mirror::prune_in(dir, mirror::MirrorPartition::Folder, |item| {
+            gram::any_guest_sees(&folder_guests, item, Some(&groups))
+        })?;
+        mirror::forget_witnessed_in(dir, mirror::MirrorPartition::Folder, |item| {
+            gram::should_witness_relayed_for_folders(&folder_guests, item, Some(&groups))
         })
     });
     if let Err(err) = pruned {
@@ -2890,10 +2930,13 @@ mod tests {
             reply_preview: None,
             notification: None,
             sender_default_session: Some(true),
+            sender_agent_name: Some("llm-opt".into()),
             posted_by_guest_id: None,
+            recipient_terminal_id: None,
+            local_received_unix_ms: None,
         };
-        mirror::add(&dir.0, item.clone(), None).unwrap();
-        mirror::witness(&dir.0, item).unwrap();
+        mirror::add_in(&dir.0, mirror::MirrorPartition::Folder, item.clone(), None).unwrap();
+        mirror::witness_in(&dir.0, mirror::MirrorPartition::Folder, item).unwrap();
 
         // 1. Named session with an empty/different `agent_groups` store MUST NOT
         // prune the default session's folder mirror or witness.
@@ -2912,5 +2955,196 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&groups_root);
         let _ = std::fs::remove_dir_all(&named_groups_root);
+    }
+
+    /// [23] P2: A stale folder invite (from a deleted incarnation) MUST be
+    /// rejected BEFORE consuming the invite and MUST NOT revoke a live grant
+    /// for a replacement folder sharing the same `folder_id`.
+    #[test]
+    fn stale_folder_invite_is_rejected_without_consuming_or_revoking_replacement_grant() {
+        let dir = store::tests::TempDir::new("stale-folder-invite");
+        let groups_v1 = AgentGroupsSnapshot {
+            groups: crate::api::schema::AgentGroups {
+                revision: 1,
+                folders: vec![crate::api::schema::AgentGroupFolder {
+                    id: "f1".into(),
+                    name: "Reviews".into(),
+                    order: 0,
+                    members: vec!["llm-opt".into()],
+                }],
+                stars: vec![],
+            },
+            folder_incarnations: std::collections::BTreeMap::from([("f1".into(), "inc-1".into())]),
+        };
+        let groups_v2 = AgentGroupsSnapshot {
+            groups: groups_v1.groups.clone(),
+            folder_incarnations: std::collections::BTreeMap::from([("f1".into(), "inc-2".into())]),
+        };
+
+        let stale_invite = store::create_invite_with_incarnation(
+            &dir.0,
+            "alice",
+            GuestGrantInfo::folder("f1".into(), "Reviews".into()),
+            Some("inc-1".into()),
+            "Jerry",
+            "Mac",
+            0,
+            3600,
+            true,
+            store::now_ms(),
+        )
+        .unwrap();
+        let fresh_invite = store::create_invite_with_incarnation(
+            &dir.0,
+            "alice",
+            GuestGrantInfo::folder("f1".into(), "Reviews".into()),
+            Some("inc-2".into()),
+            "Jerry",
+            "Mac",
+            0,
+            3600,
+            true,
+            store::now_ms(),
+        )
+        .unwrap();
+
+        // Admit the valid replacement-incarnation invite on device [70; 32].
+        let Admission::Admitted {
+            principal: live_grant,
+            ..
+        } = admit_with_groups(
+            dir.0.clone(),
+            &account::Env::PRODUCTION,
+            [70; 32],
+            &json!({
+                "v": 1,
+                "invite_id": fresh_invite.record.invite_id,
+                "secret": fresh_invite.secret,
+                "device": "iPhone"
+            }),
+            Some(&groups_v2),
+        )
+        else {
+            panic!("fresh invite must be admitted");
+        };
+
+        // Attempting to redeem the stale inc-1 invite on the SAME device while
+        // `groups_v2` is active MUST fail closed before consuming the invite or
+        // revoking `live_grant`!
+        let refused = admit_with_groups(
+            dir.0.clone(),
+            &account::Env::PRODUCTION,
+            [70; 32],
+            &json!({
+                "v": 1,
+                "invite_id": stale_invite.record.invite_id,
+                "secret": stale_invite.secret,
+                "device": "iPhone"
+            }),
+            Some(&groups_v2),
+        );
+        assert!(matches!(refused, Admission::Refused("folder_deleted")));
+
+        let stored = store::load_store(&dir.0).unwrap();
+        let stale_rec = stored
+            .invites
+            .iter()
+            .find(|inv| inv.invite_id == stale_invite.record.invite_id)
+            .unwrap();
+        assert!(
+            stale_rec.used_by.is_none(),
+            "stale invite must not be consumed when rejected"
+        );
+        let live_rec = stored
+            .guests
+            .iter()
+            .find(|guest| guest.guest_id == live_grant.guest_id)
+            .unwrap();
+        assert!(
+            !live_rec.revoked,
+            "valid replacement folder grant must NOT be revoked by stale invite"
+        );
+        assert_eq!(live_rec.folder_incarnation.as_deref(), Some("inc-2"));
+    }
+
+    /// [25] P1: Folder-only relayed copies and witnesses live in dedicated
+    /// `folder-gram-*` files untouched by the previous binary, so a rollback
+    /// that prunes legacy `gram-mirror.json` / `gram-witnessed.json` against
+    /// `guests.json` cannot erase folder-only relayed history.
+    #[test]
+    fn rollback_legacy_mirror_prune_preserves_folder_only_relayed_history() {
+        use crate::persist::gram::{GramDirection, GramFile, GramItem, GramSender};
+        use sha2::{Digest as _, Sha256};
+
+        let dir = store::tests::TempDir::new("rollback-folder-mirror");
+        let bytes = b"folder-only-attachment";
+        let sha: String = Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let item = GramItem {
+            id: "relay-folder-only-1".into(),
+            direction: GramDirection::AgentToOwner,
+            from: "llm-opt".into(),
+            to: None,
+            text: "folder update".into(),
+            grabbed_by: None,
+            grabbed_unix_ms: None,
+            created_unix_ms: store::now_ms(),
+            read_by_owner: false,
+            file: Some(GramFile {
+                name: "report.txt".into(),
+                size: bytes.len() as u64,
+                mime: "text/plain".into(),
+                sha256: sha,
+            }),
+            expired_file: None,
+            origin_id: String::new(),
+            sender: Some(GramSender {
+                terminal_id: "term_1".into(),
+                agent: Some("pi".into()),
+                session: None,
+                agent_incarnation: None,
+            }),
+            relayed_from: None,
+            relayed_pane_id: None,
+            relayed_sender: None,
+            recipient_identity: None,
+            reply_to: None,
+            reply_preview: None,
+            notification: None,
+            sender_default_session: Some(true),
+            sender_agent_name: Some("llm-opt".into()),
+            posted_by_guest_id: None,
+            recipient_terminal_id: None,
+            local_received_unix_ms: Some(store::now_ms()),
+        };
+
+        mirror::witness_in(&dir.0, mirror::MirrorPartition::Folder, item.clone()).unwrap();
+        mirror::add_in(
+            &dir.0,
+            mirror::MirrorPartition::Folder,
+            item.clone(),
+            Some(bytes),
+        )
+        .unwrap();
+
+        // Legacy files are completely untouched (base binary never sees folder-only copies).
+        assert!(!dir.0.join("gram-mirror.json").exists());
+        assert!(!dir.0.join("gram-witnessed.json").exists());
+        assert!(dir.0.join("folder-gram-mirror.json").exists());
+        assert!(dir.0.join("folder-gram-witnessed.json").exists());
+
+        // Simulate the base binary running a full prune of its legacy mirror & witness files.
+        mirror::prune_in(&dir.0, mirror::MirrorPartition::Legacy, |_| false).unwrap();
+        mirror::forget_witnessed_in(&dir.0, mirror::MirrorPartition::Legacy, |_| false).unwrap();
+
+        // Upgraded binary still sees the folder-only copy, witness, and file bytes intact!
+        assert_eq!(mirror::load(&dir.0).unwrap().len(), 1);
+        assert_eq!(mirror::witnessed(&dir.0).unwrap().len(), 1);
+        assert_eq!(
+            mirror::read_file(&dir.0, &item.id, 0, bytes.len() as u64).unwrap(),
+            bytes
+        );
     }
 }

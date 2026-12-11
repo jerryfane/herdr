@@ -80,26 +80,46 @@ mod tests {
         if let Some(values) = schema.get("enum").and_then(serde_json::Value::as_array) {
             return values[0].clone();
         }
+        if schema.get("type").and_then(serde_json::Value::as_str) == Some("object") {
+            let mut object = serde_json::Map::new();
+            if let Some(required) = schema.get("required").and_then(serde_json::Value::as_array) {
+                for name in required {
+                    let name = name.as_str().unwrap();
+                    object.insert(
+                        name.into(),
+                        sample_value(&schema["properties"][name], definitions),
+                    );
+                }
+            }
+            for key in ["oneOf", "anyOf"] {
+                if let Some(branches) = schema.get(key).and_then(serde_json::Value::as_array) {
+                    if let Some(branch) = branches.first() {
+                        if let Some(req) =
+                            branch.get("required").and_then(serde_json::Value::as_array)
+                        {
+                            for name in req {
+                                let name = name.as_str().unwrap();
+                                let prop_schema = branch
+                                    .get("properties")
+                                    .and_then(|props| props.get(name))
+                                    .unwrap_or_else(|| &schema["properties"][name]);
+                                object
+                                    .entry(name.to_string())
+                                    .or_insert_with(|| sample_value(prop_schema, definitions));
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+            return serde_json::Value::Object(object);
+        }
         for key in ["oneOf", "anyOf"] {
             if let Some(branches) = schema.get(key).and_then(serde_json::Value::as_array) {
                 return sample_value(&branches[0], definitions);
             }
         }
         match schema.get("type").and_then(serde_json::Value::as_str) {
-            Some("object") => {
-                let mut object = serde_json::Map::new();
-                if let Some(required) = schema.get("required").and_then(serde_json::Value::as_array)
-                {
-                    for name in required {
-                        let name = name.as_str().unwrap();
-                        object.insert(
-                            name.into(),
-                            sample_value(&schema["properties"][name], definitions),
-                        );
-                    }
-                }
-                serde_json::Value::Object(object)
-            }
             Some("array") => serde_json::json!([]),
             Some("string") => serde_json::json!("sample"),
             Some("integer" | "number") => serde_json::json!(1),

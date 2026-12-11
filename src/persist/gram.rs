@@ -31,6 +31,9 @@ use tracing::warn;
 
 const GRAM_LOCK_FILE: &str = ".gram.lock";
 const GRAM_META_FILE: &str = "gram-meta.json";
+/// Dedicated authorization sidecar untouched by older named daemons that
+/// decode/rewrite/delete `gram.json` and `gram-meta.json`.
+const GRAM_AUTH_FILE: &str = "gram-auth.json";
 
 /// Sentinel stored in [`GramItem::to`] for owner-only replies (replies with no
 /// claimable live agent target, e.g. offline/replaced/script sender).
@@ -268,17 +271,37 @@ pub struct GramItem {
     /// Whether this local `agent_to_owner` Gram was recorded by the
     /// guest-serving (default) daemon session (`session::active_name().is_none()`),
     /// or mirrored on the default session. Persisted in `gram.json` and
-    /// `gram-meta.json` (never exposed on the wire). Folder guests fail closed
+    /// `gram-auth.json` (never exposed on the wire). Folder guests fail closed
     /// unless this is `Some(true)`, isolating private named sessions that share
     /// `gram.json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_default_session: Option<bool>,
+    /// Server-resolved agent name of the sending pane at send/mirror time,
+    /// captured independently of the display `from` override. Persisted in
+    /// `gram.json` and `gram-auth.json` (never exposed on the wire). Folder
+    /// authorization checks this recorded sender identity, keeping `from`
+    /// strictly for display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_agent_name: Option<String>,
     /// Authenticated `guest_id` that authored a guest `owner_to_agent` post.
-    /// Persisted in `gram.json` and `gram-meta.json` (never exposed on the
+    /// Persisted in `gram.json` and `gram-auth.json` (never exposed on the
     /// wire), so distinct guests sharing a display name cannot read each
     /// other's posts or attachments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub posted_by_guest_id: Option<String>,
+    /// Authorized recipient terminal id for a guest `owner_to_agent` post.
+    /// Persisted in `gram.json` and `gram-auth.json` (never exposed on the
+    /// wire) so attachment download audits log the exact authorized recipient
+    /// even after the member exits or another member reuses its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_terminal_id: Option<String>,
+    /// Guest-serving host clock timestamp (unix ms) stamped before forwarding a
+    /// relayed Gram. Persisted in mirror/witness stores and `gram-auth.json`
+    /// (never exposed on the wire) so guest acceptance cutoffs always compare
+    /// timestamps from the guest-serving host rather than the coordinator's
+    /// clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_received_unix_ms: Option<u64>,
 }
 
 /// Who sent (or received) a Gram: unified runtime pane occupant identity
@@ -286,6 +309,15 @@ pub struct GramItem {
 pub type GramSender = crate::api::schema::OccupantIdentity;
 
 impl GramItem {
+    /// Timestamp on the guest-serving host's clock used for guest acceptance
+    /// cutoffs (`created_ms`). For relayed Grams mirrored from a coordinator,
+    /// this uses `local_received_unix_ms` stamped by the guest-serving daemon
+    /// before forwarding so cross-host clock skew cannot widen or hide history.
+    #[cfg(unix)]
+    pub fn guest_cutoff_unix_ms(&self) -> u64 {
+        self.local_received_unix_ms.unwrap_or(self.created_unix_ms)
+    }
+
     /// Display `to` label, hiding [`OWNER_ONLY_TO_SENTINEL`] (which exists
     /// only on disk so older named daemons do not expose owner-only or pinned
     /// replies as shared-queue work or name-addressable mail).
@@ -348,10 +380,65 @@ struct GramItemMeta {
     reply_preview: Option<GramReplyPreview>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     notification: Option<GramNotificationStatus>,
+}
+
+/// Companion authorization metadata persisted in `gram-auth.json` under
+/// `.gram.lock`. Kept separate from `gram-meta.json` so older named daemons
+/// that decode, rewrite, or delete `gram.json` and `gram-meta.json` cannot
+/// erase session provenance, sender identity, guest authorship, or recipient
+/// terminal bindings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct GramAuthMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sender_default_session: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender_agent_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     posted_by_guest_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recipient_terminal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_received_unix_ms: Option<u64>,
+}
+
+impl GramAuthMeta {
+    fn from_item(item: &GramItem) -> Option<Self> {
+        let meta = Self {
+            sender_default_session: item.sender_default_session,
+            sender_agent_name: item.sender_agent_name.clone(),
+            posted_by_guest_id: item.posted_by_guest_id.clone(),
+            recipient_terminal_id: item.recipient_terminal_id.clone(),
+            local_received_unix_ms: item.local_received_unix_ms,
+        };
+        if meta.sender_default_session.is_none()
+            && meta.sender_agent_name.is_none()
+            && meta.posted_by_guest_id.is_none()
+            && meta.recipient_terminal_id.is_none()
+            && meta.local_received_unix_ms.is_none()
+        {
+            None
+        } else {
+            Some(meta)
+        }
+    }
+
+    fn hydrate_missing(&self, item: &mut GramItem) {
+        if item.sender_default_session.is_none() {
+            item.sender_default_session = self.sender_default_session;
+        }
+        if item.sender_agent_name.is_none() {
+            item.sender_agent_name = self.sender_agent_name.clone();
+        }
+        if item.posted_by_guest_id.is_none() {
+            item.posted_by_guest_id = self.posted_by_guest_id.clone();
+        }
+        if item.recipient_terminal_id.is_none() {
+            item.recipient_terminal_id = self.recipient_terminal_id.clone();
+        }
+        if item.local_received_unix_ms.is_none() {
+            item.local_received_unix_ms = self.local_received_unix_ms;
+        }
+    }
 }
 
 impl GramItemMeta {
@@ -377,8 +464,6 @@ impl GramItemMeta {
             reply_to: item.reply_to.clone(),
             reply_preview: item.reply_preview.clone(),
             notification: item.notification.clone(),
-            sender_default_session: item.sender_default_session,
-            posted_by_guest_id: item.posted_by_guest_id.clone(),
         };
         if meta.pinned_to.is_none()
             && meta.sender_agent_incarnation.is_none()
@@ -388,8 +473,6 @@ impl GramItemMeta {
             && meta.reply_to.is_none()
             && meta.reply_preview.is_none()
             && meta.notification.is_none()
-            && meta.sender_default_session.is_none()
-            && meta.posted_by_guest_id.is_none()
         {
             None
         } else {
@@ -437,12 +520,6 @@ impl GramItemMeta {
         if item.notification.is_none() {
             item.notification = self.notification.clone();
         }
-        if item.sender_default_session.is_none() {
-            item.sender_default_session = self.sender_default_session;
-        }
-        if item.posted_by_guest_id.is_none() {
-            item.posted_by_guest_id = self.posted_by_guest_id.clone();
-        }
     }
 }
 
@@ -478,6 +555,10 @@ fn registry_path_in(dir: &Path) -> PathBuf {
 
 fn meta_path_in(dir: &Path) -> PathBuf {
     dir.join(GRAM_META_FILE)
+}
+
+fn auth_path_in(dir: &Path) -> PathBuf {
+    dir.join(GRAM_AUTH_FILE)
 }
 
 fn registry_lock_path_in(dir: &Path) -> PathBuf {
@@ -540,6 +621,23 @@ fn load_meta_map_lenient(dir: &Path) -> HashMap<String, GramItemMeta> {
     }
 }
 
+fn load_auth_map_lenient(dir: &Path) -> HashMap<String, GramAuthMeta> {
+    let path = auth_path_in(dir);
+    if !path.exists() {
+        return HashMap::new();
+    }
+    match std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|content| serde_json::from_str::<HashMap<String, GramAuthMeta>>(&content).ok())
+    {
+        Some(map) => map,
+        None => {
+            warn!(path = %path.display(), "failed to load gram auth sidecar; ignoring");
+            HashMap::new()
+        }
+    }
+}
+
 fn build_meta_map(items: &[GramItem]) -> HashMap<String, GramItemMeta> {
     let mut map = HashMap::new();
     for item in items {
@@ -550,23 +648,41 @@ fn build_meta_map(items: &[GramItem]) -> HashMap<String, GramItemMeta> {
     map
 }
 
-fn load_from_dir_with_meta(
-    dir: &Path,
-) -> std::io::Result<(Vec<GramItem>, HashMap<String, GramItemMeta>)> {
+fn build_auth_map(items: &[GramItem]) -> HashMap<String, GramAuthMeta> {
+    let mut map = HashMap::new();
+    for item in items {
+        if let Some(auth) = GramAuthMeta::from_item(item) {
+            map.insert(item.id.clone(), auth);
+        }
+    }
+    map
+}
+
+type LoadedGramStore = (
+    Vec<GramItem>,
+    HashMap<String, GramItemMeta>,
+    HashMap<String, GramAuthMeta>,
+);
+
+fn load_from_dir_with_meta(dir: &Path) -> std::io::Result<LoadedGramStore> {
     let mut items = load_from_path_strict(&registry_path_in(dir))?;
     let meta = load_meta_map_lenient(dir);
-    if !items.is_empty() && !meta.is_empty() {
+    let auth = load_auth_map_lenient(dir);
+    if !items.is_empty() && (!meta.is_empty() || !auth.is_empty()) {
         for item in &mut items {
             if let Some(saved) = meta.get(&item.id) {
                 saved.hydrate_missing(item);
             }
+            if let Some(saved_auth) = auth.get(&item.id) {
+                saved_auth.hydrate_missing(item);
+            }
         }
     }
-    Ok((items, meta))
+    Ok((items, meta, auth))
 }
 
 fn load_from_dir_strict(dir: &Path) -> std::io::Result<Vec<GramItem>> {
-    load_from_dir_with_meta(dir).map(|(items, _)| items)
+    load_from_dir_with_meta(dir).map(|(items, _, _)| items)
 }
 
 /// Read-modify-write the store under the lock in `dir`. The mutation returns its
@@ -597,13 +713,15 @@ fn update_in_checked_with_meta_writer<T>(
     with_registry_lock_in(dir, || {
         let path = registry_path_in(dir);
         let meta_path = meta_path_in(dir);
-        let (mut items, existing_meta) = load_from_dir_with_meta(dir)?;
+        let auth_path = auth_path_in(dir);
+        let (mut items, existing_meta, existing_auth) = load_from_dir_with_meta(dir)?;
         let ids_before: HashSet<String> = items.iter().map(|item| item.id.clone()).collect();
         let held_before = attachment_hashes(&items);
         let (result, changed) = mutation(&mut items);
         if changed {
             let mut files_to_remove: HashSet<String> = normalize(&mut items).into_iter().collect();
             let meta_after = build_meta_map(&items);
+            let auth_after = build_auth_map(&items);
             // Determine whether any entry in `meta_after` is new or modified
             // compared to what is already durable in `gram-meta.json`.
             let needs_precommit_meta = meta_after
@@ -621,6 +739,18 @@ fn update_in_checked_with_meta_writer<T>(
                 }
                 write_meta(&meta_path, &precommit_meta)?;
                 written_meta_len = precommit_meta.len();
+            }
+            let needs_precommit_auth = auth_after
+                .iter()
+                .any(|(id, auth)| existing_auth.get(id) != Some(auth));
+            let mut written_auth_len = existing_auth.len();
+            if needs_precommit_auth {
+                let mut precommit_auth = existing_auth.clone();
+                for (id, auth) in &auth_after {
+                    precommit_auth.insert(id.clone(), auth.clone());
+                }
+                save_json_to_path(&auth_path, &precommit_auth)?;
+                written_auth_len = precommit_auth.len();
             }
 
             // Single atomic commit point: `gram.json`.
@@ -642,6 +772,21 @@ fn update_in_checked_with_meta_writer<T>(
             {
                 if let Err(err) = write_meta(&meta_path, &meta_after) {
                     warn!(path = %meta_path.display(), err = %err, "failed to prune stale gram metadata sidecar entries after commit");
+                }
+            }
+            if auth_after.is_empty() {
+                if auth_path.exists() {
+                    if let Err(err) = std::fs::remove_file(&auth_path) {
+                        if err.kind() != std::io::ErrorKind::NotFound {
+                            warn!(path = %auth_path.display(), err = %err, "failed to remove empty gram auth sidecar after commit");
+                        }
+                    }
+                }
+            } else if written_auth_len > auth_after.len()
+                || existing_auth.keys().any(|id| !auth_after.contains_key(id))
+            {
+                if let Err(err) = save_json_to_path(&auth_path, &auth_after) {
+                    warn!(path = %auth_path.display(), err = %err, "failed to prune stale gram auth sidecar entries after commit");
                 }
             }
 
@@ -1102,7 +1247,10 @@ mod tests {
             reply_preview: None,
             notification: None,
             sender_default_session: None,
+            sender_agent_name: None,
             posted_by_guest_id: None,
+            recipient_terminal_id: None,
+            local_received_unix_ms: None,
         }
     }
 
@@ -1824,6 +1972,69 @@ mod tests {
         assert_eq!(after_shared.len(), 2);
         assert_eq!(after_shared[1].id, "gram-shared-with-file");
         assert_eq!(after_shared[0], existing_reply);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// [26] P1: Authorization metadata (`sender_default_session`,
+    /// `sender_agent_name`, `posted_by_guest_id`, `recipient_terminal_id`,
+    /// `local_received_unix_ms`) lives in dedicated `gram-auth.json`, so an
+    /// older named daemon decoding/rewriting `gram.json` without new fields
+    /// and removing `gram-meta.json` cannot erase it.
+    #[test]
+    fn older_named_daemon_rewrite_preserves_gram_auth_sidecar() {
+        let dir = unique_temp_dir("gram-auth-sidecar");
+
+        let mut agent_msg = item("gram-agent-1", 10);
+        agent_msg.direction = GramDirection::AgentToOwner;
+        agent_msg.from = "custom-label".into();
+        agent_msg.sender_default_session = Some(true);
+        agent_msg.sender_agent_name = Some("shared-agent".into());
+        agent_msg.local_received_unix_ms = Some(100);
+
+        let mut guest_post = item("gram-guest-1", 20);
+        guest_post.direction = GramDirection::OwnerToAgent;
+        guest_post.from = "alice (via HerdrUp)".into();
+        guest_post.to = Some("shared-agent".into());
+        guest_post.posted_by_guest_id = Some("guest-folder-1".into());
+        guest_post.recipient_terminal_id = Some("term-shared".into());
+
+        append_in(&dir, agent_msg.clone()).unwrap();
+        append_in(&dir, guest_post.clone()).unwrap();
+        assert!(auth_path_in(&dir).exists(), "gram-auth.json must exist");
+
+        // Simulate an older named daemon rewriting `gram.json` without any of
+        // the new fields AND removing `gram-meta.json` (which has no legacy fields).
+        let mut raw: Vec<serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(registry_path_in(&dir)).unwrap())
+                .unwrap();
+        for row in &mut raw {
+            let obj = row.as_object_mut().unwrap();
+            obj.remove("sender_default_session");
+            obj.remove("sender_agent_name");
+            obj.remove("posted_by_guest_id");
+            obj.remove("recipient_terminal_id");
+            obj.remove("local_received_unix_ms");
+        }
+        save_json_to_path(&registry_path_in(&dir), &raw).unwrap();
+        let _ = std::fs::remove_file(meta_path_in(&dir));
+
+        // Upgraded daemon reloads and re-hydrates ALL auth metadata from `gram-auth.json`.
+        let reloaded = try_load_in(&dir).unwrap();
+        assert_eq!(reloaded.len(), 2);
+        assert_eq!(reloaded[0].sender_default_session, Some(true));
+        assert_eq!(
+            reloaded[0].sender_agent_name.as_deref(),
+            Some("shared-agent")
+        );
+        assert_eq!(reloaded[0].local_received_unix_ms, Some(100));
+        assert_eq!(
+            reloaded[1].posted_by_guest_id.as_deref(),
+            Some("guest-folder-1")
+        );
+        assert_eq!(
+            reloaded[1].recipient_terminal_id.as_deref(),
+            Some("term-shared")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

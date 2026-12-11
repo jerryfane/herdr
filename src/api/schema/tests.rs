@@ -810,6 +810,7 @@ fn pane_set_pty_size_request_and_response_round_trip() {
             viewer_id: Some("viewer-a".into()),
             ttl_ms: Some(60_000),
             require_stream: false,
+            lease_token: None,
         }),
     };
     let json = serde_json::to_value(&request).unwrap();
@@ -2185,4 +2186,50 @@ fn input_source_is_set_and_cleared_on_every_write_that_carries_it() {
         let cleared = serde_json::to_value(&request).unwrap();
         assert!(cleared["params"].get("input_source").is_none(), "{write}");
     }
+}
+
+/// [38] P3 & [28] & [29]: Generated schema enforces `guest.invite.create`
+/// `oneOf` (`target` XOR `folder_id`), keeps `agent.groups.get` on `EmptyParams`,
+/// and advertises `include_folders` on `guest.list`.
+#[test]
+fn guest_invite_schema_enforces_exclusive_selector_and_groups_get_stays_empty_params() {
+    let doc = protocol_schema_document();
+    let request_defs = &doc["schemas"]["request"]["$defs"];
+    let invite_schema = &request_defs["GuestInviteCreateParams"];
+    let one_of = invite_schema["oneOf"]
+        .as_array()
+        .expect("GuestInviteCreateParams must emit oneOf");
+    assert_eq!(one_of.len(), 2);
+    assert_eq!(one_of[0]["required"], serde_json::json!(["target"]));
+    assert_eq!(
+        one_of[0]["properties"]["folder_id"]["type"],
+        serde_json::json!("null")
+    );
+    assert_eq!(one_of[1]["required"], serde_json::json!(["folder_id"]));
+    assert_eq!(
+        one_of[1]["properties"]["target"]["type"],
+        serde_json::json!("null")
+    );
+
+    let list_schema = &request_defs["GuestListParams"];
+    assert!(
+        list_schema["properties"].get("include_folders").is_some(),
+        "GuestListParams must advertise include_folders"
+    );
+
+    // [29] `agent.groups.get` uses `EmptyParams`, never an overloaded `machine` field.
+    assert!(
+        request_defs.get("AgentGroupsGetParams").is_none(),
+        "AgentGroupsGetParams must not exist"
+    );
+    let groups_get_branch = doc["schemas"]["request"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["properties"]["method"]["const"] == "agent.groups.get")
+        .expect("agent.groups.get branch");
+    assert_eq!(
+        groups_get_branch["properties"]["params"]["$ref"],
+        "#/schemas/request/$defs/EmptyParams"
+    );
 }

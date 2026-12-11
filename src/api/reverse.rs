@@ -52,7 +52,7 @@ pub(crate) fn forward_local(request: &Request) -> Option<String> {
             .to_string()
         });
     }
-    let response = send_to_relay(&path, request);
+    let response = send_to_relay(&path, request, Duration::from_secs(30));
     Some(strip_reply_hints_from_relay_response(method, response))
 }
 
@@ -102,18 +102,21 @@ fn strip_reply_hints_from_relay_response(method: &Method, response: String) -> S
 /// Send one Gram call to the coordinator, whatever method, for callers inside
 /// this daemon (the guest gate). `None` when this daemon keeps its own Gram.
 pub(crate) fn forward_relay(request: &Request) -> Option<String> {
+    forward_relay_with_timeout(request, Duration::from_secs(30))
+}
+
+pub(crate) fn forward_relay_with_timeout(request: &Request, timeout: Duration) -> Option<String> {
     let path = crate::api::gram_relay::policy().remote_socket()?;
-    let response = send_to_relay(&path, request);
+    let response = send_to_relay(&path, request, timeout);
     Some(strip_reply_hints_from_relay_response(
         &request.method,
         response,
     ))
 }
 
-fn send_to_relay(path: &std::path::Path, request: &Request) -> String {
+fn send_to_relay(path: &std::path::Path, request: &Request, timeout: Duration) -> String {
     let client = ApiClient::for_target(ConnectionTarget::SocketPath(path.to_path_buf()));
-    let reply =
-        client.request_value_bounded(request, RESPONSE_LIMIT, Duration::from_secs(30), None);
+    let reply = client.request_value_bounded(request, RESPONSE_LIMIT, timeout, None);
     match reply {
         Ok(value) => value.to_string(),
         Err(error) => serde_json::json!({"id":request.id,"error":{

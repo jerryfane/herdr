@@ -367,17 +367,26 @@ pub struct PaneSetPtySizeParams {
     #[serde(skip)]
     #[schemars(skip)]
     pub(crate) require_stream: bool,
+    /// Internal: server-owned monotonic token tying this resize request to its
+    /// installed width lease so stale cleanup cannot release a newer lease.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(crate) lease_token: Option<u64>,
 }
 
 /// Internal: the viewer whose width leases to drop (guest gate, unix-only).
 /// When `terminal_id` is `Some`, releases only that terminal's lease (leaving
 /// leases on other terminals intact); when `None`, releases all terminals.
+/// When `lease_token` is `Some`, releases only if the installed lease carries
+/// that exact token.
 #[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PanePtyLeaseReleaseParams {
     pub viewer_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_token: Option<u64>,
 }
 
 /// Internal: atomically acquire a scoped temporary viewport lease while

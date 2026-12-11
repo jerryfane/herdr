@@ -149,13 +149,22 @@ pub(in crate::api::server) fn start(tag: &str) -> Harness {
                         other => other,
                     };
                     let is_resize = matches!(inner_method, Method::PaneSetPtySize(_));
+                    let is_scoped = matches!(message.request.method, Method::GuestFolderScoped(_));
                     let is_protected = matches!(
                         inner_method,
                         Method::AgentPrompt(_)
                             | Method::PaneRead(_)
                             | Method::PaneStreamOpen(_)
                             | Method::PaneSendKeys(_)
-                    );
+                            | Method::GramPost(_)
+                            | Method::GramUploadChunk(_)
+                            | Method::GramGetFile(_)
+                            | Method::GramGetFileChunk(_)
+                    ) || (is_scoped
+                        && matches!(
+                            inner_method,
+                            Method::AgentGroupsGet(_) | Method::GuestAgentProbe(_)
+                        ));
                     if is_protected {
                         let hook = app_before_protected
                             .lock()

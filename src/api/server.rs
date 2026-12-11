@@ -14,6 +14,8 @@ use tracing::{debug, error, info, warn};
 use std::fs;
 
 use crate::api::answer::{answer_agent, answer_agent_form, dismiss_agent_ask};
+#[cfg(unix)]
+use crate::api::answer::{answer_agent_form_scoped, answer_agent_scoped, dismiss_agent_ask_scoped};
 use crate::api::client::{
     parse_response_value, ApiClient, ApiClientError, ProxyError, FEDERATION_STREAM_IDLE_TIMEOUT,
 };
@@ -33,6 +35,8 @@ use crate::api::schema::{
     ResponseResult, ServerCapabilities, SuccessResponse,
 };
 use crate::api::subscriptions::{history_error, ActiveSubscription};
+#[cfg(unix)]
+use crate::api::wait::prompt_agent_scoped;
 use crate::api::wait::{prompt_agent, wait_for_agent, wait_for_event, wait_for_output};
 use crate::api::{
     request_changes_ui, socket_path, ApiRequestMessage, ApiRequestSender, ApiStream, ApiStreamRead,
@@ -3914,29 +3918,36 @@ pub(super) struct ActiveGuestFolderScope {
     pub(super) target: crate::api::schema::GuestFolderTarget,
 }
 
-#[cfg(unix)]
-thread_local! {
-    static GUEST_FOLDER_SCOPE: std::cell::RefCell<Option<ActiveGuestFolderScope>> =
-        const { std::cell::RefCell::new(None) };
-}
+#[cfg(not(unix))]
+#[derive(Clone)]
+pub(super) struct ActiveGuestFolderScope;
 
-/// Bind every protected app-loop dispatch made on this thread inside `run` to
-/// an atomic `GuestFolderScoped` membership + incarnation check in the app
-/// loop (eliminating TOCTOU between folder checks and execution).
-#[cfg(unix)]
-pub(super) fn with_guest_folder_scope<R>(
-    scope: Option<ActiveGuestFolderScope>,
-    run: impl FnOnce() -> R,
-) -> R {
-    struct Guard(Option<ActiveGuestFolderScope>);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            GUEST_FOLDER_SCOPE.with(|slot| *slot.borrow_mut() = self.0.take());
+impl ActiveGuestFolderScope {
+    /// Wrap a protected app-loop request in an atomic `GuestFolderScoped`
+    /// membership + incarnation check. Cleanup operations (`pane.stream.close`,
+    /// `pane.ask_lease.release`, `pane.pty_lease.release`) never call this and
+    /// dispatch directly.
+    pub(super) fn wrap_request(&self, request: Request) -> Request {
+        #[cfg(unix)]
+        {
+            if matches!(request.method, Method::GuestFolderScoped(_)) {
+                return request;
+            }
+            Request {
+                id: request.id,
+                method: Method::GuestFolderScoped(crate::api::schema::GuestFolderScopedParams {
+                    folder_id: self.folder_id.clone(),
+                    folder_incarnation: self.folder_incarnation.clone(),
+                    target: self.target.clone(),
+                    method: Box::new(request.method),
+                }),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            request
         }
     }
-    let prev = GUEST_FOLDER_SCOPE.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), scope));
-    let _guard = Guard(prev);
-    run()
 }
 
 fn dispatch_to_app_raw(
@@ -3945,37 +3956,6 @@ fn dispatch_to_app_raw(
     timeout: Option<Duration>,
     response_write_complete: Option<std::sync::mpsc::Receiver<()>>,
 ) -> DispatchOutcome {
-    #[cfg(unix)]
-    let request = {
-        let scope = GUEST_FOLDER_SCOPE.with(|slot| slot.borrow().clone());
-        match scope {
-            Some(scope)
-                if !matches!(
-                    request.method,
-                    Method::GuestFolderScoped(_)
-                        | Method::GuestAgentProbe(_)
-                        | Method::GuestAgentGroupsGet(_)
-                        | Method::GuestFolderAgents(_)
-                        | Method::PaneStreamClose(_)
-                        | Method::PaneAskLeaseRelease(_)
-                        | Method::PanePtyLeaseRelease(_)
-                ) =>
-            {
-                Request {
-                    id: request.id,
-                    method: Method::GuestFolderScoped(
-                        crate::api::schema::GuestFolderScopedParams {
-                            folder_id: scope.folder_id,
-                            folder_incarnation: scope.folder_incarnation,
-                            target: scope.target,
-                            method: Box::new(request.method),
-                        },
-                    ),
-                }
-            }
-            _ => request,
-        }
-    };
     let (respond_to, response_rx) = std::sync::mpsc::channel();
     if let Err(err) = api_tx.send(ApiRequestMessage {
         request,
@@ -4005,6 +3985,19 @@ pub(super) fn dispatch_to_app_outcome(
     dispatch_to_app_raw(request, api_tx, timeout, None)
 }
 
+pub(super) fn dispatch_scoped_to_app_outcome(
+    request: Request,
+    scope: Option<&ActiveGuestFolderScope>,
+    api_tx: &ApiRequestSender,
+    timeout: Option<Duration>,
+) -> DispatchOutcome {
+    let request = match scope {
+        Some(scope) => scope.wrap_request(request),
+        None => request,
+    };
+    dispatch_to_app_raw(request, api_tx, timeout, None)
+}
+
 pub(super) fn dispatch_to_app_with_timeout(
     request: Request,
     api_tx: &ApiRequestSender,
@@ -4013,11 +4006,29 @@ pub(super) fn dispatch_to_app_with_timeout(
     dispatch_to_app(request, api_tx, timeout, None, None)
 }
 
-pub(super) fn dispatch_to_app_with_caller_timeout(
+pub(super) fn dispatch_scoped_to_app_with_timeout(
     request: Request,
+    scope: Option<&ActiveGuestFolderScope>,
     api_tx: &ApiRequestSender,
     timeout: Option<Duration>,
 ) -> String {
+    let request = match scope {
+        Some(scope) => scope.wrap_request(request),
+        None => request,
+    };
+    dispatch_to_app(request, api_tx, timeout, None, None)
+}
+
+pub(super) fn dispatch_scoped_to_app_with_caller_timeout(
+    request: Request,
+    scope: Option<&ActiveGuestFolderScope>,
+    api_tx: &ApiRequestSender,
+    timeout: Option<Duration>,
+) -> String {
+    let request = match scope {
+        Some(scope) => scope.wrap_request(request),
+        None => request,
+    };
     dispatch_to_app(
         request,
         api_tx,
@@ -4067,7 +4078,7 @@ fn dispatch_to_app(
 #[test]
 fn caller_timeout_dispatch_uses_timeout_error() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let response = dispatch_to_app_with_caller_timeout(
+    let response = dispatch_scoped_to_app_with_caller_timeout(
         Request {
             id: "prompt-timeout".into(),
             method: Method::AgentPrompt(crate::api::schema::AgentPromptParams {
@@ -4079,6 +4090,7 @@ fn caller_timeout_dispatch_uses_timeout_error() {
                 wait: None,
             }),
         },
+        None,
         &tx,
         Some(Duration::ZERO),
     );
@@ -6688,6 +6700,7 @@ mod federation_tests {
             Method::GuestInviteCreate(GuestInviteCreateParams {
                 target: Some("w1:p1".into()),
                 folder_id: None,
+                resolve_folder_name: false,
                 name: "friend".into(),
                 owner_name: "Jerry".into(),
                 machine_label: "Mac".into(),

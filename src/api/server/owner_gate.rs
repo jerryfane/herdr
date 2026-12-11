@@ -503,7 +503,7 @@ fn serve_request(
                 // The gate stamped this write as the owner's (App) above; the menu path keeps it.
                 let source = params.input_source;
                 let Some(response) =
-                    send_menu_keys(api_tx, &owner.dir, &agent, keys, &id, source, |_| {})
+                    send_menu_keys(api_tx, &owner.dir, &agent, keys, &id, source, None, |_| {})
                 else {
                     return forbidden(stream);
                 };
@@ -634,9 +634,7 @@ fn serve_request(
             write_text_line_allow_disconnect(stream, &response)?;
             Ok(false)
         }
-        method @ (Method::PromptLogList(_)
-        | Method::PromptLogMarkRead(_)
-        | Method::AgentGroupsGet(_)) => {
+        method @ (Method::PromptLogList(_) | Method::PromptLogMarkRead(_)) => {
             if routes_to_machine(&method) {
                 return forbidden(stream);
             }
@@ -691,7 +689,6 @@ fn routes_to_machine(method: &Method) -> bool {
         Method::GuestAudit(params) => params.machine.is_some(),
         Method::PromptLogList(params) => params.machine.is_some(),
         Method::PromptLogMarkRead(params) => params.machine.is_some(),
-        Method::AgentGroupsGet(params) => params.machine.is_some(),
         _ => false,
     }
 }

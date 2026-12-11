@@ -571,6 +571,8 @@ pub enum ResponseResult {
     #[schemars(skip)]
     GuestAgentGroups {
         snapshot: crate::persist::agent_groups::AgentGroupsSnapshot,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_folder_id: Option<String>,
     },
     /// Internal: atomic live folder agent listing for `guest_gate`.
     #[cfg(unix)]

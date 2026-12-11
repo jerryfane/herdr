@@ -76,7 +76,7 @@ fn visible_in(
     item: &GramItem,
     groups: Option<&AgentGroupsSnapshot>,
 ) -> bool {
-    if item.created_unix_ms < created_ms {
+    if item.guest_cutoff_unix_ms() < created_ms {
         return false;
     }
     if let Some(folder_id) = grant.folder_id() {
@@ -89,14 +89,16 @@ fn visible_in(
         return match item.direction {
             GramDirection::AgentToOwner => {
                 // Fail closed on any Gram not explicitly recorded by the
-                // guest-serving (default) daemon session, isolating named
-                // sessions that share `gram.json`.
+                // guest-serving (default) daemon session, and authorize using
+                // the server-recorded sender identity (`sender_agent_name` +
+                // `sender`), keeping `from` strictly for display so an unshared
+                // same-session agent cannot spoof a folder member via `--from`.
                 item.sender_default_session == Some(true)
-                    && in_folder(&item.from)
                     && item
                         .sender
                         .as_ref()
                         .is_some_and(|sender| sender.agent.is_some())
+                    && item.sender_agent_name.as_deref().is_some_and(in_folder)
             }
             GramDirection::OwnerToAgent => {
                 // Bind visibility strictly to the posting guest's authenticated
@@ -115,13 +117,14 @@ fn visible_in(
         grant.agent_name.as_deref() == Some(agent)
             || former_names
                 .iter()
-                .any(|former| former.name == agent && item.created_unix_ms < former.until_ms)
+                .any(|former| former.name == agent && item.guest_cutoff_unix_ms() < former.until_ms)
     };
+    let _ = name;
     match item.direction {
         // Sent by the agent: from its terminal since it holds it, or from
         // one it left while it held that one.
         GramDirection::AgentToOwner => {
-            names_agent(&item.from)
+            names_agent(item.sender_agent_name.as_deref().unwrap_or(&item.from))
                 && super::sent_while_granted(
                     grant,
                     terminal_sessions,
@@ -130,11 +133,10 @@ fn visible_in(
                 )
         }
         GramDirection::OwnerToAgent => {
-            let authored_by_guest = match item.posted_by_guest_id.as_deref() {
-                Some(author_id) => author_id == guest_id,
-                None => item.from == super::post_from(name),
-            };
-            item.to.as_deref().is_some_and(names_agent) && authored_by_guest
+            // Never fall back to display `from` when `posted_by_guest_id` is
+            // absent, so a lost binding can never turn into a display-name match.
+            item.to.as_deref().is_some_and(names_agent)
+                && item.posted_by_guest_id.as_deref() == Some(guest_id)
         }
     }
 }
@@ -161,27 +163,41 @@ pub(crate) fn any_guest_sees(
         .any(|guest| !guest.revoked && guest.share_gram && visible_to(guest, item, groups))
 }
 
-/// Whether a relayed Gram should be retained in the bounded `gram-witnessed.json`
-/// witness log: either an active guest could see it right now, OR an active
-/// folder guest exists whose acceptance cutoff (`created_ms`) precedes this
-/// default-session agent Gram so adding that agent to the shared folder later
-/// can backfill its post-acceptance relayed Grams.
-pub(crate) fn should_witness_relayed(
-    guests: &[store::GuestRecord],
+/// Whether a relayed Gram should be retained in the bounded folder witness log:
+/// either an active folder guest could see it right now, OR an active folder
+/// guest for a LIVE folder incarnation exists whose acceptance cutoff
+/// (`created_ms`) precedes this default-session agent Gram so adding that agent
+/// to the shared folder later can backfill its post-acceptance relayed Grams.
+///
+/// Distinguishes known deletion (`groups = Some(snapshot)` with no matching
+/// incarnation -> do not consume witness budget) from an unavailable snapshot
+/// (`groups = None` -> retain conservatively).
+pub(crate) fn should_witness_relayed_for_folders(
+    folder_guests: &[store::GuestRecord],
     item: &GramItem,
     groups: Option<&AgentGroupsSnapshot>,
 ) -> bool {
-    any_guest_may_see(guests, item, groups)
+    any_guest_may_see(folder_guests, item, groups)
         || (item.direction == GramDirection::AgentToOwner
             && item.sender_default_session == Some(true)
             && item
                 .sender
                 .as_ref()
                 .is_some_and(|sender| sender.agent.is_some())
-            && guests.iter().any(|guest| {
-                !guest.revoked
-                    && guest.grant.is_folder()
-                    && item.created_unix_ms >= guest.created_ms
+            && item.sender_agent_name.is_some()
+            && folder_guests.iter().any(|guest| {
+                let Some(folder_id) = guest.grant.folder_id() else {
+                    return false;
+                };
+                if guest.revoked || item.guest_cutoff_unix_ms() < guest.created_ms {
+                    return false;
+                }
+                match groups {
+                    Some(snapshot) => snapshot
+                        .folder_matching(folder_id, guest.folder_incarnation.as_deref())
+                        .is_some(),
+                    None => true,
+                }
             }))
 }
 
@@ -294,4 +310,206 @@ pub(crate) fn forget(dir: &Path, guest_id: &str) -> io::Result<()> {
     store::update_side(dir, READ_FILE, |marks: &mut ReadMarks| {
         ((), marks.remove(guest_id).is_some())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::api::schema::{AgentGroupFolder, AgentGroups, GuestGrantInfo, OccupantIdentity};
+    use crate::persist::gram::GramSender;
+
+    fn folder_guest(
+        guest_id: &str,
+        folder_id: &str,
+        incarnation: &str,
+        created_ms: u64,
+    ) -> store::GuestRecord {
+        store::GuestRecord {
+            guest_id: guest_id.into(),
+            name: "alice".into(),
+            device_pub: "pub".into(),
+            fingerprint: "SHA256:1111·2222·3333·4444".into(),
+            device: "iPhone".into(),
+            grant: GuestGrantInfo::folder(folder_id.into(), "Reviews".into()),
+            owner_name: "Jerry".into(),
+            machine_label: "Mac".into(),
+            machine_label_rev: 0,
+            created_ms,
+            last_seen_ms: None,
+            last_connected_ms: None,
+            revoked: false,
+            revoked_ms: None,
+            share_gram: true,
+            former_names: vec![],
+            former_terminals: vec![],
+            terminal_sessions: vec![],
+            account: None,
+            devices: vec![],
+            folder_incarnation: Some(incarnation.into()),
+        }
+    }
+
+    fn base_item(id: &str, from: &str, created_unix_ms: u64) -> GramItem {
+        GramItem {
+            id: id.into(),
+            direction: GramDirection::AgentToOwner,
+            from: from.into(),
+            to: None,
+            text: "secret".into(),
+            grabbed_by: None,
+            grabbed_unix_ms: None,
+            created_unix_ms,
+            read_by_owner: false,
+            file: None,
+            expired_file: None,
+            origin_id: String::new(),
+            sender: Some(GramSender {
+                terminal_id: "term-1".into(),
+                agent: Some("claude".into()),
+                session: None,
+                agent_incarnation: None,
+            }),
+            relayed_from: None,
+            relayed_pane_id: None,
+            relayed_sender: None,
+            recipient_identity: None,
+            reply_to: None,
+            reply_preview: None,
+            notification: None,
+            sender_default_session: Some(true),
+            sender_agent_name: Some("shared-agent".into()),
+            posted_by_guest_id: None,
+            recipient_terminal_id: None,
+            local_received_unix_ms: None,
+        }
+    }
+
+    fn groups_with(folder_id: &str, incarnation: &str, members: &[&str]) -> AgentGroupsSnapshot {
+        AgentGroupsSnapshot {
+            groups: AgentGroups {
+                revision: 1,
+                folders: vec![AgentGroupFolder {
+                    id: folder_id.into(),
+                    name: "Reviews".into(),
+                    order: 0,
+                    members: members.iter().map(|m| (*m).to_string()).collect(),
+                }],
+                stars: vec![],
+            },
+            folder_incarnations: BTreeMap::from([(folder_id.into(), incarnation.into())]),
+        }
+    }
+
+    /// [17] P1: Folder Gram authorization checks recorded `sender_agent_name`,
+    /// never display `from`, so an unshared agent spoofing `--from shared-agent`
+    /// is rejected while the real shared member with a custom display label passes.
+    #[test]
+    fn folder_gram_visibility_rejects_spoofed_from_display_label() {
+        let guest = folder_guest("g1", "f1", "inc-1", 1_000);
+        let groups = groups_with("f1", "inc-1", &["shared-agent"]);
+
+        let mut spoofed = base_item("m-spoof", "shared-agent", 2_000);
+        spoofed.sender = Some(OccupantIdentity {
+            terminal_id: "term-unshared".into(),
+            agent: Some("claude".into()),
+            session: None,
+            agent_incarnation: None,
+        });
+        spoofed.sender_agent_name = Some("unshared-agent".into());
+        assert!(
+            !visible_to(&guest, &spoofed, Some(&groups)),
+            "unshared sender spoofing from=shared-agent must be hidden"
+        );
+
+        let mut custom_label = base_item("m-custom", "display-alias", 2_000);
+        custom_label.sender_agent_name = Some("shared-agent".into());
+        assert!(
+            visible_to(&guest, &custom_label, Some(&groups)),
+            "real shared member with custom display label must stay visible"
+        );
+    }
+
+    /// [19] P1: Cutoff comparisons use `local_received_unix_ms` (guest host clock)
+    /// rather than coordinator `created_unix_ms`.
+    #[test]
+    fn relayed_gram_cutoff_compares_local_received_clock_not_coordinator_clock() {
+        let guest = folder_guest("g1", "f1", "inc-1", 5_000);
+        let groups = groups_with("f1", "inc-1", &["shared-agent"]);
+
+        // Coordinator clock is far ahead (+10 min), but message was sent BEFORE acceptance.
+        let mut pre_accept_future_coord = base_item("m-pre", "shared-agent", 605_000);
+        pre_accept_future_coord.local_received_unix_ms = Some(4_999);
+        assert!(!visible_to(&guest, &pre_accept_future_coord, Some(&groups)));
+
+        // Coordinator clock is far behind (0), but message was sent AFTER acceptance.
+        let mut post_accept_past_coord = base_item("m-post", "shared-agent", 1);
+        post_accept_past_coord.local_received_unix_ms = Some(5_000);
+        assert!(visible_to(&guest, &post_accept_past_coord, Some(&groups)));
+    }
+
+    /// [26] P1: An `OwnerToAgent` post without `posted_by_guest_id` (lost binding)
+    /// must NEVER fall back to display-name matching for a single-agent guest.
+    #[test]
+    fn lost_post_binding_never_falls_back_to_display_name_match() {
+        let single_guest = store::GuestRecord {
+            grant: GuestGrantInfo {
+                terminal_id: "term-1".into(),
+                agent_name: Some("shared-agent".into()),
+                agent_kind: Some("claude".into()),
+                agent_session: None,
+                folder_id: None,
+                folder_name: None,
+                folder_members: None,
+                folder_deleted: None,
+            },
+            folder_incarnation: None,
+            ..folder_guest("g-single", "f1", "inc-1", 1_000)
+        };
+        let mut untagged_post = base_item("m-post", "alice (via HerdrUp)", 2_000);
+        untagged_post.direction = GramDirection::OwnerToAgent;
+        untagged_post.to = Some("shared-agent".into());
+        untagged_post.sender = None;
+        untagged_post.posted_by_guest_id = None;
+        assert!(
+            !visible_to(&single_guest, &untagged_post, None),
+            "untagged OwnerToAgent post must not match by display name"
+        );
+    }
+
+    /// [35] P2: Deleted folder incarnations stop consuming the prospective
+    /// relayed witness budget, while an unavailable snapshot retains conservatively.
+    #[test]
+    fn should_witness_relayed_skips_known_deleted_folder_and_retains_on_unavailable_snapshot() {
+        let guest = folder_guest("g1", "f1", "inc-1", 1_000);
+        let mut item = base_item("m-other", "other-agent", 2_000);
+        item.sender_agent_name = Some("other-agent".into());
+
+        // Live folder incarnation -> witness prospectively so adding `other-agent`
+        // later can backfill.
+        let live_groups = groups_with("f1", "inc-1", &["shared-agent"]);
+        assert!(should_witness_relayed_for_folders(
+            std::slice::from_ref(&guest),
+            &item,
+            Some(&live_groups)
+        ));
+
+        // Known deleted / recreated folder incarnation -> MUST NOT consume budget!
+        let deleted_groups = groups_with("f1", "inc-2", &["shared-agent"]);
+        assert!(!should_witness_relayed_for_folders(
+            std::slice::from_ref(&guest),
+            &item,
+            Some(&deleted_groups)
+        ));
+        let empty_groups = AgentGroupsSnapshot::default();
+        assert!(!should_witness_relayed_for_folders(
+            std::slice::from_ref(&guest),
+            &item,
+            Some(&empty_groups)
+        ));
+
+        // Snapshot unavailable (`None`) -> retain conservatively!
+        assert!(should_witness_relayed_for_folders(&[guest], &item, None));
+    }
 }

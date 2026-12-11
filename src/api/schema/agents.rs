@@ -226,15 +226,6 @@ pub struct AgentGroupFolder {
     pub members: Vec<String>,
 }
 
-/// `agent.groups.get` — read the owner's agent folders and stars. With
-/// `machine`, the coordinator routes the call to that saved SSH machine.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct AgentGroupsGetParams {
-    /// Saved SSH machine alias to route this call to.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub machine: Option<String>,
-}
-
 /// The owner's agent folders and stars (`agent.groups.get`). Owner only;
 /// guests never see it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
