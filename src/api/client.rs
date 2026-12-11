@@ -1387,9 +1387,21 @@ mod tests {
 
         match err {
             ApiClientError::Io(io_err) => {
+                // On Linux, a saturated AF_UNIX listen backlog returns EAGAIN (and blocks a
+                // blocking connect), so bounded connect must time out. On macOS/BSD, XNU fails
+                // immediately with ECONNREFUSED when the backlog is full instead of blocking.
+                #[cfg(target_os = "linux")]
                 assert_eq!(io_err.kind(), io::ErrorKind::TimedOut, "{io_err}");
+                #[cfg(not(target_os = "linux"))]
+                assert!(
+                    matches!(
+                        io_err.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::ConnectionRefused
+                    ),
+                    "expected TimedOut or ConnectionRefused on saturated backlog, got {io_err}"
+                );
             }
-            other => panic!("expected TimedOut Io error, got {other:?}"),
+            other => panic!("expected bounded Io error, got {other:?}"),
         }
         assert!(
             elapsed < Duration::from_secs(2),
