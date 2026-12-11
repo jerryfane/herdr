@@ -42,6 +42,7 @@ pub(in crate::api::server) struct Harness {
     /// `GuestFolderScoped`), so tests can deterministically inject concurrent
     /// folder removals to verify atomic app-loop enforcement.
     pub(in crate::api::server) before_protected: Arc<Mutex<Option<Control>>>,
+    pub(in crate::api::server) before_agent_get: Arc<Mutex<Option<Control>>>,
     /// Runs once on the app thread right BEFORE the next `GuestAgentGroupsGet`
     /// snapshot is served, so tests can deterministically toggle `share_gram`
     /// and folder membership during the final snapshot dispatch.
@@ -74,6 +75,8 @@ pub(in crate::api::server) fn start(tag: &str) -> Harness {
     let app_after_resize = Arc::clone(&after_resize);
     let before_protected: Arc<Mutex<Option<Control>>> = Arc::default();
     let app_before_protected = Arc::clone(&before_protected);
+    let before_agent_get: Arc<Mutex<Option<Control>>> = Arc::default();
+    let app_before_agent_get = Arc::clone(&before_agent_get);
     let before_groups_get: Arc<Mutex<Option<Control>>> = Arc::default();
     let app_before_groups_get = Arc::clone(&before_groups_get);
     let pty_hook: Arc<Mutex<Option<PtyHook>>> = Arc::default();
@@ -180,6 +183,15 @@ pub(in crate::api::server) fn start(tag: &str) -> Harness {
                             hook(&mut app);
                         }
                     }
+                    if matches!(inner_method, Method::AgentGet(_)) {
+                        let hook = app_before_agent_get
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .take();
+                        if let Some(hook) = hook {
+                            hook(&mut app);
+                        }
+                    }
                     if matches!(inner_method, Method::GuestAgentGroupsGet(_)) {
                         let hook = app_before_groups_get
                             .lock()
@@ -261,6 +273,7 @@ pub(in crate::api::server) fn start(tag: &str) -> Harness {
         before_resize,
         after_resize,
         before_protected,
+        before_agent_get,
         before_groups_get,
         pty_hook,
         thread: Some(thread),

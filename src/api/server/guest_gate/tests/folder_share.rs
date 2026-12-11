@@ -3033,17 +3033,53 @@ fn losing_folder_scope_during_post_prompt_wait_retains_delivery_receipt() {
     );
     let guest = admit_folder_guest(&harness, "f1", "Reviews", false, 69);
 
-    // As soon as `AgentPrompt` writes Enter (`\r`) to `llm-opt`'s PTY
-    // (establishing the delivery receipt — removing before Enter now withholds
-    // submission cleanly), deterministically remove `llm-opt` from the folder
-    // and transition its state to `Blocked` so any post-prompt wait probe sees
-    // scope loss without relying on wall-clock sleeps.
     let tid = terminal_id(&harness, 0);
+    // Use an agent manifest with composer/submission verification support
+    // (`Claude`) so `agent.prompt --wait` actually enters post-prompt
+    // observation and sends a post-prompt `AgentGet` status probe.
+    let (ready_tx, ready_rx) = std_mpsc::channel();
+    let tid_setup = tid.clone();
+    harness
+        .control
+        .send(Box::new(move |app: &mut App| {
+            if let Some(t) = app.state.terminals.get_mut(tid_setup.as_str()) {
+                t.set_detected_state(
+                    Some(crate::detect::Agent::Claude),
+                    crate::detect::AgentState::Idle,
+                );
+                t.set_agent_name("llm-opt".into());
+                t.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                    source: "herdr".into(),
+                    agent: "claude".into(),
+                    session_ref: crate::agent_resume::AgentSessionRef::id("session-0").unwrap(),
+                });
+            }
+            let _ = ready_tx.send(());
+        }))
+        .unwrap();
+    ready_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+
+    // Once `AgentPrompt` writes bytes to `llm-opt`'s PTY (strictly after the
+    // pre-prompt `AgentGet` probe), arm `before_agent_get` so that the very
+    // first post-prompt `--wait` `AgentGet` status probe deterministically
+    // removes `llm-opt` from the folder and flips its state to `Blocked` right
+    // after the delivery receipt is established (without withholding the
+    // delayed Enter or racing PTY drain timing).
+    let armed = Arc::new(AtomicBool::new(false));
+    let armed_ref = Arc::clone(&armed);
     let removed = Arc::new(AtomicBool::new(false));
     let removed_ref = Arc::clone(&removed);
-    *harness.pty_hook.lock().unwrap() =
-        Some(Box::new(move |app: &mut App, index: usize, bytes| {
-            if index != 0 || !bytes.contains(&b'\r') || removed_ref.swap(true, Ordering::SeqCst) {
+    let before_agent_get = Arc::clone(&harness.before_agent_get);
+    *harness.pty_hook.lock().unwrap() = Some(Box::new(move |_app: &mut App, index: usize, _| {
+        if index != 0 || armed_ref.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let tid = tid.clone();
+        let removed_probe = Arc::clone(&removed_ref);
+        *before_agent_get.lock().unwrap() = Some(Box::new(move |app: &mut App| {
+            if removed_probe.swap(true, Ordering::SeqCst) {
                 return;
             }
             let _ = app.agent_groups.set(
@@ -3061,6 +3097,7 @@ fn losing_folder_scope_during_post_prompt_wait_retains_delivery_receipt() {
                 t.state = crate::detect::AgentState::Blocked;
             }
         }));
+    }));
 
     let reply = harness.call(
         &guest,
@@ -3076,7 +3113,8 @@ fn losing_folder_scope_during_post_prompt_wait_retains_delivery_receipt() {
     );
     assert!(
         removed.load(Ordering::SeqCst),
-        "pty_hook must have removed llm-opt right after PTY write"
+        "before_agent_get must have removed llm-opt during post-prompt wait (armed={}, reply={reply:?})",
+        armed.load(Ordering::SeqCst)
     );
     assert_eq!(
         code(&reply),

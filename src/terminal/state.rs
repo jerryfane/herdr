@@ -3070,6 +3070,7 @@ impl TerminalState {
         self.manual_label = None;
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn live_folder_state(
         &self,
     ) -> std::sync::Arc<std::sync::Mutex<LiveTerminalFolderState>> {
