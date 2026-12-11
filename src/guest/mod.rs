@@ -1310,7 +1310,22 @@ pub(crate) fn list_with_groups_loader(
     include_folders: bool,
     load_groups: impl FnOnce() -> Option<AgentGroupsSnapshot>,
 ) -> Result<(Vec<GuestInfo>, Vec<GuestInviteInfo>, GuestLinkInfo), OwnerError> {
-    let store = store::load_store(&store::guest_dir()).map_err(io_error)?;
+    let (guests, invites) = list_in(&store::guest_dir(), include_folders, load_groups)?;
+    Ok((guests, invites, link_info()))
+}
+
+/// The shares and invites in `dir`. Single-agent ones come from `guests.json`
+/// alone, so a damaged `folder_guests.json` fails only `include_folders`.
+fn list_in(
+    dir: &std::path::Path,
+    include_folders: bool,
+    load_groups: impl FnOnce() -> Option<AgentGroupsSnapshot>,
+) -> Result<(Vec<GuestInfo>, Vec<GuestInviteInfo>), OwnerError> {
+    let split = store::load_split_store(dir).map_err(io_error)?;
+    if include_folders {
+        split.folder.require().map_err(io_error)?;
+    }
+    let store = split.store;
     let has_folder = include_folders
         && (store.guests.iter().any(|guest| guest.grant.is_folder())
             || store.invites.iter().any(|invite| invite.grant.is_folder()));
@@ -1347,7 +1362,7 @@ pub(crate) fn list_with_groups_loader(
             info
         })
         .collect();
-    Ok((guests, invites, link_info()))
+    Ok((guests, invites))
 }
 
 /// Revoke a guest, every share of a person, or delete an invite. Returns the
@@ -3500,5 +3515,452 @@ mod tests {
             "explicit empty index.json must prune Folder witnesses"
         );
         let _ = std::fs::remove_dir_all(&groups_root);
+    }
+
+    /// With `folder_guests.json` unreadable, every owner and guest operation
+    /// `guests.json` resolves succeeds and persists, and every one that needs
+    /// folder records fails closed without rewriting `folder_guests.json`.
+    #[test]
+    fn damaged_folder_store_fails_only_operations_that_need_it() {
+        use store::{AccountHello, AdmitOutcome, DeviceRemoval, RelabelScope, RevokeTarget};
+        type Op<'a> = Box<dyn Fn() -> Result<(), String> + 'a>;
+        let root = store::tests::TempDir::new("damaged-folder-table");
+        let dir = root.0.clone();
+        let now = store::now_ms();
+        let io = |err: std::io::Error| err.to_string();
+        let owner = |err: OwnerError| err.1;
+        let single = |name: &str, terminal: &str| {
+            let mut grant = store::tests::grant();
+            grant.terminal_id = terminal.into();
+            store::create_invite(&dir, name, grant, "Jerry", "Mac", 0, 3600, true, now)
+        };
+        let folder_invite = || {
+            store::create_invite_with_incarnation(
+                &dir,
+                "folder",
+                GuestGrantInfo::folder("f1".into(), "Reviews".into()),
+                Some("inc-1".into()),
+                "Jerry",
+                "Mac",
+                0,
+                3600,
+                true,
+                now,
+            )
+        };
+        let redeem = |invite: &store::NewInvite, device: [u8; 32]| {
+            let hello = json!({"v": 1, "invite_id": invite.record.invite_id, "secret": invite.secret, "device": "iPhone"});
+            store::admit_in(&dir, &device, &hello, &AccountHello::Absent, now).map_err(io)
+        };
+        let accepted = |outcome: AdmitOutcome| match outcome {
+            AdmitOutcome::Accepted { guest, .. } => Ok(guest),
+            other => Err(format!("{other:?}")),
+        };
+        let returning = |device: [u8; 32], guest_id: Option<&str>| {
+            let mut hello = json!({"v": 1, "device": "iPhone"});
+            if let Some(guest_id) = guest_id {
+                hello["guest_id"] = json!(guest_id);
+            }
+            store::admit_in(&dir, &device, &hello, &AccountHello::Absent, now + 1).map_err(io)
+        };
+
+        let (plain_dev, folder_dev, bound_dev, two_dev, added_dev) =
+            ([1; 32], [2; 32], [3; 32], [4; 32], [5; 32]);
+        let guest =
+            accepted(redeem(&single("plain", "term_1").unwrap(), plain_dev).unwrap()).unwrap();
+        let bound =
+            accepted(redeem(&single("bound", "term_3").unwrap(), bound_dev).unwrap()).unwrap();
+        for terminal in ["term_1", "term_2"] {
+            accepted(redeem(&single("two", terminal).unwrap(), two_dev).unwrap()).unwrap();
+        }
+        let pending = single("pending", "term_1").unwrap();
+        let folder_guest =
+            accepted(redeem(&folder_invite().unwrap(), folder_dev).unwrap()).unwrap();
+        let folder_pending = folder_invite().unwrap();
+        // Bind `bound` to an account holding one more device.
+        let added_fp = store::fingerprint(&added_dev);
+        store::update_legacy_store(&dir, |stored| {
+            let record = stored
+                .guests
+                .iter_mut()
+                .find(|record| record.guest_id == bound.guest_id)
+                .unwrap();
+            record.account = Some("sub-bound-0123456789".into());
+            record.devices.push(store::AccountDevice {
+                device_pub: store::b64url(&added_dev),
+                fingerprint: added_fp.clone(),
+                device: "iPad".into(),
+                added_ms: now,
+                last_seen_ms: None,
+                removed: false,
+                removed_ms: None,
+            });
+            ((), true)
+        })
+        .unwrap();
+
+        let folder_path = dir.join("folder_guests.json");
+        std::fs::write(&folder_path, b"{corrupt-folder-store").unwrap();
+        let damaged = std::fs::read(&folder_path).unwrap();
+        let legacy = || store::load_legacy_store(&dir).unwrap();
+        let legacy_guest = |id: &str| {
+            legacy()
+                .guests
+                .into_iter()
+                .find(|record| record.guest_id == id)
+                .unwrap()
+        };
+        let persisted =
+            |ok: bool, what: &str| ok.then_some(()).ok_or(format!("not stored: {what}"));
+        let short = || store::ShortInvite {
+            id: "abcdefghijkl".into(),
+            relay: "https://relay.example".into(),
+        };
+
+        // (operation, needs folder records, run it)
+        let ops: Vec<(&str, bool, Op<'_>)> = vec![
+            (
+                "list with folders",
+                true,
+                Box::new(|| list_in(&dir, true, || None).map(drop).map_err(owner)),
+            ),
+            (
+                "folder invite create",
+                true,
+                Box::new(|| folder_invite().map(drop).map_err(io)),
+            ),
+            (
+                "folder invite redeem",
+                true,
+                Box::new(|| redeem(&folder_pending, [9; 32]).map(drop)),
+            ),
+            (
+                "host-wide relabel",
+                true,
+                Box::new(|| {
+                    relabel_at(&dir, RelabelScope::All, "Everywhere", Some(9))
+                        .map(drop)
+                        .map_err(owner)
+                }),
+            ),
+            (
+                "folder guest relabel",
+                true,
+                Box::new(|| {
+                    relabel_at(
+                        &dir,
+                        RelabelScope::Guest(&folder_guest.guest_id),
+                        "Folder",
+                        Some(9),
+                    )
+                    .map(drop)
+                    .map_err(owner)
+                }),
+            ),
+            (
+                "folder share_gram",
+                true,
+                Box::new(|| {
+                    store::update_share_gram(&dir, &folder_guest.guest_id, false)
+                        .map(drop)
+                        .map_err(io)
+                }),
+            ),
+            (
+                "folder invite short link",
+                true,
+                Box::new(|| {
+                    store::set_invite_short(&dir, &folder_pending.record.invite_id, short())
+                        .map(drop)
+                        .map_err(io)
+                }),
+            ),
+            (
+                "folder explicit reconnect",
+                true,
+                Box::new(|| returning(folder_dev, Some(&folder_guest.guest_id)).map(drop)),
+            ),
+            (
+                "folder selector-less reconnect",
+                true,
+                Box::new(|| returning(folder_dev, None).map(drop)),
+            ),
+            (
+                "folder remove device",
+                true,
+                Box::new(|| {
+                    store::remove_device_in(
+                        &dir,
+                        &folder_guest.guest_id,
+                        &folder_guest.fingerprint,
+                        now,
+                    )
+                    .map(drop)
+                    .map_err(io)
+                }),
+            ),
+            (
+                "folder guest revoke",
+                true,
+                Box::new(|| {
+                    store::revoke_in(&dir, RevokeTarget::Guest(&folder_guest.guest_id), now)
+                        .map(drop)
+                        .map_err(io)
+                }),
+            ),
+            (
+                "folder invite revoke",
+                true,
+                Box::new(|| {
+                    store::revoke_in(
+                        &dir,
+                        RevokeTarget::Invite(&folder_pending.record.invite_id),
+                        now,
+                    )
+                    .map(drop)
+                    .map_err(io)
+                }),
+            ),
+            (
+                "folder-only person revoke",
+                true,
+                Box::new(|| {
+                    store::revoke_in(&dir, RevokeTarget::Person(folder_guest.person()), now)
+                        .map(drop)
+                        .map_err(io)
+                }),
+            ),
+            (
+                "host-wide relabel left guests.json alone",
+                false,
+                Box::new(|| {
+                    persisted(
+                        legacy()
+                            .guests
+                            .iter()
+                            .all(|record| record.machine_label != "Everywhere"),
+                        "no partial host-wide relabel",
+                    )
+                }),
+            ),
+            (
+                "default list",
+                false,
+                Box::new(|| {
+                    let (guests, invites) = list_in(&dir, false, || None).map_err(owner)?;
+                    persisted(
+                        guests.iter().any(|info| info.guest_id == guest.guest_id)
+                            && invites
+                                .iter()
+                                .any(|info| info.invite_id == pending.record.invite_id),
+                        "listed",
+                    )
+                }),
+            ),
+            (
+                "single-agent invite create",
+                false,
+                Box::new(|| {
+                    let invite = single("new", "term_1").map_err(io)?;
+                    persisted(
+                        legacy()
+                            .invites
+                            .iter()
+                            .any(|record| record.invite_id == invite.record.invite_id),
+                        "invite",
+                    )
+                }),
+            ),
+            (
+                "single-agent invite redeem",
+                false,
+                Box::new(|| {
+                    let invite = single("redeem", "term_4").map_err(io)?;
+                    let redeemed = accepted(redeem(&invite, [6; 32])?)?;
+                    persisted(
+                        legacy()
+                            .guests
+                            .iter()
+                            .any(|record| record.guest_id == redeemed.guest_id),
+                        "redeemed guest",
+                    )
+                }),
+            ),
+            (
+                "single-agent guest relabel",
+                false,
+                Box::new(|| {
+                    relabel_at(
+                        &dir,
+                        RelabelScope::Guest(&guest.guest_id),
+                        "Studio",
+                        Some(7),
+                    )
+                    .map_err(owner)?;
+                    persisted(
+                        legacy_guest(&guest.guest_id).machine_label == "Studio",
+                        "label",
+                    )
+                }),
+            ),
+            (
+                "single-agent invite relabel",
+                false,
+                Box::new(|| {
+                    relabel_at(
+                        &dir,
+                        RelabelScope::Invite(&pending.record.invite_id),
+                        "Studio",
+                        Some(7),
+                    )
+                    .map_err(owner)?;
+                    persisted(
+                        legacy().invites.iter().any(|record| {
+                            record.invite_id == pending.record.invite_id
+                                && record.machine_label == "Studio"
+                        }),
+                        "invite label",
+                    )
+                }),
+            ),
+            (
+                "single-agent share_gram off",
+                false,
+                Box::new(|| {
+                    store::update_share_gram(&dir, &guest.guest_id, false)
+                        .map_err(io)?
+                        .ok_or("unknown guest")?;
+                    persisted(!legacy_guest(&guest.guest_id).share_gram, "gram off")
+                }),
+            ),
+            (
+                "single-agent share_gram on",
+                false,
+                Box::new(|| {
+                    store::update_share_gram(&dir, &guest.guest_id, true)
+                        .map_err(io)?
+                        .ok_or("unknown guest")?;
+                    persisted(legacy_guest(&guest.guest_id).share_gram, "gram on")
+                }),
+            ),
+            (
+                "single-agent invite short link",
+                false,
+                Box::new(|| {
+                    let recorded =
+                        store::set_invite_short(&dir, &pending.record.invite_id, short())
+                            .map_err(io)?;
+                    persisted(
+                        recorded
+                            && legacy().invites.iter().any(|record| {
+                                record.invite_id == pending.record.invite_id
+                                    && record.short.is_some()
+                            }),
+                        "short link",
+                    )
+                }),
+            ),
+            (
+                "explicit reconnect",
+                false,
+                Box::new(|| match returning(plain_dev, Some(&guest.guest_id))? {
+                    AdmitOutcome::Returning { .. } => Ok(()),
+                    other => Err(format!("{other:?}")),
+                }),
+            ),
+            (
+                "selector-less reconnect",
+                false,
+                Box::new(|| match returning(plain_dev, None)? {
+                    AdmitOutcome::Returning { guest: back, .. }
+                        if back.guest_id == guest.guest_id =>
+                    {
+                        Ok(())
+                    }
+                    other => Err(format!("{other:?}")),
+                }),
+            ),
+            (
+                "ambiguous selector-less reconnect",
+                false,
+                Box::new(|| match returning(two_dev, None)? {
+                    AdmitOutcome::Refused("guest_selection_required") => Ok(()),
+                    other => Err(format!("{other:?}")),
+                }),
+            ),
+            (
+                "account device removal",
+                false,
+                Box::new(|| {
+                    match store::remove_device_in(&dir, &bound.guest_id, &added_fp, now)
+                        .map_err(io)?
+                    {
+                        DeviceRemoval::Removed(_) => persisted(
+                            legacy_guest(&bound.guest_id)
+                                .devices
+                                .iter()
+                                .any(|device| device.fingerprint == added_fp && device.removed),
+                            "device removed",
+                        ),
+                        other => Err(format!("{other:?}")),
+                    }
+                }),
+            ),
+            (
+                "single-agent invite revoke",
+                false,
+                Box::new(|| {
+                    store::revoke_in(&dir, RevokeTarget::Invite(&pending.record.invite_id), now)
+                        .map_err(io)?
+                        .ok_or("unknown invite")?;
+                    persisted(
+                        legacy()
+                            .invites
+                            .iter()
+                            .all(|record| record.invite_id != pending.record.invite_id),
+                        "invite deleted",
+                    )
+                }),
+            ),
+            (
+                "single-agent guest revoke",
+                false,
+                Box::new(|| {
+                    store::revoke_in(&dir, RevokeTarget::Guest(&bound.guest_id), now)
+                        .map_err(io)?
+                        .ok_or("unknown guest")?;
+                    persisted(legacy_guest(&bound.guest_id).revoked, "guest revoked")
+                }),
+            ),
+            (
+                "person revoke",
+                false,
+                Box::new(|| {
+                    match store::revoke_in(&dir, RevokeTarget::Person(guest.person()), now)
+                        .map_err(io)?
+                    {
+                        Some(store::Revoked::PersonIncomplete(..)) => {
+                            persisted(legacy_guest(&guest.guest_id).revoked, "person revoked")
+                        }
+                        other => Err(format!("{other:?}")),
+                    }
+                }),
+            ),
+        ];
+
+        let mut failures = Vec::new();
+        for (name, needs_folder, op) in &ops {
+            match (needs_folder, op()) {
+                (false, Err(err)) => failures.push(format!("{name}: {err}")),
+                (true, Ok(())) => {
+                    failures.push(format!("{name}: succeeded without folder records"))
+                }
+                _ => {}
+            }
+            if std::fs::read(&folder_path).unwrap() != damaged {
+                failures.push(format!("{name}: rewrote folder_guests.json"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

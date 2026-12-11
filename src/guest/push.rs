@@ -343,7 +343,13 @@ pub(crate) fn deliver(cfg: &PushConfig, notifications: &[PushNotification]) {
         if devices.is_empty() {
             return Ok(None);
         }
-        let guests = store::load_store(&dir)?.guests;
+        // Folder guests' pushes need `folder_guests.json`; while it is
+        // unreadable only single-agent guests are pushed to.
+        let split = store::load_split_store(&dir)?;
+        if let store::FolderPartition::Unreadable(err) = &split.folder {
+            tracing::warn!(err = %err, "guest push skipped folder guests: folder guest store unavailable");
+        }
+        let guests = split.store.guests;
         let (host, _) = store::load_host(&dir)?;
         Ok(Some((devices, guests, host.host_id)))
     });

@@ -1150,20 +1150,67 @@ pub(crate) fn is_guest_sharing_gram_unlocked(
     }
 }
 
-fn load_store_unlocked(dir: &Path) -> io::Result<GuestStore> {
-    recover_pending_tx_unlocked(dir)?;
-    let mut store = match read_private(&dir.join(GUESTS_FILE))? {
-        Some(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?,
-        None => GuestStore::default(),
-    };
-    if let Some(bytes) = read_private(&dir.join(FOLDER_GUESTS_FILE))? {
-        let folder_store: FolderGuestStore = serde_json::from_slice(&bytes)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-        store.guests.extend(folder_store.guests);
-        store.invites.extend(folder_store.invites);
+/// What a combined load saw of `folder_guests.json`.
+#[derive(Debug)]
+pub(crate) enum FolderPartition {
+    /// Its records are part of the loaded store.
+    Loaded,
+    /// It, or the mixed-scope journal that finishes it, could not be read or
+    /// recovered: the loaded store holds only `guests.json`'s records. Never
+    /// authoritative: a record missing from the store is unknown, not absent.
+    Unreadable(io::Error),
+}
+
+impl FolderPartition {
+    /// Fail closed: `Err` while unreadable, for any answer or write that
+    /// depends on folder records.
+    pub(crate) fn require(&self) -> io::Result<()> {
+        match self {
+            Self::Loaded => Ok(()),
+            Self::Unreadable(err) => Err(io::Error::new(
+                err.kind(),
+                format!("folder guest store unavailable: {err}"),
+            )),
+        }
     }
-    Ok(store)
+
+    /// [`Self::require`] unless `guests.json` already resolved the answer
+    /// (`resolved`): it holds the explicit target, so folder records cannot
+    /// change it.
+    pub(crate) fn require_unless(&self, resolved: bool) -> io::Result<()> {
+        if resolved {
+            Ok(())
+        } else {
+            self.require()
+        }
+    }
+}
+
+/// Both partitions as one store (`guests.json`'s records first) and whether
+/// `folder_guests.json`'s records are in it.
+#[derive(Debug)]
+pub(crate) struct SplitStore {
+    pub(crate) store: GuestStore,
+    pub(crate) folder: FolderPartition,
+}
+
+/// The combined load. An unreadable `folder_guests.json` never fails it, so
+/// whatever `guests.json` resolves keeps working; callers check
+/// [`SplitStore::folder`] before relying on folder records being complete.
+fn load_split_store_unlocked(dir: &Path) -> io::Result<SplitStore> {
+    // Full journal recovery first; when it fails, the legacy-only recovery in
+    // `load_legacy_store_unlocked` still finishes `guests.json`.
+    let folder = load_folder_store_unlocked(dir);
+    let mut store = load_legacy_store_unlocked(dir)?;
+    let folder = match folder {
+        Ok(folder) => {
+            store.guests.extend(folder.guests);
+            store.invites.extend(folder.invites);
+            FolderPartition::Loaded
+        }
+        Err(err) => FolderPartition::Unreadable(err),
+    };
+    Ok(SplitStore { store, folder })
 }
 
 /// Write only the store file(s) whose content actually changed. Single-scope
@@ -1247,8 +1294,19 @@ fn write_store_diff_unlocked(
     }
 }
 
+/// [`load_split_store_unlocked`] under the store lock.
+pub(crate) fn load_split_store(dir: &Path) -> io::Result<SplitStore> {
+    with_lock(dir, || load_split_store_unlocked(dir))
+}
+
+/// Both partitions, or the error when either cannot be read.
+#[cfg(test)]
 pub(crate) fn load_store(dir: &Path) -> io::Result<GuestStore> {
-    with_lock(dir, || load_store_unlocked(dir))
+    let split = load_split_store(dir)?;
+    match split.folder {
+        FolderPartition::Loaded => Ok(split.store),
+        FolderPartition::Unreadable(err) => Err(err),
+    }
 }
 
 /// Load ONLY the legacy `guests.json` partition (single-agent grants, legacy
@@ -1456,24 +1514,35 @@ fn load_store_cached_with_hooks(
     Ok(store)
 }
 
-/// Read-modify-write the store under the lock. The store is written only
-/// when `mutate` reports a change.
+/// [`update_partitions`] for a mutation that `guests.json` alone resolves:
+/// while `folder_guests.json` is unreadable it sees only `guests.json`'s
+/// records, and adding a folder record is refused.
 pub(crate) fn update_store<T>(
     dir: &Path,
     mutate: impl FnOnce(&mut GuestStore) -> (T, bool),
 ) -> io::Result<T> {
-    update_store_with_relabel_rev(dir, None, mutate)
+    update_partitions(dir, None, |store, _| Ok(mutate(store)))
 }
 
-fn update_store_with_relabel_rev<T>(
+/// Read-modify-write both partitions under the lock; the one write path for
+/// guest and invite records. The store is written only when `mutate` reports
+/// a change, and only the partition(s) it changed.
+///
+/// With `folder_guests.json` unreadable, `mutate` sees `guests.json`'s records
+/// only: an operation that needs folder records (a target `guests.json` does
+/// not hold, or every record) must call [`FolderPartition::require`] and fail
+/// closed. A mutation that would change the folder partition is refused, so
+/// `folder_guests.json` is never written from a load that could not read it,
+/// while `guests.json`-only changes still commit.
+fn update_partitions<T>(
     dir: &Path,
     relabel_rev: Option<Option<u64>>,
-    mutate: impl FnOnce(&mut GuestStore) -> (T, bool),
+    mutate: impl FnOnce(&mut GuestStore, &FolderPartition) -> io::Result<(T, bool)>,
 ) -> io::Result<T> {
     with_lock(dir, || {
-        let mut store = load_store_unlocked(dir)?;
+        let SplitStore { mut store, folder } = load_split_store_unlocked(dir)?;
         let (legacy_before, folder_before) = partition_store(&store);
-        let (value, changed) = mutate(&mut store);
+        let (value, changed) = mutate(&mut store, &folder)?;
         if changed {
             let (mut legacy_after, mut folder_after) = partition_store(&store);
             // Determine which partition(s) the requested operation actually
@@ -1482,6 +1551,9 @@ fn update_store_with_relabel_rev<T>(
             // legacy retention cleanup (and vice versa).
             let legacy_mutated = legacy_after != legacy_before;
             let folder_mutated = folder_after != folder_before;
+            if folder_mutated {
+                folder.require()?;
+            }
             let now = now_ms();
             if legacy_mutated {
                 legacy_after.invites.retain(|invite| {
@@ -1879,48 +1951,23 @@ pub(crate) fn create_invite_with_incarnation(
 
 /// Turn Gram sharing on or off for an active guest. Returns the updated
 /// record, or `None` when no active guest has this id.
-///
-/// Like explicit-ID revoke, it inspects `guests.json` first and commits there
-/// when the guest is found, so a damaged `folder_guests.json` never keeps a
-/// single-agent guest's Gram access on.
 pub(crate) fn update_share_gram(
     dir: &Path,
     guest_id: &str,
     share_gram: bool,
 ) -> io::Result<Option<GuestRecord>> {
-    fn apply(
-        guests: &mut [GuestRecord],
-        guest_id: &str,
-        share_gram: bool,
-    ) -> Option<(GuestRecord, bool)> {
-        let guest = guests
+    update_partitions(dir, None, |store, folder| {
+        folder.require_unless(store.guests.iter().any(|guest| guest.guest_id == guest_id))?;
+        let Some(guest) = store
+            .guests
             .iter_mut()
-            .find(|guest| guest.guest_id == guest_id && !guest.revoked)?;
+            .find(|guest| guest.guest_id == guest_id && !guest.revoked)
+        else {
+            return Ok((None, false));
+        };
         let changed = guest.share_gram != share_gram;
         guest.share_gram = share_gram;
-        Some((guest.clone(), changed))
-    }
-    with_lock(dir, || {
-        let mut legacy = load_legacy_store_unlocked(dir)?;
-        if let Some((record, changed)) = apply(&mut legacy.guests, guest_id, share_gram) {
-            if changed {
-                write_store_file(&dir.join(GUESTS_FILE), &serde_json::to_vec_pretty(&legacy)?)?;
-                invalidate_store_cache(dir);
-            }
-            return Ok(Some(record));
-        }
-        let mut folder = load_folder_store_unlocked(dir)?;
-        let Some((record, changed)) = apply(&mut folder.guests, guest_id, share_gram) else {
-            return Ok(None);
-        };
-        if changed {
-            write_store_file(
-                &dir.join(FOLDER_GUESTS_FILE),
-                &serde_json::to_vec_pretty(&folder)?,
-            )?;
-            invalidate_store_cache(dir);
-        }
-        Ok(Some(record))
+        Ok((Some(guest.clone()), changed))
     })
 }
 
@@ -1964,7 +2011,14 @@ pub(crate) fn relabel(
         RelabelScope::Invite(id) => (None, Some(id)),
         RelabelScope::All => (None, None),
     };
-    update_store_with_relabel_rev(dir, Some(rev), |store| {
+    update_partitions(dir, Some(rev), |store, folder| {
+        // An explicit target `guests.json` holds needs no folder records;
+        // `All` relabels every record, so it never commits only some of them.
+        folder.require_unless(match scope {
+            RelabelScope::Guest(id) => store.guests.iter().any(|guest| guest.guest_id == id),
+            RelabelScope::Invite(id) => store.invites.iter().any(|invite| invite.invite_id == id),
+            RelabelScope::All => false,
+        })?;
         let mut changed = false;
         let mut guests = Vec::new();
         if invite_id.is_none() {
@@ -1996,7 +2050,7 @@ pub(crate) fn relabel(
                 invites.push(invite.clone());
             }
         }
-        ((guests, invites), changed)
+        Ok(((guests, invites), changed))
     })
 }
 
@@ -2053,16 +2107,22 @@ pub(crate) fn set_invite_short(
     invite_id: &str,
     short: ShortInvite,
 ) -> io::Result<bool> {
-    update_store(dir, |store| {
+    update_partitions(dir, None, |store, folder| {
+        folder.require_unless(
+            store
+                .invites
+                .iter()
+                .any(|invite| invite.invite_id == invite_id),
+        )?;
         let Some(invite) = store
             .invites
             .iter_mut()
             .find(|invite| invite.invite_id == invite_id && invite.used_by.is_none())
         else {
-            return (false, false);
+            return Ok((false, false));
         };
         invite.short = Some(short);
-        (true, true)
+        Ok((true, true))
     })
 }
 
@@ -2273,56 +2333,16 @@ pub(crate) fn admit_in_with_folder_check(
             true,
         )
     };
-    with_lock(dir, || {
-        // Check Legacy `guests.json` first so single-agent invite redemption
-        // stays independent of a damaged `folder_guests.json`.
-        let mut legacy = load_legacy_store_unlocked(dir)?;
-        if let Some(index) = legacy
+    update_partitions(dir, None, |store, folder| {
+        let index = store
             .invites
             .iter()
-            .position(|invite| invite.invite_id == invite_id)
-        {
-            let (outcome, changed) = redeem_in(&mut legacy.guests, &mut legacy.invites, index);
-            if changed {
-                let prune_now = now_ms();
-                legacy.invites.retain(|invite| {
-                    invite.used_by.is_some()
-                        || invite
-                            .expires_ms
-                            .saturating_add(EXPIRED_INVITE_RETENTION_MS)
-                            > prune_now
-                });
-                super::owner::prune(&mut legacy.owners, prune_now);
-                write_store_file(&dir.join(GUESTS_FILE), &serde_json::to_vec_pretty(&legacy)?)?;
-                invalidate_store_cache(dir);
-            }
-            return Ok(outcome);
-        }
-        let mut folder = load_folder_store_unlocked(dir)?;
-        let Some(index) = folder
-            .invites
-            .iter()
-            .position(|invite| invite.invite_id == invite_id)
-        else {
-            return Ok(AdmitOutcome::Refused("invite_invalid"));
+            .position(|invite| invite.invite_id == invite_id);
+        folder.require_unless(index.is_some())?;
+        let Some(index) = index else {
+            return Ok((AdmitOutcome::Refused("invite_invalid"), false));
         };
-        let (outcome, changed) = redeem_in(&mut folder.guests, &mut folder.invites, index);
-        if changed {
-            let prune_now = now_ms();
-            folder.invites.retain(|invite| {
-                invite.used_by.is_some()
-                    || invite
-                        .expires_ms
-                        .saturating_add(EXPIRED_INVITE_RETENTION_MS)
-                        > prune_now
-            });
-            write_store_file(
-                &dir.join(FOLDER_GUESTS_FILE),
-                &serde_json::to_vec_pretty(&folder)?,
-            )?;
-            invalidate_store_cache(dir);
-        }
-        Ok(outcome)
+        Ok(redeem_in(&mut store.guests, &mut store.invites, index))
     })
 }
 
@@ -2446,49 +2466,18 @@ fn admit_returning(
     account: &AccountHello,
     now: u64,
 ) -> io::Result<AdmitOutcome> {
-    if let Some(explicit_id) = guest_id {
-        return with_lock(dir, || {
-            // Check Legacy `guests.json` first for explicit-ID reconnections so
-            // a damaged `folder_guests.json` never blocks valid single-agent
-            // guests from reconnecting.
-            let mut legacy = load_legacy_store_unlocked(dir)?;
-            if legacy.guests.iter().any(|g| g.guest_id == explicit_id) {
-                let (outcome, changed) = admit_returning_in_guests(
-                    &mut legacy.guests,
-                    arriving,
-                    Some(explicit_id),
-                    account,
-                    now,
-                );
-                if changed {
-                    write_store_file(&dir.join(GUESTS_FILE), &serde_json::to_vec_pretty(&legacy)?)?;
-                    invalidate_store_cache(dir);
-                }
-                return Ok(outcome);
-            }
-            let mut folder = load_folder_store_unlocked(dir)?;
-            let (outcome, changed) = admit_returning_in_guests(
-                &mut folder.guests,
-                arriving,
-                Some(explicit_id),
-                account,
-                now,
-            );
-            if changed {
-                write_store_file(
-                    &dir.join(FOLDER_GUESTS_FILE),
-                    &serde_json::to_vec_pretty(&folder)?,
-                )?;
-                invalidate_store_cache(dir);
-            }
-            Ok(outcome)
-        });
-    }
-    // Selector-less legacy client reconnection must inspect both stores so an
-    // unreadable `folder_guests.json` fails closed instead of silently picking
-    // a single-agent share when the device might also hold a folder share.
-    update_store(dir, |store| {
-        admit_returning_in_guests(&mut store.guests, arriving, None, account, now)
+    update_partitions(dir, None, |store, folder| {
+        let (outcome, changed) =
+            admit_returning_in_guests(&mut store.guests, arriving, guest_id, account, now);
+        // `guests.json` resolves an explicit id it holds. Without a selector
+        // (older clients) it resolves the device's one live share there, as
+        // before folder shares existed; otherwise a folder share may be the
+        // device's, so "unknown" or "revoked" needs the folder records.
+        folder.require_unless(match guest_id {
+            Some(id) => store.guests.iter().any(|guest| guest.guest_id == id),
+            None => !matches!(outcome, AdmitOutcome::Refused("unknown" | "revoked")),
+        })?;
+        Ok((outcome, changed))
     })
 }
 
@@ -2545,78 +2534,43 @@ pub(crate) enum Revoked {
 /// Revoke a guest, a person's guests, or delete an invite. `None` when the
 /// id (or person) is unknown.
 ///
-/// Every revocation inspects `guests.json` first and commits there on its
-/// own, so a damaged `folder_guests.json` never blocks revoking a valid
-/// single-agent guest, invite, or a person's single-agent shares.
+/// Revoking a guest or an invite commits through [`update_partitions`], so a
+/// damaged `folder_guests.json` never blocks one `guests.json` holds. A
+/// person's shares are revoked one partition at a time: a folder half that
+/// cannot be read or written never rolls back (or blocks) the single-agent
+/// half, and the result says so.
 pub(crate) fn revoke_in(
     dir: &Path,
     target: RevokeTarget<'_>,
     now: u64,
 ) -> io::Result<Option<Revoked>> {
     match target {
-        RevokeTarget::Guest(guest_id) => with_lock(dir, || {
-            let mut legacy = load_legacy_store_unlocked(dir)?;
-            if let Some(guest) = legacy
+        RevokeTarget::Guest(guest_id) => update_partitions(dir, None, |store, folder| {
+            let guest = store
                 .guests
                 .iter_mut()
-                .find(|guest| guest.guest_id == guest_id)
-            {
-                if !guest.revoked {
-                    guest.revoked = true;
-                    guest.revoked_ms = Some(now);
-                }
-                let revoked = Revoked::Guest(guest.clone());
-                write_store_file(&dir.join(GUESTS_FILE), &serde_json::to_vec_pretty(&legacy)?)?;
-                invalidate_store_cache(dir);
-                return Ok(Some(revoked));
-            }
-            let mut folder = load_folder_store_unlocked(dir)?;
-            let Some(guest) = folder
-                .guests
-                .iter_mut()
-                .find(|guest| guest.guest_id == guest_id)
-            else {
-                return Ok(None);
+                .find(|guest| guest.guest_id == guest_id);
+            folder.require_unless(guest.is_some())?;
+            let Some(guest) = guest else {
+                return Ok((None, false));
             };
-            if !guest.revoked {
+            let changed = !guest.revoked;
+            if changed {
                 guest.revoked = true;
                 guest.revoked_ms = Some(now);
             }
-            let revoked = Revoked::Guest(guest.clone());
-            write_store_file(
-                &dir.join(FOLDER_GUESTS_FILE),
-                &serde_json::to_vec_pretty(&folder)?,
-            )?;
-            invalidate_store_cache(dir);
-            Ok(Some(revoked))
+            Ok((Some(Revoked::Guest(guest.clone())), changed))
         }),
-        RevokeTarget::Invite(invite_id) => with_lock(dir, || {
-            let mut legacy = load_legacy_store_unlocked(dir)?;
-            if let Some(index) = legacy
+        RevokeTarget::Invite(invite_id) => update_partitions(dir, None, |store, folder| {
+            let index = store
                 .invites
                 .iter()
-                .position(|invite| invite.invite_id == invite_id)
-            {
-                let removed = legacy.invites.remove(index);
-                write_store_file(&dir.join(GUESTS_FILE), &serde_json::to_vec_pretty(&legacy)?)?;
-                invalidate_store_cache(dir);
-                return Ok(Some(Revoked::Invite(removed)));
-            }
-            let mut folder = load_folder_store_unlocked(dir)?;
-            let Some(index) = folder
-                .invites
-                .iter()
-                .position(|invite| invite.invite_id == invite_id)
-            else {
-                return Ok(None);
+                .position(|invite| invite.invite_id == invite_id);
+            folder.require_unless(index.is_some())?;
+            let Some(index) = index else {
+                return Ok((None, false));
             };
-            let removed = folder.invites.remove(index);
-            write_store_file(
-                &dir.join(FOLDER_GUESTS_FILE),
-                &serde_json::to_vec_pretty(&folder)?,
-            )?;
-            invalidate_store_cache(dir);
-            Ok(Some(Revoked::Invite(removed)))
+            Ok((Some(Revoked::Invite(store.invites.remove(index))), true))
         }),
         RevokeTarget::Person(person) => with_lock(dir, || {
             fn revoke_person(
@@ -2738,32 +2692,14 @@ pub(crate) fn remove_device_in(
     fingerprint: &str,
     now: u64,
 ) -> io::Result<DeviceRemoval> {
-    with_lock(dir, || {
-        let mut legacy = load_legacy_store_unlocked(dir)?;
-        if legacy
-            .guests
-            .iter()
-            .any(|guest| guest.guest_id == guest_id && !guest.revoked)
-        {
-            let (outcome, changed) =
-                remove_device_in_guests(&mut legacy.guests, guest_id, fingerprint, now);
-            if changed {
-                write_store_file(&dir.join(GUESTS_FILE), &serde_json::to_vec_pretty(&legacy)?)?;
-                invalidate_store_cache(dir);
-            }
-            return Ok(outcome);
-        }
-        let mut folder = load_folder_store_unlocked(dir)?;
-        let (outcome, changed) =
-            remove_device_in_guests(&mut folder.guests, guest_id, fingerprint, now);
-        if changed {
-            write_store_file(
-                &dir.join(FOLDER_GUESTS_FILE),
-                &serde_json::to_vec_pretty(&folder)?,
-            )?;
-            invalidate_store_cache(dir);
-        }
-        Ok(outcome)
+    update_partitions(dir, None, |store, folder| {
+        folder.require_unless(store.guests.iter().any(|guest| guest.guest_id == guest_id))?;
+        Ok(remove_device_in_guests(
+            &mut store.guests,
+            guest_id,
+            fingerprint,
+            now,
+        ))
     })
 }
 
