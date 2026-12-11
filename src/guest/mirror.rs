@@ -37,6 +37,12 @@ const WITNESS_FILE: &str = "gram-witnessed.json";
 const FOLDER_MIRROR_FILE: &str = "folder-gram-mirror.json";
 const FOLDER_FILES_DIR: &str = "folder-gram-mirror";
 const FOLDER_WITNESS_FILE: &str = "folder-gram-witnessed.json";
+/// Durable first-attempt source-host timestamp per relayed `gram.send` request
+/// id, so idempotent relay retries after a lost acknowledgement never mint a
+/// later cutoff timestamp after a guest accepted the share.
+const RELAY_SEND_CUTOFFS_FILE: &str = "relay-send-cutoffs.json";
+/// Most relayed send cutoffs retained in [`RELAY_SEND_CUTOFFS_FILE`].
+const MAX_RELAY_SEND_CUTOFFS: usize = 2048;
 /// Most copies kept per partition.
 const MAX_ITEMS: usize = 500;
 /// Most file bytes kept across all copies per partition.
@@ -55,6 +61,14 @@ pub(crate) enum MirrorPartition {
 }
 
 impl MirrorPartition {
+    pub(crate) fn for_grant(grant: &crate::api::schema::GuestGrantInfo) -> Self {
+        if grant.is_folder() {
+            Self::Folder
+        } else {
+            Self::Legacy
+        }
+    }
+
     fn mirror_file(self) -> &'static str {
         match self {
             Self::Legacy => MIRROR_FILE,
@@ -77,13 +91,115 @@ impl MirrorPartition {
     }
 }
 
-/// One kept copy: the Gram and the name of its file in its partition's files dir.
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+fn next_record_generation(existing_max: u64) -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_GEN: AtomicU64 = AtomicU64::new(0);
+    let wall_base = store::now_ms().saturating_mul(1024);
+    let mut prev = LAST_GEN.load(Ordering::Relaxed);
+    loop {
+        let next = prev.max(existing_max).saturating_add(1).max(wall_base);
+        match LAST_GEN.compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
+pub(crate) fn cmp_items(a: &GramItem, b: &GramItem) -> std::cmp::Ordering {
+    a.created_unix_ms
+        .cmp(&b.created_unix_ms)
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+/// One kept copy: the Gram, the name of its file in its partition's files dir,
+/// and a monotonic write generation so concurrent replacements under the same
+/// id are never pruned by an older reconciliation snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Copy {
     #[serde(flatten)]
     item: GramItem,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     blob: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    generation: u64,
+}
+
+/// One witnessed relayed Gram record plus its monotonic write generation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Witness {
+    #[serde(flatten)]
+    item: GramItem,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    generation: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RelaySendCutoff {
+    request_id: String,
+    first_sent_ms: u64,
+}
+
+/// Durably record `now_ms` as the first source-host send timestamp for
+/// `request_id`, or return the earlier timestamp already recorded for it so an
+/// idempotent retry after a lost acknowledgement never advances the acceptance
+/// cutoff.
+pub(crate) fn record_or_get_relay_send_cutoff(
+    dir: &Path,
+    request_id: &str,
+    now_ms: u64,
+) -> io::Result<u64> {
+    let trimmed = request_id.trim();
+    if trimmed.is_empty() {
+        return Ok(now_ms);
+    }
+    store::update_side(
+        dir,
+        RELAY_SEND_CUTOFFS_FILE,
+        |entries: &mut Vec<RelaySendCutoff>| {
+            if let Some(existing) = entries.iter().find(|entry| entry.request_id == trimmed) {
+                return (existing.first_sent_ms, false);
+            }
+            entries.push(RelaySendCutoff {
+                request_id: trimmed.to_string(),
+                first_sent_ms: now_ms,
+            });
+            while entries.len() > MAX_RELAY_SEND_CUTOFFS {
+                entries.remove(0);
+            }
+            (now_ms, true)
+        },
+    )
+}
+
+/// Earliest `local_received_unix_ms` already recorded in any mirror or witness
+/// partition for `message_id`, if any.
+pub(crate) fn earliest_local_cutoff_for_message(dir: &Path, message_id: &str) -> Option<u64> {
+    let mut earliest: Option<u64> = None;
+    for partition in [MirrorPartition::Legacy, MirrorPartition::Folder] {
+        if let Ok(copies) = load_copies_in(dir, partition) {
+            for copy in copies {
+                if copy.item.id == message_id {
+                    if let Some(ts) = copy.item.local_received_unix_ms {
+                        earliest = Some(earliest.map_or(ts, |prev| prev.min(ts)));
+                    }
+                }
+            }
+        }
+        if let Ok(witnesses) = load_witnesses_in(dir, partition) {
+            for witness in witnesses {
+                if witness.item.id == message_id {
+                    if let Some(ts) = witness.item.local_received_unix_ms {
+                        earliest = Some(earliest.map_or(ts, |prev| prev.min(ts)));
+                    }
+                }
+            }
+        }
+    }
+    earliest
 }
 
 /// Keep a copy of `item` in the legacy partition (single-agent guests / tests).
@@ -117,7 +233,15 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 fn load_copies_in(dir: &Path, partition: MirrorPartition) -> io::Result<Vec<Copy>> {
     let file = partition.mirror_file();
-    if partition == MirrorPartition::Folder && !dir.join(file).exists() {
+    if !dir.join(file).exists() {
+        return Ok(Vec::new());
+    }
+    store::load_side(dir, file)
+}
+
+fn load_witnesses_in(dir: &Path, partition: MirrorPartition) -> io::Result<Vec<Witness>> {
+    let file = partition.witness_file();
+    if !dir.join(file).exists() {
         return Ok(Vec::new());
     }
     store::load_side(dir, file)
@@ -135,17 +259,29 @@ pub(crate) type AddHook = (PathBuf, Box<dyn FnOnce() + Send>);
 #[cfg(test)]
 pub(crate) static DURING_ADD: std::sync::Mutex<Option<AddHook>> = std::sync::Mutex::new(None);
 
+/// Every copy in a single partition, sorted deterministically by
+/// `(created_unix_ms, id)` oldest first.
+pub(crate) fn load_in(dir: &Path, partition: MirrorPartition) -> io::Result<Vec<GramItem>> {
+    let mut items: Vec<GramItem> = load_copies_in(dir, partition)?
+        .into_iter()
+        .map(|copy| copy.item)
+        .collect();
+    items.sort_by(cmp_items);
+    Ok(items)
+}
+
 /// Every copy across both legacy and folder partitions, deduplicated by id and
-/// oldest first.
+/// sorted deterministically oldest first.
+#[cfg(test)]
 pub(crate) fn load(dir: &Path) -> io::Result<Vec<GramItem>> {
-    let mut by_id: std::collections::HashMap<String, GramItem> = std::collections::HashMap::new();
+    let mut by_id: std::collections::BTreeMap<String, GramItem> = std::collections::BTreeMap::new();
     for partition in [MirrorPartition::Legacy, MirrorPartition::Folder] {
         for copy in load_copies_in(dir, partition)? {
             by_id.entry(copy.item.id.clone()).or_insert(copy.item);
         }
     }
     let mut items: Vec<GramItem> = by_id.into_values().collect();
-    items.sort_by_key(|item| item.created_unix_ms);
+    items.sort_by(cmp_items);
     Ok(items)
 }
 
@@ -162,11 +298,29 @@ fn copy_blob_intact(dir: &Path, partition: MirrorPartition, copy: &Copy) -> bool
     }
 }
 
-/// Every copy across both partitions, oldest first, each with whether its file
-/// is intact in at least one partition (always true for a copy without a file).
+/// Every copy in a single partition, sorted deterministically oldest first,
+/// paired with whether its file is intact and its monotonic write generation.
+pub(crate) fn load_verified_with_gen_in(
+    dir: &Path,
+    partition: MirrorPartition,
+) -> io::Result<Vec<(GramItem, bool, u64)>> {
+    let mut items: Vec<(GramItem, bool, u64)> = load_copies_in(dir, partition)?
+        .into_iter()
+        .map(|copy| {
+            let intact = copy_blob_intact(dir, partition, &copy);
+            (copy.item, intact, copy.generation)
+        })
+        .collect();
+    items.sort_by(|(a, _, _), (b, _, _)| cmp_items(a, b));
+    Ok(items)
+}
+
+/// Every copy across both partitions, sorted deterministically oldest first,
+/// each with whether its file is intact in at least one partition.
+#[cfg(test)]
 pub(crate) fn load_verified(dir: &Path) -> io::Result<Vec<(GramItem, bool)>> {
-    let mut by_id: std::collections::HashMap<String, (GramItem, bool)> =
-        std::collections::HashMap::new();
+    let mut by_id: std::collections::BTreeMap<String, (GramItem, bool)> =
+        std::collections::BTreeMap::new();
     for partition in [MirrorPartition::Legacy, MirrorPartition::Folder] {
         for copy in load_copies_in(dir, partition)? {
             let intact = copy_blob_intact(dir, partition, &copy);
@@ -181,7 +335,7 @@ pub(crate) fn load_verified(dir: &Path) -> io::Result<Vec<(GramItem, bool)>> {
         }
     }
     let mut items: Vec<(GramItem, bool)> = by_id.into_values().collect();
-    items.sort_by_key(|(item, _)| item.created_unix_ms);
+    items.sort_by(|(a, _), (b, _)| cmp_items(a, b));
     Ok(items)
 }
 
@@ -240,6 +394,7 @@ pub(crate) fn add_in(
                 run();
             }
         }
+        let existing_max = copies.iter().map(|c| c.generation).max().unwrap_or(0);
         let mut dropped: Vec<Copy> = Vec::new();
         copies.retain(|existing| {
             let replaced = existing.item.id == item.id;
@@ -248,8 +403,13 @@ pub(crate) fn add_in(
             }
             !replaced
         });
-        copies.push(Copy { item, blob });
-        copies.sort_by_key(|copy| copy.item.created_unix_ms);
+        let generation = next_record_generation(existing_max);
+        copies.push(Copy {
+            item,
+            blob,
+            generation,
+        });
+        copies.sort_by(|a, b| cmp_items(&a.item, &b.item));
         let file_bytes = |copies: &[Copy]| -> u64 {
             copies
                 .iter()
@@ -285,37 +445,45 @@ pub(crate) fn witness_in(dir: &Path, partition: MirrorPartition, item: GramItem)
         read_by_owner: false,
         ..item
     };
-    store::update_side(
-        dir,
-        partition.witness_file(),
-        |items: &mut Vec<GramItem>| {
-            items.retain(|existing| existing.id != item.id);
-            items.push(item);
-            items.sort_by_key(|item| item.created_unix_ms);
-            while items.len() > MAX_ITEMS {
-                items.remove(0);
-            }
-            ((), true)
-        },
-    )
+    store::update_side(dir, partition.witness_file(), |items: &mut Vec<Witness>| {
+        let existing_max = items.iter().map(|w| w.generation).max().unwrap_or(0);
+        items.retain(|existing| existing.item.id != item.id);
+        let generation = next_record_generation(existing_max);
+        items.push(Witness { item, generation });
+        items.sort_by(|a, b| cmp_items(&a.item, &b.item));
+        while items.len() > MAX_ITEMS {
+            items.remove(0);
+        }
+        ((), true)
+    })
+}
+
+/// Witnessed records in a single partition with their monotonic write
+/// generations, sorted deterministically oldest first.
+pub(crate) fn witnessed_with_gen_in(
+    dir: &Path,
+    partition: MirrorPartition,
+) -> io::Result<Vec<(GramItem, u64)>> {
+    let mut items: Vec<(GramItem, u64)> = load_witnesses_in(dir, partition)?
+        .into_iter()
+        .map(|w| (w.item, w.generation))
+        .collect();
+    items.sort_by(|(a, _), (b, _)| cmp_items(a, b));
+    Ok(items)
 }
 
 /// Grams this machine relayed to the coordinator across both legacy and folder
-/// witness logs, deduplicated by id.
+/// witness logs, deduplicated by id and sorted deterministically.
+#[cfg(test)]
 pub(crate) fn witnessed(dir: &Path) -> io::Result<Vec<GramItem>> {
-    let mut by_id: std::collections::HashMap<String, GramItem> = std::collections::HashMap::new();
+    let mut by_id: std::collections::BTreeMap<String, GramItem> = std::collections::BTreeMap::new();
     for partition in [MirrorPartition::Legacy, MirrorPartition::Folder] {
-        let file = partition.witness_file();
-        if !dir.join(file).exists() {
-            continue;
-        }
-        let items: Vec<GramItem> = store::load_side(dir, file)?;
-        for item in items {
-            by_id.entry(item.id.clone()).or_insert(item);
+        for witness in load_witnesses_in(dir, partition)? {
+            by_id.entry(witness.item.id.clone()).or_insert(witness.item);
         }
     }
     let mut items: Vec<GramItem> = by_id.into_values().collect();
-    items.sort_by_key(|item| item.created_unix_ms);
+    items.sort_by(cmp_items);
     Ok(items)
 }
 
@@ -331,52 +499,96 @@ pub(crate) fn forget_witnessed_in(
     partition: MirrorPartition,
     keep: impl Fn(&GramItem) -> bool,
 ) -> io::Result<()> {
+    forget_witnessed_with_gen_in(dir, partition, |item, _| keep(item))
+}
+
+/// Forget every witnessed Gram `keep` rejects in a single partition, passing
+/// each record's monotonic write generation.
+pub(crate) fn forget_witnessed_with_gen_in(
+    dir: &Path,
+    partition: MirrorPartition,
+    keep: impl Fn(&GramItem, u64) -> bool,
+) -> io::Result<()> {
     let file = partition.witness_file();
     if !dir.join(file).exists() {
         return Ok(());
     }
-    store::update_side(dir, file, |items: &mut Vec<GramItem>| {
+    store::update_side(dir, file, |items: &mut Vec<Witness>| {
         let before = items.len();
-        items.retain(|item| keep(item));
+        items.retain(|witness| keep(&witness.item, witness.generation));
         ((), items.len() != before)
     })
 }
 
-/// The copy with this id, if kept in either partition.
-pub(crate) fn get(dir: &Path, message_id: &str) -> Option<GramItem> {
-    load(dir)
+/// One-time migration helper: backfill `posted_by_guest_id` on pre-upgrade
+/// `owner_to_agent` items in `MirrorPartition::Legacy` (`gram-mirror.json` and
+/// `gram-witnessed.json`) under the store lock. Never touches the Folder
+/// partition.
+pub(crate) fn migrate_legacy_guest_posts(
+    dir: &Path,
+    resolve_guest_id: impl Fn(&GramItem) -> Option<String>,
+) -> io::Result<usize> {
+    let mut migrated = 0usize;
+    let mirror_file = MirrorPartition::Legacy.mirror_file();
+    if dir.join(mirror_file).exists() {
+        migrated += store::update_side(dir, mirror_file, |copies: &mut Vec<Copy>| {
+            let mut count = 0usize;
+            for copy in copies.iter_mut() {
+                if copy.item.direction == crate::persist::gram::GramDirection::OwnerToAgent
+                    && copy.item.posted_by_guest_id.is_none()
+                {
+                    if let Some(guest_id) = resolve_guest_id(&copy.item) {
+                        copy.item.posted_by_guest_id = Some(guest_id);
+                        count += 1;
+                    }
+                }
+            }
+            (count, count > 0)
+        })?;
+    }
+    let witness_file = MirrorPartition::Legacy.witness_file();
+    if dir.join(witness_file).exists() {
+        migrated += store::update_side(dir, witness_file, |witnesses: &mut Vec<Witness>| {
+            let mut count = 0usize;
+            for witness in witnesses.iter_mut() {
+                if witness.item.direction == crate::persist::gram::GramDirection::OwnerToAgent
+                    && witness.item.posted_by_guest_id.is_none()
+                {
+                    if let Some(guest_id) = resolve_guest_id(&witness.item) {
+                        witness.item.posted_by_guest_id = Some(guest_id);
+                        count += 1;
+                    }
+                }
+            }
+            (count, count > 0)
+        })?;
+    }
+    Ok(migrated)
+}
+
+/// The copy with this id in a single partition.
+pub(crate) fn get_in(dir: &Path, partition: MirrorPartition, message_id: &str) -> Option<GramItem> {
+    load_in(dir, partition)
         .ok()?
         .into_iter()
         .find(|item| item.id == message_id)
 }
 
-/// `len` bytes of a copy's file from `offset` (fewer at its end), searching
-/// both legacy and folder mirror partitions.
-pub(crate) fn read_file(
+/// `len` bytes of a copy's file from `offset` (fewer at its end) in `partition`.
+pub(crate) fn read_file_in(
     dir: &Path,
+    partition: MirrorPartition,
     message_id: &str,
     offset: u64,
     len: u64,
 ) -> io::Result<Vec<u8>> {
     use std::io::{Read as _, Seek as _, SeekFrom};
-    let mut found = None;
-    for partition in [MirrorPartition::Legacy, MirrorPartition::Folder] {
-        if let Some(blob) = load_copies_in(dir, partition)?
-            .into_iter()
-            .find(|copy| copy.item.id == message_id)
-            .and_then(|copy| copy.blob)
-        {
-            let path = partition.files_dir(dir).join(blob);
-            if path.exists() {
-                found = Some(path);
-                break;
-            }
-            if found.is_none() {
-                found = Some(path);
-            }
-        }
-    }
-    let path = found.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no kept file"))?;
+    let blob = load_copies_in(dir, partition)?
+        .into_iter()
+        .find(|copy| copy.item.id == message_id)
+        .and_then(|copy| copy.blob)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no kept file"))?;
+    let path = partition.files_dir(dir).join(blob);
     let mut file = std::fs::File::open(path)?;
     let length = file.metadata()?.len();
     if offset > length {
@@ -389,6 +601,24 @@ pub(crate) fn read_file(
     let mut bytes = vec![0; len.min(length - offset) as usize];
     file.read_exact(&mut bytes)?;
     Ok(bytes)
+}
+
+/// `len` bytes of a copy's file from `offset` (fewer at its end), searching
+/// both legacy and folder mirror partitions.
+#[cfg(test)]
+pub(crate) fn read_file(
+    dir: &Path,
+    message_id: &str,
+    offset: u64,
+    len: u64,
+) -> io::Result<Vec<u8>> {
+    match read_file_in(dir, MirrorPartition::Legacy, message_id, offset, len) {
+        Ok(bytes) => Ok(bytes),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            read_file_in(dir, MirrorPartition::Folder, message_id, offset, len)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Drop the copy of `message_id`, if kept in either partition.
@@ -408,6 +638,17 @@ pub(crate) fn prune_in(
     dir: &Path,
     partition: MirrorPartition,
     keep: impl Fn(&GramItem) -> bool,
+) -> io::Result<()> {
+    prune_with_gen_in(dir, partition, |item, _| keep(item))
+}
+
+/// Drop every copy `keep` rejects in `partition` (passing each record's
+/// monotonic write generation), with its file, and reap files no record in
+/// that partition names.
+pub(crate) fn prune_with_gen_in(
+    dir: &Path,
+    partition: MirrorPartition,
+    keep: impl Fn(&GramItem, u64) -> bool,
 ) -> io::Result<()> {
     let mirror_file = partition.mirror_file();
     let blobs_dir = partition.files_dir(dir);
@@ -429,7 +670,9 @@ pub(crate) fn prune_in(
                 }
             }
         }
-        let (kept, dropped): (Vec<_>, Vec<_>) = copies.drain(..).partition(|copy| keep(&copy.item));
+        let (kept, dropped): (Vec<_>, Vec<_>) = copies
+            .drain(..)
+            .partition(|copy| keep(&copy.item, copy.generation));
         *copies = kept;
         let changed = !dropped.is_empty();
         (dropped, changed)
@@ -502,6 +745,7 @@ mod tests {
             sender_agent_name: None,
             posted_by_guest_id: None,
             recipient_terminal_id: None,
+            recipient_occupant: None,
             local_received_unix_ms: None,
         }
     }
@@ -609,5 +853,27 @@ mod tests {
         rx.recv().unwrap().join().unwrap();
         assert_consistent(&dir.0);
         assert_eq!(read_file(&dir.0, "relay-1", 0, 5).unwrap(), b"hello");
+    }
+
+    /// [11] P2: Equal-timestamp mirrored Grams must keep deterministic
+    /// `(created_unix_ms, id)` ordering across repeated reads and pages.
+    #[test]
+    fn equal_timestamp_mirrored_grams_keep_deterministic_order() {
+        let dir = store::tests::TempDir::new("mirror-equal-ts-order");
+        for id in ["relay-c", "relay-a", "relay-b"] {
+            let mut item = item_with_file(b"x");
+            item.id = id.into();
+            item.file = None;
+            item.created_unix_ms = 5_000;
+            add_in(&dir.0, MirrorPartition::Folder, item, None).unwrap();
+        }
+        for _ in 0..5 {
+            let ids: Vec<String> = load_in(&dir.0, MirrorPartition::Folder)
+                .unwrap()
+                .into_iter()
+                .map(|item| item.id)
+                .collect();
+            assert_eq!(ids, vec!["relay-a", "relay-b", "relay-c"]);
+        }
     }
 }

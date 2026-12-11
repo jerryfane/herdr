@@ -310,6 +310,7 @@ fn update_guest(
                     scope,
                     label,
                     params.machine_label_rev,
+                    params.include_folders,
                     || load_owner_folder_groups(api_tx),
                 )? {
                     Relabeled::Guest(guest) => ResponseResult::GuestUpdated { guest: *guest },

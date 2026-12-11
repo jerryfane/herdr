@@ -1357,6 +1357,7 @@ fn named_session_gram_and_attachment_are_hidden_from_default_session_folder_gues
             sender_agent_name: Some("llm-opt".into()),
             posted_by_guest_id: None,
             recipient_terminal_id: None,
+            recipient_occupant: None,
             local_received_unix_ms: None,
         })
         .unwrap();
@@ -2339,6 +2340,7 @@ fn relayed_post_upload_and_mirrored_file_replies_enforce_live_folder_scope() {
         sender_agent_name: Some("llm-opt".into()),
         posted_by_guest_id: None,
         recipient_terminal_id: None,
+        recipient_occupant: None,
         local_received_unix_ms: Some(now_ms() + 100),
     };
     crate::guest::mirror::add_in(
@@ -2729,6 +2731,7 @@ fn reconciliation_preserves_gram_mirrored_while_mailbox_query_is_in_flight() {
             sender_agent_name: Some("llm-opt".into()),
             posted_by_guest_id: None,
             recipient_terminal_id: None,
+            recipient_occupant: None,
             local_received_unix_ms: Some(now_ms() + 50),
         };
         crate::guest::mirror::witness_in(
@@ -3224,5 +3227,460 @@ fn relayed_folder_gram_cutoff_uses_guest_host_clock_under_coordinator_skew() {
         texts(&listed),
         ["post-accept behind skew"],
         "relayed Gram cutoff must compare guest-host clock, not coordinator clock: {listed}"
+    );
+}
+
+/// [4] P1: A deleted coordinator Gram must NOT remain visible to a folder guest
+/// through the surviving Legacy mirror partition (nor satisfy Folder backfill
+/// or attachment lookups).
+#[test]
+fn deleted_coordinator_gram_cannot_survive_through_other_mirror_partition() {
+    let (_config, harness, coordinator) = relay_remote("folder-partition-isolation");
+    set_groups(
+        &harness,
+        0,
+        json!([{"id": "f1", "name": "Reviews", "order": 0, "members": ["llm-opt"]}]),
+        json!([]),
+    );
+    let single_guest = harness.admit_with(0, true);
+    let folder_guest = admit_folder_guest(&harness, "f1", "Reviews", true, 73);
+
+    // Agent sends a relayed Gram with an attachment -> copied into BOTH Legacy & Folder partitions!
+    use base64::Engine as _;
+    let file_bytes = b"shared-attachment-bytes";
+    let file_sha: String = <sha2::Sha256 as sha2::Digest>::digest(file_bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let up = local_call(
+        &harness,
+        json!({
+            "id": "up-both",
+            "method": "gram.upload_chunk",
+            "params": {
+                "upload_id": "u-both",
+                "offset": 0,
+                "data_base64": base64::engine::general_purpose::STANDARD.encode(file_bytes),
+            }
+        }),
+    );
+    assert_eq!(up["result"]["type"], "ok", "{up}");
+    let sent = local_call(
+        &harness,
+        json!({
+            "id": "s-both",
+            "method": "gram.send",
+            "params": {
+                "text": "shared attachment",
+                "caller_pane_id": harness.pane_ids[0],
+                "file": {
+                    "upload_id": "u-both",
+                    "name": "doc.txt",
+                    "mime": "text/plain",
+                    "sha256": file_sha,
+                }
+            }
+        }),
+    );
+    let msg_id = sent["result"]["message"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Both partitions hold the copy before deletion.
+    assert!(crate::guest::mirror::get_in(
+        &folder_guest.dir,
+        crate::guest::mirror::MirrorPartition::Legacy,
+        &msg_id
+    )
+    .is_some());
+    assert!(crate::guest::mirror::get_in(
+        &folder_guest.dir,
+        crate::guest::mirror::MirrorPartition::Folder,
+        &msg_id
+    )
+    .is_some());
+
+    // Coordinator deletes the Gram; ONLY the folder guest refreshes!
+    coordinator.owner_deletes(&msg_id);
+    RECONCILED.lock().unwrap().clear();
+
+    let listed = guest_list(&harness, &folder_guest, json!({}));
+    assert!(
+        texts(&listed).is_empty(),
+        "folder guest must NOT see deleted Gram via surviving Legacy partition: {listed}"
+    );
+    let file_reply = harness.call(
+        &folder_guest,
+        json!({"id": "gf-del", "method": "gram.get_file", "params": {"id": msg_id}}),
+    );
+    assert_eq!(
+        code(&file_reply),
+        "guest_forbidden",
+        "folder guest must NOT download deleted Gram via Legacy partition: {file_reply:?}"
+    );
+    // Legacy copy still exists because single_guest has not refreshed yet.
+    assert!(crate::guest::mirror::get_in(
+        &single_guest.dir,
+        crate::guest::mirror::MirrorPartition::Legacy,
+        &msg_id
+    )
+    .is_some());
+}
+
+/// [6] P1: An idempotent relay retry after a lost acknowledgement must keep
+/// the original first-attempt source-host cutoff timestamp and NEVER promote a
+/// pre-acceptance message into a folder guest's post-acceptance view.
+#[test]
+fn idempotent_relay_retry_preserves_original_pre_acceptance_cutoff() {
+    let (_config, harness, coordinator) = relay_remote("folder-relay-retry-cutoff");
+    set_groups(
+        &harness,
+        0,
+        json!([{"id": "f1", "name": "Reviews", "order": 0, "members": ["llm-opt"]}]),
+        json!([]),
+    );
+
+    let send_req = Request {
+        id: "idem-send-1".into(),
+        method: Method::GramSend(crate::api::schema::GramSendParams {
+            text: "pre-acceptance msg".into(),
+            caller_pane_id: Some(harness.pane_ids[0].clone()),
+            from: None,
+            file: None,
+            caller_occupant: None,
+        }),
+    };
+
+    // 1. First attempt BEFORE any guest store exists: records first cutoff
+    //    timestamp durably and commits on coordinator, then simulate lost ack
+    //    (do NOT call `after_relayed_gram_in`).
+    let guest_dir = crate::guest::store::guest_dir();
+    let (forwarded_1, _) = prepare_relayed_gram_request_in(&send_req, &harness.api_tx, &guest_dir);
+    let resp_1 = crate::api::reverse::forward_local(&forwarded_1).expect("coordinator accepts");
+    assert!(resp_1.contains("\"gram_sent\""), "{resp_1}");
+
+    // 2. Folder guest accepts AFTER the first attempt.
+    std::thread::sleep(Duration::from_millis(10));
+    let guest = admit_folder_guest(&harness, "f1", "Reviews", true, 74);
+    std::thread::sleep(Duration::from_millis(10));
+
+    // 3. Sender retries the EXACT same request id after acceptance: coordinator
+    //    returns the original `GramSent`, and `prepare_relayed_gram_request_in`
+    //    reuses the original pre-acceptance cutoff!
+    let (forwarded_2, sent_from_2) =
+        prepare_relayed_gram_request_in(&send_req, &harness.api_tx, &guest_dir);
+    assert!(
+        sent_from_2.as_ref().unwrap().sent_at_ms < guest.created_ms,
+        "retry must preserve original pre-acceptance cutoff timestamp"
+    );
+    after_relayed_gram_in(
+        &guest.dir,
+        &forwarded_2,
+        &resp_1,
+        &harness.api_tx,
+        sent_from_2,
+    );
+
+    let listed = guest_list(&harness, &guest, json!({}));
+    assert!(
+        texts(&listed).is_empty(),
+        "pre-acceptance message retried after acceptance must stay hidden: {listed}"
+    );
+    let _ = coordinator;
+}
+
+/// [7] P1: Reconciliation must NOT falsely prune a still-present pre-rename
+/// single-agent guest post whose original recipient name is not returned by
+/// the coordinator's current-name mailbox query.
+#[test]
+fn reconciliation_does_not_prune_pre_rename_single_agent_guest_post() {
+    let (_config, harness, _coordinator) = relay_remote("single-rename-reconcile");
+    let mut guest = harness.admit_with(0, true);
+    let now = now_ms();
+
+    // Guest posted to `"old-agent"` before rename (legacy post without
+    // `recipient_occupant`/`recipient_terminal_id`), then agent was renamed to `"llm-opt"`.
+    guest.former_names.push(crate::guest::store::FormerName {
+        name: "old-agent".into(),
+        until_ms: now + 10_000,
+    });
+    let pre_rename_post = crate::persist::gram::GramItem {
+        id: "post-pre-rename".into(),
+        direction: crate::persist::gram::GramDirection::OwnerToAgent,
+        from: guest.post_from(),
+        to: Some("old-agent".into()),
+        text: "posted before rename".into(),
+        grabbed_by: None,
+        grabbed_unix_ms: None,
+        created_unix_ms: now + 50,
+        read_by_owner: false,
+        file: None,
+        expired_file: None,
+        origin_id: String::new(),
+        sender: None,
+        relayed_from: None,
+        relayed_pane_id: None,
+        relayed_sender: None,
+        recipient_identity: None,
+        reply_to: None,
+        reply_preview: None,
+        notification: None,
+        sender_default_session: None,
+        sender_agent_name: None,
+        posted_by_guest_id: Some(guest.guest_id.clone()),
+        recipient_terminal_id: None,
+        recipient_occupant: None,
+        local_received_unix_ms: Some(now + 50),
+    };
+    crate::guest::mirror::add_in(
+        &guest.dir,
+        crate::guest::mirror::MirrorPartition::Legacy,
+        pre_rename_post.clone(),
+        None,
+    )
+    .unwrap();
+    crate::guest::mirror::witness_in(
+        &guest.dir,
+        crate::guest::mirror::MirrorPartition::Legacy,
+        pre_rename_post,
+    )
+    .unwrap();
+
+    // Coordinator's current-name (`"llm-opt"`) mailbox returns empty (it doesn't return
+    // posts addressed to `"old-agent"`). Reconciliation MUST retain the post and witness!
+    RECONCILED.lock().unwrap().clear();
+    reconcile_copies(&guest, &harness.api_tx, None);
+    assert!(
+        crate::guest::mirror::get_in(
+            &guest.dir,
+            crate::guest::mirror::MirrorPartition::Legacy,
+            "post-pre-rename"
+        )
+        .is_some(),
+        "pre-rename guest post copy must NOT be falsely pruned"
+    );
+    assert!(
+        crate::guest::mirror::witnessed_with_gen_in(
+            &guest.dir,
+            crate::guest::mirror::MirrorPartition::Legacy,
+        )
+        .unwrap()
+        .iter()
+        .any(|(item, _)| item.id == "post-pre-rename"),
+        "pre-rename guest post witness must NOT be falsely pruned"
+    );
+}
+
+/// [10] P1: Turning off `share_gram` for a folder guest while its `gram.list`
+/// refresh is in flight MUST stop it from receiving the projected list even
+/// when another guest keeps the mirrored copies alive.
+#[test]
+fn turning_off_share_gram_stops_in_flight_folder_refresh() {
+    let (_config, harness, coordinator) = relay_remote("folder-share-gram-off-inflight");
+    set_groups(
+        &harness,
+        0,
+        json!([{"id": "f1", "name": "Reviews", "order": 0, "members": ["llm-opt"]}]),
+        json!([]),
+    );
+    let guest_a = admit_folder_guest(&harness, "f1", "Reviews", true, 76);
+    let _guest_b = admit_folder_guest(&harness, "f1", "Reviews", true, 77);
+
+    let sent = local_call(
+        &harness,
+        json!({"id": "s-inflight", "method": "gram.send", "params": {"text": "secret update", "caller_pane_id": harness.pane_ids[0]}}),
+    );
+    assert!(sent["result"]["message"]["id"].as_str().is_some(), "{sent}");
+
+    // Pause the coordinator's `gram.list` reply long enough for the owner to
+    // flip `guest_a`'s `share_gram` to `false` while `guest_a`'s refresh is in flight!
+    let dir_for_hook = guest_a.dir.clone();
+    let guest_a_id = guest_a.guest_id.clone();
+    coordinator.on_next_list(move || {
+        crate::guest::store::update_share_gram(&dir_for_hook, &guest_a_id, false).unwrap();
+    });
+    RECONCILED.lock().unwrap().clear();
+
+    let reply = harness.call(
+        &guest_a,
+        json!({"id": "gl-off", "method": "gram.list", "params": {}}),
+    );
+    assert_eq!(
+        code(&reply),
+        "guest_forbidden",
+        "turning off share_gram mid-refresh must deny gram.list: {reply:?}"
+    );
+}
+
+/// [15] P2: Renaming an agent during a relayed `gram.send` round trip must NOT
+/// overwrite the pre-send captured name and cause `mirror_relayed` to discard
+/// the accepted send's witness.
+#[test]
+fn rename_during_relay_keeps_accepted_send_witness() {
+    let (_config, harness, _coordinator) = relay_remote("folder-rename-during-relay");
+    set_groups(
+        &harness,
+        0,
+        json!([{"id": "f1", "name": "Reviews", "order": 0, "members": ["llm-opt"]}]),
+        json!([]),
+    );
+    let guest = admit_folder_guest(&harness, "f1", "Reviews", true, 78);
+
+    let send_req = Request {
+        id: "rename-send-1".into(),
+        method: Method::GramSend(crate::api::schema::GramSendParams {
+            text: "sent right before rename".into(),
+            caller_pane_id: Some(harness.pane_ids[0].clone()),
+            from: None,
+            file: None,
+            caller_occupant: None,
+        }),
+    };
+    let (forwarded, sent_from) =
+        prepare_relayed_gram_request_in(&send_req, &harness.api_tx, &guest.dir);
+    let resp = crate::api::reverse::forward_local(&forwarded).expect("coordinator accepts");
+    let msg_id = serde_json::from_str::<serde_json::Value>(&resp).unwrap()["result"]["message"]
+        ["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Rename the sending agent BEFORE `after_relayed_gram_in` runs!
+    let tid = terminal_id(&harness, 0);
+    let (tx, rx) = std_mpsc::channel();
+    harness
+        .control
+        .send(Box::new(move |app: &mut App| {
+            app.state
+                .terminals
+                .get_mut(tid.as_str())
+                .unwrap()
+                .agent_name = Some("renamed-agent".into());
+            let _ = tx.send(());
+        }))
+        .unwrap();
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    after_relayed_gram_in(&guest.dir, &forwarded, &resp, &harness.api_tx, sent_from);
+    assert!(
+        crate::guest::mirror::witnessed_with_gen_in(
+            &guest.dir,
+            crate::guest::mirror::MirrorPartition::Folder,
+        )
+        .unwrap()
+        .iter()
+        .any(|(item, _)| item.id == msg_id),
+        "rename during relay must not discard the accepted send's witness"
+    );
+}
+
+/// [20] P2: Reconciliation pruning matches `(id, generation)` rather than bare
+/// IDs, so a replacement copy/witness written under the SAME ID while the
+/// coordinator query was in flight is NEVER pruned.
+#[test]
+fn reconcile_does_not_prune_same_id_replacement_written_during_query() {
+    let (_config, harness, coordinator) = relay_remote("folder-reconcile-same-id-gen");
+    set_groups(
+        &harness,
+        0,
+        json!([{"id": "f1", "name": "Reviews", "order": 0, "members": ["llm-opt"]}]),
+        json!([]),
+    );
+    let guest = admit_folder_guest(&harness, "f1", "Reviews", true, 79);
+    let tid = terminal_id(&harness, 0);
+    let now = now_ms();
+
+    let make_item = |text: &str| crate::persist::gram::GramItem {
+        id: "relay-same-id".into(),
+        direction: crate::persist::gram::GramDirection::AgentToOwner,
+        from: "llm-opt".into(),
+        to: None,
+        text: text.into(),
+        grabbed_by: None,
+        grabbed_unix_ms: None,
+        created_unix_ms: now + 50,
+        read_by_owner: false,
+        file: None,
+        expired_file: None,
+        origin_id: String::new(),
+        sender: Some(crate::persist::gram::GramSender {
+            terminal_id: tid.clone(),
+            agent: Some("claude".into()),
+            session: None,
+            agent_incarnation: Some("inc-1".into()),
+        }),
+        relayed_from: None,
+        relayed_pane_id: None,
+        relayed_sender: None,
+        recipient_identity: None,
+        reply_to: None,
+        reply_preview: None,
+        notification: None,
+        sender_default_session: Some(true),
+        sender_agent_name: Some("llm-opt".into()),
+        posted_by_guest_id: None,
+        recipient_terminal_id: None,
+        recipient_occupant: None,
+        local_received_unix_ms: Some(now + 50),
+    };
+
+    // Seed original copy & witness under `"relay-same-id"` (generation G1).
+    let original = make_item("old copy");
+    crate::guest::mirror::add_in(
+        &guest.dir,
+        crate::guest::mirror::MirrorPartition::Folder,
+        original.clone(),
+        None,
+    )
+    .unwrap();
+    crate::guest::mirror::witness_in(
+        &guest.dir,
+        crate::guest::mirror::MirrorPartition::Folder,
+        original,
+    )
+    .unwrap();
+
+    // While coordinator `gram.list` returns empty, a concurrent mirror replaces
+    // `"relay-same-id"` (minting generation G2 > G1)!
+    let dir_for_hook = guest.dir.clone();
+    let replacement = make_item("fresh replacement copy");
+    coordinator.on_next_list(move || {
+        crate::guest::mirror::add_in(
+            &dir_for_hook,
+            crate::guest::mirror::MirrorPartition::Folder,
+            replacement.clone(),
+            None,
+        )
+        .unwrap();
+        crate::guest::mirror::witness_in(
+            &dir_for_hook,
+            crate::guest::mirror::MirrorPartition::Folder,
+            replacement.clone(),
+        )
+        .unwrap();
+    });
+    RECONCILED.lock().unwrap().clear();
+
+    let groups = load_agent_groups_snapshot(&harness.api_tx);
+    reconcile_copies(&guest, &harness.api_tx, groups.as_ref());
+
+    let copy = crate::guest::mirror::get_in(
+        &guest.dir,
+        crate::guest::mirror::MirrorPartition::Folder,
+        "relay-same-id",
+    )
+    .expect("replacement copy under same ID must survive reconciliation");
+    assert_eq!(copy.text, "fresh replacement copy");
+    let witnesses = crate::guest::mirror::witnessed_with_gen_in(
+        &guest.dir,
+        crate::guest::mirror::MirrorPartition::Folder,
+    )
+    .unwrap();
+    assert!(
+        witnesses
+            .iter()
+            .any(|(item, _)| item.id == "relay-same-id" && item.text == "fresh replacement copy"),
+        "replacement witness under same ID must survive reconciliation"
     );
 }

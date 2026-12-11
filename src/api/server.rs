@@ -6301,6 +6301,7 @@ mod federation_tests {
             ("guest.agent_probe", Denied),
             ("guest.folder_agents", Denied),
             ("guest.folder_scoped", Denied),
+            ("guest.folder_scope_check", Denied),
             ("owner_access.info", Denied),
             ("owner_access.list", Denied),
             ("owner_access.add", Denied),

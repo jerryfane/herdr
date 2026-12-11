@@ -163,7 +163,7 @@ pub(in crate::api::server) fn start(tag: &str) -> Harness {
                     ) || (is_scoped
                         && matches!(
                             inner_method,
-                            Method::AgentGroupsGet(_) | Method::GuestAgentProbe(_)
+                            Method::GuestFolderScopeCheck(_) | Method::GuestAgentProbe(_)
                         ));
                     if is_protected {
                         let hook = app_before_protected

@@ -138,6 +138,7 @@ fn gram_post_request(
             from: None,
             posted_by_guest_id: None,
             target_terminal_id: None,
+            target_occupant: None,
             local_only: false,
             caller_fenced: false,
         }),

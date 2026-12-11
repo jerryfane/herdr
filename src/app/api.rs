@@ -1923,6 +1923,10 @@ impl App {
                     },
                 );
             }
+            #[cfg(unix)]
+            Method::GuestFolderScopeCheck(_) => {
+                return responses::encode_success(request.id, ResponseResult::Ok {});
+            }
             Method::PromptLogList(params) => {
                 return self.handle_prompt_log_list(request.id, params);
             }

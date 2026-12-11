@@ -119,7 +119,7 @@ fn verify_folder_scope(
     let response = dispatch_scoped_to_app_with_timeout(
         Request {
             id: id.to_string(),
-            method: Method::AgentGroupsGet(EmptyParams::default()),
+            method: Method::GuestFolderScopeCheck(EmptyParams::default()),
         },
         Some(scope),
         api_tx,
@@ -1753,18 +1753,17 @@ fn serve_request(
                     &error_response_json(id, "invalid_params", "upload chunk is too large".into()),
                 );
             }
-            if guest.grant.is_folder() {
-                match folder_live_agents(guest, api_tx) {
-                    None => return forbidden(stream),
-                    Some((_, entries)) if !entries.iter().any(|(_, running)| *running) => {
-                        return paused(stream);
-                    }
-                    Some(_) => {}
+            let scope = if guest.grant.is_folder() {
+                let Some(scope) = folder_scope(guest, GuestFolderTarget::AnyRunningMember) else {
+                    return forbidden(stream);
+                };
+                Some(scope)
+            } else {
+                if !grant_state(guest, api_tx).is_live() {
+                    return paused(stream);
                 }
-            } else if !grant_state(guest, api_tx).is_live() {
-                return paused(stream);
-            }
-            let scope = folder_scope(guest, GuestFolderTarget::AnyRunningMember);
+                None
+            };
             let request = Request {
                 id: id.clone(),
                 method: Method::GramUploadChunk(GramUploadChunkParams {
@@ -1775,8 +1774,8 @@ fn serve_request(
             // On a Gram-relay remote the post goes to the coordinator, where
             // the agent reads its Gram, so its upload is staged there too.
             // Always verify the live folder scope in the app loop BEFORE
-            // forwarding to the coordinator (the coordinator checks its peer
-            // roster, not this host's folder grant).
+            // forwarding to the coordinator using the single lightweight
+            // `AnyRunningMember` scoped predicate (no full `AgentInfo` roster).
             let response = if crate::api::gram_relay::policy().remote_socket().is_some() {
                 if let Some(scope) = scope.as_ref() {
                     if let Err(err_response) = verify_folder_scope(&id, scope, api_tx) {
@@ -1901,6 +1900,7 @@ fn serve_request(
                 } else {
                     *agent
                 };
+                let target_occupant = live_occupant_from_agent(&live_agent);
                 let relayed = Request {
                     id: id.clone(),
                     method: Method::GramRelay(GramRelayParams {
@@ -1910,6 +1910,7 @@ fn serve_request(
                             to: live_agent.name.clone().unwrap_or_default(),
                             guest: guest.name.clone(),
                             file: file.clone(),
+                            recipient_occupant: Some(target_occupant.clone()),
                         }),
                     }),
                 };
@@ -1928,10 +1929,13 @@ fn serve_request(
                             &response,
                             &live_agent.pane_id,
                             local,
-                            Some(live_occupant_from_agent(&live_agent)),
+                            Some(target_occupant.clone()),
                             None,
                             Some(guest.guest_id.as_str()),
                             Some(&audit_terminal_id),
+                            target_occupant
+                                .has_verifiable_identity()
+                                .then_some(target_occupant),
                             Some(posted_at_ms),
                             fresh_groups.as_ref(),
                         );
@@ -1949,6 +1953,7 @@ fn serve_request(
                                 from: Some(guest.post_from()),
                                 posted_by_guest_id: Some(guest.guest_id.clone()),
                                 target_terminal_id: Some(audit_terminal_id.clone()),
+                                target_occupant: None,
                                 local_only: false,
                                 caller_fenced: false,
                             }),
@@ -1968,6 +1973,7 @@ fn serve_request(
                         from: Some(guest.post_from()),
                         posted_by_guest_id: Some(guest.guest_id.clone()),
                         target_terminal_id: Some(audit_terminal_id.clone()),
+                        target_occupant: None,
                         local_only: false,
                         caller_fenced: false,
                     }),
@@ -2004,6 +2010,9 @@ fn serve_request(
             if is_revoked(guest, live) {
                 return revoked(stream);
             }
+            if !guest.shares_gram() {
+                return forbidden(stream);
+            }
             let groups = guest
                 .grant
                 .is_folder()
@@ -2039,6 +2048,12 @@ fn serve_request(
             // Read messages BEFORE loading live folder membership so a Gram
             // written after removal cannot be matched against a stale snapshot.
             let items = crate::guest::gram::items(guest);
+            if is_revoked(guest, live) {
+                return revoked(stream);
+            }
+            if !guest.shares_gram() {
+                return forbidden(stream);
+            }
             let groups = guest
                 .grant
                 .is_folder()
@@ -2076,7 +2091,8 @@ fn serve_request(
             let scope = authorized_agent
                 .as_ref()
                 .and_then(|name| folder_scope(guest, GuestFolderTarget::MemberName(name.clone())));
-            if crate::guest::mirror::get(&guest.dir, &item.id).is_some() {
+            let partition = crate::guest::mirror::MirrorPartition::for_grant(&guest.grant);
+            if crate::guest::mirror::get_in(&guest.dir, partition, &item.id).is_some() {
                 if let Some(scope) = scope.as_ref() {
                     if let Err(err_response) = verify_folder_scope(&id, scope, api_tx) {
                         note_scoped_gate_rejection(&err_response, guest, method, ends);
@@ -2089,6 +2105,9 @@ fn serve_request(
                 if is_revoked(guest, live) {
                     return revoked(stream);
                 }
+                if !guest.shares_gram() {
+                    return forbidden(stream);
+                }
                 audit_gram_file_fetch(guest, method, &item, authorized_agent.as_deref());
                 if let Some(thumbnail) = params.thumbnail {
                     if let Some(reply) = mirrored_thumbnail(guest, &id, &item, thumbnail.max_px) {
@@ -2097,6 +2116,12 @@ fn serve_request(
                 } else if let Some(reply) = mirrored_file(guest, &id, &item, None) {
                     return write_text_line_allow_disconnect(stream, &reply);
                 }
+            }
+            if is_revoked(guest, live) {
+                return revoked(stream);
+            }
+            if !guest.shares_gram() {
+                return forbidden(stream);
             }
             let request = Request {
                 id: id.clone(),
@@ -2129,7 +2154,8 @@ fn serve_request(
             let scope = authorized_agent
                 .as_ref()
                 .and_then(|name| folder_scope(guest, GuestFolderTarget::MemberName(name.clone())));
-            if crate::guest::mirror::get(&guest.dir, &item.id).is_some() {
+            let partition = crate::guest::mirror::MirrorPartition::for_grant(&guest.grant);
+            if crate::guest::mirror::get_in(&guest.dir, partition, &item.id).is_some() {
                 if let Some(scope) = scope.as_ref() {
                     if let Err(err_response) = verify_folder_scope(&id, scope, api_tx) {
                         note_scoped_gate_rejection(&err_response, guest, method, ends);
@@ -2142,10 +2168,19 @@ fn serve_request(
                 if is_revoked(guest, live) {
                     return revoked(stream);
                 }
+                if !guest.shares_gram() {
+                    return forbidden(stream);
+                }
                 audit_gram_file_fetch(guest, method, &item, authorized_agent.as_deref());
                 if let Some(reply) = mirrored_file(guest, &id, &item, Some(params.offset)) {
                     return write_text_line_allow_disconnect(stream, &reply);
                 }
+            }
+            if is_revoked(guest, live) {
+                return revoked(stream);
+            }
+            if !guest.shares_gram() {
+                return forbidden(stream);
             }
             let request = Request {
                 id: id.clone(),
@@ -2307,7 +2342,8 @@ fn mirrored_file(
     offset: Option<u64>,
 ) -> Option<String> {
     use base64::Engine as _;
-    let mirrored = crate::guest::mirror::get(&guest.dir, &item.id)?;
+    let partition = crate::guest::mirror::MirrorPartition::for_grant(&guest.grant);
+    let mirrored = crate::guest::mirror::get_in(&guest.dir, partition, &item.id)?;
     let Some(file) = mirrored.file else {
         return Some(error_response_json(
             id.to_string(),
@@ -2326,16 +2362,17 @@ fn mirrored_file(
         Some(offset) => (offset, crate::persist::gram_files::MAX_CHUNK_BYTES as u64),
         None => (0, file.size),
     };
-    let bytes = match crate::guest::mirror::read_file(&guest.dir, &item.id, start, len) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            return Some(error_response_json(
-                id.to_string(),
-                "gram_file_error",
-                format!("failed to read file: {err}"),
-            ))
-        }
-    };
+    let bytes =
+        match crate::guest::mirror::read_file_in(&guest.dir, partition, &item.id, start, len) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return Some(error_response_json(
+                    id.to_string(),
+                    "gram_file_error",
+                    format!("failed to read file: {err}"),
+                ))
+            }
+        };
     let data_base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
     let result = match offset {
         Some(offset) => ResponseResult::GramFileChunk {
@@ -2365,7 +2402,8 @@ fn mirrored_thumbnail(
     item: &GramItem,
     max_px: u32,
 ) -> Option<String> {
-    let mirrored = crate::guest::mirror::get(&guest.dir, &item.id)?;
+    let partition = crate::guest::mirror::MirrorPartition::for_grant(&guest.grant);
+    let mirrored = crate::guest::mirror::get_in(&guest.dir, partition, &item.id)?;
     let Some(file) = mirrored.file else {
         return Some(error_response_json(
             id.to_string(),
@@ -2373,7 +2411,7 @@ fn mirrored_thumbnail(
             "that message has no attached file".into(),
         ));
     };
-    let load = || crate::guest::mirror::read_file(&guest.dir, &item.id, 0, file.size);
+    let load = || crate::guest::mirror::read_file_in(&guest.dir, partition, &item.id, 0, file.size);
     match crate::gram_thumbnail::file_thumbnail(&file, max_px, load, false) {
         Ok(result) => Some(success_value(id, serde_json::to_value(result).ok()?)),
         Err(error) => Some(error_response_json(
@@ -2423,6 +2461,14 @@ fn prepare_relayed_gram_request(
     request: &Request,
     api_tx: &ApiRequestSender,
 ) -> (Request, Option<RelaySender>) {
+    prepare_relayed_gram_request_in(request, api_tx, &crate::guest::store::guest_dir())
+}
+
+fn prepare_relayed_gram_request_in(
+    request: &Request,
+    api_tx: &ApiRequestSender,
+    guest_dir: &std::path::Path,
+) -> (Request, Option<RelaySender>) {
     let mut forwarded = request.clone();
     let probe_pane = |pane: Option<&str>| -> Option<Probe> {
         let pane = pane?.trim();
@@ -2449,20 +2495,33 @@ fn prepare_relayed_gram_request(
                 .filter(|probe| probe.running)
                 .and_then(|probe| probe.agent.as_ref())
                 .map(live_occupant_from_agent);
-            let sent_at_ms = crate::guest::store::now_ms();
-            if crate::guest::session_serves_guests(crate::session::active_name().as_deref())
-                && crate::guest::store::has_store_files(&crate::guest::store::guest_dir())
-            {
-                sent_from = probe.and_then(|probe| {
-                    probe.agent.map(|agent| RelaySender {
-                        terminal_id: agent.terminal_id,
-                        agent_name: agent.name,
-                        agent_kind: agent.agent,
-                        session: agent.agent_session,
-                        agent_incarnation: agent.agent_incarnation,
-                        sent_at_ms,
-                    })
-                });
+            if crate::guest::session_serves_guests(crate::session::active_name().as_deref()) {
+                // Durably record (or reuse) the first local source-host send
+                // timestamp for `request.id` BEFORE forwarding, even if no
+                // guest store files exist yet, so an idempotent retry after a
+                // lost ack and subsequent guest acceptance never advances the
+                // acceptance cutoff.
+                let now = crate::guest::store::now_ms();
+                let sent_at_ms = crate::guest::mirror::record_or_get_relay_send_cutoff(
+                    guest_dir,
+                    &request.id,
+                    now,
+                )
+                .unwrap_or(now);
+                if crate::guest::store::has_store_files(guest_dir) {
+                    sent_from = probe.and_then(|probe| {
+                        let running = probe.running;
+                        probe.agent.map(|agent| RelaySender {
+                            terminal_id: agent.terminal_id,
+                            agent_name: agent.name,
+                            agent_kind: agent.agent,
+                            session: agent.agent_session,
+                            agent_incarnation: agent.agent_incarnation,
+                            running,
+                            sent_at_ms,
+                        })
+                    });
+                }
             }
         }
         Method::GramList(params) => {
@@ -2497,7 +2556,17 @@ fn after_relayed_gram(
         return;
     }
     let dir = crate::guest::store::guest_dir();
-    if !crate::guest::store::has_store_files(&dir) {
+    after_relayed_gram_in(&dir, request, response, api_tx, sent_from);
+}
+
+fn after_relayed_gram_in(
+    dir: &std::path::Path,
+    request: &Request,
+    response: &str,
+    api_tx: &ApiRequestSender,
+    sent_from: Option<RelaySender>,
+) {
+    if !crate::guest::store::has_store_files(dir) {
         return;
     }
     let params = match &request.method {
@@ -2511,8 +2580,8 @@ fn after_relayed_gram(
                 })
             );
             if deleted {
-                let removed = crate::guest::mirror::remove(&dir, &delete.id).and_then(|()| {
-                    crate::guest::mirror::forget_witnessed(&dir, |item| item.id != delete.id)
+                let removed = crate::guest::mirror::remove(dir, &delete.id).and_then(|()| {
+                    crate::guest::mirror::forget_witnessed(dir, |item| item.id != delete.id)
                 });
                 if let Err(err) = removed {
                     tracing::warn!(err = %err, "guest gram copy removal failed");
@@ -2525,58 +2594,82 @@ fn after_relayed_gram(
     let Some(pane) = params.caller_pane_id.as_deref() else {
         return;
     };
-    let post_probe = probe_target(api_tx, None, Some(pane)).ok();
-    let (terminal_id, local, agent_kind, session, agent_incarnation, running, sent_at_ms) =
-        match post_probe.and_then(|probe| {
+    let post_probe = probe_target(api_tx, None, Some(pane))
+        .ok()
+        .and_then(|probe| {
             let running = probe.running;
             probe.agent.map(|agent| (agent, running))
-        }) {
-            Some((agent, running)) => {
-                let sent_at_ms = sent_from
-                    .as_ref()
-                    .map(|before| before.sent_at_ms)
-                    .unwrap_or_else(crate::guest::store::now_ms);
-                let local = agent
-                    .name
-                    .or_else(|| sent_from.as_ref().and_then(|b| b.agent_name.clone()));
+        });
+    // Use the pre-send captured identity and name (`sent_from`) for witnessing
+    // and mirroring the accepted send so a rename during the relay round trip
+    // never overwrites the accepted send's name and causes `mirror_relayed` to
+    // discard its witness. Use `post_probe` only to confirm session stability
+    // and obtain the current live occupant for attachment pulls.
+    let (terminal_id, local, agent_kind, session, agent_incarnation, caller_occupant, sent_at_ms) =
+        match sent_from {
+            Some(before) => {
+                let local = before.agent_name.or_else(|| {
+                    post_probe
+                        .as_ref()
+                        .and_then(|(agent, _)| agent.name.clone())
+                });
                 let Some(local) = local else {
                     return;
                 };
-                // The session this machine saw the pane run before the coordinator
-                // accepted the Gram, and still runs now; otherwise none (see
-                // `GramSender::session`). The coordinator's clock decides nothing here.
-                let session = sent_from
-                    .filter(|before| before.terminal_id == agent.terminal_id)
-                    .and_then(|before| before.session)
-                    .filter(|before| agent.agent_session.as_ref() == Some(before));
-                (
-                    agent.terminal_id,
-                    local,
-                    agent.agent,
-                    session,
-                    agent.agent_incarnation,
-                    running,
-                    sent_at_ms,
-                )
-            }
-            // Pane or agent exited during the relay round trip: retain the
-            // sender identity and name captured BEFORE forwarding so the
-            // accepted send still records witness/backfill evidence.
-            None => {
-                let Some(before) = sent_from else {
-                    return;
+                // If the same terminal still runs a different session now, do
+                // not claim session continuity; if it exited or still runs the
+                // same session, preserve `before.session`.
+                let session = match post_probe.as_ref() {
+                    Some((agent, _)) if agent.terminal_id == before.terminal_id => before
+                        .session
+                        .filter(|prior| agent.agent_session.as_ref() == Some(prior)),
+                    Some(_) => None,
+                    None => before.session,
                 };
-                let Some(local) = before.agent_name else {
-                    return;
-                };
+                let caller_occupant = post_probe
+                    .as_ref()
+                    .filter(|(_, running)| *running)
+                    .map(|(agent, _)| live_occupant_from_agent(agent))
+                    .or_else(|| {
+                        before
+                            .running
+                            .then(|| crate::api::schema::OccupantIdentity {
+                                terminal_id: before.terminal_id.clone(),
+                                agent: before.agent_kind.clone(),
+                                session: session.clone(),
+                                agent_incarnation: before.agent_incarnation.clone(),
+                            })
+                    });
                 (
                     before.terminal_id,
                     local,
                     before.agent_kind,
-                    before.session,
+                    session,
                     before.agent_incarnation,
-                    false,
+                    caller_occupant,
                     before.sent_at_ms,
+                )
+            }
+            None => {
+                let Some((agent, running)) = post_probe else {
+                    return;
+                };
+                let Some(local) = agent.name.clone() else {
+                    return;
+                };
+                let now = crate::guest::store::now_ms();
+                let sent_at_ms =
+                    crate::guest::mirror::record_or_get_relay_send_cutoff(dir, &request.id, now)
+                        .unwrap_or(now);
+                let caller_occupant = running.then(|| live_occupant_from_agent(&agent));
+                (
+                    agent.terminal_id,
+                    local,
+                    agent.agent,
+                    None,
+                    agent.agent_incarnation,
+                    caller_occupant,
+                    sent_at_ms,
                 )
             }
         };
@@ -2592,15 +2685,15 @@ fn after_relayed_gram(
         session,
         agent_incarnation,
     };
-    let caller_occupant = running.then(|| sender.clone());
     let groups = load_agent_groups_snapshot(api_tx);
     if let Some(item) = mirror_relayed(
-        &dir,
+        dir,
         response,
         pane,
         &local,
         caller_occupant,
         Some(sender),
+        None,
         None,
         None,
         Some(sent_at_ms),
@@ -2620,6 +2713,7 @@ pub(super) struct RelaySender {
     agent_kind: Option<String>,
     session: Option<crate::api::schema::AgentSessionInfo>,
     agent_incarnation: Option<String>,
+    running: bool,
     sent_at_ms: u64,
 }
 
@@ -2656,35 +2750,47 @@ fn reconcile_copies_with_budget(
     groups: Option<&AgentGroupsSnapshot>,
     total_budget: Duration,
 ) {
-    let Ok(copies) = crate::guest::mirror::load_verified(&guest.dir) else {
+    crate::guest::gram::ensure_legacy_single_agent_posts_migrated(
+        &guest.dir,
+        &crate::persist::gram::store_dir(),
+    );
+    let partition = crate::guest::mirror::MirrorPartition::for_grant(&guest.grant);
+    let Ok(copies) = crate::guest::mirror::load_verified_with_gen_in(&guest.dir, partition) else {
         return;
     };
-    let witnessed = crate::guest::mirror::witnessed(&guest.dir).unwrap_or_else(|err| {
-        tracing::warn!(err = %err, "witnessed guest grams unavailable");
-        Vec::new()
-    });
-    // Record the exact set of copy and witness IDs observed BEFORE the
+    let witnessed = crate::guest::mirror::witnessed_with_gen_in(&guest.dir, partition)
+        .unwrap_or_else(|err| {
+            tracing::warn!(err = %err, "witnessed guest grams unavailable");
+            Vec::new()
+        });
+    // Record the exact `(id -> generation)` maps observed BEFORE the
     // coordinator mailbox query starts so destructive reconciliation pruning
-    // never deletes a Gram mirrored concurrently while the query is in flight.
-    let observed_copy_ids: HashSet<String> =
-        copies.iter().map(|(item, _)| item.id.clone()).collect();
-    let observed_witness_ids: HashSet<String> =
-        witnessed.iter().map(|item| item.id.clone()).collect();
+    // never deletes a Gram mirrored or replaced under the same ID while the
+    // query is in flight.
+    let observed_copy_gens: HashMap<String, u64> = copies
+        .iter()
+        .map(|(item, _, generation)| (item.id.clone(), *generation))
+        .collect();
+    let observed_witness_gens: HashMap<String, u64> = witnessed
+        .iter()
+        .map(|(item, generation)| (item.id.clone(), *generation))
+        .collect();
     // A copy whose file is gone or damaged counts as not copied: it is
     // fetched again, from its witnessed record or else its own.
     let copied: HashSet<&str> = copies
         .iter()
-        .filter(|(_, intact)| *intact)
-        .map(|(item, _)| item.id.as_str())
+        .filter(|(_, intact, _)| *intact)
+        .map(|(item, _, _)| item.id.as_str())
         .collect();
-    let witnessed_ids: HashSet<&str> = witnessed.iter().map(|item| item.id.as_str()).collect();
+    let witnessed_ids: HashSet<&str> = witnessed.iter().map(|(item, _)| item.id.as_str()).collect();
     let missing: Vec<&GramItem> = witnessed
         .iter()
+        .map(|(item, _)| item)
         .chain(
             copies
                 .iter()
-                .filter(|(item, intact)| !intact && !witnessed_ids.contains(item.id.as_str()))
-                .map(|(item, _)| item),
+                .filter(|(item, intact, _)| !intact && !witnessed_ids.contains(item.id.as_str()))
+                .map(|(item, _, _)| item),
         )
         .filter(|item| {
             crate::guest::gram::visible_with_groups(guest, item, groups)
@@ -2695,7 +2801,7 @@ fn reconcile_copies_with_budget(
     if missing.is_empty()
         && !copies
             .iter()
-            .any(|(item, _)| crate::guest::gram::visible_with_groups(guest, item, groups))
+            .any(|(item, _, _)| crate::guest::gram::visible_with_groups(guest, item, groups))
     {
         return;
     }
@@ -2756,8 +2862,13 @@ fn reconcile_copies_with_budget(
     };
     let deadline = Instant::now() + total_budget;
     let mut present: HashMap<String, crate::api::schema::GramMessageInfo> = HashMap::new();
-    let mut authoritatively_queried_names: HashSet<String> = HashSet::new();
-    let mut authoritatively_queried_terminals: HashSet<String> = HashSet::new();
+    // `(agent_name, terminal_id, caller_occupant)` for each agent whose
+    // coordinator mailbox query completed authoritatively in this pass.
+    let mut authoritatively_queried: Vec<(
+        String,
+        String,
+        Option<crate::api::schema::OccupantIdentity>,
+    )> = Vec::new();
     let mut budget_exhausted = false;
     for (agent_name, terminal_id, pane_id, caller_occupant) in &pull_agents {
         if budget_exhausted {
@@ -2813,8 +2924,11 @@ fn reconcile_copies_with_budget(
             }
         }
         if completed {
-            authoritatively_queried_names.insert(agent_name.clone());
-            authoritatively_queried_terminals.insert(terminal_id.clone());
+            authoritatively_queried.push((
+                agent_name.clone(),
+                terminal_id.clone(),
+                caller_occupant.clone(),
+            ));
             present.extend(
                 agent_messages
                     .into_iter()
@@ -2822,17 +2936,16 @@ fn reconcile_copies_with_budget(
             );
         }
     }
-    if authoritatively_queried_names.is_empty() {
+    if authoritatively_queried.is_empty() {
         return;
     }
     apply_reconcile(
         guest,
         groups,
         &pull_agents,
-        &authoritatively_queried_names,
-        &authoritatively_queried_terminals,
-        &observed_copy_ids,
-        &observed_witness_ids,
+        &authoritatively_queried,
+        &observed_copy_gens,
+        &observed_witness_gens,
         &present,
         &missing,
         deadline,
@@ -2840,11 +2953,12 @@ fn reconcile_copies_with_budget(
 }
 
 /// With each authoritatively queried agent's full coordinator view in
-/// `present`: drop ONLY pre-query copies and witnessed records whose
-/// sender/recipient was covered by a complete authoritative query in this pass
-/// and confirmed absent from the coordinator, and bring back the `missing`
-/// ones. Never prunes a paused/offline member's, concurrently-mirrored, or
-/// unrelated guest's records.
+/// `present`: drop ONLY pre-query copies and witnessed records whose exact
+/// `(id, generation)` was observed before the query and whose sender/recipient
+/// binding was covered by a complete authoritative query in this pass and
+/// confirmed absent from the coordinator, and bring back the `missing` ones.
+/// Never prunes a paused/offline member's, pre-rename uncovered, concurrently
+/// mirrored/replaced, or unrelated guest's records.
 #[allow(clippy::too_many_arguments)]
 fn apply_reconcile(
     guest: &GuestPrincipal,
@@ -2855,60 +2969,74 @@ fn apply_reconcile(
         String,
         Option<crate::api::schema::OccupantIdentity>,
     )],
-    authoritatively_queried_names: &HashSet<String>,
-    authoritatively_queried_terminals: &HashSet<String>,
-    observed_copy_ids: &HashSet<String>,
-    observed_witness_ids: &HashSet<String>,
+    authoritatively_queried: &[(String, String, Option<crate::api::schema::OccupantIdentity>)],
+    observed_copy_gens: &HashMap<String, u64>,
+    observed_witness_gens: &HashMap<String, u64>,
     present: &HashMap<String, crate::api::schema::GramMessageInfo>,
     missing: &[&GramItem],
     deadline: Instant,
 ) {
     let visible = |item: &GramItem| crate::guest::gram::visible_with_groups(guest, item, groups);
+    // Match the coordinator's exact `agent_can_see` / `addressed_to_caller`
+    // visibility predicate so we treat an item's omission from `present` as
+    // authoritative deletion ONLY when an authoritatively queried agent would
+    // actually have received that item from the coordinator if it still existed.
     let covered_by_query = |item: &GramItem| {
-        if !guest.grant.is_folder() {
-            // Single-agent grant: its sole granted agent was authoritatively
-            // queried, covering both current and former-name history bound to
-            // this grant's sender/recipient.
-            return !authoritatively_queried_names.is_empty();
-        }
-        match item.direction {
-            crate::persist::gram::GramDirection::AgentToOwner => {
-                item.sender_agent_name
-                    .as_deref()
-                    .is_some_and(|name| authoritatively_queried_names.contains(name))
-                    || item.sender.as_ref().is_some_and(|sender| {
-                        authoritatively_queried_terminals.contains(&sender.terminal_id)
-                    })
-            }
-            crate::persist::gram::GramDirection::OwnerToAgent => {
-                item.to
-                    .as_deref()
-                    .is_some_and(|to| authoritatively_queried_names.contains(to))
-                    || item
+        authoritatively_queried
+            .iter()
+            .any(|(q_name, q_terminal_id, q_occupant)| match item.direction {
+                crate::persist::gram::GramDirection::AgentToOwner => {
+                    let same_name = item.from == *q_name
+                        || item.sender_agent_name.as_deref() == Some(q_name.as_str());
+                    let same_occupant = item.sender.as_ref().is_some_and(|expected| {
+                        q_occupant
+                            .as_ref()
+                            .is_some_and(|actual| expected.matches_live(actual, true))
+                    });
+                    same_name || same_occupant
+                }
+                crate::persist::gram::GramDirection::OwnerToAgent => {
+                    if let Some(expected) = item.recipient_occupant.as_ref() {
+                        q_occupant
+                            .as_ref()
+                            .is_some_and(|actual| expected.matches_live(actual, true))
+                    } else if let Some(tid) = item
                         .recipient_terminal_id
                         .as_deref()
-                        .is_some_and(|tid| authoritatively_queried_terminals.contains(tid))
-            }
-        }
+                        .map(str::trim)
+                        .filter(|tid| !tid.is_empty())
+                    {
+                        q_terminal_id == tid
+                    } else {
+                        // Legacy pre-binding post: coordinator matches by
+                        // current name only, so a pre-rename post addressed to
+                        // a former name is NOT covered by a current-name query.
+                        item.to.as_deref() == Some(q_name.as_str())
+                    }
+                }
+            })
     };
     let may_prune = |item: &GramItem| visible(item) && covered_by_query(item);
-    let partition = if guest.grant.is_folder() {
-        crate::guest::mirror::MirrorPartition::Folder
-    } else {
-        crate::guest::mirror::MirrorPartition::Legacy
-    };
-    let pruned = crate::guest::mirror::prune_in(&guest.dir, partition, |item| {
-        !observed_copy_ids.contains(&item.id) || !may_prune(item) || present.contains_key(&item.id)
+    let partition = crate::guest::mirror::MirrorPartition::for_grant(&guest.grant);
+    let pruned = crate::guest::mirror::prune_with_gen_in(&guest.dir, partition, |item, gen| {
+        observed_copy_gens.get(&item.id).copied() != Some(gen)
+            || !may_prune(item)
+            || present.contains_key(&item.id)
     })
     .and_then(|()| {
-        crate::guest::mirror::forget_witnessed_in(&guest.dir, partition, |item| {
-            !observed_witness_ids.contains(&item.id)
+        crate::guest::mirror::forget_witnessed_with_gen_in(&guest.dir, partition, |item, gen| {
+            observed_witness_gens.get(&item.id).copied() != Some(gen)
                 || !may_prune(item)
                 || present.contains_key(&item.id)
         })
     });
     if let Err(err) = pruned {
         tracing::warn!(err = %err, "guest gram copies prune failed");
+    }
+    // If Gram sharing was turned off while the coordinator query was in flight,
+    // do not re-populate copies into the mirror partition.
+    if !guest.shares_gram() {
+        return;
     }
     let unchanged = |item: &GramItem, message: &crate::api::schema::GramMessageInfo| {
         let same = |coordinator: &str, local: &str| {
@@ -3034,6 +3162,7 @@ fn mirror_relayed(
     sender: Option<crate::persist::gram::GramSender>,
     posted_by_guest_id: Option<&str>,
     recipient_terminal_id: Option<&str>,
+    recipient_occupant: Option<crate::persist::gram::GramSender>,
     local_received_unix_ms: Option<u64>,
     groups: Option<&AgentGroupsSnapshot>,
 ) -> Option<GramItem> {
@@ -3077,6 +3206,13 @@ fn mirror_relayed(
     let sender_agent_name = (direction == crate::persist::gram::GramDirection::AgentToOwner
         && sender.is_some())
     .then(|| local.to_string());
+    // Never advance an existing message's local cutoff timestamp on replay.
+    let existing_cutoff = crate::guest::mirror::earliest_local_cutoff_for_message(dir, &message.id);
+    let local_received_unix_ms = match (existing_cutoff, local_received_unix_ms) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, b) => b,
+    };
     let item = GramItem {
         expired_file: message
             .expired_file
@@ -3114,6 +3250,7 @@ fn mirror_relayed(
         sender_agent_name,
         posted_by_guest_id: posted_by_guest_id.map(str::to_string),
         recipient_terminal_id: recipient_terminal_id.map(str::to_string),
+        recipient_occupant,
         local_received_unix_ms,
     };
     let guests = crate::guest::store::load_store(dir).ok()?.guests;
@@ -6738,6 +6875,7 @@ pub(super) mod tests {
             sender_agent_name: None,
             posted_by_guest_id: None,
             recipient_terminal_id: None,
+            recipient_occupant: None,
             local_received_unix_ms: None,
         })
         .unwrap();
@@ -8039,7 +8177,7 @@ pub(super) mod tests {
             state.messages.push((stored, Vec::new()));
         }
 
-        fn owner_deletes(&self, id: &str) {
+        pub(in crate::api::server) fn owner_deletes(&self, id: &str) {
             let mut state = self.state.lock().unwrap();
             let before = state.messages.len();
             state.messages.retain(|(stored, _)| stored["id"] != id);

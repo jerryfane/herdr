@@ -15,6 +15,79 @@ use super::{store, GuestPrincipal};
 pub(crate) const DEFAULT_LIST_LIMIT: usize = 100;
 pub(crate) const MAX_LIST_LIMIT: usize = 500;
 const READ_FILE: &str = "gram-read.json";
+/// Durable one-time migration marker indicating pre-upgrade single-agent guest
+/// posts (which lacked `posted_by_guest_id`) have been backfilled in both
+/// `gram.json`/`gram-auth.json` and the legacy mirror/witness logs. Once
+/// written, migration never re-runs, so new records that lose their binding
+/// never fall back to display-name matching.
+const LEGACY_POSTS_MIGRATED_MARKER: &str = "legacy-gram-posts-migrated.v1";
+
+/// Attribute a pre-upgrade single-agent `OwnerToAgent` post (which lacked
+/// `posted_by_guest_id`) ONLY when it unambiguously matches exactly one active
+/// single-agent guest's display label, agent name / former-name window, and
+/// `[created_ms, revoked_ms]` lifetime window. Never attributes folder posts
+/// or ambiguous/revoked-overlapping posts.
+fn match_unique_legacy_guest(
+    single_guests: &[store::GuestRecord],
+    item: &GramItem,
+) -> Option<String> {
+    if item.direction != GramDirection::OwnerToAgent || item.posted_by_guest_id.is_some() {
+        return None;
+    }
+    let to = item.to.as_deref()?;
+    let ts = item.guest_cutoff_unix_ms();
+    let matches: Vec<&store::GuestRecord> = single_guests
+        .iter()
+        .filter(|guest| {
+            !guest.grant.is_folder()
+                && ts >= guest.created_ms
+                && guest.revoked_ms.is_none_or(|rev| ts <= rev)
+                && super::post_from(&guest.name) == item.from
+                && (guest.grant.agent_name.as_deref() == Some(to)
+                    || guest
+                        .former_names
+                        .iter()
+                        .any(|former| former.name == to && ts < former.until_ms))
+        })
+        .collect();
+    match matches.as_slice() {
+        [only] if !only.revoked => Some(only.guest_id.clone()),
+        _ => None,
+    }
+}
+
+/// One-time durable migration for pre-upgrade single-agent guest posts stored
+/// without `posted_by_guest_id` in `gram_dir` and `guest_dir`'s Legacy mirror
+/// and witness logs. No-op once `LEGACY_POSTS_MIGRATED_MARKER` exists.
+pub(crate) fn ensure_legacy_single_agent_posts_migrated(guest_dir: &Path, gram_dir: &Path) {
+    let marker = guest_dir.join(LEGACY_POSTS_MIGRATED_MARKER);
+    if marker.exists() {
+        return;
+    }
+    if !guest_dir.join("guests.json").exists() {
+        return;
+    }
+    let Ok(loaded_store) = store::load_store(guest_dir) else {
+        return;
+    };
+    let single_guests: Vec<store::GuestRecord> = loaded_store
+        .guests
+        .into_iter()
+        .filter(|guest| !guest.grant.is_folder())
+        .collect();
+    let gram_res = crate::persist::gram::migrate_legacy_guest_posts_in(gram_dir, |item| {
+        match_unique_legacy_guest(&single_guests, item)
+    });
+    let mirror_res = super::mirror::migrate_legacy_guest_posts(guest_dir, |item| {
+        match_unique_legacy_guest(&single_guests, item)
+    });
+    if gram_res.is_ok() && mirror_res.is_ok() {
+        let body = format!("{{\"migrated_at_ms\":{}}}\n", store::now_ms());
+        if let Err(err) = store::write_private(&marker, body.as_bytes()) {
+            tracing::warn!(err = %err, "failed to write legacy guest gram migration marker");
+        }
+    }
+}
 
 /// Read marks per guest id.
 type ReadMarks = BTreeMap<String, BTreeSet<String>>;
@@ -37,7 +110,6 @@ pub(crate) fn visible_with_groups(
         &guest.former_terminals,
         &guest.terminal_sessions,
         guest.created_ms,
-        &guest.name,
         item,
         groups,
     )
@@ -57,7 +129,6 @@ pub(crate) fn visible_to(
         &guest.former_terminals,
         &guest.terminal_sessions,
         guest.created_ms,
-        &guest.name,
         item,
         groups,
     )
@@ -72,7 +143,6 @@ fn visible_in(
     former_terminals: &[store::FormerTerminal],
     terminal_sessions: &[crate::api::schema::AgentSessionInfo],
     created_ms: u64,
-    name: &str,
     item: &GramItem,
     groups: Option<&AgentGroupsSnapshot>,
 ) -> bool {
@@ -119,7 +189,6 @@ fn visible_in(
                 .iter()
                 .any(|former| former.name == agent && item.guest_cutoff_unix_ms() < former.until_ms)
     };
-    let _ = name;
     match item.direction {
         // Sent by the agent: from its terminal since it holds it, or from
         // one it left while it held that one.
@@ -202,14 +271,18 @@ pub(crate) fn should_witness_relayed_for_folders(
 }
 
 /// The guest's Gram: this machine's store and, on a Gram-relay remote, the
-/// copies kept for guests, oldest first.
+/// copies kept in this guest's own mirror partition (strictly isolated between
+/// single-agent `Legacy` and folder `Folder` partitions), sorted
+/// deterministically by `(created_unix_ms, id)` oldest first.
 pub(crate) fn items(guest: &GuestPrincipal) -> Vec<GramItem> {
+    ensure_legacy_single_agent_posts_migrated(&guest.dir, &crate::persist::gram::store_dir());
     let mut items = crate::persist::gram::load();
-    match super::mirror::load(&guest.dir) {
+    let partition = super::mirror::MirrorPartition::for_grant(&guest.grant);
+    match super::mirror::load_in(&guest.dir, partition) {
         Ok(copies) => items.extend(copies),
         Err(err) => tracing::warn!(err = %err, "guest gram copies unavailable"),
     }
-    items.sort_by_key(|item| item.created_unix_ms);
+    items.sort_by(super::mirror::cmp_items);
     items
 }
 
@@ -382,6 +455,7 @@ mod tests {
             sender_agent_name: Some("shared-agent".into()),
             posted_by_guest_id: None,
             recipient_terminal_id: None,
+            recipient_occupant: None,
             local_received_unix_ms: None,
         }
     }
@@ -511,5 +585,143 @@ mod tests {
 
         // Snapshot unavailable (`None`) -> retain conservatively!
         assert!(should_witness_relayed_for_folders(&[guest], &item, None));
+    }
+
+    /// [5] P1: Pre-upgrade single-agent guest posts (which lacked
+    /// `posted_by_guest_id`) are migrated once on upgrade for both local
+    /// `gram.json` and Legacy mirror/witness files, WITHOUT reintroducing a
+    /// display-name fallback for post-upgrade records whose binding is missing.
+    #[test]
+    fn pre_upgrade_single_agent_posts_migrated_once_without_new_display_fallback() {
+        let guest_dir = store::tests::TempDir::new("legacy-guest-gram-migrate");
+        let gram_dir = store::tests::TempDir::new("legacy-gram-store-migrate");
+        std::fs::create_dir_all(&gram_dir.0).unwrap();
+        let dev = [0x61u8; 32];
+        let grant = GuestGrantInfo {
+            terminal_id: "t-1".into(),
+            agent_name: Some("shared-agent".into()),
+            agent_kind: Some("claude".into()),
+            agent_session: Some(crate::api::schema::AgentSessionInfo {
+                source: "herdr".into(),
+                agent: "claude".into(),
+                kind: crate::agent_resume::AgentSessionRefKind::Id,
+                value: "sess-1".into(),
+            }),
+            folder_id: None,
+            folder_name: None,
+            folder_deleted: None,
+            folder_members: None,
+        };
+        let now = store::now_ms();
+        let inv = store::create_invite(
+            &guest_dir.0,
+            "alice",
+            grant,
+            "Jerry",
+            "Mac",
+            0,
+            3600,
+            true,
+            now,
+        )
+        .unwrap();
+        let hello = serde_json::json!({
+            "v": 1,
+            "invite_id": inv.record.invite_id,
+            "secret": inv.secret,
+            "device": "iPhone",
+        });
+        let store::AdmitOutcome::Accepted { guest, .. } = store::admit_in(
+            &guest_dir.0,
+            &dev,
+            &hello,
+            &super::super::AccountHello::Absent,
+            now + 500,
+        )
+        .unwrap() else {
+            panic!("expected guest accepted");
+        };
+
+        // Pre-upgrade local post without `posted_by_guest_id`.
+        let mut legacy_local = base_item("pre-local-1", "alice (via HerdrUp)", now + 1_000);
+        legacy_local.direction = GramDirection::OwnerToAgent;
+        legacy_local.to = Some("shared-agent".into());
+        legacy_local.sender = None;
+        legacy_local.sender_default_session = None;
+        legacy_local.sender_agent_name = None;
+        legacy_local.posted_by_guest_id = None;
+        std::fs::write(
+            gram_dir.0.join("gram.json"),
+            serde_json::to_vec_pretty(&[legacy_local]).unwrap(),
+        )
+        .unwrap();
+
+        // Pre-upgrade mirrored + witnessed post without `posted_by_guest_id`.
+        let mut legacy_mirror = base_item("pre-mirror-1", "alice (via HerdrUp)", now + 1_100);
+        legacy_mirror.direction = GramDirection::OwnerToAgent;
+        legacy_mirror.to = Some("shared-agent".into());
+        legacy_mirror.sender = None;
+        legacy_mirror.sender_default_session = None;
+        legacy_mirror.sender_agent_name = None;
+        legacy_mirror.posted_by_guest_id = None;
+        super::super::mirror::add_in(
+            &guest_dir.0,
+            super::super::mirror::MirrorPartition::Legacy,
+            legacy_mirror.clone(),
+            None,
+        )
+        .unwrap();
+        super::super::mirror::witness_in(
+            &guest_dir.0,
+            super::super::mirror::MirrorPartition::Legacy,
+            legacy_mirror,
+        )
+        .unwrap();
+
+        // Run one-time upgrade migration.
+        ensure_legacy_single_agent_posts_migrated(&guest_dir.0, &gram_dir.0);
+        assert!(guest_dir.0.join(LEGACY_POSTS_MIGRATED_MARKER).exists());
+
+        let migrated_local = crate::persist::gram::try_load_in(&gram_dir.0).unwrap();
+        assert_eq!(
+            migrated_local[0].posted_by_guest_id.as_deref(),
+            Some(guest.guest_id.as_str())
+        );
+        assert!(
+            visible_to(&guest, &migrated_local[0], None),
+            "migrated pre-upgrade local post must remain visible to its single-agent guest"
+        );
+        let migrated_mirror = super::super::mirror::load_in(
+            &guest_dir.0,
+            super::super::mirror::MirrorPartition::Legacy,
+        )
+        .unwrap();
+        assert_eq!(
+            migrated_mirror[0].posted_by_guest_id.as_deref(),
+            Some(guest.guest_id.as_str())
+        );
+        assert!(visible_to(&guest, &migrated_mirror[0], None));
+
+        // Now add a NEW post AFTER migration with lost `posted_by_guest_id`:
+        // migration must NOT re-run and `visible_to` must NEVER fall back to display name.
+        let mut post_upgrade_lost = base_item("post-lost-1", "alice (via HerdrUp)", now + 2_000);
+        post_upgrade_lost.direction = GramDirection::OwnerToAgent;
+        post_upgrade_lost.to = Some("shared-agent".into());
+        post_upgrade_lost.sender = None;
+        post_upgrade_lost.sender_default_session = None;
+        post_upgrade_lost.sender_agent_name = None;
+        post_upgrade_lost.posted_by_guest_id = None;
+        std::fs::write(
+            gram_dir.0.join("gram.json"),
+            serde_json::to_vec_pretty(&[post_upgrade_lost]).unwrap(),
+        )
+        .unwrap();
+        ensure_legacy_single_agent_posts_migrated(&guest_dir.0, &gram_dir.0);
+        let reloaded = crate::persist::gram::try_load_in(&gram_dir.0).unwrap();
+        assert_eq!(reloaded[0].posted_by_guest_id, None);
+        assert!(
+            !visible_to(&guest, &reloaded[0], None),
+            "post-upgrade lost binding must never fall back to display name"
+        );
     }
 }

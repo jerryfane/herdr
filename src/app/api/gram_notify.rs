@@ -1736,6 +1736,7 @@ mod tests {
             sender_agent_name: None,
             posted_by_guest_id: None,
             recipient_terminal_id: None,
+            recipient_occupant: None,
             local_received_unix_ms: None,
         };
 

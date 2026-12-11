@@ -3960,6 +3960,17 @@
               "description": "The guest's name, `^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$`.",
               "type": "string"
             },
+            "recipient_occupant": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/OccupantIdentity"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Bound recipient occupant on the relaying machine (`terminal_id`, agent\nkind, session, `agent_incarnation`) verified by the relaying peer. When\npresent, the coordinator binds the stored post to this exact qualified\noccupant instead of delivering by reusable display name alone."
+            },
             "text": {
               "type": "string"
             },
@@ -4279,6 +4290,10 @@
                 "string",
                 "null"
               ]
+            },
+            "include_folders": {
+              "description": "Include dynamic folder shares and folder invites in `GuestRelabeled`\nwhen relabeling host-wide (`machine_label` with neither `guest_id` nor\n`invite_id`). The relabel mutation itself always updates both legacy\nand folder shares; omitting or passing `false` omits folder rows from\nthe response so base-version typed owner clients keep decoding without\nbreaking when folder shares exist.",
+              "type": "boolean"
             },
             "invite_id": {
               "type": [

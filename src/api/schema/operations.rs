@@ -133,6 +133,7 @@ mod tests {
         "guest.agent_groups.get",
         "guest.folder_agents",
         "guest.folder_scoped",
+        "guest.folder_scope_check",
         "fence.scoped",
         "pane.stream",
         "pane.stream.open",

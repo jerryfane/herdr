@@ -295,6 +295,13 @@ pub struct GramItem {
     /// even after the member exits or another member reuses its name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipient_terminal_id: Option<String>,
+    /// Bound recipient occupant (`terminal_id`, agent kind, harness session,
+    /// `agent_incarnation`) for a guest `owner_to_agent` post, persisted in
+    /// `gram.json` and `gram-auth.json` (never exposed on the wire). Enforced
+    /// on mailbox and attachment reads so another agent reusing the display
+    /// name (or a replacement conversation) cannot read or download the post.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_occupant: Option<GramSender>,
     /// Guest-serving host clock timestamp (unix ms) stamped before forwarding a
     /// relayed Gram. Persisted in mirror/witness stores and `gram-auth.json`
     /// (never exposed on the wire) so guest acceptance cutoffs always compare
@@ -398,6 +405,8 @@ struct GramAuthMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recipient_terminal_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    recipient_occupant: Option<GramSender>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     local_received_unix_ms: Option<u64>,
 }
 
@@ -408,12 +417,14 @@ impl GramAuthMeta {
             sender_agent_name: item.sender_agent_name.clone(),
             posted_by_guest_id: item.posted_by_guest_id.clone(),
             recipient_terminal_id: item.recipient_terminal_id.clone(),
+            recipient_occupant: item.recipient_occupant.clone(),
             local_received_unix_ms: item.local_received_unix_ms,
         };
         if meta.sender_default_session.is_none()
             && meta.sender_agent_name.is_none()
             && meta.posted_by_guest_id.is_none()
             && meta.recipient_terminal_id.is_none()
+            && meta.recipient_occupant.is_none()
             && meta.local_received_unix_ms.is_none()
         {
             None
@@ -434,6 +445,9 @@ impl GramAuthMeta {
         }
         if item.recipient_terminal_id.is_none() {
             item.recipient_terminal_id = self.recipient_terminal_id.clone();
+        }
+        if item.recipient_occupant.is_none() {
+            item.recipient_occupant = self.recipient_occupant.clone();
         }
         if item.local_received_unix_ms.is_none() {
             item.local_received_unix_ms = self.local_received_unix_ms;
@@ -621,19 +635,33 @@ fn load_meta_map_lenient(dir: &Path) -> HashMap<String, GramItemMeta> {
     }
 }
 
-fn load_auth_map_lenient(dir: &Path) -> HashMap<String, GramAuthMeta> {
+/// Result of loading `gram-auth.json`: distinguishes an absent sidecar from an
+/// unreadable or corrupt file so a transient read failure never causes an
+/// unrelated write to overwrite or unlink the last surviving copy of auth
+/// metadata.
+enum AuthSidecarLoad {
+    Missing,
+    Loaded(HashMap<String, GramAuthMeta>),
+    Unreadable(std::io::Error),
+}
+
+fn load_auth_map_checked(dir: &Path) -> AuthSidecarLoad {
     let path = auth_path_in(dir);
-    if !path.exists() {
-        return HashMap::new();
-    }
-    match std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|content| serde_json::from_str::<HashMap<String, GramAuthMeta>>(&content).ok())
-    {
-        Some(map) => map,
-        None => {
-            warn!(path = %path.display(), "failed to load gram auth sidecar; ignoring");
-            HashMap::new()
+    match std::fs::read_to_string(&path) {
+        Ok(content) => match serde_json::from_str::<HashMap<String, GramAuthMeta>>(&content) {
+            Ok(map) => AuthSidecarLoad::Loaded(map),
+            Err(err) => {
+                warn!(path = %path.display(), err = %err, "failed to parse gram auth sidecar");
+                AuthSidecarLoad::Unreadable(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    err,
+                ))
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => AuthSidecarLoad::Missing,
+        Err(err) => {
+            warn!(path = %path.display(), err = %err, "failed to read gram auth sidecar");
+            AuthSidecarLoad::Unreadable(err)
         }
     }
 }
@@ -661,28 +689,57 @@ fn build_auth_map(items: &[GramItem]) -> HashMap<String, GramAuthMeta> {
 type LoadedGramStore = (
     Vec<GramItem>,
     HashMap<String, GramItemMeta>,
-    HashMap<String, GramAuthMeta>,
+    AuthSidecarLoad,
 );
 
 fn load_from_dir_with_meta(dir: &Path) -> std::io::Result<LoadedGramStore> {
     let mut items = load_from_path_strict(&registry_path_in(dir))?;
     let meta = load_meta_map_lenient(dir);
-    let auth = load_auth_map_lenient(dir);
-    if !items.is_empty() && (!meta.is_empty() || !auth.is_empty()) {
+    let auth_load = load_auth_map_checked(dir);
+    let auth_map = match &auth_load {
+        AuthSidecarLoad::Loaded(map) => Some(map),
+        AuthSidecarLoad::Missing | AuthSidecarLoad::Unreadable(_) => None,
+    };
+    if !items.is_empty() && (!meta.is_empty() || auth_map.is_some_and(|map| !map.is_empty())) {
         for item in &mut items {
             if let Some(saved) = meta.get(&item.id) {
                 saved.hydrate_missing(item);
             }
-            if let Some(saved_auth) = auth.get(&item.id) {
+            if let Some(saved_auth) = auth_map.and_then(|map| map.get(&item.id)) {
                 saved_auth.hydrate_missing(item);
             }
         }
     }
-    Ok((items, meta, auth))
+    Ok((items, meta, auth_load))
 }
 
 fn load_from_dir_strict(dir: &Path) -> std::io::Result<Vec<GramItem>> {
     load_from_dir_with_meta(dir).map(|(items, _, _)| items)
+}
+
+/// One-time migration helper: backfill `posted_by_guest_id` on pre-upgrade
+/// `owner_to_agent` items in `dir` under `.gram.lock`.
+#[cfg(unix)]
+pub fn migrate_legacy_guest_posts_in(
+    dir: &Path,
+    resolve_guest_id: impl Fn(&GramItem) -> Option<String>,
+) -> std::io::Result<usize> {
+    if !registry_path_in(dir).exists() {
+        return Ok(0);
+    }
+    let (migrated, _) = update_in_checked(dir, |items| {
+        let mut count = 0usize;
+        for item in items.iter_mut() {
+            if item.direction == GramDirection::OwnerToAgent && item.posted_by_guest_id.is_none() {
+                if let Some(guest_id) = resolve_guest_id(item) {
+                    item.posted_by_guest_id = Some(guest_id);
+                    count += 1;
+                }
+            }
+        }
+        (count, count > 0)
+    })?;
+    Ok(migrated)
 }
 
 /// Read-modify-write the store under the lock in `dir`. The mutation returns its
@@ -714,7 +771,7 @@ fn update_in_checked_with_meta_writer<T>(
         let path = registry_path_in(dir);
         let meta_path = meta_path_in(dir);
         let auth_path = auth_path_in(dir);
-        let (mut items, existing_meta, existing_auth) = load_from_dir_with_meta(dir)?;
+        let (mut items, existing_meta, auth_load) = load_from_dir_with_meta(dir)?;
         let ids_before: HashSet<String> = items.iter().map(|item| item.id.clone()).collect();
         let held_before = attachment_hashes(&items);
         let (result, changed) = mutation(&mut items);
@@ -722,6 +779,20 @@ fn update_in_checked_with_meta_writer<T>(
             let mut files_to_remove: HashSet<String> = normalize(&mut items).into_iter().collect();
             let meta_after = build_meta_map(&items);
             let auth_after = build_auth_map(&items);
+            let (existing_auth, auth_unreadable) = match auth_load {
+                AuthSidecarLoad::Missing => (HashMap::new(), false),
+                AuthSidecarLoad::Loaded(map) => (map, false),
+                AuthSidecarLoad::Unreadable(err) => {
+                    // Never clobber an unreadable `gram-auth.json`: if this
+                    // write needs to persist auth metadata, fail closed; if
+                    // this write is unrelated (empty `auth_after`), leave
+                    // `gram-auth.json` untouched on disk.
+                    if !auth_after.is_empty() {
+                        return Err(err);
+                    }
+                    (HashMap::new(), true)
+                }
+            };
             // Determine whether any entry in `meta_after` is new or modified
             // compared to what is already durable in `gram-meta.json`.
             let needs_precommit_meta = meta_after
@@ -740,9 +811,10 @@ fn update_in_checked_with_meta_writer<T>(
                 write_meta(&meta_path, &precommit_meta)?;
                 written_meta_len = precommit_meta.len();
             }
-            let needs_precommit_auth = auth_after
-                .iter()
-                .any(|(id, auth)| existing_auth.get(id) != Some(auth));
+            let needs_precommit_auth = !auth_unreadable
+                && auth_after
+                    .iter()
+                    .any(|(id, auth)| existing_auth.get(id) != Some(auth));
             let mut written_auth_len = existing_auth.len();
             if needs_precommit_auth {
                 let mut precommit_auth = existing_auth.clone();
@@ -774,19 +846,21 @@ fn update_in_checked_with_meta_writer<T>(
                     warn!(path = %meta_path.display(), err = %err, "failed to prune stale gram metadata sidecar entries after commit");
                 }
             }
-            if auth_after.is_empty() {
-                if auth_path.exists() {
-                    if let Err(err) = std::fs::remove_file(&auth_path) {
-                        if err.kind() != std::io::ErrorKind::NotFound {
-                            warn!(path = %auth_path.display(), err = %err, "failed to remove empty gram auth sidecar after commit");
+            if !auth_unreadable {
+                if auth_after.is_empty() {
+                    if auth_path.exists() {
+                        if let Err(err) = std::fs::remove_file(&auth_path) {
+                            if err.kind() != std::io::ErrorKind::NotFound {
+                                warn!(path = %auth_path.display(), err = %err, "failed to remove empty gram auth sidecar after commit");
+                            }
                         }
                     }
-                }
-            } else if written_auth_len > auth_after.len()
-                || existing_auth.keys().any(|id| !auth_after.contains_key(id))
-            {
-                if let Err(err) = save_json_to_path(&auth_path, &auth_after) {
-                    warn!(path = %auth_path.display(), err = %err, "failed to prune stale gram auth sidecar entries after commit");
+                } else if written_auth_len > auth_after.len()
+                    || existing_auth.keys().any(|id| !auth_after.contains_key(id))
+                {
+                    if let Err(err) = save_json_to_path(&auth_path, &auth_after) {
+                        warn!(path = %auth_path.display(), err = %err, "failed to prune stale gram auth sidecar entries after commit");
+                    }
                 }
             }
 
@@ -1169,7 +1243,7 @@ pub(crate) fn reconcile_stale_pending_notifications(
     )
 }
 
-fn try_load_in(dir: &Path) -> std::io::Result<Vec<GramItem>> {
+pub(crate) fn try_load_in(dir: &Path) -> std::io::Result<Vec<GramItem>> {
     with_registry_lock_in(dir, || load_from_dir_strict(dir))
 }
 
@@ -1250,6 +1324,7 @@ mod tests {
             sender_agent_name: None,
             posted_by_guest_id: None,
             recipient_terminal_id: None,
+            recipient_occupant: None,
             local_received_unix_ms: None,
         }
     }
@@ -2034,6 +2109,76 @@ mod tests {
         assert_eq!(
             reloaded[1].recipient_terminal_id.as_deref(),
             Some("term-shared")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// [13] P2: A transient/unreadable `gram-auth.json` must NEVER be treated
+    /// as an empty map and overwritten or unlinked by a subsequent write.
+    #[test]
+    fn unreadable_gram_auth_sidecar_is_never_clobbered_or_unlinked() {
+        let dir = unique_temp_dir("gram-auth-unreadable");
+        let mut guest_post = item("g-post-1", 10);
+        guest_post.direction = GramDirection::OwnerToAgent;
+        guest_post.to = Some("alpha".into());
+        guest_post.posted_by_guest_id = Some("guest-1".into());
+        guest_post.recipient_terminal_id = Some("t-1".into());
+        update_in_checked(&dir, |items| {
+            items.push(guest_post);
+            ((), true)
+        })
+        .unwrap();
+        assert!(auth_path_in(&dir).exists());
+
+        // Simulate older named daemon stripping inline auth fields from `gram.json`.
+        let raw = std::fs::read_to_string(registry_path_in(&dir)).unwrap();
+        let mut rows: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+        for row in &mut rows {
+            let obj = row.as_object_mut().unwrap();
+            obj.remove("posted_by_guest_id");
+            obj.remove("recipient_terminal_id");
+        }
+        std::fs::write(
+            registry_path_in(&dir),
+            serde_json::to_string_pretty(&rows).unwrap(),
+        )
+        .unwrap();
+
+        // Corrupt/damage `gram-auth.json` so reading it fails (not NotFound).
+        let sentinel = b"{unreadable-transient-sidecar";
+        std::fs::write(auth_path_in(&dir), sentinel).unwrap();
+
+        // 1. An unrelated write (no new auth fields) succeeds without unlinking
+        //    or overwriting `gram-auth.json`.
+        let plain = item("g-plain-2", 20);
+        update_in_checked(&dir, |items| {
+            items.push(plain);
+            ((), true)
+        })
+        .expect("unrelated write must not fail");
+        assert_eq!(
+            std::fs::read(auth_path_in(&dir)).unwrap(),
+            sentinel,
+            "unrelated write must preserve unreadable gram-auth.json intact"
+        );
+
+        // 2. A write that DOES carry auth metadata must fail closed instead of
+        //    clobbering the unreadable sidecar.
+        let mut new_auth_item = item("g-post-3", 30);
+        new_auth_item.direction = GramDirection::OwnerToAgent;
+        new_auth_item.posted_by_guest_id = Some("guest-2".into());
+        let err = update_in_checked(&dir, |items| {
+            items.push(new_auth_item);
+            ((), true)
+        });
+        assert!(
+            err.is_err(),
+            "write requiring gram-auth.json update must fail closed when sidecar is unreadable"
+        );
+        assert_eq!(
+            std::fs::read(auth_path_in(&dir)).unwrap(),
+            sentinel,
+            "failed auth write must leave unreadable gram-auth.json untouched"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

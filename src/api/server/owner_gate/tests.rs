@@ -70,6 +70,7 @@ const TABLE: &[(&str, &str)] = &[
     ("guest.agent_probe", "-"),
     ("guest.folder_agents", "-"),
     ("guest.folder_scoped", "-"),
+    ("guest.folder_scope_check", "-"),
     ("client.window_title.set", "-"),
     ("client.window_title.clear", "-"),
     ("client_shell.surface.set", "-"),
@@ -1311,6 +1312,7 @@ fn owner_browser_gram_post_blocks_relayed_reply_and_disables_gitmoot_for_local_r
         sender_agent_name: None,
         posted_by_guest_id: None,
         recipient_terminal_id: None,
+        recipient_occupant: None,
         local_received_unix_ms: None,
     })
     .unwrap();

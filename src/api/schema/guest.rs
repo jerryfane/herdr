@@ -108,6 +108,14 @@ pub struct GuestUpdateParams {
     pub machine_label_rev: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
+    /// Include dynamic folder shares and folder invites in `GuestRelabeled`
+    /// when relabeling host-wide (`machine_label` with neither `guest_id` nor
+    /// `invite_id`). The relabel mutation itself always updates both legacy
+    /// and folder shares; omitting or passing `false` omits folder rows from
+    /// the response so base-version typed owner clients keep decoding without
+    /// breaking when folder shares exist.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_folders: bool,
 }
 
 /// `guest.list`: guests, invites and relay link state.

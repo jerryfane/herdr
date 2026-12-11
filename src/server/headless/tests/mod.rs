@@ -4862,8 +4862,7 @@ fn terminal_control_rejects_attach_during_alt_screen_read() {
 #[cfg(unix)]
 #[test]
 fn scoped_pane_read_classifies_alt_screen_conflict_and_preserves_scope_when_deferred() {
-    with_terminal_session_test_server(|server, terminal_id, terminal_id_string, _| {
-        let pane_id = "w1:p1".to_string();
+    with_terminal_session_test_server(|server, terminal_id, terminal_id_string, pane_id| {
         let (respond_to, _response_rx) = std::sync::mpsc::channel();
         server.pending_alt_screen_reads.push(
             crate::server::alt_screen_read::PendingAltScreenRead::start(

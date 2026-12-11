@@ -844,16 +844,16 @@ fn wait_for_resolved_agent(
                 } if event_pane == pane_id => {
                     if released {
                         if scope.is_some() {
-                            // Verify the guest still holds folder scope before
-                            // disclosing any terminal status transition.
-                            if let Err(response) =
-                                agent_get_scoped(&request_id, &wait.target, scope, api_tx)
-                            {
-                                if is_guest_scope_loss_error(&response) {
-                                    return Ok(Some(AgentWaitOutcome::ScopeLost(Box::new(
-                                        last_authorized,
-                                    ))));
-                                }
+                            // Require a successful folder scope recheck before
+                            // disclosing any newly observed terminal status.
+                            // On ANY probe error (scope loss, timeout, or app
+                            // loop unavailable), stop observing and keep the
+                            // last authorized receipt without disclosing
+                            // `final_status`.
+                            if agent_get_scoped(&request_id, &wait.target, scope, api_tx).is_err() {
+                                return Ok(Some(AgentWaitOutcome::ScopeLost(Box::new(
+                                    last_authorized,
+                                ))));
                             }
                         }
                         if let Some(status) = final_status
@@ -2833,6 +2833,81 @@ mod tests {
                 response["error"]["code"], "server_unavailable",
                 "genuine post-prompt channel disconnect must stay server_unavailable: {response}"
             );
+        }
+    }
+
+    /// [16] P2: On a release event with `final_status`, a folder-scoped wait
+    /// MUST require a successful scope recheck before disclosing
+    /// `final_status`; on ANY probe error (such as the app loop not
+    /// answering / channel closed), return `ScopeLost(last_authorized)`!
+    #[cfg(unix)]
+    #[test]
+    fn release_event_fails_closed_when_folder_scope_recheck_is_unavailable() {
+        let (api_tx, api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+        // Drop receiver so the scope probe immediately fails with channel-closed
+        // (`server_unavailable`), NOT `guest_forbidden`/`guest_paused`.
+        drop(api_rx);
+        let event_hub = EventHub::default();
+        let initial = test_agent(crate::api::schema::AgentStatus::Working, 1);
+        let pane_id = initial.pane_id.clone();
+        let workspace_id = initial.workspace_id.clone();
+        let scope = ActiveGuestFolderScope {
+            folder_id: "f1".into(),
+            folder_incarnation: "inc-1".into(),
+            target: crate::api::schema::GuestFolderTarget::Terminal {
+                terminal_id: initial.terminal_id.clone(),
+                require_running: true,
+            },
+        };
+        let last_seq = event_hub.current_sequence();
+        event_hub.push(crate::api::schema::EventEnvelope {
+            event: crate::api::schema::EventKind::PaneAgentDetected,
+            data: EventData::PaneAgentDetected {
+                workspace_id,
+                pane_id,
+                agent: Some("claude".into()),
+                released: true,
+                final_status: Some(crate::api::schema::AgentStatus::Done),
+            },
+        });
+        let (client, _server, path) = local_stream_pair();
+        let mut client = ApiStream::Local(client);
+        let outcome = wait_for_resolved_agent(
+            "rel-unavail".into(),
+            ResolvedAgentWait {
+                target: "reviewer".into(),
+                until: vec![crate::api::schema::AgentStatus::Done],
+                timeout_ms: Some(1_000),
+                initial: initial.clone(),
+                last_event_sequence: last_seq,
+                after_state_change_seq: None,
+                accept_transient_status: true,
+                timeout_kind: AgentWaitTimeoutKind::AfterSubmitted,
+            },
+            Some(&scope),
+            &mut client,
+            &api_tx,
+            &event_hub,
+            &Arc::new(AtomicBool::new(true)),
+        )
+        .expect("wait succeeds")
+        .expect("connection active");
+        drop(client);
+        let _ = std::fs::remove_file(path);
+        match outcome {
+            AgentWaitOutcome::ScopeLost(agent) => {
+                assert_eq!(
+                    agent.agent_status,
+                    crate::api::schema::AgentStatus::Working,
+                    "must retain last authorized status and never disclose final_status"
+                );
+            }
+            AgentWaitOutcome::Matched(agent) => {
+                panic!("must not disclose final_status when scope probe failed: {agent:?}");
+            }
+            AgentWaitOutcome::Response(resp) => {
+                panic!("expected ScopeLost, got response: {resp}");
+            }
         }
     }
 }

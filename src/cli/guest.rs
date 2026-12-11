@@ -222,6 +222,7 @@ fn relabel_params(args: &[String]) -> Result<GuestUpdateParams, String> {
                 .unwrap_or_default(),
         ),
         machine: parsed.option("machine"),
+        include_folders: true,
         ..Default::default()
     })
 }

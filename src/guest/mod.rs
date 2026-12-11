@@ -595,14 +595,6 @@ pub(crate) fn admit_with_groups(
 ) -> Admission {
     let now = store::now_ms();
     let statement = account_hello(&dir, env, &device_pub, hello, now);
-    let loaded_groups = if groups.is_none() && hello.get("invite_id").is_some() {
-        AgentGroupsStore::open(AgentGroupsStore::default_session_root())
-            .try_get_snapshot()
-            .ok()
-    } else {
-        None
-    };
-    let groups_for_admit = groups.or(loaded_groups.as_ref());
     let outcome = match store::admit_in_with_folder_check(
         &dir,
         &device_pub,
@@ -610,8 +602,20 @@ pub(crate) fn admit_with_groups(
         &statement,
         now,
         |folder_id, incarnation| {
-            groups_for_admit
-                .is_some_and(|snapshot| snapshot.folder_matching(folder_id, incarnation).is_some())
+            // Runs inside the guest-store lock right before consuming the
+            // invite, so when no synthetic snapshot was injected by tests we
+            // load the live `agent-groups` snapshot here rather than checking a
+            // stale pre-lock snapshot.
+            if let Some(snapshot) = groups {
+                snapshot.folder_matching(folder_id, incarnation).is_some()
+            } else {
+                AgentGroupsStore::open(AgentGroupsStore::default_session_root())
+                    .try_get_snapshot()
+                    .ok()
+                    .is_some_and(|snapshot| {
+                        snapshot.folder_matching(folder_id, incarnation).is_some()
+                    })
+            }
         },
     ) {
         Ok(outcome) => outcome,
@@ -684,7 +688,7 @@ pub(crate) fn admit_with_groups(
     });
     if let Some(folder_id) = record.grant.folder_id() {
         let loaded_post;
-        let snapshot = match groups_for_admit {
+        let snapshot = match groups {
             Some(snapshot) => Some(snapshot),
             None => {
                 loaded_post = AgentGroupsStore::open(AgentGroupsStore::default_session_root())
@@ -1501,44 +1505,61 @@ pub(crate) fn prune_mirror_for_session(
     if !session_serves_guests(session) {
         return;
     }
+    gram::ensure_legacy_single_agent_posts_migrated(dir, &crate::persist::gram::store_dir());
+    let store = match store::load_store(dir) {
+        Ok(store) => store,
+        Err(err) => {
+            tracing::warn!(err = %err, "guest gram copies prune failed");
+            return;
+        }
+    };
+    let single_guests: Vec<_> = store
+        .guests
+        .iter()
+        .filter(|guest| !guest.grant.is_folder())
+        .cloned()
+        .collect();
+    let legacy_pruned = mirror::prune_in(dir, mirror::MirrorPartition::Legacy, |item| {
+        gram::any_guest_sees(&single_guests, item, None)
+    })
+    .and_then(|()| {
+        mirror::forget_witnessed_in(dir, mirror::MirrorPartition::Legacy, |item| {
+            gram::any_guest_may_see(&single_guests, item, None)
+        })
+    });
+    if let Err(err) = legacy_pruned {
+        tracing::warn!(err = %err, "legacy guest gram copies prune failed");
+    }
+
+    // Folder mirror cleanup requires a readable `agent-groups` snapshot so an
+    // unreadable/corrupt index is never mistaken for "all folders deleted",
+    // without blocking legacy single-agent cleanup above.
     let groups = match groups_store.try_get_snapshot() {
         Ok(snapshot) => snapshot,
         Err(err) => {
             tracing::warn!(
                 err = %err,
-                "guest gram copies prune skipped: agent groups unavailable"
+                "folder guest gram copies prune skipped: agent groups unavailable"
             );
             return;
         }
     };
-    let pruned = store::load_store(dir).and_then(|store| {
-        let single_guests: Vec<_> = store
-            .guests
-            .iter()
-            .filter(|guest| !guest.grant.is_folder())
-            .cloned()
-            .collect();
-        let folder_guests: Vec<_> = store
-            .guests
-            .iter()
-            .filter(|guest| guest.grant.is_folder())
-            .cloned()
-            .collect();
-        mirror::prune_in(dir, mirror::MirrorPartition::Legacy, |item| {
-            gram::any_guest_sees(&single_guests, item, None)
-        })?;
-        mirror::forget_witnessed_in(dir, mirror::MirrorPartition::Legacy, |item| {
-            gram::any_guest_may_see(&single_guests, item, None)
-        })?;
-        mirror::prune_in(dir, mirror::MirrorPartition::Folder, |item| {
-            gram::any_guest_sees(&folder_guests, item, Some(&groups))
-        })?;
+    let folder_guests: Vec<_> = store
+        .guests
+        .iter()
+        .filter(|guest| guest.grant.is_folder())
+        .cloned()
+        .collect();
+    let folder_pruned = mirror::prune_in(dir, mirror::MirrorPartition::Folder, |item| {
+        gram::any_guest_sees(&folder_guests, item, Some(&groups))
+    })
+    .and_then(|()| {
         mirror::forget_witnessed_in(dir, mirror::MirrorPartition::Folder, |item| {
             gram::should_witness_relayed_for_folders(&folder_guests, item, Some(&groups))
         })
     });
-    if let Err(err) = pruned {
-        tracing::warn!(err = %err, "guest gram copies prune failed");
+    if let Err(err) = folder_pruned {
+        tracing::warn!(err = %err, "folder guest gram copies prune failed");
     }
 }
 
@@ -1625,9 +1646,17 @@ pub(crate) fn relabel_with_groups_loader(
     scope: RelabelScope<'_>,
     machine_label: &str,
     rev: Option<u64>,
+    include_folders: bool,
     load_groups: impl FnOnce() -> Option<AgentGroupsSnapshot>,
 ) -> Result<Relabeled, OwnerError> {
-    relabel_at_with_groups_loader(&store::guest_dir(), scope, machine_label, rev, load_groups)
+    relabel_at_with_groups_loader(
+        &store::guest_dir(),
+        scope,
+        machine_label,
+        rev,
+        include_folders,
+        load_groups,
+    )
 }
 
 #[cfg(test)]
@@ -1637,7 +1666,7 @@ pub(crate) fn relabel_at(
     machine_label: &str,
     rev: Option<u64>,
 ) -> Result<Relabeled, OwnerError> {
-    relabel_at_with_groups_loader(dir, scope, machine_label, rev, || None)
+    relabel_at_with_groups_loader(dir, scope, machine_label, rev, false, || None)
 }
 
 fn relabel_at_with_groups_loader(
@@ -1645,11 +1674,13 @@ fn relabel_at_with_groups_loader(
     scope: RelabelScope<'_>,
     machine_label: &str,
     rev: Option<u64>,
+    include_folders: bool,
     load_groups: impl FnOnce() -> Option<AgentGroupsSnapshot>,
 ) -> Result<Relabeled, OwnerError> {
     check_label("machine_label", machine_label)?;
     let (guests, invites) =
         store::relabel(dir, scope, machine_label, rev, store::now_ms()).map_err(io_error)?;
+    let mutated_any = !guests.is_empty() || !invites.is_empty();
     let relabeled = match scope {
         RelabelScope::Guest(_) => {
             let record = guests.first().ok_or((
@@ -1675,11 +1706,22 @@ fn relabel_at_with_groups_loader(
             ));
         }
         RelabelScope::Invite(_) | RelabelScope::All => {
-            let has_folder = guests.iter().any(|record| record.grant.is_folder())
-                || invites.iter().any(|record| record.grant.is_folder());
-            let groups = has_folder.then(load_groups).flatten();
-            let guests = guests
+            let filter_folders = matches!(scope, RelabelScope::All) && !include_folders;
+            let visible_guests: Vec<_> = guests
                 .iter()
+                .filter(|record| !filter_folders || !record.grant.is_folder())
+                .collect();
+            let visible_invites: Vec<_> = invites
+                .iter()
+                .filter(|record| !filter_folders || !record.grant.is_folder())
+                .collect();
+            let has_folder = visible_guests.iter().any(|record| record.grant.is_folder())
+                || visible_invites
+                    .iter()
+                    .any(|record| record.grant.is_folder());
+            let groups = has_folder.then(load_groups).flatten();
+            let guests = visible_guests
+                .into_iter()
                 .map(|record| {
                     let mut info = record.info();
                     if let Some(groups) = groups.as_ref() {
@@ -1692,8 +1734,8 @@ fn relabel_at_with_groups_loader(
                     info
                 })
                 .collect();
-            let invites = invites
-                .iter()
+            let invites = visible_invites
+                .into_iter()
                 .map(|record| {
                     let mut info = record.info();
                     if let Some(groups) = groups.as_ref() {
@@ -1709,7 +1751,7 @@ fn relabel_at_with_groups_loader(
             Relabeled::Shares { guests, invites }
         }
     };
-    if !guests.is_empty() || !invites.is_empty() {
+    if mutated_any {
         notify_changes();
     }
     Ok(relabeled)
@@ -2933,6 +2975,7 @@ mod tests {
             sender_agent_name: Some("llm-opt".into()),
             posted_by_guest_id: None,
             recipient_terminal_id: None,
+            recipient_occupant: None,
             local_received_unix_ms: None,
         };
         mirror::add_in(&dir.0, mirror::MirrorPartition::Folder, item.clone(), None).unwrap();
@@ -3117,6 +3160,7 @@ mod tests {
             sender_agent_name: Some("llm-opt".into()),
             posted_by_guest_id: None,
             recipient_terminal_id: None,
+            recipient_occupant: None,
             local_received_unix_ms: Some(store::now_ms()),
         };
 
@@ -3146,5 +3190,199 @@ mod tests {
             mirror::read_file(&dir.0, &item.id, 0, bytes.len() as u64).unwrap(),
             bytes
         );
+    }
+
+    /// [8] P1: Host-wide relabel (`RelabelScope::All`) always updates both
+    /// legacy and folder stores, while omitting folder rows from
+    /// `GuestRelabeled` unless `include_folders: true` so legacy typed owner
+    /// clients keep decoding cleanly.
+    #[test]
+    fn host_wide_relabel_omits_folders_unless_include_folders_is_true() {
+        let dir = store::tests::TempDir::new("relabel-include-folders");
+        let dev = [0x71u8; 32];
+        let single_inv = store::create_invite(
+            &dir.0,
+            "alice-single",
+            GuestGrantInfo {
+                terminal_id: "term_1".into(),
+                agent_name: Some("llm-opt".into()),
+                agent_kind: Some("claude".into()),
+                agent_session: Some(crate::api::schema::AgentSessionInfo {
+                    source: "herdr".into(),
+                    agent: "claude".into(),
+                    kind: crate::agent_resume::AgentSessionRefKind::Id,
+                    value: "sess-1".into(),
+                }),
+                folder_id: None,
+                folder_name: None,
+                folder_deleted: None,
+                folder_members: None,
+            },
+            "Jerry",
+            "Old Mac",
+            1,
+            3600,
+            false,
+            store::now_ms(),
+        )
+        .unwrap();
+        let folder_inv = store::create_invite_with_incarnation(
+            &dir.0,
+            "alice-folder",
+            GuestGrantInfo::folder("f1".into(), "Reviews".into()),
+            Some("inc-1".into()),
+            "Jerry",
+            "Old Mac",
+            1,
+            3600,
+            true,
+            store::now_ms(),
+        )
+        .unwrap();
+        let folder_pending_inv = store::create_invite_with_incarnation(
+            &dir.0,
+            "bob-folder-pending",
+            GuestGrantInfo::folder("f1".into(), "Reviews".into()),
+            Some("inc-1".into()),
+            "Jerry",
+            "Old Mac",
+            1,
+            3600,
+            true,
+            store::now_ms(),
+        )
+        .unwrap();
+        let redeem = |inv: &store::NewInvite| {
+            serde_json::json!({
+                "v": 1,
+                "invite_id": inv.record.invite_id,
+                "secret": inv.secret,
+                "device": "iPhone",
+            })
+        };
+        store::admit_in(
+            &dir.0,
+            &dev,
+            &redeem(&single_inv),
+            &AccountHello::Absent,
+            store::now_ms(),
+        )
+        .unwrap();
+        store::admit_in(
+            &dir.0,
+            &dev,
+            &redeem(&folder_inv),
+            &AccountHello::Absent,
+            store::now_ms(),
+        )
+        .unwrap();
+
+        // 1. Default (`include_folders = false`): omits folder rows from response,
+        //    while still updating BOTH legacy and folder stores on disk.
+        let Relabeled::Shares { guests, invites } = relabel_at_with_groups_loader(
+            &dir.0,
+            store::RelabelScope::All,
+            "New Mac",
+            Some(2),
+            false,
+            || None,
+        )
+        .unwrap() else {
+            panic!("expected Relabeled::Shares");
+        };
+        assert_eq!(guests.len(), 1);
+        assert!(!guests[0].grant.is_folder());
+        assert!(guests[0].grant.agent_session.is_some());
+        assert_eq!(guests[0].machine_label, "New Mac");
+        assert!(
+            invites.is_empty(),
+            "pending folder invite must be omitted when include_folders=false"
+        );
+        // Verify folder guest & pending folder invite WERE updated on disk!
+        let stored = store::load_store(&dir.0).unwrap();
+        let stored_folder_guest = stored.guests.iter().find(|g| g.grant.is_folder()).unwrap();
+        assert_eq!(stored_folder_guest.machine_label, "New Mac");
+        let stored_folder_inv = stored
+            .invites
+            .iter()
+            .find(|i| i.invite_id == folder_pending_inv.record.invite_id)
+            .unwrap();
+        assert_eq!(stored_folder_inv.machine_label, "New Mac");
+
+        // 2. Opt-in (`include_folders = true`): includes BOTH legacy and folder rows.
+        let Relabeled::Shares { guests, invites } = relabel_at_with_groups_loader(
+            &dir.0,
+            store::RelabelScope::All,
+            "Studio Mac",
+            Some(3),
+            true,
+            || None,
+        )
+        .unwrap() else {
+            panic!("expected Relabeled::Shares");
+        };
+        assert_eq!(guests.len(), 2);
+        assert!(guests.iter().any(|g| g.grant.is_folder()));
+        assert_eq!(invites.len(), 1);
+        assert!(invites[0].grant.is_folder());
+    }
+
+    /// [19] P3: Legacy mirror cleanup proceeds even when `agent-groups` index
+    /// is corrupt/unreadable, while Folder cleanup still fails safe.
+    #[test]
+    fn prune_mirror_prunes_legacy_even_when_folder_index_is_corrupt() {
+        let dir = store::tests::TempDir::new("prune-legacy-corrupt-groups");
+        let groups_root = AgentGroupsStore::ephemeral_root();
+        std::fs::create_dir_all(&groups_root).unwrap();
+        std::fs::write(groups_root.join("index.json"), b"{corrupt").unwrap();
+        let groups_store = AgentGroupsStore::open(groups_root.clone());
+
+        let item = crate::persist::gram::GramItem {
+            id: "relay-corrupt-1".into(),
+            direction: crate::persist::gram::GramDirection::AgentToOwner,
+            from: "llm-opt".into(),
+            to: None,
+            text: "update".into(),
+            grabbed_by: None,
+            grabbed_unix_ms: None,
+            created_unix_ms: store::now_ms(),
+            read_by_owner: false,
+            file: None,
+            expired_file: None,
+            origin_id: String::new(),
+            sender: None,
+            relayed_from: None,
+            relayed_pane_id: None,
+            relayed_sender: None,
+            recipient_identity: None,
+            reply_to: None,
+            reply_preview: None,
+            notification: None,
+            sender_default_session: Some(true),
+            sender_agent_name: Some("llm-opt".into()),
+            posted_by_guest_id: None,
+            recipient_terminal_id: None,
+            recipient_occupant: None,
+            local_received_unix_ms: Some(store::now_ms()),
+        };
+        mirror::add_in(&dir.0, mirror::MirrorPartition::Legacy, item.clone(), None).unwrap();
+        mirror::add_in(&dir.0, mirror::MirrorPartition::Folder, item, None).unwrap();
+
+        prune_mirror_for_session(&dir.0, None, &groups_store);
+
+        assert!(
+            mirror::load_in(&dir.0, mirror::MirrorPartition::Legacy)
+                .unwrap()
+                .is_empty(),
+            "Legacy partition must be pruned even when agent-groups index is corrupt"
+        );
+        assert_eq!(
+            mirror::load_in(&dir.0, mirror::MirrorPartition::Folder)
+                .unwrap()
+                .len(),
+            1,
+            "Folder partition must fail safe when agent-groups index is corrupt"
+        );
+        let _ = std::fs::remove_dir_all(&groups_root);
     }
 }

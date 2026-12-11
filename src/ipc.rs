@@ -90,6 +90,202 @@ pub(crate) fn connect_local_stream_cancellable(
     }
 }
 
+/// Connect to a local API socket bounded by an absolute wall-clock `deadline`
+/// (and optional `running` shutdown flag). On Unix, uses non-blocking
+/// `AF_UNIX` connect + `poll`/retry so a saturated accept queue (`EAGAIN` on
+/// Linux or `EINPROGRESS` on BSD/macOS) never blocks past `deadline`.
+pub(crate) fn connect_local_stream_with_deadline(
+    path: &Path,
+    running: Option<&std::sync::atomic::AtomicBool>,
+    deadline: std::time::Instant,
+) -> io::Result<LocalStream> {
+    #[cfg(unix)]
+    {
+        connect_unix_stream_with_deadline(path, running, deadline)
+    }
+
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+        loop {
+            if running.is_some_and(|flag| !flag.load(Ordering::Relaxed)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "local socket connect interrupted by shutdown",
+                ));
+            }
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|rem| !rem.is_zero())
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::TimedOut, "local socket connect timed out")
+                })?;
+            let timeout = remaining.min(Duration::from_millis(50));
+            match crate::platform::connect_local_stream_with_timeout(path, timeout) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) => {}
+                result => return result,
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn connect_unix_stream_with_deadline(
+    path: &Path,
+    running: Option<&std::sync::atomic::AtomicBool>,
+    deadline: std::time::Instant,
+) -> io::Result<LocalStream> {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::io::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let path_bytes = path.as_os_str().as_bytes();
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if path_bytes.is_empty() || path_bytes.contains(&0) || path_bytes.len() >= addr.sun_path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid unix socket path",
+        ));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, &src) in addr.sun_path.iter_mut().zip(path_bytes.iter()) {
+        *dst = src as libc::c_char;
+    }
+    let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
+        as libc::socklen_t;
+
+    let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+    if flags < 0
+        || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let fl = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if fl < 0 || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    loop {
+        if running.is_some_and(|flag| !flag.load(Ordering::Relaxed)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "local socket connect interrupted by shutdown",
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "local socket connect timed out",
+            ));
+        }
+        let rc = unsafe {
+            libc::connect(
+                fd.as_raw_fd(),
+                (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                addr_len,
+            )
+        };
+        if rc == 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        let errno = err.raw_os_error().unwrap_or(0);
+        if errno == libc::EINTR {
+            continue;
+        }
+        if errno == libc::EINPROGRESS {
+            loop {
+                if running.is_some_and(|flag| !flag.load(Ordering::Relaxed)) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "local socket connect interrupted by shutdown",
+                    ));
+                }
+                let Some(remaining) = deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|rem| !rem.is_zero())
+                else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "local socket connect timed out",
+                    ));
+                };
+                let wait_ms = remaining
+                    .min(Duration::from_millis(20))
+                    .as_millis()
+                    .clamp(1, i32::MAX as u128) as libc::c_int;
+                let mut pfd = libc::pollfd {
+                    fd: fd.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let prc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+                if prc < 0 {
+                    let perr = io::Error::last_os_error();
+                    if perr.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(perr);
+                }
+                if prc > 0 {
+                    let mut so_err: libc::c_int = 0;
+                    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                    if unsafe {
+                        libc::getsockopt(
+                            fd.as_raw_fd(),
+                            libc::SOL_SOCKET,
+                            libc::SO_ERROR,
+                            (&mut so_err as *mut libc::c_int).cast::<libc::c_void>(),
+                            &mut len,
+                        )
+                    } < 0
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if so_err != 0 {
+                        return Err(io::Error::from_raw_os_error(so_err));
+                    }
+                    break;
+                }
+            }
+            break;
+        }
+        if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK {
+            let Some(remaining) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|rem| !rem.is_zero())
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "local socket connect timed out",
+                ));
+            };
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            continue;
+        }
+        return Err(err);
+    }
+
+    // Restore blocking mode so callers match `connect_local_stream`; bounded
+    // callers immediately enable non-blocking polling via `set_polling(true)`.
+    let _ = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, fl & !libc::O_NONBLOCK) };
+    let unix_stream = UnixStream::from(fd);
+    let stream = interprocess::os::unix::uds_local_socket::Stream::from(unix_stream);
+    Ok(LocalStream::from(stream))
+}
+
 pub(crate) fn bind_local_listener(path: &Path) -> io::Result<LocalListener> {
     #[cfg(unix)]
     {

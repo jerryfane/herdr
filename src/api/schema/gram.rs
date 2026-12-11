@@ -148,6 +148,13 @@ pub struct GramPostParams {
     #[serde(skip)]
     #[schemars(skip)]
     pub target_terminal_id: Option<String>,
+    /// Internal only: set by `gram.relay` (`GramRelayCall::Post`) or local
+    /// `guest_gate` to pin a guest post's recipient occupant (`terminal_id`,
+    /// agent kind, session, `agent_incarnation`) on `GramItem` + `gram-auth.json`.
+    /// Never read from the wire.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub target_occupant: Option<super::OccupantIdentity>,
     /// Internal only: set by the owner-browser gate (`owner_gate`) to confine
     /// `gram.post` to this machine (no relayed/remote replies, no federated
     /// prompts, and no `gitmoot` dispatch). Never read from the wire.
@@ -391,6 +398,12 @@ pub struct GramRelayPostParams {
     pub guest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<GramFileUpload>,
+    /// Bound recipient occupant on the relaying machine (`terminal_id`, agent
+    /// kind, session, `agent_incarnation`) verified by the relaying peer. When
+    /// present, the coordinator binds the stored post to this exact qualified
+    /// occupant instead of delivering by reusable display name alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_occupant: Option<super::OccupantIdentity>,
 }
 /// File attached to a gram message, as returned to clients. Metadata only — fetch
 /// the bytes with `gram.get_file`.

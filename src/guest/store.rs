@@ -415,10 +415,44 @@ struct FolderGuestStore {
     invites: Vec<InviteRecord>,
 }
 
+/// Narrow monotonic/safe legacy operations recorded in [`PendingStoreTx`] so
+/// recovery never overwrites `guests.json` wholesale when a rolled-back binary
+/// modified `guests.json` (e.g. saving a revocation) before re-upgrade.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum LegacyTxOp {
+    RevokeGuest {
+        guest_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revoked_ms: Option<u64>,
+    },
+    RelabelGuest {
+        guest_id: String,
+        machine_label: String,
+        machine_label_rev: u64,
+    },
+    RelabelInvite {
+        invite_id: String,
+        machine_label: String,
+        machine_label_rev: u64,
+    },
+}
+
 /// Write-ahead commit journal for mixed-scope store mutations touching both
 /// `guests.json` and `folder_guests.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PendingStoreTx {
+    /// SHA-256 of the exact on-disk `guests.json` bytes before the transaction
+    /// (`None` when `guests.json` did not exist).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pre_legacy_sha256: Option<String>,
+    /// SHA-256 of the exact `guests.json` bytes written by this transaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    post_legacy_sha256: Option<String>,
+    /// Narrow per-record delta for `guests.json` replayed safely on rollback
+    /// conflict without resurrecting any revoked or removed legacy record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    legacy_ops: Vec<LegacyTxOp>,
     legacy: GuestStore,
     folder: FolderGuestStore,
 }
@@ -719,8 +753,141 @@ fn partition_store(store: &GuestStore) -> (GuestStore, FolderGuestStore) {
     )
 }
 
+fn diff_legacy_ops(before: &GuestStore, after: &GuestStore) -> Vec<LegacyTxOp> {
+    let mut ops = Vec::new();
+    for after_guest in &after.guests {
+        let Some(before_guest) = before
+            .guests
+            .iter()
+            .find(|guest| guest.guest_id == after_guest.guest_id)
+        else {
+            continue;
+        };
+        if !before_guest.revoked && after_guest.revoked {
+            ops.push(LegacyTxOp::RevokeGuest {
+                guest_id: after_guest.guest_id.clone(),
+                revoked_ms: after_guest.revoked_ms,
+            });
+        }
+        if !after_guest.revoked
+            && (before_guest.machine_label != after_guest.machine_label
+                || before_guest.machine_label_rev != after_guest.machine_label_rev)
+        {
+            ops.push(LegacyTxOp::RelabelGuest {
+                guest_id: after_guest.guest_id.clone(),
+                machine_label: after_guest.machine_label.clone(),
+                machine_label_rev: after_guest.machine_label_rev,
+            });
+        }
+    }
+    for after_invite in &after.invites {
+        let Some(before_invite) = before
+            .invites
+            .iter()
+            .find(|invite| invite.invite_id == after_invite.invite_id)
+        else {
+            continue;
+        };
+        if after_invite.used_by.is_none()
+            && (before_invite.machine_label != after_invite.machine_label
+                || before_invite.machine_label_rev != after_invite.machine_label_rev)
+        {
+            ops.push(LegacyTxOp::RelabelInvite {
+                invite_id: after_invite.invite_id.clone(),
+                machine_label: after_invite.machine_label.clone(),
+                machine_label_rev: after_invite.machine_label_rev,
+            });
+        }
+    }
+    ops
+}
+
+fn apply_legacy_ops(current: &mut GuestStore, ops: &[LegacyTxOp]) -> bool {
+    let mut changed = false;
+    for op in ops {
+        match op {
+            LegacyTxOp::RevokeGuest {
+                guest_id,
+                revoked_ms,
+            } => {
+                if let Some(guest) = current
+                    .guests
+                    .iter_mut()
+                    .find(|guest| guest.guest_id == *guest_id && !guest.revoked)
+                {
+                    guest.revoked = true;
+                    guest.revoked_ms = *revoked_ms;
+                    changed = true;
+                }
+            }
+            LegacyTxOp::RelabelGuest {
+                guest_id,
+                machine_label,
+                machine_label_rev,
+            } => {
+                if let Some(guest) = current
+                    .guests
+                    .iter_mut()
+                    .find(|guest| guest.guest_id == *guest_id && !guest.revoked)
+                {
+                    let should_apply = if *machine_label_rev > 0 {
+                        *machine_label_rev > guest.machine_label_rev
+                    } else {
+                        guest.machine_label != *machine_label
+                    };
+                    if should_apply {
+                        guest.machine_label = machine_label.clone();
+                        if *machine_label_rev > guest.machine_label_rev {
+                            guest.machine_label_rev = *machine_label_rev;
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            LegacyTxOp::RelabelInvite {
+                invite_id,
+                machine_label,
+                machine_label_rev,
+            } => {
+                if let Some(invite) = current
+                    .invites
+                    .iter_mut()
+                    .find(|invite| invite.invite_id == *invite_id && invite.used_by.is_none())
+                {
+                    let should_apply = if *machine_label_rev > 0 {
+                        *machine_label_rev > invite.machine_label_rev
+                    } else {
+                        invite.machine_label != *machine_label
+                    };
+                    if should_apply {
+                        invite.machine_label = machine_label.clone();
+                        if *machine_label_rev > invite.machine_label_rev {
+                            invite.machine_label_rev = *machine_label_rev;
+                        }
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
 /// Complete any interrupted mixed-scope transaction recorded in `store-tx.json`
 /// under the store lock before reading or modifying either store file.
+///
+/// Compares the current on-disk `guests.json` SHA-256 against the journal's
+/// `pre_legacy_sha256` and `post_legacy_sha256`:
+/// - Matching `post_legacy_sha256`: `guests.json` already reflects the commit;
+///   only finish `folder_guests.json`.
+/// - Matching `pre_legacy_sha256`: `guests.json` was untouched since the tx
+///   began; safe to roll both files forward.
+/// - Matching neither (e.g. a rolled-back binary modified `guests.json`, such
+///   as revoking a different single-agent or owner-browser grant): NEVER
+///   overwrite `guests.json` with `tx.legacy`. Instead apply only the narrow
+///   interrupted [`LegacyTxOp`] delta (which can revoke or relabel active
+///   records, never resurrect a revoked or removed record) onto current
+///   `guests.json`, finish `folder_guests.json`, and drop `store-tx.json`.
 fn recover_pending_tx_unlocked(dir: &Path) -> io::Result<()> {
     let tx_path = dir.join(STORE_TX_FILE);
     let Some(bytes) = read_private(&tx_path)? else {
@@ -730,12 +897,28 @@ fn recover_pending_tx_unlocked(dir: &Path) -> io::Result<()> {
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     let guests_path = dir.join(GUESTS_FILE);
     let folder_path = dir.join(FOLDER_GUESTS_FILE);
-    if !tx.legacy.guests.is_empty()
-        || !tx.legacy.invites.is_empty()
-        || !tx.legacy.owners.is_empty()
-        || guests_path.exists()
-    {
-        write_store_file(&guests_path, &serde_json::to_vec_pretty(&tx.legacy)?)?;
+    let current_legacy_bytes = read_private(&guests_path)?;
+    let current_legacy_sha256 = current_legacy_bytes.as_deref().map(sha256_hex);
+
+    if tx.post_legacy_sha256.is_some() && current_legacy_sha256 == tx.post_legacy_sha256 {
+        // `guests.json` already holds the committed transaction state.
+    } else if tx.post_legacy_sha256.is_some() && current_legacy_sha256 == tx.pre_legacy_sha256 {
+        if !tx.legacy.guests.is_empty()
+            || !tx.legacy.invites.is_empty()
+            || !tx.legacy.owners.is_empty()
+            || guests_path.exists()
+        {
+            write_store_file(&guests_path, &serde_json::to_vec_pretty(&tx.legacy)?)?;
+        }
+    } else if !tx.legacy_ops.is_empty() {
+        let mut current_legacy: GuestStore = match current_legacy_bytes {
+            Some(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?,
+            None => GuestStore::default(),
+        };
+        if apply_legacy_ops(&mut current_legacy, &tx.legacy_ops) {
+            write_store_file(&guests_path, &serde_json::to_vec_pretty(&current_legacy)?)?;
+        }
     }
     if !tx.folder.guests.is_empty() || !tx.folder.invites.is_empty() || folder_path.exists() {
         write_store_file(&folder_path, &serde_json::to_vec_pretty(&tx.folder)?)?;
@@ -799,14 +982,15 @@ fn write_store_diff_unlocked(
         (true, true) => {
             let legacy_bytes = serde_json::to_vec_pretty(legacy_after)?;
             let folder_bytes = serde_json::to_vec_pretty(folder_after)?;
-            let guests_existed_before = guests_path.exists();
-            let legacy_before_bytes = if guests_existed_before {
-                Some(serde_json::to_vec_pretty(legacy_before)?)
-            } else {
-                None
-            };
+            let legacy_before_bytes = read_private(&guests_path)?;
+            let pre_legacy_sha256 = legacy_before_bytes.as_deref().map(sha256_hex);
+            let post_legacy_sha256 = Some(sha256_hex(&legacy_bytes));
+            let legacy_ops = diff_legacy_ops(legacy_before, legacy_after);
             let tx_path = dir.join(STORE_TX_FILE);
             let tx_bytes = serde_json::to_vec_pretty(&PendingStoreTx {
+                pre_legacy_sha256,
+                post_legacy_sha256,
+                legacy_ops,
                 legacy: legacy_after.clone(),
                 folder: folder_after.clone(),
             })?;
@@ -946,16 +1130,33 @@ pub(crate) fn update_store<T>(
         let (legacy_before, folder_before) = partition_store(&store);
         let (value, changed) = mutate(&mut store);
         if changed {
+            let (mut legacy_after, mut folder_after) = partition_store(&store);
+            // Determine which partition(s) the requested operation actually
+            // mutated BEFORE applying retention cleanup so a single-scope
+            // folder mutation never writes `guests.json` solely for unrelated
+            // legacy retention cleanup (and vice versa).
+            let legacy_mutated = legacy_after != legacy_before;
+            let folder_mutated = folder_after != folder_before;
             let now = now_ms();
-            store.invites.retain(|invite| {
-                invite.used_by.is_some()
-                    || invite
-                        .expires_ms
-                        .saturating_add(EXPIRED_INVITE_RETENTION_MS)
-                        > now
-            });
-            super::owner::prune(&mut store.owners, now);
-            let (legacy_after, folder_after) = partition_store(&store);
+            if legacy_mutated {
+                legacy_after.invites.retain(|invite| {
+                    invite.used_by.is_some()
+                        || invite
+                            .expires_ms
+                            .saturating_add(EXPIRED_INVITE_RETENTION_MS)
+                            > now
+                });
+                super::owner::prune(&mut legacy_after.owners, now);
+            }
+            if folder_mutated {
+                folder_after.invites.retain(|invite| {
+                    invite.used_by.is_some()
+                        || invite
+                            .expires_ms
+                            .saturating_add(EXPIRED_INVITE_RETENTION_MS)
+                            > now
+                });
+            }
             write_store_diff_unlocked(
                 dir,
                 &legacy_before,
@@ -2908,9 +3109,15 @@ pub(crate) mod tests {
             }
         }
         let (target_legacy, target_folder) = partition_store(&target_store);
+        let pre_legacy_bytes = read_private(&dir.0.join(GUESTS_FILE)).unwrap();
+        let target_legacy_bytes = serde_json::to_vec_pretty(&target_legacy).unwrap();
+        let legacy_ops = diff_legacy_ops(&partition_store(&after_rollback).0, &target_legacy);
         write_private(
             &dir.0.join(STORE_TX_FILE),
             &serde_json::to_vec_pretty(&PendingStoreTx {
+                pre_legacy_sha256: pre_legacy_bytes.as_deref().map(sha256_hex),
+                post_legacy_sha256: Some(sha256_hex(&target_legacy_bytes)),
+                legacy_ops,
                 legacy: target_legacy.clone(),
                 folder: target_folder,
             })
@@ -2918,17 +3125,243 @@ pub(crate) mod tests {
         )
         .unwrap();
         // Write only the legacy half on disk to simulate mid-commit crash.
-        write_private(
-            &dir.0.join(GUESTS_FILE),
-            &serde_json::to_vec_pretty(&target_legacy).unwrap(),
-        )
-        .unwrap();
+        write_private(&dir.0.join(GUESTS_FILE), &target_legacy_bytes).unwrap();
         let recovered = load_store_cached(&dir.0).unwrap();
         assert!(!dir.0.join(STORE_TX_FILE).exists());
         assert!(
             recovered.guests.iter().all(|guest| guest.revoked),
             "crash recovery must roll forward both legacy and folder stores: {:?}",
             recovered.guests
+        );
+    }
+
+    /// [1] P1: Journal recovery must NEVER undo a revocation saved in
+    /// `guests.json` by a rolled-back older binary while `store-tx.json` was
+    /// pending.
+    #[test]
+    fn journal_recovery_never_undoes_revocation_saved_after_rollback() {
+        let dir = TempDir::new("journal-rollback-revocation");
+        let dev_a = [0x31u8; 32];
+        let dev_b = [0x32u8; 32];
+
+        let inv_single_a = create_invite(
+            &dir.0,
+            "alice-a",
+            grant(),
+            "Jerry",
+            "Old Mac",
+            1,
+            3600,
+            false,
+            at(1_000),
+        )
+        .unwrap();
+        let inv_single_b = create_invite(
+            &dir.0,
+            "bob-b",
+            grant(),
+            "Jerry",
+            "Old Mac",
+            1,
+            3600,
+            false,
+            at(1_100),
+        )
+        .unwrap();
+        let inv_folder_a = create_invite_with_incarnation(
+            &dir.0,
+            "alice-folder",
+            GuestGrantInfo::folder("f1".into(), "Reviews".into()),
+            Some("inc-1".into()),
+            "Jerry",
+            "Old Mac",
+            1,
+            3600,
+            true,
+            at(1_200),
+        )
+        .unwrap();
+
+        let redeem = |inv: &NewInvite| {
+            serde_json::json!({
+                "v": 1,
+                "invite_id": inv.record.invite_id,
+                "secret": inv.secret,
+                "device": "iPhone",
+            })
+        };
+        let AdmitOutcome::Accepted {
+            guest: single_a, ..
+        } = admit_in(
+            &dir.0,
+            &dev_a,
+            &redeem(&inv_single_a),
+            &AccountHello::Absent,
+            at(2_000),
+        )
+        .unwrap()
+        else {
+            panic!("expected single_a accepted");
+        };
+        let AdmitOutcome::Accepted {
+            guest: single_b, ..
+        } = admit_in(
+            &dir.0,
+            &dev_b,
+            &redeem(&inv_single_b),
+            &AccountHello::Absent,
+            at(2_100),
+        )
+        .unwrap()
+        else {
+            panic!("expected single_b accepted");
+        };
+        let AdmitOutcome::Accepted {
+            guest: folder_a, ..
+        } = admit_in(
+            &dir.0,
+            &dev_a,
+            &redeem(&inv_folder_a),
+            &AccountHello::Absent,
+            at(2_200),
+        )
+        .unwrap()
+        else {
+            panic!("expected folder_a accepted");
+        };
+
+        // Snapshot a mixed-scope relabel tx before rollback (`single_b` is active in `tx.legacy`).
+        let before = load_store(&dir.0).unwrap();
+        let (legacy_before, _) = partition_store(&before);
+        let pre_legacy_bytes = read_private(&dir.0.join(GUESTS_FILE)).unwrap().unwrap();
+        let mut after_relabel = before.clone();
+        for g in &mut after_relabel.guests {
+            g.machine_label = "Renamed Mac".into();
+            g.machine_label_rev = 5;
+        }
+        let (legacy_after, folder_after) = partition_store(&after_relabel);
+        let post_legacy_bytes = serde_json::to_vec_pretty(&legacy_after).unwrap();
+        let legacy_ops = diff_legacy_ops(&legacy_before, &legacy_after);
+
+        // Simulate rollback: older binary (unaware of `store-tx.json`) revokes `single_b`
+        // directly in `guests.json`.
+        let mut rolled_back_legacy = legacy_before.clone();
+        for g in &mut rolled_back_legacy.guests {
+            if g.guest_id == single_b.guest_id {
+                g.revoked = true;
+                g.revoked_ms = Some(at(3_000));
+            }
+        }
+        write_private(
+            &dir.0.join(GUESTS_FILE),
+            &serde_json::to_vec_pretty(&rolled_back_legacy).unwrap(),
+        )
+        .unwrap();
+
+        // Leave the pre-rollback `store-tx.json` pending, then upgrade & load.
+        write_private(
+            &dir.0.join(STORE_TX_FILE),
+            &serde_json::to_vec_pretty(&PendingStoreTx {
+                pre_legacy_sha256: Some(sha256_hex(&pre_legacy_bytes)),
+                post_legacy_sha256: Some(sha256_hex(&post_legacy_bytes)),
+                legacy_ops,
+                legacy: legacy_after,
+                folder: folder_after,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let recovered = load_store(&dir.0).unwrap();
+        assert!(!dir.0.join(STORE_TX_FILE).exists());
+
+        let rec_b = recovered
+            .guests
+            .iter()
+            .find(|g| g.guest_id == single_b.guest_id)
+            .unwrap();
+        assert!(
+            rec_b.revoked,
+            "recovery must NEVER resurrect single_b revoked during rollback"
+        );
+        let rec_a = recovered
+            .guests
+            .iter()
+            .find(|g| g.guest_id == single_a.guest_id)
+            .unwrap();
+        assert_eq!(rec_a.machine_label, "Renamed Mac");
+        let rec_f = recovered
+            .guests
+            .iter()
+            .find(|g| g.guest_id == folder_a.guest_id)
+            .unwrap();
+        assert_eq!(rec_f.machine_label, "Renamed Mac");
+    }
+
+    /// [12] P2: A single-scope folder invite redemption must NOT rewrite
+    /// `guests.json` solely for unrelated expired legacy invite retention.
+    #[test]
+    fn folder_invite_redemption_ignores_unrelated_legacy_retention_cleanup() {
+        let dir = TempDir::new("folder-redemption-legacy-retention");
+        let dev = [0x44u8; 32];
+        // Create an old legacy invite that is well past `EXPIRED_INVITE_RETENTION_MS`.
+        let _old_legacy = create_invite(
+            &dir.0,
+            "expired-legacy",
+            grant(),
+            "Jerry",
+            "Mac",
+            0,
+            60,
+            false,
+            1_000,
+        )
+        .unwrap();
+        let now = now_ms();
+        let folder_inv = create_invite_with_incarnation(
+            &dir.0,
+            "alice-folder",
+            GuestGrantInfo::folder("f1".into(), "Reviews".into()),
+            Some("inc-1".into()),
+            "Jerry",
+            "Mac",
+            0,
+            3600,
+            true,
+            now,
+        )
+        .unwrap();
+
+        // Fail any write to `guests.json`; folder redemption must NOT touch it.
+        *FAIL_STORE_WRITE_PATH
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(dir.0.join(GUESTS_FILE));
+        let redeem = |inv: &NewInvite| {
+            serde_json::json!({
+                "v": 1,
+                "invite_id": inv.record.invite_id,
+                "secret": inv.secret,
+                "device": "iPhone",
+            })
+        };
+        let outcome = admit_in(
+            &dir.0,
+            &dev,
+            &redeem(&folder_inv),
+            &AccountHello::Absent,
+            now + 10,
+        )
+        .expect("folder redemption must succeed without touching guests.json");
+        assert!(matches!(outcome, AdmitOutcome::Accepted { .. }));
+        // Confirm the injected failure on `guests.json` was never even hit.
+        let remaining = FAIL_STORE_WRITE_PATH
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        assert_eq!(
+            remaining,
+            Some(dir.0.join(GUESTS_FILE)),
+            "guests.json must not have been written during folder invite redemption"
         );
     }
 }

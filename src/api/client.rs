@@ -155,6 +155,7 @@ impl ApiClient {
         total_timeout: Duration,
         running: Option<&Arc<AtomicBool>>,
     ) -> Result<serde_json::Value, ApiClientError> {
+        let deadline = Instant::now() + total_timeout;
         if let Some(reply) = self.peer_channel.as_ref().and_then(|channel| {
             channel.request(request, max_bytes, total_timeout, running.map(Arc::as_ref))
         }) {
@@ -164,8 +165,8 @@ impl ApiClient {
                 })?;
             return serde_json::from_str(&line).map_err(ApiClientError::Json);
         }
-        let mut stream = self.connect_and_write(request)?;
-        let deadline = Instant::now() + total_timeout;
+        let mut stream = self.connect_with_deadline(deadline, running)?;
+        write_request_line_with_deadline(&mut stream, request, deadline, running)?;
         let line = read_bounded_response_line(&mut stream, max_bytes, deadline, running)?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -245,6 +246,44 @@ impl ApiClient {
                 capabilities,
             }),
             result => Err(ApiClientError::UnexpectedResult(format!("{result:?}"))),
+        }
+    }
+
+    /// Connect for the socket-backed and TCP transports, bounded by an
+    /// absolute wall-clock `deadline` and optional `running` flag.
+    fn connect_with_deadline(
+        &self,
+        deadline: Instant,
+        running: Option<&Arc<AtomicBool>>,
+    ) -> io::Result<ApiStream> {
+        let running_ref = running.map(Arc::as_ref);
+        match &self.target {
+            ConnectionTarget::LocalSession(_) | ConnectionTarget::SocketPath(_) => Ok(
+                ApiStream::Local(crate::ipc::connect_local_stream_with_deadline(
+                    &self.socket_path(),
+                    running_ref,
+                    deadline,
+                )?),
+            ),
+            ConnectionTarget::Tcp { addr, token } => {
+                let remaining = deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|rem| !rem.is_zero())
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::TimedOut, "timed out before connecting")
+                    })?;
+                let mut stream = ApiStream::Tcp(TcpStream::connect_timeout(addr, remaining)?);
+                if let Some(token) = token {
+                    let line = crate::api::federation::FederationHello::new(token)
+                        .with_machine_id(crate::persist::machine::get_or_create())
+                        .to_line()
+                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+                    let mut payload = line.into_bytes();
+                    payload.push(b'\n');
+                    write_all_with_deadline(&mut stream, &payload, deadline, running)?;
+                }
+                Ok(stream)
+            }
         }
     }
 
@@ -531,6 +570,65 @@ fn write_request_line(stream: &mut ApiStream, request: &Request) -> io::Result<(
     stream.write_all(encoded.as_bytes())?;
     stream.write_all(b"\n")?;
     stream.flush()
+}
+
+fn write_request_line_with_deadline(
+    stream: &mut ApiStream,
+    request: &Request,
+    deadline: Instant,
+    running: Option<&Arc<AtomicBool>>,
+) -> io::Result<()> {
+    let mut payload = serde_json::to_vec(request)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+    payload.push(b'\n');
+    write_all_with_deadline(stream, &payload, deadline, running)
+}
+
+fn write_all_with_deadline(
+    stream: &mut ApiStream,
+    bytes: &[u8],
+    deadline: Instant,
+    running: Option<&Arc<AtomicBool>>,
+) -> io::Result<()> {
+    stream.set_polling(true)?;
+    let mut written = 0usize;
+    while written < bytes.len() {
+        if running.is_some_and(|flag| !flag.load(Ordering::Relaxed)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "request write interrupted by shutdown",
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out writing request",
+            ));
+        }
+        match stream.write(&bytes[written..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write request bytes",
+                ));
+            }
+            Ok(count) => written += count,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out writing request",
+                    ));
+                }
+                let wait = BOUNDED_READ_POLL_INTERVAL.min(deadline.saturating_duration_since(now));
+                std::thread::sleep(wait);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 struct DeadlineReader<'a> {
@@ -1200,6 +1298,102 @@ mod tests {
         assert!(
             total_wake_latency < Duration::from_millis(100),
             "FederatedStream::next_frame post-write wake latency took {total_wake_latency:?} for 10 frames (expected poll(2) wakeup)"
+        );
+    }
+
+    /// [21] P2: `request_value_bounded` must carry the absolute deadline through
+    /// connect and write (not only read) so a saturated Unix socket accept queue
+    /// times out within `total_timeout`.
+    #[cfg(unix)]
+    #[test]
+    fn request_value_bounded_times_out_on_saturated_unix_accept_queue() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::io::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        use std::os::unix::net::UnixStream;
+
+        let path = std::env::temp_dir().join(format!(
+            "herdr-sat-accept-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        // Bind a raw AF_UNIX listener with listen backlog = 1 and NEVER call accept().
+        let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        assert!(raw_fd >= 0);
+        let listener_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let path_bytes = path.as_os_str().as_bytes();
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        for (dst, &src) in addr.sun_path.iter_mut().zip(path_bytes.iter()) {
+            *dst = src as libc::c_char;
+        }
+        let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
+            as libc::socklen_t;
+        assert_eq!(
+            unsafe {
+                libc::bind(
+                    listener_fd.as_raw_fd(),
+                    (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                    addr_len,
+                )
+            },
+            0
+        );
+        assert_eq!(unsafe { libc::listen(listener_fd.as_raw_fd(), 1) }, 0);
+
+        // Fill the accept backlog until a non-blocking connect hits EAGAIN/EINPROGRESS.
+        let mut fillers = Vec::new();
+        for _ in 0..64 {
+            let cfd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+            assert!(cfd >= 0);
+            let fd = unsafe { OwnedFd::from_raw_fd(cfd) };
+            let fl = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+            unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK) };
+            let rc = unsafe {
+                libc::connect(
+                    fd.as_raw_fd(),
+                    (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                    addr_len,
+                )
+            };
+            if rc == 0 {
+                fillers.push(UnixStream::from(fd));
+            } else {
+                break;
+            }
+        }
+        assert!(
+            !fillers.is_empty(),
+            "expected at least one queued connection"
+        );
+
+        let client = ApiClient::for_target(ConnectionTarget::SocketPath(path.clone()));
+        let req = Request {
+            id: "sat-1".into(),
+            method: Method::Ping(PingParams::default()),
+        };
+        let started = Instant::now();
+        let err = client
+            .request_value_bounded(&req, 4096, Duration::from_millis(120), None)
+            .expect_err("saturated accept queue must time out");
+        let elapsed = started.elapsed();
+        drop(fillers);
+        drop(listener_fd);
+        let _ = std::fs::remove_file(&path);
+
+        match err {
+            ApiClientError::Io(io_err) => {
+                assert_eq!(io_err.kind(), io::ErrorKind::TimedOut, "{io_err}");
+            }
+            other => panic!("expected TimedOut Io error, got {other:?}"),
+        }
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "bounded connect took {elapsed:?}, exceeding 120ms budget"
         );
     }
 }

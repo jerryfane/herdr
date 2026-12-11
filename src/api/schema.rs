@@ -141,6 +141,10 @@ operations::define_operations! {
     #[serde(skip)]
     #[schemars(skip)]
     GuestFolderScoped(GuestFolderScopedParams) => "guest.folder_scoped", false, false, cfg(unix);
+    /// Internal only: zero-payload scope acknowledgement executed inside `GuestFolderScoped`.
+    #[serde(skip)]
+    #[schemars(skip)]
+    GuestFolderScopeCheck(EmptyParams) => "guest.folder_scope_check", false, false, cfg(unix);
     /// Owner only: prompt history log (`prompt_log.list`, `prompt_log.mark_read`).
     PromptLogList(PromptLogListParams) => "prompt_log.list", false, false;
     PromptLogMarkRead(PromptLogMarkReadParams) => "prompt_log.mark_read", false, false;
