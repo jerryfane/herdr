@@ -926,20 +926,30 @@ impl App {
         // invoke the owner notification pipeline (especially `gitmoot --role owner`).
         let is_owner_post = params.from.is_none();
 
-        let recipient_terminal_id = params.target_terminal_id.clone();
+        let target_terminal_id = params.target_terminal_id.clone();
+        let recipient_terminal_id = params
+            .bind_recipient_occupant
+            .then(|| params.target_terminal_id.clone())
+            .flatten();
         let mut recipient_occupant = params
             .bind_recipient_occupant
             .then(|| params.target_occupant.clone())
             .flatten();
         // When a local guest post pins `target_terminal_id` (`check_live`),
-        // derive the recipient's live `to` label AND live occupant directly
-        // from that terminal inside the app loop so a rename after the earlier
-        // probe cannot commit the post/attachment to an unshared agent that
-        // reused the old name. For relayed guest posts (`!check_live`), keep
-        // the qualified `<alias>/<name>` and `<alias>/<terminal_id>` / occupant
-        // validated by `GramRelayCall::Post`.
+        // validate the live terminal (and any pinned `target_occupant`) inside
+        // the app loop so a rename or occupant replacement after the earlier
+        // probe cannot commit the post/attachment to the wrong agent. Only
+        // persist durable recipient bindings (`recipient_terminal_id` /
+        // `recipient_occupant`) when `bind_recipient_occupant == true` (folder
+        // shares); local single-agent shares (`bind_recipient_occupant == false`)
+        // store ordinary name-addressed mail just like `master` so resuming the
+        // granted session in a new terminal (or rolling back the daemon) keeps
+        // full mailbox and attachment visibility. For relayed guest posts
+        // (`!check_live`), keep the qualified `<alias>/<name>` and
+        // `<alias>/<terminal_id>` / occupant validated by `GramRelayCall::Post`
+        // or `GramRelayCall::BoundPost`.
         let explicit_to = if check_live {
-            if let Some(tid) = recipient_terminal_id.as_deref() {
+            if let Some(tid) = target_terminal_id.as_deref() {
                 let Some(terminal) = self.state.terminals.get(tid) else {
                     return encode_error(id, "guest_paused", "the shared agent is not running");
                 };
@@ -8483,7 +8493,7 @@ mod tests {
                     posted_by_guest_id: Some("guest-1".into()),
                     target_terminal_id: Some(t1.to_string()),
                     target_occupant: None,
-                    bind_recipient_occupant: false,
+                    bind_recipient_occupant: true,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -9038,6 +9048,160 @@ mod tests {
             assert_eq!(
                 rejected["error"]["code"], "guest_paused",
                 "commit-time occupant guard must still reject mismatched occupant: {rejected}"
+            );
+        });
+    }
+
+    /// [5] P1 (Round 6): Local single-agent guest posts (`bind_recipient_occupant: false`)
+    /// must NOT persist `recipient_terminal_id` or mask `to` on disk, so when
+    /// the original terminal disappears and the owner resumes the same harness
+    /// session & agent name in a new terminal (or rolls back the daemon), the
+    /// agent keeps full mailbox and attachment visibility.
+    #[cfg(unix)]
+    #[test]
+    fn local_single_agent_guest_post_survives_terminal_replacement_and_stores_unmasked_to() {
+        with_gram_dirs("single-agent-post-terminal-replace", |app| {
+            let (_pane1, pane2) = setup_two_named_agent_panes(app, "alpha", "other");
+            let t1 = app.state.workspaces[0]
+                .terminal_id(app.state.workspaces[0].tabs[0].root_pane)
+                .unwrap()
+                .clone();
+            let t2 = app
+                .state
+                .terminals
+                .keys()
+                .find(|id| *id != &t1)
+                .cloned()
+                .unwrap();
+            let now = std::time::Instant::now();
+            {
+                let term1 = app.state.terminals.get_mut(&t1).unwrap();
+                term1.set_detected_agent_process_at(crate::detect::Agent::Claude, now);
+                term1.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                    source: "herdr".into(),
+                    agent: "claude".into(),
+                    session_ref: crate::agent_resume::AgentSessionRef::id("sess-shared-1").unwrap(),
+                });
+            }
+            let occ1 = {
+                let term = app.state.terminals.get(&t1).unwrap();
+                OccupantIdentity {
+                    terminal_id: t1.to_string(),
+                    agent: term.effective_agent_label().map(str::to_string),
+                    session: crate::app::creation::terminal_agent_session_info(term),
+                    agent_incarnation: term.agent_incarnation_token(),
+                }
+            };
+
+            let up: serde_json::Value = serde_json::from_str(
+                &app.handle_gram_upload_chunk(
+                    "up-single-replace".into(),
+                    GramUploadChunkParams {
+                        upload_id: "single-replace-att".into(),
+                        offset: 0,
+                        data_base64: base64::engine::general_purpose::STANDARD
+                            .encode(b"resumed-terminal-attachment"),
+                    },
+                ),
+            )
+            .unwrap();
+            assert_eq!(up["result"]["type"], "ok", "{up}");
+
+            let posted: serde_json::Value = serde_json::from_str(&app.handle_gram_post(
+                "post-single-replace".into(),
+                GramPostParams {
+                    text: "single-agent hello".into(),
+                    to: Some("alpha".into()),
+                    file: Some(crate::api::schema::GramFileUpload {
+                        upload_id: "single-replace-att".into(),
+                        name: "doc.txt".into(),
+                        mime: "text/plain".into(),
+                        sha256: None,
+                    }),
+                    reply_to: None,
+                    notify: Some(false),
+                    from: Some("Alice (guest)".into()),
+                    posted_by_guest_id: Some("guest-1".into()),
+                    target_terminal_id: Some(t1.to_string()),
+                    target_occupant: Some(occ1),
+                    bind_recipient_occupant: false,
+                    local_only: false,
+                    caller_fenced: false,
+                },
+            ))
+            .unwrap();
+            assert_eq!(posted["result"]["type"], "gram_sent", "{posted}");
+            let msg_id = posted["result"]["message"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            // On disk in `gram.json`, `to` MUST remain unmasked ("alpha") with
+            // no durable `recipient_terminal_id` or `bound_to` so rolled-back
+            // daemons and resumed terminals both see it normally.
+            let raw_disk: Vec<serde_json::Value> = serde_json::from_slice(
+                &std::fs::read(crate::persist::gram::store_dir().join("gram.json")).unwrap(),
+            )
+            .unwrap();
+            let raw_item = raw_disk.iter().find(|v| v["id"] == msg_id).unwrap();
+            assert_eq!(
+                raw_item["to"], "alpha",
+                "raw disk item must not mask to: {raw_item}"
+            );
+            assert!(
+                raw_item.get("recipient_terminal_id").is_none(),
+                "single-agent post must not persist recipient_terminal_id: {raw_item}"
+            );
+            assert!(
+                raw_item.get("bound_to").is_none(),
+                "single-agent post must not persist bound_to: {raw_item}"
+            );
+
+            // Original terminal `t1` disappears; owner resumes the same harness
+            // session and agent name "alpha" in a brand-new terminal `t2` (`pane2`).
+            app.state.terminals.get_mut(&t1).unwrap().clear_agent_name();
+            {
+                let term2 = app.state.terminals.get_mut(&t2).unwrap();
+                term2.set_agent_name("alpha".into());
+                term2.set_detected_agent_process_at(crate::detect::Agent::Claude, now);
+                term2.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                    source: "herdr".into(),
+                    agent: "claude".into(),
+                    session_ref: crate::agent_resume::AgentSessionRef::id("sess-shared-1").unwrap(),
+                });
+            }
+
+            // Resumed session in the new terminal `pane2` MUST see the Gram and
+            // download its attachment!
+            let listed: serde_json::Value = serde_json::from_str(&app.handle_gram_list(
+                "list-resumed".into(),
+                GramListParams {
+                    caller_pane_id: Some(pane2.clone()),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+            assert!(
+                listed["result"]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["id"] == msg_id),
+                "resumed session in new terminal must see single-agent guest post: {listed}"
+            );
+            let chunk: serde_json::Value = serde_json::from_str(&app.handle_gram_get_file_chunk(
+                "chunk-resumed".into(),
+                GramGetFileChunkParams {
+                    id: msg_id,
+                    offset: 0,
+                    caller_pane_id: Some(pane2),
+                    caller_occupant: None,
+                },
+            ))
+            .unwrap();
+            assert_eq!(
+                chunk["result"]["type"], "gram_file_chunk",
+                "resumed session in new terminal must download single-agent guest attachment: {chunk}"
             );
         });
     }

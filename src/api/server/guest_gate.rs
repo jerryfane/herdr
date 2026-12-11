@@ -207,6 +207,9 @@ fn note_scoped_gate_rejection(
 ) {
     if let Ok(error) = serde_json::from_str::<ErrorResponse>(response) {
         match error.error.code.as_str() {
+            "guest_revoked" => {
+                ends.set(true);
+            }
             "guest_paused" => {
                 ends.set(true);
                 guest.audit(GuestAuditEvent::Paused, Some(method), None, None);
@@ -1603,10 +1606,22 @@ fn serve_request(
                 name: guest.name.clone(),
                 raw_text,
             });
+            let last_store_check = Cell::new(Instant::now());
+            let check_guest_revoked = |strict: bool| -> bool {
+                if live.revoked() {
+                    return true;
+                }
+                if strict || last_store_check.get().elapsed() >= WATCH_INTERVAL {
+                    last_store_check.set(Instant::now());
+                    return is_revoked(guest, live);
+                }
+                false
+            };
             let response = prompt_agent_scoped(
                 id.clone(),
                 params,
                 scope.as_ref(),
+                Some(&check_guest_revoked),
                 stream,
                 api_tx,
                 event_hub,
@@ -2598,6 +2613,7 @@ fn prepare_relayed_gram_request_in(
                             session: agent.agent_session,
                             agent_incarnation: agent.agent_incarnation,
                             running,
+                            attempt_ms: now,
                             cutoff_trust,
                         })
                     });
@@ -2703,6 +2719,7 @@ fn after_relayed_gram_in(
         session,
         agent_incarnation,
         caller_occupant,
+        attempt_ms,
         cutoff_trust,
     ) = match sent_from {
         Some(before) => {
@@ -2771,6 +2788,7 @@ fn after_relayed_gram_in(
                 session,
                 before.agent_incarnation,
                 caller_occupant,
+                before.attempt_ms,
                 before.cutoff_trust,
             )
         }
@@ -2794,6 +2812,7 @@ fn after_relayed_gram_in(
                 None,
                 agent.agent_incarnation,
                 caller_occupant,
+                now,
                 cutoff_trust,
             )
         }
@@ -2815,6 +2834,7 @@ fn after_relayed_gram_in(
             alt_local: alt_local.as_deref(),
             request_id: &request.id,
             sender,
+            attempt_ms,
             cutoff_trust,
         },
         groups.as_ref(),
@@ -2890,6 +2910,7 @@ enum MirrorRelayedKind<'a> {
         alt_local: Option<&'a str>,
         request_id: &'a str,
         sender: crate::persist::gram::GramSender,
+        attempt_ms: u64,
         cutoff_trust: RelaySendCutoffTrust,
     },
     GuestPost {
@@ -2919,6 +2940,7 @@ pub(super) struct RelaySender {
     session: Option<crate::api::schema::AgentSessionInfo>,
     agent_incarnation: Option<String>,
     running: bool,
+    attempt_ms: u64,
     cutoff_trust: RelaySendCutoffTrust,
 }
 
@@ -3205,12 +3227,17 @@ fn apply_reconcile(
                 crate::persist::gram::GramDirection::AgentToOwner => {
                     let same_name = item.from == query.agent_name
                         || item.sender_agent_name.as_deref() == Some(query.agent_name.as_str());
-                    let same_occupant = item.sender.as_ref().is_some_and(|expected| {
-                        query
-                            .occupant
-                            .as_ref()
-                            .is_some_and(|actual| expected.matches_live(actual, true))
-                    });
+                    // A rolled-back base coordinator (`!supports_bound_recipients`)
+                    // matches outbound relayed mail by display name only (it does
+                    // not match `relayed_sender`), so omission from a renamed
+                    // occupant's mailbox does NOT prove deletion.
+                    let same_occupant = query.supports_bound_recipients
+                        && item.sender.as_ref().is_some_and(|expected| {
+                            query
+                                .occupant
+                                .as_ref()
+                                .is_some_and(|actual| expected.matches_live(actual, true))
+                        });
                     same_name || same_occupant
                 }
                 crate::persist::gram::GramDirection::OwnerToAgent => {
@@ -3450,6 +3477,7 @@ fn mirror_relayed(
         recipient_occupant,
         recipient_bound_on_coordinator,
         local_received_unix_ms,
+        allow_folder_mirror,
     ) = match (direction, kind) {
         (
             crate::persist::gram::GramDirection::AgentToOwner,
@@ -3457,6 +3485,7 @@ fn mirror_relayed(
                 alt_local,
                 request_id,
                 sender: current_sender,
+                attempt_ms,
                 cutoff_trust,
             },
         ) => {
@@ -3467,46 +3496,24 @@ fn mirror_relayed(
             } else {
                 alt_local.filter(|alt| names_local_agent(&message.from, alt))?
             };
-            let (cutoff_ms, effective_sender) = match replayed {
+            let (cutoff_ms, effective_sender, allow_folder) = match replayed {
                 Some(false) => {
                     // Upgraded coordinator explicitly confirmed this request
-                    // created a fresh message (not an idempotent replay).
-                    // Always attribute a fresh message to `current_sender`
-                    // (never inherit an earlier message's sender if a caller
-                    // reused `request_id`).
-                    let (ts, eff_sender) = match cutoff_trust {
-                        RelaySendCutoffTrust::ConfirmedHit {
-                            first_sent_ms,
-                            message_id: saved_msg_id,
-                            ..
-                        } => {
-                            let same_msg = saved_msg_id
-                                .as_deref()
-                                .is_none_or(|id| id == message.id.as_str());
-                            let base_ts = if same_msg {
-                                first_sent_ms
-                            } else {
-                                crate::guest::store::now_ms()
-                            };
-                            let ts = existing
-                                .as_ref()
-                                .map_or(base_ts, |(e, _)| (*e).min(base_ts));
-                            let eff = existing.and_then(|(_, s)| s).unwrap_or(current_sender);
-                            (ts, eff)
-                        }
-                        RelaySendCutoffTrust::UnconfirmedHit(first_sent_ms)
-                        | RelaySendCutoffTrust::FreshAttempt(first_sent_ms) => {
-                            let ts = existing
-                                .as_ref()
-                                .map_or(first_sent_ms, |(e, _)| (*e).min(first_sent_ms));
-                            let eff = existing.and_then(|(_, s)| s).unwrap_or(current_sender);
-                            (ts, eff)
-                        }
-                        RelaySendCutoffTrust::Untrusted | RelaySendCutoffTrust::Unavailable => {
-                            let (e, orig_sender) = existing?;
-                            (e, orig_sender.unwrap_or(current_sender))
-                        }
+                    // created a brand-new message (not an idempotent replay).
+                    // Always attribute a fresh commit to `current_sender`
+                    // (never reuse a stale prior witness's sender or cutoff if
+                    // the coordinator lost an older row under the same
+                    // deterministic `message.id`). Preserve `first_sent_ms` for
+                    // an unconfirmed prior attempt of this same delivery so a
+                    // retry after a lost ack keeps its pre-acceptance cutoff.
+                    let ts = match cutoff_trust {
+                        RelaySendCutoffTrust::FreshAttempt(first_sent_ms)
+                        | RelaySendCutoffTrust::UnconfirmedHit(first_sent_ms) => first_sent_ms,
+                        RelaySendCutoffTrust::ConfirmedHit { .. }
+                        | RelaySendCutoffTrust::Untrusted
+                        | RelaySendCutoffTrust::Unavailable => attempt_ms,
                     };
+                    let eff_sender = current_sender;
                     crate::guest::mirror::confirm_relay_send_cutoff(
                         dir,
                         request_id,
@@ -3520,11 +3527,10 @@ fn mirror_relayed(
                         eff_sender.agent.as_deref(),
                         eff_sender.session.as_ref(),
                     );
-                    (ts, eff_sender)
+                    (ts, eff_sender, true)
                 }
-                Some(true) | None => {
-                    // Confirmed replay (`Some(true)`) or older coordinator that
-                    // omits `replayed` (`None`):
+                Some(true) => {
+                    // Confirmed replay from an upgraded coordinator:
                     // 1. NEVER treat an unconfirmed/fresh retry timestamp as a
                     //    trusted cache hit — mark it untrusted so even a 2nd or
                     //    3rd retry stays fail-closed.
@@ -3537,7 +3543,7 @@ fn mirror_relayed(
                     ) {
                         crate::guest::mirror::mark_relay_send_cutoff_untrusted(dir, request_id);
                     }
-                    let matching_confirmed = match cutoff_trust {
+                    let matching_confirmed = match &cutoff_trust {
                         RelaySendCutoffTrust::ConfirmedHit {
                             first_sent_ms,
                             sender,
@@ -3546,7 +3552,7 @@ fn mirror_relayed(
                             .as_deref()
                             .is_none_or(|id| id == message.id.as_str()) =>
                         {
-                            Some((first_sent_ms, sender))
+                            Some((*first_sent_ms, sender.clone()))
                         }
                         _ => None,
                     };
@@ -3559,13 +3565,77 @@ fn mirror_relayed(
                                 None => (existing_ts, None),
                             };
                             let orig_sender = existing_sender.or(confirmed_sender)?;
-                            (ts, orig_sender)
+                            (ts, orig_sender, true)
                         }
                         None => match matching_confirmed {
                             Some((first_sent_ms, Some(orig_sender))) => {
-                                (first_sent_ms, orig_sender)
+                                (first_sent_ms, orig_sender, true)
                             }
                             _ => return None,
+                        },
+                    }
+                }
+                None => {
+                    // Older/legacy coordinator omitting `replayed`:
+                    // 1. NEVER leave an unconfirmed/fresh attempt trusted for
+                    //    subsequent retries — mark it untrusted right away.
+                    // 2. Preserve prior witness or confirmed cutoff provenance
+                    //    whenever present (never infer missing sender provenance).
+                    // 3. For a fresh (or previously timed-out, never-rejected)
+                    //    send with no prior witness/copy, keep legacy single-agent
+                    //    outbound mirroring working (bounded by
+                    //    `min(first_sent_ms, message.created_unix_ms)` so
+                    //    pre-acceptance replays stay hidden) while keeping folder
+                    //    shares fail-closed (`allow_folder = false`).
+                    if matches!(
+                        cutoff_trust,
+                        RelaySendCutoffTrust::FreshAttempt(_)
+                            | RelaySendCutoffTrust::UnconfirmedHit(_)
+                    ) {
+                        crate::guest::mirror::mark_relay_send_cutoff_untrusted(dir, request_id);
+                    }
+                    let matching_confirmed = match &cutoff_trust {
+                        RelaySendCutoffTrust::ConfirmedHit {
+                            first_sent_ms,
+                            sender,
+                            message_id: saved_msg_id,
+                        } if saved_msg_id
+                            .as_deref()
+                            .is_none_or(|id| id == message.id.as_str()) =>
+                        {
+                            Some((*first_sent_ms, sender.clone()))
+                        }
+                        _ => None,
+                    };
+                    match existing {
+                        Some((existing_ts, existing_sender)) => {
+                            let (ts, confirmed_sender) = match matching_confirmed {
+                                Some((first_sent_ms, sender)) => {
+                                    (existing_ts.min(first_sent_ms), sender)
+                                }
+                                None => (existing_ts, None),
+                            };
+                            let orig_sender = existing_sender.or(confirmed_sender)?;
+                            (ts, orig_sender, true)
+                        }
+                        None => match matching_confirmed {
+                            Some((first_sent_ms, Some(orig_sender))) => {
+                                (first_sent_ms, orig_sender, true)
+                            }
+                            _ => match cutoff_trust {
+                                RelaySendCutoffTrust::FreshAttempt(first_sent_ms)
+                                | RelaySendCutoffTrust::UnconfirmedHit(first_sent_ms) => {
+                                    let ts = first_sent_ms.min(message.created_unix_ms);
+                                    crate::guest::note_sending_session(
+                                        &current_sender.terminal_id,
+                                        Some(matched),
+                                        current_sender.agent.as_deref(),
+                                        current_sender.session.as_ref(),
+                                    );
+                                    (ts, current_sender, false)
+                                }
+                                _ => return None,
+                            },
                         },
                     }
                 }
@@ -3581,6 +3651,7 @@ fn mirror_relayed(
                 None,
                 false,
                 Some(cutoff_ms),
+                allow_folder,
             )
         }
         (
@@ -3624,6 +3695,7 @@ fn mirror_relayed(
                 recipient_occupant,
                 recipient_bound_on_coordinator,
                 Some(cutoff_ms),
+                true,
             )
         }
         _ => return None,
@@ -3690,8 +3762,8 @@ fn mirror_relayed(
         .unwrap_or_default();
 
     let witness_legacy = crate::guest::gram::any_guest_may_see(&single_guests, &item, None);
-    let witness_folder =
-        crate::guest::gram::should_witness_relayed_for_folders(&folder_guests, &item, groups);
+    let witness_folder = allow_folder_mirror
+        && crate::guest::gram::should_witness_relayed_for_folders(&folder_guests, &item, groups);
     if !witness_legacy && !witness_folder {
         return None;
     }
@@ -3715,7 +3787,8 @@ fn mirror_relayed(
     }
 
     let copy_legacy = crate::guest::gram::any_guest_sees(&single_guests, &item, None);
-    let copy_folder = crate::guest::gram::any_guest_sees(&folder_guests, &item, groups);
+    let copy_folder =
+        allow_folder_mirror && crate::guest::gram::any_guest_sees(&folder_guests, &item, groups);
     if !copy_legacy && !copy_folder {
         return None;
     }

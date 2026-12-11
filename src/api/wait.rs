@@ -164,6 +164,7 @@ pub(super) fn wait_for_agent(
             timeout_kind: AgentWaitTimeoutKind::Status,
         },
         None,
+        None,
         stream,
         api_tx,
         event_hub,
@@ -186,13 +187,17 @@ pub(super) fn prompt_agent(
     event_hub: &EventHub,
     running: &Arc<AtomicBool>,
 ) -> std::io::Result<Option<String>> {
-    prompt_agent_scoped(request_id, params, None, stream, api_tx, event_hub, running)
+    prompt_agent_scoped(
+        request_id, params, None, None, stream, api_tx, event_hub, running,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn prompt_agent_scoped(
     request_id: String,
     params: crate::api::schema::AgentPromptParams,
     scope: Option<&ActiveGuestFolderScope>,
+    guest_revoked: Option<&dyn Fn(bool) -> bool>,
     stream: &mut ApiStream,
     api_tx: &ApiRequestSender,
     event_hub: &EventHub,
@@ -202,6 +207,7 @@ pub(super) fn prompt_agent_scoped(
         request_id,
         params,
         scope,
+        guest_revoked,
         stream,
         api_tx,
         event_hub,
@@ -224,6 +230,7 @@ fn prompt_agent_with_effect_timeout(
         request_id,
         params,
         None,
+        None,
         stream,
         api_tx,
         event_hub,
@@ -239,27 +246,43 @@ fn is_guest_scope_loss_error(response: &ErrorResponse) -> bool {
     )
 }
 
+fn guest_revoked_response(request_id: &str) -> std::io::Result<String> {
+    agent_prompt_observation_error(request_id, "guest_revoked", "guest access was revoked")
+}
+
+fn is_guest_revoked(revoked: Option<&dyn Fn(bool) -> bool>, strict: bool) -> bool {
+    revoked.is_some_and(|check| check(strict))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prompt_agent_with_effect_timeout_scoped(
     request_id: String,
     mut params: crate::api::schema::AgentPromptParams,
     scope: Option<&ActiveGuestFolderScope>,
+    guest_revoked: Option<&dyn Fn(bool) -> bool>,
     stream: &mut ApiStream,
     api_tx: &ApiRequestSender,
     event_hub: &EventHub,
     running: &Arc<AtomicBool>,
     effect_timeout_cap_ms: u64,
 ) -> std::io::Result<Option<String>> {
+    if is_guest_revoked(guest_revoked, true) {
+        return guest_revoked_response(&request_id).map(Some);
+    }
     let Some(wait) = params.wait.clone() else {
-        return Ok(Some(dispatch_scoped_to_app_with_timeout(
+        let response = dispatch_scoped_to_app_with_timeout(
             Request {
-                id: request_id,
+                id: request_id.clone(),
                 method: Method::AgentPrompt(params),
             },
             scope,
             api_tx,
             None,
-        )));
+        );
+        if is_guest_revoked(guest_revoked, true) {
+            return guest_revoked_response(&request_id).map(Some);
+        }
+        return Ok(Some(response));
     };
 
     let wait_started = std::time::Instant::now();
@@ -278,6 +301,9 @@ fn prompt_agent_with_effect_timeout_scoped(
                 .map_err(std::io::Error::other);
         }
     };
+    if is_guest_revoked(guest_revoked, true) {
+        return guest_revoked_response(&request_id).map(Some);
+    }
     let prompt_started_working =
         before_prompt.agent_status == crate::api::schema::AgentStatus::Working;
     let target = params.target.clone();
@@ -300,6 +326,9 @@ fn prompt_agent_with_effect_timeout_scoped(
     );
     #[cfg(not(windows))]
     let prompt_response = dispatch_scoped_to_app_with_timeout(prompt_request, scope, api_tx, None);
+    if is_guest_revoked(guest_revoked, true) {
+        return guest_revoked_response(&request_id).map(Some);
+    }
     // Only the app's explicit PTY-write receipt authorizes a later
     // WrittenToPty result. A generic agent-shaped success is not evidence.
     let prompted = match serde_json::from_str::<SuccessResponse>(&prompt_response) {
@@ -363,6 +392,7 @@ fn prompt_agent_with_effect_timeout_scoped(
         composer_attempt_id.as_deref(),
         effect_deadline,
         scope,
+        guest_revoked,
         stream,
         api_tx,
         running,
@@ -393,6 +423,9 @@ fn prompt_agent_with_effect_timeout_scoped(
         .timeout_ms
         .map(|timeout_ms| wait_started + std::time::Duration::from_millis(timeout_ms));
     if !status_sampled_after_prompt {
+        if is_guest_revoked(guest_revoked, true) {
+            return guest_revoked_response(&request_id).map(Some);
+        }
         // `agent.prompt` refreshes only `agent.composer` onto its validation-time
         // snapshot; require a post-prompt `agent.get` status sample before
         // matching `until` so stale pre-prompt Idle cannot satisfy `--wait`.
@@ -485,6 +518,9 @@ fn prompt_agent_with_effect_timeout_scoped(
         ) {
             return agent_wait_not_running(request_id).map(Some);
         }
+        if is_guest_revoked(guest_revoked, true) {
+            return guest_revoked_response(&request_id).map(Some);
+        }
         initial = refreshed;
     }
     // When `observe_prompt_effect` itself polled a post-prompt `agent.get`
@@ -502,6 +538,9 @@ fn prompt_agent_with_effect_timeout_scoped(
         until.contains(&initial.agent_status) && !unchanged_pre_prompt_status
     };
     if can_match_immediately {
+        if is_guest_revoked(guest_revoked, true) {
+            return guest_revoked_response(&request_id).map(Some);
+        }
         return agent_prompt_success(request_id, initial, delivery).map(Some);
     }
     let prompt_activity_observed = prompt_started_working
@@ -536,6 +575,7 @@ fn prompt_agent_with_effect_timeout_scoped(
                 timeout_kind: AgentWaitTimeoutKind::AfterSubmitted,
             },
             scope,
+            guest_revoked,
             stream,
             api_tx,
             event_hub,
@@ -547,12 +587,18 @@ fn prompt_agent_with_effect_timeout_scoped(
         initial = match outcome {
             AgentWaitOutcome::Matched(agent) => *agent,
             AgentWaitOutcome::ScopeLost(last_authorized) => {
+                if is_guest_revoked(guest_revoked, true) {
+                    return guest_revoked_response(&request_id).map(Some);
+                }
                 return agent_prompt_success(request_id, *last_authorized, delivery).map(Some);
             }
             AgentWaitOutcome::Response(response) => return Ok(Some(response)),
         };
     }
     if agent_wait_matches(&initial, &until, None) {
+        if is_guest_revoked(guest_revoked, true) {
+            return guest_revoked_response(&request_id).map(Some);
+        }
         return agent_prompt_success(request_id, initial, delivery).map(Some);
     }
 
@@ -569,6 +615,7 @@ fn prompt_agent_with_effect_timeout_scoped(
             timeout_kind: AgentWaitTimeoutKind::AfterSubmitted,
         },
         scope,
+        guest_revoked,
         stream,
         api_tx,
         event_hub,
@@ -580,10 +627,16 @@ fn prompt_agent_with_effect_timeout_scoped(
     let agent = match outcome {
         AgentWaitOutcome::Matched(agent) => *agent,
         AgentWaitOutcome::ScopeLost(last_authorized) => {
+            if is_guest_revoked(guest_revoked, true) {
+                return guest_revoked_response(&request_id).map(Some);
+            }
             return agent_prompt_success(request_id, *last_authorized, delivery).map(Some);
         }
         AgentWaitOutcome::Response(response) => return Ok(Some(response)),
     };
+    if is_guest_revoked(guest_revoked, true) {
+        return guest_revoked_response(&request_id).map(Some);
+    }
     agent_prompt_success(request_id, agent, delivery).map(Some)
 }
 
@@ -658,6 +711,7 @@ fn observe_prompt_effect(
     composer_attempt_id: Option<&str>,
     deadline: std::time::Instant,
     scope: Option<&ActiveGuestFolderScope>,
+    guest_revoked: Option<&dyn Fn(bool) -> bool>,
     stream: &mut ApiStream,
     api_tx: &ApiRequestSender,
     running: &Arc<AtomicBool>,
@@ -671,12 +725,22 @@ fn observe_prompt_effect(
         if should_stop_connection(stream, running)? {
             return Ok(None);
         }
+        if is_guest_revoked(guest_revoked, false) {
+            return guest_revoked_response(request_id)
+                .map(PromptEffectOutcome::Response)
+                .map(Some);
+        }
         if !agent_wait_identity_matches(
             &current,
             &before_prompt.terminal_id,
             expected_name,
             before_prompt.agent.as_deref(),
         ) {
+            if is_guest_revoked(guest_revoked, true) {
+                return guest_revoked_response(request_id)
+                    .map(PromptEffectOutcome::Response)
+                    .map(Some);
+            }
             return Ok(Some(PromptEffectOutcome::WrittenToPty(
                 before_prompt.clone(),
             )));
@@ -707,15 +771,30 @@ fn observe_prompt_effect(
             std::time::Instant::now() >= deadline,
         ) {
             Some(PromptObservationVerdict::Submitted) => {
+                if is_guest_revoked(guest_revoked, true) {
+                    return guest_revoked_response(request_id)
+                        .map(PromptEffectOutcome::Response)
+                        .map(Some);
+                }
                 return Ok(Some(PromptEffectOutcome::Submitted {
                     agent: current,
                     status_sampled_after_prompt,
                 }));
             }
             Some(PromptObservationVerdict::WrittenToPty) => {
+                if is_guest_revoked(guest_revoked, true) {
+                    return guest_revoked_response(request_id)
+                        .map(PromptEffectOutcome::Response)
+                        .map(Some);
+                }
                 return Ok(Some(PromptEffectOutcome::WrittenToPty(current)));
             }
             Some(PromptObservationVerdict::Unsubmitted) => {
+                if is_guest_revoked(guest_revoked, true) {
+                    return guest_revoked_response(request_id)
+                        .map(PromptEffectOutcome::Response)
+                        .map(Some);
+                }
                 return agent_prompt_observation_error(
                     request_id,
                     "agent_prompt_unsubmitted",
@@ -732,6 +811,11 @@ fn observe_prompt_effect(
             continue;
         }
         std::thread::sleep(remaining.min(CONNECTION_POLL_INTERVAL));
+        if is_guest_revoked(guest_revoked, false) {
+            return guest_revoked_response(request_id)
+                .map(PromptEffectOutcome::Response)
+                .map(Some);
+        }
         let probe_budget = deadline.saturating_duration_since(std::time::Instant::now());
         if probe_budget.is_zero() {
             continue;
@@ -745,6 +829,11 @@ fn observe_prompt_effect(
         ) {
             Ok(agent) => agent,
             Err(_) => {
+                if is_guest_revoked(guest_revoked, true) {
+                    return guest_revoked_response(request_id)
+                        .map(PromptEffectOutcome::Response)
+                        .map(Some);
+                }
                 // The write has already been acknowledged. A failed or timed-out
                 // probe cannot revoke it or establish non-submission.
                 return Ok(Some(PromptEffectOutcome::WrittenToPty(current)));
@@ -801,10 +890,12 @@ enum AgentWaitOutcome {
     Response(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wait_for_resolved_agent(
     request_id: String,
     wait: ResolvedAgentWait,
     scope: Option<&ActiveGuestFolderScope>,
+    guest_revoked: Option<&dyn Fn(bool) -> bool>,
     stream: &mut ApiStream,
     api_tx: &ApiRequestSender,
     event_hub: &EventHub,
@@ -830,6 +921,11 @@ fn wait_for_resolved_agent(
         if should_stop_connection(stream, running)? {
             return Ok(None);
         }
+        if is_guest_revoked(guest_revoked, false) {
+            return guest_revoked_response(&request_id)
+                .map(AgentWaitOutcome::Response)
+                .map(Some);
+        }
 
         let mut should_probe = false;
         let mut matched_event_status = None;
@@ -844,6 +940,11 @@ fn wait_for_resolved_agent(
                     ..
                 } if event_pane == pane_id => {
                     if released {
+                        if is_guest_revoked(guest_revoked, true) {
+                            return guest_revoked_response(&request_id)
+                                .map(AgentWaitOutcome::Response)
+                                .map(Some);
+                        }
                         if scope.is_some() {
                             // Require a successful folder scope recheck before
                             // disclosing any newly observed terminal status,
@@ -881,6 +982,11 @@ fn wait_for_resolved_agent(
                                 ))));
                             }
                         }
+                        if is_guest_revoked(guest_revoked, true) {
+                            return guest_revoked_response(&request_id)
+                                .map(AgentWaitOutcome::Response)
+                                .map(Some);
+                        }
                         if let Some(status) = final_status
                             .filter(|status| wait.until.contains(status))
                             .or(matched_event_status)
@@ -894,6 +1000,11 @@ fn wait_for_resolved_agent(
                             .map(Some);
                     }
                     if agent.is_some() && expected_agent.is_some() && agent != expected_agent {
+                        if is_guest_revoked(guest_revoked, true) {
+                            return guest_revoked_response(&request_id)
+                                .map(AgentWaitOutcome::Response)
+                                .map(Some);
+                        }
                         return agent_wait_not_running(request_id)
                             .map(AgentWaitOutcome::Response)
                             .map(Some);
@@ -914,6 +1025,11 @@ fn wait_for_resolved_agent(
                 EventData::PaneMoved {
                     previous_pane_id, ..
                 } if previous_pane_id == pane_id => {
+                    if is_guest_revoked(guest_revoked, true) {
+                        return guest_revoked_response(&request_id)
+                            .map(AgentWaitOutcome::Response)
+                            .map(Some);
+                    }
                     return agent_wait_not_running(request_id)
                         .map(AgentWaitOutcome::Response)
                         .map(Some);
@@ -926,6 +1042,11 @@ fn wait_for_resolved_agent(
                     pane_id: event_pane,
                     ..
                 } if event_pane == pane_id => {
+                    if is_guest_revoked(guest_revoked, true) {
+                        return guest_revoked_response(&request_id)
+                            .map(AgentWaitOutcome::Response)
+                            .map(Some);
+                    }
                     return agent_wait_not_running(request_id)
                         .map(AgentWaitOutcome::Response)
                         .map(Some);
@@ -935,9 +1056,19 @@ fn wait_for_resolved_agent(
         }
 
         if should_probe {
+            if is_guest_revoked(guest_revoked, true) {
+                return guest_revoked_response(&request_id)
+                    .map(AgentWaitOutcome::Response)
+                    .map(Some);
+            }
             let current = match agent_get_scoped(&request_id, &wait.target, scope, api_tx) {
                 Ok(agent) => agent,
                 Err(response) => {
+                    if is_guest_revoked(guest_revoked, true) {
+                        return guest_revoked_response(&request_id)
+                            .map(AgentWaitOutcome::Response)
+                            .map(Some);
+                    }
                     if scope.is_some() && is_guest_scope_loss_error(&response) {
                         return Ok(Some(AgentWaitOutcome::ScopeLost(Box::new(
                             last_authorized.unwrap_or_else(|| wait.initial.clone()),
@@ -948,6 +1079,11 @@ fn wait_for_resolved_agent(
                         .map(Some);
                 }
             };
+            if is_guest_revoked(guest_revoked, true) {
+                return guest_revoked_response(&request_id)
+                    .map(AgentWaitOutcome::Response)
+                    .map(Some);
+            }
             if !agent_wait_identity_matches(
                 &current,
                 &expected_terminal_id,
@@ -972,9 +1108,19 @@ fn wait_for_resolved_agent(
         }
 
         if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            if is_guest_revoked(guest_revoked, true) {
+                return guest_revoked_response(&request_id)
+                    .map(AgentWaitOutcome::Response)
+                    .map(Some);
+            }
             let current = match agent_get_scoped(&request_id, &wait.target, scope, api_tx) {
                 Ok(agent) => agent,
                 Err(response) => {
+                    if is_guest_revoked(guest_revoked, true) {
+                        return guest_revoked_response(&request_id)
+                            .map(AgentWaitOutcome::Response)
+                            .map(Some);
+                    }
                     if scope.is_some() && is_guest_scope_loss_error(&response) {
                         return Ok(Some(AgentWaitOutcome::ScopeLost(Box::new(
                             last_authorized.unwrap_or_else(|| wait.initial.clone()),
@@ -985,6 +1131,11 @@ fn wait_for_resolved_agent(
                         .map(Some);
                 }
             };
+            if is_guest_revoked(guest_revoked, true) {
+                return guest_revoked_response(&request_id)
+                    .map(AgentWaitOutcome::Response)
+                    .map(Some);
+            }
             if !agent_wait_identity_matches(
                 &current,
                 &expected_terminal_id,
@@ -2916,6 +3067,7 @@ mod tests {
                 timeout_kind: AgentWaitTimeoutKind::AfterSubmitted,
             },
             Some(&scope),
+            None,
             &mut client,
             &api_tx,
             &event_hub,
@@ -2988,6 +3140,7 @@ mod tests {
                 timeout_kind: AgentWaitTimeoutKind::AfterSubmitted,
             },
             Some(&scope),
+            None,
             &mut client,
             &api_tx,
             &event_hub,
@@ -3017,5 +3170,127 @@ mod tests {
                 panic!("expected ScopeLost on budget exhaustion, got Response({resp})");
             }
         }
+    }
+
+    /// [11] P1 (Round 6): When a folder guest is revoked (or its device is
+    /// removed) while an in-flight `agent.prompt --wait` is waiting for a
+    /// status transition, the wait MUST abort promptly with `guest_revoked`
+    /// without ever disclosing the later agent status — even when the target
+    /// remains in the folder.
+    #[cfg(unix)]
+    #[test]
+    fn revoked_folder_guest_aborts_in_flight_prompt_wait_without_disclosing_later_status() {
+        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+        let event_hub = EventHub::default();
+        let initial = test_agent(crate::api::schema::AgentStatus::Working, 1);
+        let pane_id = initial.pane_id.clone();
+        let workspace_id = initial.workspace_id.clone();
+        let scope = ActiveGuestFolderScope {
+            folder_id: "f1".into(),
+            folder_incarnation: "inc-1".into(),
+            target: crate::api::schema::GuestFolderTarget::Terminal {
+                terminal_id: initial.terminal_id.clone(),
+                require_running: true,
+            },
+        };
+        let revoked = Arc::new(AtomicBool::new(false));
+        let revoked_for_app = Arc::clone(&revoked);
+        let hub_for_app = event_hub.clone();
+        let app_initial = initial.clone();
+        let app_thread = std::thread::spawn(move || {
+            let mut prompt_seen = false;
+            while let Some(msg) = api_rx.blocking_recv() {
+                let inner_method = match msg.request.method {
+                    Method::GuestFolderScoped(scoped) => *scoped.method,
+                    other => other,
+                };
+                match inner_method {
+                    Method::AgentGet(_) => {
+                        let mut agent = app_initial.clone();
+                        if prompt_seen {
+                            agent.agent_status = crate::api::schema::AgentStatus::Done;
+                            agent.state_change_seq = 2;
+                        }
+                        let resp = success_agent_response(msg.request.id, agent, false);
+                        let _ = msg.respond_to.send(resp);
+                    }
+                    Method::AgentPrompt(_) => {
+                        prompt_seen = true;
+                        let agent = with_composer(
+                            app_initial.clone(),
+                            crate::api::schema::ComposerState::Empty,
+                            Some("att-1"),
+                        );
+                        let resp = success_agent_response(msg.request.id, agent, true);
+                        let _ = msg.respond_to.send(resp);
+                        // Simulate owner revoking the guest while wait is in flight,
+                        // right before the agent finishes (`Done`), without removing
+                        // the target from the folder!
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                        revoked_for_app.store(true, std::sync::atomic::Ordering::SeqCst);
+                        hub_for_app.push(crate::api::schema::EventEnvelope {
+                            event: crate::api::schema::EventKind::PaneAgentStatusChanged,
+                            data: EventData::PaneAgentStatusChanged {
+                                workspace_id: workspace_id.clone(),
+                                pane_id: pane_id.clone(),
+                                agent_status: crate::api::schema::AgentStatus::Done,
+                                input_pending: false,
+                                input_prompt_kind: None,
+                                agent: Some("claude".into()),
+                                title: None,
+                                display_agent: None,
+                                state_labels: std::collections::HashMap::new(),
+                                turn: Some(1),
+                                turn_epoch: None,
+                            },
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let (client, _server, path) = local_stream_pair();
+        let mut client = ApiStream::Local(client);
+        let revoked_check = |_strict: bool| revoked.load(std::sync::atomic::Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let response = prompt_agent_scoped(
+            "revoked-wait-1".into(),
+            crate::api::schema::AgentPromptParams {
+                target: "reviewer".into(),
+                text: "run task".into(),
+                wait: Some(crate::api::schema::AgentPromptWaitOptions {
+                    until: vec![crate::api::schema::AgentStatus::Done],
+                    timeout_ms: Some(5_000),
+                    submission_deadline: None,
+                }),
+                input_source: None,
+                guest_prompt: None,
+                expected_occupant: None,
+            },
+            Some(&scope),
+            Some(&revoked_check),
+            &mut client,
+            &api_tx,
+            &event_hub,
+            &Arc::new(AtomicBool::new(true)),
+        )
+        .expect("prompt wait returns io::Ok")
+        .expect("connection active");
+        let elapsed = started.elapsed();
+        drop(api_tx);
+        let _ = app_thread.join();
+        drop(client);
+        let _ = std::fs::remove_file(path);
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "revoked guest wait must terminate promptly instead of waiting for 5s timeout: {elapsed:?}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(
+            parsed["error"]["code"], "guest_revoked",
+            "revoked folder guest must receive guest_revoked and NEVER later Done status: {parsed}"
+        );
     }
 }

@@ -431,21 +431,12 @@ pub(crate) fn confirm_relay_send_cutoff(
                 .iter_mut()
                 .find(|entry| entry.request_id == request_id)
             {
-                let same_message = existing
-                    .message_id
-                    .as_deref()
-                    .is_none_or(|id| id == message_id);
-                let next_ts = if same_message {
-                    existing.first_sent_ms.min(confirmed_ms)
-                } else {
-                    confirmed_ms
-                };
                 let changed = !existing.confirmed
                     || existing.untrusted
-                    || existing.first_sent_ms != next_ts
+                    || existing.first_sent_ms != confirmed_ms
                     || existing.sender.as_ref() != Some(sender)
                     || existing.message_id.as_deref() != Some(message_id);
-                existing.first_sent_ms = next_ts;
+                existing.first_sent_ms = confirmed_ms;
                 existing.confirmed = true;
                 existing.untrusted = false;
                 existing.sender = Some(sender.clone());

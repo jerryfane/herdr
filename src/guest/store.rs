@@ -2514,39 +2514,81 @@ pub(crate) enum Revoked {
 
 /// Revoke a guest, a person's guests, or delete an invite. `None` when the
 /// id (or person) is unknown.
+///
+/// Single-ID revocations (`Guest` / `Invite`) inspect `guests.json` first and
+/// commit directly when found there, so a damaged `folder_guests.json` never
+/// blocks revoking a valid single-agent guest or invite.
 pub(crate) fn revoke_in(
     dir: &Path,
     target: RevokeTarget<'_>,
     now: u64,
 ) -> io::Result<Option<Revoked>> {
-    update_store(dir, |store| match target {
-        RevokeTarget::Guest(guest_id) => {
-            match store
+    match target {
+        RevokeTarget::Guest(guest_id) => with_lock(dir, || {
+            let mut legacy = load_legacy_store_unlocked(dir)?;
+            if let Some(guest) = legacy
                 .guests
                 .iter_mut()
                 .find(|guest| guest.guest_id == guest_id)
             {
-                Some(guest) => {
-                    if !guest.revoked {
-                        guest.revoked = true;
-                        guest.revoked_ms = Some(now);
-                    }
-                    (Some(Revoked::Guest(guest.clone())), true)
+                if !guest.revoked {
+                    guest.revoked = true;
+                    guest.revoked_ms = Some(now);
                 }
-                None => (None, false),
+                let revoked = Revoked::Guest(guest.clone());
+                write_store_file(&dir.join(GUESTS_FILE), &serde_json::to_vec_pretty(&legacy)?)?;
+                invalidate_store_cache(dir);
+                return Ok(Some(revoked));
             }
-        }
-        RevokeTarget::Invite(invite_id) => {
-            match store
+            let mut folder = load_folder_store_unlocked(dir)?;
+            let Some(guest) = folder
+                .guests
+                .iter_mut()
+                .find(|guest| guest.guest_id == guest_id)
+            else {
+                return Ok(None);
+            };
+            if !guest.revoked {
+                guest.revoked = true;
+                guest.revoked_ms = Some(now);
+            }
+            let revoked = Revoked::Guest(guest.clone());
+            write_store_file(
+                &dir.join(FOLDER_GUESTS_FILE),
+                &serde_json::to_vec_pretty(&folder)?,
+            )?;
+            invalidate_store_cache(dir);
+            Ok(Some(revoked))
+        }),
+        RevokeTarget::Invite(invite_id) => with_lock(dir, || {
+            let mut legacy = load_legacy_store_unlocked(dir)?;
+            if let Some(index) = legacy
                 .invites
                 .iter()
                 .position(|invite| invite.invite_id == invite_id)
             {
-                Some(index) => (Some(Revoked::Invite(store.invites.remove(index))), true),
-                None => (None, false),
+                let removed = legacy.invites.remove(index);
+                write_store_file(&dir.join(GUESTS_FILE), &serde_json::to_vec_pretty(&legacy)?)?;
+                invalidate_store_cache(dir);
+                return Ok(Some(Revoked::Invite(removed)));
             }
-        }
-        RevokeTarget::Person(person) => {
+            let mut folder = load_folder_store_unlocked(dir)?;
+            let Some(index) = folder
+                .invites
+                .iter()
+                .position(|invite| invite.invite_id == invite_id)
+            else {
+                return Ok(None);
+            };
+            let removed = folder.invites.remove(index);
+            write_store_file(
+                &dir.join(FOLDER_GUESTS_FILE),
+                &serde_json::to_vec_pretty(&folder)?,
+            )?;
+            invalidate_store_cache(dir);
+            Ok(Some(Revoked::Invite(removed)))
+        }),
+        RevokeTarget::Person(person) => update_store(dir, |store| {
             let mut known = false;
             let mut revoked = Vec::new();
             for guest in store
@@ -2563,8 +2605,8 @@ pub(crate) fn revoke_in(
             }
             let changed = !revoked.is_empty();
             (known.then_some(Revoked::Person(revoked)), changed)
-        }
-    })
+        }),
+    }
 }
 
 /// What `guest.remove_device` did.
@@ -2580,6 +2622,52 @@ pub(crate) enum DeviceRemoval {
     PlainShare,
 }
 
+fn remove_device_in_guests(
+    guests: &mut [GuestRecord],
+    guest_id: &str,
+    fingerprint: &str,
+    now: u64,
+) -> (DeviceRemoval, bool) {
+    let Some(guest) = guests
+        .iter_mut()
+        .find(|guest| guest.guest_id == guest_id && !guest.revoked)
+    else {
+        return (DeviceRemoval::UnknownGuest, false);
+    };
+    if guest.account.is_none() {
+        return (DeviceRemoval::PlainShare, false);
+    }
+    if let Some(device) = guest
+        .devices
+        .iter_mut()
+        .find(|device| device.fingerprint == fingerprint)
+    {
+        if device.removed {
+            return (
+                DeviceRemoval::AlreadyRemoved(Box::new(guest.clone())),
+                false,
+            );
+        }
+        device.removed = true;
+        device.removed_ms = Some(now);
+        return (DeviceRemoval::Removed(Box::new(guest.clone())), true);
+    }
+    if guest.fingerprint != fingerprint {
+        return (DeviceRemoval::UnknownDevice, false);
+    }
+    let redeeming = AccountDevice {
+        device_pub: guest.device_pub.clone(),
+        fingerprint: guest.fingerprint.clone(),
+        device: guest.device.clone(),
+        added_ms: guest.created_ms,
+        last_seen_ms: guest.last_seen_ms,
+        removed: true,
+        removed_ms: Some(now),
+    };
+    guest.devices.push(redeeming);
+    (DeviceRemoval::Removed(Box::new(guest.clone())), true)
+}
+
 /// Drop one device from an active account-bound share for good: it is marked
 /// removed, so no statement brings it back. The redeeming device can be
 /// removed too.
@@ -2589,46 +2677,32 @@ pub(crate) fn remove_device_in(
     fingerprint: &str,
     now: u64,
 ) -> io::Result<DeviceRemoval> {
-    update_store(dir, |store| {
-        let Some(guest) = store
+    with_lock(dir, || {
+        let mut legacy = load_legacy_store_unlocked(dir)?;
+        if legacy
             .guests
-            .iter_mut()
-            .find(|guest| guest.guest_id == guest_id && !guest.revoked)
-        else {
-            return (DeviceRemoval::UnknownGuest, false);
-        };
-        if guest.account.is_none() {
-            return (DeviceRemoval::PlainShare, false);
-        }
-        if let Some(device) = guest
-            .devices
-            .iter_mut()
-            .find(|device| device.fingerprint == fingerprint)
+            .iter()
+            .any(|guest| guest.guest_id == guest_id && !guest.revoked)
         {
-            if device.removed {
-                return (
-                    DeviceRemoval::AlreadyRemoved(Box::new(guest.clone())),
-                    false,
-                );
+            let (outcome, changed) =
+                remove_device_in_guests(&mut legacy.guests, guest_id, fingerprint, now);
+            if changed {
+                write_store_file(&dir.join(GUESTS_FILE), &serde_json::to_vec_pretty(&legacy)?)?;
+                invalidate_store_cache(dir);
             }
-            device.removed = true;
-            device.removed_ms = Some(now);
-            return (DeviceRemoval::Removed(Box::new(guest.clone())), true);
+            return Ok(outcome);
         }
-        if guest.fingerprint != fingerprint {
-            return (DeviceRemoval::UnknownDevice, false);
+        let mut folder = load_folder_store_unlocked(dir)?;
+        let (outcome, changed) =
+            remove_device_in_guests(&mut folder.guests, guest_id, fingerprint, now);
+        if changed {
+            write_store_file(
+                &dir.join(FOLDER_GUESTS_FILE),
+                &serde_json::to_vec_pretty(&folder)?,
+            )?;
+            invalidate_store_cache(dir);
         }
-        let redeeming = AccountDevice {
-            device_pub: guest.device_pub.clone(),
-            fingerprint: guest.fingerprint.clone(),
-            device: guest.device.clone(),
-            added_ms: guest.created_ms,
-            last_seen_ms: guest.last_seen_ms,
-            removed: true,
-            removed_ms: Some(now),
-        };
-        guest.devices.push(redeeming);
-        (DeviceRemoval::Removed(Box::new(guest.clone())), true)
+        Ok(outcome)
     })
 }
 
@@ -4232,6 +4306,76 @@ pub(crate) mod tests {
         assert!(
             rec.revoked,
             "completed stale store-tx.json must NEVER undo a later folder revocation"
+        );
+    }
+
+    /// [8] P1 (Round 6): When `folder_guests.json` is corrupt/malformed, a
+    /// valid single-agent guest in `guests.json` MUST still be revocable via
+    /// `revoke_in` so the revocation persists and blocks reconnection.
+    #[test]
+    fn damaged_folder_store_still_allows_revoking_valid_single_agent_guest() {
+        let dir = TempDir::new("damaged-folder-revoke-single");
+        let now = at(1_000);
+        let invite =
+            create_invite(&dir.0, "Alice", grant(), "Owner", "Mac", 1, 60, true, now).unwrap();
+        let dev = [0x66u8; 32];
+        let redeem = json!({
+            "v": 1,
+            "invite_id": invite.record.invite_id,
+            "secret": invite.secret,
+            "device": "iPhone",
+        });
+        let AdmitOutcome::Accepted { guest, .. } =
+            admit_in(&dir.0, &dev, &redeem, &AccountHello::Absent, now + 10).unwrap()
+        else {
+            panic!("expected single-agent guest acceptance");
+        };
+
+        // Corrupt `folder_guests.json` with malformed JSON.
+        fs::write(dir.0.join(FOLDER_GUESTS_FILE), b"{corrupt-folder-store").unwrap();
+
+        // Explicit-ID reconnection works before revocation.
+        let reconnect_hello = json!({
+            "v": 1,
+            "guest_id": guest.guest_id,
+            "device": "iPhone",
+        });
+        assert!(matches!(
+            admit_in(
+                &dir.0,
+                &dev,
+                &reconnect_hello,
+                &AccountHello::Absent,
+                now + 20,
+            )
+            .unwrap(),
+            AdmitOutcome::Returning { .. }
+        ));
+
+        // Revoking the single-agent guest MUST succeed despite damaged `folder_guests.json`!
+        let revoked = revoke_in(&dir.0, RevokeTarget::Guest(&guest.guest_id), now + 30)
+            .expect("revoking single-agent guest must not fail on corrupt folder_guests.json");
+        let Some(Revoked::Guest(record)) = revoked else {
+            panic!("expected Revoked::Guest, got {revoked:?}");
+        };
+        assert!(record.revoked);
+        assert!(
+            is_revoked(&dir.0, &guest.guest_id, &guest.fingerprint),
+            "revoked single-agent guest must report is_revoked == true"
+        );
+
+        // Reconnecting with explicit `guest_id` MUST now be refused!
+        let after_revoke = admit_in(
+            &dir.0,
+            &dev,
+            &reconnect_hello,
+            &AccountHello::Absent,
+            now + 40,
+        )
+        .unwrap();
+        assert!(
+            matches!(after_revoke, AdmitOutcome::Refused("revoked")),
+            "revoked single-agent guest must be refused on reconnect: {after_revoke:?}"
         );
     }
 }

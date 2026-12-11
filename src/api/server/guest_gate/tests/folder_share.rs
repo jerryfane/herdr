@@ -3033,32 +3033,34 @@ fn losing_folder_scope_during_post_prompt_wait_retains_delivery_receipt() {
     );
     let guest = admit_folder_guest(&harness, "f1", "Reviews", false, 69);
 
-    // As soon as `AgentPrompt` writes bytes to `llm-opt`'s PTY (establishing the
-    // delivery receipt), deterministically remove `llm-opt` from the folder and
-    // transition its state to `Blocked` so any post-prompt wait probe sees scope
-    // loss without relying on wall-clock sleeps.
+    // As soon as `AgentPrompt` writes Enter (`\r`) to `llm-opt`'s PTY
+    // (establishing the delivery receipt — removing before Enter now withholds
+    // submission cleanly), deterministically remove `llm-opt` from the folder
+    // and transition its state to `Blocked` so any post-prompt wait probe sees
+    // scope loss without relying on wall-clock sleeps.
     let tid = terminal_id(&harness, 0);
     let removed = Arc::new(AtomicBool::new(false));
     let removed_ref = Arc::clone(&removed);
-    *harness.pty_hook.lock().unwrap() = Some(Box::new(move |app: &mut App, index: usize, _| {
-        if index != 0 || removed_ref.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let _ = app.agent_groups.set(
-            rev,
-            vec![AgentGroupFolder {
-                id: "f1".into(),
-                name: "Reviews".into(),
-                order: 0,
-                members: vec![],
-            }],
-            vec![],
-            |_| true,
-        );
-        if let Some(t) = app.state.terminals.get_mut(tid.as_str()) {
-            t.state = crate::detect::AgentState::Blocked;
-        }
-    }));
+    *harness.pty_hook.lock().unwrap() =
+        Some(Box::new(move |app: &mut App, index: usize, bytes| {
+            if index != 0 || !bytes.contains(&b'\r') || removed_ref.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let _ = app.agent_groups.set(
+                rev,
+                vec![AgentGroupFolder {
+                    id: "f1".into(),
+                    name: "Reviews".into(),
+                    order: 0,
+                    members: vec![],
+                }],
+                vec![],
+                |_| true,
+            );
+            if let Some(t) = app.state.terminals.get_mut(tid.as_str()) {
+                t.state = crate::detect::AgentState::Blocked;
+            }
+        }));
 
     let reply = harness.call(
         &guest,
@@ -4957,5 +4959,363 @@ fn disabling_gram_sharing_during_backfill_download_does_not_recreate_copy() {
         )
         .is_none(),
         "stale backfill MUST NOT recreate a copy after Gram sharing was disabled during download"
+    );
+}
+
+/// [3] P1 (Round 6): When only the relay source is upgraded and the coordinator
+/// is still on `master` (omitting `GramSent.replayed` -> `None`), a fresh
+/// outbound Gram from an agent with an active single-agent guest MUST still be
+/// witnessed and mirrored, while folder shares stay fail-closed and
+/// pre-acceptance replays stay hidden across retries.
+#[test]
+fn legacy_coordinator_delivers_fresh_single_agent_outbound_gram_while_folder_stays_fail_closed() {
+    let (_config, harness, coordinator) = relay_remote("legacy-coord-fresh-outbound");
+    set_groups(
+        &harness,
+        0,
+        json!([{"id": "f1", "name": "Reviews", "order": 0, "members": ["llm-opt"]}]),
+        json!([]),
+    );
+    let single_guest = harness.admit_with(0, true);
+    let folder_guest = admit_folder_guest(&harness, "f1", "Reviews", true, 91);
+    let now = now_ms();
+
+    let fresh_msg = json!({
+        "id": "relay-legacy-fresh-1",
+        "direction": "agent_to_owner",
+        "from": "mac-studio/llm-opt",
+        "text": "fresh outbound from legacy coord",
+        "created_unix_ms": now + 50,
+        "read_by_owner": false
+    });
+    coordinator
+        .state
+        .lock()
+        .unwrap()
+        .messages
+        .push((fresh_msg.clone(), Vec::new()));
+    let fresh_req = Request {
+        id: "legacy-coord-fresh-1".into(),
+        method: Method::GramSend(crate::api::schema::GramSendParams {
+            text: "fresh outbound from legacy coord".into(),
+            caller_pane_id: Some(harness.pane_ids[0].clone()),
+            from: None,
+            file: None,
+            caller_occupant: None,
+        }),
+    };
+    let fresh_resp = json!({
+        "id": "legacy-coord-fresh-1",
+        "result": {
+            "type": "gram_sent",
+            "store_id": "coordinator",
+            "message": fresh_msg
+        }
+    })
+    .to_string();
+
+    let (fwd, sent_from) =
+        prepare_relayed_gram_request_in(&fresh_req, &harness.api_tx, &single_guest.dir);
+    after_relayed_gram_in(
+        &single_guest.dir,
+        &fwd,
+        &fresh_resp,
+        &harness.api_tx,
+        sent_from,
+    );
+
+    // Single-agent Legacy partition MUST witness and mirror the fresh outbound Gram!
+    assert!(
+        crate::guest::mirror::get_in(
+            &single_guest.dir,
+            crate::guest::mirror::MirrorPartition::Legacy,
+            "relay-legacy-fresh-1",
+        )
+        .is_some(),
+        "upgraded source talking to legacy coordinator must mirror fresh single-agent outbound Gram"
+    );
+    let listed = guest_list(&harness, &single_guest, json!({}));
+    assert_eq!(
+        texts(&listed),
+        vec!["fresh outbound from legacy coord"],
+        "single-agent guest must see fresh outbound Gram from legacy coordinator: {listed}"
+    );
+
+    // Folder partition MUST remain fail-closed when coordinator omits `replayed`!
+    assert!(
+        crate::guest::mirror::get_in(
+            &folder_guest.dir,
+            crate::guest::mirror::MirrorPartition::Folder,
+            "relay-legacy-fresh-1",
+        )
+        .is_none(),
+        "folder partition must stay fail-closed on unconfirmed legacy coordinator reply"
+    );
+}
+
+/// [4] P1 (Round 6): When an upgraded coordinator explicitly confirms a fresh
+/// commit (`replayed: false`), the source MUST attribute the mirrored copy and
+/// witness to the current request's sender and attempt cutoff — NEVER reuse a
+/// stale prior witness's sender or pre-acceptance cutoff if the coordinator
+/// lost its previous row (e.g., backup restore) under the same deterministic id.
+#[test]
+fn fresh_commit_replayed_false_overrides_stale_witness_sender_and_cutoff() {
+    let (_config, harness, coordinator) = relay_remote("replayed-false-overrides-stale-witness");
+    set_groups(
+        &harness,
+        0,
+        json!([{"id": "f1", "name": "Reviews", "order": 0, "members": ["llm-opt"]}]),
+        json!([]),
+    );
+    let guest = admit_folder_guest(&harness, "f1", "Reviews", true, 92);
+    let now = now_ms();
+    let old_ts = now.saturating_sub(60_000);
+
+    // Seed a stale witness for deterministic `relay-restore-1` from an earlier
+    // occupant (`old-term`) and pre-acceptance timestamp (`old_ts`).
+    let stale_witness = crate::persist::gram::GramItem {
+        id: "relay-restore-1".into(),
+        direction: crate::persist::gram::GramDirection::AgentToOwner,
+        from: "llm-opt".into(),
+        to: None,
+        text: "stale pre-restore message".into(),
+        grabbed_by: None,
+        grabbed_unix_ms: None,
+        created_unix_ms: old_ts,
+        read_by_owner: false,
+        file: None,
+        expired_file: None,
+        origin_id: String::new(),
+        sender: Some(crate::persist::gram::GramSender {
+            terminal_id: "old-stale-terminal".into(),
+            agent: Some("pi".into()),
+            session: None,
+            agent_incarnation: Some("stale-inc".into()),
+        }),
+        relayed_from: None,
+        relayed_pane_id: None,
+        relayed_sender: None,
+        recipient_identity: None,
+        reply_to: None,
+        reply_preview: None,
+        notification: None,
+        sender_default_session: Some(true),
+        sender_agent_name: Some("llm-opt".into()),
+        posted_by_guest_id: None,
+        recipient_terminal_id: None,
+        recipient_occupant: None,
+        local_received_unix_ms: Some(old_ts),
+        recipient_bound_on_coordinator: false,
+        bound_to: None,
+    };
+    crate::guest::mirror::witness_in(
+        &guest.dir,
+        crate::guest::mirror::MirrorPartition::Folder,
+        stale_witness,
+    )
+    .unwrap();
+
+    // Fresh commit (`replayed: false`) from the CURRENT live occupant under the
+    // same deterministic `message.id` after coordinator backup restore.
+    let fresh_msg = json!({
+        "id": "relay-restore-1",
+        "direction": "agent_to_owner",
+        "from": "mac-studio/llm-opt",
+        "text": "fresh post-restore message",
+        "created_unix_ms": now + 50,
+        "read_by_owner": false
+    });
+    coordinator
+        .state
+        .lock()
+        .unwrap()
+        .messages
+        .push((fresh_msg.clone(), Vec::new()));
+    let req = Request {
+        id: "restore-reused-req".into(),
+        method: Method::GramSend(crate::api::schema::GramSendParams {
+            text: "fresh post-restore message".into(),
+            caller_pane_id: Some(harness.pane_ids[0].clone()),
+            from: None,
+            file: None,
+            caller_occupant: None,
+        }),
+    };
+    let resp = json!({
+        "id": "restore-reused-req",
+        "result": {
+            "type": "gram_sent",
+            "store_id": "coordinator",
+            "replayed": false,
+            "message": fresh_msg
+        }
+    })
+    .to_string();
+
+    let (fwd, sent_from) = prepare_relayed_gram_request_in(&req, &harness.api_tx, &guest.dir);
+    after_relayed_gram_in(&guest.dir, &fwd, &resp, &harness.api_tx, sent_from);
+
+    let live_tid = terminal_id(&harness, 0);
+    let stored = crate::guest::mirror::get_in(
+        &guest.dir,
+        crate::guest::mirror::MirrorPartition::Folder,
+        "relay-restore-1",
+    )
+    .expect("fresh replayed=false commit must be mirrored for current occupant");
+    assert_eq!(
+        stored.sender.as_ref().map(|s| s.terminal_id.as_str()),
+        Some(live_tid.as_str()),
+        "replayed=false must attribute to current sender, not stale witness"
+    );
+    assert!(
+        stored.guest_cutoff_unix_ms() > old_ts,
+        "replayed=false must use current attempt cutoff, not stale witness cutoff"
+    );
+    let listed = guest_list(&harness, &guest, json!({}));
+    assert_eq!(
+        texts(&listed),
+        vec!["fresh post-restore message"],
+        "folder guest must see fresh post-restore message: {listed}"
+    );
+}
+
+/// [6] P1 (Round 6): When a shared relayed agent sends an outbound Gram, is
+/// renamed while keeping the same occupant, and ONLY the coordinator rolls back
+/// to a base binary (omitting `supports_bound_recipients` and matching outbound
+/// mail by display name only), folder reconciliation MUST NOT delete the
+/// pre-rename outbound copy or witness.
+#[test]
+fn reconcile_retains_pre_rename_outbound_folder_history_on_rolled_back_coordinator() {
+    let (_config, harness, coordinator) = relay_remote("reconcile-rollback-pre-rename-outbound");
+    set_groups(
+        &harness,
+        0,
+        json!([{"id": "f1", "name": "Reviews", "order": 0, "members": ["llm-opt"]}]),
+        json!([]),
+    );
+    let guest = admit_folder_guest(&harness, "f1", "Reviews", true, 93);
+    let tid = terminal_id(&harness, 0);
+    let now = now_ms();
+
+    // Seed an outbound Gram sent by `llm-opt` (occupant `tid`) before rename.
+    let pre_rename_item = crate::persist::gram::GramItem {
+        id: "relay-pre-rename-out-1".into(),
+        direction: crate::persist::gram::GramDirection::AgentToOwner,
+        from: "llm-opt".into(),
+        to: None,
+        text: "pre-rename outbound history".into(),
+        grabbed_by: None,
+        grabbed_unix_ms: None,
+        created_unix_ms: now + 10,
+        read_by_owner: false,
+        file: None,
+        expired_file: None,
+        origin_id: String::new(),
+        sender: Some(crate::persist::gram::GramSender {
+            terminal_id: tid.clone(),
+            agent: Some("pi".into()),
+            session: None,
+            agent_incarnation: None,
+        }),
+        relayed_from: None,
+        relayed_pane_id: None,
+        relayed_sender: None,
+        recipient_identity: None,
+        reply_to: None,
+        reply_preview: None,
+        notification: None,
+        sender_default_session: Some(true),
+        sender_agent_name: Some("llm-opt".into()),
+        posted_by_guest_id: None,
+        recipient_terminal_id: None,
+        recipient_occupant: None,
+        local_received_unix_ms: Some(now + 10),
+        recipient_bound_on_coordinator: false,
+        bound_to: None,
+    };
+    crate::guest::mirror::witness_in(
+        &guest.dir,
+        crate::guest::mirror::MirrorPartition::Folder,
+        pre_rename_item.clone(),
+    )
+    .unwrap();
+    crate::guest::mirror::add_in(
+        &guest.dir,
+        crate::guest::mirror::MirrorPartition::Folder,
+        pre_rename_item,
+        None,
+    )
+    .unwrap();
+
+    // Owner renames the same occupant from `llm-opt` to `llm-renamed` and
+    // updates folder `f1` accordingly.
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let tid_rename = tid.clone();
+    harness
+        .control
+        .send(Box::new(move |app: &mut App| {
+            app.state
+                .terminals
+                .get_mut(tid_rename.as_str())
+                .unwrap()
+                .agent_name = Some("llm-renamed".into());
+            let _ = done_tx.send(());
+        }))
+        .unwrap();
+    done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    coordinator
+        .names
+        .lock()
+        .unwrap()
+        .insert(harness.pane_ids[0].clone(), "llm-renamed");
+    set_groups(
+        &harness,
+        1,
+        json!([{"id": "f1", "name": "Reviews", "order": 0, "members": ["llm-renamed"]}]),
+        json!([]),
+    );
+
+    // Coordinator rolls back to a legacy base binary: omits
+    // `supports_bound_recipients` and lists outbound mail by current display
+    // name only (so querying as `mac-studio/llm-renamed` omits the pre-rename
+    // `mac-studio/llm-opt` row even though it still exists on the coordinator).
+    {
+        let mut cstate = coordinator.state.lock().unwrap();
+        cstate.legacy_coordinator_without_bound_recipients = true;
+        cstate.messages.push((
+            json!({
+                "id": "relay-pre-rename-out-1",
+                "direction": "agent_to_owner",
+                "from": "mac-studio/llm-opt",
+                "text": "pre-rename outbound history",
+                "created_unix_ms": now + 10,
+                "read_by_owner": false
+            }),
+            Vec::new(),
+        ));
+    }
+
+    let groups = load_agent_groups_snapshot(&harness.api_tx).unwrap();
+    RECONCILED.lock().unwrap().clear();
+    reconcile_copies(&guest, &harness.api_tx, Some(&groups));
+
+    assert!(
+        crate::guest::mirror::get_in(
+            &guest.dir,
+            crate::guest::mirror::MirrorPartition::Folder,
+            "relay-pre-rename-out-1",
+        )
+        .is_some(),
+        "rolled-back coordinator omitting pre-rename outbound row MUST NOT delete folder copy"
+    );
+    assert!(
+        crate::guest::mirror::witnessed_with_gen_in(
+            &guest.dir,
+            crate::guest::mirror::MirrorPartition::Folder,
+        )
+        .unwrap()
+        .iter()
+        .any(|(item, _)| item.id == "relay-pre-rename-out-1"),
+        "rolled-back coordinator omitting pre-rename outbound row MUST NOT delete folder witness"
     );
 }

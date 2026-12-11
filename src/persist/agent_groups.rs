@@ -54,6 +54,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct PendingIncarnationCommit {
     post_index_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    continuity_token: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     incarnations: BTreeMap<String, String>,
 }
@@ -64,6 +66,8 @@ struct FolderIncarnationsFile {
     incarnations: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_index_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_continuity_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending: Option<PendingIncarnationCommit>,
 }
@@ -83,6 +87,13 @@ struct IndexFile {
     /// next write. Never sent to clients.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     cleared_names: BTreeMap<String, String>,
+    /// Random continuity marker written by upgraded daemons whenever folder
+    /// incarnations are tracked in [`INCARNATIONS_FILE`]. Base daemons ignore
+    /// unknown fields on read and omit it on write, so a rollback reset from
+    /// revision 0 recreating identical folders and stars at revision 1 never
+    /// reproduces the same `index.json` bytes or continuity marker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    continuity_token: Option<String>,
     /// Legacy inline incarnation map read for migration from earlier builds.
     /// New writes persist incarnations in [`INCARNATIONS_FILE`] instead so
     /// base-binary rewrites of `index.json` during rollback never drop them.
@@ -422,19 +433,58 @@ impl AgentGroupsStore {
             } else {
                 return Ok(FolderEnsureOutcome::NotFound);
             };
-        let mut effective =
+        let effective_before =
             merge_effective_incarnations(&index, Some(index_sha256.as_str()), &sidecar);
+        let mut effective = effective_before.clone();
         let needs_mint = effective.get(&resolved_id).is_none_or(|inc| inc.is_empty());
         if needs_mint {
             effective.insert(resolved_id.clone(), new_folder_incarnation());
         }
-        let next_sidecar = FolderIncarnationsFile {
-            incarnations: effective.clone(),
-            last_index_sha256: Some(index_sha256),
-            pending: None,
-        };
-        if needs_mint || sidecar != next_sidecar {
-            save_incarnations_sidecar(&self.root, &next_sidecar)?;
+        let existing_token = index
+            .continuity_token
+            .as_deref()
+            .filter(|tok| !tok.is_empty())
+            .map(str::to_string);
+        if existing_token.is_none() {
+            // Stamp a random continuity token into `index.json` without bumping
+            // `revision`, staging `pending` first so unlocked readers see
+            // uninterrupted continuity across the atomic rename.
+            let new_token = new_folder_incarnation();
+            index.continuity_token = Some(new_token.clone());
+            index.folder_incarnations.clear();
+            let index_json = serde_json::to_string_pretty(&index)?;
+            let new_index_sha256 = sha256_hex(index_json.as_bytes());
+            let staged_sidecar = FolderIncarnationsFile {
+                incarnations: effective_before,
+                last_index_sha256: Some(index_sha256),
+                last_continuity_token: None,
+                pending: Some(PendingIncarnationCommit {
+                    post_index_sha256: new_index_sha256.clone(),
+                    continuity_token: Some(new_token.clone()),
+                    incarnations: effective.clone(),
+                }),
+            };
+            save_incarnations_sidecar(&self.root, &staged_sidecar)?;
+            super::devices::save_owner_only_bytes(&path, index_json.as_bytes())?;
+            let final_sidecar = FolderIncarnationsFile {
+                incarnations: effective.clone(),
+                last_index_sha256: Some(new_index_sha256),
+                last_continuity_token: Some(new_token),
+                pending: None,
+            };
+            if let Err(err) = save_incarnations_sidecar(&self.root, &final_sidecar) {
+                tracing::warn!(err = %err, "failed to finalize folder incarnations sidecar after continuity stamp");
+            }
+        } else {
+            let next_sidecar = FolderIncarnationsFile {
+                incarnations: effective.clone(),
+                last_index_sha256: Some(index_sha256),
+                last_continuity_token: existing_token,
+                pending: None,
+            };
+            if needs_mint || sidecar != next_sidecar {
+                save_incarnations_sidecar(&self.root, &next_sidecar)?;
+            }
         }
         index.folder_incarnations = effective;
         Ok(FolderEnsureOutcome::Found {
@@ -481,9 +531,15 @@ impl AgentGroupsStore {
                 .unwrap_or_else(new_folder_incarnation);
             next_incarnations.insert(folder.id.clone(), inc);
         }
+        let old_continuity_token = index
+            .continuity_token
+            .as_deref()
+            .filter(|tok| !tok.is_empty())
+            .map(str::to_string);
         index.revision += 1;
         index.folders = folders;
         index.stars = stars;
+        index.continuity_token = (!next_incarnations.is_empty()).then(new_folder_incarnation);
         index.folder_incarnations.clear();
         // A remembered clear whose name the owner has since unfiled must
         // not move a later folder or star of that name.
@@ -505,8 +561,10 @@ impl AgentGroupsStore {
         let staged_sidecar = FolderIncarnationsFile {
             incarnations: effective_before,
             last_index_sha256: old_index_sha256,
+            last_continuity_token: old_continuity_token,
             pending: Some(PendingIncarnationCommit {
                 post_index_sha256: new_index_sha256.clone(),
+                continuity_token: index.continuity_token.clone(),
                 incarnations: next_incarnations.clone(),
             }),
         };
@@ -522,6 +580,7 @@ impl AgentGroupsStore {
         let final_sidecar = FolderIncarnationsFile {
             incarnations: next_incarnations.clone(),
             last_index_sha256: Some(new_index_sha256),
+            last_continuity_token: index.continuity_token.clone(),
             pending: None,
         };
         if !next_incarnations.is_empty() || self.root.join(INCARNATIONS_FILE).exists() {
@@ -615,6 +674,12 @@ impl AgentGroupsStore {
             .cleared_names
             .retain(|terminal_id, _| exists(terminal_id));
         if changed || index.cleared_names.len() != remembered {
+            let old_continuity_token = index
+                .continuity_token
+                .as_deref()
+                .filter(|tok| !tok.is_empty())
+                .map(str::to_string);
+            index.continuity_token = (!effective.is_empty()).then(new_folder_incarnation);
             index.folder_incarnations.clear();
             let index_json = serde_json::to_string_pretty(&index)?;
             let new_index_sha256 = sha256_hex(index_json.as_bytes());
@@ -624,8 +689,10 @@ impl AgentGroupsStore {
                 let staged_sidecar = FolderIncarnationsFile {
                     incarnations: effective.clone(),
                     last_index_sha256: old_index_sha256,
+                    last_continuity_token: old_continuity_token,
                     pending: Some(PendingIncarnationCommit {
                         post_index_sha256: new_index_sha256.clone(),
+                        continuity_token: index.continuity_token.clone(),
                         incarnations: effective.clone(),
                     }),
                 };
@@ -637,6 +704,7 @@ impl AgentGroupsStore {
                 let updated_sidecar = FolderIncarnationsFile {
                     incarnations: effective,
                     last_index_sha256: Some(new_index_sha256),
+                    last_continuity_token: index.continuity_token.clone(),
                     pending: None,
                 };
                 if let Err(err) = save_incarnations_sidecar(&self.root, &updated_sidecar) {
@@ -704,23 +772,35 @@ fn merge_effective_incarnations(
     index_sha256: Option<&str>,
     sidecar: &FolderIncarnationsFile,
 ) -> BTreeMap<String, String> {
-    let source_map: Option<&BTreeMap<String, String>> =
-        if let Some(pending) = sidecar.pending.as_ref().filter(|pending| {
+    let index_token = index
+        .continuity_token
+        .as_deref()
+        .filter(|tok| !tok.is_empty());
+    let source_map: Option<&BTreeMap<String, String>> = if let Some(pending) =
+        sidecar.pending.as_ref().filter(|pending| {
             index_sha256.is_some_and(|sha| sha == pending.post_index_sha256.as_str())
+                && pending
+                    .continuity_token
+                    .as_deref()
+                    .is_none_or(|tok| index_token == Some(tok))
         }) {
-            Some(&pending.incarnations)
-        } else if sidecar.last_index_sha256.is_some()
-            && sidecar.last_index_sha256.as_deref() == index_sha256
-        {
-            Some(&sidecar.incarnations)
-        } else if sidecar.last_index_sha256.is_none()
-            && sidecar.pending.is_none()
-            && sidecar.incarnations.is_empty()
-        {
-            Some(&index.folder_incarnations)
-        } else {
-            None
-        };
+        Some(&pending.incarnations)
+    } else if sidecar.last_index_sha256.is_some()
+        && sidecar.last_index_sha256.as_deref() == index_sha256
+        && sidecar
+            .last_continuity_token
+            .as_deref()
+            .is_none_or(|tok| index_token == Some(tok))
+    {
+        Some(&sidecar.incarnations)
+    } else if sidecar.last_index_sha256.is_none()
+        && sidecar.pending.is_none()
+        && sidecar.incarnations.is_empty()
+    {
+        Some(&index.folder_incarnations)
+    } else {
+        None
+    };
 
     let mut merged = BTreeMap::new();
     let Some(source) = source_map else {
@@ -1357,6 +1437,7 @@ mod tests {
             folders: vec![folder("f1", "Reviews Renamed", 0, &["alpha", "beta"])],
             stars: Vec::new(),
             cleared_names: BTreeMap::new(),
+            continuity_token: Some("tok-post".into()),
             folder_incarnations: BTreeMap::new(),
         };
         let post_json = serde_json::to_string_pretty(&post_index).unwrap();
@@ -1364,8 +1445,10 @@ mod tests {
         let staged = FolderIncarnationsFile {
             incarnations: BTreeMap::from([("f1".to_string(), inc1.clone())]),
             last_index_sha256: Some(pre_sha),
+            last_continuity_token: None,
             pending: Some(PendingIncarnationCommit {
                 post_index_sha256: post_sha,
+                continuity_token: Some("tok-post".into()),
                 incarnations: BTreeMap::from([("f1".to_string(), inc1.clone())]),
             }),
         };
@@ -1458,5 +1541,88 @@ mod tests {
             .unwrap()
             .expect("written empty index must return Some");
         assert!(existing.groups.folders.is_empty());
+    }
+
+    /// [7] P1 (Round 6): Resetting `index.json` during rollback (missing or
+    /// corrupt -> base daemon reads revision 0 -> owner recreates the EXACT
+    /// identical folder and stars at revision 1) MUST fail closed and NEVER
+    /// revive an old folder grant or pending invite.
+    #[cfg(unix)]
+    #[test]
+    fn rollback_reset_and_rev1_recreate_of_identical_folder_fails_closed() {
+        // Case A: Folder originally created by a base daemon at rev 1 (no
+        // continuity_token), then first shared on upgraded daemon via
+        // `ensure_folder_incarnation_matching`.
+        {
+            let fixture = Fixture::new();
+            let store = fixture.store();
+            let base_rev1 = serde_json::json!({
+                "revision": 1,
+                "folders": [{ "id": "f1", "name": "Reviews", "order": 0, "members": ["alpha"] }],
+                "stars": ["star-1"],
+            });
+            let base_rev1_bytes = serde_json::to_vec_pretty(&base_rev1).unwrap();
+            fs::create_dir_all(&fixture.root).unwrap();
+            fs::write(fixture.root.join(INDEX_FILE), &base_rev1_bytes).unwrap();
+
+            let FolderEnsureOutcome::Found { snapshot, .. } = store
+                .ensure_folder_incarnation_matching("f1", false)
+                .unwrap()
+            else {
+                panic!("expected folder f1");
+            };
+            assert_eq!(
+                snapshot.groups.revision, 1,
+                "continuity stamp must not bump client-visible revision"
+            );
+            let inc1 = snapshot.incarnation("f1").unwrap().to_string();
+
+            // Rollback: index.json is deleted/corrupted, base daemon reads rev 0
+            // and recreates the EXACT byte-for-byte rev-1 JSON (without
+            // `continuity_token`)!
+            fs::remove_file(fixture.root.join(INDEX_FILE)).unwrap();
+            fs::write(fixture.root.join(INDEX_FILE), &base_rev1_bytes).unwrap();
+
+            let after_upgrade = store.try_get_snapshot().unwrap();
+            assert!(
+                after_upgrade.folder_matching("f1", Some(&inc1)).is_none(),
+                "base rev-0 -> rev-1 recreation of identical folder must NEVER revive old grant"
+            );
+        }
+
+        // Case B: Folder originally created by upgraded `set(0, ...)` at rev 1,
+        // then wiped/recreated identically at rev 1 by a base daemon.
+        {
+            let fixture = Fixture::new();
+            let store = fixture.store();
+            store
+                .set(
+                    0,
+                    vec![folder("f1", "Reviews", 0, &["alpha"])],
+                    names(&["star-1"]),
+                    all,
+                )
+                .unwrap();
+            let snap1 = store.try_get_snapshot().unwrap();
+            assert_eq!(snap1.groups.revision, 1);
+            let inc1 = snap1.incarnation("f1").unwrap().to_string();
+
+            let base_rev1 = serde_json::json!({
+                "revision": 1,
+                "folders": [{ "id": "f1", "name": "Reviews", "order": 0, "members": ["alpha"] }],
+                "stars": ["star-1"],
+            });
+            fs::write(
+                fixture.root.join(INDEX_FILE),
+                serde_json::to_vec_pretty(&base_rev1).unwrap(),
+            )
+            .unwrap();
+
+            let after_upgrade = store.try_get_snapshot().unwrap();
+            assert!(
+                after_upgrade.folder_matching("f1", Some(&inc1)).is_none(),
+                "recreating identical rev-1 index on base daemon must fail closed"
+            );
+        }
     }
 }
