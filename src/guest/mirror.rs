@@ -221,6 +221,19 @@ fn load_legacy_mirror_auth_lenient_unlocked(dir: &Path) -> HashMap<String, Legac
     })
 }
 
+/// Strict read of `legacy-gram-mirror-auth.json` for destructive Legacy
+/// copy/witness pruning: returns `Ok(empty)` only when absent, and `Err` when
+/// the file exists but cannot be read or decoded so unrelated cleanup defers
+/// instead of pruning valid records whose inline authorship was stripped.
+fn load_legacy_mirror_auth_strict_unlocked(
+    dir: &Path,
+) -> io::Result<HashMap<String, LegacyMirrorAuthMeta>> {
+    if !dir.join(LEGACY_MIRROR_AUTH_FILE).exists() {
+        return Ok(HashMap::new());
+    }
+    store::load_side_unlocked(dir, LEGACY_MIRROR_AUTH_FILE)
+}
+
 fn record_legacy_mirror_auth_unlocked(dir: &Path, item: &GramItem, modern_owner_post: bool) {
     let mut auth_map = match store::load_side_unlocked::<HashMap<String, LegacyMirrorAuthMeta>>(
         dir,
@@ -319,41 +332,173 @@ struct Witness {
 struct RelaySendCutoff {
     request_id: String,
     first_sent_ms: u64,
+    /// `true` once an upgraded coordinator explicitly confirmed this delivery
+    /// created a new message (`replayed == Some(false)`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    confirmed: bool,
+    /// `true` once an attempt without a prior confirmed cutoff received a
+    /// replay (`replayed == Some(true)`) or an older-coordinator reply
+    /// (`replayed == None`), ensuring subsequent retries stay untrusted.
+    #[serde(default, skip_serializing_if = "is_false")]
+    untrusted: bool,
+    /// Original source-host sender recorded when the original send succeeded,
+    /// so confirmed replays preserve original provenance instead of inferring
+    /// it from a retrying occupant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender: Option<GramSender>,
+    /// Coordinator message ID confirmed for this delivery, so a confirmed entry
+    /// is only reused on retries of that exact message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    message_id: Option<String>,
 }
 
-/// Durably record `now_ms` as the first source-host send timestamp for the
-/// exact untrimmed `request_id` (matching `app/api/gram.rs`'s idempotency hash
-/// key), or return the earlier timestamp already recorded for it so an
-/// idempotent retry after a lost acknowledgement never advances the acceptance
-/// cutoff. Returns `(cutoff_ms, existed)` where `existed` is `true` on an
-/// existing cache hit.
+/// Result of consulting `relay-send-cutoffs.json` before forwarding a relayed
+/// `gram.send`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RelaySendCutoffLookup {
+    /// Previously confirmed original send (`replayed == Some(false)`).
+    ConfirmedHit {
+        first_sent_ms: u64,
+        sender: Option<GramSender>,
+        message_id: Option<String>,
+    },
+    /// Previously recorded attempt whose outcome is not yet confirmed (e.g.
+    /// transport timeout) and was never rejected as untrusted.
+    UnconfirmedHit(u64),
+    /// First attempt recorded for this `request_id` (`confirmed == false`).
+    FreshAttempt(u64),
+    /// Previously rejected replay or unconfirmable older-coordinator reply.
+    Untrusted,
+}
+
+/// Durably record `now_ms` as an unconfirmed attempt timestamp for the exact
+/// untrimmed `request_id` (matching `app/api/gram.rs`'s idempotency hash key),
+/// or return the existing state for that `request_id`.
 pub(crate) fn record_or_get_relay_send_cutoff(
     dir: &Path,
     request_id: &str,
     now_ms: u64,
-) -> io::Result<(u64, bool)> {
+) -> io::Result<RelaySendCutoffLookup> {
     store::update_side(
         dir,
         RELAY_SEND_CUTOFFS_FILE,
         |entries: &mut Vec<RelaySendCutoff>| {
             if let Some(existing) = entries.iter().find(|entry| entry.request_id == request_id) {
-                return ((existing.first_sent_ms, true), false);
+                let lookup = if existing.untrusted {
+                    RelaySendCutoffLookup::Untrusted
+                } else if existing.confirmed {
+                    RelaySendCutoffLookup::ConfirmedHit {
+                        first_sent_ms: existing.first_sent_ms,
+                        sender: existing.sender.clone(),
+                        message_id: existing.message_id.clone(),
+                    }
+                } else {
+                    RelaySendCutoffLookup::UnconfirmedHit(existing.first_sent_ms)
+                };
+                return (lookup, false);
             }
             entries.push(RelaySendCutoff {
                 request_id: request_id.to_string(),
                 first_sent_ms: now_ms,
+                confirmed: false,
+                untrusted: false,
+                sender: None,
+                message_id: None,
             });
             while entries.len() > MAX_RELAY_SEND_CUTOFFS {
                 entries.remove(0);
             }
-            ((now_ms, false), true)
+            (RelaySendCutoffLookup::FreshAttempt(now_ms), true)
         },
     )
+}
+
+/// Mark `request_id` as a confirmed original send (`replayed == Some(false)`)
+/// and record its original sender provenance so later retries can reuse both
+/// safely.
+pub(crate) fn confirm_relay_send_cutoff(
+    dir: &Path,
+    request_id: &str,
+    message_id: &str,
+    confirmed_ms: u64,
+    sender: &GramSender,
+) {
+    let _ = store::update_side(
+        dir,
+        RELAY_SEND_CUTOFFS_FILE,
+        |entries: &mut Vec<RelaySendCutoff>| {
+            if let Some(existing) = entries
+                .iter_mut()
+                .find(|entry| entry.request_id == request_id)
+            {
+                let same_message = existing
+                    .message_id
+                    .as_deref()
+                    .is_none_or(|id| id == message_id);
+                let next_ts = if same_message {
+                    existing.first_sent_ms.min(confirmed_ms)
+                } else {
+                    confirmed_ms
+                };
+                let changed = !existing.confirmed
+                    || existing.untrusted
+                    || existing.first_sent_ms != next_ts
+                    || existing.sender.as_ref() != Some(sender)
+                    || existing.message_id.as_deref() != Some(message_id);
+                existing.first_sent_ms = next_ts;
+                existing.confirmed = true;
+                existing.untrusted = false;
+                existing.sender = Some(sender.clone());
+                existing.message_id = Some(message_id.to_string());
+                return ((), changed);
+            }
+            entries.push(RelaySendCutoff {
+                request_id: request_id.to_string(),
+                first_sent_ms: confirmed_ms,
+                confirmed: true,
+                untrusted: false,
+                sender: Some(sender.clone()),
+                message_id: Some(message_id.to_string()),
+            });
+            while entries.len() > MAX_RELAY_SEND_CUTOFFS {
+                entries.remove(0);
+            }
+            ((), true)
+        },
+    );
+}
+
+/// Mark an unconfirmed `request_id` entry untrusted after a rejected replay
+/// (`replayed == Some(true)`) or older-coordinator reply (`replayed == None`),
+/// so subsequent retries never mistake the rejected retry's timestamp for a
+/// trusted cache hit. Never downgrades an already-confirmed original send.
+pub(crate) fn mark_relay_send_cutoff_untrusted(dir: &Path, request_id: &str) {
+    if !dir.join(RELAY_SEND_CUTOFFS_FILE).exists() {
+        return;
+    }
+    let _ = store::update_side(
+        dir,
+        RELAY_SEND_CUTOFFS_FILE,
+        |entries: &mut Vec<RelaySendCutoff>| {
+            if let Some(existing) = entries
+                .iter_mut()
+                .find(|entry| entry.request_id == request_id)
+            {
+                if existing.confirmed || existing.untrusted {
+                    return ((), false);
+                }
+                existing.untrusted = true;
+                return ((), true);
+            }
+            ((), false)
+        },
+    );
 }
 
 /// Remove a failed attempt's cutoff entry when the coordinator returned a
 /// deterministic error (not a transport timeout where delivery is unknown), so
 /// failed attempts cannot evict real sends from the bounded cutoff cache.
+/// Never removes an already-confirmed or untrusted entry.
 pub(crate) fn forget_relay_send_cutoff(dir: &Path, request_id: &str) {
     if !dir.join(RELAY_SEND_CUTOFFS_FILE).exists() {
         return;
@@ -363,24 +508,32 @@ pub(crate) fn forget_relay_send_cutoff(dir: &Path, request_id: &str) {
         RELAY_SEND_CUTOFFS_FILE,
         |entries: &mut Vec<RelaySendCutoff>| {
             let before = entries.len();
-            entries.retain(|entry| entry.request_id != request_id);
+            entries.retain(|entry| {
+                entry.request_id != request_id || entry.confirmed || entry.untrusted
+            });
             ((), entries.len() != before)
         },
     );
 }
 
 /// Earliest effective guest cutoff (`local_received_unix_ms.unwrap_or(created_unix_ms)`)
-/// already recorded in any mirror or witness partition for `message_id`, if any.
-/// Always includes pre-upgrade copies and witnesses lacking `local_received_unix_ms`
-/// so a relay retry never overwrites an existing effective cutoff with a later clock.
-pub(crate) fn earliest_local_cutoff_for_message(dir: &Path, message_id: &str) -> Option<u64> {
+/// and preserved original [`GramSender`] already recorded in any mirror or
+/// witness partition for `message_id`, if any.
+pub(crate) fn existing_relayed_provenance_for_message(
+    dir: &Path,
+    message_id: &str,
+) -> Option<(u64, Option<GramSender>)> {
     let mut earliest: Option<u64> = None;
+    let mut sender: Option<GramSender> = None;
     for partition in [MirrorPartition::Legacy, MirrorPartition::Folder] {
         if let Ok(copies) = load_copies_in(dir, partition) {
             for copy in copies {
                 if copy.item.id == message_id {
                     let ts = copy.item.guest_cutoff_unix_ms();
                     earliest = Some(earliest.map_or(ts, |prev| prev.min(ts)));
+                    if sender.is_none() {
+                        sender = copy.item.sender;
+                    }
                 }
             }
         }
@@ -389,11 +542,23 @@ pub(crate) fn earliest_local_cutoff_for_message(dir: &Path, message_id: &str) ->
                 if witness.item.id == message_id {
                     let ts = witness.item.guest_cutoff_unix_ms();
                     earliest = Some(earliest.map_or(ts, |prev| prev.min(ts)));
+                    if sender.is_none() {
+                        sender = witness.item.sender;
+                    }
                 }
             }
         }
     }
-    earliest
+    earliest.map(|ts| (ts, sender))
+}
+
+/// Earliest effective guest cutoff (`local_received_unix_ms.unwrap_or(created_unix_ms)`)
+/// already recorded in any mirror or witness partition for `message_id`, if any.
+/// Always includes pre-upgrade copies and witnesses lacking `local_received_unix_ms`
+/// so a relay retry never overwrites an existing effective cutoff with a later clock.
+#[cfg(test)]
+pub(crate) fn earliest_local_cutoff_for_message(dir: &Path, message_id: &str) -> Option<u64> {
+    existing_relayed_provenance_for_message(dir, message_id).map(|(ts, _)| ts)
 }
 
 /// Keep a copy of `item` in the legacy partition (single-agent guests / tests).
@@ -573,17 +738,21 @@ pub(crate) fn add_in(
     item: GramItem,
     bytes: Option<&[u8]>,
 ) -> io::Result<()> {
-    add_with_guard_in(dir, partition, item, bytes, None).map(|_| ())
+    add_with_guard_in(dir, partition, item, bytes, None, None).map(|_| ())
 }
 
-/// Conditionally backfill `item` into `partition` ONLY if both the current copy
-/// generation and witness generation for `item.id` in `partition` still match
-/// the pre-query `(expected_copy_gen, expected_witness_gen)` values. Returns
-/// `Ok(true)` if written, or `Ok(false)` if a concurrent replacement or deletion
-/// invalidated the stale backfill.
-pub(crate) fn add_if_generation_matches_in(
+/// Conditionally backfill `item` into `partition` ONLY if:
+/// 1. `guest_id` is STILL active (`!revoked`) and STILL has `share_gram == true`
+///    under the same store lock (preventing a stale backfill from recreating a
+///    copy after sharing was turned off while the attachment download ran), AND
+/// 2. both the current copy generation and witness generation for `item.id` in
+///    `partition` still match the pre-query `(expected_copy_gen, expected_witness_gen)`.
+///
+/// Returns `Ok(true)` if written, or `Ok(false)` if invalidated.
+pub(crate) fn add_backfill_if_live_sharing_in(
     dir: &Path,
     partition: MirrorPartition,
+    guest_id: &str,
     item: GramItem,
     bytes: Option<&[u8]>,
     expected_copy_gen: Option<u64>,
@@ -595,6 +764,7 @@ pub(crate) fn add_if_generation_matches_in(
         item,
         bytes,
         Some((expected_copy_gen, expected_witness_gen)),
+        Some(guest_id),
     )
 }
 
@@ -604,6 +774,7 @@ fn add_with_guard_in(
     item: GramItem,
     bytes: Option<&[u8]>,
     expected_gens: Option<(Option<u64>, Option<u64>)>,
+    require_sharing_guest_id: Option<&str>,
 ) -> io::Result<bool> {
     match (&item.file, bytes) {
         (None, None) => {}
@@ -628,6 +799,12 @@ fn add_with_guard_in(
     let written = blob.clone();
     let blobs_dir = partition.files_dir(dir);
     let updated: io::Result<Option<Vec<Copy>>> = store::with_lock(dir, || {
+        if let Some(guest_id) = require_sharing_guest_id {
+            let is_folder = partition == MirrorPartition::Folder;
+            if !store::is_guest_sharing_gram_unlocked(dir, is_folder, guest_id)? {
+                return Ok(None);
+            }
+        }
         let mut copies: Vec<Copy> = store::load_side_unlocked(dir, partition.mirror_file())?;
         if let Some((expected_copy_gen, expected_witness_gen)) = expected_gens {
             let current_copy_gen = copies
@@ -692,6 +869,9 @@ fn add_with_guard_in(
         if let Some(auth_item) = item_for_auth {
             let modern = is_trackable_modern_owner_post(&auth_item);
             record_legacy_mirror_auth_unlocked(dir, &auth_item, modern);
+            if !dropped.is_empty() {
+                prune_legacy_mirror_auth_unlocked(dir);
+            }
         }
         Ok(Some(dropped))
     });
@@ -727,13 +907,18 @@ pub(crate) fn witness_in(dir: &Path, partition: MirrorPartition, item: GramItem)
         let item_for_auth = (partition == MirrorPartition::Legacy).then(|| item.clone());
         items.push(Witness { item, generation });
         items.sort_by(|a, b| cmp_items(&a.item, &b.item));
+        let mut evicted = false;
         while items.len() > MAX_ITEMS {
             items.remove(0);
+            evicted = true;
         }
         store::save_side_unlocked(dir, partition.witness_file(), &items)?;
         if let Some(auth_item) = item_for_auth {
             let modern = is_trackable_modern_owner_post(&auth_item);
             record_legacy_mirror_auth_unlocked(dir, &auth_item, modern);
+            if evicted {
+                prune_legacy_mirror_auth_unlocked(dir);
+            }
         }
         Ok(())
     })
@@ -809,7 +994,7 @@ pub(crate) fn forget_witnessed_with_gen_in(
     store::with_lock(dir, || {
         let mut items: Vec<Witness> = store::load_side_unlocked(dir, file)?;
         if partition == MirrorPartition::Legacy && !items.is_empty() {
-            let auth_map = load_legacy_mirror_auth_lenient_unlocked(dir);
+            let auth_map = load_legacy_mirror_auth_strict_unlocked(dir)?;
             if !auth_map.is_empty() {
                 for witness in &mut items {
                     if let Some(meta) = auth_map.get(&witness.item.id) {
@@ -1029,7 +1214,7 @@ pub(crate) fn prune_with_gen_in(
     let dropped = store::with_lock(dir, || {
         let mut copies: Vec<Copy> = store::load_side_unlocked(dir, mirror_file)?;
         if partition == MirrorPartition::Legacy && !copies.is_empty() {
-            let auth_map = load_legacy_mirror_auth_lenient_unlocked(dir);
+            let auth_map = load_legacy_mirror_auth_strict_unlocked(dir)?;
             if !auth_map.is_empty() {
                 for copy in &mut copies {
                     if let Some(meta) = auth_map.get(&copy.item.id) {
@@ -1272,19 +1457,122 @@ mod tests {
     #[test]
     fn relay_send_cutoff_uses_exact_untrimmed_delivery_id() {
         let dir = store::tests::TempDir::new("cutoff-exact-id");
-        let (ts1, hit1) = record_or_get_relay_send_cutoff(&dir.0, "send", 1_000).unwrap();
-        assert_eq!((ts1, hit1), (1_000, false));
-        let (ts2, hit2) = record_or_get_relay_send_cutoff(&dir.0, " send ", 5_000).unwrap();
+        let hit1 = record_or_get_relay_send_cutoff(&dir.0, "send", 1_000).unwrap();
+        assert_eq!(hit1, RelaySendCutoffLookup::FreshAttempt(1_000));
+        let hit2 = record_or_get_relay_send_cutoff(&dir.0, " send ", 5_000).unwrap();
         assert_eq!(
-            (ts2, hit2),
-            (5_000, false),
+            hit2,
+            RelaySendCutoffLookup::FreshAttempt(5_000),
             "padded delivery ID must NOT inherit trimmed ID's cutoff"
         );
-        let (ts1_retry, hit1_retry) =
-            record_or_get_relay_send_cutoff(&dir.0, "send", 9_000).unwrap();
-        assert_eq!((ts1_retry, hit1_retry), (1_000, true));
-        let (ts2_retry, hit2_retry) =
-            record_or_get_relay_send_cutoff(&dir.0, " send ", 9_000).unwrap();
-        assert_eq!((ts2_retry, hit2_retry), (5_000, true));
+        let hit1_retry = record_or_get_relay_send_cutoff(&dir.0, "send", 9_000).unwrap();
+        assert_eq!(hit1_retry, RelaySendCutoffLookup::UnconfirmedHit(1_000));
+        let hit2_retry = record_or_get_relay_send_cutoff(&dir.0, " send ", 9_000).unwrap();
+        assert_eq!(hit2_retry, RelaySendCutoffLookup::UnconfirmedHit(5_000));
+    }
+
+    /// [11] P2: When `legacy-gram-mirror-auth.json` is unreadable/corrupt,
+    /// serving stays fail-closed while destructive Legacy copy & witness
+    /// pruning MUST defer (return `Err` without deleting records).
+    #[test]
+    fn unreadable_legacy_auth_sidecar_defers_pruning_while_serving_fails_closed() {
+        let dir = store::tests::TempDir::new("unreadable-legacy-auth-defer");
+        let mut item = item_with_file(b"hello");
+        item.direction = GramDirection::OwnerToAgent;
+        item.from = "Alice (guest)".into();
+        item.to = Some("llm-opt".into());
+        item.posted_by_guest_id = Some("guest-1".into());
+        item.file = None;
+
+        add_in(&dir.0, MirrorPartition::Legacy, item.clone(), None).unwrap();
+        witness_in(&dir.0, MirrorPartition::Legacy, item.clone()).unwrap();
+
+        // Simulate rolled-back base binary stripping `posted_by_guest_id` from
+        // `gram-mirror.json` and `gram-witnessed.json` while the sidecar retains it.
+        let mut stripped = item.clone();
+        stripped.posted_by_guest_id = None;
+        let copies_raw = serde_json::to_vec(&vec![Copy {
+            item: stripped.clone(),
+            blob: None,
+            generation: 1,
+        }])
+        .unwrap();
+        let witnesses_raw = serde_json::to_vec(&vec![Witness {
+            item: stripped,
+            generation: 1,
+        }])
+        .unwrap();
+        store::write_private(&dir.0.join(MIRROR_FILE), &copies_raw).unwrap();
+        store::write_private(&dir.0.join(WITNESS_FILE), &witnesses_raw).unwrap();
+
+        // Corrupt `legacy-gram-mirror-auth.json`.
+        store::write_private(&dir.0.join(LEGACY_MIRROR_AUTH_FILE), b"{corrupt-auth").unwrap();
+
+        // Serving stays fail-closed (stripped record has `posted_by_guest_id: None`).
+        let served = load_in(&dir.0, MirrorPartition::Legacy).unwrap();
+        assert_eq!(served.len(), 1);
+        assert_eq!(served[0].posted_by_guest_id, None);
+
+        // Destructive pruning MUST return `Err` and leave both copy & witness intact!
+        assert!(
+            prune_in(&dir.0, MirrorPartition::Legacy, |it| {
+                it.posted_by_guest_id.as_deref() == Some("guest-1")
+            })
+            .is_err(),
+            "prune_in must defer on unreadable legacy-gram-mirror-auth.json"
+        );
+        assert!(
+            forget_witnessed_in(&dir.0, MirrorPartition::Legacy, |it| {
+                it.posted_by_guest_id.as_deref() == Some("guest-1")
+            })
+            .is_err(),
+            "forget_witnessed_in must defer on unreadable legacy-gram-mirror-auth.json"
+        );
+        assert_eq!(
+            load_in(&dir.0, MirrorPartition::Legacy).unwrap().len(),
+            1,
+            "copy must survive deferred prune"
+        );
+        assert_eq!(
+            witnessed_with_gen_in(&dir.0, MirrorPartition::Legacy)
+                .unwrap()
+                .len(),
+            1,
+            "witness must survive deferred prune"
+        );
+    }
+
+    /// [19] P3: Capacity eviction in Legacy copy & witness logs MUST retire
+    /// evicted IDs from `legacy-gram-mirror-auth.json` once neither bounded
+    /// log retains them.
+    #[test]
+    fn capacity_eviction_retires_entries_from_legacy_mirror_auth_sidecar() {
+        let dir = store::tests::TempDir::new("legacy-auth-bounded");
+        let total = MAX_ITEMS + 5;
+        for idx in 0..total {
+            let mut item = item_with_file(b"x");
+            item.id = format!("m-{idx:04}");
+            item.file = None;
+            item.created_unix_ms = idx as u64 + 1;
+            item.local_received_unix_ms = Some(idx as u64 + 1);
+            add_in(&dir.0, MirrorPartition::Legacy, item.clone(), None).unwrap();
+            witness_in(&dir.0, MirrorPartition::Legacy, item).unwrap();
+        }
+        let auth_map: HashMap<String, LegacyMirrorAuthMeta> =
+            serde_json::from_slice(&std::fs::read(dir.0.join(LEGACY_MIRROR_AUTH_FILE)).unwrap())
+                .unwrap();
+        assert!(
+            auth_map.len() <= MAX_ITEMS,
+            "legacy-gram-mirror-auth.json must stay bounded by MAX_ITEMS ({MAX_ITEMS}), got {}",
+            auth_map.len()
+        );
+        assert!(
+            !auth_map.contains_key("m-0000"),
+            "oldest evicted ID must be retired from legacy-gram-mirror-auth.json"
+        );
+        assert!(
+            auth_map.contains_key(&format!("m-{:04}", total - 1)),
+            "newest retained ID must remain in legacy-gram-mirror-auth.json"
+        );
     }
 }

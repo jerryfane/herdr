@@ -148,13 +148,21 @@ pub struct GramPostParams {
     #[serde(skip)]
     #[schemars(skip)]
     pub target_terminal_id: Option<String>,
-    /// Internal only: set by `gram.relay` (`GramRelayCall::Post`) or local
-    /// `guest_gate` to pin a guest post's recipient occupant (`terminal_id`,
-    /// agent kind, session, `agent_incarnation`) on `GramItem` + `gram-auth.json`.
-    /// Never read from the wire.
+    /// Internal only: commit-time expected occupant guard (and, when
+    /// `bind_recipient_occupant` is `true`, the durable recipient occupant
+    /// persisted on `GramItem` + `gram-auth.json`). For single-agent guest
+    /// posts `bind_recipient_occupant` stays `false` so a new conversation in
+    /// the same terminal can still read its mailbox while commit-time
+    /// occupant checks still reject an agent-kind swap. Never read from the wire.
     #[serde(skip)]
     #[schemars(skip)]
     pub target_occupant: Option<super::OccupantIdentity>,
+    /// Internal only: when `true`, persist the verified recipient occupant onto
+    /// `GramItem::recipient_occupant` (used for folder-share posts). Never read
+    /// from the wire.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub bind_recipient_occupant: bool,
     /// Internal only: set by the owner-browser gate (`owner_gate`) to confine
     /// `gram.post` to this machine (no relayed/remote replies, no federated
     /// prompts, and no `gitmoot` dispatch). Never read from the wire.

@@ -12,6 +12,8 @@ pub(crate) mod agent_view;
 mod agents;
 pub(crate) use agents::{AGENT_START_SETTLE_DELAY, MAX_AGENT_START_TIMEOUT};
 mod api;
+#[cfg(unix)]
+pub(crate) use api::agents::ActiveGuestFolderScope;
 #[cfg(test)]
 pub(crate) use api::gram_notify::{GramNotifyJob, GramNotifyRunner, NotifyRoute};
 #[cfg(test)]

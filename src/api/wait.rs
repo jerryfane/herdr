@@ -822,7 +822,8 @@ fn wait_for_resolved_agent(
         .cloned();
     let expected_agent = wait.initial.agent.clone();
     let pane_id = wait.initial.pane_id.clone();
-    let mut last_authorized = wait.initial.clone();
+    let mut last_authorized: Option<crate::api::schema::AgentInfo> =
+        scope.map(|_| wait.initial.clone());
     let mut last_event_sequence = wait.last_event_sequence;
 
     loop {
@@ -845,14 +846,38 @@ fn wait_for_resolved_agent(
                     if released {
                         if scope.is_some() {
                             // Require a successful folder scope recheck before
-                            // disclosing any newly observed terminal status.
-                            // On ANY probe error (scope loss, timeout, or app
-                            // loop unavailable), stop observing and keep the
-                            // last authorized receipt without disclosing
-                            // `final_status`.
-                            if agent_get_scoped(&request_id, &wait.target, scope, api_tx).is_err() {
+                            // disclosing any newly observed terminal status,
+                            // bounded by the caller's remaining wait deadline.
+                            // On ANY probe error (scope loss, timeout, budget
+                            // exhausted, or app loop unavailable), stop
+                            // observing and keep the last authorized receipt
+                            // without disclosing `final_status`.
+                            let probe_timeout = match deadline {
+                                Some(deadline) => match deadline
+                                    .checked_duration_since(std::time::Instant::now())
+                                {
+                                    Some(remaining) if !remaining.is_zero() => {
+                                        remaining.min(APP_RESPONSE_TIMEOUT)
+                                    }
+                                    _ => {
+                                        return Ok(Some(AgentWaitOutcome::ScopeLost(Box::new(
+                                            last_authorized.unwrap_or_else(|| wait.initial.clone()),
+                                        ))));
+                                    }
+                                },
+                                None => APP_RESPONSE_TIMEOUT,
+                            };
+                            if agent_get_with_timeout(
+                                &request_id,
+                                &wait.target,
+                                scope,
+                                api_tx,
+                                probe_timeout,
+                            )
+                            .is_err()
+                            {
                                 return Ok(Some(AgentWaitOutcome::ScopeLost(Box::new(
-                                    last_authorized,
+                                    last_authorized.unwrap_or_else(|| wait.initial.clone()),
                                 ))));
                             }
                         }
@@ -914,14 +939,15 @@ fn wait_for_resolved_agent(
                 Ok(agent) => agent,
                 Err(response) => {
                     if scope.is_some() && is_guest_scope_loss_error(&response) {
-                        return Ok(Some(AgentWaitOutcome::ScopeLost(Box::new(last_authorized))));
+                        return Ok(Some(AgentWaitOutcome::ScopeLost(Box::new(
+                            last_authorized.unwrap_or_else(|| wait.initial.clone()),
+                        ))));
                     }
                     return agent_wait_probe_error(response)
                         .map(AgentWaitOutcome::Response)
                         .map(Some);
                 }
             };
-            last_authorized = current.clone();
             if !agent_wait_identity_matches(
                 &current,
                 &expected_terminal_id,
@@ -940,6 +966,9 @@ fn wait_for_resolved_agent(
             if agent_wait_matches(&current, &wait.until, wait.after_state_change_seq) {
                 return Ok(Some(AgentWaitOutcome::Matched(Box::new(current))));
             }
+            if scope.is_some() {
+                last_authorized = Some(current);
+            }
         }
 
         if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
@@ -947,7 +976,9 @@ fn wait_for_resolved_agent(
                 Ok(agent) => agent,
                 Err(response) => {
                     if scope.is_some() && is_guest_scope_loss_error(&response) {
-                        return Ok(Some(AgentWaitOutcome::ScopeLost(Box::new(last_authorized))));
+                        return Ok(Some(AgentWaitOutcome::ScopeLost(Box::new(
+                            last_authorized.unwrap_or_else(|| wait.initial.clone()),
+                        ))));
                     }
                     return agent_wait_probe_error(response)
                         .map(AgentWaitOutcome::Response)
@@ -2907,6 +2938,83 @@ mod tests {
             }
             AgentWaitOutcome::Response(resp) => {
                 panic!("expected ScopeLost, got response: {resp}");
+            }
+        }
+    }
+
+    /// [14] P2: A scoped release-event authorization probe MUST be bounded by
+    /// the caller's remaining wait deadline rather than waiting a full
+    /// `APP_RESPONSE_TIMEOUT`, and retain `last_authorized` on exhaustion.
+    #[cfg(unix)]
+    #[test]
+    fn release_event_scope_probe_respects_remaining_wait_deadline() {
+        let (api_tx, _api_rx_stalled) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+        let event_hub = EventHub::default();
+        let initial = test_agent(crate::api::schema::AgentStatus::Working, 1);
+        let pane_id = initial.pane_id.clone();
+        let workspace_id = initial.workspace_id.clone();
+        let scope = ActiveGuestFolderScope {
+            folder_id: "f1".into(),
+            folder_incarnation: "inc-1".into(),
+            target: crate::api::schema::GuestFolderTarget::Terminal {
+                terminal_id: initial.terminal_id.clone(),
+                require_running: true,
+            },
+        };
+        let last_seq = event_hub.current_sequence();
+        event_hub.push(crate::api::schema::EventEnvelope {
+            event: crate::api::schema::EventKind::PaneAgentDetected,
+            data: EventData::PaneAgentDetected {
+                workspace_id,
+                pane_id,
+                agent: Some("claude".into()),
+                released: true,
+                final_status: Some(crate::api::schema::AgentStatus::Done),
+            },
+        });
+        let (client, _server, path) = local_stream_pair();
+        let mut client = ApiStream::Local(client);
+        let started = std::time::Instant::now();
+        let outcome = wait_for_resolved_agent(
+            "rel-budget".into(),
+            ResolvedAgentWait {
+                target: "reviewer".into(),
+                until: vec![crate::api::schema::AgentStatus::Done],
+                timeout_ms: Some(80),
+                initial: initial.clone(),
+                last_event_sequence: last_seq,
+                after_state_change_seq: None,
+                accept_transient_status: true,
+                timeout_kind: AgentWaitTimeoutKind::AfterSubmitted,
+            },
+            Some(&scope),
+            &mut client,
+            &api_tx,
+            &event_hub,
+            &Arc::new(AtomicBool::new(true)),
+        )
+        .expect("wait succeeds")
+        .expect("connection active");
+        let elapsed = started.elapsed();
+        drop(client);
+        let _ = std::fs::remove_file(path);
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "release-event scope probe exceeded caller's 80ms wait deadline: {elapsed:?}"
+        );
+        match outcome {
+            AgentWaitOutcome::ScopeLost(agent) => {
+                assert_eq!(
+                    agent.agent_status,
+                    crate::api::schema::AgentStatus::Working,
+                    "must retain last authorized snapshot without disclosing final_status"
+                );
+            }
+            AgentWaitOutcome::Matched(agent) => {
+                panic!("expected ScopeLost on budget exhaustion, got Matched({agent:?})");
+            }
+            AgentWaitOutcome::Response(resp) => {
+                panic!("expected ScopeLost on budget exhaustion, got Response({resp})");
             }
         }
     }

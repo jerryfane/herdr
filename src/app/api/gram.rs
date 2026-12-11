@@ -525,10 +525,16 @@ impl App {
                         (None, None) => true,
                         _ => false,
                     };
+                    let same_sender = match (&item.relayed_sender, &relayed_sender) {
+                        (Some(stored), Some(incoming)) => stored.matches_live(incoming, true),
+                        (None, None) => item.relayed_pane_id == relayed_pane_id,
+                        (Some(_), None) | (None, Some(_)) => false,
+                    };
                     if item.direction != StoredDirection::AgentToOwner
                         || item.from != from
                         || item.text != text
                         || !same_file
+                        || !same_sender
                     {
                         return encode_error(
                             id,
@@ -546,7 +552,7 @@ impl App {
                                 false,
                             ),
                             store_id,
-                            replayed: true,
+                            replayed: Some(true),
                         },
                     );
                 }
@@ -598,7 +604,7 @@ impl App {
                                     false,
                                 ),
                                 store_id,
-                                replayed: false,
+                                replayed: Some(false),
                             },
                         )
                     }
@@ -679,6 +685,7 @@ impl App {
                     posted_by_guest_id: None,
                     target_terminal_id: None,
                     target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: false,
                     caller_fenced: false,
                 };
@@ -740,6 +747,7 @@ impl App {
                     posted_by_guest_id: None,
                     target_terminal_id: Some(qualified_tid),
                     target_occupant: Some(qualified_occ),
+                    bind_recipient_occupant: true,
                     local_only: false,
                     caller_fenced: false,
                 };
@@ -881,7 +889,7 @@ impl App {
                             false,
                         ),
                         store_id,
-                        replayed: false,
+                        replayed: None,
                     },
                 )
             }
@@ -919,7 +927,10 @@ impl App {
         let is_owner_post = params.from.is_none();
 
         let recipient_terminal_id = params.target_terminal_id.clone();
-        let mut recipient_occupant = params.target_occupant.clone();
+        let mut recipient_occupant = params
+            .bind_recipient_occupant
+            .then(|| params.target_occupant.clone())
+            .flatten();
         // When a local guest post pins `target_terminal_id` (`check_live`),
         // derive the recipient's live `to` label AND live occupant directly
         // from that terminal inside the app loop so a rename after the earlier
@@ -957,7 +968,7 @@ impl App {
                         return encode_error(id, "guest_paused", "the shared agent is not running");
                     }
                 }
-                if local_occ.has_verifiable_identity() {
+                if params.bind_recipient_occupant && local_occ.has_verifiable_identity() {
                     recipient_occupant = Some(local_occ);
                 }
                 Some(live_name.to_string())
@@ -1206,7 +1217,7 @@ impl App {
                             params.local_only,
                         ),
                         store_id,
-                        replayed: false,
+                        replayed: None,
                     },
                 )
             }
@@ -1344,6 +1355,7 @@ impl App {
                 digest,
                 has_more,
                 unread_count,
+                supports_bound_recipients: true,
             },
         )
     }
@@ -5809,6 +5821,7 @@ mod tests {
                     posted_by_guest_id: None,
                     target_terminal_id: None,
                     target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -5840,6 +5853,7 @@ mod tests {
                     posted_by_guest_id: None,
                     target_terminal_id: None,
                     target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -6466,6 +6480,7 @@ mod tests {
                     posted_by_guest_id: None,
                     target_terminal_id: None,
                     target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: true,
                     caller_fenced: false,
                 },
@@ -6489,6 +6504,7 @@ mod tests {
                     posted_by_guest_id: None,
                     target_terminal_id: None,
                     target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: true,
                     caller_fenced: false,
                 },
@@ -6522,6 +6538,7 @@ mod tests {
                     posted_by_guest_id: None,
                     target_terminal_id: None,
                     target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: true,
                     caller_fenced: false,
                 },
@@ -6833,6 +6850,7 @@ mod tests {
                         posted_by_guest_id: None,
                         target_terminal_id: None,
                         target_occupant: None,
+                        bind_recipient_occupant: false,
                         local_only: false,
                         caller_fenced: false,
                     },
@@ -6978,6 +6996,7 @@ mod tests {
                     posted_by_guest_id: None,
                     target_terminal_id: None,
                     target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: false,
                     caller_fenced: true,
                 },
@@ -7004,6 +7023,7 @@ mod tests {
                     posted_by_guest_id: None,
                     target_terminal_id: None,
                     target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: false,
                     caller_fenced: true,
                 },
@@ -7030,6 +7050,7 @@ mod tests {
                         posted_by_guest_id: None,
                         target_terminal_id: None,
                         target_occupant: None,
+                        bind_recipient_occupant: false,
                         local_only: false,
                         caller_fenced: true,
                     },
@@ -7128,6 +7149,7 @@ mod tests {
                     posted_by_guest_id: None,
                     target_terminal_id: None,
                     target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -7282,6 +7304,7 @@ mod tests {
                     posted_by_guest_id: None,
                     target_terminal_id: None,
                     target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -7631,6 +7654,7 @@ mod tests {
                     posted_by_guest_id: None,
                     target_terminal_id: None,
                     target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -7653,6 +7677,7 @@ mod tests {
                     posted_by_guest_id: None,
                     target_terminal_id: None,
                     target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -7952,6 +7977,7 @@ mod tests {
                     posted_by_guest_id: None,
                     target_terminal_id: None,
                     target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -8024,6 +8050,7 @@ mod tests {
                     posted_by_guest_id: None,
                     target_terminal_id: None,
                     target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -8048,6 +8075,7 @@ mod tests {
                     posted_by_guest_id: None,
                     target_terminal_id: None,
                     target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -8152,6 +8180,7 @@ mod tests {
                     posted_by_guest_id: None,
                     target_terminal_id: None,
                     target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -8201,6 +8230,7 @@ mod tests {
                     posted_by_guest_id: None,
                     target_terminal_id: None,
                     target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -8453,6 +8483,7 @@ mod tests {
                     posted_by_guest_id: Some("guest-1".into()),
                     target_terminal_id: Some(t1.to_string()),
                     target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -8732,6 +8763,281 @@ mod tests {
             assert_eq!(
                 chunk_rel_shared["result"]["type"], "gram_file_chunk",
                 "{chunk_rel_shared}"
+            );
+        });
+    }
+
+    /// [2] P1 (coordinator side): An idempotent `gram.relay` send retry MUST
+    /// verify `relayed_sender` against the stored message so a replacement
+    /// conversation taking the same agent name cannot hijack authorship.
+    #[cfg(unix)]
+    #[test]
+    fn relay_send_replay_rejects_replacement_occupant_with_same_name() {
+        with_gram_dirs("relay-replay-provenance", |app| {
+            const PEER: &str = "replay-prov-peer";
+            let mut relay_cfg = crate::config::Config::default().gram_relay;
+            relay_cfg.peers = Some(vec![PEER.to_string()]);
+            crate::api::gram_relay::apply_config(&relay_cfg);
+
+            let orig_occ = OccupantIdentity {
+                terminal_id: "t-orig".into(),
+                agent: Some("claude".into()),
+                session: Some(crate::api::schema::AgentSessionInfo {
+                    source: "herdr".into(),
+                    agent: "claude".into(),
+                    kind: crate::agent_resume::AgentSessionRefKind::Id,
+                    value: "sess-original".into(),
+                }),
+                agent_incarnation: Some("inc-original".into()),
+            };
+            let replacement_occ = OccupantIdentity {
+                terminal_id: "t-orig".into(),
+                agent: Some("claude".into()),
+                session: Some(crate::api::schema::AgentSessionInfo {
+                    source: "herdr".into(),
+                    agent: "claude".into(),
+                    kind: crate::agent_resume::AgentSessionRefKind::Id,
+                    value: "sess-replacement".into(),
+                }),
+                agent_incarnation: Some("inc-replacement".into()),
+            };
+            let agent: crate::api::schema::AgentInfo = serde_json::from_value(serde_json::json!({
+                "terminal_id": format!("{PEER}/t-orig"),
+                "workspace_id": format!("{PEER}/ws1"),
+                "tab_id": format!("{PEER}/ws1:tab1"),
+                "pane_id": format!("{PEER}/ws1:p1"),
+                "name": format!("{PEER}/alpha"),
+                "agent": "claude",
+                "agent_status": "idle",
+                "focused": false,
+                "revision": 1,
+                "machine_id": PEER,
+                "machine_label": "Peer",
+                "reachability": "reachable",
+            }))
+            .unwrap();
+            app.federation.lock().unwrap().set_peer(
+                PEER,
+                crate::api::federation_store::PeerCacheEntry::reachable(
+                    vec![agent],
+                    std::time::Instant::now(),
+                ),
+            );
+
+            // 1. Original conversation sends `delivery-1`: coordinator commits
+            //    with `replayed: false`.
+            let first: serde_json::Value = serde_json::from_str(&app.handle_gram_relay(
+                "delivery-1".into(),
+                GramRelayParams {
+                    peer_alias: PEER.into(),
+                    call: GramRelayCall::Send(GramSendParams {
+                        text: "private unshared note".into(),
+                        from: None,
+                        caller_pane_id: Some("ws1:p1".into()),
+                        file: None,
+                        caller_occupant: Some(orig_occ.clone()),
+                    }),
+                },
+            ))
+            .unwrap();
+            assert_eq!(first["result"]["type"], "gram_sent", "{first}");
+            assert_eq!(first["result"]["replayed"], false, "{first}");
+
+            // 2. Exact same occupant retries `delivery-1`: allowed with `replayed: true`.
+            let same_retry: serde_json::Value = serde_json::from_str(&app.handle_gram_relay(
+                "delivery-1".into(),
+                GramRelayParams {
+                    peer_alias: PEER.into(),
+                    call: GramRelayCall::Send(GramSendParams {
+                        text: "private unshared note".into(),
+                        from: None,
+                        caller_pane_id: Some("ws1:p1".into()),
+                        file: None,
+                        caller_occupant: Some(orig_occ),
+                    }),
+                },
+            ))
+            .unwrap();
+            assert_eq!(same_retry["result"]["type"], "gram_sent", "{same_retry}");
+            assert_eq!(same_retry["result"]["replayed"], true, "{same_retry}");
+
+            // 3. Replacement conversation with the same agent name retries
+            //    `delivery-1`: MUST be rejected with `idempotency_conflict`!
+            let hijacked: serde_json::Value = serde_json::from_str(&app.handle_gram_relay(
+                "delivery-1".into(),
+                GramRelayParams {
+                    peer_alias: PEER.into(),
+                    call: GramRelayCall::Send(GramSendParams {
+                        text: "private unshared note".into(),
+                        from: None,
+                        caller_pane_id: Some("ws1:p1".into()),
+                        file: None,
+                        caller_occupant: Some(replacement_occ),
+                    }),
+                },
+            ))
+            .unwrap();
+            assert_eq!(
+                hijacked["error"]["code"], "idempotency_conflict",
+                "replacement occupant must NOT replay another conversation's delivery: {hijacked}"
+            );
+            crate::api::gram_relay::apply_config(&crate::config::Config::default().gram_relay);
+        });
+    }
+
+    /// [4] P1: Starting a new conversation in the same terminal under the same
+    /// name and harness MUST still read and download existing single-agent
+    /// guest mail, while an in-flight agent-kind swap at commit time is still
+    /// rejected by `target_occupant`.
+    #[cfg(unix)]
+    #[test]
+    fn new_conversation_in_same_terminal_keeps_single_agent_guest_mail_and_attachment() {
+        with_gram_dirs("single-agent-new-conv-mail", |app| {
+            let (pane1, _pane2) = setup_two_named_agent_panes(app, "alpha", "other");
+            let t1 = app.state.workspaces[0]
+                .terminal_id(app.state.workspaces[0].tabs[0].root_pane)
+                .unwrap()
+                .clone();
+            let now = std::time::Instant::now();
+            app.state
+                .terminals
+                .get_mut(&t1)
+                .unwrap()
+                .set_detected_agent_process_at(crate::detect::Agent::Claude, now);
+
+            let conv1_occ = {
+                let term = app.state.terminals.get(&t1).unwrap();
+                OccupantIdentity {
+                    terminal_id: t1.to_string(),
+                    agent: term.effective_agent_label().map(str::to_string),
+                    session: crate::app::creation::terminal_agent_session_info(term),
+                    agent_incarnation: term.agent_incarnation_token(),
+                }
+            };
+
+            let up: serde_json::Value = serde_json::from_str(&app.handle_gram_upload_chunk(
+                "up-single-conv".into(),
+                GramUploadChunkParams {
+                    upload_id: "single-conv-att-1".into(),
+                    offset: 0,
+                    data_base64:
+                        base64::engine::general_purpose::STANDARD.encode(b"guest-attachment-bytes"),
+                },
+            ))
+            .unwrap();
+            assert_eq!(up["result"]["type"], "ok", "{up}");
+
+            // Local single-agent guest post (`bind_recipient_occupant: false`,
+            // `target_occupant: Some(conv1_occ)`).
+            let posted: serde_json::Value = serde_json::from_str(&app.handle_gram_post(
+                "single-post-1".into(),
+                GramPostParams {
+                    text: "for alpha".into(),
+                    to: Some("alpha".into()),
+                    file: Some(crate::api::schema::GramFileUpload {
+                        upload_id: "single-conv-att-1".into(),
+                        name: "note.txt".into(),
+                        mime: "text/plain".into(),
+                        sha256: None,
+                    }),
+                    reply_to: None,
+                    notify: Some(false),
+                    from: Some("Alice (guest)".into()),
+                    posted_by_guest_id: Some("guest-1".into()),
+                    target_terminal_id: Some(t1.to_string()),
+                    target_occupant: Some(conv1_occ.clone()),
+                    bind_recipient_occupant: false,
+                    local_only: false,
+                    caller_fenced: false,
+                },
+            ))
+            .unwrap();
+            assert_eq!(posted["result"]["type"], "gram_sent", "{posted}");
+            let msg_id = posted["result"]["message"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            // Owner starts a NEW conversation (#2) in the SAME terminal under
+            // the same name & harness (new incarnation epoch).
+            app.state
+                .terminals
+                .get_mut(&t1)
+                .unwrap()
+                .set_detected_agent_process_at(
+                    crate::detect::Agent::Claude,
+                    now + std::time::Duration::from_secs(5),
+                );
+            let conv2_occ = {
+                let term = app.state.terminals.get(&t1).unwrap();
+                OccupantIdentity {
+                    terminal_id: t1.to_string(),
+                    agent: term.effective_agent_label().map(str::to_string),
+                    session: crate::app::creation::terminal_agent_session_info(term),
+                    agent_incarnation: term.agent_incarnation_token(),
+                }
+            };
+            assert_ne!(
+                conv1_occ.agent_incarnation, conv2_occ.agent_incarnation,
+                "new conversation should have a fresh incarnation token"
+            );
+
+            // New conversation MUST still see the post in its mailbox and
+            // download its attachment!
+            let listed: serde_json::Value = serde_json::from_str(&app.handle_gram_list(
+                "list-conv2".into(),
+                GramListParams {
+                    caller_pane_id: Some(pane1.clone()),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+            assert!(
+                listed["result"]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["id"] == msg_id),
+                "new conversation in same terminal must still see single-agent guest mail: {listed}"
+            );
+            let chunk: serde_json::Value = serde_json::from_str(&app.handle_gram_get_file_chunk(
+                "chunk-conv2".into(),
+                GramGetFileChunkParams {
+                    id: msg_id,
+                    offset: 0,
+                    caller_pane_id: Some(pane1),
+                    caller_occupant: None,
+                },
+            ))
+            .unwrap();
+            assert_eq!(
+                chunk["result"]["type"], "gram_file_chunk",
+                "new conversation in same terminal must still download single-agent guest attachment: {chunk}"
+            );
+
+            // Meanwhile, an in-flight post whose commit guard pins `conv1_occ`
+            // MUST still be rejected when the terminal now hosts `conv2_occ`!
+            let rejected: serde_json::Value = serde_json::from_str(&app.handle_gram_post(
+                "single-post-stale".into(),
+                GramPostParams {
+                    text: "stale".into(),
+                    to: Some("alpha".into()),
+                    file: None,
+                    reply_to: None,
+                    notify: Some(false),
+                    from: Some("Alice (guest)".into()),
+                    posted_by_guest_id: Some("guest-1".into()),
+                    target_terminal_id: Some(t1.to_string()),
+                    target_occupant: Some(conv1_occ),
+                    bind_recipient_occupant: false,
+                    local_only: false,
+                    caller_fenced: false,
+                },
+            ))
+            .unwrap();
+            assert_eq!(
+                rejected["error"]["code"], "guest_paused",
+                "commit-time occupant guard must still reject mismatched occupant: {rejected}"
             );
         });
     }

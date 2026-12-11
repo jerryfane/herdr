@@ -198,6 +198,7 @@ pub(in crate::api::server) fn start(tag: &str) -> Harness {
                             hook(&mut app);
                         }
                     }
+                    let mut active_folder_scope: Option<crate::app::ActiveGuestFolderScope> = None;
                     if let Method::GuestFolderScoped(scoped) = message.request.method {
                         app.drain_all_internal_events();
                         if let Err(err_response) =
@@ -206,13 +207,18 @@ pub(in crate::api::server) fn start(tag: &str) -> Harness {
                             let _ = message.respond_to.send(err_response);
                             continue;
                         }
+                        active_folder_scope = Some(crate::app::ActiveGuestFolderScope {
+                            folder_id: scoped.folder_id,
+                            folder_incarnation: scoped.folder_incarnation,
+                        });
                         message.request.method = *scoped.method;
                     }
                     match &message.request.method {
-                        Method::AgentPrompt(_) => {
-                            app.handle_deferred_agent_api_request(
+                        Method::AgentPrompt(_) | Method::AgentPromptPinned(_) => {
+                            app.handle_deferred_agent_api_request_with_folder_scope(
                                 message.request,
                                 message.respond_to,
+                                active_folder_scope,
                             );
                         }
                         Method::AgentTranscript(_) => {

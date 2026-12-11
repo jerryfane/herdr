@@ -937,6 +937,7 @@ mod tests {
                 posted_by_guest_id: None,
                 target_terminal_id: None,
                 target_occupant: None,
+                bind_recipient_occupant: false,
                 local_only: false,
                 caller_fenced: false,
             }),

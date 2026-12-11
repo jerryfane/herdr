@@ -1506,34 +1506,39 @@ pub(crate) fn prune_mirror_for_session(
         return;
     }
     gram::ensure_legacy_single_agent_posts_migrated(dir, &crate::persist::gram::store_dir());
-    let store = match store::load_store(dir) {
-        Ok(store) => store,
-        Err(err) => {
-            tracing::warn!(err = %err, "guest gram copies prune failed");
-            return;
+    if let Ok(legacy_store) = store::load_legacy_store(dir) {
+        let single_guests: Vec<_> = legacy_store
+            .guests
+            .into_iter()
+            .filter(|guest| !guest.grant.is_folder())
+            .collect();
+        if let Err(err) = mirror::prune_in(dir, mirror::MirrorPartition::Legacy, |item| {
+            gram::any_guest_sees(&single_guests, item, None)
+        }) {
+            tracing::warn!(err = %err, "legacy guest gram copies prune failed");
         }
-    };
-    let single_guests: Vec<_> = store
-        .guests
-        .iter()
-        .filter(|guest| !guest.grant.is_folder())
-        .cloned()
-        .collect();
-    if let Err(err) = mirror::prune_in(dir, mirror::MirrorPartition::Legacy, |item| {
-        gram::any_guest_sees(&single_guests, item, None)
-    }) {
-        tracing::warn!(err = %err, "legacy guest gram copies prune failed");
-    }
-    if let Err(err) = mirror::forget_witnessed_in(dir, mirror::MirrorPartition::Legacy, |item| {
-        gram::any_guest_may_see(&single_guests, item, None)
-    }) {
-        tracing::warn!(err = %err, "legacy guest gram witness prune failed");
+        if let Err(err) =
+            mirror::forget_witnessed_in(dir, mirror::MirrorPartition::Legacy, |item| {
+                gram::any_guest_may_see(&single_guests, item, None)
+            })
+        {
+            tracing::warn!(err = %err, "legacy guest gram witness prune failed");
+        }
+    } else {
+        tracing::warn!("legacy guest gram copies prune skipped: guests store unavailable");
     }
 
     // Folder mirror cleanup requires an existing, readable `agent-groups`
-    // snapshot so a missing (`NotFound` during restoration) or unreadable
-    // index is NEVER mistaken for "all folders deleted", without blocking
-    // legacy single-agent cleanup above.
+    // snapshot and `folder_guests.json` so a missing (`NotFound` during
+    // restoration) or unreadable store is NEVER mistaken for "all folders
+    // deleted", without blocking legacy single-agent cleanup above.
+    let folder_store = match store::load_folder_store(dir) {
+        Ok(store) => store,
+        Err(err) => {
+            tracing::warn!(err = %err, "folder guest gram copies prune failed");
+            return;
+        }
+    };
     let groups = match groups_store.try_get_existing_snapshot() {
         Ok(Some(snapshot)) => snapshot,
         Ok(None) => {
@@ -1548,11 +1553,10 @@ pub(crate) fn prune_mirror_for_session(
             return;
         }
     };
-    let folder_guests: Vec<_> = store
+    let folder_guests: Vec<_> = folder_store
         .guests
-        .iter()
+        .into_iter()
         .filter(|guest| guest.grant.is_folder())
-        .cloned()
         .collect();
     if let Err(err) = mirror::prune_in(dir, mirror::MirrorPartition::Folder, |item| {
         gram::any_folder_guest_may_keep_copy_without_live_roster(&folder_guests, item, &groups)

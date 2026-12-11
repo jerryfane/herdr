@@ -3423,11 +3423,17 @@ impl HeadlessServer {
         #[cfg(unix)]
         let mut msg = msg;
         #[cfg(unix)]
+        let mut active_folder_scope: Option<crate::app::ActiveGuestFolderScope> = None;
+        #[cfg(unix)]
         if let api::schema::Method::GuestFolderScoped(scoped) = msg.request.method {
             if let Err(err_response) = self.app.check_guest_folder_scope(&msg.request.id, &scoped) {
                 let _ = msg.respond_to.send(err_response);
                 return changed;
             }
+            active_folder_scope = Some(crate::app::ActiveGuestFolderScope {
+                folder_id: scoped.folder_id,
+                folder_incarnation: scoped.folder_incarnation,
+            });
             msg.request.method = *scoped.method;
         }
         if let Some(error) = self.agent_read_not_idle_error(&msg.request) {
@@ -3444,6 +3450,15 @@ impl HeadlessServer {
             &msg.request.method,
             api::schema::Method::AgentPrompt(_) | api::schema::Method::AgentPromptPinned(_)
         ) {
+            #[cfg(unix)]
+            let deferred_changed = self
+                .app
+                .handle_deferred_agent_api_request_with_folder_scope(
+                    msg.request,
+                    msg.respond_to,
+                    active_folder_scope,
+                );
+            #[cfg(not(unix))]
             let deferred_changed = self
                 .app
                 .handle_deferred_agent_api_request(msg.request, msg.respond_to);

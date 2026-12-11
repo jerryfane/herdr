@@ -682,11 +682,13 @@ pub enum ResponseResult {
         /// written to, so a send that lands where the owner never reads becomes
         /// visible instead of silent. See issue #98.
         store_id: String,
-        /// True when the coordinator answered an idempotent `gram.relay` send
-        /// retry with an already-stored message rather than creating a new one.
-        /// Omitted when `false` for wire compatibility.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        replayed: bool,
+        /// `Some(true)` when an upgraded coordinator answered an idempotent
+        /// `gram.relay` send retry with an already-stored message rather than
+        /// creating a new one; `Some(false)` when an upgraded coordinator
+        /// created a fresh message; `None` when omitted by older coordinators
+        /// or non-relay sends.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replayed: Option<bool>,
     },
     GramList {
         messages: Vec<GramMessageInfo>,
@@ -707,6 +709,13 @@ pub enum ResponseResult {
         /// badge and its Read-all affordance must stay correct while the reader holds
         /// only the newest window.
         unread_count: usize,
+        /// `true` when the responding daemon understands recipient-bound
+        /// (`recipient_occupant` / `recipient_terminal_id`) mailbox items whose
+        /// on-disk `to` is masked. Omitted (`false`) on older daemons so a
+        /// relaying source never treats omission from a rolled-back coordinator
+        /// as authoritative deletion of a bound guest post.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_bound_recipients: bool,
     },
     /// `gram.list` with an `if_unchanged_digest` that still matches: nothing has
     /// changed, so the messages are omitted entirely. A client holding that digest

@@ -161,20 +161,34 @@ fn connect_unix_stream_with_deadline(
     let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
         as libc::socklen_t;
 
+    #[cfg(target_os = "linux")]
+    let raw_fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
     let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
     if raw_fd < 0 {
         return Err(io::Error::last_os_error());
     }
     let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
-    if flags < 0
-        || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0
+    #[cfg(not(target_os = "linux"))]
     {
-        return Err(io::Error::last_os_error());
-    }
-    let fl = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-    if fl < 0 || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+        if flags < 0
+            || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let fl = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+        if fl < 0
+            || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK) } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
     }
 
     loop {
@@ -280,7 +294,10 @@ fn connect_unix_stream_with_deadline(
 
     // Restore blocking mode so callers match `connect_local_stream`; bounded
     // callers immediately enable non-blocking polling via `set_polling(true)`.
-    let _ = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, fl & !libc::O_NONBLOCK) };
+    let fl = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if fl >= 0 {
+        let _ = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, fl & !libc::O_NONBLOCK) };
+    }
     let unix_stream = UnixStream::from(fd);
     let stream = interprocess::os::unix::uds_local_socket::Stream::from(unix_stream);
     Ok(LocalStream::from(stream))
@@ -828,7 +845,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn write_local_stream_all_with_deadline_times_out_when_named_pipe_server_stalls() {
+    fn windows_write_local_stream_all_with_deadline_times_out_when_named_pipe_server_stalls() {
         use std::time::{Duration, Instant};
 
         let path = temp_socket_marker_path("bounded-write-timeout");

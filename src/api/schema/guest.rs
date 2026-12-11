@@ -226,9 +226,6 @@ pub enum GuestFolderTarget {
     /// Folder must exist with matching incarnation and have at least one
     /// running eligible local member (e.g. `gram.upload_chunk`).
     AnyRunningMember,
-    /// Folder must exist with matching incarnation and list `agent_name` in
-    /// `folder.members` (e.g. legacy fallback check).
-    MemberName(String),
     /// Folder must exist with matching incarnation and host a live eligible
     /// local agent matching `occupant` (terminal id, agent kind, and
     /// session/incarnation), allowing ordinary member renames while rejecting

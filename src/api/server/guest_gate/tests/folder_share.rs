@@ -4253,6 +4253,7 @@ fn rename_during_relay_where_coordinator_sees_new_name_first_keeps_witness() {
         "result": {
             "type": "gram_sent",
             "store_id": "coordinator",
+            "replayed": false,
             "message": {
                 "id": "relay-renamed-new-1",
                 "direction": "agent_to_owner",
@@ -4501,5 +4502,460 @@ fn failed_legacy_mirror_cleanup_still_deletes_from_healthy_folder_mirror() {
         .iter()
         .any(|(item, _)| item.id == "relay-del-1"),
         "Folder witness must be deleted even when Legacy mirror index is corrupt"
+    );
+}
+
+/// [1] P1: Both (a) two consecutive rejected replays (`replayed: true`) AND
+/// (b) two consecutive retries against an older coordinator omitting `replayed`
+/// (`replayed: None`) MUST remain untrusted and fail closed — the first retry
+/// must NEVER leave its timestamp behind as a trusted cache hit.
+#[test]
+fn rejected_replay_and_legacy_coordinator_stay_untrusted_across_consecutive_retries() {
+    let (_config, harness, _coordinator) = relay_remote("consecutive-retries-untrusted");
+    let now = now_ms();
+    let guest = harness.admit_with(0, true);
+    let pre_acceptance_ts = now.saturating_sub(60_000);
+
+    // (a) Upgraded coordinator returning `replayed: true` across TWO consecutive retries.
+    let replay_req = Request {
+        id: "evicted-replay-twice".into(),
+        method: Method::GramSend(crate::api::schema::GramSendParams {
+            text: "old pre-acceptance secret".into(),
+            caller_pane_id: Some(harness.pane_ids[0].clone()),
+            from: None,
+            file: None,
+            caller_occupant: None,
+        }),
+    };
+    let replay_resp = json!({
+        "id": "evicted-replay-twice",
+        "result": {
+            "type": "gram_sent",
+            "store_id": "coordinator",
+            "replayed": true,
+            "message": {
+                "id": "relay-old-1",
+                "direction": "agent_to_owner",
+                "from": "mac-studio/llm-opt",
+                "text": "old pre-acceptance secret",
+                "created_unix_ms": pre_acceptance_ts,
+                "read_by_owner": false
+            }
+        }
+    })
+    .to_string();
+    for attempt in 1..=2 {
+        let (fwd, sent_from) =
+            prepare_relayed_gram_request_in(&replay_req, &harness.api_tx, &guest.dir);
+        after_relayed_gram_in(&guest.dir, &fwd, &replay_resp, &harness.api_tx, sent_from);
+        assert!(
+            crate::guest::mirror::get_in(
+                &guest.dir,
+                crate::guest::mirror::MirrorPartition::Legacy,
+                "relay-old-1"
+            )
+            .is_none(),
+            "rejected replay must stay hidden on retry #{attempt}"
+        );
+    }
+
+    // (b) Older coordinator omitting `replayed` (`None`) across TWO consecutive retries.
+    let legacy_req = Request {
+        id: "older-coord-retry-twice".into(),
+        method: Method::GramSend(crate::api::schema::GramSendParams {
+            text: "older coord pre-acceptance secret".into(),
+            caller_pane_id: Some(harness.pane_ids[0].clone()),
+            from: None,
+            file: None,
+            caller_occupant: None,
+        }),
+    };
+    let legacy_resp = json!({
+        "id": "older-coord-retry-twice",
+        "result": {
+            "type": "gram_sent",
+            "store_id": "coordinator",
+            "message": {
+                "id": "relay-old-2",
+                "direction": "agent_to_owner",
+                "from": "mac-studio/llm-opt",
+                "text": "older coord pre-acceptance secret",
+                "created_unix_ms": pre_acceptance_ts,
+                "read_by_owner": false
+            }
+        }
+    })
+    .to_string();
+    for attempt in 1..=2 {
+        let (fwd, sent_from) =
+            prepare_relayed_gram_request_in(&legacy_req, &harness.api_tx, &guest.dir);
+        after_relayed_gram_in(&guest.dir, &fwd, &legacy_resp, &harness.api_tx, sent_from);
+        assert!(
+            crate::guest::mirror::get_in(
+                &guest.dir,
+                crate::guest::mirror::MirrorPartition::Legacy,
+                "relay-old-2"
+            )
+            .is_none(),
+            "older coordinator omitting replayed must stay fail-closed on retry #{attempt}"
+        );
+    }
+}
+
+/// [2] P1 (source side): When a replay response (`replayed: true` or `None`)
+/// arrives for a message with no original sender provenance on disk, the source
+/// MUST NEVER infer or mint sender provenance from the retrying occupant.
+#[test]
+fn source_relay_replay_never_infers_missing_sender_provenance_from_retrying_occupant() {
+    let (_config, harness, _coordinator) = relay_remote("replay-no-infer-sender");
+    set_groups(
+        &harness,
+        0,
+        json!([{"id": "f1", "name": "Reviews", "order": 0, "members": ["llm-opt"]}]),
+        json!([]),
+    );
+    let guest = admit_folder_guest(&harness, "f1", "Reviews", true, 90);
+    let now = now_ms();
+
+    // Seed an existing witness for `relay-unproven-1` that lacks `sender`
+    // provenance (e.g. from an unshared pre-upgrade send).
+    let existing = crate::persist::gram::GramItem {
+        id: "relay-unproven-1".into(),
+        direction: crate::persist::gram::GramDirection::AgentToOwner,
+        from: "llm-opt".into(),
+        to: None,
+        text: "from other conversation".into(),
+        grabbed_by: None,
+        grabbed_unix_ms: None,
+        created_unix_ms: now + 10,
+        read_by_owner: false,
+        file: None,
+        expired_file: None,
+        origin_id: String::new(),
+        sender: None,
+        relayed_from: None,
+        relayed_pane_id: None,
+        relayed_sender: None,
+        recipient_identity: None,
+        reply_to: None,
+        reply_preview: None,
+        notification: None,
+        sender_default_session: None,
+        sender_agent_name: None,
+        posted_by_guest_id: None,
+        recipient_terminal_id: None,
+        recipient_occupant: None,
+        local_received_unix_ms: Some(now + 10),
+        recipient_bound_on_coordinator: false,
+        bound_to: None,
+    };
+    crate::guest::mirror::witness_in(
+        &guest.dir,
+        crate::guest::mirror::MirrorPartition::Folder,
+        existing,
+    )
+    .unwrap();
+
+    // Replacement occupant (now in folder `f1` as `llm-opt`) retries and gets `replayed: true`.
+    let req = Request {
+        id: "reattribute-retry".into(),
+        method: Method::GramSend(crate::api::schema::GramSendParams {
+            text: "from other conversation".into(),
+            caller_pane_id: Some(harness.pane_ids[0].clone()),
+            from: None,
+            file: None,
+            caller_occupant: None,
+        }),
+    };
+    let resp = json!({
+        "id": "reattribute-retry",
+        "result": {
+            "type": "gram_sent",
+            "store_id": "coordinator",
+            "replayed": true,
+            "message": {
+                "id": "relay-unproven-1",
+                "direction": "agent_to_owner",
+                "from": "mac-studio/llm-opt",
+                "text": "from other conversation",
+                "created_unix_ms": now + 10,
+                "read_by_owner": false
+            }
+        }
+    })
+    .to_string();
+    let (fwd, sent_from) = prepare_relayed_gram_request_in(&req, &harness.api_tx, &guest.dir);
+    after_relayed_gram_in(&guest.dir, &fwd, &resp, &harness.api_tx, sent_from);
+
+    // Must NOT have been mirrored with the retrying occupant's sender!
+    assert!(
+        crate::guest::mirror::get_in(
+            &guest.dir,
+            crate::guest::mirror::MirrorPartition::Folder,
+            "relay-unproven-1",
+        )
+        .is_none(),
+        "replay must never infer missing original sender provenance from retrying occupant"
+    );
+    let listed = guest_list(&harness, &guest, json!({}));
+    assert!(texts(&listed).is_empty(), "{listed}");
+}
+
+/// [5] P1: Rolling back the coordinator so it omits `supports_bound_recipients`
+/// and hides bound-recipient posts MUST NOT cause source reconciliation to
+/// erase the folder guest's bound post copy or witness.
+#[test]
+fn rolled_back_coordinator_does_not_erase_source_bound_post_history() {
+    let (_config, harness, coordinator) = relay_remote("coord-rollback-preserve-bound");
+    set_groups(
+        &harness,
+        0,
+        json!([{"id": "f1", "name": "Reviews", "order": 0, "members": ["llm-opt"]}]),
+        json!([]),
+    );
+    let guest = admit_folder_guest(&harness, "f1", "Reviews", true, 91);
+
+    // Commit a bound folder guest post through the upgraded coordinator.
+    let post_resp = harness.call(
+        &guest,
+        json!({
+            "id": "bp-rb-1",
+            "method": "gram.post",
+            "params": { "to": "llm-opt", "text": "bound history" }
+        }),
+    );
+    assert_eq!(post_resp[0]["result"]["type"], "gram_sent", "{post_resp:?}");
+    let post_id = post_resp[0]["result"]["message"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Simulate ONLY the coordinator rolling back: it omits
+    // `supports_bound_recipients` and hides the masked bound post from its
+    // agent mailbox view.
+    {
+        let mut state = coordinator.state.lock().unwrap();
+        state.legacy_coordinator_without_bound_recipients = true;
+        state.messages.clear();
+    }
+    RECONCILED.lock().unwrap().clear();
+
+    // Guest refreshes (`gram.list`): reconciliation runs against the rolled-back
+    // coordinator, sees `supports_bound_recipients == false`, and MUST retain
+    // BOTH the copy and witness!
+    let listed = guest_list(&harness, &guest, json!({}));
+    assert_eq!(
+        texts(&listed),
+        vec!["bound history"],
+        "rolled-back coordinator must not erase source's bound-post copy: {listed}"
+    );
+    assert!(
+        crate::guest::mirror::witnessed_with_gen_in(
+            &guest.dir,
+            crate::guest::mirror::MirrorPartition::Folder,
+        )
+        .unwrap()
+        .iter()
+        .any(|(item, _)| item.id == post_id),
+        "rolled-back coordinator must not erase source's bound-post witness"
+    );
+}
+
+/// [6] P1: Turning Gram sharing off and back on after renaming a relayed
+/// folder member MUST retain the folder guest's pre-rename bound post witness
+/// during disk-only cleanup so the post is brought back when sharing resumes.
+#[test]
+fn toggling_gram_sharing_off_and_on_keeps_folder_guest_pre_rename_post() {
+    let (_config, harness, coordinator) = relay_remote("toggle-sharing-rename-post");
+    set_groups(
+        &harness,
+        0,
+        json!([{"id": "f1", "name": "Reviews", "order": 0, "members": ["llm-opt"]}]),
+        json!([]),
+    );
+    let guest = admit_folder_guest(&harness, "f1", "Reviews", true, 92);
+
+    // 1. Folder guest posts to `llm-opt`.
+    let post_resp = harness.call(
+        &guest,
+        json!({
+            "id": "pre-rename-post-1",
+            "method": "gram.post",
+            "params": { "to": "llm-opt", "text": "before rename" }
+        }),
+    );
+    assert_eq!(post_resp[0]["result"]["type"], "gram_sent", "{post_resp:?}");
+    let post_id = post_resp[0]["result"]["message"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Owner renames `llm-opt` -> `renamed-opt` in the same terminal and
+    //    updates `agent_groups` + coordinator roster (coordinator still holds
+    //    the bound post under the same occupant).
+    let tid = terminal_id(&harness, 0);
+    let (tx, rx) = std_mpsc::channel();
+    harness
+        .control
+        .send(Box::new(move |app: &mut App| {
+            app.state
+                .terminals
+                .get_mut(tid.as_str())
+                .unwrap()
+                .agent_name = Some("renamed-opt".into());
+            let _ =
+                app.agent_groups
+                    .follow_rename(&tid, Some("llm-opt"), Some("renamed-opt"), |_| true);
+            let _ = tx.send(app.agent_groups.root().to_path_buf());
+        }))
+        .unwrap();
+    let groups_root = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    coordinator
+        .names
+        .lock()
+        .unwrap()
+        .insert(harness.pane_ids[0].clone(), "mac-studio/renamed-opt");
+
+    // 3. Turn Gram sharing OFF and run disk-only `prune_mirror_for_session`
+    //    (which has NO live terminal roster!).
+    crate::guest::store::update_share_gram(&guest.dir, &guest.guest_id, false).unwrap();
+    let groups_store = crate::persist::agent_groups::AgentGroupsStore::open(groups_root);
+    crate::guest::prune_mirror_for_session(&guest.dir, None, &groups_store);
+
+    // Copy was dropped when sharing turned off, BUT witness MUST survive!
+    assert!(
+        crate::guest::mirror::get_in(
+            &guest.dir,
+            crate::guest::mirror::MirrorPartition::Folder,
+            &post_id,
+        )
+        .is_none(),
+        "copy should be dropped while share_gram is false"
+    );
+    assert!(
+        crate::guest::mirror::witnessed_with_gen_in(
+            &guest.dir,
+            crate::guest::mirror::MirrorPartition::Folder,
+        )
+        .unwrap()
+        .iter()
+        .any(|(item, _)| item.id == post_id),
+        "pre-rename bound post witness must survive disk-only cleanup when sharing is turned off"
+    );
+
+    // 4. Turn Gram sharing back ON and refresh: post is brought back!
+    crate::guest::store::update_share_gram(&guest.dir, &guest.guest_id, true).unwrap();
+    RECONCILED.lock().unwrap().clear();
+    let listed = guest_list(&harness, &guest, json!({}));
+    assert_eq!(
+        texts(&listed),
+        vec!["before rename"],
+        "pre-rename bound post must be backfilled once Gram sharing is turned back on: {listed}"
+    );
+}
+
+/// [12] P2: Turning Gram sharing off while a backfill attachment download is in
+/// flight MUST NOT allow the stale backfill to write a copy into the mirror.
+#[test]
+fn disabling_gram_sharing_during_backfill_download_does_not_recreate_copy() {
+    let (_config, harness, coordinator) = relay_remote("backfill-disable-sharing-race");
+    let guest = harness.admit_with(0, true);
+    let now = now_ms();
+    let bytes = b"attachment-payload-bytes".to_vec();
+    let sha: String = <sha2::Sha256 as sha2::Digest>::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let tid = terminal_id(&harness, 0);
+
+    // Seed coordinator with the message + bytes, and seed ONLY a witness on the
+    // source (no copy yet — simulating sharing just turned on before backfill).
+    let msg_id = "backfill-race-1";
+    {
+        let mut state = coordinator.state.lock().unwrap();
+        state.messages.push((
+            json!({
+                "id": msg_id,
+                "direction": "agent_to_owner",
+                "from": "mac-studio/llm-opt",
+                "text": "file msg",
+                "created_unix_ms": now + 20,
+                "read_by_owner": false,
+                "file": {
+                    "name": "report.bin",
+                    "size": bytes.len() as u64,
+                    "mime": "application/octet-stream",
+                    "sha256": sha,
+                }
+            }),
+            bytes.clone(),
+        ));
+        // While the attachment download runs, turn Gram sharing OFF!
+        let dir_clone = guest.dir.clone();
+        let guest_id_clone = guest.guest_id.clone();
+        state.on_get_file_chunk = Some(Box::new(move || {
+            crate::guest::store::update_share_gram(&dir_clone, &guest_id_clone, false).unwrap();
+        }));
+    }
+    let witnessed_item = crate::persist::gram::GramItem {
+        id: msg_id.into(),
+        direction: crate::persist::gram::GramDirection::AgentToOwner,
+        from: "llm-opt".into(),
+        to: None,
+        text: "file msg".into(),
+        grabbed_by: None,
+        grabbed_unix_ms: None,
+        created_unix_ms: now + 20,
+        read_by_owner: false,
+        file: Some(crate::persist::gram::GramFile {
+            name: "report.bin".into(),
+            size: bytes.len() as u64,
+            mime: "application/octet-stream".into(),
+            sha256: sha,
+        }),
+        expired_file: None,
+        origin_id: String::new(),
+        sender: Some(crate::persist::gram::GramSender {
+            terminal_id: tid,
+            agent: Some("pi".into()),
+            session: None,
+            agent_incarnation: None,
+        }),
+        relayed_from: None,
+        relayed_pane_id: None,
+        relayed_sender: None,
+        recipient_identity: None,
+        reply_to: None,
+        reply_preview: None,
+        notification: None,
+        sender_default_session: Some(true),
+        sender_agent_name: Some("llm-opt".into()),
+        posted_by_guest_id: None,
+        recipient_terminal_id: None,
+        recipient_occupant: None,
+        local_received_unix_ms: Some(now + 20),
+        recipient_bound_on_coordinator: false,
+        bound_to: None,
+    };
+    crate::guest::mirror::witness_in(
+        &guest.dir,
+        crate::guest::mirror::MirrorPartition::Legacy,
+        witnessed_item,
+    )
+    .unwrap();
+
+    // Run reconciliation: sharing starts `true`, then turns `false` inside
+    // `GetFileChunk` while the attachment download is running.
+    RECONCILED.lock().unwrap().clear();
+    reconcile_copies(&guest, &harness.api_tx, None);
+
+    assert!(
+        crate::guest::mirror::get_in(
+            &guest.dir,
+            crate::guest::mirror::MirrorPartition::Legacy,
+            msg_id,
+        )
+        .is_none(),
+        "stale backfill MUST NOT recreate a copy after Gram sharing was disabled during download"
     );
 }

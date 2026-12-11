@@ -21767,8 +21767,11 @@
                   "$ref": "#/schemas/success_response/$defs/GramMessageInfo"
                 },
                 "replayed": {
-                  "description": "True when the coordinator answered an idempotent `gram.relay` send\nretry with an already-stored message rather than creating a new one.\nOmitted when `false` for wire compatibility.",
-                  "type": "boolean"
+                  "description": "`Some(true)` when an upgraded coordinator answered an idempotent\n`gram.relay` send retry with an already-stored message rather than\ncreating a new one; `Some(false)` when an upgraded coordinator\ncreated a fresh message; `None` when omitted by older coordinators\nor non-relay sends.",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
                 },
                 "store_id": {
                   "description": "Install-stable identity of the store this send landed in (the responding\ndaemon's `machine` id). Lets a sender see WHICH store its gram was\nwritten to, so a send that lands where the owner never reads becomes\nvisible instead of silent. See issue #98.",
@@ -21805,6 +21808,10 @@
                 "store_id": {
                   "description": "Install-stable identity of the store these messages were read from (the\nresponding daemon's `machine` id). Present even when `messages` is empty,\nso a reader can tell which store it is looking at when it appears empty.",
                   "type": "string"
+                },
+                "supports_bound_recipients": {
+                  "description": "`true` when the responding daemon understands recipient-bound\n(`recipient_occupant` / `recipient_terminal_id`) mailbox items whose\non-disk `to` is masked. Omitted (`false`) on older daemons so a\nrelaying source never treats omission from a rolled-back coordinator\nas authoritative deletion of a bound guest post.",
+                  "type": "boolean"
                 },
                 "type": {
                   "const": "gram_list",

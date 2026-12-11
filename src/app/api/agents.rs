@@ -642,13 +642,6 @@ impl App {
                 }
                 Err(paused())
             }
-            GuestFolderTarget::MemberName(agent_name) => {
-                if folder.members.iter().any(|member| member == agent_name) {
-                    Ok(())
-                } else {
-                    Err(forbidden())
-                }
-            }
             GuestFolderTarget::MemberOccupant { occupant } => {
                 let members = self.folder_member_occupants_map(&[folder]);
                 let matched = members.values().any(|entries| {
@@ -1018,10 +1011,38 @@ impl App {
         encode_success(id, ResponseResult::AgentStarted { agent, argv })
     }
 
+    #[cfg(any(test, not(unix)))]
     pub(crate) fn handle_deferred_agent_api_request(
         &mut self,
         request: crate::api::schema::Request,
         respond_to: std::sync::mpsc::Sender<String>,
+    ) -> bool {
+        #[cfg(unix)]
+        {
+            self.handle_deferred_agent_api_request_with_folder_scope(request, respond_to, None)
+        }
+        #[cfg(not(unix))]
+        {
+            self.handle_deferred_agent_api_request_inner(request, respond_to, None)
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn handle_deferred_agent_api_request_with_folder_scope(
+        &mut self,
+        request: crate::api::schema::Request,
+        respond_to: std::sync::mpsc::Sender<String>,
+        folder_scope: Option<ActiveGuestFolderScope>,
+    ) -> bool {
+        self.handle_deferred_agent_api_request_inner(request, respond_to, folder_scope)
+    }
+
+    fn handle_deferred_agent_api_request_inner(
+        &mut self,
+        request: crate::api::schema::Request,
+        respond_to: std::sync::mpsc::Sender<String>,
+        #[cfg(unix)] folder_scope: Option<ActiveGuestFolderScope>,
+        #[cfg(not(unix))] _folder_scope: Option<()>,
     ) -> bool {
         let params = match request.method {
             crate::api::schema::Method::AgentPrompt(params) => params,
@@ -1036,6 +1057,32 @@ impl App {
                 return true;
             }
         };
+        #[cfg(unix)]
+        let folder_scope_check: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>> =
+            folder_scope.map(|scope| {
+                let groups_root = self.agent_groups.root().to_path_buf();
+                let folder_id = scope.folder_id;
+                let folder_incarnation = scope.folder_incarnation;
+                let agent_name = validated.agent.name.clone();
+                std::sync::Arc::new(move || -> bool {
+                    let Some(name) = agent_name.as_deref() else {
+                        return false;
+                    };
+                    let store =
+                        crate::persist::agent_groups::AgentGroupsStore::open(groups_root.clone());
+                    let Ok(snapshot) = store.try_get_snapshot() else {
+                        return false;
+                    };
+                    let Some(folder) =
+                        snapshot.folder_matching(&folder_id, Some(&folder_incarnation))
+                    else {
+                        return false;
+                    };
+                    folder.members.iter().any(|member| member == name)
+                }) as std::sync::Arc<dyn Fn() -> bool + Send + Sync>
+            });
+        #[cfg(not(unix))]
+        let folder_scope_check: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>> = None;
         // Start the completion waiter before submitting, so a refused thread
         // fails the request while nothing has been sent yet.
         let (handoff_tx, handoff_rx) = std::sync::mpsc::channel::<PromptSubmission>();
@@ -1121,7 +1168,7 @@ impl App {
             ));
             return true;
         }
-        match self.submit_agent_prompt(validated, &params) {
+        match self.submit_agent_prompt(validated, &params, folder_scope_check) {
             Ok(submission) => {
                 if let Err(std::sync::mpsc::SendError(submission)) = handoff_tx.send(submission) {
                     // The waiter is gone: nobody will report this submission.
@@ -2017,6 +2064,7 @@ impl App {
         &mut self,
         validated: ValidatedAgentPrompt<'a>,
         params: &'a AgentPromptParams,
+        folder_scope_check: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     ) -> Result<PromptSubmission, String> {
         let ValidatedAgentPrompt {
             id,
@@ -2154,6 +2202,7 @@ impl App {
                     expected_group,
                 ));
             let before_text_occupant = std::sync::Arc::clone(&occupant_check);
+            let before_text_scope = folder_scope_check.clone();
             let before_text_sample = std::sync::Arc::clone(&sample_composer);
             let pre_enter_occupant = std::sync::Arc::clone(&occupant_check);
             let pre_enter_sample = std::sync::Arc::clone(&sample_composer);
@@ -2161,7 +2210,9 @@ impl App {
             let guard_watch = std::sync::Arc::clone(&submit_watch);
             let guard = crate::pty::actor::SubmissionGuard {
                 before_text: Some(std::sync::Arc::new(move || {
-                    if !before_text_occupant() {
+                    if !before_text_occupant()
+                        || before_text_scope.as_ref().is_some_and(|check| !check())
+                    {
                         return false;
                     }
                     let (frame, content_seq) = before_text_sample();
@@ -2196,6 +2247,7 @@ impl App {
                 input,
                 sample_composer,
                 occupant_check,
+                folder_scope_check,
                 pre_enter_baseline: baseline_content_seq,
                 submit_watch,
                 attribution,
@@ -2214,6 +2266,7 @@ impl App {
                     expected_group,
                 ));
             let before_text_occupant = std::sync::Arc::clone(&occupant_check);
+            let before_text_scope = folder_scope_check;
             let before_text_agy_sample = (expected_agent == crate::detect::Agent::Antigravity)
                 .then(|| std::sync::Arc::clone(&sample_composer));
             let pre_enter_draft_check = crate::detect::manifest::submission_verification_supported(
@@ -2227,7 +2280,9 @@ impl App {
             });
             let guard = crate::pty::actor::SubmissionGuard {
                 before_text: Some(std::sync::Arc::new(move || {
-                    if !before_text_occupant() {
+                    if !before_text_occupant()
+                        || before_text_scope.as_ref().is_some_and(|check| !check())
+                    {
                         return false;
                     }
                     if let Some(sample) = before_text_agy_sample.as_ref() {
@@ -2841,11 +2896,22 @@ enum PromptWaitResult {
     },
 }
 
+/// Active folder scope carried from `Method::GuestFolderScoped` into a
+/// deferred prompt worker so live folder membership is re-validated before
+/// queuing the prompt text (e.g. after dismissing Antigravity's survey).
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveGuestFolderScope {
+    pub(crate) folder_id: String,
+    pub(crate) folder_incarnation: String,
+}
+
 struct DeferredAgySurveySubmit {
     dismiss: Option<(Bytes, AgySurveyDismissPermit)>,
     input: crate::pane::DirectInputHandle,
     sample_composer: ComposerFrameSampler,
     occupant_check: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    folder_scope_check: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     pre_enter_baseline: std::sync::Arc<std::sync::atomic::AtomicU64>,
     submit_watch: std::sync::Arc<crate::terminal::PromptSubmitWatch>,
     attribution: PromptAttributionState,
@@ -2892,6 +2958,7 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
         input,
         sample_composer,
         occupant_check,
+        folder_scope_check,
         pre_enter_baseline,
         submit_watch,
         attribution,
@@ -2902,9 +2969,23 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
         guard,
         target,
     } = deferred;
+    let folder_scope_lost = || folder_scope_check.as_ref().is_some_and(|check| !check());
     let dismiss_deadline = std::time::Instant::now() + AGY_SURVEY_DISMISS_TIMEOUT;
     let (deadline, limiting_deadline) =
         select_agy_survey_deadline(submit_deadline, dismiss_deadline);
+
+    if folder_scope_lost() {
+        if let Some((_, permit)) = dismiss {
+            permit.settle(false);
+        }
+        submit_watch
+            .abandoned
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        return PromptWaitResult::Error {
+            code: "guest_forbidden",
+            message: "guests may not call this method".to_string(),
+        };
+    }
 
     if submit_deadline.is_some_and(|caller| std::time::Instant::now() >= caller) {
         if let Some((_, permit)) = dismiss {
@@ -2931,12 +3012,15 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
         let first_byte_permit = std::sync::Arc::clone(&permit);
         let occupant_permit = std::sync::Arc::clone(&permit);
         let dismiss_occupant = std::sync::Arc::clone(&occupant_check);
+        let dismiss_scope = folder_scope_check.clone();
         let dismiss_sample = std::sync::Arc::clone(&sample_composer);
         let dismiss_enter_occupant = std::sync::Arc::clone(&occupant_check);
+        let dismiss_enter_scope = folder_scope_check.clone();
         let dismiss_guard = crate::pty::actor::SubmissionGuard {
             before_text: Some(std::sync::Arc::new(move || {
                 let _hold_permit = &before_text_permit;
                 dismiss_occupant()
+                    && dismiss_scope.as_ref().is_none_or(|check| check())
                     && crate::detect::agy_screen::screen_has_proactive_feedback_survey(
                         &dismiss_sample().0.screen,
                     )
@@ -2946,7 +3030,7 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
             })),
             occupant_unchanged: std::sync::Arc::new(move || {
                 let _hold_permit = &occupant_permit;
-                dismiss_enter_occupant()
+                dismiss_enter_occupant() && dismiss_enter_scope.as_ref().is_none_or(|check| check())
             }),
             watch: None,
         };
@@ -3049,6 +3133,15 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
     }
 
     loop {
+        if folder_scope_lost() {
+            submit_watch
+                .abandoned
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            return PromptWaitResult::Error {
+                code: "guest_forbidden",
+                message: "guests may not call this method".to_string(),
+            };
+        }
         if !input.is_alive() || !occupant_check() {
             submit_watch
                 .abandoned
@@ -3099,6 +3192,15 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
                 };
             }
             AgyPostSurveyScreenState::ComposerReady => {
+                if folder_scope_lost() {
+                    submit_watch
+                        .abandoned
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    return PromptWaitResult::Error {
+                        code: "guest_forbidden",
+                        message: "guests may not call this method".to_string(),
+                    };
+                }
                 let baseline = content_seq.max(input.detection_content_seq());
                 pre_enter_baseline.store(baseline, std::sync::atomic::Ordering::SeqCst);
                 return match input.queue_user_input_submission_guarded(
@@ -5705,6 +5807,7 @@ mod tests {
             input,
             sample_composer,
             occupant_check: std::sync::Arc::new(|| true),
+            folder_scope_check: None,
             pre_enter_baseline: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
             submit_watch,
             attribution,
@@ -6032,6 +6135,7 @@ mod tests {
             input,
             sample_composer,
             occupant_check,
+            folder_scope_check: None,
             pre_enter_baseline,
             submit_watch,
             attribution,
@@ -6063,6 +6167,140 @@ mod tests {
             state.last_delivered_at.is_none(),
             "cooldown must only start on acknowledged 0 delivery"
         );
+    }
+
+    /// [7] P1: Removing an Antigravity agent from a shared folder after survey
+    /// dismissal starts but before the composer becomes ready MUST abort the
+    /// deferred prompt with `guest_forbidden` without writing prompt text.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_survey_deferred_prompt_aborts_when_agent_removed_from_folder() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_detected_state(Some(Agent::Antigravity), AgentState::Idle);
+        let dismiss_state = std::sync::Arc::clone(&terminal.agy_survey_dismiss);
+        let (runtime, mut rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+                100, 24, 0, b"", 8,
+            );
+        let input = runtime.direct_input_handle();
+        let survey_screen = "\
+────────────────────────────────────────────────────
+How is Antigravity doing this session? (optional)
+1: Bad  2: Fine  3: Good  0: Dismiss
+────────────────────────────────────────────────────
+";
+        let composer_screen = "\
+────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────
+? for shortcuts
+";
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let in_folder = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let polls_for_sample = std::sync::Arc::clone(&polls);
+        let in_folder_for_sample = std::sync::Arc::clone(&in_folder);
+        let sample_composer: ComposerFrameSampler = std::sync::Arc::new(move || {
+            let n = polls_for_sample.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                // First sample (inside dismiss guard): survey still open.
+                (
+                    crate::pane::TerminalComposerFrame {
+                        screen: survey_screen.into(),
+                        cursor: None,
+                        frame_stable: true,
+                    },
+                    1,
+                )
+            } else {
+                // Owner removes agent from folder right as composer becomes ready!
+                in_folder_for_sample.store(false, std::sync::atomic::Ordering::SeqCst);
+                (
+                    crate::pane::TerminalComposerFrame {
+                        screen: composer_screen.into(),
+                        cursor: Some(crate::pane::TerminalCursorState {
+                            x: 2,
+                            y: 1,
+                            visible: true,
+                            shape: 0,
+                        }),
+                        frame_stable: true,
+                    },
+                    2,
+                )
+            }
+        });
+        let permit =
+            AgySurveyDismissPermit::try_acquire(dismiss_state, std::time::Instant::now()).unwrap();
+        let pre_enter_baseline = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let submit_watch = std::sync::Arc::new(crate::terminal::PromptSubmitWatch::default());
+        let occupant_check: std::sync::Arc<dyn Fn() -> bool + Send + Sync> =
+            std::sync::Arc::new(|| true);
+        let in_folder_for_scope = std::sync::Arc::clone(&in_folder);
+        let folder_scope_check: std::sync::Arc<dyn Fn() -> bool + Send + Sync> =
+            std::sync::Arc::new(move || {
+                in_folder_for_scope.load(std::sync::atomic::Ordering::SeqCst)
+            });
+        let attribution = PromptAttributionState::new(
+            terminal_id.to_string(),
+            runtime.epoch(),
+            crate::detect::Agent::Antigravity,
+            crate::terminal::fresh_composer_attempt_id(),
+            std::sync::Arc::clone(&pre_enter_baseline),
+            crate::terminal::TurnOrigin::Other,
+            std::sync::Arc::clone(&submit_watch),
+            false,
+            std::sync::Arc::clone(&sample_composer),
+            input.clone(),
+            std::sync::Arc::clone(&app.byte_zero_attribution_queue),
+            app.event_tx.clone(),
+        );
+        let guard_scope = std::sync::Arc::clone(&folder_scope_check);
+        let guard = crate::pty::actor::SubmissionGuard {
+            before_text: Some(std::sync::Arc::new(move || guard_scope())),
+            on_first_byte_written: Some(attribution.first_byte_hook()),
+            occupant_unchanged: std::sync::Arc::clone(&folder_scope_check),
+            watch: Some(std::sync::Arc::clone(&submit_watch)),
+        };
+
+        let deferred = DeferredAgySurveySubmit {
+            dismiss: Some((Bytes::from_static(b"0"), permit)),
+            input,
+            sample_composer,
+            occupant_check,
+            folder_scope_check: Some(folder_scope_check),
+            pre_enter_baseline,
+            submit_watch,
+            attribution,
+            text: Bytes::from_static(b"secret prompt"),
+            enter: Bytes::from_static(b"\r"),
+            submit_delay: Duration::from_millis(10),
+            submit_deadline: None,
+            guard,
+            target: "reviewer".into(),
+        };
+        let result = wait_for_agy_survey_clear_and_submit(deferred);
+        match result {
+            PromptWaitResult::Error { code, .. } => {
+                assert_eq!(code, "guest_forbidden");
+            }
+            PromptWaitResult::Completion { .. } => {
+                panic!("prompt must NOT be delivered after agent was removed from folder");
+            }
+        }
+        // Only the survey skip key `0` could have been sent; prompt text MUST NOT appear!
+        while let Ok(bytes) = rx.try_recv() {
+            assert_eq!(
+                bytes,
+                Bytes::from_static(b"0"),
+                "prompt text must never reach PTY after folder removal: {bytes:?}"
+            );
+        }
     }
 
     #[tokio::test]

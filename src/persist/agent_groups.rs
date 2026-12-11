@@ -37,41 +37,6 @@ const INDEX_FILE: &str = "index.json";
 const INCARNATIONS_FILE: &str = "folder-incarnations.json";
 const LOCK_FILE: &str = ".index.lock";
 
-/// Structural fingerprint of one folder (`name` + sorted deduplicated
-/// `members`), persisted in `folder-incarnations.json` alongside the
-/// incarnation token so an untracked legacy rewrite of `index.json` during
-/// rollback preserves an incarnation ONLY when the folder's definition is
-/// structurally identical and invalidates/rotates it when changed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct FolderStructuralFingerprint {
-    name: String,
-    members: Vec<String>,
-}
-
-impl FolderStructuralFingerprint {
-    fn from_folder(folder: &AgentGroupFolder) -> Self {
-        let mut members = folder.members.clone();
-        members.sort();
-        members.dedup();
-        Self {
-            name: folder.name.clone(),
-            members,
-        }
-    }
-}
-
-fn fingerprints_for(folders: &[AgentGroupFolder]) -> BTreeMap<String, FolderStructuralFingerprint> {
-    folders
-        .iter()
-        .map(|folder| {
-            (
-                folder.id.clone(),
-                FolderStructuralFingerprint::from_folder(folder),
-            )
-        })
-        .collect()
-}
-
 fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
@@ -79,14 +44,28 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// Staged upgraded commit written to `folder-incarnations.json` BEFORE
+/// `index.json` is atomically replaced, carrying the exact `post_index_sha256`
+/// and post-commit `incarnations`. An unlocked reader observing either the
+/// pre-write `index.json` (`last_index_sha256`) or the post-write `index.json`
+/// (`pending.post_index_sha256`) sees the exact consistent incarnations — even
+/// if the process crashes or final sidecar cleanup fails after `index.json` is
+/// replaced.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingIncarnationCommit {
+    post_index_sha256: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    incarnations: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct FolderIncarnationsFile {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     incarnations: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    fingerprints: BTreeMap<String, FolderStructuralFingerprint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_index_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending: Option<PendingIncarnationCommit>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -337,6 +316,11 @@ impl AgentGroupsStore {
         Self { root }
     }
 
+    #[cfg(unix)]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// The stored document; the empty one at revision 0 before the first set
     /// or when the file is damaged.
     pub fn get(&self) -> AgentGroups {
@@ -359,6 +343,32 @@ impl AgentGroupsStore {
     /// erases folder history.
     #[cfg(unix)]
     pub fn try_get_existing_snapshot(&self) -> io::Result<Option<AgentGroupsSnapshot>> {
+        // Double-read seqlock over `index.json` paired with the staged sidecar
+        // (`last_index_sha256` before write, `pending.post_index_sha256` before
+        // finalization): if `index.json`'s digest is unchanged across reading
+        // `folder-incarnations.json`, the pair is guaranteed consistent without
+        // blocking; on concurrent write churn, fall back to `.index.lock`.
+        for _ in 0..3 {
+            let Some((mut index, sha_before)) = read_index_existing_strict(&self.root)? else {
+                return Ok(None);
+            };
+            let sidecar = read_incarnations_sidecar_strict(&self.root)?;
+            let Some((_, sha_after)) = read_index_existing_strict(&self.root)? else {
+                return Ok(None);
+            };
+            if sha_before == sha_after {
+                index.folder_incarnations =
+                    merge_effective_incarnations(&index, Some(sha_before.as_str()), &sidecar);
+                return Ok(Some(index.snapshot()));
+            }
+        }
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.root.join(LOCK_FILE))?;
+        lock.lock()?;
         let Some((mut index, index_sha256)) = read_index_existing_strict(&self.root)? else {
             return Ok(None);
         };
@@ -420,8 +430,8 @@ impl AgentGroupsStore {
         }
         let next_sidecar = FolderIncarnationsFile {
             incarnations: effective.clone(),
-            fingerprints: fingerprints_for(&index.folders),
             last_index_sha256: Some(index_sha256),
+            pending: None,
         };
         if needs_mint || sidecar != next_sidecar {
             save_incarnations_sidecar(&self.root, &next_sidecar)?;
@@ -471,22 +481,6 @@ impl AgentGroupsStore {
                 .unwrap_or_else(new_folder_incarnation);
             next_incarnations.insert(folder.id.clone(), inc);
         }
-        let mut precommit_incarnations = effective_before.clone();
-        for (id, inc) in &next_incarnations {
-            precommit_incarnations.insert(id.clone(), inc.clone());
-        }
-        let mut precommit_fingerprints = fingerprints_for(&index.folders);
-        for (id, fp) in fingerprints_for(&folders) {
-            precommit_fingerprints.entry(id).or_insert(fp);
-        }
-        let precommit_sidecar = FolderIncarnationsFile {
-            incarnations: precommit_incarnations.clone(),
-            fingerprints: precommit_fingerprints,
-            last_index_sha256: old_index_sha256,
-        };
-        if !precommit_incarnations.is_empty() && precommit_sidecar != sidecar {
-            save_incarnations_sidecar(&self.root, &precommit_sidecar).map_err(GroupsError::Io)?;
-        }
         index.revision += 1;
         index.folders = folders;
         index.stars = stars;
@@ -505,17 +499,32 @@ impl AgentGroupsStore {
         index
             .cleared_names
             .retain(|terminal_id, _| exists(terminal_id));
+        let index_json = serde_json::to_string_pretty(&index)
+            .map_err(|err| GroupsError::Io(io::Error::other(err)))?;
+        let new_index_sha256 = sha256_hex(index_json.as_bytes());
+        let staged_sidecar = FolderIncarnationsFile {
+            incarnations: effective_before,
+            last_index_sha256: old_index_sha256,
+            pending: Some(PendingIncarnationCommit {
+                post_index_sha256: new_index_sha256.clone(),
+                incarnations: next_incarnations.clone(),
+            }),
+        };
+        if !staged_sidecar.incarnations.is_empty()
+            || !next_incarnations.is_empty()
+            || self.root.join(INCARNATIONS_FILE).exists()
+        {
+            save_incarnations_sidecar(&self.root, &staged_sidecar).map_err(GroupsError::Io)?;
+        }
         let index_path = self.root.join(INDEX_FILE);
-        super::devices::save_owner_only_json(&index_path, &index).map_err(GroupsError::Io)?;
-        let new_index_sha256 = fs::read(&index_path).ok().map(|bytes| sha256_hex(&bytes));
+        super::devices::save_owner_only_bytes(&index_path, index_json.as_bytes())
+            .map_err(GroupsError::Io)?;
         let final_sidecar = FolderIncarnationsFile {
             incarnations: next_incarnations.clone(),
-            fingerprints: fingerprints_for(&index.folders),
-            last_index_sha256: new_index_sha256,
+            last_index_sha256: Some(new_index_sha256),
+            pending: None,
         };
-        if final_sidecar != precommit_sidecar
-            || (next_incarnations.is_empty() && self.root.join(INCARNATIONS_FILE).exists())
-        {
+        if !next_incarnations.is_empty() || self.root.join(INCARNATIONS_FILE).exists() {
             if let Err(err) = save_incarnations_sidecar(&self.root, &final_sidecar) {
                 tracing::warn!(err = %err, "failed to update folder incarnations sidecar after commit");
             }
@@ -606,19 +615,32 @@ impl AgentGroupsStore {
             .cleared_names
             .retain(|terminal_id, _| exists(terminal_id));
         if changed || index.cleared_names.len() != remembered {
+            index.folder_incarnations.clear();
+            let index_json = serde_json::to_string_pretty(&index)?;
+            let new_index_sha256 = sha256_hex(index_json.as_bytes());
+            let sidecar_needed =
+                !effective.is_empty() || self.root.join(INCARNATIONS_FILE).exists();
+            if sidecar_needed {
+                let staged_sidecar = FolderIncarnationsFile {
+                    incarnations: effective.clone(),
+                    last_index_sha256: old_index_sha256,
+                    pending: Some(PendingIncarnationCommit {
+                        post_index_sha256: new_index_sha256.clone(),
+                        incarnations: effective.clone(),
+                    }),
+                };
+                save_incarnations_sidecar(&self.root, &staged_sidecar)?;
+            }
             let index_path = self.root.join(INDEX_FILE);
-            super::devices::save_owner_only_json(&index_path, &index)?;
-            if !effective.is_empty() || self.root.join(INCARNATIONS_FILE).exists() {
-                let new_index_sha256 = fs::read(&index_path).ok().map(|bytes| sha256_hex(&bytes));
+            super::devices::save_owner_only_bytes(&index_path, index_json.as_bytes())?;
+            if sidecar_needed {
                 let updated_sidecar = FolderIncarnationsFile {
                     incarnations: effective,
-                    fingerprints: fingerprints_for(&index.folders),
-                    last_index_sha256: new_index_sha256,
+                    last_index_sha256: Some(new_index_sha256),
+                    pending: None,
                 };
-                if updated_sidecar != sidecar {
-                    if let Err(err) = save_incarnations_sidecar(&self.root, &updated_sidecar) {
-                        tracing::warn!(err = %err, "failed to sync folder incarnations sidecar after index mutation");
-                    }
+                if let Err(err) = save_incarnations_sidecar(&self.root, &updated_sidecar) {
+                    tracing::warn!(err = %err, "failed to sync folder incarnations sidecar after index mutation");
                 }
             }
         }
@@ -655,7 +677,7 @@ fn read_incarnations_sidecar_strict(root: &Path) -> io::Result<FolderIncarnation
 
 fn save_incarnations_sidecar(root: &Path, sidecar: &FolderIncarnationsFile) -> io::Result<()> {
     let path = root.join(INCARNATIONS_FILE);
-    if sidecar.incarnations.is_empty() {
+    if sidecar.incarnations.is_empty() && sidecar.pending.is_none() {
         return match fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -665,40 +687,47 @@ fn save_incarnations_sidecar(root: &Path, sidecar: &FolderIncarnationsFile) -> i
     super::devices::save_owner_only_json(&path, sidecar)
 }
 
-/// Merge sidecar incarnations with any legacy inline `index.folder_incarnations`,
+/// Resolve effective folder incarnations for `index` from `sidecar` (or legacy
+/// inline `index.folder_incarnations` when no sidecar history exists),
 /// restricted strictly to folder IDs currently present in `index.folders`.
 ///
-/// When `index.json` matches `sidecar.last_index_sha256`, every saved
-/// incarnation is trusted directly. When `index.json` was rewritten outside
-/// upgraded code (e.g. by a rolled-back legacy binary), a folder's incarnation
-/// is preserved ONLY when its structural fingerprint (`name` + sorted `members`)
-/// is identical to what the upgraded binary last saved — so starring an
-/// unrelated agent during rollback keeps live shares working, while deleting
-/// and recreating a folder ID with different members invalidates the old token.
+/// Continuity requires an exact SHA-256 match between `index.json` and either:
+/// - `sidecar.pending.post_index_sha256` (an upgraded write whose `index.json`
+///   landed before final sidecar cleanup finished, including after a crash), OR
+/// - `sidecar.last_index_sha256` (the last finalized upgraded write).
+///
+/// Equal final folder contents after an untracked external rewrite (e.g. a
+/// rolled-back legacy binary deleting and recreating an identical folder) do
+/// NOT establish uninterrupted identity and MUST fail closed.
 fn merge_effective_incarnations(
     index: &IndexFile,
     index_sha256: Option<&str>,
     sidecar: &FolderIncarnationsFile,
 ) -> BTreeMap<String, String> {
-    let index_matches_sidecar =
-        sidecar.last_index_sha256.is_some() && sidecar.last_index_sha256.as_deref() == index_sha256;
-    let mut merged = BTreeMap::new();
-    for folder in &index.folders {
-        if let Some(inc) = sidecar
-            .incarnations
-            .get(&folder.id)
-            .map(String::as_str)
-            .filter(|inc| !inc.is_empty())
+    let source_map: Option<&BTreeMap<String, String>> =
+        if let Some(pending) = sidecar.pending.as_ref().filter(|pending| {
+            index_sha256.is_some_and(|sha| sha == pending.post_index_sha256.as_str())
+        }) {
+            Some(&pending.incarnations)
+        } else if sidecar.last_index_sha256.is_some()
+            && sidecar.last_index_sha256.as_deref() == index_sha256
         {
-            let structurally_unchanged = sidecar
-                .fingerprints
-                .get(&folder.id)
-                .is_some_and(|saved| *saved == FolderStructuralFingerprint::from_folder(folder));
-            if index_matches_sidecar || structurally_unchanged {
-                merged.insert(folder.id.clone(), inc.to_string());
-            }
-        } else if let Some(inc) = index
-            .folder_incarnations
+            Some(&sidecar.incarnations)
+        } else if sidecar.last_index_sha256.is_none()
+            && sidecar.pending.is_none()
+            && sidecar.incarnations.is_empty()
+        {
+            Some(&index.folder_incarnations)
+        } else {
+            None
+        };
+
+    let mut merged = BTreeMap::new();
+    let Some(source) = source_map else {
+        return merged;
+    };
+    for folder in &index.folders {
+        if let Some(inc) = source
             .get(&folder.id)
             .map(String::as_str)
             .filter(|inc| !inc.is_empty())
@@ -1219,14 +1248,13 @@ mod tests {
         assert_eq!(store.get().folders[0].members, names(&["a", "b"]));
     }
 
-    /// [9] P1: An unrelated edit to `index.json` by a rolled-back base binary
-    /// (which drops unknown fields like `folder_incarnations`) must preserve
-    /// unchanged folders' incarnations via `folder-incarnations.json`, while a
-    /// deleted and recreated folder with the same ID must never reuse an old
-    /// incarnation.
+    /// [3] P1: Any untracked external rewrite of `index.json` by a rolled-back
+    /// legacy binary cannot establish uninterrupted folder continuity and MUST
+    /// fail closed — even when the restored folder definition has the identical
+    /// ID, name, and members.
     #[cfg(unix)]
     #[test]
-    fn folder_incarnations_survive_legacy_index_rewrite_but_not_recreated_folder() {
+    fn untracked_legacy_index_rewrite_fails_closed_even_for_identical_restored_folder() {
         let fixture = Fixture::new();
         let store = fixture.store();
         store
@@ -1241,151 +1269,24 @@ mod tests {
         let inc1 = snapshot.incarnation("f1").unwrap().to_string();
         assert!(fixture.root.join(INCARNATIONS_FILE).exists());
 
-        // 1. Simulate rollback: base binary stars an unrelated agent and rewrites
-        //    `index.json` without `folder_incarnations`.
-        let legacy_rewrite = serde_json::json!({
-            "revision": 2,
+        // 1. Simulate rollback: legacy binary deletes `f1` and restores the
+        //    EXACT identical folder definition (`f1`, `Reviews`, `["a"]`) at a
+        //    higher revision without updating `folder-incarnations.json`.
+        let legacy_identical_restore = serde_json::json!({
+            "revision": 3,
             "folders": [{ "id": "f1", "name": "Reviews", "order": 0, "members": ["a"] }],
-            "stars": ["unrelated-agent"],
+            "stars": [],
         });
         fs::write(
             fixture.root.join(INDEX_FILE),
-            serde_json::to_vec_pretty(&legacy_rewrite).unwrap(),
+            serde_json::to_vec_pretty(&legacy_identical_restore).unwrap(),
         )
         .unwrap();
 
         let after_rollback = store.try_get_snapshot().unwrap();
         assert!(
-            after_rollback.folder_matching("f1", Some(&inc1)).is_some(),
-            "unchanged folder must retain its incarnation across legacy index.json rewrite"
-        );
-
-        // 2. Simulate rollback deleting `f1` from `index.json`, followed by upgrade
-        //    and recreating a brand new folder with the SAME id `f1`.
-        let legacy_deleted = serde_json::json!({
-            "revision": 3,
-            "folders": [],
-            "stars": ["unrelated-agent"],
-        });
-        fs::write(
-            fixture.root.join(INDEX_FILE),
-            serde_json::to_vec_pretty(&legacy_deleted).unwrap(),
-        )
-        .unwrap();
-        assert!(
-            store
-                .try_get_snapshot()
-                .unwrap()
-                .folder_matching("f1", Some(&inc1))
-                .is_none(),
-            "deleted folder must fail closed"
-        );
-        store
-            .set(
-                3,
-                vec![folder("f1", "Recreated", 0, &["b"])],
-                names(&["unrelated-agent"]),
-                all,
-            )
-            .unwrap();
-        let recreated = store.try_get_snapshot().unwrap();
-        let inc2 = recreated.incarnation("f1").unwrap();
-        assert_ne!(
-            inc2, inc1,
-            "recreating a deleted folder id must mint a brand-new incarnation"
-        );
-        assert!(recreated.folder_matching("f1", Some(&inc1)).is_none());
-
-        // 3. Upgraded binary deletes `f1` -> sidecar removes `f1`, so even a
-        //    subsequent base-binary rewrite creating `f1` never restores `inc2`.
-        store
-            .set(4, Vec::new(), names(&["unrelated-agent"]), all)
-            .unwrap();
-        let legacy_recreated = serde_json::json!({
-            "revision": 6,
-            "folders": [{ "id": "f1", "name": "LegacyRecreated", "order": 0, "members": ["c"] }],
-            "stars": [],
-        });
-        fs::write(
-            fixture.root.join(INDEX_FILE),
-            serde_json::to_vec_pretty(&legacy_recreated).unwrap(),
-        )
-        .unwrap();
-        assert!(
-            store
-                .try_get_snapshot()
-                .unwrap()
-                .folder_matching("f1", Some(inc2))
-                .is_none(),
-            "upgraded delete followed by legacy recreate must never reuse old incarnation"
-        );
-    }
-
-    /// [5] P1: Deleting a shared folder AND recreating its ID with different
-    /// members entirely on a rolled-back legacy binary (before upgrading again)
-    /// must NEVER reattach old grants or invites, while starring an unrelated
-    /// agent during rollback must STILL preserve live shares.
-    #[cfg(unix)]
-    #[test]
-    fn rollback_delete_and_recreate_same_id_rotates_incarnation_while_unrelated_star_preserves_it()
-    {
-        let fixture = Fixture::new();
-        let store = fixture.store();
-        store
-            .set(
-                0,
-                vec![folder("f1", "Reviews", 0, &["alpha"])],
-                Vec::new(),
-                all,
-            )
-            .unwrap();
-        let FolderEnsureOutcome::Found { snapshot, .. } = store
-            .ensure_folder_incarnation_matching("f1", false)
-            .unwrap()
-        else {
-            panic!("expected folder f1");
-        };
-        let inc1 = snapshot.incarnation("f1").unwrap().to_string();
-
-        // 1. Legacy binary stars an unrelated agent: `f1` fingerprint is
-        //    identical (`Reviews`, `["alpha"]`) -> `inc1` MUST be preserved!
-        let legacy_star = serde_json::json!({
-            "revision": 2,
-            "folders": [{ "id": "f1", "name": "Reviews", "order": 0, "members": ["alpha"] }],
-            "stars": ["beta"],
-        });
-        fs::write(
-            fixture.root.join(INDEX_FILE),
-            serde_json::to_vec_pretty(&legacy_star).unwrap(),
-        )
-        .unwrap();
-        let snap_after_star = store.try_get_snapshot().unwrap();
-        assert_eq!(
-            snap_after_star.incarnation("f1"),
-            Some(inc1.as_str()),
-            "unrelated legacy star edit must preserve unchanged folder's incarnation"
-        );
-
-        // 2. While STILL rolled back, legacy binary deletes `f1` and recreates
-        //    `f1` with different members `["secret"]` (both edits on legacy!).
-        let legacy_recreated_same_id = serde_json::json!({
-            "revision": 4,
-            "folders": [{ "id": "f1", "name": "Reviews", "order": 0, "members": ["secret"] }],
-            "stars": ["beta"],
-        });
-        fs::write(
-            fixture.root.join(INDEX_FILE),
-            serde_json::to_vec_pretty(&legacy_recreated_same_id).unwrap(),
-        )
-        .unwrap();
-
-        // Upgraded binary reads snapshot: old token `inc1` MUST fail closed!
-        let snap_after_recreate = store.try_get_snapshot().unwrap();
-        assert!(
-            snap_after_recreate
-                .folder_matching("f1", Some(&inc1))
-                .is_none(),
-            "legacy delete+recreate with different members must invalidate old incarnation"
+            after_rollback.folder_matching("f1", Some(&inc1)).is_none(),
+            "identical folder restored during rollback must fail closed and never revive old share"
         );
 
         // Ensuring incarnation or saving via upgraded `set` MUST mint a fresh token != inc1.
@@ -1397,10 +1298,110 @@ mod tests {
         else {
             panic!("expected folder f1");
         };
-        let inc2 = ensured.incarnation("f1").unwrap();
+        let inc2 = ensured.incarnation("f1").unwrap().to_string();
         assert_ne!(
             inc2, inc1,
-            "fresh incarnation must differ from pre-rollback token"
+            "fresh incarnation after rollback must differ from pre-rollback token"
+        );
+
+        // 2. Upgraded binary deletes `f1` -> sidecar removes `f1`, so even a
+        //    subsequent base-binary rewrite creating `f1` never restores `inc2`.
+        store.set(3, Vec::new(), Vec::new(), all).unwrap();
+        let legacy_recreated = serde_json::json!({
+            "revision": 5,
+            "folders": [{ "id": "f1", "name": "Reviews", "order": 0, "members": ["a"] }],
+            "stars": [],
+        });
+        fs::write(
+            fixture.root.join(INDEX_FILE),
+            serde_json::to_vec_pretty(&legacy_recreated).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            store
+                .try_get_snapshot()
+                .unwrap()
+                .folder_matching("f1", Some(&inc2))
+                .is_none(),
+            "upgraded delete followed by legacy recreate must never reuse old incarnation"
+        );
+    }
+
+    /// [8] P2: A staged upgraded write whose `index.json` landed before final
+    /// sidecar cleanup finished (crash or concurrent unlocked read) MUST still
+    /// recognize the folder's live incarnation and never be mistaken for
+    /// folder deletion.
+    #[cfg(unix)]
+    #[test]
+    fn partial_upgraded_write_preserves_live_incarnation_across_crash_or_unlocked_read() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        store
+            .set(
+                0,
+                vec![folder("f1", "Reviews", 0, &["alpha"])],
+                Vec::new(),
+                all,
+            )
+            .unwrap();
+        let snap1 = store.try_get_snapshot().unwrap();
+        let inc1 = snap1.incarnation("f1").unwrap().to_string();
+        let pre_bytes = fs::read(fixture.root.join(INDEX_FILE)).unwrap();
+        let pre_sha = sha256_hex(&pre_bytes);
+
+        // Simulate an in-place membership/name update that wrote the staged
+        // sidecar and replaced `index.json`, then crashed before finalizing
+        // `folder-incarnations.json`.
+        let post_index = IndexFile {
+            revision: 2,
+            folders: vec![folder("f1", "Reviews Renamed", 0, &["alpha", "beta"])],
+            stars: Vec::new(),
+            cleared_names: BTreeMap::new(),
+            folder_incarnations: BTreeMap::new(),
+        };
+        let post_json = serde_json::to_string_pretty(&post_index).unwrap();
+        let post_sha = sha256_hex(post_json.as_bytes());
+        let staged = FolderIncarnationsFile {
+            incarnations: BTreeMap::from([("f1".to_string(), inc1.clone())]),
+            last_index_sha256: Some(pre_sha),
+            pending: Some(PendingIncarnationCommit {
+                post_index_sha256: post_sha,
+                incarnations: BTreeMap::from([("f1".to_string(), inc1.clone())]),
+            }),
+        };
+        save_incarnations_sidecar(&fixture.root, &staged).unwrap();
+
+        // (a) Before `index.json` is replaced: unlocked reader sees pre-write
+        //     `index.json` with live `inc1`.
+        let snap_pre = store.try_get_existing_snapshot().unwrap().unwrap();
+        assert_eq!(snap_pre.incarnation("f1"), Some(inc1.as_str()));
+
+        // (b) After `index.json` is replaced (simulating crash before final
+        //     sidecar write): unlocked reader STILL sees live `inc1`!
+        fs::write(fixture.root.join(INDEX_FILE), post_json.as_bytes()).unwrap();
+        let snap_post = store.try_get_existing_snapshot().unwrap().unwrap();
+        assert_eq!(
+            snap_post.incarnation("f1"),
+            Some(inc1.as_str()),
+            "staged upgraded commit must preserve live incarnation if final sidecar write did not run"
+        );
+        assert_eq!(snap_post.groups.folders[0].name, "Reviews Renamed");
+
+        // (c) Subsequent upgraded `set` recovers cleanly and preserves `inc1`.
+        store
+            .set(
+                2,
+                vec![folder("f1", "Reviews Final", 0, &["alpha", "beta"])],
+                Vec::new(),
+                all,
+            )
+            .unwrap();
+        let snap_final = store.try_get_existing_snapshot().unwrap().unwrap();
+        assert_eq!(snap_final.incarnation("f1"), Some(inc1.as_str()));
+        let finalized_sidecar = read_incarnations_sidecar_strict(&fixture.root).unwrap();
+        assert!(
+            finalized_sidecar.pending.is_none(),
+            "next write must finalize and clear pending commit record"
         );
     }
 

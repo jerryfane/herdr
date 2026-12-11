@@ -410,6 +410,28 @@ pub(crate) fn should_witness_relayed_for_folders(
                     None => true,
                 }
             }))
+        // When live terminal roster is unavailable (e.g. disk-only cleanup in
+        // `prune_mirror_for_session` after toggling Gram sharing off), retain a
+        // folder guest's own bound `OwnerToAgent` witness while its folder
+        // incarnation still exists so a pre-rename post is not lost before
+        // sharing is turned back on.
+        || (item.direction == GramDirection::OwnerToAgent
+            && item.has_bound_recipient()
+            && groups.is_none_or(|snapshot| snapshot.folder_member_occupants.is_none())
+            && folder_guests.iter().any(|guest| {
+                let Some(folder_id) = guest.grant.folder_id() else {
+                    return false;
+                };
+                !guest.revoked
+                    && item.posted_by_guest_id.as_deref() == Some(guest.guest_id.as_str())
+                    && item.guest_cutoff_unix_ms() >= guest.created_ms
+                    && match groups {
+                        Some(snapshot) => snapshot
+                            .folder_matching(folder_id, guest.folder_incarnation.as_deref())
+                            .is_some(),
+                        None => true,
+                    }
+            }))
 }
 
 /// The guest's Gram: this machine's store and, on a Gram-relay remote, the

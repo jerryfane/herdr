@@ -1364,4 +1364,60 @@ mod tests {
             "bounded connect took {elapsed:?}, exceeding 120ms budget"
         );
     }
+
+    /// [13] P2: A hanging cold peer-channel handshake MUST NOT consume the
+    /// entire request deadline; it must give up after at most half the request
+    /// budget so the ordinary per-request fallback can still succeed.
+    #[cfg(unix)]
+    #[test]
+    fn cold_peer_channel_handshake_leaves_budget_for_fallback_connection() {
+        use std::os::unix::net::UnixListener;
+
+        let path = std::env::temp_dir().join(format!(
+            "herdr-cold-channel-fallback-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let _ = stream.write_all(
+                br#"{"id":"fb-1","result":{"type":"pong","version":"0.9.5","capabilities":{}}}"#,
+            );
+            let _ = stream.write_all(b"\n");
+            let _ = stream.flush();
+        });
+
+        // Cold channel whose handshake hangs for 5s (well beyond 700ms budget).
+        let channel = PeerChannel::new(Arc::new(|| {
+            let mut cmd = std::process::Command::new("sleep");
+            cmd.arg("5");
+            Ok(cmd)
+        }));
+        channel.set_advertised(true);
+
+        let client = ApiClient::for_target(ConnectionTarget::SocketPath(path.clone()))
+            .with_peer_channel(Some(Arc::clone(&channel)));
+        let req = Request {
+            id: "fb-1".into(),
+            method: Method::Ping(PingParams::default()),
+        };
+        let started = Instant::now();
+        let reply = client
+            .request_value_bounded(&req, 4096, Duration::from_millis(700), None)
+            .expect("ordinary per-request fallback must succeed after cold channel times out");
+        let elapsed = started.elapsed();
+        channel.close();
+        let _ = server.join();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(reply["result"]["type"], "pong");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "fallback completed too slowly: {elapsed:?}"
+        );
+    }
 }

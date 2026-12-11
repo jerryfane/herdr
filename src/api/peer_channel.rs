@@ -55,6 +55,10 @@ pub(crate) const PEER_CHANNEL_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Bound on starting the remote bridge and answering the verification ping.
 const CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+/// Cap on how much of a single bounded request's deadline may be spent on an
+/// optional cold persistent-channel handshake before falling back to the
+/// ordinary per-request bridge.
+const CHANNEL_OPEN_REQUEST_BUDGET_CAP: Duration = Duration::from_secs(5);
 /// First delay before reopening after a failed open; doubles per consecutive
 /// failure up to [`CHANNEL_RETRY_MAX`].
 const CHANNEL_RETRY_BASE: Duration = Duration::from_secs(1);
@@ -189,6 +193,18 @@ impl PeerChannel {
         method: &Method,
         running: Option<&AtomicBool>,
     ) -> Option<ChannelLease> {
+        self.lease_with_open_timeout(method, running, CHANNEL_OPEN_TIMEOUT)
+    }
+
+    /// Reserve a slot on the persistent channel, bounding any cold handshake
+    /// open by `open_timeout` so optional channel acquisition never starves a
+    /// caller's per-request fallback deadline.
+    pub(crate) fn lease_with_open_timeout(
+        self: &Arc<Self>,
+        method: &Method,
+        running: Option<&AtomicBool>,
+        open_timeout: Duration,
+    ) -> Option<ChannelLease> {
         if self.closed.load(Ordering::Acquire)
             || !self.advertised.load(Ordering::Acquire)
             || API_BRIDGE_MULTI_STREAMING_METHODS.contains(&crate::api::api_method_name(method))
@@ -200,7 +216,7 @@ impl PeerChannel {
                 (in_flight < API_BRIDGE_MULTI_MAX_IN_FLIGHT).then_some(in_flight + 1)
             })
             .ok()?;
-        match self.connection(running) {
+        match self.connection(running, open_timeout) {
             Some(connection) => Some(ChannelLease {
                 channel: Arc::clone(self),
                 connection,
@@ -214,6 +230,9 @@ impl PeerChannel {
 
     /// Send `request` and wait for its response without a route fence. `None`
     /// means the caller must use the per-connection path; see [`Self::lease`].
+    /// Optional cold channel acquisition is capped at half of `timeout` (up to
+    /// [`CHANNEL_OPEN_REQUEST_BUDGET_CAP`]) so a failing handshake leaves time
+    /// for the ordinary per-request fallback.
     pub(crate) fn request(
         self: &Arc<Self>,
         request: &Request,
@@ -224,15 +243,22 @@ impl PeerChannel {
         if max_bytes > PEER_CHANNEL_MAX_RESPONSE_BYTES {
             return None;
         }
-        let lease = self.lease(&request.method, running)?;
+        let deadline = Instant::now() + timeout;
+        let open_timeout = (timeout / 2).min(CHANNEL_OPEN_REQUEST_BUDGET_CAP);
+        let lease = self.lease_with_open_timeout(&request.method, running, open_timeout)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
         Some(
             lease
                 .send(request)
-                .and_then(|pending| pending.wait(&request.id, max_bytes, timeout, running)),
+                .and_then(|pending| pending.wait(&request.id, max_bytes, remaining, running)),
         )
     }
 
-    fn connection(&self, running: Option<&AtomicBool>) -> Option<Arc<Connection>> {
+    fn connection(
+        &self,
+        running: Option<&AtomicBool>,
+        open_timeout: Duration,
+    ) -> Option<Arc<Connection>> {
         let start_generation = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(connection) = &state.connection {
@@ -252,9 +278,9 @@ impl PeerChannel {
             {
                 return None;
             }
-            if state.opening {
-                // Another thread is already opening the SSH channel; fall back
-                // immediately instead of blocking up to 15s on `self.state`.
+            if state.opening || open_timeout.is_zero() {
+                // Another thread is already opening the SSH channel, or the
+                // caller has no cold-open budget left; fall back immediately.
                 return None;
             }
             state.opening = true;
@@ -281,7 +307,14 @@ impl PeerChannel {
         };
         let handshake_id = self.next_channel_id();
         let hello_id = self.next_channel_id();
-        let opened = Connection::open(&self.launcher, &handshake_id, &hello_id, &abort);
+        let open_deadline = Instant::now() + open_timeout.min(CHANNEL_OPEN_TIMEOUT);
+        let opened = Connection::open(
+            &self.launcher,
+            &handshake_id,
+            &hello_id,
+            open_deadline,
+            &abort,
+        );
 
         // Install or discard under the lock, then release `opening` before
         // dropping any discarded connection outside the lock.
@@ -586,6 +619,7 @@ impl Connection {
         launcher: &ChannelLauncher,
         handshake_id: &str,
         hello_id: &str,
+        open_deadline: Instant,
         abort: &dyn Fn() -> bool,
     ) -> io::Result<Self> {
         let mut command = launcher()?;
@@ -628,7 +662,7 @@ impl Connection {
             stdin: Mutex::new(Some(stdin)),
             reader: Mutex::new(Some(reader)),
         };
-        connection.verify(handshake_id, hello_id, abort)?;
+        connection.verify(handshake_id, hello_id, open_deadline, abort)?;
         Ok(connection)
     }
 
@@ -675,6 +709,7 @@ impl Connection {
         &self,
         handshake_id: &str,
         hello_id: &str,
+        deadline: Instant,
         abort: &dyn Fn() -> bool,
     ) -> io::Result<()> {
         let mut line = serde_json::to_vec(&Request {
@@ -688,7 +723,6 @@ impl Connection {
             .map_err(|error| match error {
                 ProxyError::Connect(error) | ProxyError::Read(error) => error,
             })?;
-        let deadline = Instant::now() + CHANNEL_OPEN_TIMEOUT;
         let reply = self.wait_handshake_reply(&replies, deadline, abort, "ping")?;
         let pong: serde_json::Value = serde_json::from_slice(&reply.line)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
