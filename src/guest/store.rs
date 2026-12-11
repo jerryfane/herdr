@@ -1879,22 +1879,48 @@ pub(crate) fn create_invite_with_incarnation(
 
 /// Turn Gram sharing on or off for an active guest. Returns the updated
 /// record, or `None` when no active guest has this id.
+///
+/// Like explicit-ID revoke, it inspects `guests.json` first and commits there
+/// when the guest is found, so a damaged `folder_guests.json` never keeps a
+/// single-agent guest's Gram access on.
 pub(crate) fn update_share_gram(
     dir: &Path,
     guest_id: &str,
     share_gram: bool,
 ) -> io::Result<Option<GuestRecord>> {
-    update_store(dir, |store| {
-        let Some(guest) = store
-            .guests
+    fn apply(
+        guests: &mut [GuestRecord],
+        guest_id: &str,
+        share_gram: bool,
+    ) -> Option<(GuestRecord, bool)> {
+        let guest = guests
             .iter_mut()
-            .find(|guest| guest.guest_id == guest_id && !guest.revoked)
-        else {
-            return (None, false);
-        };
+            .find(|guest| guest.guest_id == guest_id && !guest.revoked)?;
         let changed = guest.share_gram != share_gram;
         guest.share_gram = share_gram;
-        (Some(guest.clone()), changed)
+        Some((guest.clone(), changed))
+    }
+    with_lock(dir, || {
+        let mut legacy = load_legacy_store_unlocked(dir)?;
+        if let Some((record, changed)) = apply(&mut legacy.guests, guest_id, share_gram) {
+            if changed {
+                write_store_file(&dir.join(GUESTS_FILE), &serde_json::to_vec_pretty(&legacy)?)?;
+                invalidate_store_cache(dir);
+            }
+            return Ok(Some(record));
+        }
+        let mut folder = load_folder_store_unlocked(dir)?;
+        let Some((record, changed)) = apply(&mut folder.guests, guest_id, share_gram) else {
+            return Ok(None);
+        };
+        if changed {
+            write_store_file(
+                &dir.join(FOLDER_GUESTS_FILE),
+                &serde_json::to_vec_pretty(&folder)?,
+            )?;
+            invalidate_store_cache(dir);
+        }
+        Ok(Some(record))
     })
 }
 
@@ -2510,14 +2536,18 @@ pub(crate) enum Revoked {
     Guest(GuestRecord),
     Invite(InviteRecord),
     Person(Vec<GuestRecord>),
+    /// The person's single-agent shares in `guests.json` were revoked (these
+    /// records), but `folder_guests.json` could not be read or written, so any
+    /// folder shares of theirs may still be active. Carries the store error.
+    PersonIncomplete(Vec<GuestRecord>, String),
 }
 
 /// Revoke a guest, a person's guests, or delete an invite. `None` when the
 /// id (or person) is unknown.
 ///
-/// Single-ID revocations (`Guest` / `Invite`) inspect `guests.json` first and
-/// commit directly when found there, so a damaged `folder_guests.json` never
-/// blocks revoking a valid single-agent guest or invite.
+/// Every revocation inspects `guests.json` first and commits there on its
+/// own, so a damaged `folder_guests.json` never blocks revoking a valid
+/// single-agent guest, invite, or a person's single-agent shares.
 pub(crate) fn revoke_in(
     dir: &Path,
     target: RevokeTarget<'_>,
@@ -2588,23 +2618,54 @@ pub(crate) fn revoke_in(
             invalidate_store_cache(dir);
             Ok(Some(Revoked::Invite(removed)))
         }),
-        RevokeTarget::Person(person) => update_store(dir, |store| {
-            let mut known = false;
-            let mut revoked = Vec::new();
-            for guest in store
-                .guests
-                .iter_mut()
-                .filter(|guest| guest.person() == person)
-            {
-                known = true;
-                if !guest.revoked {
-                    guest.revoked = true;
-                    guest.revoked_ms = Some(now);
-                    revoked.push(guest.clone());
+        RevokeTarget::Person(person) => with_lock(dir, || {
+            fn revoke_person(
+                guests: &mut [GuestRecord],
+                person: &str,
+                now: u64,
+            ) -> (bool, Vec<GuestRecord>) {
+                let mut known = false;
+                let mut revoked = Vec::new();
+                for guest in guests.iter_mut().filter(|guest| guest.person() == person) {
+                    known = true;
+                    if !guest.revoked {
+                        guest.revoked = true;
+                        guest.revoked_ms = Some(now);
+                        revoked.push(guest.clone());
+                    }
                 }
+                (known, revoked)
             }
-            let changed = !revoked.is_empty();
-            (known.then_some(Revoked::Person(revoked)), changed)
+            let mut legacy = load_legacy_store_unlocked(dir)?;
+            let (legacy_known, mut revoked) = revoke_person(&mut legacy.guests, person, now);
+            if !revoked.is_empty() {
+                write_store_file(&dir.join(GUESTS_FILE), &serde_json::to_vec_pretty(&legacy)?)?;
+                invalidate_store_cache(dir);
+            }
+            let folder = (|| {
+                let mut folder = load_folder_store_unlocked(dir)?;
+                let (known, folder_revoked) = revoke_person(&mut folder.guests, person, now);
+                if !folder_revoked.is_empty() {
+                    write_store_file(
+                        &dir.join(FOLDER_GUESTS_FILE),
+                        &serde_json::to_vec_pretty(&folder)?,
+                    )?;
+                    invalidate_store_cache(dir);
+                }
+                io::Result::Ok((known, folder_revoked))
+            })();
+            match folder {
+                Ok((folder_known, folder_revoked)) => {
+                    revoked.extend(folder_revoked);
+                    Ok((legacy_known || folder_known).then_some(Revoked::Person(revoked)))
+                }
+                // The person is known: report what was revoked so its live
+                // sessions close, and that folder shares may remain.
+                Err(err) if legacy_known => {
+                    Ok(Some(Revoked::PersonIncomplete(revoked, err.to_string())))
+                }
+                Err(err) => Err(err),
+            }
         }),
     }
 }
@@ -3613,29 +3674,40 @@ pub(crate) mod tests {
 
         // 2. Person-wide revoke modifies BOTH `guests.json` (single_guest) and
         //    `folder_guests.json` (folder_guest, same device fingerprint).
-        //    Injecting a write failure on the second file (`folder_guests.json`)
-        //    must return Err AND roll back `guests.json` so NEITHER store is
-        //    half-committed!
+        //    A write failure on `folder_guests.json` must not undo the
+        //    single-agent revocation (rolling it back would keep a share the
+        //    owner revoked usable): `guests.json` stays revoked and the result
+        //    reports the folder half as incomplete.
         FAIL_STORE_WRITE_PATH
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(dir.0.join(FOLDER_GUESTS_FILE));
-        let revoke_err = revoke_in(
+        let partial = revoke_in(
             &dir.0,
             RevokeTarget::Person(&single_guest.fingerprint),
             at(5_000),
-        );
-        assert!(
-            revoke_err.is_err(),
-            "mixed-scope revoke must report error when second store write fails"
+        )
+        .expect("the single-agent half of a person revoke commits on its own");
+        let Some(Revoked::PersonIncomplete(records, _)) = partial else {
+            panic!("expected an incomplete person revoke, got {partial:?}");
+        };
+        assert_eq!(
+            records
+                .iter()
+                .map(|guest| guest.guest_id.as_str())
+                .collect::<Vec<_>>(),
+            [single_guest.guest_id.as_str()]
         );
         assert!(!dir.0.join(STORE_TX_FILE).exists());
         let after_rollback = load_store(&dir.0).unwrap();
-        assert!(
-            after_rollback.guests.iter().all(|guest| !guest.revoked),
-            "both single and folder grants must remain unrevoked after rollback: {:?}",
-            after_rollback.guests
-        );
+        for guest in &after_rollback.guests {
+            assert_eq!(
+                guest.revoked,
+                guest.guest_id == single_guest.guest_id,
+                "only the single-agent grant is revoked: {:?}",
+                after_rollback.guests
+            );
+        }
 
         // 3. Simulate a crash after writing `store-tx.json` and `guests.json`
         //    (before `folder_guests.json` updated): the next load must recover
@@ -4377,5 +4449,66 @@ pub(crate) mod tests {
             matches!(after_revoke, AdmitOutcome::Refused("revoked")),
             "revoked single-agent guest must be refused on reconnect: {after_revoke:?}"
         );
+    }
+
+    /// A single-agent guest admitted with Gram sharing on, then `folder_guests.json` corrupted.
+    fn single_agent_guest_with_damaged_folder_store(name: &str) -> (TempDir, GuestRecord, u64) {
+        let dir = TempDir::new(name);
+        let now = at(1_000);
+        let invite =
+            create_invite(&dir.0, "Alice", grant(), "Owner", "Mac", 1, 60, true, now).unwrap();
+        let redeem = json!({
+            "v": 1,
+            "invite_id": invite.record.invite_id,
+            "secret": invite.secret,
+            "device": "iPhone",
+        });
+        let AdmitOutcome::Accepted { guest, .. } = admit_in(
+            &dir.0,
+            &[0x67u8; 32],
+            &redeem,
+            &AccountHello::Absent,
+            now + 10,
+        )
+        .unwrap() else {
+            panic!("expected single-agent guest acceptance");
+        };
+        assert!(guest.share_gram);
+        fs::write(dir.0.join(FOLDER_GUESTS_FILE), b"{corrupt-folder-store").unwrap();
+        (dir, guest, now)
+    }
+
+    #[test]
+    fn damaged_folder_store_still_allows_turning_off_single_agent_gram() {
+        let (dir, guest, _) =
+            single_agent_guest_with_damaged_folder_store("damaged-folder-gram-off");
+        let updated = update_share_gram(&dir.0, &guest.guest_id, false)
+            .expect("turning Gram off must not fail on a corrupt folder_guests.json")
+            .expect("the single-agent guest is known");
+        assert!(!updated.share_gram);
+        let legacy = load_legacy_store_unlocked(&dir.0).unwrap();
+        let stored = legacy
+            .guests
+            .iter()
+            .find(|record| record.guest_id == guest.guest_id)
+            .unwrap();
+        assert!(!stored.share_gram, "guests.json keeps Gram off");
+    }
+
+    #[test]
+    fn damaged_folder_store_still_revokes_a_persons_single_agent_shares() {
+        let (dir, guest, now) =
+            single_agent_guest_with_damaged_folder_store("damaged-folder-revoke-person");
+        let revoked = revoke_in(&dir.0, RevokeTarget::Person(guest.person()), now + 30)
+            .expect("a known person's single-agent shares are revoked despite the damaged store");
+        let Some(Revoked::PersonIncomplete(records, _)) = revoked else {
+            panic!("expected an incomplete person revoke, got {revoked:?}");
+        };
+        assert_eq!(records.len(), 1);
+        assert!(records[0].revoked);
+        assert!(is_revoked(&dir.0, &guest.guest_id, &guest.fingerprint));
+
+        // A person unknown to guests.json cannot be resolved without the folder store.
+        assert!(revoke_in(&dir.0, RevokeTarget::Person("nobody-0123456789"), now + 40).is_err());
     }
 }

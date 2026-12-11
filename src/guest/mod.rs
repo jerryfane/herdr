@@ -1379,9 +1379,10 @@ pub(crate) fn revoke_at(
         return Ok(None);
     };
     notify_changes();
-    let records = match revoked {
-        Revoked::Guest(record) => vec![record],
-        Revoked::Person(records) => records,
+    let (records, incomplete) = match revoked {
+        Revoked::Guest(record) => (vec![record], None),
+        Revoked::Person(records) => (records, None),
+        Revoked::PersonIncomplete(records, err) => (records, Some(err)),
         Revoked::Invite(invite) => {
             if let Some(short) = invite.short {
                 delete_short_invite(&dir, short);
@@ -1399,6 +1400,17 @@ pub(crate) fn revoke_at(
             None,
             None,
         );
+    }
+    // The single-agent shares are revoked and closed, but the person's folder
+    // shares could not be: never report the person as fully revoked.
+    if let Some(err) = incomplete {
+        return Err((
+            "guest_store_failed",
+            format!(
+                "revoked this person's single-agent shares ({closed} live connections closed), \
+                 but their folder shares could not be revoked: {err}"
+            ),
+        ));
     }
     Ok(Some(closed))
 }
