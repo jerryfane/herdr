@@ -276,4 +276,10 @@ pub struct ServerCapabilities {
     /// ignore `expected_occupant` and prompt a replacement occupant.
     #[serde(default)]
     pub agent_prompt_expected_occupant: bool,
+    /// `guest.invite.create` accepts `folder_id` to dynamically share an owner
+    /// folder (`AgentGroupFolder`) with a guest. Access tracks live folder
+    /// membership automatically without new invites. Served on Unix default
+    /// sessions only.
+    #[serde(default)]
+    pub guest_folder_share: bool,
 }

@@ -181,6 +181,7 @@ const TERMINAL_CAPABILITIES: &[&str] = &[
     "agent_session_transfer_harnesses",
     "guest_relabel",
     "guest_relabel_rev",
+    "guest_folder_share",
 ];
 
 /// The `agent.read` sources an owner browser may read: never the whole
@@ -502,7 +503,7 @@ fn serve_request(
                 // The gate stamped this write as the owner's (App) above; the menu path keeps it.
                 let source = params.input_source;
                 let Some(response) =
-                    send_menu_keys(api_tx, &owner.dir, &agent, keys, &id, source, |_| {})
+                    send_menu_keys(api_tx, &owner.dir, &agent, keys, &id, source, None, |_| {})
                 else {
                     return forbidden(stream);
                 };

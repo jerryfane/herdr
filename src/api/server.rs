@@ -14,6 +14,8 @@ use tracing::{debug, error, info, warn};
 use std::fs;
 
 use crate::api::answer::{answer_agent, answer_agent_form, dismiss_agent_ask};
+#[cfg(unix)]
+use crate::api::answer::{answer_agent_form_scoped, answer_agent_scoped, dismiss_agent_ask_scoped};
 use crate::api::client::{
     parse_response_value, ApiClient, ApiClientError, ProxyError, FEDERATION_STREAM_IDLE_TIMEOUT,
 };
@@ -33,6 +35,8 @@ use crate::api::schema::{
     ResponseResult, ServerCapabilities, SuccessResponse,
 };
 use crate::api::subscriptions::{history_error, ActiveSubscription};
+#[cfg(unix)]
+use crate::api::wait::prompt_agent_scoped;
 use crate::api::wait::{prompt_agent, wait_for_agent, wait_for_event, wait_for_output};
 use crate::api::{
     request_changes_ui, socket_path, ApiRequestMessage, ApiRequestSender, ApiStream, ApiStreamRead,
@@ -486,6 +490,12 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         agent_background_work: true,
         gram_reply: true,
         agent_prompt_expected_occupant: true,
+        #[cfg(unix)]
+        guest_folder_share: crate::guest::session_serves_guests(
+            crate::session::active_name().as_deref(),
+        ),
+        #[cfg(not(unix))]
+        guest_folder_share: false,
     })
 }
 
@@ -3900,6 +3910,46 @@ pub(super) enum DispatchOutcome {
     Disconnected,
 }
 
+#[cfg(unix)]
+#[derive(Clone)]
+pub(super) struct ActiveGuestFolderScope {
+    pub(super) folder_id: String,
+    pub(super) folder_incarnation: String,
+    pub(super) target: crate::api::schema::GuestFolderTarget,
+}
+
+#[cfg(not(unix))]
+#[derive(Clone)]
+pub(super) struct ActiveGuestFolderScope;
+
+impl ActiveGuestFolderScope {
+    /// Wrap a protected app-loop request in an atomic `GuestFolderScoped`
+    /// membership + incarnation check. Cleanup operations (`pane.stream.close`,
+    /// `pane.ask_lease.release`, `pane.pty_lease.release`) never call this and
+    /// dispatch directly.
+    pub(super) fn wrap_request(&self, request: Request) -> Request {
+        #[cfg(unix)]
+        {
+            if matches!(request.method, Method::GuestFolderScoped(_)) {
+                return request;
+            }
+            Request {
+                id: request.id,
+                method: Method::GuestFolderScoped(crate::api::schema::GuestFolderScopedParams {
+                    folder_id: self.folder_id.clone(),
+                    folder_incarnation: self.folder_incarnation.clone(),
+                    target: self.target.clone(),
+                    method: Box::new(request.method),
+                }),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            request
+        }
+    }
+}
+
 fn dispatch_to_app_raw(
     request: Request,
     api_tx: &ApiRequestSender,
@@ -3935,6 +3985,19 @@ pub(super) fn dispatch_to_app_outcome(
     dispatch_to_app_raw(request, api_tx, timeout, None)
 }
 
+pub(super) fn dispatch_scoped_to_app_outcome(
+    request: Request,
+    scope: Option<&ActiveGuestFolderScope>,
+    api_tx: &ApiRequestSender,
+    timeout: Option<Duration>,
+) -> DispatchOutcome {
+    let request = match scope {
+        Some(scope) => scope.wrap_request(request),
+        None => request,
+    };
+    dispatch_to_app_raw(request, api_tx, timeout, None)
+}
+
 pub(super) fn dispatch_to_app_with_timeout(
     request: Request,
     api_tx: &ApiRequestSender,
@@ -3943,11 +4006,29 @@ pub(super) fn dispatch_to_app_with_timeout(
     dispatch_to_app(request, api_tx, timeout, None, None)
 }
 
-pub(super) fn dispatch_to_app_with_caller_timeout(
+pub(super) fn dispatch_scoped_to_app_with_timeout(
     request: Request,
+    scope: Option<&ActiveGuestFolderScope>,
     api_tx: &ApiRequestSender,
     timeout: Option<Duration>,
 ) -> String {
+    let request = match scope {
+        Some(scope) => scope.wrap_request(request),
+        None => request,
+    };
+    dispatch_to_app(request, api_tx, timeout, None, None)
+}
+
+pub(super) fn dispatch_scoped_to_app_with_caller_timeout(
+    request: Request,
+    scope: Option<&ActiveGuestFolderScope>,
+    api_tx: &ApiRequestSender,
+    timeout: Option<Duration>,
+) -> String {
+    let request = match scope {
+        Some(scope) => scope.wrap_request(request),
+        None => request,
+    };
     dispatch_to_app(
         request,
         api_tx,
@@ -3997,7 +4078,7 @@ fn dispatch_to_app(
 #[test]
 fn caller_timeout_dispatch_uses_timeout_error() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let response = dispatch_to_app_with_caller_timeout(
+    let response = dispatch_scoped_to_app_with_caller_timeout(
         Request {
             id: "prompt-timeout".into(),
             method: Method::AgentPrompt(crate::api::schema::AgentPromptParams {
@@ -4009,6 +4090,7 @@ fn caller_timeout_dispatch_uses_timeout_error() {
                 wait: None,
             }),
         },
+        None,
         &tx,
         Some(Duration::ZERO),
     );
@@ -4693,6 +4775,7 @@ mod tests {
                 agent_background_work: false,
                 gram_reply: false,
                 agent_prompt_expected_occupant: false,
+                guest_folder_share: false,
             }),
             None,
             None,
@@ -5595,6 +5678,10 @@ mod tests {
             value["result"]["capabilities"]["guest_relabel_rev"],
             cfg!(unix)
         );
+        assert_eq!(
+            value["result"]["capabilities"]["guest_folder_share"],
+            cfg!(unix)
+        );
         assert_eq!(value["result"]["capabilities"]["pair_add_key"], cfg!(unix));
         assert_eq!(value["result"]["capabilities"]["transcript_agy"], true);
         assert_eq!(
@@ -6210,7 +6297,11 @@ mod federation_tests {
             ("guest.update", Denied),
             ("guest.remove_device", Denied),
             ("guest.audit", Denied),
+            ("guest.agent_groups.get", Denied),
             ("guest.agent_probe", Denied),
+            ("guest.folder_agents", Denied),
+            ("guest.folder_scoped", Denied),
+            ("guest.folder_scope_check", Denied),
             ("owner_access.info", Denied),
             ("owner_access.list", Denied),
             ("owner_access.add", Denied),
@@ -6608,7 +6699,9 @@ mod federation_tests {
         let mut fed = start_federation(one_peer("adm", CapabilityTier::Admin));
         for method in [
             Method::GuestInviteCreate(GuestInviteCreateParams {
-                target: "w1:p1".into(),
+                target: Some("w1:p1".into()),
+                folder_id: None,
+                resolve_folder_name: false,
                 name: "friend".into(),
                 owner_name: "Jerry".into(),
                 machine_label: "Mac".into(),

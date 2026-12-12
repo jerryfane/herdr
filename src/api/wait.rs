@@ -9,8 +9,9 @@ use crate::api::schema::{
     SubscriptionEventEnvelope, SuccessResponse,
 };
 use crate::api::server::{
-    dispatch_to_app_outcome, dispatch_to_app_with_caller_timeout, dispatch_to_app_with_timeout,
-    should_stop_connection, DispatchOutcome, APP_RESPONSE_TIMEOUT, CONNECTION_POLL_INTERVAL,
+    dispatch_scoped_to_app_outcome, dispatch_scoped_to_app_with_caller_timeout,
+    dispatch_scoped_to_app_with_timeout, dispatch_to_app_with_timeout, should_stop_connection,
+    ActiveGuestFolderScope, DispatchOutcome, APP_RESPONSE_TIMEOUT, CONNECTION_POLL_INTERVAL,
 };
 use crate::api::subscriptions::ActiveSubscription;
 use crate::api::subscriptions::{match_output, output_match_read_source};
@@ -162,12 +163,17 @@ pub(super) fn wait_for_agent(
             accept_transient_status: true,
             timeout_kind: AgentWaitTimeoutKind::Status,
         },
+        None,
+        None,
         stream,
         api_tx,
         event_hub,
         running,
     )? {
         Some(AgentWaitOutcome::Matched(agent)) => agent_wait_success(request_id, *agent).map(Some),
+        Some(AgentWaitOutcome::ScopeLost(agent)) => {
+            agent_wait_success(request_id, *agent).map(Some)
+        }
         Some(AgentWaitOutcome::Response(response)) => Ok(Some(response)),
         None => Ok(None),
     }
@@ -181,9 +187,27 @@ pub(super) fn prompt_agent(
     event_hub: &EventHub,
     running: &Arc<AtomicBool>,
 ) -> std::io::Result<Option<String>> {
-    prompt_agent_with_effect_timeout(
+    prompt_agent_scoped(
+        request_id, params, None, None, stream, api_tx, event_hub, running,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prompt_agent_scoped(
+    request_id: String,
+    params: crate::api::schema::AgentPromptParams,
+    scope: Option<&ActiveGuestFolderScope>,
+    guest_revoked: Option<&dyn Fn(bool) -> bool>,
+    stream: &mut ApiStream,
+    api_tx: &ApiRequestSender,
+    event_hub: &EventHub,
+    running: &Arc<AtomicBool>,
+) -> std::io::Result<Option<String>> {
+    prompt_agent_with_effect_timeout_scoped(
         request_id,
         params,
+        scope,
+        guest_revoked,
         stream,
         api_tx,
         event_hub,
@@ -192,30 +216,80 @@ pub(super) fn prompt_agent(
     )
 }
 
+#[cfg(test)]
 fn prompt_agent_with_effect_timeout(
     request_id: String,
-    mut params: crate::api::schema::AgentPromptParams,
+    params: crate::api::schema::AgentPromptParams,
     stream: &mut ApiStream,
     api_tx: &ApiRequestSender,
     event_hub: &EventHub,
     running: &Arc<AtomicBool>,
     effect_timeout_cap_ms: u64,
 ) -> std::io::Result<Option<String>> {
+    prompt_agent_with_effect_timeout_scoped(
+        request_id,
+        params,
+        None,
+        None,
+        stream,
+        api_tx,
+        event_hub,
+        running,
+        effect_timeout_cap_ms,
+    )
+}
+
+fn is_guest_scope_loss_error(response: &ErrorResponse) -> bool {
+    matches!(
+        response.error.code.as_str(),
+        "guest_forbidden" | "guest_paused"
+    )
+}
+
+fn guest_revoked_response(request_id: &str) -> std::io::Result<String> {
+    agent_prompt_observation_error(request_id, "guest_revoked", "guest access was revoked")
+}
+
+fn is_guest_revoked(revoked: Option<&dyn Fn(bool) -> bool>, strict: bool) -> bool {
+    revoked.is_some_and(|check| check(strict))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prompt_agent_with_effect_timeout_scoped(
+    request_id: String,
+    mut params: crate::api::schema::AgentPromptParams,
+    scope: Option<&ActiveGuestFolderScope>,
+    guest_revoked: Option<&dyn Fn(bool) -> bool>,
+    stream: &mut ApiStream,
+    api_tx: &ApiRequestSender,
+    event_hub: &EventHub,
+    running: &Arc<AtomicBool>,
+    effect_timeout_cap_ms: u64,
+) -> std::io::Result<Option<String>> {
+    if is_guest_revoked(guest_revoked, true) {
+        return guest_revoked_response(&request_id).map(Some);
+    }
     let Some(wait) = params.wait.clone() else {
-        return Ok(Some(dispatch_to_app_with_timeout(
+        let response = dispatch_scoped_to_app_with_timeout(
             Request {
-                id: request_id,
+                id: request_id.clone(),
                 method: Method::AgentPrompt(params),
             },
+            scope,
             api_tx,
             None,
-        )));
+        );
+        if is_guest_revoked(guest_revoked, true) {
+            return guest_revoked_response(&request_id).map(Some);
+        }
+        return Ok(Some(response));
     };
 
     let wait_started = std::time::Instant::now();
     let before_prompt = match agent_get_for_prompt(
         &request_id,
         &params.target,
+        scope,
         api_tx,
         wait.timeout_ms,
         wait_started,
@@ -227,6 +301,9 @@ fn prompt_agent_with_effect_timeout(
                 .map_err(std::io::Error::other);
         }
     };
+    if is_guest_revoked(guest_revoked, true) {
+        return guest_revoked_response(&request_id).map(Some);
+    }
     let prompt_started_working =
         before_prompt.agent_status == crate::api::schema::AgentStatus::Working;
     let target = params.target.clone();
@@ -241,13 +318,17 @@ fn prompt_agent_with_effect_timeout(
         method: Method::AgentPrompt(params),
     };
     #[cfg(windows)]
-    let prompt_response = dispatch_to_app_with_caller_timeout(
+    let prompt_response = dispatch_scoped_to_app_with_caller_timeout(
         prompt_request,
+        scope,
         api_tx,
         remaining_timeout_ms(wait.timeout_ms, wait_started).map(std::time::Duration::from_millis),
     );
     #[cfg(not(windows))]
-    let prompt_response = dispatch_to_app_with_timeout(prompt_request, api_tx, None);
+    let prompt_response = dispatch_scoped_to_app_with_timeout(prompt_request, scope, api_tx, None);
+    if is_guest_revoked(guest_revoked, true) {
+        return guest_revoked_response(&request_id).map(Some);
+    }
     // Only the app's explicit PTY-write receipt authorizes a later
     // WrittenToPty result. A generic agent-shaped success is not evidence.
     let prompted = match serde_json::from_str::<SuccessResponse>(&prompt_response) {
@@ -310,6 +391,8 @@ fn prompt_agent_with_effect_timeout(
         prompted,
         composer_attempt_id.as_deref(),
         effect_deadline,
+        scope,
+        guest_revoked,
         stream,
         api_tx,
         running,
@@ -340,6 +423,9 @@ fn prompt_agent_with_effect_timeout(
         .timeout_ms
         .map(|timeout_ms| wait_started + std::time::Duration::from_millis(timeout_ms));
     if !status_sampled_after_prompt {
+        if is_guest_revoked(guest_revoked, true) {
+            return guest_revoked_response(&request_id).map(Some);
+        }
         // `agent.prompt` refreshes only `agent.composer` onto its validation-time
         // snapshot; require a post-prompt `agent.get` status sample before
         // matching `until` so stale pre-prompt Idle cannot satisfy `--wait`.
@@ -362,20 +448,29 @@ fn prompt_agent_with_effect_timeout(
             }
             None => (APP_RESPONSE_TIMEOUT, false),
         };
-        let refreshed = match dispatch_to_app_outcome(
+        let refreshed = match dispatch_scoped_to_app_outcome(
             Request {
                 id: format!("{request_id}:agent"),
                 method: Method::AgentGet(crate::api::schema::AgentTarget {
                     target: target.clone(),
                 }),
             },
+            scope,
             api_tx,
             Some(probe_timeout),
         ) {
             DispatchOutcome::Response(response) => {
                 match agent_from_response(&request_id, &response) {
                     Ok(agent) => agent,
-                    Err(response) => return agent_wait_probe_error(response).map(Some),
+                    Err(response) => {
+                        // The prompt was already submitted; losing folder scope
+                        // during post-prompt observation stops further status
+                        // disclosure while retaining the established receipt.
+                        if scope.is_some() && is_guest_scope_loss_error(&response) {
+                            return agent_prompt_success(request_id, initial, delivery).map(Some);
+                        }
+                        return agent_wait_probe_error(response).map(Some);
+                    }
                 }
             }
             DispatchOutcome::TimedOut(elapsed) => {
@@ -423,6 +518,9 @@ fn prompt_agent_with_effect_timeout(
         ) {
             return agent_wait_not_running(request_id).map(Some);
         }
+        if is_guest_revoked(guest_revoked, true) {
+            return guest_revoked_response(&request_id).map(Some);
+        }
         initial = refreshed;
     }
     // When `observe_prompt_effect` itself polled a post-prompt `agent.get`
@@ -440,6 +538,9 @@ fn prompt_agent_with_effect_timeout(
         until.contains(&initial.agent_status) && !unchanged_pre_prompt_status
     };
     if can_match_immediately {
+        if is_guest_revoked(guest_revoked, true) {
+            return guest_revoked_response(&request_id).map(Some);
+        }
         return agent_prompt_success(request_id, initial, delivery).map(Some);
     }
     let prompt_activity_observed = prompt_started_working
@@ -473,6 +574,8 @@ fn prompt_agent_with_effect_timeout(
                 accept_transient_status: true,
                 timeout_kind: AgentWaitTimeoutKind::AfterSubmitted,
             },
+            scope,
+            guest_revoked,
             stream,
             api_tx,
             event_hub,
@@ -483,10 +586,19 @@ fn prompt_agent_with_effect_timeout(
         };
         initial = match outcome {
             AgentWaitOutcome::Matched(agent) => *agent,
+            AgentWaitOutcome::ScopeLost(last_authorized) => {
+                if is_guest_revoked(guest_revoked, true) {
+                    return guest_revoked_response(&request_id).map(Some);
+                }
+                return agent_prompt_success(request_id, *last_authorized, delivery).map(Some);
+            }
             AgentWaitOutcome::Response(response) => return Ok(Some(response)),
         };
     }
     if agent_wait_matches(&initial, &until, None) {
+        if is_guest_revoked(guest_revoked, true) {
+            return guest_revoked_response(&request_id).map(Some);
+        }
         return agent_prompt_success(request_id, initial, delivery).map(Some);
     }
 
@@ -502,6 +614,8 @@ fn prompt_agent_with_effect_timeout(
             accept_transient_status: false,
             timeout_kind: AgentWaitTimeoutKind::AfterSubmitted,
         },
+        scope,
+        guest_revoked,
         stream,
         api_tx,
         event_hub,
@@ -512,8 +626,17 @@ fn prompt_agent_with_effect_timeout(
     };
     let agent = match outcome {
         AgentWaitOutcome::Matched(agent) => *agent,
+        AgentWaitOutcome::ScopeLost(last_authorized) => {
+            if is_guest_revoked(guest_revoked, true) {
+                return guest_revoked_response(&request_id).map(Some);
+            }
+            return agent_prompt_success(request_id, *last_authorized, delivery).map(Some);
+        }
         AgentWaitOutcome::Response(response) => return Ok(Some(response)),
     };
+    if is_guest_revoked(guest_revoked, true) {
+        return guest_revoked_response(&request_id).map(Some);
+    }
     agent_prompt_success(request_id, agent, delivery).map(Some)
 }
 
@@ -587,6 +710,8 @@ fn observe_prompt_effect(
     mut current: crate::api::schema::AgentInfo,
     composer_attempt_id: Option<&str>,
     deadline: std::time::Instant,
+    scope: Option<&ActiveGuestFolderScope>,
+    guest_revoked: Option<&dyn Fn(bool) -> bool>,
     stream: &mut ApiStream,
     api_tx: &ApiRequestSender,
     running: &Arc<AtomicBool>,
@@ -600,12 +725,22 @@ fn observe_prompt_effect(
         if should_stop_connection(stream, running)? {
             return Ok(None);
         }
+        if is_guest_revoked(guest_revoked, false) {
+            return guest_revoked_response(request_id)
+                .map(PromptEffectOutcome::Response)
+                .map(Some);
+        }
         if !agent_wait_identity_matches(
             &current,
             &before_prompt.terminal_id,
             expected_name,
             before_prompt.agent.as_deref(),
         ) {
+            if is_guest_revoked(guest_revoked, true) {
+                return guest_revoked_response(request_id)
+                    .map(PromptEffectOutcome::Response)
+                    .map(Some);
+            }
             return Ok(Some(PromptEffectOutcome::WrittenToPty(
                 before_prompt.clone(),
             )));
@@ -636,15 +771,30 @@ fn observe_prompt_effect(
             std::time::Instant::now() >= deadline,
         ) {
             Some(PromptObservationVerdict::Submitted) => {
+                if is_guest_revoked(guest_revoked, true) {
+                    return guest_revoked_response(request_id)
+                        .map(PromptEffectOutcome::Response)
+                        .map(Some);
+                }
                 return Ok(Some(PromptEffectOutcome::Submitted {
                     agent: current,
                     status_sampled_after_prompt,
                 }));
             }
             Some(PromptObservationVerdict::WrittenToPty) => {
+                if is_guest_revoked(guest_revoked, true) {
+                    return guest_revoked_response(request_id)
+                        .map(PromptEffectOutcome::Response)
+                        .map(Some);
+                }
                 return Ok(Some(PromptEffectOutcome::WrittenToPty(current)));
             }
             Some(PromptObservationVerdict::Unsubmitted) => {
+                if is_guest_revoked(guest_revoked, true) {
+                    return guest_revoked_response(request_id)
+                        .map(PromptEffectOutcome::Response)
+                        .map(Some);
+                }
                 return agent_prompt_observation_error(
                     request_id,
                     "agent_prompt_unsubmitted",
@@ -661,6 +811,11 @@ fn observe_prompt_effect(
             continue;
         }
         std::thread::sleep(remaining.min(CONNECTION_POLL_INTERVAL));
+        if is_guest_revoked(guest_revoked, false) {
+            return guest_revoked_response(request_id)
+                .map(PromptEffectOutcome::Response)
+                .map(Some);
+        }
         let probe_budget = deadline.saturating_duration_since(std::time::Instant::now());
         if probe_budget.is_zero() {
             continue;
@@ -668,11 +823,17 @@ fn observe_prompt_effect(
         let next = match agent_get_with_timeout(
             request_id,
             target,
+            scope,
             api_tx,
             probe_budget.min(APP_RESPONSE_TIMEOUT),
         ) {
             Ok(agent) => agent,
             Err(_) => {
+                if is_guest_revoked(guest_revoked, true) {
+                    return guest_revoked_response(request_id)
+                        .map(PromptEffectOutcome::Response)
+                        .map(Some);
+                }
                 // The write has already been acknowledged. A failed or timed-out
                 // probe cannot revoke it or establish non-submission.
                 return Ok(Some(PromptEffectOutcome::WrittenToPty(current)));
@@ -723,12 +884,18 @@ enum AgentWaitTimeoutKind {
 
 enum AgentWaitOutcome {
     Matched(Box<crate::api::schema::AgentInfo>),
+    /// Scoped post-prompt observation lost access; retain the last authorized
+    /// snapshot without disclosing further status.
+    ScopeLost(Box<crate::api::schema::AgentInfo>),
     Response(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wait_for_resolved_agent(
     request_id: String,
     wait: ResolvedAgentWait,
+    scope: Option<&ActiveGuestFolderScope>,
+    guest_revoked: Option<&dyn Fn(bool) -> bool>,
     stream: &mut ApiStream,
     api_tx: &ApiRequestSender,
     event_hub: &EventHub,
@@ -746,11 +913,18 @@ fn wait_for_resolved_agent(
         .cloned();
     let expected_agent = wait.initial.agent.clone();
     let pane_id = wait.initial.pane_id.clone();
+    let mut last_authorized: Option<crate::api::schema::AgentInfo> =
+        scope.map(|_| wait.initial.clone());
     let mut last_event_sequence = wait.last_event_sequence;
 
     loop {
         if should_stop_connection(stream, running)? {
             return Ok(None);
+        }
+        if is_guest_revoked(guest_revoked, false) {
+            return guest_revoked_response(&request_id)
+                .map(AgentWaitOutcome::Response)
+                .map(Some);
         }
 
         let mut should_probe = false;
@@ -766,6 +940,53 @@ fn wait_for_resolved_agent(
                     ..
                 } if event_pane == pane_id => {
                     if released {
+                        if is_guest_revoked(guest_revoked, true) {
+                            return guest_revoked_response(&request_id)
+                                .map(AgentWaitOutcome::Response)
+                                .map(Some);
+                        }
+                        if scope.is_some() {
+                            // Require a successful folder scope recheck before
+                            // disclosing any newly observed terminal status,
+                            // bounded by the caller's remaining wait deadline.
+                            // On ANY probe error (scope loss, timeout, budget
+                            // exhausted, or app loop unavailable), stop
+                            // observing and keep the last authorized receipt
+                            // without disclosing `final_status`.
+                            let probe_timeout = match deadline {
+                                Some(deadline) => match deadline
+                                    .checked_duration_since(std::time::Instant::now())
+                                {
+                                    Some(remaining) if !remaining.is_zero() => {
+                                        remaining.min(APP_RESPONSE_TIMEOUT)
+                                    }
+                                    _ => {
+                                        return Ok(Some(AgentWaitOutcome::ScopeLost(Box::new(
+                                            last_authorized.unwrap_or_else(|| wait.initial.clone()),
+                                        ))));
+                                    }
+                                },
+                                None => APP_RESPONSE_TIMEOUT,
+                            };
+                            if agent_get_with_timeout(
+                                &request_id,
+                                &wait.target,
+                                scope,
+                                api_tx,
+                                probe_timeout,
+                            )
+                            .is_err()
+                            {
+                                return Ok(Some(AgentWaitOutcome::ScopeLost(Box::new(
+                                    last_authorized.unwrap_or_else(|| wait.initial.clone()),
+                                ))));
+                            }
+                        }
+                        if is_guest_revoked(guest_revoked, true) {
+                            return guest_revoked_response(&request_id)
+                                .map(AgentWaitOutcome::Response)
+                                .map(Some);
+                        }
                         if let Some(status) = final_status
                             .filter(|status| wait.until.contains(status))
                             .or(matched_event_status)
@@ -779,6 +1000,11 @@ fn wait_for_resolved_agent(
                             .map(Some);
                     }
                     if agent.is_some() && expected_agent.is_some() && agent != expected_agent {
+                        if is_guest_revoked(guest_revoked, true) {
+                            return guest_revoked_response(&request_id)
+                                .map(AgentWaitOutcome::Response)
+                                .map(Some);
+                        }
                         return agent_wait_not_running(request_id)
                             .map(AgentWaitOutcome::Response)
                             .map(Some);
@@ -799,6 +1025,11 @@ fn wait_for_resolved_agent(
                 EventData::PaneMoved {
                     previous_pane_id, ..
                 } if previous_pane_id == pane_id => {
+                    if is_guest_revoked(guest_revoked, true) {
+                        return guest_revoked_response(&request_id)
+                            .map(AgentWaitOutcome::Response)
+                            .map(Some);
+                    }
                     return agent_wait_not_running(request_id)
                         .map(AgentWaitOutcome::Response)
                         .map(Some);
@@ -811,6 +1042,11 @@ fn wait_for_resolved_agent(
                     pane_id: event_pane,
                     ..
                 } if event_pane == pane_id => {
+                    if is_guest_revoked(guest_revoked, true) {
+                        return guest_revoked_response(&request_id)
+                            .map(AgentWaitOutcome::Response)
+                            .map(Some);
+                    }
                     return agent_wait_not_running(request_id)
                         .map(AgentWaitOutcome::Response)
                         .map(Some);
@@ -820,14 +1056,34 @@ fn wait_for_resolved_agent(
         }
 
         if should_probe {
-            let current = match agent_get(&request_id, &wait.target, api_tx) {
+            if is_guest_revoked(guest_revoked, true) {
+                return guest_revoked_response(&request_id)
+                    .map(AgentWaitOutcome::Response)
+                    .map(Some);
+            }
+            let current = match agent_get_scoped(&request_id, &wait.target, scope, api_tx) {
                 Ok(agent) => agent,
                 Err(response) => {
+                    if is_guest_revoked(guest_revoked, true) {
+                        return guest_revoked_response(&request_id)
+                            .map(AgentWaitOutcome::Response)
+                            .map(Some);
+                    }
+                    if scope.is_some() && is_guest_scope_loss_error(&response) {
+                        return Ok(Some(AgentWaitOutcome::ScopeLost(Box::new(
+                            last_authorized.unwrap_or_else(|| wait.initial.clone()),
+                        ))));
+                    }
                     return agent_wait_probe_error(response)
                         .map(AgentWaitOutcome::Response)
                         .map(Some);
                 }
             };
+            if is_guest_revoked(guest_revoked, true) {
+                return guest_revoked_response(&request_id)
+                    .map(AgentWaitOutcome::Response)
+                    .map(Some);
+            }
             if !agent_wait_identity_matches(
                 &current,
                 &expected_terminal_id,
@@ -846,17 +1102,40 @@ fn wait_for_resolved_agent(
             if agent_wait_matches(&current, &wait.until, wait.after_state_change_seq) {
                 return Ok(Some(AgentWaitOutcome::Matched(Box::new(current))));
             }
+            if scope.is_some() {
+                last_authorized = Some(current);
+            }
         }
 
         if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
-            let current = match agent_get(&request_id, &wait.target, api_tx) {
+            if is_guest_revoked(guest_revoked, true) {
+                return guest_revoked_response(&request_id)
+                    .map(AgentWaitOutcome::Response)
+                    .map(Some);
+            }
+            let current = match agent_get_scoped(&request_id, &wait.target, scope, api_tx) {
                 Ok(agent) => agent,
                 Err(response) => {
+                    if is_guest_revoked(guest_revoked, true) {
+                        return guest_revoked_response(&request_id)
+                            .map(AgentWaitOutcome::Response)
+                            .map(Some);
+                    }
+                    if scope.is_some() && is_guest_scope_loss_error(&response) {
+                        return Ok(Some(AgentWaitOutcome::ScopeLost(Box::new(
+                            last_authorized.unwrap_or_else(|| wait.initial.clone()),
+                        ))));
+                    }
                     return agent_wait_probe_error(response)
                         .map(AgentWaitOutcome::Response)
                         .map(Some);
                 }
             };
+            if is_guest_revoked(guest_revoked, true) {
+                return guest_revoked_response(&request_id)
+                    .map(AgentWaitOutcome::Response)
+                    .map(Some);
+            }
             if !agent_wait_identity_matches(
                 &current,
                 &expected_terminal_id,
@@ -927,22 +1206,33 @@ pub(super) fn agent_get(
     target: &str,
     api_tx: &ApiRequestSender,
 ) -> Result<crate::api::schema::AgentInfo, ErrorResponse> {
-    agent_get_with_timeout(request_id, target, api_tx, APP_RESPONSE_TIMEOUT)
+    agent_get_scoped(request_id, target, None, api_tx)
+}
+
+pub(super) fn agent_get_scoped(
+    request_id: &str,
+    target: &str,
+    scope: Option<&ActiveGuestFolderScope>,
+    api_tx: &ApiRequestSender,
+) -> Result<crate::api::schema::AgentInfo, ErrorResponse> {
+    agent_get_with_timeout(request_id, target, scope, api_tx, APP_RESPONSE_TIMEOUT)
 }
 
 fn agent_get_with_timeout(
     request_id: &str,
     target: &str,
+    scope: Option<&ActiveGuestFolderScope>,
     api_tx: &ApiRequestSender,
     timeout: std::time::Duration,
 ) -> Result<crate::api::schema::AgentInfo, ErrorResponse> {
-    let response = dispatch_to_app_with_timeout(
+    let response = dispatch_scoped_to_app_with_timeout(
         Request {
             id: format!("{request_id}:agent"),
             method: Method::AgentGet(crate::api::schema::AgentTarget {
                 target: target.to_string(),
             }),
         },
+        scope,
         api_tx,
         Some(timeout),
     );
@@ -952,6 +1242,7 @@ fn agent_get_with_timeout(
 fn agent_get_for_prompt(
     request_id: &str,
     target: &str,
+    scope: Option<&ActiveGuestFolderScope>,
     api_tx: &ApiRequestSender,
     total_timeout_ms: Option<u64>,
     started: std::time::Instant,
@@ -965,13 +1256,16 @@ fn agent_get_for_prompt(
     let remaining_ms = remaining_timeout_ms(total_timeout_ms, started);
     let response = match remaining_ms {
         Some(timeout_ms) if timeout_ms <= APP_RESPONSE_TIMEOUT.as_millis() as u64 => {
-            dispatch_to_app_with_caller_timeout(
+            dispatch_scoped_to_app_with_caller_timeout(
                 request,
+                scope,
                 api_tx,
                 Some(std::time::Duration::from_millis(timeout_ms)),
             )
         }
-        _ => dispatch_to_app_with_timeout(request, api_tx, Some(APP_RESPONSE_TIMEOUT)),
+        _ => {
+            dispatch_scoped_to_app_with_timeout(request, scope, api_tx, Some(APP_RESPONSE_TIMEOUT))
+        }
     };
     agent_from_response(request_id, &response)
 }
@@ -2722,5 +3016,281 @@ mod tests {
                 "genuine post-prompt channel disconnect must stay server_unavailable: {response}"
             );
         }
+    }
+
+    /// [16] P2: On a release event with `final_status`, a folder-scoped wait
+    /// MUST require a successful scope recheck before disclosing
+    /// `final_status`; on ANY probe error (such as the app loop not
+    /// answering / channel closed), return `ScopeLost(last_authorized)`!
+    #[cfg(unix)]
+    #[test]
+    fn release_event_fails_closed_when_folder_scope_recheck_is_unavailable() {
+        let (api_tx, api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+        // Drop receiver so the scope probe immediately fails with channel-closed
+        // (`server_unavailable`), NOT `guest_forbidden`/`guest_paused`.
+        drop(api_rx);
+        let event_hub = EventHub::default();
+        let initial = test_agent(crate::api::schema::AgentStatus::Working, 1);
+        let pane_id = initial.pane_id.clone();
+        let workspace_id = initial.workspace_id.clone();
+        let scope = ActiveGuestFolderScope {
+            folder_id: "f1".into(),
+            folder_incarnation: "inc-1".into(),
+            target: crate::api::schema::GuestFolderTarget::Terminal {
+                terminal_id: initial.terminal_id.clone(),
+                require_running: true,
+            },
+        };
+        let last_seq = event_hub.current_sequence();
+        event_hub.push(crate::api::schema::EventEnvelope {
+            event: crate::api::schema::EventKind::PaneAgentDetected,
+            data: EventData::PaneAgentDetected {
+                workspace_id,
+                pane_id,
+                agent: Some("claude".into()),
+                released: true,
+                final_status: Some(crate::api::schema::AgentStatus::Done),
+            },
+        });
+        let (client, _server, path) = local_stream_pair();
+        let mut client = ApiStream::Local(client);
+        let outcome = wait_for_resolved_agent(
+            "rel-unavail".into(),
+            ResolvedAgentWait {
+                target: "reviewer".into(),
+                until: vec![crate::api::schema::AgentStatus::Done],
+                timeout_ms: Some(1_000),
+                initial: initial.clone(),
+                last_event_sequence: last_seq,
+                after_state_change_seq: None,
+                accept_transient_status: true,
+                timeout_kind: AgentWaitTimeoutKind::AfterSubmitted,
+            },
+            Some(&scope),
+            None,
+            &mut client,
+            &api_tx,
+            &event_hub,
+            &Arc::new(AtomicBool::new(true)),
+        )
+        .expect("wait succeeds")
+        .expect("connection active");
+        drop(client);
+        let _ = std::fs::remove_file(path);
+        match outcome {
+            AgentWaitOutcome::ScopeLost(agent) => {
+                assert_eq!(
+                    agent.agent_status,
+                    crate::api::schema::AgentStatus::Working,
+                    "must retain last authorized status and never disclose final_status"
+                );
+            }
+            AgentWaitOutcome::Matched(agent) => {
+                panic!("must not disclose final_status when scope probe failed: {agent:?}");
+            }
+            AgentWaitOutcome::Response(resp) => {
+                panic!("expected ScopeLost, got response: {resp}");
+            }
+        }
+    }
+
+    /// [14] P2: A scoped release-event authorization probe MUST be bounded by
+    /// the caller's remaining wait deadline rather than waiting a full
+    /// `APP_RESPONSE_TIMEOUT`, and retain `last_authorized` on exhaustion.
+    #[cfg(unix)]
+    #[test]
+    fn release_event_scope_probe_respects_remaining_wait_deadline() {
+        let (api_tx, _api_rx_stalled) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+        let event_hub = EventHub::default();
+        let initial = test_agent(crate::api::schema::AgentStatus::Working, 1);
+        let pane_id = initial.pane_id.clone();
+        let workspace_id = initial.workspace_id.clone();
+        let scope = ActiveGuestFolderScope {
+            folder_id: "f1".into(),
+            folder_incarnation: "inc-1".into(),
+            target: crate::api::schema::GuestFolderTarget::Terminal {
+                terminal_id: initial.terminal_id.clone(),
+                require_running: true,
+            },
+        };
+        let last_seq = event_hub.current_sequence();
+        event_hub.push(crate::api::schema::EventEnvelope {
+            event: crate::api::schema::EventKind::PaneAgentDetected,
+            data: EventData::PaneAgentDetected {
+                workspace_id,
+                pane_id,
+                agent: Some("claude".into()),
+                released: true,
+                final_status: Some(crate::api::schema::AgentStatus::Done),
+            },
+        });
+        let (client, _server, path) = local_stream_pair();
+        let mut client = ApiStream::Local(client);
+        let started = std::time::Instant::now();
+        let outcome = wait_for_resolved_agent(
+            "rel-budget".into(),
+            ResolvedAgentWait {
+                target: "reviewer".into(),
+                until: vec![crate::api::schema::AgentStatus::Done],
+                timeout_ms: Some(80),
+                initial: initial.clone(),
+                last_event_sequence: last_seq,
+                after_state_change_seq: None,
+                accept_transient_status: true,
+                timeout_kind: AgentWaitTimeoutKind::AfterSubmitted,
+            },
+            Some(&scope),
+            None,
+            &mut client,
+            &api_tx,
+            &event_hub,
+            &Arc::new(AtomicBool::new(true)),
+        )
+        .expect("wait succeeds")
+        .expect("connection active");
+        let elapsed = started.elapsed();
+        drop(client);
+        let _ = std::fs::remove_file(path);
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "release-event scope probe exceeded caller's 80ms wait deadline: {elapsed:?}"
+        );
+        match outcome {
+            AgentWaitOutcome::ScopeLost(agent) => {
+                assert_eq!(
+                    agent.agent_status,
+                    crate::api::schema::AgentStatus::Working,
+                    "must retain last authorized snapshot without disclosing final_status"
+                );
+            }
+            AgentWaitOutcome::Matched(agent) => {
+                panic!("expected ScopeLost on budget exhaustion, got Matched({agent:?})");
+            }
+            AgentWaitOutcome::Response(resp) => {
+                panic!("expected ScopeLost on budget exhaustion, got Response({resp})");
+            }
+        }
+    }
+
+    /// [11] P1 (Round 6): When a folder guest is revoked (or its device is
+    /// removed) while an in-flight `agent.prompt --wait` is waiting for a
+    /// status transition, the wait MUST abort promptly with `guest_revoked`
+    /// without ever disclosing the later agent status — even when the target
+    /// remains in the folder.
+    #[cfg(unix)]
+    #[test]
+    fn revoked_folder_guest_aborts_in_flight_prompt_wait_without_disclosing_later_status() {
+        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+        let event_hub = EventHub::default();
+        let initial = test_agent(crate::api::schema::AgentStatus::Working, 1);
+        let pane_id = initial.pane_id.clone();
+        let workspace_id = initial.workspace_id.clone();
+        let scope = ActiveGuestFolderScope {
+            folder_id: "f1".into(),
+            folder_incarnation: "inc-1".into(),
+            target: crate::api::schema::GuestFolderTarget::Terminal {
+                terminal_id: initial.terminal_id.clone(),
+                require_running: true,
+            },
+        };
+        let revoked = Arc::new(AtomicBool::new(false));
+        let revoked_for_app = Arc::clone(&revoked);
+        let hub_for_app = event_hub.clone();
+        let app_initial = initial.clone();
+        let app_thread = std::thread::spawn(move || {
+            let mut prompt_seen = false;
+            while let Some(msg) = api_rx.blocking_recv() {
+                let inner_method = match msg.request.method {
+                    Method::GuestFolderScoped(scoped) => *scoped.method,
+                    other => other,
+                };
+                match inner_method {
+                    Method::AgentGet(_) => {
+                        let mut agent = app_initial.clone();
+                        if prompt_seen {
+                            agent.agent_status = crate::api::schema::AgentStatus::Done;
+                            agent.state_change_seq = 2;
+                        }
+                        let resp = success_agent_response(msg.request.id, agent, false);
+                        let _ = msg.respond_to.send(resp);
+                    }
+                    Method::AgentPrompt(_) => {
+                        prompt_seen = true;
+                        let agent = with_composer(
+                            app_initial.clone(),
+                            crate::api::schema::ComposerState::Empty,
+                            Some("att-1"),
+                        );
+                        let resp = success_agent_response(msg.request.id, agent, true);
+                        let _ = msg.respond_to.send(resp);
+                        // Simulate owner revoking the guest while wait is in flight,
+                        // right before the agent finishes (`Done`), without removing
+                        // the target from the folder!
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                        revoked_for_app.store(true, std::sync::atomic::Ordering::SeqCst);
+                        hub_for_app.push(crate::api::schema::EventEnvelope {
+                            event: crate::api::schema::EventKind::PaneAgentStatusChanged,
+                            data: EventData::PaneAgentStatusChanged {
+                                workspace_id: workspace_id.clone(),
+                                pane_id: pane_id.clone(),
+                                agent_status: crate::api::schema::AgentStatus::Done,
+                                input_pending: false,
+                                input_prompt_kind: None,
+                                agent: Some("claude".into()),
+                                title: None,
+                                display_agent: None,
+                                state_labels: std::collections::HashMap::new(),
+                                turn: Some(1),
+                                turn_epoch: None,
+                            },
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let (client, _server, path) = local_stream_pair();
+        let mut client = ApiStream::Local(client);
+        let revoked_check = |_strict: bool| revoked.load(std::sync::atomic::Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let response = prompt_agent_scoped(
+            "revoked-wait-1".into(),
+            crate::api::schema::AgentPromptParams {
+                target: "reviewer".into(),
+                text: "run task".into(),
+                wait: Some(crate::api::schema::AgentPromptWaitOptions {
+                    until: vec![crate::api::schema::AgentStatus::Done],
+                    timeout_ms: Some(5_000),
+                    submission_deadline: None,
+                }),
+                input_source: None,
+                guest_prompt: None,
+                expected_occupant: None,
+            },
+            Some(&scope),
+            Some(&revoked_check),
+            &mut client,
+            &api_tx,
+            &event_hub,
+            &Arc::new(AtomicBool::new(true)),
+        )
+        .expect("prompt wait returns io::Ok")
+        .expect("connection active");
+        let elapsed = started.elapsed();
+        drop(api_tx);
+        let _ = app_thread.join();
+        drop(client);
+        let _ = std::fs::remove_file(path);
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "revoked guest wait must terminate promptly instead of waiting for 5s timeout: {elapsed:?}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(
+            parsed["error"]["code"], "guest_revoked",
+            "revoked folder guest must receive guest_revoked and NEVER later Done status: {parsed}"
+        );
     }
 }

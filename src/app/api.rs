@@ -1903,6 +1903,30 @@ impl App {
             Method::GuestAgentProbe(params) => {
                 return self.handle_guest_agent_probe(request.id, params);
             }
+            #[cfg(unix)]
+            Method::GuestAgentGroupsGet(params) => {
+                return self.handle_guest_agent_groups_get(request.id, params);
+            }
+            #[cfg(unix)]
+            Method::GuestFolderAgents(params) => {
+                return self.handle_guest_folder_agents(request.id, params);
+            }
+            #[cfg(unix)]
+            Method::GuestFolderScoped(scoped) => {
+                if let Err(err_response) = self.check_guest_folder_scope(&request.id, &scoped) {
+                    return err_response;
+                }
+                return self.handle_api_request_after_internal_events_drained(
+                    crate::api::schema::Request {
+                        id: request.id,
+                        method: *scoped.method,
+                    },
+                );
+            }
+            #[cfg(unix)]
+            Method::GuestFolderScopeCheck(_) => {
+                return responses::encode_success(request.id, ResponseResult::Ok {});
+            }
             Method::PromptLogList(params) => {
                 return self.handle_prompt_log_list(request.id, params);
             }

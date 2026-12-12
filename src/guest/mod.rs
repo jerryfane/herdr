@@ -35,6 +35,7 @@ use crate::api::schema::{
     AgentInfo, GuestAuditEntry, GuestAuditEvent, GuestAuditFile, GuestGrantInfo, GuestInfo,
     GuestInviteInfo, GuestLinkInfo, GuestLinkState,
 };
+use crate::persist::agent_groups::{AgentGroupsSnapshot, AgentGroupsStore};
 use store::{
     AccountHello, AdmitOutcome, DeviceRemoval, RelabelScope, RevokeTarget, Revoked, ShortInvite,
 };
@@ -110,6 +111,9 @@ pub struct GuestPrincipal {
     pub(crate) former_terminals: Vec<store::FormerTerminal>,
     /// The sessions the agent ran in its terminal since the grant moved there.
     pub(crate) terminal_sessions: Vec<crate::api::schema::AgentSessionInfo>,
+    /// For dynamic folder grants: server-maintained folder incarnation bound at
+    /// invite creation.
+    pub(crate) folder_incarnation: Option<String>,
 }
 
 impl GuestPrincipal {
@@ -124,6 +128,7 @@ impl GuestPrincipal {
             former_names: record.former_names.clone(),
             former_terminals: record.former_terminals.clone(),
             terminal_sessions: record.terminal_sessions.clone(),
+            folder_incarnation: record.folder_incarnation.clone(),
         }
     }
 
@@ -178,13 +183,30 @@ impl GuestPrincipal {
         text: Option<String>,
         file: Option<GuestAuditFile>,
     ) {
+        self.audit_for_agent(event, method, text, file, &self.grant.terminal_id, None);
+    }
+
+    /// Record one audit event targeting a specific resolved agent (used by
+    /// folder grants to record `folder_id`, resolved `terminal_id`, and
+    /// `agent_name`). Audit failures are logged, never fatal.
+    pub(crate) fn audit_for_agent(
+        &self,
+        event: GuestAuditEvent,
+        method: Option<&str>,
+        text: Option<String>,
+        file: Option<GuestAuditFile>,
+        terminal_id: &str,
+        agent_name: Option<&str>,
+    ) {
         let entry = GuestAuditEntry {
             ts_ms: store::now_ms(),
             guest_id: self.guest_id.clone(),
             name: self.name.clone(),
             fingerprint: self.fingerprint.clone(),
             event,
-            pane: self.grant.terminal_id.clone(),
+            pane: terminal_id.to_string(),
+            folder_id: self.grant.folder_id.clone(),
+            agent_name: agent_name.map(str::to_string),
             method: method.map(str::to_string),
             text,
             file,
@@ -212,21 +234,23 @@ pub(crate) fn post_from(name: &str) -> String {
 
 /// The grant names the agent with this name and kind in this terminal. The
 /// harness session may change: a restarted agent keeps its guest. The name
-/// follows the owner's renames (see [`follow_rename`]).
+/// follows the owner's renames (see [`follow_rename`]). Folder grants never
+/// match single-agent helpers.
 pub(crate) fn grant_names(
     grant: &GuestGrantInfo,
     terminal_id: &str,
     name: Option<&str>,
     kind: &str,
 ) -> bool {
-    grant.agent_name.is_some()
+    !grant.is_folder()
+        && grant.agent_name.is_some()
         && grant.agent_name.as_deref() == name
         && grant_holds(grant, terminal_id, kind)
 }
 
 /// The grant's terminal and agent kind, whatever the agent is called.
 fn grant_holds(grant: &GuestGrantInfo, terminal_id: &str, kind: &str) -> bool {
-    grant.terminal_id == terminal_id && same_kind(kind, grant.kind())
+    !grant.is_folder() && grant.terminal_id == terminal_id && same_kind(kind, grant.kind())
 }
 
 /// A Gram to the owner came from the granted agent: sent from its terminal,
@@ -358,12 +382,13 @@ fn recreated_in<'a>(
     terminals: &std::collections::HashSet<String>,
     holders: &'a [SessionHolder],
 ) -> Option<&'a SessionHolder> {
-    if terminals.contains(&grant.terminal_id) {
+    if grant.is_folder() || terminals.contains(&grant.terminal_id) {
         return None;
     }
+    let grant_session = grant.agent_session.as_ref()?;
     let mut holding = holders
         .iter()
-        .filter(|holder| holder.session == grant.agent_session);
+        .filter(|holder| &holder.session == grant_session);
     let holder = holding.next()?;
     if holding.next().is_some() {
         return None;
@@ -558,9 +583,41 @@ pub(crate) fn admit_with(
     device_pub: [u8; 32],
     hello: &serde_json::Value,
 ) -> Admission {
+    admit_with_groups(dir, env, device_pub, hello, None)
+}
+
+pub(crate) fn admit_with_groups(
+    dir: PathBuf,
+    env: &account::Env<'_>,
+    device_pub: [u8; 32],
+    hello: &serde_json::Value,
+    groups: Option<&AgentGroupsSnapshot>,
+) -> Admission {
     let now = store::now_ms();
     let statement = account_hello(&dir, env, &device_pub, hello, now);
-    let outcome = match store::admit_in(&dir, &device_pub, hello, &statement, now) {
+    let outcome = match store::admit_in_with_folder_check(
+        &dir,
+        &device_pub,
+        hello,
+        &statement,
+        now,
+        |folder_id, incarnation| {
+            // Runs inside the guest-store lock right before consuming the
+            // invite, so when no synthetic snapshot was injected by tests we
+            // load the live `agent-groups` snapshot here rather than checking a
+            // stale pre-lock snapshot.
+            if let Some(snapshot) = groups {
+                snapshot.folder_matching(folder_id, incarnation).is_some()
+            } else {
+                AgentGroupsStore::open(AgentGroupsStore::default_session_root())
+                    .try_get_snapshot()
+                    .ok()
+                    .is_some_and(|snapshot| {
+                        snapshot.folder_matching(folder_id, incarnation).is_some()
+                    })
+            }
+        },
+    ) {
         Ok(outcome) => outcome,
         Err(err) => {
             tracing::warn!(err = %err, "guest store unavailable; refusing guest");
@@ -629,6 +686,31 @@ pub(crate) fn admit_with(
         // reply (see `serve_session` in the API's guest gate).
         "features": {"gram": record.share_gram, "push": true, "multi_request": true},
     });
+    if let Some(folder_id) = record.grant.folder_id() {
+        let loaded_post;
+        let snapshot = match groups {
+            Some(snapshot) => Some(snapshot),
+            None => {
+                loaded_post = AgentGroupsStore::open(AgentGroupsStore::default_session_root())
+                    .try_get_snapshot()
+                    .ok();
+                loaded_post.as_ref()
+            }
+        };
+        let live_folder = snapshot.and_then(|snapshot| {
+            snapshot.folder_matching(folder_id, record.folder_incarnation.as_deref())
+        });
+        let folder_name = live_folder
+            .map(|folder| folder.name.as_str())
+            .or(record.grant.folder_name.as_deref())
+            .unwrap_or(folder_id);
+        reply["folder"] = serde_json::json!({
+            "id": folder_id,
+            "name": folder_name,
+            "deleted": live_folder.is_none(),
+        });
+        reply["features"]["folder"] = serde_json::json!(true);
+    }
     // An account-bound session ends at this deadline unless the guest sends
     // `{"t":"account.refresh","account":"<jws>"}` before it.
     if let Some(session) = &account {
@@ -646,11 +728,17 @@ fn device_added_alert(
     record: &store::GuestRecord,
     device: &store::AccountDevice,
 ) -> crate::push::PushNotification {
-    let agent = record
-        .grant
-        .agent_name
-        .as_deref()
-        .unwrap_or(&record.grant.terminal_id);
+    let target = if let Some(folder_id) = record.grant.folder_id() {
+        let folder_name = record.grant.folder_name.as_deref().unwrap_or(folder_id);
+        format!("folder {folder_name}")
+    } else {
+        record
+            .grant
+            .agent_name
+            .as_deref()
+            .unwrap_or(&record.grant.terminal_id)
+            .to_string()
+    };
     let device_name = if device.device.is_empty() {
         "A new device"
     } else {
@@ -658,7 +746,10 @@ fn device_added_alert(
     };
     crate::push::PushNotification {
         title: format!("{} added a device", record.name),
-        body: format!("{device_name} ({}) can now use {agent}", device.fingerprint),
+        body: format!(
+            "{device_name} ({}) can now use {target}",
+            device.fingerprint
+        ),
         pane_id: String::new(),
         workspace_id: String::new(),
         kind: crate::push::PushKind::GuestDevice,
@@ -913,18 +1004,14 @@ impl InviteRelay {
     }
 }
 
-/// `guest.invite.create` after the app resolved `agent` and its live check.
-pub(crate) fn create_invite(
-    agent: &AgentInfo,
-    running: bool,
+/// Validate common invite parameters (`session`, `name`, `owner_name`,
+/// `machine_label`, `ttl_secs`).
+fn validate_invite_params(
     name: &str,
     owner_name: &str,
     machine_label: &str,
-    machine_label_rev: u64,
     ttl_secs: Option<u64>,
-    share_gram: bool,
-    relay: &InviteRelay,
-) -> Result<(GuestInviteInfo, String, String), OwnerError> {
+) -> Result<u64, OwnerError> {
     invite_session_check(crate::session::active_name().as_deref())?;
     if !store::valid_guest_name(name) {
         return Err((
@@ -946,13 +1033,106 @@ pub(crate) fn create_invite(
             ),
         ));
     }
+    Ok(ttl_secs)
+}
+
+/// `guest.invite.create` after the app resolved `agent` and its live check.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_invite(
+    agent: &AgentInfo,
+    running: bool,
+    name: &str,
+    owner_name: &str,
+    machine_label: &str,
+    machine_label_rev: u64,
+    ttl_secs: Option<u64>,
+    share_gram: bool,
+    relay: &InviteRelay,
+) -> Result<(GuestInviteInfo, String, String), OwnerError> {
+    let ttl_secs = validate_invite_params(name, owner_name, machine_label, ttl_secs)?;
     let grant = invite_grant(agent, running)?;
+    create_invite_with_grant(
+        grant,
+        None,
+        name,
+        owner_name,
+        machine_label,
+        machine_label_rev,
+        ttl_secs,
+        share_gram,
+        relay,
+        None,
+    )
+}
+
+/// `guest.invite.create` for a dynamic owner folder (`folder_id`). Validates
+/// `folder_id` exists in live `groups` (default session only) and binds the
+/// invite to the folder's server-maintained incarnation token.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_folder_invite(
+    groups: &AgentGroupsSnapshot,
+    folder_id: &str,
+    name: &str,
+    owner_name: &str,
+    machine_label: &str,
+    machine_label_rev: u64,
+    ttl_secs: Option<u64>,
+    share_gram: bool,
+    relay: &InviteRelay,
+) -> Result<(GuestInviteInfo, String, String), OwnerError> {
+    let ttl_secs = validate_invite_params(name, owner_name, machine_label, ttl_secs)?;
+    let Some(folder) = groups
+        .groups
+        .folders
+        .iter()
+        .find(|folder| folder.id == folder_id)
+    else {
+        return Err((
+            "folder_not_found",
+            format!("no folder with id {folder_id:?}"),
+        ));
+    };
+    let Some(incarnation) = groups.incarnation(folder_id).map(str::to_string) else {
+        return Err((
+            "guest_store_failed",
+            "folder incarnation unavailable".into(),
+        ));
+    };
+    let grant = GuestGrantInfo::folder(folder.id.clone(), folder.name.clone());
+    create_invite_with_grant(
+        grant,
+        Some(incarnation),
+        name,
+        owner_name,
+        machine_label,
+        machine_label_rev,
+        ttl_secs,
+        share_gram,
+        relay,
+        Some(groups),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_invite_with_grant(
+    grant: GuestGrantInfo,
+    folder_incarnation: Option<String>,
+    name: &str,
+    owner_name: &str,
+    machine_label: &str,
+    machine_label_rev: u64,
+    ttl_secs: u64,
+    share_gram: bool,
+    relay: &InviteRelay,
+    groups: Option<&AgentGroupsSnapshot>,
+) -> Result<(GuestInviteInfo, String, String), OwnerError> {
     let dir = store::guest_dir();
     let (host, node_secret) = store::load_host(&dir).map_err(io_error)?;
-    let invite = store::create_invite(
+    let invite = store::create_invite_with_incarnation(
         &dir,
         name,
         grant,
+        folder_incarnation,
         owner_name,
         machine_label,
         machine_label_rev,
@@ -963,7 +1143,15 @@ pub(crate) fn create_invite(
     .map_err(io_error)?;
     notify_changes();
     let (url, web_url) = share_links(&dir, relay, &host, &node_secret, &invite);
-    Ok((invite.record.info(), url, web_url))
+    let mut info = invite.record.info();
+    if let Some(groups) = groups {
+        enrich_folder_grant(
+            &mut info.grant,
+            invite.record.folder_incarnation.as_deref(),
+            groups,
+        );
+    }
+    Ok((info, url, web_url))
 }
 
 /// The app link and the web link for a new invite: the short web link when
@@ -1084,21 +1272,97 @@ fn invite_grant(agent: &AgentInfo, running: bool) -> Result<GuestGrantInfo, Owne
         terminal_id: agent.terminal_id.clone(),
         agent_name: Some(agent_name),
         agent_kind: agent.agent.clone(),
-        agent_session,
+        agent_session: Some(agent_session),
+        folder_id: None,
+        folder_name: None,
+        folder_members: None,
+        folder_deleted: None,
     })
 }
 
+/// Overlay live folder name, current member list, and deletion flag from
+/// `groups` onto a folder grant for owner-facing RPC responses, matching both
+/// `folder_id` and `folder_incarnation`.
+pub(crate) fn enrich_folder_grant(
+    grant: &mut GuestGrantInfo,
+    folder_incarnation: Option<&str>,
+    groups: &AgentGroupsSnapshot,
+) {
+    let Some(folder_id) = grant.folder_id.as_deref() else {
+        return;
+    };
+    if let Some(folder) = groups.folder_matching(folder_id, folder_incarnation) {
+        grant.folder_name = Some(folder.name.clone());
+        grant.folder_members = Some(folder.members.clone());
+        grant.folder_deleted = None;
+    } else {
+        grant.folder_members = Some(Vec::new());
+        grant.folder_deleted = Some(true);
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn list() -> Result<(Vec<GuestInfo>, Vec<GuestInviteInfo>, GuestLinkInfo), OwnerError> {
-    let store = store::load_store(&store::guest_dir()).map_err(io_error)?;
-    Ok((
-        store.guests.iter().map(store::GuestRecord::info).collect(),
-        store
-            .invites
-            .iter()
-            .map(store::InviteRecord::info)
-            .collect(),
-        link_info(),
-    ))
+    list_with_groups_loader(true, || None)
+}
+
+pub(crate) fn list_with_groups_loader(
+    include_folders: bool,
+    load_groups: impl FnOnce() -> Option<AgentGroupsSnapshot>,
+) -> Result<(Vec<GuestInfo>, Vec<GuestInviteInfo>, GuestLinkInfo), OwnerError> {
+    let (guests, invites) = list_in(&store::guest_dir(), include_folders, load_groups)?;
+    Ok((guests, invites, link_info()))
+}
+
+/// The shares and invites in `dir`. Single-agent ones come from `guests.json`
+/// alone, so a damaged `folder_guests.json` fails only `include_folders`.
+fn list_in(
+    dir: &std::path::Path,
+    include_folders: bool,
+    load_groups: impl FnOnce() -> Option<AgentGroupsSnapshot>,
+) -> Result<(Vec<GuestInfo>, Vec<GuestInviteInfo>), OwnerError> {
+    let split = store::load_split_store(dir).map_err(io_error)?;
+    if include_folders {
+        split.folder.require().map_err(io_error)?;
+    }
+    let store = split.store;
+    let has_folder = include_folders
+        && (store.guests.iter().any(|guest| guest.grant.is_folder())
+            || store.invites.iter().any(|invite| invite.grant.is_folder()));
+    let groups = has_folder.then(load_groups).flatten();
+    let guests: Vec<GuestInfo> = store
+        .guests
+        .iter()
+        .filter(|record| include_folders || !record.grant.is_folder())
+        .map(|record| {
+            let mut info = record.info();
+            if let Some(groups) = groups.as_ref() {
+                enrich_folder_grant(
+                    &mut info.grant,
+                    record.folder_incarnation.as_deref(),
+                    groups,
+                );
+            }
+            info
+        })
+        .collect();
+    let invites: Vec<GuestInviteInfo> = store
+        .invites
+        .iter()
+        .filter(|record| include_folders || !record.grant.is_folder())
+        .map(|record| {
+            let mut info = record.info();
+            if let Some(groups) = groups.as_ref() {
+                enrich_folder_grant(
+                    &mut info.grant,
+                    record.folder_incarnation.as_deref(),
+                    groups,
+                );
+            }
+            info
+        })
+        .collect();
+    Ok((guests, invites))
 }
 
 /// Revoke a guest, every share of a person, or delete an invite. Returns the
@@ -1130,9 +1394,10 @@ pub(crate) fn revoke_at(
         return Ok(None);
     };
     notify_changes();
-    let records = match revoked {
-        Revoked::Guest(record) => vec![record],
-        Revoked::Person(records) => records,
+    let (records, incomplete) = match revoked {
+        Revoked::Guest(record) => (vec![record], None),
+        Revoked::Person(records) => (records, None),
+        Revoked::PersonIncomplete(records, err) => (records, Some(err)),
         Revoked::Invite(invite) => {
             if let Some(short) = invite.short {
                 delete_short_invite(&dir, short);
@@ -1151,31 +1416,69 @@ pub(crate) fn revoke_at(
             None,
         );
     }
+    // The single-agent shares are revoked and closed, but the person's folder
+    // shares could not be: never report the person as fully revoked.
+    if let Some(err) = incomplete {
+        return Err((
+            "guest_store_failed",
+            format!(
+                "revoked this person's single-agent shares ({closed} live connections closed), \
+                 but their folder shares could not be revoked: {err}"
+            ),
+        ));
+    }
     Ok(Some(closed))
 }
 
 /// `guest.remove_device`: drop one device from an account-bound share for
 /// good and close its live connections. `Ok(None)` when no active guest has
-/// this id.
-pub(crate) fn remove_device(
+/// this id. Loads `agent_groups` lazily only when the returned share is a
+/// folder grant.
+pub(crate) fn remove_device_with_groups_loader(
     guest_id: &str,
     fingerprint: &str,
+    load_groups: impl FnOnce() -> Option<AgentGroupsSnapshot>,
 ) -> Result<Option<(GuestInfo, usize)>, OwnerError> {
-    remove_device_at(&store::guest_dir(), guest_id, fingerprint)
+    let Some((record, closed)) =
+        remove_device_record_at(&store::guest_dir(), guest_id, fingerprint)?
+    else {
+        return Ok(None);
+    };
+    let mut info = record.info();
+    if info.grant.is_folder() {
+        if let Some(groups) = load_groups() {
+            enrich_folder_grant(
+                &mut info.grant,
+                record.folder_incarnation.as_deref(),
+                &groups,
+            );
+        }
+    }
+    Ok(Some((info, closed)))
 }
 
-/// Removing a device that was removed before answers success again without
-/// another audit entry or change notification.
+#[cfg(test)]
 pub(crate) fn remove_device_at(
     dir: &std::path::Path,
     guest_id: &str,
     fingerprint: &str,
 ) -> Result<Option<(GuestInfo, usize)>, OwnerError> {
+    Ok(remove_device_record_at(dir, guest_id, fingerprint)?
+        .map(|(record, closed)| (record.info(), closed)))
+}
+
+/// Removing a device that was removed before answers success again without
+/// another audit entry or change notification.
+fn remove_device_record_at(
+    dir: &std::path::Path,
+    guest_id: &str,
+    fingerprint: &str,
+) -> Result<Option<(store::GuestRecord, usize)>, OwnerError> {
     let removal =
         store::remove_device_in(dir, guest_id, fingerprint, store::now_ms()).map_err(io_error)?;
     let record = match removal {
         DeviceRemoval::Removed(record) => record,
-        DeviceRemoval::AlreadyRemoved(record) => return Ok(Some((record.info(), 0))),
+        DeviceRemoval::AlreadyRemoved(record) => return Ok(Some((*record, 0))),
         DeviceRemoval::UnknownGuest => return Ok(None),
         DeviceRemoval::UnknownDevice => {
             return Err((
@@ -1198,7 +1501,7 @@ pub(crate) fn remove_device_at(
         None,
         None,
     );
-    Ok(Some((record.info(), closed)))
+    Ok(Some((*record, closed)))
 }
 
 /// Drop a revoked guest's push devices and Gram read marks.
@@ -1213,28 +1516,125 @@ fn forget_guest(dir: &std::path::Path, guest_id: &str) {
 }
 
 /// Drop the Gram copies no active sharing guest can see any more, and the
-/// witnessed records no active guest could.
+/// witnessed records no active guest could. Runs strictly in the guest-serving
+/// (default) session and skips pruning if `agent_groups` is unavailable/corrupt
+/// rather than treating a damaged index as "all folders deleted".
 fn prune_mirror(dir: &std::path::Path) {
-    let pruned = store::load_store(dir).and_then(|store| {
-        mirror::prune(dir, |item| gram::any_guest_sees(&store.guests, item))?;
-        mirror::forget_witnessed(dir, |item| gram::any_guest_may_see(&store.guests, item))
-    });
-    if let Err(err) = pruned {
-        tracing::warn!(err = %err, "guest gram copies prune failed");
+    let store = AgentGroupsStore::open(AgentGroupsStore::default_root());
+    prune_mirror_for_session(dir, crate::session::active_name().as_deref(), &store);
+}
+
+pub(crate) fn prune_mirror_for_session(
+    dir: &std::path::Path,
+    session: Option<&str>,
+    groups_store: &AgentGroupsStore,
+) {
+    if !session_serves_guests(session) {
+        return;
+    }
+    gram::ensure_legacy_single_agent_posts_migrated(dir, &crate::persist::gram::store_dir());
+    if let Ok(legacy_store) = store::load_legacy_store(dir) {
+        let single_guests: Vec<_> = legacy_store
+            .guests
+            .into_iter()
+            .filter(|guest| !guest.grant.is_folder())
+            .collect();
+        if let Err(err) = mirror::prune_in(dir, mirror::MirrorPartition::Legacy, |item| {
+            gram::any_guest_sees(&single_guests, item, None)
+        }) {
+            tracing::warn!(err = %err, "legacy guest gram copies prune failed");
+        }
+        if let Err(err) =
+            mirror::forget_witnessed_in(dir, mirror::MirrorPartition::Legacy, |item| {
+                gram::any_guest_may_see(&single_guests, item, None)
+            })
+        {
+            tracing::warn!(err = %err, "legacy guest gram witness prune failed");
+        }
+    } else {
+        tracing::warn!("legacy guest gram copies prune skipped: guests store unavailable");
+    }
+
+    // Folder mirror cleanup requires an existing, readable `agent-groups`
+    // snapshot and `folder_guests.json` so a missing (`NotFound` during
+    // restoration) or unreadable store is NEVER mistaken for "all folders
+    // deleted", without blocking legacy single-agent cleanup above.
+    let folder_store = match store::load_folder_store(dir) {
+        Ok(store) => store,
+        Err(err) => {
+            tracing::warn!(err = %err, "folder guest gram copies prune failed");
+            return;
+        }
+    };
+    let groups = match groups_store.try_get_existing_snapshot() {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => {
+            tracing::warn!("folder guest gram copies prune skipped: agent groups index is absent");
+            return;
+        }
+        Err(err) => {
+            tracing::warn!(
+                err = %err,
+                "folder guest gram copies prune skipped: agent groups unavailable"
+            );
+            return;
+        }
+    };
+    let folder_guests: Vec<_> = folder_store
+        .guests
+        .into_iter()
+        .filter(|guest| guest.grant.is_folder())
+        .collect();
+    if let Err(err) = mirror::prune_in(dir, mirror::MirrorPartition::Folder, |item| {
+        gram::any_folder_guest_may_keep_copy_without_live_roster(&folder_guests, item, &groups)
+    }) {
+        tracing::warn!(err = %err, "folder guest gram copies prune failed");
+    }
+    if let Err(err) = mirror::forget_witnessed_in(dir, mirror::MirrorPartition::Folder, |item| {
+        gram::should_witness_relayed_for_folders(&folder_guests, item, Some(&groups))
+    }) {
+        tracing::warn!(err = %err, "folder guest gram witness prune failed");
     }
 }
 
 /// `guest.update`: turn Gram sharing on or off for an active guest. `None`
-/// when no active guest has this id.
-pub(crate) fn update(guest_id: &str, share_gram: bool) -> Result<Option<GuestInfo>, OwnerError> {
-    update_at(&store::guest_dir(), guest_id, share_gram)
+/// when no active guest has this id. Loads `agent_groups` lazily only when the
+/// updated record is a folder grant.
+pub(crate) fn update_with_groups_loader(
+    guest_id: &str,
+    share_gram: bool,
+    load_groups: impl FnOnce() -> Option<AgentGroupsSnapshot>,
+) -> Result<Option<GuestInfo>, OwnerError> {
+    let Some(record) = update_record_at(&store::guest_dir(), guest_id, share_gram)? else {
+        return Ok(None);
+    };
+    let mut info = record.info();
+    if info.grant.is_folder() {
+        if let Some(groups) = load_groups() {
+            enrich_folder_grant(
+                &mut info.grant,
+                record.folder_incarnation.as_deref(),
+                &groups,
+            );
+        }
+    }
+    Ok(Some(info))
 }
 
+#[cfg(test)]
 pub(crate) fn update_at(
     dir: &std::path::Path,
     guest_id: &str,
     share_gram: bool,
 ) -> Result<Option<GuestInfo>, OwnerError> {
+    Ok(update_record_at(dir, guest_id, share_gram)?.map(|record| record.info()))
+}
+
+fn update_record_at(
+    dir: &std::path::Path,
+    guest_id: &str,
+    share_gram: bool,
+) -> Result<Option<store::GuestRecord>, OwnerError> {
     let updated = store::update_share_gram(dir, guest_id, share_gram).map_err(io_error)?;
     if updated.is_some() {
         notify_changes();
@@ -1242,7 +1642,7 @@ pub(crate) fn update_at(
     if !share_gram {
         prune_mirror(dir);
     }
-    Ok(updated.as_ref().map(store::GuestRecord::info))
+    Ok(updated)
 }
 
 /// `owner_name` and `machine_label`: 1 to 64 printable characters.
@@ -1274,31 +1674,64 @@ pub(crate) enum Relabeled {
 /// `scope`. Guests see it in their next hello reply. A pending invite's links
 /// keep the old label; whoever accepts it gets the new one. With `rev`, only
 /// records holding a lower revision change (`store::relabel`); the others
-/// still come back, as they are.
-pub(crate) fn relabel(
+/// still come back, as they are. Loads `agent_groups` lazily only when the
+/// successful response contains at least one folder grant.
+pub(crate) fn relabel_with_groups_loader(
     scope: RelabelScope<'_>,
     machine_label: &str,
     rev: Option<u64>,
+    include_folders: bool,
+    load_groups: impl FnOnce() -> Option<AgentGroupsSnapshot>,
 ) -> Result<Relabeled, OwnerError> {
-    relabel_at(&store::guest_dir(), scope, machine_label, rev)
+    relabel_at_with_groups_loader(
+        &store::guest_dir(),
+        scope,
+        machine_label,
+        rev,
+        include_folders,
+        load_groups,
+    )
 }
 
+#[cfg(test)]
 pub(crate) fn relabel_at(
     dir: &std::path::Path,
     scope: RelabelScope<'_>,
     machine_label: &str,
     rev: Option<u64>,
 ) -> Result<Relabeled, OwnerError> {
+    relabel_at_with_groups_loader(dir, scope, machine_label, rev, false, || None)
+}
+
+fn relabel_at_with_groups_loader(
+    dir: &std::path::Path,
+    scope: RelabelScope<'_>,
+    machine_label: &str,
+    rev: Option<u64>,
+    include_folders: bool,
+    load_groups: impl FnOnce() -> Option<AgentGroupsSnapshot>,
+) -> Result<Relabeled, OwnerError> {
     check_label("machine_label", machine_label)?;
     let (guests, invites) =
         store::relabel(dir, scope, machine_label, rev, store::now_ms()).map_err(io_error)?;
+    let mutated_any = !guests.is_empty() || !invites.is_empty();
     let relabeled = match scope {
         RelabelScope::Guest(_) => {
-            let guest = guests.first().ok_or((
+            let record = guests.first().ok_or((
                 "guest_not_found",
                 "no active guest with that id".to_string(),
             ))?;
-            Relabeled::Guest(Box::new(guest.info()))
+            let mut info = record.info();
+            if info.grant.is_folder() {
+                if let Some(groups) = load_groups() {
+                    enrich_folder_grant(
+                        &mut info.grant,
+                        record.folder_incarnation.as_deref(),
+                        &groups,
+                    );
+                }
+            }
+            Relabeled::Guest(Box::new(info))
         }
         RelabelScope::Invite(_) if invites.is_empty() => {
             return Err((
@@ -1306,12 +1739,53 @@ pub(crate) fn relabel_at(
                 "no pending invite with that id".to_string(),
             ));
         }
-        RelabelScope::Invite(_) | RelabelScope::All => Relabeled::Shares {
-            guests: guests.iter().map(store::GuestRecord::info).collect(),
-            invites: invites.iter().map(store::InviteRecord::info).collect(),
-        },
+        RelabelScope::Invite(_) | RelabelScope::All => {
+            let filter_folders = matches!(scope, RelabelScope::All) && !include_folders;
+            let visible_guests: Vec<_> = guests
+                .iter()
+                .filter(|record| !filter_folders || !record.grant.is_folder())
+                .collect();
+            let visible_invites: Vec<_> = invites
+                .iter()
+                .filter(|record| !filter_folders || !record.grant.is_folder())
+                .collect();
+            let has_folder = visible_guests.iter().any(|record| record.grant.is_folder())
+                || visible_invites
+                    .iter()
+                    .any(|record| record.grant.is_folder());
+            let groups = has_folder.then(load_groups).flatten();
+            let guests = visible_guests
+                .into_iter()
+                .map(|record| {
+                    let mut info = record.info();
+                    if let Some(groups) = groups.as_ref() {
+                        enrich_folder_grant(
+                            &mut info.grant,
+                            record.folder_incarnation.as_deref(),
+                            groups,
+                        );
+                    }
+                    info
+                })
+                .collect();
+            let invites = visible_invites
+                .into_iter()
+                .map(|record| {
+                    let mut info = record.info();
+                    if let Some(groups) = groups.as_ref() {
+                        enrich_folder_grant(
+                            &mut info.grant,
+                            record.folder_incarnation.as_deref(),
+                            groups,
+                        );
+                    }
+                    info
+                })
+                .collect();
+            Relabeled::Shares { guests, invites }
+        }
     };
-    if !guests.is_empty() || !invites.is_empty() {
+    if mutated_any {
         notify_changes();
     }
     Ok(relabeled)
@@ -2063,5 +2537,1430 @@ mod tests {
         assert_eq!(delete.path, format!("/v1/invite/{id}"));
         let (host, _) = store::load_host(&dir.0).unwrap();
         assert_eq!(delete.headers["x-herdr-host"], host.host_id);
+    }
+
+    #[test]
+    fn folder_share_invite_payload_hello_reply_replacement_and_legacy_compat() {
+        use crate::api::schema::{AgentGroupFolder, AgentGroups};
+        use std::collections::BTreeMap;
+
+        let dir = store::tests::TempDir::new("folder-share-core");
+        let groups = AgentGroupsSnapshot {
+            groups: AgentGroups {
+                revision: 1,
+                folders: vec![
+                    AgentGroupFolder {
+                        id: "f-rev".into(),
+                        name: "Reviews".into(),
+                        order: 0,
+                        members: vec!["llm-opt".into()],
+                    },
+                    AgentGroupFolder {
+                        id: "f-ops".into(),
+                        name: "Ops".into(),
+                        order: 1,
+                        members: vec!["other-agent".into()],
+                    },
+                ],
+                stars: vec![],
+            },
+            folder_incarnations: BTreeMap::from([
+                ("f-rev".into(), "inc-rev".into()),
+                ("f-ops".into(), "inc-ops".into()),
+            ]),
+            folder_member_occupants: None,
+        };
+
+        // Create two folder invites on the same host and verify sealed payload shape.
+        let (host, node_secret) = store::load_host(&dir.0).unwrap();
+        let node_pub = store::x25519_public(&node_secret);
+        let f1_grant = GuestGrantInfo::folder("f-rev".into(), "Reviews".into());
+        let f2_grant = GuestGrantInfo::folder("f-ops".into(), "Ops".into());
+
+        let inv1 = store::create_invite_with_incarnation(
+            &dir.0,
+            "alice",
+            f1_grant.clone(),
+            Some("inc-rev".into()),
+            "Jerry",
+            "Mac Studio",
+            0,
+            3600,
+            true,
+            store::now_ms(),
+        )
+        .unwrap();
+        let payload1: serde_json::Value = serde_json::from_str(&store::invite_payload(
+            "https://guest.example",
+            &host,
+            &node_pub,
+            &inv1,
+            true,
+        ))
+        .unwrap();
+        assert_eq!(payload1["folder_id"], "f-rev");
+        assert_eq!(payload1["folder_name"], "Reviews");
+        assert!(payload1["agent_name"].is_null());
+        assert_eq!(payload1["acct"], 1);
+
+        // Single-agent invite payload stays byte-for-byte free of folder fields.
+        let single_inv = invite_in(&dir.0, false);
+        let single_payload: serde_json::Value = serde_json::from_str(&store::invite_payload(
+            "https://guest.example",
+            &host,
+            &node_pub,
+            &single_inv,
+            false,
+        ))
+        .unwrap();
+        assert!(single_payload.get("folder_id").is_none());
+        assert!(single_payload.get("folder_name").is_none());
+        assert_eq!(single_payload["agent_name"], "llm-opt");
+
+        // Accept f1 invite: hello reply reports live folder metadata and features.folder = true.
+        let hello1 = json!({"v": 1, "invite_id": inv1.record.invite_id, "secret": inv1.secret, "device": "iPhone"});
+        let Admission::Admitted {
+            principal: p1,
+            reply: r1,
+            ..
+        } = admit_with_groups(
+            dir.0.clone(),
+            &account::Env::PRODUCTION,
+            [9; 32],
+            &hello1,
+            Some(&groups),
+        )
+        else {
+            panic!("f1 invite should be admitted");
+        };
+        assert_eq!(
+            r1["folder"],
+            json!({"id": "f-rev", "name": "Reviews", "deleted": false})
+        );
+        assert_eq!(
+            r1["features"],
+            json!({"gram": true, "push": true, "multi_request": true, "folder": true})
+        );
+
+        // Accepting a DIFFERENT folder invite on the same device keeps BOTH grants active!
+        let inv2 = store::create_invite_with_incarnation(
+            &dir.0,
+            "alice",
+            f2_grant,
+            Some("inc-ops".into()),
+            "Jerry",
+            "Mac Studio",
+            0,
+            3600,
+            false,
+            store::now_ms(),
+        )
+        .unwrap();
+        let hello2 = json!({"v": 1, "invite_id": inv2.record.invite_id, "secret": inv2.secret, "device": "iPhone"});
+        let Admission::Admitted {
+            principal: p2,
+            reply: r2,
+            ..
+        } = admit_with_groups(
+            dir.0.clone(),
+            &account::Env::PRODUCTION,
+            [9; 32],
+            &hello2,
+            Some(&groups),
+        )
+        else {
+            panic!("f2 invite should be admitted");
+        };
+        assert_eq!(r2["folder"]["id"], "f-ops");
+        assert!(p1.current().is_some(), "f1 grant must NOT be revoked by f2");
+        assert!(p2.current().is_some());
+
+        // Returning hello reflects live folder rename AND fallback on folder delete.
+        let renamed_groups = AgentGroupsSnapshot {
+            groups: AgentGroups {
+                revision: 2,
+                folders: vec![AgentGroupFolder {
+                    id: "f-rev".into(),
+                    name: "Code Reviews".into(),
+                    order: 0,
+                    members: vec!["llm-opt".into()],
+                }],
+                stars: vec![],
+            },
+            folder_incarnations: BTreeMap::from([("f-rev".into(), "inc-rev".into())]),
+            folder_member_occupants: None,
+        };
+        let Admission::Admitted {
+            reply: r1_renamed, ..
+        } = admit_with_groups(
+            dir.0.clone(),
+            &account::Env::PRODUCTION,
+            [9; 32],
+            &json!({"v": 1, "guest_id": p1.guest_id}),
+            Some(&renamed_groups),
+        )
+        else {
+            panic!("returning f1 guest should be admitted");
+        };
+        assert_eq!(
+            r1_renamed["folder"],
+            json!({"id": "f-rev", "name": "Code Reviews", "deleted": false})
+        );
+        let Admission::Admitted {
+            reply: r2_deleted, ..
+        } = admit_with_groups(
+            dir.0.clone(),
+            &account::Env::PRODUCTION,
+            [9; 32],
+            &json!({"v": 1, "guest_id": p2.guest_id}),
+            Some(&renamed_groups),
+        )
+        else {
+            panic!("returning f2 guest should still complete hello with deleted=true");
+        };
+        assert_eq!(
+            r2_deleted["folder"],
+            json!({"id": "f-ops", "name": "Ops", "deleted": true})
+        );
+
+        // Re-inviting the SAME folder replaces ONLY the old f1 grant, leaving f2 intact.
+        let inv1_re = store::create_invite_with_incarnation(
+            &dir.0,
+            "alice",
+            f1_grant,
+            Some("inc-rev".into()),
+            "Jerry",
+            "Mac Studio",
+            0,
+            3600,
+            false,
+            store::now_ms(),
+        )
+        .unwrap();
+        let hello1_re = json!({"v": 1, "invite_id": inv1_re.record.invite_id, "secret": inv1_re.secret, "device": "iPhone"});
+        let Admission::Admitted {
+            principal: p1_re, ..
+        } = admit_with_groups(
+            dir.0.clone(),
+            &account::Env::PRODUCTION,
+            [9; 32],
+            &hello1_re,
+            Some(&groups),
+        )
+        else {
+            panic!("re-invite for f1 should be admitted");
+        };
+        assert!(p1.current().is_none(), "old f1 grant should be replaced");
+        assert!(p1_re.current().is_some());
+        assert!(p2.current().is_some(), "f2 grant must stay active");
+
+        // Legacy single-agent guests.json without any folder fields deserializes cleanly.
+        let legacy_json = json!({
+            "guests": [{
+                "guest_id": "legacy-g1",
+                "name": "oldfriend",
+                "device_pub": store::b64url(&[7; 32]),
+                "fingerprint": store::fingerprint(&[7; 32]),
+                "device": "iPhone",
+                "grant": {
+                    "terminal_id": "term_legacy",
+                    "agent_name": "legacy-agent",
+                    "agent_kind": "pi",
+                    "agent_session": {"source": "herdr", "agent": "pi", "kind": "id", "value": "s-old"}
+                },
+                "owner_name": "Jerry",
+                "machine_label": "Old Mac",
+                "created_ms": 1000,
+                "last_seen_ms": 2000,
+                "revoked": false,
+                "share_gram": false
+            }],
+            "invites": []
+        });
+        let legacy_dir = store::tests::TempDir::new("folder-legacy");
+        store::ensure_dir(&legacy_dir.0).unwrap();
+        store::write_private(
+            &legacy_dir.0.join("guests.json"),
+            serde_json::to_string(&legacy_json).unwrap().as_bytes(),
+        )
+        .unwrap();
+        let loaded = store::load_store(&legacy_dir.0).unwrap();
+        assert_eq!(loaded.guests.len(), 1);
+        assert!(!loaded.guests[0].grant.is_folder());
+        assert_eq!(loaded.guests[0].grant.terminal_id, "term_legacy");
+        assert_eq!(
+            loaded.guests[0].grant.agent_session.as_ref().unwrap().value,
+            "s-old"
+        );
+        let Admission::Admitted {
+            reply: legacy_reply,
+            ..
+        } = admit_in(legacy_dir.0.clone(), [7; 32], &json!({"v": 1}))
+        else {
+            panic!("legacy single-agent guest must still be admitted");
+        };
+        assert!(legacy_reply.get("folder").is_none());
+        assert!(legacy_reply["features"].get("folder").is_none());
+        assert_eq!(legacy_reply["agent"]["name"], "legacy-agent");
+    }
+
+    #[test]
+    fn folder_share_account_bound_multi_device_and_remove_device() {
+        use crate::api::schema::{AgentGroupFolder, AgentGroups};
+        use std::collections::BTreeMap;
+
+        let dir = store::tests::TempDir::new("folder-acct");
+        let (host, _) = store::load_host(&dir.0).unwrap();
+        let groups = AgentGroupsSnapshot {
+            groups: AgentGroups {
+                revision: 1,
+                folders: vec![AgentGroupFolder {
+                    id: "f-team".into(),
+                    name: "Team".into(),
+                    order: 0,
+                    members: vec!["llm-opt".into()],
+                }],
+                stars: vec![],
+            },
+            folder_incarnations: BTreeMap::from([("f-team".into(), "inc-team".into())]),
+            folder_member_occupants: None,
+        };
+        let inv = store::create_invite_with_incarnation(
+            &dir.0,
+            "alice",
+            GuestGrantInfo::folder("f-team".into(), "Team".into()),
+            Some("inc-team".into()),
+            "Jerry",
+            "Mac Studio",
+            0,
+            3600,
+            true,
+            store::now_ms(),
+        )
+        .unwrap();
+
+        let issuer = account::tests::Issuer::new("k1");
+        let keys = account::tests::KeyServer::serving(issuer.jwks());
+        let settings = || account::Settings {
+            enabled: true,
+            ..account::tests::settings()
+        };
+        let fetch = |issuer_url: &str| keys.fetch(issuer_url);
+        let notify = |_alert: crate::push::PushNotification| {};
+        let env = account::Env {
+            settings: &settings,
+            fetch_keys: &fetch,
+            notify_owner: &notify,
+        };
+        let dev1 = [11u8; 32];
+        let dev2 = [22u8; 32];
+        let jws1 = issuer.statement(&host.host_id, &dev1, "sub-FolderAlice-012345678");
+        let jws2 = issuer.statement(&host.host_id, &dev2, "sub-FolderAlice-012345678");
+
+        // Device 1 accepts once and binds the folder share to the account.
+        let Admission::Admitted {
+            principal: p1,
+            reply: r1,
+            account: Some(_),
+        } = admit_with_groups(
+            dir.0.clone(),
+            &env,
+            dev1,
+            &json!({
+                "v": 1,
+                "invite_id": inv.record.invite_id,
+                "secret": inv.secret,
+                "device": "iPhone",
+                "account": jws1,
+            }),
+            Some(&groups),
+        )
+        else {
+            panic!("account-bound folder invite should be admitted on device 1");
+        };
+        assert_eq!(r1["folder"]["id"], "f-team");
+        assert_eq!(r1["features"]["folder"], true);
+
+        // Device 2 (same account, zero new invites!) connects immediately to the same folder share.
+        let Admission::Admitted {
+            principal: p2,
+            reply: r2,
+            account: Some(_),
+        } = admit_with_groups(
+            dir.0.clone(),
+            &env,
+            dev2,
+            &json!({"v": 1, "guest_id": p1.guest_id, "device": "iPad", "account": jws2}),
+            Some(&groups),
+        )
+        else {
+            panic!("device 2 on same account should auto-join the folder share");
+        };
+        assert_eq!(p2.guest_id, p1.guest_id);
+        assert_eq!(r2["folder"]["id"], "f-team");
+
+        // Owner removes device 2 -> device 2 is refused, device 1 keeps access.
+        let fp2 = store::fingerprint(&dev2);
+        let removed = remove_device_at(&dir.0, &p1.guest_id, &fp2)
+            .unwrap()
+            .unwrap();
+        assert!(removed
+            .0
+            .devices
+            .iter()
+            .any(|d| d.fingerprint == fp2 && d.removed));
+        assert!(matches!(
+            admit_with_groups(
+                dir.0.clone(),
+                &env,
+                dev2,
+                &json!({"v": 1, "guest_id": p1.guest_id, "account": jws2}),
+                Some(&groups),
+            ),
+            Admission::Refused(account::codes::DEVICE_REMOVED)
+        ));
+        assert!(matches!(
+            admit_with_groups(
+                dir.0.clone(),
+                &env,
+                dev1,
+                &json!({"v": 1, "guest_id": p1.guest_id, "account": jws1}),
+                Some(&groups),
+            ),
+            Admission::Admitted { .. }
+        ));
+    }
+
+    /// [8] P1: Destructive guest mirror/witness pruning MUST run only in the
+    /// default guest-serving session, and MUST NOT treat a corrupt/unreadable
+    /// `agent-groups/index.json` as "all folders deleted".
+    #[test]
+    fn prune_mirror_skips_named_session_and_corrupt_agent_groups() {
+        use crate::api::schema::AgentGroupFolder;
+        use crate::persist::gram::{GramDirection, GramItem, GramSender};
+
+        let dir = store::tests::TempDir::new("prune-guard");
+        let groups_root = AgentGroupsStore::ephemeral_root();
+        let groups_store = AgentGroupsStore::open(groups_root.clone());
+        groups_store
+            .set(
+                0,
+                vec![AgentGroupFolder {
+                    id: "f1".into(),
+                    name: "Reviews".into(),
+                    order: 0,
+                    members: vec!["llm-opt".into()],
+                }],
+                vec![],
+                |_| true,
+            )
+            .unwrap();
+        let snap = groups_store.try_get_snapshot().unwrap();
+        let inc = snap.incarnation("f1").unwrap().to_string();
+
+        let inv = store::create_invite_with_incarnation(
+            &dir.0,
+            "alice",
+            GuestGrantInfo::folder("f1".into(), "Reviews".into()),
+            Some(inc),
+            "Jerry",
+            "Mac Studio",
+            0,
+            3600,
+            true,
+            store::now_ms(),
+        )
+        .unwrap();
+        let hello = json!({"v": 1, "invite_id": inv.record.invite_id, "secret": inv.secret, "device": "iPhone"});
+        let Admission::Admitted { .. } = admit_with_groups(
+            dir.0.clone(),
+            &account::Env::PRODUCTION,
+            [41; 32],
+            &hello,
+            Some(&snap),
+        ) else {
+            panic!("folder guest must be admitted");
+        };
+
+        let item = GramItem {
+            id: "relay-keep-1".into(),
+            direction: GramDirection::AgentToOwner,
+            from: "llm-opt".into(),
+            to: None,
+            text: "important relayed update".into(),
+            grabbed_by: None,
+            grabbed_unix_ms: None,
+            created_unix_ms: store::now_ms() + 1000,
+            read_by_owner: false,
+            file: None,
+            expired_file: None,
+            origin_id: String::new(),
+            sender: Some(GramSender {
+                terminal_id: "term_1".into(),
+                agent: Some("pi".into()),
+                session: None,
+                agent_incarnation: None,
+            }),
+            relayed_from: None,
+            relayed_pane_id: None,
+            relayed_sender: None,
+            recipient_identity: None,
+            reply_to: None,
+            reply_preview: None,
+            notification: None,
+            sender_default_session: Some(true),
+            sender_agent_name: Some("llm-opt".into()),
+            posted_by_guest_id: None,
+            recipient_terminal_id: None,
+            recipient_occupant: None,
+            local_received_unix_ms: None,
+            recipient_bound_on_coordinator: false,
+            bound_to: None,
+        };
+        mirror::add_in(&dir.0, mirror::MirrorPartition::Folder, item.clone(), None).unwrap();
+        mirror::witness_in(&dir.0, mirror::MirrorPartition::Folder, item).unwrap();
+
+        // 1. Named session with an empty/different `agent_groups` store MUST NOT
+        // prune the default session's folder mirror or witness.
+        let named_groups_root = AgentGroupsStore::ephemeral_root();
+        let named_groups = AgentGroupsStore::open(named_groups_root.clone());
+        prune_mirror_for_session(&dir.0, Some("private-session"), &named_groups);
+        assert_eq!(mirror::load(&dir.0).unwrap().len(), 1);
+        assert_eq!(mirror::witnessed(&dir.0).unwrap().len(), 1);
+
+        // 2. Default session with a corrupt `agent-groups/index.json` MUST NOT
+        // treat the unreadable file as "all folders deleted" and wipe history.
+        std::fs::write(groups_root.join("index.json"), b"{corrupt json").unwrap();
+        prune_mirror_for_session(&dir.0, None, &groups_store);
+        assert_eq!(mirror::load(&dir.0).unwrap().len(), 1);
+        assert_eq!(mirror::witnessed(&dir.0).unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&groups_root);
+        let _ = std::fs::remove_dir_all(&named_groups_root);
+    }
+
+    /// [23] P2: A stale folder invite (from a deleted incarnation) MUST be
+    /// rejected BEFORE consuming the invite and MUST NOT revoke a live grant
+    /// for a replacement folder sharing the same `folder_id`.
+    #[test]
+    fn stale_folder_invite_is_rejected_without_consuming_or_revoking_replacement_grant() {
+        let dir = store::tests::TempDir::new("stale-folder-invite");
+        let groups_v1 = AgentGroupsSnapshot {
+            groups: crate::api::schema::AgentGroups {
+                revision: 1,
+                folders: vec![crate::api::schema::AgentGroupFolder {
+                    id: "f1".into(),
+                    name: "Reviews".into(),
+                    order: 0,
+                    members: vec!["llm-opt".into()],
+                }],
+                stars: vec![],
+            },
+            folder_incarnations: std::collections::BTreeMap::from([("f1".into(), "inc-1".into())]),
+            folder_member_occupants: None,
+        };
+        let groups_v2 = AgentGroupsSnapshot {
+            groups: groups_v1.groups.clone(),
+            folder_incarnations: std::collections::BTreeMap::from([("f1".into(), "inc-2".into())]),
+            folder_member_occupants: None,
+        };
+
+        let stale_invite = store::create_invite_with_incarnation(
+            &dir.0,
+            "alice",
+            GuestGrantInfo::folder("f1".into(), "Reviews".into()),
+            Some("inc-1".into()),
+            "Jerry",
+            "Mac",
+            0,
+            3600,
+            true,
+            store::now_ms(),
+        )
+        .unwrap();
+        let fresh_invite = store::create_invite_with_incarnation(
+            &dir.0,
+            "alice",
+            GuestGrantInfo::folder("f1".into(), "Reviews".into()),
+            Some("inc-2".into()),
+            "Jerry",
+            "Mac",
+            0,
+            3600,
+            true,
+            store::now_ms(),
+        )
+        .unwrap();
+
+        // Admit the valid replacement-incarnation invite on device [70; 32].
+        let Admission::Admitted {
+            principal: live_grant,
+            ..
+        } = admit_with_groups(
+            dir.0.clone(),
+            &account::Env::PRODUCTION,
+            [70; 32],
+            &json!({
+                "v": 1,
+                "invite_id": fresh_invite.record.invite_id,
+                "secret": fresh_invite.secret,
+                "device": "iPhone"
+            }),
+            Some(&groups_v2),
+        )
+        else {
+            panic!("fresh invite must be admitted");
+        };
+
+        // Attempting to redeem the stale inc-1 invite on the SAME device while
+        // `groups_v2` is active MUST fail closed before consuming the invite or
+        // revoking `live_grant`!
+        let refused = admit_with_groups(
+            dir.0.clone(),
+            &account::Env::PRODUCTION,
+            [70; 32],
+            &json!({
+                "v": 1,
+                "invite_id": stale_invite.record.invite_id,
+                "secret": stale_invite.secret,
+                "device": "iPhone"
+            }),
+            Some(&groups_v2),
+        );
+        assert!(matches!(refused, Admission::Refused("folder_deleted")));
+
+        let stored = store::load_store(&dir.0).unwrap();
+        let stale_rec = stored
+            .invites
+            .iter()
+            .find(|inv| inv.invite_id == stale_invite.record.invite_id)
+            .unwrap();
+        assert!(
+            stale_rec.used_by.is_none(),
+            "stale invite must not be consumed when rejected"
+        );
+        let live_rec = stored
+            .guests
+            .iter()
+            .find(|guest| guest.guest_id == live_grant.guest_id)
+            .unwrap();
+        assert!(
+            !live_rec.revoked,
+            "valid replacement folder grant must NOT be revoked by stale invite"
+        );
+        assert_eq!(live_rec.folder_incarnation.as_deref(), Some("inc-2"));
+    }
+
+    /// [25] P1: Folder-only relayed copies and witnesses live in dedicated
+    /// `folder-gram-*` files untouched by the previous binary, so a rollback
+    /// that prunes legacy `gram-mirror.json` / `gram-witnessed.json` against
+    /// `guests.json` cannot erase folder-only relayed history.
+    #[test]
+    fn rollback_legacy_mirror_prune_preserves_folder_only_relayed_history() {
+        use crate::persist::gram::{GramDirection, GramFile, GramItem, GramSender};
+        use sha2::{Digest as _, Sha256};
+
+        let dir = store::tests::TempDir::new("rollback-folder-mirror");
+        let bytes = b"folder-only-attachment";
+        let sha: String = Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let item = GramItem {
+            id: "relay-folder-only-1".into(),
+            direction: GramDirection::AgentToOwner,
+            from: "llm-opt".into(),
+            to: None,
+            text: "folder update".into(),
+            grabbed_by: None,
+            grabbed_unix_ms: None,
+            created_unix_ms: store::now_ms(),
+            read_by_owner: false,
+            file: Some(GramFile {
+                name: "report.txt".into(),
+                size: bytes.len() as u64,
+                mime: "text/plain".into(),
+                sha256: sha,
+            }),
+            expired_file: None,
+            origin_id: String::new(),
+            sender: Some(GramSender {
+                terminal_id: "term_1".into(),
+                agent: Some("pi".into()),
+                session: None,
+                agent_incarnation: None,
+            }),
+            relayed_from: None,
+            relayed_pane_id: None,
+            relayed_sender: None,
+            recipient_identity: None,
+            reply_to: None,
+            reply_preview: None,
+            notification: None,
+            sender_default_session: Some(true),
+            sender_agent_name: Some("llm-opt".into()),
+            posted_by_guest_id: None,
+            recipient_terminal_id: None,
+            recipient_occupant: None,
+            local_received_unix_ms: Some(store::now_ms()),
+            recipient_bound_on_coordinator: false,
+            bound_to: None,
+        };
+
+        mirror::witness_in(&dir.0, mirror::MirrorPartition::Folder, item.clone()).unwrap();
+        mirror::add_in(
+            &dir.0,
+            mirror::MirrorPartition::Folder,
+            item.clone(),
+            Some(bytes),
+        )
+        .unwrap();
+
+        // Legacy files are completely untouched (base binary never sees folder-only copies).
+        assert!(!dir.0.join("gram-mirror.json").exists());
+        assert!(!dir.0.join("gram-witnessed.json").exists());
+        assert!(dir.0.join("folder-gram-mirror.json").exists());
+        assert!(dir.0.join("folder-gram-witnessed.json").exists());
+
+        // Simulate the base binary running a full prune of its legacy mirror & witness files.
+        mirror::prune_in(&dir.0, mirror::MirrorPartition::Legacy, |_| false).unwrap();
+        mirror::forget_witnessed_in(&dir.0, mirror::MirrorPartition::Legacy, |_| false).unwrap();
+
+        // Upgraded binary still sees the folder-only copy, witness, and file bytes intact!
+        assert_eq!(mirror::load(&dir.0).unwrap().len(), 1);
+        assert_eq!(mirror::witnessed(&dir.0).unwrap().len(), 1);
+        assert_eq!(
+            mirror::read_file(&dir.0, &item.id, 0, bytes.len() as u64).unwrap(),
+            bytes
+        );
+    }
+
+    /// [8] P1: Host-wide relabel (`RelabelScope::All`) always updates both
+    /// legacy and folder stores, while omitting folder rows from
+    /// `GuestRelabeled` unless `include_folders: true` so legacy typed owner
+    /// clients keep decoding cleanly.
+    #[test]
+    fn host_wide_relabel_omits_folders_unless_include_folders_is_true() {
+        let dir = store::tests::TempDir::new("relabel-include-folders");
+        let dev = [0x71u8; 32];
+        let single_inv = store::create_invite(
+            &dir.0,
+            "alice-single",
+            GuestGrantInfo {
+                terminal_id: "term_1".into(),
+                agent_name: Some("llm-opt".into()),
+                agent_kind: Some("claude".into()),
+                agent_session: Some(crate::api::schema::AgentSessionInfo {
+                    source: "herdr".into(),
+                    agent: "claude".into(),
+                    kind: crate::agent_resume::AgentSessionRefKind::Id,
+                    value: "sess-1".into(),
+                }),
+                folder_id: None,
+                folder_name: None,
+                folder_deleted: None,
+                folder_members: None,
+            },
+            "Jerry",
+            "Old Mac",
+            1,
+            3600,
+            false,
+            store::now_ms(),
+        )
+        .unwrap();
+        let folder_inv = store::create_invite_with_incarnation(
+            &dir.0,
+            "alice-folder",
+            GuestGrantInfo::folder("f1".into(), "Reviews".into()),
+            Some("inc-1".into()),
+            "Jerry",
+            "Old Mac",
+            1,
+            3600,
+            true,
+            store::now_ms(),
+        )
+        .unwrap();
+        let folder_pending_inv = store::create_invite_with_incarnation(
+            &dir.0,
+            "bob-folder-pending",
+            GuestGrantInfo::folder("f1".into(), "Reviews".into()),
+            Some("inc-1".into()),
+            "Jerry",
+            "Old Mac",
+            1,
+            3600,
+            true,
+            store::now_ms(),
+        )
+        .unwrap();
+        let redeem = |inv: &store::NewInvite| {
+            serde_json::json!({
+                "v": 1,
+                "invite_id": inv.record.invite_id,
+                "secret": inv.secret,
+                "device": "iPhone",
+            })
+        };
+        store::admit_in(
+            &dir.0,
+            &dev,
+            &redeem(&single_inv),
+            &AccountHello::Absent,
+            store::now_ms(),
+        )
+        .unwrap();
+        store::admit_in(
+            &dir.0,
+            &dev,
+            &redeem(&folder_inv),
+            &AccountHello::Absent,
+            store::now_ms(),
+        )
+        .unwrap();
+
+        // 1. Default (`include_folders = false`): omits folder rows from response,
+        //    while still updating BOTH legacy and folder stores on disk.
+        let Relabeled::Shares { guests, invites } = relabel_at_with_groups_loader(
+            &dir.0,
+            store::RelabelScope::All,
+            "New Mac",
+            Some(2),
+            false,
+            || None,
+        )
+        .unwrap() else {
+            panic!("expected Relabeled::Shares");
+        };
+        assert_eq!(guests.len(), 1);
+        assert!(!guests[0].grant.is_folder());
+        assert!(guests[0].grant.agent_session.is_some());
+        assert_eq!(guests[0].machine_label, "New Mac");
+        assert!(
+            invites.is_empty(),
+            "pending folder invite must be omitted when include_folders=false"
+        );
+        // Verify folder guest & pending folder invite WERE updated on disk!
+        let stored = store::load_store(&dir.0).unwrap();
+        let stored_folder_guest = stored.guests.iter().find(|g| g.grant.is_folder()).unwrap();
+        assert_eq!(stored_folder_guest.machine_label, "New Mac");
+        let stored_folder_inv = stored
+            .invites
+            .iter()
+            .find(|i| i.invite_id == folder_pending_inv.record.invite_id)
+            .unwrap();
+        assert_eq!(stored_folder_inv.machine_label, "New Mac");
+
+        // 2. Opt-in (`include_folders = true`): includes BOTH legacy and folder rows.
+        let Relabeled::Shares { guests, invites } = relabel_at_with_groups_loader(
+            &dir.0,
+            store::RelabelScope::All,
+            "Studio Mac",
+            Some(3),
+            true,
+            || None,
+        )
+        .unwrap() else {
+            panic!("expected Relabeled::Shares");
+        };
+        assert_eq!(guests.len(), 2);
+        assert!(guests.iter().any(|g| g.grant.is_folder()));
+        assert_eq!(invites.len(), 1);
+        assert!(invites[0].grant.is_folder());
+    }
+
+    /// [19] P3: Legacy mirror cleanup proceeds even when `agent-groups` index
+    /// is corrupt/unreadable, while Folder cleanup still fails safe.
+    #[test]
+    fn prune_mirror_prunes_legacy_even_when_folder_index_is_corrupt() {
+        let dir = store::tests::TempDir::new("prune-legacy-corrupt-groups");
+        let groups_root = AgentGroupsStore::ephemeral_root();
+        std::fs::create_dir_all(&groups_root).unwrap();
+        std::fs::write(groups_root.join("index.json"), b"{corrupt").unwrap();
+        let groups_store = AgentGroupsStore::open(groups_root.clone());
+
+        let item = crate::persist::gram::GramItem {
+            id: "relay-corrupt-1".into(),
+            direction: crate::persist::gram::GramDirection::AgentToOwner,
+            from: "llm-opt".into(),
+            to: None,
+            text: "update".into(),
+            grabbed_by: None,
+            grabbed_unix_ms: None,
+            created_unix_ms: store::now_ms(),
+            read_by_owner: false,
+            file: None,
+            expired_file: None,
+            origin_id: String::new(),
+            sender: None,
+            relayed_from: None,
+            relayed_pane_id: None,
+            relayed_sender: None,
+            recipient_identity: None,
+            reply_to: None,
+            reply_preview: None,
+            notification: None,
+            sender_default_session: Some(true),
+            sender_agent_name: Some("llm-opt".into()),
+            posted_by_guest_id: None,
+            recipient_terminal_id: None,
+            recipient_occupant: None,
+            local_received_unix_ms: Some(store::now_ms()),
+            recipient_bound_on_coordinator: false,
+            bound_to: None,
+        };
+        mirror::add_in(&dir.0, mirror::MirrorPartition::Legacy, item.clone(), None).unwrap();
+        mirror::add_in(&dir.0, mirror::MirrorPartition::Folder, item, None).unwrap();
+
+        prune_mirror_for_session(&dir.0, None, &groups_store);
+
+        assert!(
+            mirror::load_in(&dir.0, mirror::MirrorPartition::Legacy)
+                .unwrap()
+                .is_empty(),
+            "Legacy partition must be pruned even when agent-groups index is corrupt"
+        );
+        assert_eq!(
+            mirror::load_in(&dir.0, mirror::MirrorPartition::Folder)
+                .unwrap()
+                .len(),
+            1,
+            "Folder partition must fail safe when agent-groups index is corrupt"
+        );
+        let _ = std::fs::remove_dir_all(&groups_root);
+    }
+
+    /// [16] P2: A missing `agent-groups/index.json` (`NotFound` during
+    /// restoration) must be treated as unavailable for destructive Folder
+    /// mirror cleanup so folder copies and witnesses are NOT erased, whereas an
+    /// explicit empty `index.json` written on folder deletion DOES prune them.
+    #[test]
+    fn prune_mirror_skips_folder_cleanup_when_index_json_is_missing() {
+        let dir = store::tests::TempDir::new("prune-folder-missing-index");
+        let groups_root = AgentGroupsStore::ephemeral_root();
+        let _ = std::fs::remove_dir_all(&groups_root);
+        let groups_store = AgentGroupsStore::open(groups_root.clone());
+
+        let item = crate::persist::gram::GramItem {
+            id: "relay-missing-idx-1".into(),
+            direction: crate::persist::gram::GramDirection::AgentToOwner,
+            from: "llm-opt".into(),
+            to: None,
+            text: "keep me during restore".into(),
+            grabbed_by: None,
+            grabbed_unix_ms: None,
+            created_unix_ms: store::now_ms(),
+            read_by_owner: false,
+            file: None,
+            expired_file: None,
+            origin_id: String::new(),
+            sender: Some(crate::persist::gram::GramSender {
+                terminal_id: "t1".into(),
+                agent: Some("claude".into()),
+                session: None,
+                agent_incarnation: Some("boot:1".into()),
+            }),
+            relayed_from: None,
+            relayed_pane_id: None,
+            relayed_sender: None,
+            recipient_identity: None,
+            reply_to: None,
+            reply_preview: None,
+            notification: None,
+            sender_default_session: Some(true),
+            sender_agent_name: Some("llm-opt".into()),
+            posted_by_guest_id: None,
+            recipient_terminal_id: None,
+            recipient_occupant: None,
+            local_received_unix_ms: Some(store::now_ms()),
+            recipient_bound_on_coordinator: false,
+            bound_to: None,
+        };
+        mirror::add_in(&dir.0, mirror::MirrorPartition::Folder, item.clone(), None).unwrap();
+        mirror::witness_in(&dir.0, mirror::MirrorPartition::Folder, item).unwrap();
+
+        // 1. `index.json` is absent -> Folder copies and witnesses MUST survive!
+        prune_mirror_for_session(&dir.0, None, &groups_store);
+        assert_eq!(
+            mirror::load_in(&dir.0, mirror::MirrorPartition::Folder)
+                .unwrap()
+                .len(),
+            1,
+            "missing index.json must NOT erase Folder mirror copies"
+        );
+        assert_eq!(
+            mirror::witnessed_with_gen_in(&dir.0, mirror::MirrorPartition::Folder)
+                .unwrap()
+                .len(),
+            1,
+            "missing index.json must NOT erase Folder witnesses"
+        );
+
+        // 2. Real folder deletion writes an explicit empty `index.json` -> NOW prune!
+        groups_store
+            .set(0, Vec::new(), Vec::new(), |_| true)
+            .unwrap();
+        prune_mirror_for_session(&dir.0, None, &groups_store);
+        assert!(
+            mirror::load_in(&dir.0, mirror::MirrorPartition::Folder)
+                .unwrap()
+                .is_empty(),
+            "explicit empty index.json must prune Folder mirror copies"
+        );
+        assert!(
+            mirror::witnessed_with_gen_in(&dir.0, mirror::MirrorPartition::Folder)
+                .unwrap()
+                .is_empty(),
+            "explicit empty index.json must prune Folder witnesses"
+        );
+        let _ = std::fs::remove_dir_all(&groups_root);
+    }
+
+    /// With `folder_guests.json` unreadable, every owner and guest operation
+    /// `guests.json` resolves succeeds and persists, and every one that needs
+    /// folder records fails closed without rewriting `folder_guests.json`.
+    #[test]
+    fn damaged_folder_store_fails_only_operations_that_need_it() {
+        use store::{AccountHello, AdmitOutcome, DeviceRemoval, RelabelScope, RevokeTarget};
+        type Op<'a> = Box<dyn Fn() -> Result<(), String> + 'a>;
+        let root = store::tests::TempDir::new("damaged-folder-table");
+        let dir = root.0.clone();
+        let now = store::now_ms();
+        let io = |err: std::io::Error| err.to_string();
+        let owner = |err: OwnerError| err.1;
+        let single = |name: &str, terminal: &str| {
+            let mut grant = store::tests::grant();
+            grant.terminal_id = terminal.into();
+            store::create_invite(&dir, name, grant, "Jerry", "Mac", 0, 3600, true, now)
+        };
+        let folder_invite = || {
+            store::create_invite_with_incarnation(
+                &dir,
+                "folder",
+                GuestGrantInfo::folder("f1".into(), "Reviews".into()),
+                Some("inc-1".into()),
+                "Jerry",
+                "Mac",
+                0,
+                3600,
+                true,
+                now,
+            )
+        };
+        let redeem = |invite: &store::NewInvite, device: [u8; 32]| {
+            let hello = json!({"v": 1, "invite_id": invite.record.invite_id, "secret": invite.secret, "device": "iPhone"});
+            store::admit_in(&dir, &device, &hello, &AccountHello::Absent, now).map_err(io)
+        };
+        let accepted = |outcome: AdmitOutcome| match outcome {
+            AdmitOutcome::Accepted { guest, .. } => Ok(guest),
+            other => Err(format!("{other:?}")),
+        };
+        let returning = |device: [u8; 32], guest_id: Option<&str>| {
+            let mut hello = json!({"v": 1, "device": "iPhone"});
+            if let Some(guest_id) = guest_id {
+                hello["guest_id"] = json!(guest_id);
+            }
+            store::admit_in(&dir, &device, &hello, &AccountHello::Absent, now + 1).map_err(io)
+        };
+
+        let (plain_dev, folder_dev, bound_dev, two_dev, added_dev) =
+            ([1; 32], [2; 32], [3; 32], [4; 32], [5; 32]);
+        let guest =
+            accepted(redeem(&single("plain", "term_1").unwrap(), plain_dev).unwrap()).unwrap();
+        let bound =
+            accepted(redeem(&single("bound", "term_3").unwrap(), bound_dev).unwrap()).unwrap();
+        for terminal in ["term_1", "term_2"] {
+            accepted(redeem(&single("two", terminal).unwrap(), two_dev).unwrap()).unwrap();
+        }
+        let pending = single("pending", "term_1").unwrap();
+        let folder_guest =
+            accepted(redeem(&folder_invite().unwrap(), folder_dev).unwrap()).unwrap();
+        let folder_pending = folder_invite().unwrap();
+        // Bind `bound` to an account holding one more device.
+        let added_fp = store::fingerprint(&added_dev);
+        store::update_legacy_store(&dir, |stored| {
+            let record = stored
+                .guests
+                .iter_mut()
+                .find(|record| record.guest_id == bound.guest_id)
+                .unwrap();
+            record.account = Some("sub-bound-0123456789".into());
+            record.devices.push(store::AccountDevice {
+                device_pub: store::b64url(&added_dev),
+                fingerprint: added_fp.clone(),
+                device: "iPad".into(),
+                added_ms: now,
+                last_seen_ms: None,
+                removed: false,
+                removed_ms: None,
+            });
+            ((), true)
+        })
+        .unwrap();
+
+        let folder_path = dir.join("folder_guests.json");
+        std::fs::write(&folder_path, b"{corrupt-folder-store").unwrap();
+        let damaged = std::fs::read(&folder_path).unwrap();
+        let legacy = || store::load_legacy_store(&dir).unwrap();
+        let legacy_guest = |id: &str| {
+            legacy()
+                .guests
+                .into_iter()
+                .find(|record| record.guest_id == id)
+                .unwrap()
+        };
+        let persisted =
+            |ok: bool, what: &str| ok.then_some(()).ok_or(format!("not stored: {what}"));
+        let short = || store::ShortInvite {
+            id: "abcdefghijkl".into(),
+            relay: "https://relay.example".into(),
+        };
+
+        // (operation, needs folder records, run it)
+        let ops: Vec<(&str, bool, Op<'_>)> = vec![
+            (
+                "list with folders",
+                true,
+                Box::new(|| list_in(&dir, true, || None).map(drop).map_err(owner)),
+            ),
+            (
+                "folder invite create",
+                true,
+                Box::new(|| folder_invite().map(drop).map_err(io)),
+            ),
+            (
+                "folder invite redeem",
+                true,
+                Box::new(|| redeem(&folder_pending, [9; 32]).map(drop)),
+            ),
+            (
+                "host-wide relabel",
+                true,
+                Box::new(|| {
+                    relabel_at(&dir, RelabelScope::All, "Everywhere", Some(9))
+                        .map(drop)
+                        .map_err(owner)
+                }),
+            ),
+            (
+                "folder guest relabel",
+                true,
+                Box::new(|| {
+                    relabel_at(
+                        &dir,
+                        RelabelScope::Guest(&folder_guest.guest_id),
+                        "Folder",
+                        Some(9),
+                    )
+                    .map(drop)
+                    .map_err(owner)
+                }),
+            ),
+            (
+                "folder share_gram",
+                true,
+                Box::new(|| {
+                    store::update_share_gram(&dir, &folder_guest.guest_id, false)
+                        .map(drop)
+                        .map_err(io)
+                }),
+            ),
+            (
+                "folder invite short link",
+                true,
+                Box::new(|| {
+                    store::set_invite_short(&dir, &folder_pending.record.invite_id, short())
+                        .map(drop)
+                        .map_err(io)
+                }),
+            ),
+            (
+                "folder explicit reconnect",
+                true,
+                Box::new(|| returning(folder_dev, Some(&folder_guest.guest_id)).map(drop)),
+            ),
+            (
+                "folder selector-less reconnect",
+                true,
+                Box::new(|| returning(folder_dev, None).map(drop)),
+            ),
+            (
+                "folder remove device",
+                true,
+                Box::new(|| {
+                    store::remove_device_in(
+                        &dir,
+                        &folder_guest.guest_id,
+                        &folder_guest.fingerprint,
+                        now,
+                    )
+                    .map(drop)
+                    .map_err(io)
+                }),
+            ),
+            (
+                "folder guest revoke",
+                true,
+                Box::new(|| {
+                    store::revoke_in(&dir, RevokeTarget::Guest(&folder_guest.guest_id), now)
+                        .map(drop)
+                        .map_err(io)
+                }),
+            ),
+            (
+                "folder invite revoke",
+                true,
+                Box::new(|| {
+                    store::revoke_in(
+                        &dir,
+                        RevokeTarget::Invite(&folder_pending.record.invite_id),
+                        now,
+                    )
+                    .map(drop)
+                    .map_err(io)
+                }),
+            ),
+            (
+                "folder-only person revoke",
+                true,
+                Box::new(|| {
+                    store::revoke_in(&dir, RevokeTarget::Person(folder_guest.person()), now)
+                        .map(drop)
+                        .map_err(io)
+                }),
+            ),
+            (
+                "host-wide relabel left guests.json alone",
+                false,
+                Box::new(|| {
+                    persisted(
+                        legacy()
+                            .guests
+                            .iter()
+                            .all(|record| record.machine_label != "Everywhere"),
+                        "no partial host-wide relabel",
+                    )
+                }),
+            ),
+            (
+                "default list",
+                false,
+                Box::new(|| {
+                    let (guests, invites) = list_in(&dir, false, || None).map_err(owner)?;
+                    persisted(
+                        guests.iter().any(|info| info.guest_id == guest.guest_id)
+                            && invites
+                                .iter()
+                                .any(|info| info.invite_id == pending.record.invite_id),
+                        "listed",
+                    )
+                }),
+            ),
+            (
+                "single-agent invite create",
+                false,
+                Box::new(|| {
+                    let invite = single("new", "term_1").map_err(io)?;
+                    persisted(
+                        legacy()
+                            .invites
+                            .iter()
+                            .any(|record| record.invite_id == invite.record.invite_id),
+                        "invite",
+                    )
+                }),
+            ),
+            (
+                "single-agent invite redeem",
+                false,
+                Box::new(|| {
+                    let invite = single("redeem", "term_4").map_err(io)?;
+                    let redeemed = accepted(redeem(&invite, [6; 32])?)?;
+                    persisted(
+                        legacy()
+                            .guests
+                            .iter()
+                            .any(|record| record.guest_id == redeemed.guest_id),
+                        "redeemed guest",
+                    )
+                }),
+            ),
+            (
+                "single-agent guest relabel",
+                false,
+                Box::new(|| {
+                    relabel_at(
+                        &dir,
+                        RelabelScope::Guest(&guest.guest_id),
+                        "Studio",
+                        Some(7),
+                    )
+                    .map_err(owner)?;
+                    persisted(
+                        legacy_guest(&guest.guest_id).machine_label == "Studio",
+                        "label",
+                    )
+                }),
+            ),
+            (
+                "single-agent invite relabel",
+                false,
+                Box::new(|| {
+                    relabel_at(
+                        &dir,
+                        RelabelScope::Invite(&pending.record.invite_id),
+                        "Studio",
+                        Some(7),
+                    )
+                    .map_err(owner)?;
+                    persisted(
+                        legacy().invites.iter().any(|record| {
+                            record.invite_id == pending.record.invite_id
+                                && record.machine_label == "Studio"
+                        }),
+                        "invite label",
+                    )
+                }),
+            ),
+            (
+                "single-agent share_gram off",
+                false,
+                Box::new(|| {
+                    store::update_share_gram(&dir, &guest.guest_id, false)
+                        .map_err(io)?
+                        .ok_or("unknown guest")?;
+                    persisted(!legacy_guest(&guest.guest_id).share_gram, "gram off")
+                }),
+            ),
+            (
+                "single-agent share_gram on",
+                false,
+                Box::new(|| {
+                    store::update_share_gram(&dir, &guest.guest_id, true)
+                        .map_err(io)?
+                        .ok_or("unknown guest")?;
+                    persisted(legacy_guest(&guest.guest_id).share_gram, "gram on")
+                }),
+            ),
+            (
+                "single-agent invite short link",
+                false,
+                Box::new(|| {
+                    let recorded =
+                        store::set_invite_short(&dir, &pending.record.invite_id, short())
+                            .map_err(io)?;
+                    persisted(
+                        recorded
+                            && legacy().invites.iter().any(|record| {
+                                record.invite_id == pending.record.invite_id
+                                    && record.short.is_some()
+                            }),
+                        "short link",
+                    )
+                }),
+            ),
+            (
+                "explicit reconnect",
+                false,
+                Box::new(|| match returning(plain_dev, Some(&guest.guest_id))? {
+                    AdmitOutcome::Returning { .. } => Ok(()),
+                    other => Err(format!("{other:?}")),
+                }),
+            ),
+            (
+                "selector-less reconnect",
+                false,
+                Box::new(|| match returning(plain_dev, None)? {
+                    AdmitOutcome::Returning { guest: back, .. }
+                        if back.guest_id == guest.guest_id =>
+                    {
+                        Ok(())
+                    }
+                    other => Err(format!("{other:?}")),
+                }),
+            ),
+            (
+                "ambiguous selector-less reconnect",
+                false,
+                Box::new(|| match returning(two_dev, None)? {
+                    AdmitOutcome::Refused("guest_selection_required") => Ok(()),
+                    other => Err(format!("{other:?}")),
+                }),
+            ),
+            (
+                "account device removal",
+                false,
+                Box::new(|| {
+                    match store::remove_device_in(&dir, &bound.guest_id, &added_fp, now)
+                        .map_err(io)?
+                    {
+                        DeviceRemoval::Removed(_) => persisted(
+                            legacy_guest(&bound.guest_id)
+                                .devices
+                                .iter()
+                                .any(|device| device.fingerprint == added_fp && device.removed),
+                            "device removed",
+                        ),
+                        other => Err(format!("{other:?}")),
+                    }
+                }),
+            ),
+            (
+                "single-agent invite revoke",
+                false,
+                Box::new(|| {
+                    store::revoke_in(&dir, RevokeTarget::Invite(&pending.record.invite_id), now)
+                        .map_err(io)?
+                        .ok_or("unknown invite")?;
+                    persisted(
+                        legacy()
+                            .invites
+                            .iter()
+                            .all(|record| record.invite_id != pending.record.invite_id),
+                        "invite deleted",
+                    )
+                }),
+            ),
+            (
+                "single-agent guest revoke",
+                false,
+                Box::new(|| {
+                    store::revoke_in(&dir, RevokeTarget::Guest(&bound.guest_id), now)
+                        .map_err(io)?
+                        .ok_or("unknown guest")?;
+                    persisted(legacy_guest(&bound.guest_id).revoked, "guest revoked")
+                }),
+            ),
+            (
+                "person revoke",
+                false,
+                Box::new(|| {
+                    match store::revoke_in(&dir, RevokeTarget::Person(guest.person()), now)
+                        .map_err(io)?
+                    {
+                        Some(store::Revoked::PersonIncomplete(..)) => {
+                            persisted(legacy_guest(&guest.guest_id).revoked, "person revoked")
+                        }
+                        other => Err(format!("{other:?}")),
+                    }
+                }),
+            ),
+        ];
+
+        let mut failures = Vec::new();
+        for (name, needs_folder, op) in &ops {
+            match (needs_folder, op()) {
+                (false, Err(err)) => failures.push(format!("{name}: {err}")),
+                (true, Ok(())) => {
+                    failures.push(format!("{name}: succeeded without folder records"))
+                }
+                _ => {}
+            }
+            if std::fs::read(&folder_path).unwrap() != damaged {
+                failures.push(format!("{name}: rewrote folder_guests.json"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

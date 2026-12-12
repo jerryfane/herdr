@@ -561,6 +561,25 @@ pub enum ResponseResult {
         /// grant still shows it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         avatar: Option<super::agents::AgentAvatar>,
+        /// True when a folder-scoped probe failed folder/incarnation/member
+        /// authorization (`guest_forbidden`).
+        #[serde(default)]
+        folder_denied: bool,
+    },
+    /// Internal: `agent_groups` with server-maintained folder incarnations.
+    #[cfg(unix)]
+    #[schemars(skip)]
+    GuestAgentGroups {
+        snapshot: crate::persist::agent_groups::AgentGroupsSnapshot,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_folder_id: Option<String>,
+    },
+    /// Internal: atomic live folder agent listing for `guest_gate`.
+    #[cfg(unix)]
+    #[schemars(skip)]
+    GuestFolderAgents {
+        folder: Option<super::agents::AgentGroupFolder>,
+        agents: Vec<(AgentInfo, bool)>,
     },
     /// Effective Gram relay policy for both roles. Never includes secrets.
     GramRelayStatus {
@@ -663,6 +682,13 @@ pub enum ResponseResult {
         /// written to, so a send that lands where the owner never reads becomes
         /// visible instead of silent. See issue #98.
         store_id: String,
+        /// `Some(true)` when an upgraded coordinator answered an idempotent
+        /// `gram.relay` send retry with an already-stored message rather than
+        /// creating a new one; `Some(false)` when an upgraded coordinator
+        /// created a fresh message; `None` when omitted by older coordinators
+        /// or non-relay sends.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replayed: Option<bool>,
     },
     GramList {
         messages: Vec<GramMessageInfo>,
@@ -683,6 +709,13 @@ pub enum ResponseResult {
         /// badge and its Read-all affordance must stay correct while the reader holds
         /// only the newest window.
         unread_count: usize,
+        /// `true` when the responding daemon understands recipient-bound
+        /// (`recipient_occupant` / `recipient_terminal_id`) mailbox items whose
+        /// on-disk `to` is masked. Omitted (`false`) on older daemons so a
+        /// relaying source never treats omission from a rolled-back coordinator
+        /// as authoritative deletion of a bound guest post.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_bound_recipients: bool,
     },
     /// `gram.list` with an `if_unchanged_digest` that still matches: nothing has
     /// changed, so the messages are omitted entirely. A client holding that digest

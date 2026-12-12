@@ -934,6 +934,7 @@ impl App {
                     cell_width_px: params.cell_width_px.unwrap_or(0),
                     cell_height_px: params.cell_height_px.unwrap_or(0),
                     expires_at,
+                    token: params.lease_token,
                 },
             );
             // An explicit `lock:true` set applies the arbiter's effective size
@@ -1162,23 +1163,26 @@ impl App {
     }
 
     #[cfg(unix)]
-    /// Internal: drop one viewer's width lease wherever it holds one, with the
-    /// same debounced shrink as that viewer's `pane.stream` closing.
+    /// Internal: drop one viewer's width lease on `params.terminal_id` (or
+    /// across all panes when `None`), with the same debounced shrink as that
+    /// viewer's `pane.stream` closing.
     pub(super) fn handle_pane_pty_lease_release(
         &mut self,
         id: String,
         params: crate::api::schema::PanePtyLeaseReleaseParams,
     ) -> String {
-        let released: std::collections::HashSet<_> = self
-            .state
-            .pty_width_leases
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>()
+        let targets: Vec<crate::terminal::TerminalId> = match params.terminal_id {
+            Some(terminal_id) => vec![crate::terminal::TerminalId::from_persisted(terminal_id)],
+            None => self.state.pty_width_leases.keys().cloned().collect(),
+        };
+        let released: std::collections::HashSet<_> = targets
             .into_iter()
             .filter(|terminal_id| {
-                self.state
-                    .remove_pty_width_lease(terminal_id, &params.viewer_id)
+                self.state.remove_pty_width_lease_matching(
+                    terminal_id,
+                    &params.viewer_id,
+                    params.lease_token,
+                )
             })
             .collect();
         let now = std::time::Instant::now();
@@ -3491,6 +3495,7 @@ mod tests {
             viewer_id: viewer_id.map(str::to_string),
             ttl_ms: None,
             require_stream: false,
+            lease_token: None,
         }
     }
 
@@ -3542,6 +3547,7 @@ mod tests {
                 cell_width_px: 7,
                 cell_height_px: 15,
                 expires_at: far,
+                token: None,
             },
         );
         state.upsert_pty_width_lease(
@@ -3553,6 +3559,7 @@ mod tests {
                 cell_width_px: 9,
                 cell_height_px: 18,
                 expires_at: far,
+                token: None,
             },
         );
 
@@ -3584,6 +3591,7 @@ mod tests {
                 cell_width_px: 0,
                 cell_height_px: 0,
                 expires_at: far,
+                token: None,
             },
         );
         state.assert_invariants_for_test();
@@ -3611,6 +3619,7 @@ mod tests {
                 cell_width_px: 0,
                 cell_height_px: 0,
                 expires_at: far,
+                token: None,
             },
         );
         assert!(state.pty_geometry_externally_owned(&terminal_id));
@@ -4539,6 +4548,7 @@ mod tests {
                 cell_width_px: 0,
                 cell_height_px: 0,
                 expires_at: far,
+                token: None,
             },
         );
         assert!(app

@@ -3810,6 +3810,41 @@
           ],
           "type": "object"
         },
+        "GramRelayBoundPostParams": {
+          "description": "A HerdrUp guest's occupant-bound post relayed by an upgraded machine:\nrequires a verifiable `recipient_occupant` (`terminal_id`, agent kind,\nsession, `agent_incarnation`), enforced by the coordinator on reads,\nattachment fetches, and deletes.",
+          "properties": {
+            "file": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/GramFileUpload"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "guest": {
+              "description": "The guest's name, `^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$`.",
+              "type": "string"
+            },
+            "recipient_occupant": {
+              "$ref": "#/schemas/request/$defs/OccupantIdentity"
+            },
+            "text": {
+              "type": "string"
+            },
+            "to": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "text",
+            "to",
+            "guest",
+            "recipient_occupant"
+          ],
+          "type": "object"
+        },
         "GramRelayCall": {
           "oneOf": [
             {
@@ -3909,7 +3944,7 @@
               "type": "object"
             },
             {
-              "description": "A HerdrUp guest's post to an agent on the relaying machine.",
+              "description": "A HerdrUp guest's legacy name-addressed post to an agent on the\nrelaying machine.",
               "properties": {
                 "kind": {
                   "const": "post",
@@ -3917,6 +3952,23 @@
                 },
                 "params": {
                   "$ref": "#/schemas/request/$defs/GramRelayPostParams"
+                }
+              },
+              "required": [
+                "kind",
+                "params"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "A HerdrUp guest's occupant-bound post to a specific live agent on the\nrelaying machine. Distinct tagged variant so older coordinators that do\nnot enforce `recipient_occupant` fail closed at decode time instead of\nsilently accepting name-addressed mail.",
+              "properties": {
+                "kind": {
+                  "const": "bound_post",
+                  "type": "string"
+                },
+                "params": {
+                  "$ref": "#/schemas/request/$defs/GramRelayBoundPostParams"
                 }
               },
               "required": [
@@ -3944,7 +3996,7 @@
           "type": "object"
         },
         "GramRelayPostParams": {
-          "description": "A HerdrUp guest's post relayed by the machine that serves the guest: `to`\nmust name one of that machine's agents, and the message is labeled\n`<guest> (via HerdrUp)`.",
+          "description": "A HerdrUp guest's legacy name-addressed post relayed by the machine that\nserves the guest: `to` must name one of that machine's agents, and the\nmessage is labeled `<guest> (via HerdrUp)`.",
           "properties": {
             "file": {
               "anyOf": [
@@ -4106,8 +4158,43 @@
           "type": "object"
         },
         "GuestInviteCreateParams": {
-          "description": "`guest.invite.create`: invite one named guest to one live local agent.\nWith `machine`, the coordinator routes the call to that saved SSH machine\nand `target` names the agent there.",
+          "description": "`guest.invite.create`: invite one named guest to one live local agent\n(`target`) or dynamically to one owner folder (`folder_id`). Pass either\n`target` or `folder_id`, never both or neither. With `machine`, the\ncoordinator routes the call to that saved SSH machine and `target` /\n`folder_id` names the agent or folder there.",
+          "oneOf": [
+            {
+              "properties": {
+                "folder_id": {
+                  "type": "null"
+                },
+                "target": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "target"
+              ]
+            },
+            {
+              "properties": {
+                "folder_id": {
+                  "type": "string"
+                },
+                "target": {
+                  "type": "null"
+                }
+              },
+              "required": [
+                "folder_id"
+              ]
+            }
+          ],
           "properties": {
+            "folder_id": {
+              "description": "Owner folder id (`AgentGroupFolder::id`) to share dynamically (or folder\ndisplay name when `resolve_folder_name` is `true`). Live folder\nmembership in `agent_groups` decides which agents the guest may use;\nadding or removing agents takes effect immediately. Mutually exclusive\nwith `target`. Served where ping reports `guest_folder_share`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "machine": {
               "description": "Saved SSH machine alias to route this call to.",
               "type": [
@@ -4134,14 +4221,21 @@
             "owner_name": {
               "type": "string"
             },
+            "resolve_folder_name": {
+              "description": "When `true` (valid only with `folder_id`), atomically resolve `folder_id`\non the destination host by exact `folder.id` first, then unique exact\n`folder.name`, and bind its live incarnation in one call. Default:\n`false` (verbatim `folder.id` match only).",
+              "type": "boolean"
+            },
             "share_gram": {
               "default": false,
               "description": "Share the agent's Gram with the guest: every Gram the agent sends from\nthe moment the guest accepts, with its files and push notifications.\nDefault: false.",
               "type": "boolean"
             },
             "target": {
-              "description": "Agent pane id or agent name. The agent must be named, running and have a\nstable harness session.",
-              "type": "string"
+              "description": "Agent pane id or agent name. The agent must be named, running and have a\nstable harness session. Mutually exclusive with `folder_id`.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "ttl_secs": {
               "description": "Invite lifetime in seconds (60 to 604800). Default: 86400.",
@@ -4154,7 +4248,6 @@
             }
           },
           "required": [
-            "target",
             "name",
             "owner_name",
             "machine_label"
@@ -4164,6 +4257,10 @@
         "GuestListParams": {
           "description": "`guest.list`: guests, invites and relay link state.",
           "properties": {
+            "include_folders": {
+              "description": "Include dynamic folder shares and folder invites in `guests` and\n`invites`. Omitted or `false` returns only legacy single-agent shares\n(every grant carries `agent_session`) so older typed owner clients keep\ndecoding `guest.list` without breaking when a folder share exists.",
+              "type": "boolean"
+            },
             "machine": {
               "type": [
                 "string",
@@ -4234,6 +4331,10 @@
                 "string",
                 "null"
               ]
+            },
+            "include_folders": {
+              "description": "Include dynamic folder shares and folder invites in `GuestRelabeled`\nwhen relabeling host-wide (`machine_label` with neither `guest_id` nor\n`invite_id`). The relabel mutation itself always updates both legacy\nand folder shares; omitting or passing `false` omits folder rows from\nthe response so base-version typed owner clients keep decoding without\nbreaking when folder shares exist.",
+              "type": "boolean"
             },
             "invite_id": {
               "type": [
@@ -16447,6 +16548,13 @@
         "GuestAuditEntry": {
           "description": "One `audit.jsonl` line.",
           "properties": {
+            "agent_name": {
+              "description": "Resolved agent name when a folder guest acted on a specific agent.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "event": {
               "$ref": "#/schemas/success_response/$defs/GuestAuditEvent"
             },
@@ -16463,6 +16571,13 @@
             "fingerprint": {
               "type": "string"
             },
+            "folder_id": {
+              "description": "Folder id when this entry belongs to a dynamic folder share.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "guest_id": {
               "type": "string"
             },
@@ -16476,7 +16591,7 @@
               "type": "string"
             },
             "pane": {
-              "description": "Terminal id of the granted pane.",
+              "description": "Terminal id of the granted pane (or the resolved target terminal id for\na folder guest acting on an agent; empty for folder-level lifecycle\nevents).",
               "type": "string"
             },
             "text": {
@@ -16619,32 +16734,71 @@
           "type": "object"
         },
         "GuestGrantInfo": {
-          "description": "The one agent a guest may use: the agent with this name and kind in this\nterminal. A restarted agent keeps the grant, and `agent_session` follows\nits latest harness session.",
+          "description": "What a guest may use: either one agent (the agent with this name and kind\nin this terminal; a restarted agent keeps the grant and `agent_session`\nfollows its latest harness session) or an owner folder (`folder_id`, whose\nlive membership in `agent_groups` decides which agents the guest may use).",
           "properties": {
             "agent_kind": {
-              "description": "Agent kind at invite time, for example `claude`. Grants from before\nthis field use `agent_session.agent`.",
+              "description": "Agent kind at invite time, for example `claude`. Grants from before\nthis field use `agent_session.agent`. Absent for a folder grant.",
               "type": [
                 "string",
                 "null"
               ]
             },
             "agent_name": {
+              "default": null,
+              "description": "For a single-agent grant: the agent name. Absent (`null`) for a folder grant.",
               "type": [
                 "string",
                 "null"
               ]
             },
             "agent_session": {
-              "$ref": "#/schemas/success_response/$defs/AgentSessionInfo"
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/AgentSessionInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "For a single-agent grant: its latest harness session. Absent for a\nfolder grant."
+            },
+            "folder_deleted": {
+              "description": "For a dynamic folder grant in owner responses: `true` when `folder_id`\nno longer exists in `agent_groups`. Absent otherwise.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "folder_id": {
+              "description": "For a dynamic folder grant: the owner folder id (`AgentGroupFolder::id`).\nAbsent for a single-agent grant.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "folder_members": {
+              "description": "For a dynamic folder grant in owner responses (`guest.list`, etc.): the\nfolder's current live member names from `agent_groups` (empty if the\nfolder is empty or deleted). Never persisted in `guests.json` and absent\nfor single-agent grants.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "folder_name": {
+              "description": "For a dynamic folder grant: the folder display name (live from\n`agent_groups` when available, falling back to the stored name if the\nfolder was deleted). Absent for a single-agent grant.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "terminal_id": {
+              "default": "",
+              "description": "For a single-agent grant: the terminal id. Empty for a folder grant.",
               "type": "string"
             }
           },
-          "required": [
-            "terminal_id",
-            "agent_session"
-          ],
           "type": "object"
         },
         "GuestInfo": {
@@ -21612,6 +21766,13 @@
                 "message": {
                   "$ref": "#/schemas/success_response/$defs/GramMessageInfo"
                 },
+                "replayed": {
+                  "description": "`Some(true)` when an upgraded coordinator answered an idempotent\n`gram.relay` send retry with an already-stored message rather than\ncreating a new one; `Some(false)` when an upgraded coordinator\ncreated a fresh message; `None` when omitted by older coordinators\nor non-relay sends.",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
                 "store_id": {
                   "description": "Install-stable identity of the store this send landed in (the responding\ndaemon's `machine` id). Lets a sender see WHICH store its gram was\nwritten to, so a send that lands where the owner never reads becomes\nvisible instead of silent. See issue #98.",
                   "type": "string"
@@ -21647,6 +21808,10 @@
                 "store_id": {
                   "description": "Install-stable identity of the store these messages were read from (the\nresponding daemon's `machine` id). Present even when `messages` is empty,\nso a reader can tell which store it is looking at when it appears empty.",
                   "type": "string"
+                },
+                "supports_bound_recipients": {
+                  "description": "`true` when the responding daemon understands recipient-bound\n(`recipient_occupant` / `recipient_terminal_id`) mailbox items whose\non-disk `to` is masked. Omitted (`false`) on older daemons so a\nrelaying source never treats omission from a rolled-back coordinator\nas authoritative deletion of a bound guest post.",
+                  "type": "boolean"
                 },
                 "type": {
                   "const": "gram_list",
@@ -22140,6 +22305,11 @@
             "gram_upload_stream": {
               "default": false,
               "description": "The daemon serves `gram.upload.stream`, uploading a whole file over one\nconnection instead of one connection per chunk. Clients feature-detect this\nand otherwise fall back to per-chunk `gram.upload_chunk`.",
+              "type": "boolean"
+            },
+            "guest_folder_share": {
+              "default": false,
+              "description": "`guest.invite.create` accepts `folder_id` to dynamically share an owner\nfolder (`AgentGroupFolder`) with a guest. Access tracks live folder\nmembership automatically without new invites. Served on Unix default\nsessions only.",
               "type": "boolean"
             },
             "guest_relabel": {

@@ -807,6 +807,9 @@ pub struct WidthLease {
     /// tick — the same `Instant`-based mechanism agent-metadata deadlines use
     /// (`reported_at + ttl`), so lease expiry is deterministic in tests.
     pub expires_at: std::time::Instant,
+    /// Optional server-owned monotonic token identifying the exact request that
+    /// installed this lease so stale cleanup cannot release a newer lease.
+    pub token: Option<u64>,
 }
 
 /// Minimum visible PTY rows before an internal Ask viewport lease expands a
@@ -1233,9 +1236,26 @@ impl AppState {
         terminal_id: &crate::terminal::TerminalId,
         viewer: &str,
     ) -> bool {
+        self.remove_pty_width_lease_matching(terminal_id, viewer, None)
+    }
+
+    /// Remove one viewer's lease for a terminal, optionally requiring it to
+    /// match `expected_token` so stale cleanup from an earlier request never
+    /// clears a newer lease installed by a later request.
+    pub(crate) fn remove_pty_width_lease_matching(
+        &mut self,
+        terminal_id: &crate::terminal::TerminalId,
+        viewer: &str,
+        expected_token: Option<u64>,
+    ) -> bool {
         let Some(viewers) = self.pty_width_leases.get_mut(terminal_id) else {
             return false;
         };
+        if let Some(expected_token) = expected_token {
+            if viewers.get(viewer).and_then(|lease| lease.token) != Some(expected_token) {
+                return false;
+            }
+        }
         let removed = viewers.remove(viewer).is_some();
         if viewers.is_empty() {
             self.pty_width_leases.remove(terminal_id);

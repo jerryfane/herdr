@@ -129,6 +129,22 @@ operations::define_operations! {
     #[serde(skip)]
     #[schemars(skip)]
     GuestAgentProbe(GuestAgentProbeParams) => "guest.agent_probe", false, false, cfg(unix);
+    /// Internal only: read `agent_groups` with folder incarnations for guest access.
+    #[serde(skip)]
+    #[schemars(skip)]
+    GuestAgentGroupsGet(GuestAgentGroupsGetParams) => "guest.agent_groups.get", false, false, cfg(unix);
+    /// Internal only: atomically list live eligible agents in a shared folder.
+    #[serde(skip)]
+    #[schemars(skip)]
+    GuestFolderAgents(GuestFolderAgentsParams) => "guest.folder_agents", false, false, cfg(unix);
+    /// Internal only: atomically check folder membership + incarnation in the app loop before executing `method`.
+    #[serde(skip)]
+    #[schemars(skip)]
+    GuestFolderScoped(GuestFolderScopedParams) => "guest.folder_scoped", false, false, cfg(unix);
+    /// Internal only: zero-payload scope acknowledgement executed inside `GuestFolderScoped`.
+    #[serde(skip)]
+    #[schemars(skip)]
+    GuestFolderScopeCheck(EmptyParams) => "guest.folder_scope_check", false, false, cfg(unix);
     /// Owner only: prompt history log (`prompt_log.list`, `prompt_log.mark_read`).
     PromptLogList(PromptLogListParams) => "prompt_log.list", false, false;
     PromptLogMarkRead(PromptLogMarkReadParams) => "prompt_log.mark_read", false, false;

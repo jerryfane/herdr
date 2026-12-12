@@ -25,8 +25,9 @@ use crate::ipc::is_connection_closed_error;
 use crate::pane::{clamp_max_frame_bytes, OutputDrain, OutputRing, OutputSnapshot, OutputWait};
 
 use super::{
-    api_response_outcome, dispatch_to_app_with_timeout, should_stop_connection,
-    write_text_line_allow_disconnect, APP_RESPONSE_TIMEOUT,
+    api_response_outcome, dispatch_scoped_to_app_with_timeout, dispatch_to_app_with_timeout,
+    should_stop_connection, write_text_line_allow_disconnect, ActiveGuestFolderScope,
+    APP_RESPONSE_TIMEOUT,
 };
 
 /// Idle heartbeat / dead-peer reap cadence.
@@ -308,7 +309,22 @@ fn skip_to_keyframe(behind: bool, backlog: u64) -> bool {
 pub(super) fn serve_watched(
     stream: &mut ApiStream,
     request_id: String,
+    params: PaneStreamParams,
+    api_tx: &ApiRequestSender,
+    running: &Arc<AtomicBool>,
+    watch: Option<StreamWatch<'_>>,
+) -> std::io::Result<()> {
+    serve_watched_scoped(stream, request_id, params, None, api_tx, running, watch)
+}
+
+/// [`serve_watched`] with an explicit optional folder scope applied ONLY to
+/// `PaneStreamOpen` (never to the unconditional `PaneStreamClose` cleanup).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn serve_watched_scoped(
+    stream: &mut ApiStream,
+    request_id: String,
     mut params: PaneStreamParams,
+    scope: Option<&ActiveGuestFolderScope>,
     api_tx: &ApiRequestSender,
     running: &Arc<AtomicBool>,
     watch: Option<StreamWatch<'_>>,
@@ -326,11 +342,12 @@ pub(super) fn serve_watched(
     params.stream_attachment_id = Some(attachment_id);
 
     // Validate + attach + publish the ring on the app loop.
-    let open_response = dispatch_to_app_with_timeout(
+    let open_response = dispatch_scoped_to_app_with_timeout(
         Request {
             id: request_id.clone(),
             method: Method::PaneStreamOpen(params),
         },
+        scope,
         api_tx,
         Some(APP_RESPONSE_TIMEOUT),
     );

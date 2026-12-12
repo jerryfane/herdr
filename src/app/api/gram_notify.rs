@@ -1732,6 +1732,14 @@ mod tests {
             reply_to: None,
             reply_preview: None,
             notification: None,
+            sender_default_session: None,
+            sender_agent_name: None,
+            posted_by_guest_id: None,
+            recipient_terminal_id: None,
+            recipient_occupant: None,
+            local_received_unix_ms: None,
+            recipient_bound_on_coordinator: false,
+            bound_to: None,
         };
 
         // 1. Direct token in short parent text is redacted.

@@ -286,6 +286,7 @@ impl App {
         };
         if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
             terminal.session_transfer = Some(transfer);
+            terminal.sync_live_folder_state();
             // This remains the durable owner until a verified target reports.
             terminal.set_persisted_agent_session(source_session);
         }

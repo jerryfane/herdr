@@ -34,6 +34,19 @@ pub(in crate::api::server) struct Harness {
     /// Runs once on the app thread just before it applies the next
     /// `pane.set_pty_size`.
     pub(in crate::api::server) before_resize: Arc<Mutex<Option<Control>>>,
+    /// Runs once on the app thread right AFTER `pane.set_pty_size` runs
+    /// (before the response is sent back to the caller).
+    pub(in crate::api::server) after_resize: Arc<Mutex<Option<Control>>>,
+    /// Runs once on the app thread right BEFORE the next `agent.prompt` or
+    /// `pane.read` or `pane.stream.open` executes (including wrapped in
+    /// `GuestFolderScoped`), so tests can deterministically inject concurrent
+    /// folder removals to verify atomic app-loop enforcement.
+    pub(in crate::api::server) before_protected: Arc<Mutex<Option<Control>>>,
+    pub(in crate::api::server) before_agent_get: Arc<Mutex<Option<Control>>>,
+    /// Runs once on the app thread right BEFORE the next `GuestAgentGroupsGet`
+    /// snapshot is served, so tests can deterministically toggle `share_gram`
+    /// and folder membership during the final snapshot dispatch.
+    pub(in crate::api::server) before_groups_get: Arc<Mutex<Option<Control>>>,
     /// Sees every write to an agent's terminal on the app thread, before
     /// `pty` does: a fake program answering its keys.
     pub(in crate::api::server) pty_hook: Arc<Mutex<Option<PtyHook>>>,
@@ -58,6 +71,14 @@ pub(in crate::api::server) fn start(tag: &str) -> Harness {
     let app_running = Arc::clone(&running);
     let before_resize: Arc<Mutex<Option<Control>>> = Arc::default();
     let app_before_resize = Arc::clone(&before_resize);
+    let after_resize: Arc<Mutex<Option<Control>>> = Arc::default();
+    let app_after_resize = Arc::clone(&after_resize);
+    let before_protected: Arc<Mutex<Option<Control>>> = Arc::default();
+    let app_before_protected = Arc::clone(&before_protected);
+    let before_agent_get: Arc<Mutex<Option<Control>>> = Arc::default();
+    let app_before_agent_get = Arc::clone(&before_agent_get);
+    let before_groups_get: Arc<Mutex<Option<Control>>> = Arc::default();
+    let app_before_groups_get = Arc::clone(&before_groups_get);
     let pty_hook: Arc<Mutex<Option<PtyHook>>> = Arc::default();
     let app_pty_hook = Arc::clone(&pty_hook);
     let thread = std::thread::spawn(move || {
@@ -131,17 +152,56 @@ pub(in crate::api::server) fn start(tag: &str) -> Harness {
                 }
             }
             match api_rx.try_recv() {
-                Ok(message) if matches!(message.request.method, Method::AgentPrompt(_)) => {
-                    app.handle_deferred_agent_api_request(message.request, message.respond_to);
-                }
-                Ok(message) if matches!(message.request.method, Method::AgentTranscript(_)) => {
-                    app.handle_deferred_transcript_request(message.request, message.respond_to);
-                }
-                Ok(message) if message.request.method.is_agent_topics() => {
-                    app.handle_deferred_topics_request(message.request, message.respond_to);
-                }
-                Ok(message) => {
-                    if matches!(message.request.method, Method::PaneSetPtySize(_)) {
+                Ok(mut message) => {
+                    let inner_method = match &message.request.method {
+                        Method::GuestFolderScoped(scoped) => scoped.method.as_ref(),
+                        other => other,
+                    };
+                    let is_resize = matches!(inner_method, Method::PaneSetPtySize(_));
+                    let is_scoped = matches!(message.request.method, Method::GuestFolderScoped(_));
+                    let is_protected = matches!(
+                        inner_method,
+                        Method::AgentPrompt(_)
+                            | Method::PaneRead(_)
+                            | Method::PaneStreamOpen(_)
+                            | Method::PaneSendKeys(_)
+                            | Method::GramPost(_)
+                            | Method::GramUploadChunk(_)
+                            | Method::GramGetFile(_)
+                            | Method::GramGetFileChunk(_)
+                    ) || (is_scoped
+                        && matches!(
+                            inner_method,
+                            Method::GuestFolderScopeCheck(_) | Method::GuestAgentProbe(_)
+                        ));
+                    if is_protected {
+                        let hook = app_before_protected
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .take();
+                        if let Some(hook) = hook {
+                            hook(&mut app);
+                        }
+                    }
+                    if matches!(inner_method, Method::AgentGet(_)) {
+                        let hook = app_before_agent_get
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .take();
+                        if let Some(hook) = hook {
+                            hook(&mut app);
+                        }
+                    }
+                    if matches!(inner_method, Method::GuestAgentGroupsGet(_)) {
+                        let hook = app_before_groups_get
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .take();
+                        if let Some(hook) = hook {
+                            hook(&mut app);
+                        }
+                    }
+                    if is_resize {
                         let hook = app_before_resize
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -150,8 +210,52 @@ pub(in crate::api::server) fn start(tag: &str) -> Harness {
                             hook(&mut app);
                         }
                     }
-                    let response = app.handle_api_request(message.request);
-                    let _ = message.respond_to.send(response);
+                    let mut active_folder_scope: Option<crate::app::ActiveGuestFolderScope> = None;
+                    if let Method::GuestFolderScoped(scoped) = message.request.method {
+                        app.drain_all_internal_events();
+                        if let Err(err_response) =
+                            app.check_guest_folder_scope(&message.request.id, &scoped)
+                        {
+                            let _ = message.respond_to.send(err_response);
+                            continue;
+                        }
+                        active_folder_scope = Some(crate::app::ActiveGuestFolderScope {
+                            folder_id: scoped.folder_id,
+                            folder_incarnation: scoped.folder_incarnation,
+                        });
+                        message.request.method = *scoped.method;
+                    }
+                    match &message.request.method {
+                        Method::AgentPrompt(_) | Method::AgentPromptPinned(_) => {
+                            app.handle_deferred_agent_api_request_with_folder_scope(
+                                message.request,
+                                message.respond_to,
+                                active_folder_scope,
+                            );
+                        }
+                        Method::AgentTranscript(_) => {
+                            app.handle_deferred_transcript_request(
+                                message.request,
+                                message.respond_to,
+                            );
+                        }
+                        method if method.is_agent_topics() => {
+                            app.handle_deferred_topics_request(message.request, message.respond_to);
+                        }
+                        _ => {
+                            let response = app.handle_api_request(message.request);
+                            if is_resize {
+                                let hook = app_after_resize
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .take();
+                                if let Some(hook) = hook {
+                                    hook(&mut app);
+                                }
+                            }
+                            let _ = message.respond_to.send(response);
+                        }
+                    }
                 }
                 Err(_) => std::thread::sleep(Duration::from_millis(2)),
             }
@@ -167,6 +271,10 @@ pub(in crate::api::server) fn start(tag: &str) -> Harness {
         pane_ids,
         dir: TempDir::new(tag),
         before_resize,
+        after_resize,
+        before_protected,
+        before_agent_get,
+        before_groups_get,
         pty_hook,
         thread: Some(thread),
     }

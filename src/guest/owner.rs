@@ -158,6 +158,8 @@ fn audit_grant(
         fingerprint: fingerprint.to_owned(),
         event,
         pane: String::new(),
+        folder_id: None,
+        agent_name: None,
         method: method.map(str::to_owned),
         text,
         file: None,
@@ -262,7 +264,7 @@ pub(crate) fn info_in(dir: &Path, relay_url: String) -> Result<HostAccessInfo, O
 
 /// `owner_access.list`, deleting grants past their retention first.
 pub(crate) fn list_in(dir: &Path, now: u64) -> Result<Vec<OwnerGrantInfo>, OwnerError> {
-    store::update_store(dir, |store| {
+    store::update_legacy_store(dir, |store| {
         let pruned = prune(&mut store.owners, now);
         (store.owners.iter().map(OwnerGrant::info).collect(), pruned)
     })
@@ -316,7 +318,7 @@ pub(crate) fn add_in(
         last_connected_ms: None,
     };
     let stored = grant.clone();
-    let replaced = store::update_store(dir, |store| {
+    let replaced = store::update_legacy_store(dir, |store| {
         let pruned = prune(&mut store.owners, now);
         let same_key = |old: &OwnerGrant| !old.revoked && old.device_pub == stored.device_pub;
         let live_others = store
@@ -371,7 +373,7 @@ pub(crate) fn renew_in(
     now: u64,
 ) -> Result<OwnerGrantInfo, OwnerError> {
     let ttl_ms = ttl_ms(ttl_secs)?;
-    let renewed = store::update_store(dir, |store| {
+    let renewed = store::update_legacy_store(dir, |store| {
         let pruned = prune(&mut store.owners, now);
         let Some(index) = store
             .owners
@@ -456,7 +458,7 @@ pub(crate) fn remove_in(
     if let RemoveTarget::Device(key) = target {
         decode_key("device_pub", key)?;
     }
-    let removed = store::update_store(dir, |store| {
+    let removed = store::update_legacy_store(dir, |store| {
         let pruned = prune(&mut store.owners, now);
         let mut removed = Vec::new();
         for grant in store
@@ -509,7 +511,8 @@ impl OwnerPrincipal {
         if self.live.revoked() {
             return Err(refusals::NOT_GRANTED);
         }
-        let store = store::load_store_cached(&self.dir).map_err(|_| refusals::NOT_GRANTED)?;
+        let store =
+            store::load_legacy_store_cached(&self.dir).map_err(|_| refusals::NOT_GRANTED)?;
         let grant = store
             .owners
             .iter()
@@ -561,7 +564,7 @@ fn live_grant(
     find: impl Fn(&OwnerGrant) -> bool,
     now: u64,
 ) -> Result<OwnerGrant, &'static str> {
-    let store = store::load_store(dir).map_err(|err| {
+    let store = store::load_legacy_store(dir).map_err(|err| {
         tracing::warn!(err = %err, "guest store unavailable; refusing owner browser");
         refusals::NOT_GRANTED
     })?;
@@ -676,7 +679,7 @@ pub(crate) fn admit_in(
 /// audited as `owner_connected` (at most once per
 /// [`store::CONNECTED_AUDIT_WINDOW_MS`]).
 fn note_connected(dir: &Path, grant_id: &str, now: u64) -> bool {
-    let noted = store::update_store(dir, |store| {
+    let noted = store::update_legacy_store(dir, |store| {
         let Some(grant) = store
             .owners
             .iter_mut()

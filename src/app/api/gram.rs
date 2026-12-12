@@ -377,11 +377,8 @@ impl RelayedIdentity {
 }
 
 #[cfg(unix)]
-fn qualify_relayed_occupant(
-    alias: &str,
-    mut occupant: OccupantIdentity,
-) -> Option<OccupantIdentity> {
-    let trimmed = occupant.terminal_id.trim();
+fn qualify_relayed_terminal_id(alias: &str, terminal_id: &str) -> Option<String> {
+    let trimmed = terminal_id.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -389,10 +386,18 @@ fn qualify_relayed_occupant(
         if prefix != alias || rest.is_empty() {
             return None;
         }
-        occupant.terminal_id = format!("{alias}/{rest}");
+        Some(format!("{alias}/{rest}"))
     } else {
-        occupant.terminal_id = format!("{alias}/{trimmed}");
+        Some(format!("{alias}/{trimmed}"))
     }
+}
+
+#[cfg(unix)]
+fn qualify_relayed_occupant(
+    alias: &str,
+    mut occupant: OccupantIdentity,
+) -> Option<OccupantIdentity> {
+    occupant.terminal_id = qualify_relayed_terminal_id(alias, &occupant.terminal_id)?;
     occupant.has_verifiable_identity().then_some(occupant)
 }
 
@@ -520,10 +525,16 @@ impl App {
                         (None, None) => true,
                         _ => false,
                     };
+                    let same_sender = match (&item.relayed_sender, &relayed_sender) {
+                        (Some(stored), Some(incoming)) => stored.matches_live(incoming, true),
+                        (None, None) => item.relayed_pane_id == relayed_pane_id,
+                        (Some(_), None) | (None, Some(_)) => false,
+                    };
                     if item.direction != StoredDirection::AgentToOwner
                         || item.from != from
                         || item.text != text
                         || !same_file
+                        || !same_sender
                     {
                         return encode_error(
                             id,
@@ -541,6 +552,7 @@ impl App {
                                 false,
                             ),
                             store_id,
+                            replayed: Some(true),
                         },
                     );
                 }
@@ -570,6 +582,14 @@ impl App {
                     reply_to: None,
                     reply_preview: None,
                     notification: None,
+                    sender_default_session: None,
+                    sender_agent_name: None,
+                    posted_by_guest_id: None,
+                    recipient_terminal_id: None,
+                    recipient_occupant: None,
+                    local_received_unix_ms: None,
+                    recipient_bound_on_coordinator: false,
+                    bound_to: None,
                 };
                 match crate::persist::gram::append(item.clone()) {
                     Ok(_) => {
@@ -584,6 +604,7 @@ impl App {
                                     false,
                                 ),
                                 store_id,
+                                replayed: Some(false),
                             },
                         )
                     }
@@ -635,11 +656,8 @@ impl App {
                 self.handle_gram_delete_for(id, delete.id, Some(relayed.into_caller()))
             }
             GramRelayCall::Post(post) => {
-                // Only a HerdrUp guest's post, and only to an agent of the
-                // relaying machine: that machine serves the agent's guest. It
-                // names the agent as it knows it; here that agent is
-                // `<alias>/<name>`, as the federation roster qualifies it and
-                // as the agent's own relayed list and file reads identify it.
+                // Legacy name-addressed HerdrUp guest post to an agent of the
+                // relaying machine: `to` is qualified as `<alias>/<name>`.
                 let to = post.to.trim();
                 let qualified = format!("{alias}/{to}");
                 if !crate::guest::store::valid_guest_name(&post.guest)
@@ -664,12 +682,97 @@ impl App {
                     reply_to: None,
                     notify: Some(false),
                     from: Some(crate::guest::post_from(&post.guest)),
+                    posted_by_guest_id: None,
+                    target_terminal_id: None,
+                    target_occupant: None,
+                    bind_recipient_occupant: false,
+                    local_only: false,
+                    caller_fenced: false,
+                };
+                self.store_gram_post(id, params, false)
+            }
+            GramRelayCall::BoundPost(post) => {
+                // Occupant-bound HerdrUp guest post: requires a verifiable
+                // `recipient_occupant` on the relaying machine so another agent
+                // reusing the display name can never read or download the post,
+                // and an older coordinator that does not implement `bound_post`
+                // fails closed at wire decode time.
+                let to = post.to.trim();
+                let qualified = format!("{alias}/{to}");
+                if !crate::guest::store::valid_guest_name(&post.guest)
+                    || to.is_empty()
+                    || to.contains('/')
+                {
+                    return encode_error(
+                        id,
+                        "forbidden",
+                        "a relayed post comes from a guest to one of this machine's agents",
+                    );
+                }
+                let Some(qualified_tid) =
+                    qualify_relayed_terminal_id(&alias, &post.recipient_occupant.terminal_id)
+                else {
+                    return encode_error(
+                        id,
+                        "forbidden",
+                        "a relayed post comes from a guest to one of this machine's agents",
+                    );
+                };
+                if !self.relay_agent_by_terminal(&alias, &qualified_tid) {
+                    return encode_error(
+                        id,
+                        "forbidden",
+                        "a relayed post comes from a guest to one of this machine's agents",
+                    );
+                }
+                let Some(qualified_occ) = qualify_relayed_occupant(&alias, post.recipient_occupant)
+                else {
+                    return encode_error(
+                        id,
+                        "forbidden",
+                        "bound relayed guest post requires a verifiable recipient occupant",
+                    );
+                };
+                let file = post.file.map(|mut file| {
+                    file.upload_id = relay_upload_id(&alias, &file.upload_id);
+                    file
+                });
+                let params = GramPostParams {
+                    text: post.text,
+                    to: Some(qualified),
+                    file,
+                    reply_to: None,
+                    notify: Some(false),
+                    from: Some(crate::guest::post_from(&post.guest)),
+                    posted_by_guest_id: None,
+                    target_terminal_id: Some(qualified_tid),
+                    target_occupant: Some(qualified_occ),
+                    bind_recipient_occupant: true,
                     local_only: false,
                     caller_fenced: false,
                 };
                 self.store_gram_post(id, params, false)
             }
         }
+    }
+
+    /// Whether a reachable agent of peer `alias` owns `qualified_terminal_id`.
+    #[cfg(unix)]
+    fn relay_agent_by_terminal(&self, alias: &str, qualified_terminal_id: &str) -> bool {
+        let prefix = format!("{alias}/");
+        !qualified_terminal_id.is_empty()
+            && self
+                .federation
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .merged_agents()
+                .into_iter()
+                .any(|agent| {
+                    agent.pane_id.starts_with(&prefix)
+                        && agent.terminal_id == qualified_terminal_id
+                        && agent.reachability
+                            == Some(crate::api::federation_store::Reachability::Reachable)
+                })
     }
 
     /// Whether a reachable agent of peer `alias` has this qualified name.
@@ -721,20 +824,26 @@ impl App {
             .caller_pane_id
             .as_deref()
             .and_then(|pane| self.caller_sender(pane));
+        let sender_agent_name = sender.as_ref().and_then(|sender| {
+            self.state
+                .terminals
+                .get(sender.terminal_id.as_str())
+                .and_then(|terminal| terminal.agent_name.clone())
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty())
+        });
         // A guest grant that followed the agent to this terminal takes the
         // session before the Gram is stored, as on the relay path.
         #[cfg(unix)]
         if let Some(sender) = &sender {
             crate::guest::note_sending_session(
                 &sender.terminal_id,
-                self.state
-                    .terminals
-                    .get(sender.terminal_id.as_str())
-                    .and_then(|terminal| terminal.agent_name.as_deref()),
+                sender_agent_name.as_deref(),
                 sender.agent.as_deref(),
                 sender.session.as_ref(),
             );
         }
+        let sender_default_session = Some(crate::session::active_name().is_none());
         let item = GramItem {
             expired_file: None,
             id: message_id,
@@ -756,6 +865,14 @@ impl App {
             reply_to: None,
             reply_preview: None,
             notification: None,
+            sender_default_session,
+            sender_agent_name,
+            posted_by_guest_id: None,
+            recipient_terminal_id: None,
+            recipient_occupant: None,
+            local_received_unix_ms: None,
+            recipient_bound_on_coordinator: false,
+            bound_to: None,
         };
 
         match crate::persist::gram::append(item.clone()) {
@@ -772,6 +889,7 @@ impl App {
                             false,
                         ),
                         store_id,
+                        replayed: None,
                     },
                 )
             }
@@ -808,12 +926,78 @@ impl App {
         // invoke the owner notification pipeline (especially `gitmoot --role owner`).
         let is_owner_post = params.from.is_none();
 
-        let explicit_to = params
-            .to
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
+        let target_terminal_id = params.target_terminal_id.clone();
+        let recipient_terminal_id = params
+            .bind_recipient_occupant
+            .then(|| params.target_terminal_id.clone())
+            .flatten();
+        let mut recipient_occupant = params
+            .bind_recipient_occupant
+            .then(|| params.target_occupant.clone())
+            .flatten();
+        // When a local guest post pins `target_terminal_id` (`check_live`),
+        // validate the live terminal (and any pinned `target_occupant`) inside
+        // the app loop so a rename or occupant replacement after the earlier
+        // probe cannot commit the post/attachment to the wrong agent. Only
+        // persist durable recipient bindings (`recipient_terminal_id` /
+        // `recipient_occupant`) when `bind_recipient_occupant == true` (folder
+        // shares); local single-agent shares (`bind_recipient_occupant == false`)
+        // store ordinary name-addressed mail just like `master` so resuming the
+        // granted session in a new terminal (or rolling back the daemon) keeps
+        // full mailbox and attachment visibility. For relayed guest posts
+        // (`!check_live`), keep the qualified `<alias>/<name>` and
+        // `<alias>/<terminal_id>` / occupant validated by `GramRelayCall::Post`
+        // or `GramRelayCall::BoundPost`.
+        let explicit_to = if check_live {
+            if let Some(tid) = target_terminal_id.as_deref() {
+                let Some(terminal) = self.state.terminals.get(tid) else {
+                    return encode_error(id, "guest_paused", "the shared agent is not running");
+                };
+                let Some(live_name) = terminal
+                    .is_agent_terminal()
+                    .then_some(terminal.agent_name.as_deref())
+                    .flatten()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                else {
+                    return encode_error(id, "guest_paused", "the shared agent is not running");
+                };
+                let local_occ = OccupantIdentity {
+                    terminal_id: tid.to_string(),
+                    agent: terminal.effective_agent_label().map(str::to_string),
+                    session: crate::app::creation::terminal_agent_session_info(terminal),
+                    agent_incarnation: terminal.agent_incarnation_token(),
+                };
+                // When the caller pinned an expected occupant (e.g. a
+                // single-agent guest grant), verify the live terminal still
+                // hosts that exact occupant — allowing ordinary renames of the
+                // same agent while rejecting a replacement agent of another
+                // kind or different conversation.
+                if let Some(expected) = params.target_occupant.as_ref() {
+                    if !expected.matches_live(&local_occ, terminal.is_agent_terminal()) {
+                        return encode_error(id, "guest_paused", "the shared agent is not running");
+                    }
+                }
+                if params.bind_recipient_occupant && local_occ.has_verifiable_identity() {
+                    recipient_occupant = Some(local_occ);
+                }
+                Some(live_name.to_string())
+            } else {
+                params
+                    .to
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+            }
+        } else {
+            params
+                .to
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        };
         if !is_owner_post && params.reply_to.is_some() {
             return encode_error(id, "forbidden", "guests may not post gram replies");
         }
@@ -1002,6 +1186,14 @@ impl App {
             reply_to,
             reply_preview,
             notification: initial_notification,
+            sender_default_session: None,
+            sender_agent_name: None,
+            posted_by_guest_id: params.posted_by_guest_id,
+            recipient_terminal_id,
+            recipient_occupant,
+            local_received_unix_ms: None,
+            recipient_bound_on_coordinator: false,
+            bound_to: None,
         };
 
         match crate::persist::gram::append(item.clone()) {
@@ -1035,6 +1227,7 @@ impl App {
                             params.local_only,
                         ),
                         store_id,
+                        replayed: None,
                     },
                 )
             }
@@ -1172,6 +1365,7 @@ impl App {
                 digest,
                 has_more,
                 unread_count,
+                supports_bound_recipients: true,
             },
         )
     }
@@ -1709,11 +1903,15 @@ impl App {
             return;
         }
         let labels = self.gram_machine_labels();
+        #[cfg(unix)]
+        let folder_member_occupants = self.live_folder_member_occupants();
         crate::push::dispatch(
             self.state.push_config.clone(),
             vec![gram_push_notification(
                 item,
                 sender_machine_label(item, &labels),
+                #[cfg(unix)]
+                folder_member_occupants,
             )],
         );
     }
@@ -2445,6 +2643,9 @@ fn sender_machine_label<'a>(item: &GramItem, labels: &'a MachineLabels) -> Optio
 pub(crate) fn gram_push_notification(
     item: &GramItem,
     machine_label: Option<&str>,
+    #[cfg(unix)] folder_member_occupants: Option<
+        std::collections::BTreeMap<String, Vec<crate::persist::agent_groups::FolderMemberOccupant>>,
+    >,
 ) -> crate::push::PushNotification {
     let sender = match machine_label {
         Some(label) => {
@@ -2480,7 +2681,11 @@ pub(crate) fn gram_push_notification(
         guest_scope: Some(crate::guest::push::GuestScope::Gram {
             from: item.from.clone(),
             sender: item.sender.clone(),
+            sender_agent_name: item.sender_agent_name.clone(),
             gram_id: item.id.clone(),
+            created_unix_ms: item.guest_cutoff_unix_ms(),
+            sender_default_session: item.sender_default_session == Some(true),
+            folder_member_occupants,
         }),
         ask_source: None,
         ask: None,
@@ -2777,6 +2982,21 @@ fn addressed_to_caller(item: &GramItem, caller: AgentCaller<'_>) -> bool {
             .occupant
             .is_some_and(|(actual, is_agent)| expected.matches_live(actual, is_agent));
     }
+    if let Some(expected) = item.recipient_occupant.as_ref() {
+        return caller
+            .occupant
+            .is_some_and(|(actual, is_agent)| expected.matches_live(actual, is_agent));
+    }
+    if let Some(expected_terminal_id) = item
+        .recipient_terminal_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|tid| !tid.is_empty())
+    {
+        return caller.occupant.is_some_and(|(actual, is_agent)| {
+            is_agent && actual.terminal_id.trim() == expected_terminal_id
+        });
+    }
     item.effective_to() == Some(caller.identity)
 }
 
@@ -2824,8 +3044,20 @@ fn apply_delete(
 fn agent_can_see(item: &GramItem, caller: AgentCaller<'_>) -> bool {
     let addressed_to_me = addressed_to_caller(item, caller);
     let grabbed_by_me = item.grabbed_by.as_deref() == Some(caller.identity);
-    let sent_by_me =
-        item.direction == StoredDirection::AgentToOwner && item.from == caller.identity;
+    let sent_by_relayed_occupant = item.direction == StoredDirection::AgentToOwner
+        && item.relayed_from.as_deref().is_some_and(|alias| {
+            caller
+                .identity
+                .split_once('/')
+                .is_some_and(|(caller_alias, _)| caller_alias == alias)
+        })
+        && item.relayed_sender.as_ref().is_some_and(|expected| {
+            caller
+                .occupant
+                .is_some_and(|(actual, is_agent)| expected.matches_live(actual, is_agent))
+        });
+    let sent_by_me = item.direction == StoredDirection::AgentToOwner
+        && (item.from == caller.identity || sent_by_relayed_occupant);
     item.is_open_shared_queue() || addressed_to_me || grabbed_by_me || sent_by_me
 }
 
@@ -2922,6 +3154,14 @@ mod tests {
             reply_to: None,
             reply_preview: None,
             notification: None,
+            sender_default_session: None,
+            sender_agent_name: None,
+            posted_by_guest_id: None,
+            recipient_terminal_id: None,
+            recipient_occupant: None,
+            local_received_unix_ms: None,
+            recipient_bound_on_coordinator: false,
+            bound_to: None,
         }
     }
 
@@ -5588,6 +5828,10 @@ mod tests {
                     reply_to: None,
                     notify: Some(true),
                     from: Some("alice (via HerdrUp)".into()),
+                    posted_by_guest_id: None,
+                    target_terminal_id: None,
+                    target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -5616,6 +5860,10 @@ mod tests {
                     reply_to: Some("gram-1".into()),
                     notify: Some(true),
                     from: Some("alice (via HerdrUp)".into()),
+                    posted_by_guest_id: None,
+                    target_terminal_id: None,
+                    target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -6239,6 +6487,10 @@ mod tests {
                     reply_to: Some("relay-remote-1".into()),
                     notify: Some(true),
                     from: None,
+                    posted_by_guest_id: None,
+                    target_terminal_id: None,
+                    target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: true,
                     caller_fenced: false,
                 },
@@ -6259,6 +6511,10 @@ mod tests {
                     reply_to: Some(local_parent_id),
                     notify: Some(true),
                     from: None,
+                    posted_by_guest_id: None,
+                    target_terminal_id: None,
+                    target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: true,
                     caller_fenced: false,
                 },
@@ -6289,6 +6545,10 @@ mod tests {
                     reply_to: Some("gram-offline-role".into()),
                     notify: Some(true),
                     from: None,
+                    posted_by_guest_id: None,
+                    target_terminal_id: None,
+                    target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: true,
                     caller_fenced: false,
                 },
@@ -6597,6 +6857,10 @@ mod tests {
                         reply_to: Some(blank.into()),
                         notify: None,
                         from: None,
+                        posted_by_guest_id: None,
+                        target_terminal_id: None,
+                        target_occupant: None,
+                        bind_recipient_occupant: false,
                         local_only: false,
                         caller_fenced: false,
                     },
@@ -6739,6 +7003,10 @@ mod tests {
                     reply_to: None,
                     notify: Some(true),
                     from: None,
+                    posted_by_guest_id: None,
+                    target_terminal_id: None,
+                    target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: false,
                     caller_fenced: true,
                 },
@@ -6762,6 +7030,10 @@ mod tests {
                     reply_to: Some(parent_id),
                     notify: Some(true),
                     from: None,
+                    posted_by_guest_id: None,
+                    target_terminal_id: None,
+                    target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: false,
                     caller_fenced: true,
                 },
@@ -6785,6 +7057,10 @@ mod tests {
                         reply_to: None,
                         notify: Some(true),
                         from: None,
+                        posted_by_guest_id: None,
+                        target_terminal_id: None,
+                        target_occupant: None,
+                        bind_recipient_occupant: false,
                         local_only: false,
                         caller_fenced: true,
                     },
@@ -6880,6 +7156,10 @@ mod tests {
                     reply_to: Some(g1_id),
                     notify: Some(true),
                     from: None,
+                    posted_by_guest_id: None,
+                    target_terminal_id: None,
+                    target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -7031,6 +7311,10 @@ mod tests {
                     reply_to: Some(g2_id),
                     notify: Some(true),
                     from: None,
+                    posted_by_guest_id: None,
+                    target_terminal_id: None,
+                    target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -7377,6 +7661,10 @@ mod tests {
                     reply_to: None,
                     notify: None,
                     from: None,
+                    posted_by_guest_id: None,
+                    target_terminal_id: None,
+                    target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -7396,6 +7684,10 @@ mod tests {
                     reply_to: None,
                     notify: Some(true),
                     from: None,
+                    posted_by_guest_id: None,
+                    target_terminal_id: None,
+                    target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -7692,6 +7984,10 @@ mod tests {
                     reply_to: Some(g1_id),
                     notify: None,
                     from: None,
+                    posted_by_guest_id: None,
+                    target_terminal_id: None,
+                    target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -7761,6 +8057,10 @@ mod tests {
                     reply_to: Some("gram-legacy-remote-parent".into()),
                     notify: None,
                     from: None,
+                    posted_by_guest_id: None,
+                    target_terminal_id: None,
+                    target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -7782,6 +8082,10 @@ mod tests {
                     reply_to: Some("gram-legacy-remote-parent".into()),
                     notify: Some(true),
                     from: None,
+                    posted_by_guest_id: None,
+                    target_terminal_id: None,
+                    target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -7883,6 +8187,10 @@ mod tests {
                     reply_to: Some("gram-pre-handoff-gem".into()),
                     notify: None,
                     from: None,
+                    posted_by_guest_id: None,
+                    target_terminal_id: None,
+                    target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -7929,6 +8237,10 @@ mod tests {
                     reply_to: Some("gram-pre-handoff-gem".into()),
                     notify: None,
                     from: None,
+                    posted_by_guest_id: None,
+                    target_terminal_id: None,
+                    target_occupant: None,
+                    bind_recipient_occupant: false,
                     local_only: false,
                     caller_fenced: false,
                 },
@@ -7939,6 +8251,958 @@ mod tests {
                 "{after_respawn}"
             );
             assert_eq!(runner.jobs().len(), 1);
+        });
+    }
+
+    /// [2] P1: A replacement relayed agent in the same terminal (same kind,
+    /// different session/incarnation) must NOT inherit the previous occupant's
+    /// sent messages or attachments, while the same occupant after a rename
+    /// still can.
+    #[cfg(unix)]
+    #[test]
+    fn replacement_relayed_agent_cannot_see_previous_occupants_attachments() {
+        with_gram_dirs("relayed-replacement-occupant-isolation", |app| {
+            const PEER: &str = "mac";
+            let mut relay_cfg = crate::config::Config::default().gram_relay;
+            relay_cfg.peers = Some(vec![PEER.to_string()]);
+            crate::api::gram_relay::apply_config(&relay_cfg);
+            let occ_1 = OccupantIdentity {
+                terminal_id: "t_1".into(),
+                agent: Some("claude".into()),
+                session: Some(crate::api::schema::AgentSessionInfo {
+                    source: "herdr".into(),
+                    agent: "claude".into(),
+                    kind: crate::agent_resume::AgentSessionRefKind::Id,
+                    value: "sess-1".into(),
+                }),
+                agent_incarnation: Some("boot:t_1:1".into()),
+            };
+            let occ_2 = OccupantIdentity {
+                terminal_id: "t_1".into(),
+                agent: Some("claude".into()),
+                session: Some(crate::api::schema::AgentSessionInfo {
+                    source: "herdr".into(),
+                    agent: "claude".into(),
+                    kind: crate::agent_resume::AgentSessionRefKind::Id,
+                    value: "sess-2".into(),
+                }),
+                agent_incarnation: Some("boot:t_1:2".into()),
+            };
+            let set_remote = |app: &App, name: &str| {
+                let remote_agent: crate::api::schema::AgentInfo =
+                    serde_json::from_value(serde_json::json!({
+                        "terminal_id": format!("{PEER}/t_1"),
+                        "workspace_id": format!("{PEER}/ws1"),
+                        "tab_id": format!("{PEER}/ws1:tab1"),
+                        "pane_id": format!("{PEER}/ws1:p1"),
+                        "name": format!("{PEER}/{name}"),
+                        "agent": "claude",
+                        "agent_status": "idle",
+                        "focused": false,
+                        "revision": 1,
+                        "machine_id": PEER,
+                        "machine_label": "Mac",
+                        "reachability": "reachable",
+                    }))
+                    .unwrap();
+                app.federation.lock().unwrap().set_peer(
+                    PEER,
+                    crate::api::federation_store::PeerCacheEntry::reachable(
+                        vec![remote_agent],
+                        std::time::Instant::now(),
+                    ),
+                );
+            };
+            set_remote(app, "alpha");
+
+            let payload = b"secret-from-occ-1";
+            let sha = {
+                use sha2::{Digest as _, Sha256};
+                format!("{:x}", Sha256::digest(payload))
+            };
+            let up: serde_json::Value = serde_json::from_str(&app.handle_gram_relay(
+                "up-1".into(),
+                GramRelayParams {
+                    peer_alias: PEER.into(),
+                    call: GramRelayCall::UploadChunk(GramUploadChunkParams {
+                        upload_id: "u1".into(),
+                        offset: 0,
+                        data_base64: base64::engine::general_purpose::STANDARD.encode(payload),
+                    }),
+                },
+            ))
+            .unwrap();
+            assert_eq!(up["result"]["type"], "ok", "{up}");
+
+            let sent: serde_json::Value = serde_json::from_str(&app.handle_gram_relay(
+                "send-1".into(),
+                GramRelayParams {
+                    peer_alias: PEER.into(),
+                    call: GramRelayCall::Send(GramSendParams {
+                        text: "attachment from occ 1".into(),
+                        caller_pane_id: Some("ws1:p1".into()),
+                        from: None,
+                        file: Some(crate::api::schema::GramFileUpload {
+                            upload_id: "u1".into(),
+                            name: "secret.txt".into(),
+                            mime: "text/plain".into(),
+                            sha256: Some(sha),
+                        }),
+                        caller_occupant: Some(occ_1.clone()),
+                    }),
+                },
+            ))
+            .unwrap();
+            assert_eq!(sent["result"]["type"], "gram_sent", "{sent}");
+            let msg_id = sent["result"]["message"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            // Rename the agent to "beta" in the same terminal.
+            set_remote(app, "beta");
+
+            // 1. Same occupant (`occ_1`) after rename STILL sees and downloads its attachment.
+            let list_same: serde_json::Value = serde_json::from_str(&app.handle_gram_relay(
+                "list-same".into(),
+                GramRelayParams {
+                    peer_alias: PEER.into(),
+                    call: GramRelayCall::List(GramListParams {
+                        caller_pane_id: Some("ws1:p1".into()),
+                        caller_occupant: Some(occ_1.clone()),
+                        ..Default::default()
+                    }),
+                },
+            ))
+            .unwrap();
+            assert!(
+                list_same["result"]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["id"] == msg_id),
+                "same relayed occupant after rename must still see its sent message: {list_same}"
+            );
+            let chunk_same: serde_json::Value = serde_json::from_str(&app.handle_gram_relay(
+                "chunk-same".into(),
+                GramRelayParams {
+                    peer_alias: PEER.into(),
+                    call: GramRelayCall::GetFileChunk(GramGetFileChunkParams {
+                        id: msg_id.clone(),
+                        offset: 0,
+                        caller_pane_id: Some("ws1:p1".into()),
+                        caller_occupant: Some(occ_1),
+                    }),
+                },
+            ))
+            .unwrap();
+            assert_eq!(
+                chunk_same["result"]["type"], "gram_file_chunk",
+                "{chunk_same}"
+            );
+
+            // 2. Replacement occupant (`occ_2`, same terminal + kind, different session)
+            //    must NOT see or download `occ_1`'s sent attachment!
+            let list_repl: serde_json::Value = serde_json::from_str(&app.handle_gram_relay(
+                "list-repl".into(),
+                GramRelayParams {
+                    peer_alias: PEER.into(),
+                    call: GramRelayCall::List(GramListParams {
+                        caller_pane_id: Some("ws1:p1".into()),
+                        caller_occupant: Some(occ_2.clone()),
+                        ..Default::default()
+                    }),
+                },
+            ))
+            .unwrap();
+            assert!(
+                !list_repl["result"]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["id"] == msg_id),
+                "replacement occupant must NOT see previous occupant's sent message: {list_repl}"
+            );
+            let chunk_repl: serde_json::Value = serde_json::from_str(&app.handle_gram_relay(
+                "chunk-repl".into(),
+                GramRelayParams {
+                    peer_alias: PEER.into(),
+                    call: GramRelayCall::GetFileChunk(GramGetFileChunkParams {
+                        id: msg_id,
+                        offset: 0,
+                        caller_pane_id: Some("ws1:p1".into()),
+                        caller_occupant: Some(occ_2),
+                    }),
+                },
+            ))
+            .unwrap();
+            assert_eq!(
+                chunk_repl["error"]["code"], "forbidden",
+                "replacement occupant must be denied downloading previous occupant's attachment: {chunk_repl}"
+            );
+        });
+    }
+
+    /// [3] P1: Both local and relayed guest posts bind the verified recipient
+    /// occupant (`recipient_terminal_id` + `recipient_occupant`), so renaming
+    /// the shared agent and having an unshared agent reuse its old name NEVER
+    /// lets the unshared agent read or download the guest's post.
+    #[cfg(unix)]
+    #[test]
+    fn guest_post_bound_recipient_blocks_unshared_agent_reusing_name_local_and_relayed() {
+        with_gram_dirs("guest-post-bound-recipient", |app| {
+            // --- Part A: Local guest post ---
+            let (pane1, pane2) = setup_two_named_agent_panes(app, "alpha", "unshared");
+            let t1 = app.state.workspaces[0]
+                .terminal_id(app.state.workspaces[0].tabs[0].root_pane)
+                .unwrap()
+                .clone();
+            let now = std::time::Instant::now();
+            app.state
+                .terminals
+                .get_mut(&t1)
+                .unwrap()
+                .set_detected_agent_process_at(crate::detect::Agent::Claude, now);
+
+            let up_local: serde_json::Value = serde_json::from_str(&app.handle_gram_upload_chunk(
+                "up-local".into(),
+                GramUploadChunkParams {
+                    upload_id: "g-local-1".into(),
+                    offset: 0,
+                    data_base64:
+                        base64::engine::general_purpose::STANDARD.encode(b"local-guest-secret"),
+                },
+            ))
+            .unwrap();
+            assert_eq!(up_local["result"]["type"], "ok", "{up_local}");
+
+            let posted_local: serde_json::Value = serde_json::from_str(&app.handle_gram_post(
+                "post-local".into(),
+                GramPostParams {
+                    text: "for shared alpha only".into(),
+                    to: Some("alpha".into()),
+                    file: Some(crate::api::schema::GramFileUpload {
+                        upload_id: "g-local-1".into(),
+                        name: "secret.txt".into(),
+                        mime: "text/plain".into(),
+                        sha256: None,
+                    }),
+                    reply_to: None,
+                    notify: Some(false),
+                    from: Some("alice (via HerdrUp)".into()),
+                    posted_by_guest_id: Some("guest-1".into()),
+                    target_terminal_id: Some(t1.to_string()),
+                    target_occupant: None,
+                    bind_recipient_occupant: true,
+                    local_only: false,
+                    caller_fenced: false,
+                },
+            ))
+            .unwrap();
+            assert_eq!(
+                posted_local["result"]["type"], "gram_sent",
+                "{posted_local}"
+            );
+            let local_msg_id = posted_local["result"]["message"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            // Rename shared `t1` ("alpha" -> "beta") and have unshared `pane2` take "alpha"!
+            app.state.terminals.get_mut(&t1).unwrap().agent_name = Some("beta".into());
+            let t2 = app
+                .state
+                .terminals
+                .iter()
+                .find(|(id, _)| *id != &t1)
+                .map(|(id, _)| id.clone())
+                .unwrap();
+            app.state.terminals.get_mut(&t2).unwrap().agent_name = Some("alpha".into());
+
+            // Unshared `pane2` (now named "alpha") MUST NOT see or download the local guest post.
+            let list_unshared: serde_json::Value = serde_json::from_str(&app.handle_gram_list(
+                "list-unshared".into(),
+                GramListParams {
+                    caller_pane_id: Some(pane2.clone()),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+            assert!(
+                !list_unshared["result"]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["id"] == local_msg_id),
+                "unshared agent reusing old name must NOT see local guest post: {list_unshared}"
+            );
+            let chunk_unshared: serde_json::Value =
+                serde_json::from_str(&app.handle_gram_get_file_chunk(
+                    "chunk-unshared".into(),
+                    GramGetFileChunkParams {
+                        id: local_msg_id.clone(),
+                        offset: 0,
+                        caller_pane_id: Some(pane2),
+                        caller_occupant: None,
+                    },
+                ))
+                .unwrap();
+            assert_eq!(
+                chunk_unshared["error"]["code"], "forbidden",
+                "{chunk_unshared}"
+            );
+
+            // Shared `pane1` (now named "beta") STILL sees and downloads the local guest post.
+            let list_shared: serde_json::Value = serde_json::from_str(&app.handle_gram_list(
+                "list-shared".into(),
+                GramListParams {
+                    caller_pane_id: Some(pane1.clone()),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+            assert!(
+                list_shared["result"]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["id"] == local_msg_id),
+                "renamed shared agent must still see local guest post: {list_shared}"
+            );
+            let chunk_shared: serde_json::Value =
+                serde_json::from_str(&app.handle_gram_get_file_chunk(
+                    "chunk-shared".into(),
+                    GramGetFileChunkParams {
+                        id: local_msg_id,
+                        offset: 0,
+                        caller_pane_id: Some(pane1),
+                        caller_occupant: None,
+                    },
+                ))
+                .unwrap();
+            assert_eq!(
+                chunk_shared["result"]["type"], "gram_file_chunk",
+                "{chunk_shared}"
+            );
+
+            // --- Part B: Relayed guest post ---
+            const PEER: &str = "mac";
+            let mut relay_cfg = crate::config::Config::default().gram_relay;
+            relay_cfg.peers = Some(vec![PEER.to_string()]);
+            crate::api::gram_relay::apply_config(&relay_cfg);
+            let shared_occ = OccupantIdentity {
+                terminal_id: "rt_1".into(),
+                agent: Some("claude".into()),
+                session: Some(crate::api::schema::AgentSessionInfo {
+                    source: "herdr".into(),
+                    agent: "claude".into(),
+                    kind: crate::agent_resume::AgentSessionRefKind::Id,
+                    value: "sess-shared".into(),
+                }),
+                agent_incarnation: Some("boot:rt_1:1".into()),
+            };
+            let unshared_occ = OccupantIdentity {
+                terminal_id: "rt_2".into(),
+                agent: Some("claude".into()),
+                session: Some(crate::api::schema::AgentSessionInfo {
+                    source: "herdr".into(),
+                    agent: "claude".into(),
+                    kind: crate::agent_resume::AgentSessionRefKind::Id,
+                    value: "sess-unshared".into(),
+                }),
+                agent_incarnation: Some("boot:rt_2:1".into()),
+            };
+            // While relayed post was in flight (addressed to `to: "alpha"`, bound to `rt_1`),
+            // coordinator's federation roster already reflects rename: `rt_1` is now "beta"
+            // and unshared `rt_2` took "alpha"!
+            let a1: crate::api::schema::AgentInfo = serde_json::from_value(serde_json::json!({
+                "terminal_id": format!("{PEER}/rt_1"),
+                "workspace_id": format!("{PEER}/ws1"),
+                "tab_id": format!("{PEER}/ws1:tab1"),
+                "pane_id": format!("{PEER}/ws1:p1"),
+                "name": format!("{PEER}/beta"),
+                "agent": "claude",
+                "agent_status": "idle",
+                "focused": false,
+                "revision": 2,
+                "machine_id": PEER,
+                "machine_label": "Mac",
+                "reachability": "reachable",
+            }))
+            .unwrap();
+            let a2: crate::api::schema::AgentInfo = serde_json::from_value(serde_json::json!({
+                "terminal_id": format!("{PEER}/rt_2"),
+                "workspace_id": format!("{PEER}/ws1"),
+                "tab_id": format!("{PEER}/ws1:tab1"),
+                "pane_id": format!("{PEER}/ws1:p2"),
+                "name": format!("{PEER}/alpha"),
+                "agent": "claude",
+                "agent_status": "idle",
+                "focused": false,
+                "revision": 2,
+                "machine_id": PEER,
+                "machine_label": "Mac",
+                "reachability": "reachable",
+            }))
+            .unwrap();
+            app.federation.lock().unwrap().set_peer(
+                PEER,
+                crate::api::federation_store::PeerCacheEntry::reachable(
+                    vec![a1, a2],
+                    std::time::Instant::now(),
+                ),
+            );
+
+            let up_rel: serde_json::Value = serde_json::from_str(
+                &app.handle_gram_relay(
+                    "up-rel".into(),
+                    GramRelayParams {
+                        peer_alias: PEER.into(),
+                        call: GramRelayCall::UploadChunk(GramUploadChunkParams {
+                            upload_id: "g-rel-1".into(),
+                            offset: 0,
+                            data_base64: base64::engine::general_purpose::STANDARD
+                                .encode(b"relayed-guest-secret"),
+                        }),
+                    },
+                ),
+            )
+            .unwrap();
+            assert_eq!(up_rel["result"]["type"], "ok", "{up_rel}");
+
+            let posted_rel: serde_json::Value = serde_json::from_str(&app.handle_gram_relay(
+                "post-rel".into(),
+                GramRelayParams {
+                    peer_alias: PEER.into(),
+                    call: GramRelayCall::BoundPost(crate::api::schema::GramRelayBoundPostParams {
+                        text: "relayed for shared rt_1 only".into(),
+                        to: "alpha".into(),
+                        guest: "alice".into(),
+                        file: Some(crate::api::schema::GramFileUpload {
+                            upload_id: "g-rel-1".into(),
+                            name: "relayed.txt".into(),
+                            mime: "text/plain".into(),
+                            sha256: None,
+                        }),
+                        recipient_occupant: shared_occ.clone(),
+                    }),
+                },
+            ))
+            .unwrap();
+            assert_eq!(posted_rel["result"]["type"], "gram_sent", "{posted_rel}");
+            let rel_msg_id = posted_rel["result"]["message"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            // Unshared `rt_2` (which took "alpha") MUST NOT see or download the relayed post!
+            let list_rel_unshared: serde_json::Value =
+                serde_json::from_str(&app.handle_gram_relay(
+                    "list-rel-unshared".into(),
+                    GramRelayParams {
+                        peer_alias: PEER.into(),
+                        call: GramRelayCall::List(GramListParams {
+                            caller_pane_id: Some("ws1:p2".into()),
+                            caller_occupant: Some(unshared_occ.clone()),
+                            ..Default::default()
+                        }),
+                    },
+                ))
+                .unwrap();
+            assert!(
+                !list_rel_unshared["result"]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["id"] == rel_msg_id),
+                "unshared remote agent taking old name must NOT see relayed guest post: {list_rel_unshared}"
+            );
+            let chunk_rel_unshared: serde_json::Value =
+                serde_json::from_str(&app.handle_gram_relay(
+                    "chunk-rel-unshared".into(),
+                    GramRelayParams {
+                        peer_alias: PEER.into(),
+                        call: GramRelayCall::GetFileChunk(GramGetFileChunkParams {
+                            id: rel_msg_id.clone(),
+                            offset: 0,
+                            caller_pane_id: Some("ws1:p2".into()),
+                            caller_occupant: Some(unshared_occ),
+                        }),
+                    },
+                ))
+                .unwrap();
+            assert_eq!(
+                chunk_rel_unshared["error"]["code"], "forbidden",
+                "{chunk_rel_unshared}"
+            );
+
+            // Shared `rt_1` (now named "beta") CAN see and download the relayed post!
+            let list_rel_shared: serde_json::Value = serde_json::from_str(&app.handle_gram_relay(
+                "list-rel-shared".into(),
+                GramRelayParams {
+                    peer_alias: PEER.into(),
+                    call: GramRelayCall::List(GramListParams {
+                        caller_pane_id: Some("ws1:p1".into()),
+                        caller_occupant: Some(shared_occ.clone()),
+                        ..Default::default()
+                    }),
+                },
+            ))
+            .unwrap();
+            assert!(
+                list_rel_shared["result"]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["id"] == rel_msg_id),
+                "renamed shared remote agent must still see relayed guest post: {list_rel_shared}"
+            );
+            let chunk_rel_shared: serde_json::Value = serde_json::from_str(&app.handle_gram_relay(
+                "chunk-rel-shared".into(),
+                GramRelayParams {
+                    peer_alias: PEER.into(),
+                    call: GramRelayCall::GetFileChunk(GramGetFileChunkParams {
+                        id: rel_msg_id,
+                        offset: 0,
+                        caller_pane_id: Some("ws1:p1".into()),
+                        caller_occupant: Some(shared_occ),
+                    }),
+                },
+            ))
+            .unwrap();
+            assert_eq!(
+                chunk_rel_shared["result"]["type"], "gram_file_chunk",
+                "{chunk_rel_shared}"
+            );
+        });
+    }
+
+    /// [2] P1 (coordinator side): An idempotent `gram.relay` send retry MUST
+    /// verify `relayed_sender` against the stored message so a replacement
+    /// conversation taking the same agent name cannot hijack authorship.
+    #[cfg(unix)]
+    #[test]
+    fn relay_send_replay_rejects_replacement_occupant_with_same_name() {
+        with_gram_dirs("relay-replay-provenance", |app| {
+            const PEER: &str = "replay-prov-peer";
+            let mut relay_cfg = crate::config::Config::default().gram_relay;
+            relay_cfg.peers = Some(vec![PEER.to_string()]);
+            crate::api::gram_relay::apply_config(&relay_cfg);
+
+            let orig_occ = OccupantIdentity {
+                terminal_id: "t-orig".into(),
+                agent: Some("claude".into()),
+                session: Some(crate::api::schema::AgentSessionInfo {
+                    source: "herdr".into(),
+                    agent: "claude".into(),
+                    kind: crate::agent_resume::AgentSessionRefKind::Id,
+                    value: "sess-original".into(),
+                }),
+                agent_incarnation: Some("inc-original".into()),
+            };
+            let replacement_occ = OccupantIdentity {
+                terminal_id: "t-orig".into(),
+                agent: Some("claude".into()),
+                session: Some(crate::api::schema::AgentSessionInfo {
+                    source: "herdr".into(),
+                    agent: "claude".into(),
+                    kind: crate::agent_resume::AgentSessionRefKind::Id,
+                    value: "sess-replacement".into(),
+                }),
+                agent_incarnation: Some("inc-replacement".into()),
+            };
+            let agent: crate::api::schema::AgentInfo = serde_json::from_value(serde_json::json!({
+                "terminal_id": format!("{PEER}/t-orig"),
+                "workspace_id": format!("{PEER}/ws1"),
+                "tab_id": format!("{PEER}/ws1:tab1"),
+                "pane_id": format!("{PEER}/ws1:p1"),
+                "name": format!("{PEER}/alpha"),
+                "agent": "claude",
+                "agent_status": "idle",
+                "focused": false,
+                "revision": 1,
+                "machine_id": PEER,
+                "machine_label": "Peer",
+                "reachability": "reachable",
+            }))
+            .unwrap();
+            app.federation.lock().unwrap().set_peer(
+                PEER,
+                crate::api::federation_store::PeerCacheEntry::reachable(
+                    vec![agent],
+                    std::time::Instant::now(),
+                ),
+            );
+
+            // 1. Original conversation sends `delivery-1`: coordinator commits
+            //    with `replayed: false`.
+            let first: serde_json::Value = serde_json::from_str(&app.handle_gram_relay(
+                "delivery-1".into(),
+                GramRelayParams {
+                    peer_alias: PEER.into(),
+                    call: GramRelayCall::Send(GramSendParams {
+                        text: "private unshared note".into(),
+                        from: None,
+                        caller_pane_id: Some("ws1:p1".into()),
+                        file: None,
+                        caller_occupant: Some(orig_occ.clone()),
+                    }),
+                },
+            ))
+            .unwrap();
+            assert_eq!(first["result"]["type"], "gram_sent", "{first}");
+            assert_eq!(first["result"]["replayed"], false, "{first}");
+
+            // 2. Exact same occupant retries `delivery-1`: allowed with `replayed: true`.
+            let same_retry: serde_json::Value = serde_json::from_str(&app.handle_gram_relay(
+                "delivery-1".into(),
+                GramRelayParams {
+                    peer_alias: PEER.into(),
+                    call: GramRelayCall::Send(GramSendParams {
+                        text: "private unshared note".into(),
+                        from: None,
+                        caller_pane_id: Some("ws1:p1".into()),
+                        file: None,
+                        caller_occupant: Some(orig_occ),
+                    }),
+                },
+            ))
+            .unwrap();
+            assert_eq!(same_retry["result"]["type"], "gram_sent", "{same_retry}");
+            assert_eq!(same_retry["result"]["replayed"], true, "{same_retry}");
+
+            // 3. Replacement conversation with the same agent name retries
+            //    `delivery-1`: MUST be rejected with `idempotency_conflict`!
+            let hijacked: serde_json::Value = serde_json::from_str(&app.handle_gram_relay(
+                "delivery-1".into(),
+                GramRelayParams {
+                    peer_alias: PEER.into(),
+                    call: GramRelayCall::Send(GramSendParams {
+                        text: "private unshared note".into(),
+                        from: None,
+                        caller_pane_id: Some("ws1:p1".into()),
+                        file: None,
+                        caller_occupant: Some(replacement_occ),
+                    }),
+                },
+            ))
+            .unwrap();
+            assert_eq!(
+                hijacked["error"]["code"], "idempotency_conflict",
+                "replacement occupant must NOT replay another conversation's delivery: {hijacked}"
+            );
+            crate::api::gram_relay::apply_config(&crate::config::Config::default().gram_relay);
+        });
+    }
+
+    /// [4] P1: Starting a new conversation in the same terminal under the same
+    /// name and harness MUST still read and download existing single-agent
+    /// guest mail, while an in-flight agent-kind swap at commit time is still
+    /// rejected by `target_occupant`.
+    #[cfg(unix)]
+    #[test]
+    fn new_conversation_in_same_terminal_keeps_single_agent_guest_mail_and_attachment() {
+        with_gram_dirs("single-agent-new-conv-mail", |app| {
+            let (pane1, _pane2) = setup_two_named_agent_panes(app, "alpha", "other");
+            let t1 = app.state.workspaces[0]
+                .terminal_id(app.state.workspaces[0].tabs[0].root_pane)
+                .unwrap()
+                .clone();
+            let now = std::time::Instant::now();
+            app.state
+                .terminals
+                .get_mut(&t1)
+                .unwrap()
+                .set_detected_agent_process_at(crate::detect::Agent::Claude, now);
+
+            let conv1_occ = {
+                let term = app.state.terminals.get(&t1).unwrap();
+                OccupantIdentity {
+                    terminal_id: t1.to_string(),
+                    agent: term.effective_agent_label().map(str::to_string),
+                    session: crate::app::creation::terminal_agent_session_info(term),
+                    agent_incarnation: term.agent_incarnation_token(),
+                }
+            };
+
+            let up: serde_json::Value = serde_json::from_str(&app.handle_gram_upload_chunk(
+                "up-single-conv".into(),
+                GramUploadChunkParams {
+                    upload_id: "single-conv-att-1".into(),
+                    offset: 0,
+                    data_base64:
+                        base64::engine::general_purpose::STANDARD.encode(b"guest-attachment-bytes"),
+                },
+            ))
+            .unwrap();
+            assert_eq!(up["result"]["type"], "ok", "{up}");
+
+            // Local single-agent guest post (`bind_recipient_occupant: false`,
+            // `target_occupant: Some(conv1_occ)`).
+            let posted: serde_json::Value = serde_json::from_str(&app.handle_gram_post(
+                "single-post-1".into(),
+                GramPostParams {
+                    text: "for alpha".into(),
+                    to: Some("alpha".into()),
+                    file: Some(crate::api::schema::GramFileUpload {
+                        upload_id: "single-conv-att-1".into(),
+                        name: "note.txt".into(),
+                        mime: "text/plain".into(),
+                        sha256: None,
+                    }),
+                    reply_to: None,
+                    notify: Some(false),
+                    from: Some("Alice (guest)".into()),
+                    posted_by_guest_id: Some("guest-1".into()),
+                    target_terminal_id: Some(t1.to_string()),
+                    target_occupant: Some(conv1_occ.clone()),
+                    bind_recipient_occupant: false,
+                    local_only: false,
+                    caller_fenced: false,
+                },
+            ))
+            .unwrap();
+            assert_eq!(posted["result"]["type"], "gram_sent", "{posted}");
+            let msg_id = posted["result"]["message"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            // Owner starts a NEW conversation (#2) in the SAME terminal under
+            // the same name & harness (new incarnation epoch).
+            app.state
+                .terminals
+                .get_mut(&t1)
+                .unwrap()
+                .set_detected_agent_process_at(
+                    crate::detect::Agent::Claude,
+                    now + std::time::Duration::from_secs(5),
+                );
+            let conv2_occ = {
+                let term = app.state.terminals.get(&t1).unwrap();
+                OccupantIdentity {
+                    terminal_id: t1.to_string(),
+                    agent: term.effective_agent_label().map(str::to_string),
+                    session: crate::app::creation::terminal_agent_session_info(term),
+                    agent_incarnation: term.agent_incarnation_token(),
+                }
+            };
+            assert_ne!(
+                conv1_occ.agent_incarnation, conv2_occ.agent_incarnation,
+                "new conversation should have a fresh incarnation token"
+            );
+
+            // New conversation MUST still see the post in its mailbox and
+            // download its attachment!
+            let listed: serde_json::Value = serde_json::from_str(&app.handle_gram_list(
+                "list-conv2".into(),
+                GramListParams {
+                    caller_pane_id: Some(pane1.clone()),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+            assert!(
+                listed["result"]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["id"] == msg_id),
+                "new conversation in same terminal must still see single-agent guest mail: {listed}"
+            );
+            let chunk: serde_json::Value = serde_json::from_str(&app.handle_gram_get_file_chunk(
+                "chunk-conv2".into(),
+                GramGetFileChunkParams {
+                    id: msg_id,
+                    offset: 0,
+                    caller_pane_id: Some(pane1),
+                    caller_occupant: None,
+                },
+            ))
+            .unwrap();
+            assert_eq!(
+                chunk["result"]["type"], "gram_file_chunk",
+                "new conversation in same terminal must still download single-agent guest attachment: {chunk}"
+            );
+
+            // Meanwhile, an in-flight post whose commit guard pins `conv1_occ`
+            // MUST still be rejected when the terminal now hosts `conv2_occ`!
+            let rejected: serde_json::Value = serde_json::from_str(&app.handle_gram_post(
+                "single-post-stale".into(),
+                GramPostParams {
+                    text: "stale".into(),
+                    to: Some("alpha".into()),
+                    file: None,
+                    reply_to: None,
+                    notify: Some(false),
+                    from: Some("Alice (guest)".into()),
+                    posted_by_guest_id: Some("guest-1".into()),
+                    target_terminal_id: Some(t1.to_string()),
+                    target_occupant: Some(conv1_occ),
+                    bind_recipient_occupant: false,
+                    local_only: false,
+                    caller_fenced: false,
+                },
+            ))
+            .unwrap();
+            assert_eq!(
+                rejected["error"]["code"], "guest_paused",
+                "commit-time occupant guard must still reject mismatched occupant: {rejected}"
+            );
+        });
+    }
+
+    /// [5] P1 (Round 6): Local single-agent guest posts (`bind_recipient_occupant: false`)
+    /// must NOT persist `recipient_terminal_id` or mask `to` on disk, so when
+    /// the original terminal disappears and the owner resumes the same harness
+    /// session & agent name in a new terminal (or rolls back the daemon), the
+    /// agent keeps full mailbox and attachment visibility.
+    #[cfg(unix)]
+    #[test]
+    fn local_single_agent_guest_post_survives_terminal_replacement_and_stores_unmasked_to() {
+        with_gram_dirs("single-agent-post-terminal-replace", |app| {
+            let (_pane1, pane2) = setup_two_named_agent_panes(app, "alpha", "other");
+            let t1 = app.state.workspaces[0]
+                .terminal_id(app.state.workspaces[0].tabs[0].root_pane)
+                .unwrap()
+                .clone();
+            let t2 = app
+                .state
+                .terminals
+                .keys()
+                .find(|id| *id != &t1)
+                .cloned()
+                .unwrap();
+            let now = std::time::Instant::now();
+            {
+                let term1 = app.state.terminals.get_mut(&t1).unwrap();
+                term1.set_detected_agent_process_at(crate::detect::Agent::Claude, now);
+                term1.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                    source: "herdr".into(),
+                    agent: "claude".into(),
+                    session_ref: crate::agent_resume::AgentSessionRef::id("sess-shared-1").unwrap(),
+                });
+            }
+            let occ1 = {
+                let term = app.state.terminals.get(&t1).unwrap();
+                OccupantIdentity {
+                    terminal_id: t1.to_string(),
+                    agent: term.effective_agent_label().map(str::to_string),
+                    session: crate::app::creation::terminal_agent_session_info(term),
+                    agent_incarnation: term.agent_incarnation_token(),
+                }
+            };
+
+            let up: serde_json::Value = serde_json::from_str(
+                &app.handle_gram_upload_chunk(
+                    "up-single-replace".into(),
+                    GramUploadChunkParams {
+                        upload_id: "single-replace-att".into(),
+                        offset: 0,
+                        data_base64: base64::engine::general_purpose::STANDARD
+                            .encode(b"resumed-terminal-attachment"),
+                    },
+                ),
+            )
+            .unwrap();
+            assert_eq!(up["result"]["type"], "ok", "{up}");
+
+            let posted: serde_json::Value = serde_json::from_str(&app.handle_gram_post(
+                "post-single-replace".into(),
+                GramPostParams {
+                    text: "single-agent hello".into(),
+                    to: Some("alpha".into()),
+                    file: Some(crate::api::schema::GramFileUpload {
+                        upload_id: "single-replace-att".into(),
+                        name: "doc.txt".into(),
+                        mime: "text/plain".into(),
+                        sha256: None,
+                    }),
+                    reply_to: None,
+                    notify: Some(false),
+                    from: Some("Alice (guest)".into()),
+                    posted_by_guest_id: Some("guest-1".into()),
+                    target_terminal_id: Some(t1.to_string()),
+                    target_occupant: Some(occ1),
+                    bind_recipient_occupant: false,
+                    local_only: false,
+                    caller_fenced: false,
+                },
+            ))
+            .unwrap();
+            assert_eq!(posted["result"]["type"], "gram_sent", "{posted}");
+            let msg_id = posted["result"]["message"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            // On disk in `gram.json`, `to` MUST remain unmasked ("alpha") with
+            // no durable `recipient_terminal_id` or `bound_to` so rolled-back
+            // daemons and resumed terminals both see it normally.
+            let raw_disk: Vec<serde_json::Value> = serde_json::from_slice(
+                &std::fs::read(crate::persist::gram::store_dir().join("gram.json")).unwrap(),
+            )
+            .unwrap();
+            let raw_item = raw_disk.iter().find(|v| v["id"] == msg_id).unwrap();
+            assert_eq!(
+                raw_item["to"], "alpha",
+                "raw disk item must not mask to: {raw_item}"
+            );
+            assert!(
+                raw_item.get("recipient_terminal_id").is_none(),
+                "single-agent post must not persist recipient_terminal_id: {raw_item}"
+            );
+            assert!(
+                raw_item.get("bound_to").is_none(),
+                "single-agent post must not persist bound_to: {raw_item}"
+            );
+
+            // Original terminal `t1` disappears; owner resumes the same harness
+            // session and agent name "alpha" in a brand-new terminal `t2` (`pane2`).
+            app.state.terminals.get_mut(&t1).unwrap().clear_agent_name();
+            {
+                let term2 = app.state.terminals.get_mut(&t2).unwrap();
+                term2.set_agent_name("alpha".into());
+                term2.set_detected_agent_process_at(crate::detect::Agent::Claude, now);
+                term2.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                    source: "herdr".into(),
+                    agent: "claude".into(),
+                    session_ref: crate::agent_resume::AgentSessionRef::id("sess-shared-1").unwrap(),
+                });
+            }
+
+            // Resumed session in the new terminal `pane2` MUST see the Gram and
+            // download its attachment!
+            let listed: serde_json::Value = serde_json::from_str(&app.handle_gram_list(
+                "list-resumed".into(),
+                GramListParams {
+                    caller_pane_id: Some(pane2.clone()),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+            assert!(
+                listed["result"]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["id"] == msg_id),
+                "resumed session in new terminal must see single-agent guest post: {listed}"
+            );
+            let chunk: serde_json::Value = serde_json::from_str(&app.handle_gram_get_file_chunk(
+                "chunk-resumed".into(),
+                GramGetFileChunkParams {
+                    id: msg_id,
+                    offset: 0,
+                    caller_pane_id: Some(pane2),
+                    caller_occupant: None,
+                },
+            ))
+            .unwrap();
+            assert_eq!(
+                chunk["result"]["type"], "gram_file_chunk",
+                "resumed session in new terminal must download single-agent guest attachment: {chunk}"
+            );
         });
     }
 }

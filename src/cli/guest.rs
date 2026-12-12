@@ -5,6 +5,7 @@ use crate::api::schema::{
 
 const HELP: &str = "Usage:
   herdr guest invite <agent> --name <name> [--owner-name NAME] [--machine-label LABEL] [--ttl SECS] [--share-gram] [--machine ALIAS]
+  herdr guest invite --folder <id-or-name> --name <name> [--owner-name NAME] [--machine-label LABEL] [--ttl SECS] [--share-gram] [--machine ALIAS]
   herdr guest list [--machine ALIAS]
   herdr guest share-gram <guest-id> on|off [--machine ALIAS]
   herdr guest relabel <label> [--guest ID | --invite ID] [--machine ALIAS]
@@ -13,19 +14,22 @@ const HELP: &str = "Usage:
   herdr guest remove-device <guest-id> <fingerprint> [--machine ALIAS]
   herdr guest log [<guest-id>] [--limit N] [--machine ALIAS]
 
-Share one named, running agent with one outside person through the HerdrUp
-guest relay. The guest can prompt it (labeled \"<name> (via HerdrUp): \") and
-watch its terminal, but cannot type into the terminal or reach any other pane.
-With --share-gram (or share-gram on later) the guest also sees every Gram the
-agent sends from the moment the guest accepted, with its files. Invites work
-once and expire after 24 hours by default. A guest may bind the share to their
-HerdrUp account to use it from each of their devices ([guest] accounts):
-revoke --person (the person from guest list) revokes all of a person's shares
-at once, and remove-device drops one of their devices. relabel renames this
-machine for every existing guest and pending invite (or the one given); guests
-see the new label when they next connect, and a pending invite keeps showing
-the old name until it is accepted. --machine runs the
-command on that saved SSH machine.";
+Share one named, running agent — or dynamically share an owner folder
+(--folder) — with one outside person through the HerdrUp guest relay. For a
+folder share, live folder membership decides which agents the guest may use:
+adding an agent grants access automatically and removing one or deleting the
+folder revokes it immediately. The guest can prompt shared agents (labeled
+\"<name> (via HerdrUp): \") and watch their terminals, but cannot type into a
+terminal or reach any unshared pane. With --share-gram (or share-gram on later)
+the guest also sees every Gram shared agents send from the moment the guest
+accepted, with their files. Invites work once and expire after 24 hours by
+default. A guest may bind the share to their HerdrUp account to use it from
+each of their devices ([guest] accounts): revoke --person (the person from
+guest list) revokes all of a person's shares at once, and remove-device drops
+one of their devices. relabel renames this machine for every existing guest and
+pending invite (or the one given); guests see the new label when they next
+connect, and a pending invite keeps showing the old name until it is accepted.
+--machine runs the command on that saved SSH machine.";
 
 /// Options that take no value.
 const FLAGS: &[&str] = &["share-gram"];
@@ -111,9 +115,15 @@ pub(super) fn send(id: &str, method: Method) -> std::io::Result<i32> {
 }
 
 fn invite(args: &[String]) -> Result<i32, String> {
+    let params = invite_params(args)?;
+    send("cli:guest:invite", Method::GuestInviteCreate(params)).map_err(|err| err.to_string())
+}
+
+fn invite_params(args: &[String]) -> Result<GuestInviteCreateParams, String> {
     let parsed = parse(
         args,
         &[
+            "folder",
             "name",
             "owner-name",
             "machine-label",
@@ -122,8 +132,14 @@ fn invite(args: &[String]) -> Result<i32, String> {
             "machine",
         ],
     )?;
-    let [target] = parsed.positional.as_slice() else {
-        return Err("invite takes exactly one agent".into());
+    let folder = parsed.option("folder");
+    let machine = parsed.option("machine");
+    let (target, folder_id, resolve_folder_name) = match (parsed.positional.as_slice(), folder) {
+        ([target], None) => (Some(target.clone()), None, false),
+        ([], Some(folder_ref)) => (None, Some(folder_ref), true),
+        ([_, ..], Some(_)) => return Err("invite takes an agent or --folder, not both".into()),
+        ([], None) => return Err("invite takes an agent or --folder".into()),
+        ([_, _, ..], None) => return Err("invite takes exactly one agent".into()),
     };
     let name = parsed.option("name").ok_or("--name is required")?;
     let ttl_secs = parsed
@@ -137,20 +153,18 @@ fn invite(args: &[String]) -> Result<i32, String> {
     let machine_label = parsed
         .option("machine-label")
         .unwrap_or_else(default_machine_label);
-    send(
-        "cli:guest:invite",
-        Method::GuestInviteCreate(GuestInviteCreateParams {
-            target: target.clone(),
-            name,
-            owner_name,
-            machine_label,
-            machine_label_rev: None,
-            ttl_secs,
-            share_gram: parsed.flag("share-gram"),
-            machine: parsed.option("machine"),
-        }),
-    )
-    .map_err(|err| err.to_string())
+    Ok(GuestInviteCreateParams {
+        target,
+        folder_id,
+        resolve_folder_name,
+        name,
+        owner_name,
+        machine_label,
+        machine_label_rev: None,
+        ttl_secs,
+        share_gram: parsed.flag("share-gram"),
+        machine,
+    })
 }
 
 /// Turn Gram sharing on or off for an accepted guest.
@@ -208,6 +222,7 @@ fn relabel_params(args: &[String]) -> Result<GuestUpdateParams, String> {
                 .unwrap_or_default(),
         ),
         machine: parsed.option("machine"),
+        include_folders: true,
         ..Default::default()
     })
 }
@@ -221,6 +236,7 @@ fn list(args: &[String]) -> Result<i32, String> {
         "cli:guest:list",
         Method::GuestList(GuestListParams {
             machine: parsed.option("machine"),
+            include_folders: true,
         }),
     )
     .map_err(|err| err.to_string())
@@ -357,5 +373,107 @@ mod tests {
         assert!(relabel_params(&args(&["Mac", "--guest", "g", "--invite", "i"])).is_err());
         assert!(relabel_params(&args(&[])).is_err());
         assert!(relabel_params(&args(&["a", "b"])).is_err());
+    }
+
+    #[test]
+    fn invite_supports_single_agent_or_folder_and_defers_atomic_resolution_to_destination() {
+        // Single-agent invite remains unchanged (never sets resolve_folder_name).
+        let single = invite_params(&args(&["llm-opt", "--name", "alice"])).unwrap();
+        assert_eq!(single.target.as_deref(), Some("llm-opt"));
+        assert_eq!(single.folder_id, None);
+        assert!(!single.resolve_folder_name);
+        assert_eq!(single.name, "alice");
+
+        // Folder invite passes the selector verbatim with `resolve_folder_name: true`
+        // so the destination host resolves id-or-name and binds its incarnation
+        // atomically in one RPC (eliminating two-RPC lookup->create races).
+        let by_name = invite_params(&args(&[
+            "--folder",
+            "Reviews",
+            "--name",
+            "bob",
+            "--share-gram",
+        ]))
+        .unwrap();
+        assert_eq!(by_name.target, None);
+        assert_eq!(by_name.folder_id.as_deref(), Some("Reviews"));
+        assert!(by_name.resolve_folder_name);
+        assert!(by_name.share_gram);
+
+        // Remote --machine routes the atomic invite creation directly to that machine.
+        let remote = invite_params(&args(&[
+            "--folder",
+            "Remote Reviews",
+            "--name",
+            "bob",
+            "--machine",
+            "studio",
+        ]))
+        .unwrap();
+        assert_eq!(remote.folder_id.as_deref(), Some("Remote Reviews"));
+        assert!(remote.resolve_folder_name);
+        assert_eq!(remote.machine.as_deref(), Some("studio"));
+
+        // Both positional agent and --folder, or neither, are rejected.
+        assert!(invite_params(&args(&["llm-opt", "--folder", "f-rev", "--name", "bob"])).is_err());
+        assert!(invite_params(&args(&["--name", "bob"])).is_err());
+    }
+
+    /// [14] P3: `cli::spec` help/completions align with the parser (`--folder`
+    /// optional without positional `<AGENT>`).
+    #[test]
+    fn cli_spec_guest_invite_accepts_folder_without_positional_agent() {
+        let cmd = crate::cli::spec::command();
+        let matches = cmd
+            .try_get_matches_from([
+                "herdr",
+                "guest",
+                "invite",
+                "--folder",
+                "Reviews",
+                "--name",
+                "alice",
+                "--share-gram",
+                "--machine",
+                "studio",
+            ])
+            .expect("spec must accept --folder without positional agent");
+        let ("guest", guest_matches) = matches.subcommand().unwrap() else {
+            panic!("expected guest subcommand");
+        };
+        let ("invite", invite_matches) = guest_matches.subcommand().unwrap() else {
+            panic!("expected invite subcommand");
+        };
+        assert_eq!(
+            invite_matches
+                .get_one::<String>("folder")
+                .map(String::as_str),
+            Some("Reviews")
+        );
+        assert!(invite_matches.get_one::<String>("agent").is_none());
+        assert!(invite_matches.get_flag("share-gram"));
+
+        // [14] P3: Spec rejects dual selector, neither selector, and missing --name.
+        for invalid in [
+            &[
+                "herdr", "guest", "invite", "llm-opt", "--folder", "Reviews", "--name", "alice",
+            ][..],
+            &["herdr", "guest", "invite", "--name", "alice"][..],
+            &["herdr", "guest", "invite", "llm-opt"][..],
+            &["herdr", "guest", "invite", "--folder", "Reviews"][..],
+        ] {
+            assert!(
+                crate::cli::spec::command()
+                    .try_get_matches_from(invalid)
+                    .is_err(),
+                "spec must reject invalid args: {invalid:?}"
+            );
+        }
+        assert!(
+            crate::cli::spec::command()
+                .try_get_matches_from(["herdr", "guest", "invite", "llm-opt", "--name", "alice"])
+                .is_ok(),
+            "spec must accept positional AGENT with --name"
+        );
     }
 }

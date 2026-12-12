@@ -207,15 +207,66 @@ impl App {
         )
     }
 
+    /// Whether `agent` is an eligible live local member of `folder`: local
+    /// (never federated), non-archived, not mid-transfer, named, and its
+    /// current live name is listed in `folder.members`.
+    #[cfg(unix)]
+    fn is_folder_agent_eligible(
+        folder: &crate::api::schema::AgentGroupFolder,
+        agent: &crate::api::schema::AgentInfo,
+    ) -> bool {
+        agent.machine_id.is_none()
+            && agent.archived.is_none()
+            && agent.session_transfer.is_none()
+            && agent
+                .name
+                .as_deref()
+                .is_some_and(|name| folder.members.iter().any(|member| member == name))
+    }
+
     /// Internal guest-gate lookup. `running` is the same live-agent check
     /// `agent.prompt` applies: a known agent, no launch pending, and the agent
-    /// still the pane's foreground process.
+    /// still the pane's foreground process. When `folder_id` is set, checks
+    /// folder membership and `folder_incarnation` atomically in the same app
+    /// turn so target resolution cannot race with `agent.groups.set`.
     #[cfg(unix)]
     pub(super) fn handle_guest_agent_probe(
         &mut self,
         id: String,
         params: crate::api::schema::GuestAgentProbeParams,
     ) -> String {
+        let folder = if let Some(folder_id) = params.folder_id.as_deref() {
+            let Ok(snapshot) = self.agent_groups.try_get_snapshot() else {
+                return encode_success(
+                    id,
+                    ResponseResult::GuestAgentProbed {
+                        pane_id: String::new(),
+                        agent: None,
+                        running: false,
+                        avatar: None,
+                        folder_denied: true,
+                    },
+                );
+            };
+            let Some(folder) = snapshot
+                .folder_matching(folder_id, params.folder_incarnation.as_deref())
+                .cloned()
+            else {
+                return encode_success(
+                    id,
+                    ResponseResult::GuestAgentProbed {
+                        pane_id: String::new(),
+                        agent: None,
+                        running: false,
+                        avatar: None,
+                        folder_denied: true,
+                    },
+                );
+            };
+            Some(folder)
+        } else {
+            None
+        };
         let label = params
             .terminal_id
             .as_deref()
@@ -224,10 +275,25 @@ impl App {
             .to_string();
         let resolved = match (&params.terminal_id, &params.target) {
             (Some(terminal_id), _) => self.terminal_target_for_terminal_id(terminal_id),
-            (None, Some(target)) => self.resolve_agent_target(target).ok(),
+            (None, Some(target)) => self
+                .resolve_agent_target(target)
+                .ok()
+                .or_else(|| self.terminal_target_for_terminal_id(target)),
             (None, None) => None,
         };
         let Some(resolved) = resolved else {
+            if folder.is_some() && params.terminal_id.is_none() {
+                return encode_success(
+                    id,
+                    ResponseResult::GuestAgentProbed {
+                        pane_id: String::new(),
+                        agent: None,
+                        running: false,
+                        avatar: None,
+                        folder_denied: true,
+                    },
+                );
+            }
             return agent_not_found(id, &label);
         };
         let Some(pane_id) = self.public_pane_id(resolved.ws_idx, resolved.pane_id) else {
@@ -235,6 +301,48 @@ impl App {
         };
         self.refresh_agy_agent_session(resolved.ws_idx, resolved.pane_id, true);
         let agent = self.agent_info(resolved.ws_idx, resolved.pane_id);
+        if let Some(folder) = &folder {
+            match &agent {
+                Some(agent) if Self::is_folder_agent_eligible(folder, agent) => {}
+                Some(_) => {
+                    return encode_success(
+                        id,
+                        ResponseResult::GuestAgentProbed {
+                            pane_id,
+                            agent: None,
+                            running: false,
+                            avatar: None,
+                            folder_denied: true,
+                        },
+                    );
+                }
+                None => {
+                    // For stream watching (terminal_id lookup), an agent that
+                    // exited to shell while its terminal's agent_name is still
+                    // in the folder pauses; otherwise (or for target lookups)
+                    // fail closed as `folder_denied`.
+                    let still_named_in_folder = params.terminal_id.is_some()
+                        && self
+                            .state
+                            .terminals
+                            .get(resolved.terminal_id.as_str())
+                            .and_then(|terminal| terminal.agent_name.as_deref())
+                            .is_some_and(|name| folder.members.iter().any(|member| member == name));
+                    if !still_named_in_folder {
+                        return encode_success(
+                            id,
+                            ResponseResult::GuestAgentProbed {
+                                pane_id,
+                                agent: None,
+                                running: false,
+                                avatar: None,
+                                folder_denied: true,
+                            },
+                        );
+                    }
+                }
+            }
+        }
         let running =
             agent.is_some() && self.agent_pane_runs_agent(resolved.ws_idx, resolved.pane_id);
         let avatar = self.agent_avatars.get(&resolved.terminal_id).cloned();
@@ -245,8 +353,375 @@ impl App {
                 agent,
                 running,
                 avatar,
+                folder_denied: false,
             },
         )
+    }
+
+    /// Internal: fetch `agent_groups` with server-maintained folder
+    /// incarnations (and optionally resolve + ensure a folder's incarnation is
+    /// persisted).
+    #[cfg(unix)]
+    pub(super) fn handle_guest_agent_groups_get(
+        &mut self,
+        id: String,
+        params: crate::api::schema::GuestAgentGroupsGetParams,
+    ) -> String {
+        if let Some(folder_query) = params.ensure_folder_id {
+            match self
+                .agent_groups
+                .ensure_folder_incarnation_matching(&folder_query, params.resolve_folder_name)
+            {
+                Ok(crate::persist::agent_groups::FolderEnsureOutcome::Found {
+                    folder_id,
+                    mut snapshot,
+                }) => {
+                    snapshot.folder_member_occupants =
+                        Some(self.folder_member_occupants_map(&snapshot.groups.folders));
+                    encode_success(
+                        id,
+                        ResponseResult::GuestAgentGroups {
+                            snapshot,
+                            resolved_folder_id: Some(folder_id),
+                        },
+                    )
+                }
+                Ok(crate::persist::agent_groups::FolderEnsureOutcome::Ambiguous) => encode_error(
+                    id,
+                    "folder_ambiguous",
+                    format!("multiple folders named {folder_query:?}; pass the folder id instead"),
+                ),
+                Ok(crate::persist::agent_groups::FolderEnsureOutcome::NotFound) => encode_error(
+                    id,
+                    "folder_not_found",
+                    format!("no folder with id {folder_query:?}"),
+                ),
+                Err(err) => encode_error(id, "guest_store_failed", err.to_string()),
+            }
+        } else {
+            match self.agent_groups.try_get_snapshot() {
+                Ok(mut snapshot) => {
+                    snapshot.folder_member_occupants =
+                        Some(self.folder_member_occupants_map(&snapshot.groups.folders));
+                    encode_success(
+                        id,
+                        ResponseResult::GuestAgentGroups {
+                            snapshot,
+                            resolved_folder_id: None,
+                        },
+                    )
+                }
+                Err(err) => encode_error(id, "guest_store_failed", err.to_string()),
+            }
+        }
+    }
+
+    /// Snapshot live non-archived local agent occupants belonging to each
+    /// folder (`folder_id -> Vec<FolderMemberOccupant>`), used by folder Gram
+    /// history and push authorization so reusing an agent name on another
+    /// terminal never leaks another terminal's Gram history and renaming a live
+    /// folder member preserves its earlier history.
+    #[cfg(unix)]
+    pub(super) fn folder_member_occupants_map(
+        &self,
+        folders: &[crate::api::schema::AgentGroupFolder],
+    ) -> std::collections::BTreeMap<String, Vec<crate::persist::agent_groups::FolderMemberOccupant>>
+    {
+        use crate::api::schema::OccupantIdentity;
+        use crate::persist::agent_groups::FolderMemberOccupant;
+        let mut map: std::collections::BTreeMap<String, Vec<FolderMemberOccupant>> = folders
+            .iter()
+            .map(|folder| (folder.id.clone(), Vec::new()))
+            .collect();
+        if folders.is_empty() {
+            return map;
+        }
+        for workspace in &self.state.workspaces {
+            for tab in &workspace.tabs {
+                for pane_id in tab.layout.pane_ids() {
+                    let Some(terminal_id) = workspace.terminal_id(pane_id) else {
+                        continue;
+                    };
+                    let Some(terminal) = self.state.terminals.get(terminal_id) else {
+                        continue;
+                    };
+                    if terminal.session_transfer.is_some() || !terminal.is_agent_terminal() {
+                        continue;
+                    }
+                    let Some(agent_name) = terminal
+                        .agent_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                    else {
+                        continue;
+                    };
+                    for folder in folders {
+                        if folder.members.iter().any(|member| member == agent_name) {
+                            let occupant = OccupantIdentity {
+                                terminal_id: terminal_id.to_string(),
+                                agent: terminal
+                                    .effective_agent_label()
+                                    .or_else(|| terminal.inactive_agent_kind())
+                                    .map(str::to_string),
+                                session: crate::app::creation::terminal_agent_session_info(
+                                    terminal,
+                                ),
+                                agent_incarnation: terminal.agent_incarnation_token(),
+                            };
+                            if let Some(entries) = map.get_mut(&folder.id) {
+                                entries.push(FolderMemberOccupant {
+                                    agent_name: agent_name.to_string(),
+                                    occupant,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        map
+    }
+
+    #[cfg(unix)]
+    pub(super) fn live_folder_member_occupants(
+        &self,
+    ) -> Option<
+        std::collections::BTreeMap<String, Vec<crate::persist::agent_groups::FolderMemberOccupant>>,
+    > {
+        let snapshot = self.agent_groups.try_get_snapshot().ok()?;
+        Some(self.folder_member_occupants_map(&snapshot.groups.folders))
+    }
+
+    /// Internal: atomically check `(folder_id, folder_incarnation)` and return
+    /// every eligible live local agent in the folder paired with its live
+    /// foreground `running` status.
+    #[cfg(unix)]
+    pub(super) fn handle_guest_folder_agents(
+        &mut self,
+        id: String,
+        params: crate::api::schema::GuestFolderAgentsParams,
+    ) -> String {
+        let Ok(snapshot) = self.agent_groups.try_get_snapshot() else {
+            return encode_success(
+                id,
+                ResponseResult::GuestFolderAgents {
+                    folder: None,
+                    agents: Vec::new(),
+                },
+            );
+        };
+        let Some(folder) = snapshot
+            .folder_matching(&params.folder_id, Some(&params.folder_incarnation))
+            .cloned()
+        else {
+            return encode_success(
+                id,
+                ResponseResult::GuestFolderAgents {
+                    folder: None,
+                    agents: Vec::new(),
+                },
+            );
+        };
+        let pane_coords: Vec<(usize, crate::layout::PaneId)> = self
+            .state
+            .workspaces
+            .iter()
+            .enumerate()
+            .flat_map(|(ws_idx, ws)| {
+                ws.tabs.iter().flat_map(move |tab| {
+                    tab.layout
+                        .pane_ids()
+                        .into_iter()
+                        .map(move |pane_id| (ws_idx, pane_id))
+                })
+            })
+            .collect();
+        let mut visible = Vec::new();
+        for (ws_idx, pane_id) in pane_coords {
+            if !self.terminal_matches_folder(ws_idx, pane_id, &folder) {
+                continue;
+            }
+            self.refresh_agy_agent_session(ws_idx, pane_id, true);
+            let Some(agent) = self.agent_info(ws_idx, pane_id) else {
+                continue;
+            };
+            if !Self::is_folder_agent_eligible(&folder, &agent) {
+                continue;
+            }
+            let running = self.agent_pane_runs_agent(ws_idx, pane_id);
+            visible.push((agent, running));
+        }
+        encode_success(
+            id,
+            ResponseResult::GuestFolderAgents {
+                folder: Some(folder),
+                agents: visible,
+            },
+        )
+    }
+
+    /// Internal: atomically verify folder membership and `folder_incarnation`
+    /// right before executing a folder guest's protected operation in the app
+    /// loop. Fails closed on missing/deleted folder, incarnation mismatch, or
+    /// removed/ineligible target.
+    #[cfg(unix)]
+    pub(crate) fn check_guest_folder_scope(
+        &mut self,
+        id: &str,
+        scoped: &crate::api::schema::GuestFolderScopedParams,
+    ) -> Result<(), String> {
+        use crate::api::schema::GuestFolderTarget;
+        let forbidden = || {
+            encode_error(
+                id.to_string(),
+                "guest_forbidden",
+                "guests may not call this method",
+            )
+        };
+        let paused = || {
+            encode_error(
+                id.to_string(),
+                "guest_paused",
+                "the shared agent is not running",
+            )
+        };
+        let Ok(snapshot) = self.agent_groups.try_get_snapshot() else {
+            return Err(forbidden());
+        };
+        let Some(folder) = snapshot
+            .folder_matching(&scoped.folder_id, Some(&scoped.folder_incarnation))
+            .cloned()
+        else {
+            return Err(forbidden());
+        };
+        match &scoped.target {
+            GuestFolderTarget::Terminal {
+                terminal_id,
+                require_running,
+            } => {
+                let Some(resolved) = self.terminal_target_for_terminal_id(terminal_id) else {
+                    return Err(forbidden());
+                };
+                self.refresh_agy_agent_session(resolved.ws_idx, resolved.pane_id, true);
+                let Some(agent) = self.agent_info(resolved.ws_idx, resolved.pane_id) else {
+                    return Err(forbidden());
+                };
+                if !Self::is_folder_agent_eligible(&folder, &agent) {
+                    return Err(forbidden());
+                }
+                if *require_running
+                    && !self.agent_pane_runs_agent(resolved.ws_idx, resolved.pane_id)
+                {
+                    return Err(paused());
+                }
+                Ok(())
+            }
+            GuestFolderTarget::AnyRunningMember => {
+                let pane_coords: Vec<(usize, crate::layout::PaneId)> = self
+                    .state
+                    .workspaces
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(ws_idx, ws)| {
+                        ws.tabs.iter().flat_map(move |tab| {
+                            tab.layout
+                                .pane_ids()
+                                .into_iter()
+                                .map(move |pane_id| (ws_idx, pane_id))
+                        })
+                    })
+                    .collect();
+                for (ws_idx, pane_id) in pane_coords {
+                    if !self.terminal_matches_folder(ws_idx, pane_id, &folder) {
+                        continue;
+                    }
+                    if self.agent_pane_runs_agent(ws_idx, pane_id) {
+                        return Ok(());
+                    }
+                }
+                Err(paused())
+            }
+            GuestFolderTarget::MemberOccupant { occupant } => {
+                let members = self.folder_member_occupants_map(&[folder]);
+                let matched = members.values().any(|entries| {
+                    entries.iter().any(|entry| {
+                        crate::guest::gram::folder_member_matches_sender(&entry.occupant, occupant)
+                    })
+                });
+                if matched {
+                    Ok(())
+                } else {
+                    Err(forbidden())
+                }
+            }
+            GuestFolderTarget::PostRecipient {
+                terminal_id,
+                agent_name,
+            } => {
+                let members = self.folder_member_occupants_map(std::slice::from_ref(&folder));
+                let live_entries = members.get(&folder.id).map(Vec::as_slice).unwrap_or(&[]);
+                if let Some(tid) = terminal_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|tid| !tid.is_empty())
+                {
+                    if live_entries
+                        .iter()
+                        .any(|entry| entry.occupant.terminal_id == tid)
+                    {
+                        return Ok(());
+                    }
+                    // If the original terminal is still alive somewhere outside
+                    // the folder, deny; if it exited, allow only while the name
+                    // stays in the folder and no different live terminal holds it.
+                    if self.state.terminals.contains_key(tid) {
+                        return Err(forbidden());
+                    }
+                    let taken_by_other = live_entries.iter().any(|entry| {
+                        entry.agent_name == *agent_name && entry.occupant.terminal_id != tid
+                    });
+                    if !taken_by_other && folder.members.iter().any(|m| m == agent_name) {
+                        Ok(())
+                    } else {
+                        Err(forbidden())
+                    }
+                } else if folder.members.iter().any(|m| m == agent_name) {
+                    Ok(())
+                } else {
+                    Err(forbidden())
+                }
+            }
+        }
+    }
+
+    /// Cheap terminal-state pre-filter for folder queries: skips non-member,
+    /// shell, and transferring panes before running `refresh_agy_agent_session`
+    /// or building full `AgentInfo` payloads.
+    #[cfg(unix)]
+    fn terminal_matches_folder(
+        &self,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+        folder: &crate::api::schema::AgentGroupFolder,
+    ) -> bool {
+        let Some(terminal_id) = self
+            .state
+            .workspaces
+            .get(ws_idx)
+            .and_then(|workspace| workspace.terminal_id(pane_id))
+        else {
+            return false;
+        };
+        let Some(terminal) = self.state.terminals.get(terminal_id) else {
+            return false;
+        };
+        terminal.session_transfer.is_none()
+            && terminal.is_agent_terminal()
+            && terminal
+                .agent_name
+                .as_deref()
+                .is_some_and(|name| folder.members.iter().any(|member| member == name))
     }
 
     #[cfg(unix)]
@@ -536,10 +1011,38 @@ impl App {
         encode_success(id, ResponseResult::AgentStarted { agent, argv })
     }
 
+    #[cfg(any(test, not(unix)))]
     pub(crate) fn handle_deferred_agent_api_request(
         &mut self,
         request: crate::api::schema::Request,
         respond_to: std::sync::mpsc::Sender<String>,
+    ) -> bool {
+        #[cfg(unix)]
+        {
+            self.handle_deferred_agent_api_request_with_folder_scope(request, respond_to, None)
+        }
+        #[cfg(not(unix))]
+        {
+            self.handle_deferred_agent_api_request_inner(request, respond_to, None)
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn handle_deferred_agent_api_request_with_folder_scope(
+        &mut self,
+        request: crate::api::schema::Request,
+        respond_to: std::sync::mpsc::Sender<String>,
+        folder_scope: Option<ActiveGuestFolderScope>,
+    ) -> bool {
+        self.handle_deferred_agent_api_request_inner(request, respond_to, folder_scope)
+    }
+
+    fn handle_deferred_agent_api_request_inner(
+        &mut self,
+        request: crate::api::schema::Request,
+        respond_to: std::sync::mpsc::Sender<String>,
+        #[cfg(unix)] folder_scope: Option<ActiveGuestFolderScope>,
+        #[cfg(not(unix))] _folder_scope: Option<()>,
     ) -> bool {
         let params = match request.method {
             crate::api::schema::Method::AgentPrompt(params) => params,
@@ -554,6 +1057,60 @@ impl App {
                 return true;
             }
         };
+        #[cfg(unix)]
+        let folder_scope_check: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>> =
+            folder_scope.map(|scope| {
+                let groups_root = self.agent_groups.root().to_path_buf();
+                let folder_id = scope.folder_id;
+                let folder_incarnation = scope.folder_incarnation;
+                let live_state = self
+                    .state
+                    .terminals
+                    .get(validated.agent.terminal_id.as_str())
+                    .map(|terminal| {
+                        terminal.sync_live_folder_state();
+                        terminal.live_folder_state()
+                    });
+                std::sync::Arc::new(move || -> bool {
+                    let Some(live_state) = live_state.as_ref() else {
+                        return false;
+                    };
+                    let (current_name, renaming_from) = {
+                        let guard = live_state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if guard.removed || guard.transfer_active {
+                            return false;
+                        }
+                        match guard
+                            .agent_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                        {
+                            Some(name) => (name.to_string(), guard.renaming_from.clone()),
+                            None => return false,
+                        }
+                    };
+                    let store =
+                        crate::persist::agent_groups::AgentGroupsStore::open(groups_root.clone());
+                    let Ok(snapshot) = store.try_get_snapshot() else {
+                        return false;
+                    };
+                    let Some(folder) =
+                        snapshot.folder_matching(&folder_id, Some(&folder_incarnation))
+                    else {
+                        return false;
+                    };
+                    folder.members.iter().any(|member| {
+                        member == &current_name
+                            || renaming_from.as_deref().is_some_and(|prev| member == prev)
+                    })
+                }) as std::sync::Arc<dyn Fn() -> bool + Send + Sync>
+            });
+        #[cfg(not(unix))]
+        let folder_scope_check: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>> = None;
+        let waiter_scope_check = folder_scope_check.clone();
         // Start the completion waiter before submitting, so a refused thread
         // fails the request while nothing has been sent yet.
         let (handoff_tx, handoff_rx) = std::sync::mpsc::channel::<PromptSubmission>();
@@ -623,6 +1180,16 @@ impl App {
                 }
             }
             let response = match wait_result {
+                PromptWaitResult::Completion {
+                    result: Ok(ack), ..
+                } if !ack.text_written
+                    && ack.result.as_ref().is_err_and(|err| {
+                        err.kind() == crate::pty::actor::SUBMISSION_TEXT_UNWRITTEN
+                    })
+                    && waiter_scope_check.as_ref().is_some_and(|check| !check()) =>
+                {
+                    encode_error(id, "guest_forbidden", "guests may not call this method")
+                }
                 PromptWaitResult::Completion { result, .. } => {
                     encode_prompt_completion_response(id, agent, result)
                 }
@@ -639,7 +1206,7 @@ impl App {
             ));
             return true;
         }
-        match self.submit_agent_prompt(validated, &params) {
+        match self.submit_agent_prompt(validated, &params, folder_scope_check) {
             Ok(submission) => {
                 if let Err(std::sync::mpsc::SendError(submission)) = handoff_tx.send(submission) {
                     // The waiter is gone: nobody will report this submission.
@@ -1535,6 +2102,7 @@ impl App {
         &mut self,
         validated: ValidatedAgentPrompt<'a>,
         params: &'a AgentPromptParams,
+        folder_scope_check: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     ) -> Result<PromptSubmission, String> {
         let ValidatedAgentPrompt {
             id,
@@ -1672,14 +2240,18 @@ impl App {
                     expected_group,
                 ));
             let before_text_occupant = std::sync::Arc::clone(&occupant_check);
+            let before_text_scope = folder_scope_check.clone();
             let before_text_sample = std::sync::Arc::clone(&sample_composer);
             let pre_enter_occupant = std::sync::Arc::clone(&occupant_check);
+            let pre_enter_scope = folder_scope_check.clone();
             let pre_enter_sample = std::sync::Arc::clone(&sample_composer);
             let guard_baseline = std::sync::Arc::clone(&baseline_content_seq);
             let guard_watch = std::sync::Arc::clone(&submit_watch);
             let guard = crate::pty::actor::SubmissionGuard {
                 before_text: Some(std::sync::Arc::new(move || {
-                    if !before_text_occupant() {
+                    if !before_text_occupant()
+                        || before_text_scope.as_ref().is_some_and(|check| !check())
+                    {
                         return false;
                     }
                     let (frame, content_seq) = before_text_sample();
@@ -1688,7 +2260,9 @@ impl App {
                 })),
                 on_first_byte_written: Some(attribution.first_byte_hook()),
                 occupant_unchanged: std::sync::Arc::new(move || {
-                    if !pre_enter_occupant() {
+                    if !pre_enter_occupant()
+                        || pre_enter_scope.as_ref().is_some_and(|check| !check())
+                    {
                         return false;
                     }
                     let (frame, content_seq) = pre_enter_sample();
@@ -1714,6 +2288,7 @@ impl App {
                 input,
                 sample_composer,
                 occupant_check,
+                folder_scope_check,
                 pre_enter_baseline: baseline_content_seq,
                 submit_watch,
                 attribution,
@@ -1732,6 +2307,8 @@ impl App {
                     expected_group,
                 ));
             let before_text_occupant = std::sync::Arc::clone(&occupant_check);
+            let before_text_scope = folder_scope_check.clone();
+            let pre_enter_scope = folder_scope_check;
             let before_text_agy_sample = (expected_agent == crate::detect::Agent::Antigravity)
                 .then(|| std::sync::Arc::clone(&sample_composer));
             let pre_enter_draft_check = crate::detect::manifest::submission_verification_supported(
@@ -1745,7 +2322,9 @@ impl App {
             });
             let guard = crate::pty::actor::SubmissionGuard {
                 before_text: Some(std::sync::Arc::new(move || {
-                    if !before_text_occupant() {
+                    if !before_text_occupant()
+                        || before_text_scope.as_ref().is_some_and(|check| !check())
+                    {
                         return false;
                     }
                     if let Some(sample) = before_text_agy_sample.as_ref() {
@@ -1762,7 +2341,7 @@ impl App {
                 })),
                 on_first_byte_written: Some(attribution.first_byte_hook()),
                 occupant_unchanged: std::sync::Arc::new(move || {
-                    if !occupant_check() {
+                    if !occupant_check() || pre_enter_scope.as_ref().is_some_and(|check| !check()) {
                         return false;
                     }
                     if let Some((sample_composer, watch)) = pre_enter_draft_check.as_ref() {
@@ -2359,11 +2938,22 @@ enum PromptWaitResult {
     },
 }
 
+/// Active folder scope carried from `Method::GuestFolderScoped` into a
+/// deferred prompt worker so live folder membership is re-validated before
+/// queuing the prompt text (e.g. after dismissing Antigravity's survey).
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveGuestFolderScope {
+    pub(crate) folder_id: String,
+    pub(crate) folder_incarnation: String,
+}
+
 struct DeferredAgySurveySubmit {
     dismiss: Option<(Bytes, AgySurveyDismissPermit)>,
     input: crate::pane::DirectInputHandle,
     sample_composer: ComposerFrameSampler,
     occupant_check: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    folder_scope_check: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     pre_enter_baseline: std::sync::Arc<std::sync::atomic::AtomicU64>,
     submit_watch: std::sync::Arc<crate::terminal::PromptSubmitWatch>,
     attribution: PromptAttributionState,
@@ -2410,6 +3000,7 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
         input,
         sample_composer,
         occupant_check,
+        folder_scope_check,
         pre_enter_baseline,
         submit_watch,
         attribution,
@@ -2420,9 +3011,23 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
         guard,
         target,
     } = deferred;
+    let folder_scope_lost = || folder_scope_check.as_ref().is_some_and(|check| !check());
     let dismiss_deadline = std::time::Instant::now() + AGY_SURVEY_DISMISS_TIMEOUT;
     let (deadline, limiting_deadline) =
         select_agy_survey_deadline(submit_deadline, dismiss_deadline);
+
+    if folder_scope_lost() {
+        if let Some((_, permit)) = dismiss {
+            permit.settle(false);
+        }
+        submit_watch
+            .abandoned
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        return PromptWaitResult::Error {
+            code: "guest_forbidden",
+            message: "guests may not call this method".to_string(),
+        };
+    }
 
     if submit_deadline.is_some_and(|caller| std::time::Instant::now() >= caller) {
         if let Some((_, permit)) = dismiss {
@@ -2449,12 +3054,15 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
         let first_byte_permit = std::sync::Arc::clone(&permit);
         let occupant_permit = std::sync::Arc::clone(&permit);
         let dismiss_occupant = std::sync::Arc::clone(&occupant_check);
+        let dismiss_scope = folder_scope_check.clone();
         let dismiss_sample = std::sync::Arc::clone(&sample_composer);
         let dismiss_enter_occupant = std::sync::Arc::clone(&occupant_check);
+        let dismiss_enter_scope = folder_scope_check.clone();
         let dismiss_guard = crate::pty::actor::SubmissionGuard {
             before_text: Some(std::sync::Arc::new(move || {
                 let _hold_permit = &before_text_permit;
                 dismiss_occupant()
+                    && dismiss_scope.as_ref().is_none_or(|check| check())
                     && crate::detect::agy_screen::screen_has_proactive_feedback_survey(
                         &dismiss_sample().0.screen,
                     )
@@ -2464,7 +3072,7 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
             })),
             occupant_unchanged: std::sync::Arc::new(move || {
                 let _hold_permit = &occupant_permit;
-                dismiss_enter_occupant()
+                dismiss_enter_occupant() && dismiss_enter_scope.as_ref().is_none_or(|check| check())
             }),
             watch: None,
         };
@@ -2567,6 +3175,15 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
     }
 
     loop {
+        if folder_scope_lost() {
+            submit_watch
+                .abandoned
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            return PromptWaitResult::Error {
+                code: "guest_forbidden",
+                message: "guests may not call this method".to_string(),
+            };
+        }
         if !input.is_alive() || !occupant_check() {
             submit_watch
                 .abandoned
@@ -2617,6 +3234,15 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
                 };
             }
             AgyPostSurveyScreenState::ComposerReady => {
+                if folder_scope_lost() {
+                    submit_watch
+                        .abandoned
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    return PromptWaitResult::Error {
+                        code: "guest_forbidden",
+                        message: "guests may not call this method".to_string(),
+                    };
+                }
                 let baseline = content_seq.max(input.detection_content_seq());
                 pre_enter_baseline.store(baseline, std::sync::atomic::Ordering::SeqCst);
                 return match input.queue_user_input_submission_guarded(
@@ -5223,6 +5849,7 @@ mod tests {
             input,
             sample_composer,
             occupant_check: std::sync::Arc::new(|| true),
+            folder_scope_check: None,
             pre_enter_baseline: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
             submit_watch,
             attribution,
@@ -5550,6 +6177,7 @@ mod tests {
             input,
             sample_composer,
             occupant_check,
+            folder_scope_check: None,
             pre_enter_baseline,
             submit_watch,
             attribution,
@@ -5581,6 +6209,140 @@ mod tests {
             state.last_delivered_at.is_none(),
             "cooldown must only start on acknowledged 0 delivery"
         );
+    }
+
+    /// [7] P1: Removing an Antigravity agent from a shared folder after survey
+    /// dismissal starts but before the composer becomes ready MUST abort the
+    /// deferred prompt with `guest_forbidden` without writing prompt text.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_survey_deferred_prompt_aborts_when_agent_removed_from_folder() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_detected_state(Some(Agent::Antigravity), AgentState::Idle);
+        let dismiss_state = std::sync::Arc::clone(&terminal.agy_survey_dismiss);
+        let (runtime, mut rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+                100, 24, 0, b"", 8,
+            );
+        let input = runtime.direct_input_handle();
+        let survey_screen = "\
+────────────────────────────────────────────────────
+How is Antigravity doing this session? (optional)
+1: Bad  2: Fine  3: Good  0: Dismiss
+────────────────────────────────────────────────────
+";
+        let composer_screen = "\
+────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────
+? for shortcuts
+";
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let in_folder = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let polls_for_sample = std::sync::Arc::clone(&polls);
+        let in_folder_for_sample = std::sync::Arc::clone(&in_folder);
+        let sample_composer: ComposerFrameSampler = std::sync::Arc::new(move || {
+            let n = polls_for_sample.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                // First sample (inside dismiss guard): survey still open.
+                (
+                    crate::pane::TerminalComposerFrame {
+                        screen: survey_screen.into(),
+                        cursor: None,
+                        frame_stable: true,
+                    },
+                    1,
+                )
+            } else {
+                // Owner removes agent from folder right as composer becomes ready!
+                in_folder_for_sample.store(false, std::sync::atomic::Ordering::SeqCst);
+                (
+                    crate::pane::TerminalComposerFrame {
+                        screen: composer_screen.into(),
+                        cursor: Some(crate::pane::TerminalCursorState {
+                            x: 2,
+                            y: 1,
+                            visible: true,
+                            shape: 0,
+                        }),
+                        frame_stable: true,
+                    },
+                    2,
+                )
+            }
+        });
+        let permit =
+            AgySurveyDismissPermit::try_acquire(dismiss_state, std::time::Instant::now()).unwrap();
+        let pre_enter_baseline = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let submit_watch = std::sync::Arc::new(crate::terminal::PromptSubmitWatch::default());
+        let occupant_check: std::sync::Arc<dyn Fn() -> bool + Send + Sync> =
+            std::sync::Arc::new(|| true);
+        let in_folder_for_scope = std::sync::Arc::clone(&in_folder);
+        let folder_scope_check: std::sync::Arc<dyn Fn() -> bool + Send + Sync> =
+            std::sync::Arc::new(move || {
+                in_folder_for_scope.load(std::sync::atomic::Ordering::SeqCst)
+            });
+        let attribution = PromptAttributionState::new(
+            terminal_id.to_string(),
+            runtime.epoch(),
+            crate::detect::Agent::Antigravity,
+            crate::terminal::fresh_composer_attempt_id(),
+            std::sync::Arc::clone(&pre_enter_baseline),
+            crate::terminal::TurnOrigin::Other,
+            std::sync::Arc::clone(&submit_watch),
+            false,
+            std::sync::Arc::clone(&sample_composer),
+            input.clone(),
+            std::sync::Arc::clone(&app.byte_zero_attribution_queue),
+            app.event_tx.clone(),
+        );
+        let guard_scope = std::sync::Arc::clone(&folder_scope_check);
+        let guard = crate::pty::actor::SubmissionGuard {
+            before_text: Some(std::sync::Arc::new(move || guard_scope())),
+            on_first_byte_written: Some(attribution.first_byte_hook()),
+            occupant_unchanged: std::sync::Arc::clone(&folder_scope_check),
+            watch: Some(std::sync::Arc::clone(&submit_watch)),
+        };
+
+        let deferred = DeferredAgySurveySubmit {
+            dismiss: Some((Bytes::from_static(b"0"), permit)),
+            input,
+            sample_composer,
+            occupant_check,
+            folder_scope_check: Some(folder_scope_check),
+            pre_enter_baseline,
+            submit_watch,
+            attribution,
+            text: Bytes::from_static(b"secret prompt"),
+            enter: Bytes::from_static(b"\r"),
+            submit_delay: Duration::from_millis(10),
+            submit_deadline: None,
+            guard,
+            target: "reviewer".into(),
+        };
+        let result = wait_for_agy_survey_clear_and_submit(deferred);
+        match result {
+            PromptWaitResult::Error { code, .. } => {
+                assert_eq!(code, "guest_forbidden");
+            }
+            PromptWaitResult::Completion { .. } => {
+                panic!("prompt must NOT be delivered after agent was removed from folder");
+            }
+        }
+        // Only the survey skip key `0` could have been sent; prompt text MUST NOT appear!
+        while let Ok(bytes) = rx.try_recv() {
+            assert_eq!(
+                bytes,
+                Bytes::from_static(b"0"),
+                "prompt text must never reach PTY after folder removal: {bytes:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -12806,5 +13568,321 @@ mod tests {
                 .contains("different terminal"),
             "must reject terminal mismatch against resolved target, got: {parsed}"
         );
+    }
+
+    /// [9] P1 (Round 6): Deferred prompt folder guard MUST check the pinned
+    /// terminal's CURRENT live name and eligibility (not the name captured at
+    /// request start):
+    /// (a) Renaming the agent while waiting for Antigravity's composer moves
+    ///     the folder entry to the new name and MUST remain allowed!
+    /// (b) Clearing the agent's name without replacing the process leaves the
+    ///     old folder entry in place and MUST be denied with `guest_forbidden`!
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deferred_folder_prompt_guard_tracks_live_rename_and_denies_name_clear() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let groups_root = std::env::temp_dir().join(format!(
+            "herdr-deferred-folder-guard-{}-{nanos}",
+            std::process::id()
+        ));
+        let mut app = app_with_agent();
+        app.agent_groups =
+            crate::persist::agent_groups::AgentGroupsStore::open(groups_root.clone());
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let public_pane_id = app.public_pane_id(0, pane_id).unwrap();
+
+        let (runtime, mut rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+                100, 24, 0, b"", 16,
+            );
+        let survey_screen = "\
+How's the CLI experience so far?\r\n\
+Help us improve:\r\n\
+[1] Good  [2] Fine  [3] Bad  [0] Skip\r\n";
+        let composer_screen = "\x1b[2J\x1b[H\
+────────────────────────────────────────────────────\r\n\
+>\r\n\
+────────────────────────────────────────────────────\r\n\
+? for shortcuts\r\n";
+        runtime.test_process_pty_bytes(survey_screen.as_bytes());
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        {
+            let term = app.state.terminals.get_mut(&terminal_id).unwrap();
+            term.set_agent_name("alpha".into());
+            term.set_detected_state(Some(Agent::Antigravity), AgentState::Idle);
+        }
+        app.agent_groups
+            .set(
+                0,
+                vec![crate::api::schema::AgentGroupFolder {
+                    id: "f1".into(),
+                    name: "Reviews".into(),
+                    order: 0,
+                    members: vec!["alpha".into()],
+                }],
+                Vec::new(),
+                |_| true,
+            )
+            .unwrap();
+        let inc = app
+            .agent_groups
+            .try_get_snapshot()
+            .unwrap()
+            .incarnation("f1")
+            .unwrap()
+            .to_string();
+
+        // (a) Start deferred Antigravity prompt while survey is active, then
+        //     rename `alpha` -> `beta` (moving the folder member) BEFORE the
+        //     survey clears -> MUST succeed!
+        let (resp_tx, resp_rx) = std::sync::mpsc::channel();
+        let req_a = crate::api::schema::Request {
+            id: "def-rename".into(),
+            method: crate::api::schema::Method::AgentPrompt(
+                crate::api::schema::AgentPromptParams {
+                    target: public_pane_id.clone(),
+                    text: "after rename".into(),
+                    wait: None,
+                    input_source: None,
+                    guest_prompt: None,
+                    expected_occupant: None,
+                },
+            ),
+        };
+        assert!(app.handle_deferred_agent_api_request_with_folder_scope(
+            req_a,
+            resp_tx,
+            Some(ActiveGuestFolderScope {
+                folder_id: "f1".into(),
+                folder_incarnation: inc.clone(),
+            }),
+        ));
+        // Wait for the survey dismiss key `0` to be written, then rename + clear survey.
+        let dismiss_key = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("dismiss key timeout")
+            .expect("pty open");
+        assert_eq!(dismiss_key, Bytes::from_static(b"0"));
+        {
+            let term = app.state.terminals.get_mut(&terminal_id).unwrap();
+            term.begin_agent_rename_sync(Some("alpha"));
+            term.set_agent_name("beta".into());
+        }
+        app.agent_groups
+            .follow_rename(terminal_id.as_str(), Some("alpha"), Some("beta"), |_| true)
+            .unwrap();
+        app.state
+            .terminals
+            .get(&terminal_id)
+            .unwrap()
+            .finish_agent_rename_sync();
+        app.runtime_for_terminal_id(&terminal_id)
+            .unwrap()
+            .test_process_pty_bytes(composer_screen.as_bytes());
+        let resp_a: serde_json::Value = serde_json::from_str(
+            &resp_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("rename prompt response"),
+        )
+        .unwrap();
+        assert_eq!(
+            resp_a["result"]["type"], "agent_prompted",
+            "renamed folder member must remain authorized for deferred prompt: {resp_a}"
+        );
+        while rx.try_recv().is_ok() {}
+
+        // (b) Re-show survey, start second deferred prompt, then CLEAR the
+        //     terminal's name (leaving `beta` in folder `f1`!) BEFORE composer
+        //     clears -> MUST be denied with `guest_forbidden` and write NO text!
+        app.runtime_for_terminal_id(&terminal_id)
+            .unwrap()
+            .test_process_pty_bytes(format!("\x1b[2J\x1b[H{survey_screen}").as_bytes());
+        // Reset survey dismiss cooldown so dismiss runs cleanly.
+        app.state
+            .terminals
+            .get(&terminal_id)
+            .unwrap()
+            .agy_survey_dismiss
+            .lock()
+            .unwrap()
+            .last_delivered_at = None;
+        let (resp_tx2, resp_rx2) = std::sync::mpsc::channel();
+        let req_b = crate::api::schema::Request {
+            id: "def-clear".into(),
+            method: crate::api::schema::Method::AgentPrompt(
+                crate::api::schema::AgentPromptParams {
+                    target: public_pane_id,
+                    text: "must be denied".into(),
+                    wait: None,
+                    input_source: None,
+                    guest_prompt: None,
+                    expected_occupant: None,
+                },
+            ),
+        };
+        assert!(app.handle_deferred_agent_api_request_with_folder_scope(
+            req_b,
+            resp_tx2,
+            Some(ActiveGuestFolderScope {
+                folder_id: "f1".into(),
+                folder_incarnation: inc,
+            }),
+        ));
+        let _ = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+        // Clear terminal's name without removing "beta" from folder `f1`!
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .clear_agent_name();
+        app.runtime_for_terminal_id(&terminal_id)
+            .unwrap()
+            .test_process_pty_bytes(composer_screen.as_bytes());
+        let resp_b: serde_json::Value = serde_json::from_str(
+            &resp_rx2
+                .recv_timeout(Duration::from_secs(3))
+                .expect("clear-name prompt response"),
+        )
+        .unwrap();
+        assert_eq!(
+            resp_b["error"]["code"], "guest_forbidden",
+            "clearing terminal name while waiting must deny deferred prompt: {resp_b}"
+        );
+        while let Ok(bytes) = rx.try_recv() {
+            assert_eq!(
+                bytes,
+                Bytes::from_static(b"0"),
+                "prompt text must NOT be written after terminal name was cleared: {bytes:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&groups_root);
+    }
+
+    /// [10] P1 (Round 6): When folder membership is removed AFTER prompt text
+    /// has been written to the PTY but BEFORE the delayed Enter submit key
+    /// fires, the submit-key boundary MUST withhold Enter and return
+    /// `agent_prompt_unsubmitted`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delayed_enter_withheld_when_agent_removed_from_folder_after_text_write() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let groups_root = std::env::temp_dir().join(format!(
+            "herdr-delayed-enter-folder-revoke-{}-{nanos}",
+            std::process::id()
+        ));
+        let mut app = app_with_agent();
+        app.agent_groups =
+            crate::persist::agent_groups::AgentGroupsStore::open(groups_root.clone());
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let public_pane_id = app.public_pane_id(0, pane_id).unwrap();
+
+        let (runtime, mut rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+                80, 24, 0, b"", 8,
+            );
+        app.state.insert_test_runtime(pane_id, runtime);
+        {
+            let term = app.state.terminals.get_mut(&terminal_id).unwrap();
+            term.set_agent_name("alpha".into());
+            term.set_detected_state(Some(Agent::OpenCode), AgentState::Idle);
+        }
+        app.agent_groups
+            .set(
+                0,
+                vec![crate::api::schema::AgentGroupFolder {
+                    id: "f1".into(),
+                    name: "Reviews".into(),
+                    order: 0,
+                    members: vec!["alpha".into()],
+                }],
+                Vec::new(),
+                |_| true,
+            )
+            .unwrap();
+        let inc = app
+            .agent_groups
+            .try_get_snapshot()
+            .unwrap()
+            .incarnation("f1")
+            .unwrap()
+            .to_string();
+
+        let (resp_tx, resp_rx) = std::sync::mpsc::channel();
+        let req = crate::api::schema::Request {
+            id: "enter-revoke-1".into(),
+            method: crate::api::schema::Method::AgentPrompt(
+                crate::api::schema::AgentPromptParams {
+                    target: public_pane_id,
+                    text: "hello before removal".into(),
+                    wait: None,
+                    input_source: None,
+                    guest_prompt: None,
+                    expected_occupant: None,
+                },
+            ),
+        };
+        assert!(app.handle_deferred_agent_api_request_with_folder_scope(
+            req,
+            resp_tx,
+            Some(ActiveGuestFolderScope {
+                folder_id: "f1".into(),
+                folder_incarnation: inc,
+            }),
+        ));
+
+        // Prompt text reaches the PTY immediately; BEFORE the 300ms submit
+        // delay elapses, owner removes `alpha` from folder `f1`!
+        let written_text = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("prompt text should be written before submit delay")
+            .expect("pty open");
+        assert!(
+            String::from_utf8_lossy(&written_text).contains("hello before removal"),
+            "expected prompt text chunk, got {written_text:?}"
+        );
+        app.agent_groups
+            .set(
+                1,
+                vec![crate::api::schema::AgentGroupFolder {
+                    id: "f1".into(),
+                    name: "Reviews".into(),
+                    order: 0,
+                    members: Vec::new(),
+                }],
+                Vec::new(),
+                |_| true,
+            )
+            .unwrap();
+
+        let resp: serde_json::Value = serde_json::from_str(
+            &resp_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("prompt completion response"),
+        )
+        .unwrap();
+        assert_eq!(
+            resp["error"]["code"], "agent_prompt_unsubmitted",
+            "withholding delayed Enter after folder removal must report agent_prompt_unsubmitted: {resp}"
+        );
+        // Confirm NO Enter key (`\r`) ever reached the PTY!
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "Enter MUST NOT be written after agent was removed from folder during submit delay"
+        );
+        let _ = std::fs::remove_dir_all(&groups_root);
     }
 }

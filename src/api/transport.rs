@@ -5,13 +5,15 @@
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::sync::{atomic::AtomicBool, Arc};
+use std::time::{Duration, Instant};
 
 use interprocess::local_socket::traits::Stream as _;
 
 use crate::ipc::{
     is_connection_closed_error, local_stream_peer_closed, poll_local_stream_read_count,
-    set_local_stream_polling, LocalStream, LocalStreamReadCount,
+    set_local_stream_polling, write_local_stream_all_with_deadline, LocalStream,
+    LocalStreamReadCount,
 };
 
 /// One API connection over a local socket or federation TCP stream.
@@ -209,6 +211,72 @@ impl ApiStream {
             ApiStream::Tcp(stream) => tcp_peer_closed(stream),
         }
     }
+
+    /// Write every byte of `bytes`, enforcing an absolute wall-clock `deadline`
+    /// and optional `running` shutdown flag on every transport (including
+    /// Windows named pipes, where `set_polling` is a no-op).
+    pub(crate) fn write_all_with_deadline(
+        &mut self,
+        bytes: &[u8],
+        deadline: Instant,
+        running: Option<&Arc<AtomicBool>>,
+    ) -> io::Result<()> {
+        match self {
+            ApiStream::Local(stream) => {
+                write_local_stream_all_with_deadline(stream, bytes, deadline, running)
+            }
+            ApiStream::Tcp(stream) => write_tcp_all_with_deadline(stream, bytes, deadline, running),
+        }
+    }
+}
+
+fn write_tcp_all_with_deadline(
+    stream: &mut TcpStream,
+    bytes: &[u8],
+    deadline: Instant,
+    running: Option<&Arc<AtomicBool>>,
+) -> io::Result<()> {
+    use std::sync::atomic::Ordering;
+
+    stream.set_nonblocking(true)?;
+    let mut written = 0usize;
+    while written < bytes.len() {
+        if running.is_some_and(|flag| !flag.load(Ordering::Relaxed)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "request write interrupted by shutdown",
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out writing request",
+            ));
+        }
+        match stream.write(&bytes[written..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write request bytes",
+                ));
+            }
+            Ok(count) => written += count,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out writing request",
+                    ));
+                }
+                let wait = Duration::from_millis(5).min(deadline.saturating_duration_since(now));
+                std::thread::sleep(wait);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 /// Map a single non-blocking `read` into an [`ApiStreamRead`]. The stream must

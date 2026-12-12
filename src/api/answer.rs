@@ -26,7 +26,8 @@ use crate::api::schema::{
     SuccessResponse,
 };
 use crate::api::server::{
-    dispatch_to_app_outcome, dispatch_to_app_with_timeout, DispatchOutcome, APP_RESPONSE_TIMEOUT,
+    dispatch_scoped_to_app_outcome, dispatch_scoped_to_app_with_timeout, dispatch_to_app_outcome,
+    ActiveGuestFolderScope, DispatchOutcome, APP_RESPONSE_TIMEOUT,
 };
 use crate::api::ApiRequestSender;
 
@@ -72,7 +73,16 @@ pub(super) fn answer_agent(
     params: AgentAnswerParams,
     api_tx: &ApiRequestSender,
 ) -> String {
-    answer_response(request_id, &params, api_tx, LIVE)
+    answer_agent_scoped(request_id, params, None, api_tx)
+}
+
+pub(super) fn answer_agent_scoped(
+    request_id: String,
+    params: AgentAnswerParams,
+    scope: Option<&ActiveGuestFolderScope>,
+    api_tx: &ApiRequestSender,
+) -> String {
+    answer_response_scoped(request_id, &params, scope, api_tx, LIVE)
 }
 
 pub(super) fn answer_agent_form(
@@ -80,7 +90,16 @@ pub(super) fn answer_agent_form(
     params: AgentAnswerFormParams,
     api_tx: &ApiRequestSender,
 ) -> String {
-    answer_form_response(request_id, &params, api_tx, LIVE)
+    answer_agent_form_scoped(request_id, params, None, api_tx)
+}
+
+pub(super) fn answer_agent_form_scoped(
+    request_id: String,
+    params: AgentAnswerFormParams,
+    scope: Option<&ActiveGuestFolderScope>,
+    api_tx: &ApiRequestSender,
+) -> String {
+    answer_form_response_scoped(request_id, &params, scope, api_tx, LIVE)
 }
 
 pub(super) fn dismiss_agent_ask(
@@ -88,16 +107,36 @@ pub(super) fn dismiss_agent_ask(
     params: AgentDismissAskParams,
     api_tx: &ApiRequestSender,
 ) -> String {
-    dismiss_response(request_id, &params, api_tx, LIVE)
+    dismiss_agent_ask_scoped(request_id, params, None, api_tx)
 }
 
+pub(super) fn dismiss_agent_ask_scoped(
+    request_id: String,
+    params: AgentDismissAskParams,
+    scope: Option<&ActiveGuestFolderScope>,
+    api_tx: &ApiRequestSender,
+) -> String {
+    dismiss_response_scoped(request_id, &params, scope, api_tx, LIVE)
+}
+
+#[cfg(test)]
 fn dismiss_response(
     request_id: String,
     params: &AgentDismissAskParams,
     api_tx: &ApiRequestSender,
     timing: Timing,
 ) -> String {
-    match dismiss(&request_id, params, api_tx, timing) {
+    dismiss_response_scoped(request_id, params, None, api_tx, timing)
+}
+
+fn dismiss_response_scoped(
+    request_id: String,
+    params: &AgentDismissAskParams,
+    scope: Option<&ActiveGuestFolderScope>,
+    api_tx: &ApiRequestSender,
+    timing: Timing,
+) -> String {
+    match dismiss(&request_id, params, scope, api_tx, timing) {
         Ok(()) => serde_json::to_string(&SuccessResponse {
             id: request_id,
             result: ResponseResult::AskDismissed { dismissed: true },
@@ -118,10 +157,11 @@ fn dismiss_response(
 fn dismiss(
     request_id: &str,
     params: &AgentDismissAskParams,
+    scope: Option<&ActiveGuestFolderScope>,
     api_tx: &ApiRequestSender,
     timing: Timing,
 ) -> Result<(), ErrorBody> {
-    let agent = crate::api::wait::agent_get(request_id, &params.target, api_tx)
+    let agent = crate::api::wait::agent_get_scoped(request_id, &params.target, scope, api_tx)
         .map_err(|response| response.error)?;
     let store = session_store(&agent).ok_or_else(|| {
         error(
@@ -135,12 +175,19 @@ fn dismiss(
             params,
             &agent.pane_id,
             &session_path,
+            scope,
             api_tx,
             timing,
         ),
-        SessionStore::Agy(db_path) => {
-            dismiss_agy(request_id, params, &agent.pane_id, &db_path, api_tx, timing)
-        }
+        SessionStore::Agy(db_path) => dismiss_agy(
+            request_id,
+            params,
+            &agent.pane_id,
+            &db_path,
+            scope,
+            api_tx,
+            timing,
+        ),
     }
 }
 
@@ -149,6 +196,7 @@ fn dismiss_omp(
     params: &AgentDismissAskParams,
     pane_id: &str,
     session_path: &Path,
+    scope: Option<&ActiveGuestFolderScope>,
     api_tx: &ApiRequestSender,
     timing: Timing,
 ) -> Result<(), ErrorBody> {
@@ -178,6 +226,7 @@ fn dismiss_omp(
         request_id,
         pane_id,
         api_tx,
+        scope,
         pause: timing.selector_pause,
     };
     // `dismiss_omp` only sends Esc and polls the session file; it never reads
@@ -212,6 +261,7 @@ fn dismiss_agy(
     params: &AgentDismissAskParams,
     pane_id: &str,
     db_path: &Path,
+    scope: Option<&ActiveGuestFolderScope>,
     api_tx: &ApiRequestSender,
     timing: Timing,
 ) -> Result<(), ErrorBody> {
@@ -239,6 +289,7 @@ fn dismiss_agy(
         request_id,
         pane_id,
         api_tx,
+        scope,
         pause: timing.selector_pause,
     };
     let viewport_lease =
@@ -268,13 +319,24 @@ fn dismiss_agy(
     }
 }
 
+#[cfg(test)]
 fn answer_form_response(
     request_id: String,
     params: &AgentAnswerFormParams,
     api_tx: &ApiRequestSender,
     timing: Timing,
 ) -> String {
-    match answer_form(&request_id, params, api_tx, timing) {
+    answer_form_response_scoped(request_id, params, None, api_tx, timing)
+}
+
+fn answer_form_response_scoped(
+    request_id: String,
+    params: &AgentAnswerFormParams,
+    scope: Option<&ActiveGuestFolderScope>,
+    api_tx: &ApiRequestSender,
+    timing: Timing,
+) -> String {
+    match answer_form(&request_id, params, scope, api_tx, timing) {
         Ok((status, answers)) => serde_json::to_string(&SuccessResponse {
             id: request_id,
             result: ResponseResult::AskFormAnswered { status, answers },
@@ -290,10 +352,11 @@ fn answer_form_response(
 fn answer_form(
     request_id: &str,
     params: &AgentAnswerFormParams,
+    scope: Option<&ActiveGuestFolderScope>,
     api_tx: &ApiRequestSender,
     timing: Timing,
 ) -> Result<(AgentAnswerStatus, Vec<AskFormAnswer>), ErrorBody> {
-    let agent = crate::api::wait::agent_get(request_id, &params.target, api_tx)
+    let agent = crate::api::wait::agent_get_scoped(request_id, &params.target, scope, api_tx)
         .map_err(|response| response.error)?;
     let store = session_store(&agent).ok_or_else(|| {
         error(
@@ -307,12 +370,19 @@ fn answer_form(
             params,
             &agent.pane_id,
             &session_path,
+            scope,
             api_tx,
             timing,
         ),
-        SessionStore::Agy(db_path) => {
-            answer_form_agy(request_id, params, &agent.pane_id, &db_path, api_tx, timing)
-        }
+        SessionStore::Agy(db_path) => answer_form_agy(
+            request_id,
+            params,
+            &agent.pane_id,
+            &db_path,
+            scope,
+            api_tx,
+            timing,
+        ),
     }
 }
 
@@ -321,6 +391,7 @@ fn answer_form_omp(
     params: &AgentAnswerFormParams,
     pane_id: &str,
     session_path: &Path,
+    scope: Option<&ActiveGuestFolderScope>,
     api_tx: &ApiRequestSender,
     timing: Timing,
 ) -> Result<(AgentAnswerStatus, Vec<AskFormAnswer>), ErrorBody> {
@@ -354,6 +425,7 @@ fn answer_form_omp(
         request_id,
         pane_id,
         api_tx,
+        scope,
         pause: timing.selector_pause,
     };
     // Keep the temporary lease across both `drive` and `confirm_form`, because
@@ -402,6 +474,7 @@ fn answer_form_agy(
     params: &AgentAnswerFormParams,
     pane_id: &str,
     db_path: &Path,
+    scope: Option<&ActiveGuestFolderScope>,
     api_tx: &ApiRequestSender,
     timing: Timing,
 ) -> Result<(AgentAnswerStatus, Vec<AskFormAnswer>), ErrorBody> {
@@ -425,6 +498,7 @@ fn answer_form_agy(
         request_id,
         pane_id,
         api_tx,
+        scope,
         pause: timing.selector_pause,
     };
     let viewport_lease =
@@ -510,13 +584,24 @@ fn confirm_form(
     }
 }
 
+#[cfg(test)]
 fn answer_response(
     request_id: String,
     params: &AgentAnswerParams,
     api_tx: &ApiRequestSender,
     timing: Timing,
 ) -> String {
-    match answer(&request_id, params, api_tx, timing) {
+    answer_response_scoped(request_id, params, None, api_tx, timing)
+}
+
+fn answer_response_scoped(
+    request_id: String,
+    params: &AgentAnswerParams,
+    scope: Option<&ActiveGuestFolderScope>,
+    api_tx: &ApiRequestSender,
+    timing: Timing,
+) -> String {
+    match answer(&request_id, params, scope, api_tx, timing) {
         Ok(status) => serde_json::to_string(&SuccessResponse {
             id: request_id,
             result: ResponseResult::AgentAnswer { status },
@@ -532,10 +617,11 @@ fn answer_response(
 fn answer(
     request_id: &str,
     params: &AgentAnswerParams,
+    scope: Option<&ActiveGuestFolderScope>,
     api_tx: &ApiRequestSender,
     timing: Timing,
 ) -> Result<AgentAnswerStatus, ErrorBody> {
-    let agent = crate::api::wait::agent_get(request_id, &params.target, api_tx)
+    let agent = crate::api::wait::agent_get_scoped(request_id, &params.target, scope, api_tx)
         .map_err(|response| response.error)?;
     let store = session_store(&agent).ok_or_else(|| {
         error(
@@ -549,12 +635,19 @@ fn answer(
             params,
             &agent.pane_id,
             &session_path,
+            scope,
             api_tx,
             timing,
         ),
-        SessionStore::Agy(db_path) => {
-            answer_agy(request_id, params, &agent.pane_id, &db_path, api_tx, timing)
-        }
+        SessionStore::Agy(db_path) => answer_agy(
+            request_id,
+            params,
+            &agent.pane_id,
+            &db_path,
+            scope,
+            api_tx,
+            timing,
+        ),
     }
 }
 
@@ -563,6 +656,7 @@ fn answer_omp(
     params: &AgentAnswerParams,
     pane_id: &str,
     session_path: &Path,
+    scope: Option<&ActiveGuestFolderScope>,
     api_tx: &ApiRequestSender,
     timing: Timing,
 ) -> Result<AgentAnswerStatus, ErrorBody> {
@@ -602,6 +696,7 @@ fn answer_omp(
         request_id,
         pane_id,
         api_tx,
+        scope,
         pause: timing.selector_pause,
     };
     let viewport_lease =
@@ -623,6 +718,7 @@ fn answer_agy(
     params: &AgentAnswerParams,
     pane_id: &str,
     db_path: &Path,
+    scope: Option<&ActiveGuestFolderScope>,
     api_tx: &ApiRequestSender,
     timing: Timing,
 ) -> Result<AgentAnswerStatus, ErrorBody> {
@@ -671,6 +767,7 @@ fn answer_agy(
         request_id,
         pane_id,
         api_tx,
+        scope,
         pause: timing.selector_pause,
     };
     let viewport_lease =
@@ -846,7 +943,7 @@ impl<'a> AskViewportLease<'a> {
             lease_id,
             timeout,
         };
-        match dispatch_to_app_outcome(request, pane.api_tx, Some(timeout)) {
+        match dispatch_scoped_to_app_outcome(request, pane.scope, pane.api_tx, Some(timeout)) {
             DispatchOutcome::NotSent(_) => None,
             DispatchOutcome::TimedOut(_) | DispatchOutcome::Disconnected => {
                 // Acquire was already enqueued on `api_tx` before the wait
@@ -905,16 +1002,18 @@ struct AppPane<'a> {
     request_id: &'a str,
     pane_id: &'a str,
     api_tx: &'a ApiRequestSender,
+    scope: Option<&'a ActiveGuestFolderScope>,
     pause: Duration,
 }
 
 impl AppPane<'_> {
     fn call(&self, suffix: &str, method: Method) -> Result<serde_json::Value, ErrorBody> {
-        let response = dispatch_to_app_with_timeout(
+        let response = dispatch_scoped_to_app_with_timeout(
             Request {
                 id: format!("{}:{suffix}", self.request_id),
                 method,
             },
+            self.scope,
             self.api_tx,
             Some(APP_RESPONSE_TIMEOUT),
         );

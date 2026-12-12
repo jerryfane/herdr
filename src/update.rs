@@ -2701,6 +2701,7 @@ mod tests {
                 agent_background_work: false,
                 gram_reply: false,
                 agent_prompt_expected_occupant: false,
+                guest_folder_share: false,
             }),
         };
         let missing_baseline = crate::api::RuntimeStatus {
@@ -2820,6 +2821,7 @@ mod tests {
                     agent_background_work: false,
                     gram_reply: false,
                     agent_prompt_expected_occupant: false,
+                    guest_folder_share: false,
                 }),
             },
         };
@@ -3126,6 +3128,7 @@ mod tests {
                     agent_background_work: false,
                     gram_reply: false,
                     agent_prompt_expected_occupant: false,
+                    guest_folder_share: false,
                 }),
             },
         };

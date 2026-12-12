@@ -267,6 +267,10 @@ impl App {
             return Err(AgentRenameError::PendingLaunch);
         }
         let previous_name = terminal.agent_name.clone();
+        let renaming_to_new = normalized_name.is_some();
+        if renaming_to_new {
+            terminal.begin_agent_rename_sync(previous_name.as_deref());
+        }
         match normalized_name {
             Some(name) => terminal.set_agent_name(name),
             None if inactive => terminal.forget_inactive_agent_claim(),
@@ -296,6 +300,11 @@ impl App {
                 )
                 .map(drop)
         };
+        if renaming_to_new {
+            if let Some(terminal) = self.state.terminals.get(resolved.terminal_id.as_str()) {
+                terminal.finish_agent_rename_sync();
+            }
+        }
         if let Err(err) = groups {
             tracing::warn!(err = %err, "agent groups did not follow the rename");
         }

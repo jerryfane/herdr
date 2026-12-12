@@ -81,12 +81,18 @@ pub(super) fn save_owner_only_json<T: serde::Serialize + ?Sized>(
     path: &Path,
     value: &T,
 ) -> std::io::Result<()> {
+    let json = serde_json::to_string_pretty(value)?;
+    save_owner_only_bytes(path, json.as_bytes())
+}
+
+/// Atomically write `bytes` to `path` via an owner-only (0600 on Unix)
+/// temporary file and rename.
+pub(super) fn save_owner_only_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let json = serde_json::to_string_pretty(value)?;
     let tmp_path = path.with_extension("json.tmp");
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -95,7 +101,7 @@ pub(super) fn save_owner_only_json<T: serde::Serialize + ?Sized>(
     let written = options.open(&tmp_path).and_then(|mut file| {
         #[cfg(unix)]
         file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-        file.write_all(json.as_bytes())
+        file.write_all(bytes)
     });
     if let Err(err) = written {
         let _ = std::fs::remove_file(&tmp_path);

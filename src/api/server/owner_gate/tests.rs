@@ -66,7 +66,11 @@ const TABLE: &[(&str, &str)] = &[
     ("pair.add_key", "-"),
     ("pair.keys.list", "-"),
     ("pair.keys.remove", "-"),
+    ("guest.agent_groups.get", "-"),
     ("guest.agent_probe", "-"),
+    ("guest.folder_agents", "-"),
+    ("guest.folder_scoped", "-"),
+    ("guest.folder_scope_check", "-"),
     ("client.window_title.set", "-"),
     ("client.window_title.clear", "-"),
     ("client_shell.surface.set", "-"),
@@ -1088,6 +1092,7 @@ fn ping_advertises_the_menu_flags_the_scope_allows_and_the_host_has() {
     );
     assert!(chat.get("guest_relabel").is_none(), "{chat}");
     assert!(chat.get("guest_relabel_rev").is_none(), "{chat}");
+    assert!(chat.get("guest_folder_share").is_none(), "{chat}");
 
     let terminal = pong(OwnerScope::Terminal);
     assert_eq!(terminal["agent_topics_switch"], true, "{terminal}");
@@ -1103,6 +1108,7 @@ fn ping_advertises_the_menu_flags_the_scope_allows_and_the_host_has() {
     assert_eq!(terminal["agent_session_transfer"], true, "{terminal}");
     assert_eq!(terminal["guest_relabel"], true, "{terminal}");
     assert_eq!(terminal["guest_relabel_rev"], true, "{terminal}");
+    assert_eq!(terminal["guest_folder_share"], true, "{terminal}");
     assert!(terminal.get("pair_add_key").is_none(), "{terminal}");
     assert_eq!(
         terminal["agent_session_transfer_harnesses"],
@@ -1302,6 +1308,14 @@ fn owner_browser_gram_post_blocks_relayed_reply_and_disables_gitmoot_for_local_r
         reply_to: None,
         reply_preview: None,
         notification: None,
+        sender_default_session: None,
+        sender_agent_name: None,
+        posted_by_guest_id: None,
+        recipient_terminal_id: None,
+        recipient_occupant: None,
+        local_received_unix_ms: None,
+        recipient_bound_on_coordinator: false,
+        bound_to: None,
     })
     .unwrap();
     let count_before_remote = crate::persist::gram::load().len();

@@ -337,6 +337,35 @@ pub(crate) struct AgySurveyDismissState {
     pub(crate) last_delivered_at: Option<std::time::Instant>,
 }
 
+/// Live terminal folder-eligibility state mirrored for background prompt
+/// guards (`herdr-agent-prompt` and PTY submission guards) so deferred prompt
+/// checks read the pinned terminal's current live name and eligibility instead
+/// of a stale name captured at request start.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LiveTerminalFolderState {
+    pub(crate) agent_name: Option<String>,
+    /// While `agent.rename` is moving `agent_groups/index.json` from a
+    /// previous name to a new name, holds the previous name so concurrent
+    /// background folder-scope checks never suffer a false denial in the
+    /// window between updating `terminal.agent_name` and committing
+    /// `agent_groups.follow_rename`.
+    pub(crate) renaming_from: Option<String>,
+    pub(crate) transfer_active: bool,
+    pub(crate) removed: bool,
+}
+
+#[derive(Debug)]
+struct LiveTerminalFolderDropGuard(std::sync::Arc<std::sync::Mutex<LiveTerminalFolderState>>);
+
+impl Drop for LiveTerminalFolderDropGuard {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .removed = true;
+    }
+}
+
 /// Pure state for a server-owned terminal.
 ///
 /// During the migration this is still one-to-one with a pane-backed PTY, but
@@ -364,6 +393,7 @@ pub struct TerminalState {
     pub agent_name: Option<String>,
     agent_name_owner: Option<AgentNameOwner>,
     released_agent_name: Option<ReleasedAgentName>,
+    live_folder_state: LiveTerminalFolderDropGuard,
     managed_agent: Option<ManagedAgent>,
     codex_prompt_ready: bool,
     managed_agent_launch_session: Option<crate::agent_resume::PersistedAgentSession>,
@@ -532,6 +562,9 @@ impl TerminalState {
             agent_name: None,
             agent_name_owner: None,
             released_agent_name: None,
+            live_folder_state: LiveTerminalFolderDropGuard(std::sync::Arc::new(
+                std::sync::Mutex::new(LiveTerminalFolderState::default()),
+            )),
             managed_agent: None,
             codex_prompt_ready: false,
             managed_agent_launch_session: None,
@@ -3037,9 +3070,51 @@ impl TerminalState {
         self.manual_label = None;
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn live_folder_state(
+        &self,
+    ) -> std::sync::Arc<std::sync::Mutex<LiveTerminalFolderState>> {
+        std::sync::Arc::clone(&self.live_folder_state.0)
+    }
+
+    pub(crate) fn sync_live_folder_state(&self) {
+        let mut guard = self
+            .live_folder_state
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.agent_name = self.agent_name.clone();
+        if self.agent_name.is_none() {
+            guard.renaming_from = None;
+        }
+        guard.transfer_active = self.session_transfer.is_some();
+    }
+
+    pub(crate) fn begin_agent_rename_sync(&self, from: Option<&str>) {
+        let mut guard = self
+            .live_folder_state
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.renaming_from = from
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
+    }
+
+    pub(crate) fn finish_agent_rename_sync(&self) {
+        let mut guard = self
+            .live_folder_state
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.renaming_from = None;
+    }
+
     pub fn set_agent_name(&mut self, name: String) {
         self.released_agent_name = None;
         self.agent_name = (!name.is_empty()).then_some(name);
+        self.sync_live_folder_state();
         self.agent_name_owner = self.agent_name.as_ref().and_then(|_| {
             self.hook_authority
                 .as_ref()
@@ -3311,6 +3386,7 @@ impl TerminalState {
         self.agent_name_owner = None;
         self.released_agent_name = None;
         self.managed_agent = None;
+        self.sync_live_folder_state();
     }
 
     /// The agent that held this pane's name left the pane. The name is free
@@ -3395,6 +3471,7 @@ impl TerminalState {
         }
         let released = self.released_agent_name.take()?;
         self.agent_name = Some(released.name.clone());
+        self.sync_live_folder_state();
         self.agent_name_owner = Some(AgentNameOwner {
             agent_label: released.agent_label,
             session_ref: Some(released.session_ref),
@@ -3566,6 +3643,7 @@ impl TerminalState {
             {
                 self.agent_name = None;
                 self.agent_name_owner = None;
+                self.sync_live_folder_state();
             }
             Some(owner) if owner.session_ref.is_none() && session_ref.is_some() => {
                 owner.session_ref = session_ref.cloned();
