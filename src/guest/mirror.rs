@@ -211,10 +211,15 @@ fn is_trackable_modern_owner_post(item: &GramItem) -> bool {
         && (item.posted_by_guest_id.is_some() || item.has_bound_recipient() || item.from != "owner")
 }
 
+/// Whether `path` is known not to exist. A lookup error (`ELOOP`, `EACCES`,
+/// ...) is not absence, unlike [`Path::exists`]: callers fall through to the
+/// read, which reports it, so a destructive cleanup defers instead of treating
+/// an unreadable file as an empty one.
+fn known_absent(path: &Path) -> bool {
+    matches!(path.try_exists(), Ok(false))
+}
+
 fn load_legacy_mirror_auth_lenient_unlocked(dir: &Path) -> HashMap<String, LegacyMirrorAuthMeta> {
-    if !dir.join(LEGACY_MIRROR_AUTH_FILE).exists() {
-        return HashMap::new();
-    }
     store::load_side_unlocked(dir, LEGACY_MIRROR_AUTH_FILE).unwrap_or_else(|err| {
         tracing::warn!(err = %err, "legacy gram mirror auth sidecar unreadable; ignoring on read");
         HashMap::new()
@@ -222,15 +227,13 @@ fn load_legacy_mirror_auth_lenient_unlocked(dir: &Path) -> HashMap<String, Legac
 }
 
 /// Strict read of `legacy-gram-mirror-auth.json` for destructive Legacy
-/// copy/witness pruning: returns `Ok(empty)` only when absent, and `Err` when
-/// the file exists but cannot be read or decoded so unrelated cleanup defers
-/// instead of pruning valid records whose inline authorship was stripped.
+/// copy/witness pruning: returns `Ok(empty)` only when the file is not found,
+/// and `Err` when it cannot be looked up, read or decoded so unrelated cleanup
+/// defers instead of pruning valid records whose inline authorship was
+/// stripped.
 fn load_legacy_mirror_auth_strict_unlocked(
     dir: &Path,
 ) -> io::Result<HashMap<String, LegacyMirrorAuthMeta>> {
-    if !dir.join(LEGACY_MIRROR_AUTH_FILE).exists() {
-        return Ok(HashMap::new());
-    }
     store::load_side_unlocked(dir, LEGACY_MIRROR_AUTH_FILE)
 }
 
@@ -259,9 +262,6 @@ fn record_legacy_mirror_auth_unlocked(dir: &Path, item: &GramItem, modern_owner_
 }
 
 fn prune_legacy_mirror_auth_unlocked(dir: &Path) {
-    if !dir.join(LEGACY_MIRROR_AUTH_FILE).exists() {
-        return;
-    }
     let Ok(mut auth_map) = store::load_side_unlocked::<HashMap<String, LegacyMirrorAuthMeta>>(
         dir,
         LEGACY_MIRROR_AUTH_FILE,
@@ -464,7 +464,7 @@ pub(crate) fn confirm_relay_send_cutoff(
 /// so subsequent retries never mistake the rejected retry's timestamp for a
 /// trusted cache hit. Never downgrades an already-confirmed original send.
 pub(crate) fn mark_relay_send_cutoff_untrusted(dir: &Path, request_id: &str) {
-    if !dir.join(RELAY_SEND_CUTOFFS_FILE).exists() {
+    if known_absent(&dir.join(RELAY_SEND_CUTOFFS_FILE)) {
         return;
     }
     let _ = store::update_side(
@@ -491,7 +491,7 @@ pub(crate) fn mark_relay_send_cutoff_untrusted(dir: &Path, request_id: &str) {
 /// failed attempts cannot evict real sends from the bounded cutoff cache.
 /// Never removes an already-confirmed or untrusted entry.
 pub(crate) fn forget_relay_send_cutoff(dir: &Path, request_id: &str) {
-    if !dir.join(RELAY_SEND_CUTOFFS_FILE).exists() {
+    if known_absent(&dir.join(RELAY_SEND_CUTOFFS_FILE)) {
         return;
     }
     let _ = store::update_side(
@@ -507,40 +507,57 @@ pub(crate) fn forget_relay_send_cutoff(dir: &Path, request_id: &str) {
     );
 }
 
-/// Earliest effective guest cutoff (`local_received_unix_ms.unwrap_or(created_unix_ms)`)
-/// and preserved original [`GramSender`] already recorded in any mirror or
-/// witness partition for `message_id`, if any.
+/// What an earlier attempt of a relayed Gram already recorded for its
+/// message id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RelayedProvenance {
+    /// Earliest effective guest cutoff
+    /// (`local_received_unix_ms.unwrap_or(created_unix_ms)`) in any partition.
+    pub cutoff_ms: u64,
+    /// The preserved original sender, if any record carries one.
+    pub sender: Option<GramSender>,
+    /// Whether a Folder copy or witness exists. Folder records are written only
+    /// for provenance confirmed for folder guests; a Legacy-only record may
+    /// come from an unconfirmed (older-coordinator) reply and never makes the
+    /// message folder-visible on its own.
+    pub folder_confirmed: bool,
+}
+
+/// [`RelayedProvenance`] already recorded in any mirror or witness partition
+/// for `message_id`, if any.
 pub(crate) fn existing_relayed_provenance_for_message(
     dir: &Path,
     message_id: &str,
-) -> Option<(u64, Option<GramSender>)> {
+) -> Option<RelayedProvenance> {
     let mut earliest: Option<u64> = None;
     let mut sender: Option<GramSender> = None;
+    let mut folder_confirmed = false;
     for partition in [MirrorPartition::Legacy, MirrorPartition::Folder] {
-        if let Ok(copies) = load_copies_in(dir, partition) {
-            for copy in copies {
-                if copy.item.id == message_id {
-                    let ts = copy.item.guest_cutoff_unix_ms();
-                    earliest = Some(earliest.map_or(ts, |prev| prev.min(ts)));
-                    if sender.is_none() {
-                        sender = copy.item.sender;
-                    }
-                }
+        let copies = load_copies_in(dir, partition)
+            .into_iter()
+            .flatten()
+            .map(|copy| copy.item);
+        let witnesses = load_witnesses_in(dir, partition)
+            .into_iter()
+            .flatten()
+            .map(|witness| witness.item);
+        for item in copies.chain(witnesses) {
+            if item.id != message_id {
+                continue;
             }
-        }
-        if let Ok(witnesses) = load_witnesses_in(dir, partition) {
-            for witness in witnesses {
-                if witness.item.id == message_id {
-                    let ts = witness.item.guest_cutoff_unix_ms();
-                    earliest = Some(earliest.map_or(ts, |prev| prev.min(ts)));
-                    if sender.is_none() {
-                        sender = witness.item.sender;
-                    }
-                }
+            let ts = item.guest_cutoff_unix_ms();
+            earliest = Some(earliest.map_or(ts, |prev| prev.min(ts)));
+            if sender.is_none() {
+                sender = item.sender;
             }
+            folder_confirmed |= partition == MirrorPartition::Folder;
         }
     }
-    earliest.map(|ts| (ts, sender))
+    earliest.map(|cutoff_ms| RelayedProvenance {
+        cutoff_ms,
+        sender,
+        folder_confirmed,
+    })
 }
 
 /// Earliest effective guest cutoff (`local_received_unix_ms.unwrap_or(created_unix_ms)`)
@@ -549,7 +566,7 @@ pub(crate) fn existing_relayed_provenance_for_message(
 /// so a relay retry never overwrites an existing effective cutoff with a later clock.
 #[cfg(test)]
 pub(crate) fn earliest_local_cutoff_for_message(dir: &Path, message_id: &str) -> Option<u64> {
-    existing_relayed_provenance_for_message(dir, message_id).map(|(ts, _)| ts)
+    existing_relayed_provenance_for_message(dir, message_id).map(|existing| existing.cutoff_ms)
 }
 
 /// Keep a copy of `item` in the legacy partition (single-agent guests / tests).
@@ -583,7 +600,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 fn load_copies_in(dir: &Path, partition: MirrorPartition) -> io::Result<Vec<Copy>> {
     let file = partition.mirror_file();
-    if !dir.join(file).exists() {
+    if known_absent(&dir.join(file)) {
         return Ok(Vec::new());
     }
     store::with_lock(dir, || {
@@ -604,7 +621,7 @@ fn load_copies_in(dir: &Path, partition: MirrorPartition) -> io::Result<Vec<Copy
 
 fn load_witnesses_in(dir: &Path, partition: MirrorPartition) -> io::Result<Vec<Witness>> {
     let file = partition.witness_file();
-    if !dir.join(file).exists() {
+    if known_absent(&dir.join(file)) {
         return Ok(Vec::new());
     }
     store::with_lock(dir, || {
@@ -979,7 +996,7 @@ pub(crate) fn forget_witnessed_with_gen_in(
     keep: impl Fn(&GramItem, u64) -> bool,
 ) -> io::Result<()> {
     let file = partition.witness_file();
-    if !dir.join(file).exists() {
+    if known_absent(&dir.join(file)) {
         return Ok(());
     }
     store::with_lock(dir, || {
@@ -1039,20 +1056,16 @@ pub(crate) fn migrate_legacy_guest_posts(
 ) -> io::Result<usize> {
     let mirror_file = MirrorPartition::Legacy.mirror_file();
     let witness_file = MirrorPartition::Legacy.witness_file();
-    if !dir.join(mirror_file).exists() && !dir.join(witness_file).exists() {
+    if known_absent(&dir.join(mirror_file)) && known_absent(&dir.join(witness_file)) {
         return Ok(0);
     }
     store::with_lock(dir, || {
         let mut auth_map: HashMap<String, LegacyMirrorAuthMeta> =
-            if dir.join(LEGACY_MIRROR_AUTH_FILE).exists() {
-                store::load_side_unlocked(dir, LEGACY_MIRROR_AUTH_FILE)?
-            } else {
-                HashMap::new()
-            };
+            store::load_side_unlocked(dir, LEGACY_MIRROR_AUTH_FILE)?;
         let mut auth_changed = false;
         let mut migrated = 0usize;
 
-        if dir.join(mirror_file).exists() {
+        {
             let mut copies: Vec<Copy> = store::load_side_unlocked(dir, mirror_file)?;
             let mut copies_changed = false;
             for copy in &mut copies {
@@ -1078,7 +1091,7 @@ pub(crate) fn migrate_legacy_guest_posts(
             }
         }
 
-        if dir.join(witness_file).exists() {
+        {
             let mut witnesses: Vec<Witness> = store::load_side_unlocked(dir, witness_file)?;
             let mut witnesses_changed = false;
             for witness in &mut witnesses {
@@ -1199,7 +1212,7 @@ pub(crate) fn prune_with_gen_in(
 ) -> io::Result<()> {
     let mirror_file = partition.mirror_file();
     let blobs_dir = partition.files_dir(dir);
-    if !dir.join(mirror_file).exists() && !blobs_dir.exists() {
+    if known_absent(&dir.join(mirror_file)) && known_absent(&blobs_dir) {
         return Ok(());
     }
     let dropped = store::with_lock(dir, || {
@@ -1530,6 +1543,77 @@ mod tests {
                 .len(),
             1,
             "witness must survive deferred prune"
+        );
+    }
+
+    /// A sidecar whose lookup fails with something other than `NotFound`
+    /// (here `ELOOP`) is unknown, not absent: destructive pruning and the
+    /// authorship migration defer, and restoring the sidecar keeps both rows.
+    #[test]
+    fn sidecar_lookup_error_defers_pruning_and_migration() {
+        let dir = store::tests::TempDir::new("eloop-legacy-auth-defer");
+        let mut item = item_with_file(b"hello");
+        item.direction = GramDirection::OwnerToAgent;
+        item.from = "Alice (guest)".into();
+        item.to = Some("llm-opt".into());
+        item.posted_by_guest_id = Some("guest-1".into());
+        item.file = None;
+        add_in(&dir.0, MirrorPartition::Legacy, item.clone(), None).unwrap();
+        witness_in(&dir.0, MirrorPartition::Legacy, item.clone()).unwrap();
+
+        // A rolled-back binary stripped the inline authorship; only the
+        // sidecar still names the author.
+        let mut stripped = item.clone();
+        stripped.posted_by_guest_id = None;
+        store::write_private(
+            &dir.0.join(MIRROR_FILE),
+            &serde_json::to_vec(&vec![Copy {
+                item: stripped.clone(),
+                blob: None,
+                generation: 1,
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+        store::write_private(
+            &dir.0.join(WITNESS_FILE),
+            &serde_json::to_vec(&vec![Witness {
+                item: stripped,
+                generation: 1,
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+        let sidecar = dir.0.join(LEGACY_MIRROR_AUTH_FILE);
+        let saved = std::fs::read(&sidecar).unwrap();
+        std::fs::remove_file(&sidecar).unwrap();
+        std::os::unix::fs::symlink(&sidecar, &sidecar).unwrap();
+
+        let keep = |it: &GramItem| it.posted_by_guest_id.as_deref() == Some("guest-1");
+        assert!(
+            prune_in(&dir.0, MirrorPartition::Legacy, keep).is_err(),
+            "prune_in must defer while the sidecar lookup fails"
+        );
+        assert!(
+            forget_witnessed_in(&dir.0, MirrorPartition::Legacy, keep).is_err(),
+            "forget_witnessed_in must defer while the sidecar lookup fails"
+        );
+        assert!(
+            migrate_legacy_guest_posts(&dir.0, |_| None).is_err(),
+            "the migration must not replace a sidecar it could not read"
+        );
+
+        std::fs::remove_file(&sidecar).unwrap();
+        store::write_private(&sidecar, &saved).unwrap();
+        let served = load_in(&dir.0, MirrorPartition::Legacy).unwrap();
+        assert_eq!(served.len(), 1, "copy must survive the deferred prune");
+        assert_eq!(served[0].posted_by_guest_id.as_deref(), Some("guest-1"));
+        assert_eq!(
+            witnessed_with_gen_in(&dir.0, MirrorPartition::Legacy)
+                .unwrap()
+                .len(),
+            1,
+            "witness must survive the deferred prune"
         );
     }
 

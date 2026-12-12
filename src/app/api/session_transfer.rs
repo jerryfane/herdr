@@ -122,18 +122,7 @@ impl App {
                 terminal.agent_account.clone(),
                 terminal.state,
                 terminal.managed_agent_launch_pending(),
-                terminal.session_transfer.as_ref().is_some_and(|transfer| {
-                    matches!(
-                        transfer.phase,
-                        AgentSessionTransferPhase::Preparing
-                            | AgentSessionTransferPhase::Ready
-                            | AgentSessionTransferPhase::VerifyingCutover
-                            | AgentSessionTransferPhase::LaunchingTarget
-                            | AgentSessionTransferPhase::AwaitingTarget
-                            | AgentSessionTransferPhase::RollingBack
-                    ) || (transfer.phase == AgentSessionTransferPhase::Completed
-                        && transfer.awaiting_deferred_target_report)
-                }),
+                terminal.session_transfer_active(),
                 live_cwd.unwrap_or_else(|| terminal.cwd.clone()),
                 source_transcript_path,
                 source_runtime.and_then(|runtime| runtime.cursor.clone()),

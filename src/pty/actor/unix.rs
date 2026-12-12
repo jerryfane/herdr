@@ -1257,37 +1257,10 @@ impl PtyIoActorRunner {
         };
         if Instant::now() >= *deadline {
             let enter = enter.clone();
-            let occupant_changed = self
-                .active_submission
-                .as_ref()
-                .and_then(|submission| submission.guard.as_ref())
-                .is_some_and(|guard| !(guard.occupant_unchanged)());
-            if occupant_changed {
-                let submission = self.active_submission.take().unwrap();
-                if let Some(watch) = submission
-                    .guard
-                    .as_ref()
-                    .and_then(|guard| guard.watch.as_ref())
-                {
-                    watch
-                        .abandoned
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                }
-                tracing::warn!(
-                    event = "pty.submission.withheld",
-                    subsystem = "pty",
-                    "delayed PTY input withheld: pane occupant changed during the submit delay"
-                );
-                let _ = submission.reply.send(super::SubmissionAck {
-                    text_written: submission.text_written,
-                    write_seq: submission.write_seq,
-                    result: Err(std::io::Error::new(
-                        std::io::ErrorKind::Interrupted,
-                        "pane occupant changed before prompt submission",
-                    )),
-                });
-                return true;
-            }
+            // The Enter guard (`occupant_unchanged`) runs at the Enter write
+            // boundary in `flush_pending_writes_once`, immediately before the
+            // first Enter byte, not here: the poll between scheduling and the
+            // write would let a scope change slip past a check made now.
             if enter.is_empty() {
                 let submission = self.active_submission.take().unwrap();
                 let _ = submission.reply.send(super::SubmissionAck {
@@ -1367,11 +1340,56 @@ impl PtyIoActorRunner {
         );
     }
 
+    /// The Enter guard of the active submission, checked right before the
+    /// first Enter byte is written (and on every retry after `WouldBlock`
+    /// while no Enter byte has been written).
+    fn active_submission_enter_allowed(&self) -> bool {
+        self.active_submission
+            .as_ref()
+            .and_then(|submission| submission.guard.as_ref())
+            .is_none_or(|guard| (guard.occupant_unchanged)())
+    }
+
+    fn withhold_active_submission_enter(&mut self) {
+        let Some(submission) = self.active_submission.take() else {
+            return;
+        };
+        if let Some(watch) = submission
+            .guard
+            .as_ref()
+            .and_then(|guard| guard.watch.as_ref())
+        {
+            watch
+                .abandoned
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        tracing::warn!(
+            event = "pty.submission.withheld",
+            subsystem = "pty",
+            "delayed PTY input withheld: Enter guard failed at the Enter write boundary"
+        );
+        let _ = submission.reply.send(super::SubmissionAck {
+            text_written: submission.text_written,
+            write_seq: submission.write_seq,
+            result: Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "pane occupant changed before prompt submission",
+            )),
+        });
+    }
+
     fn flush_pending_writes_once(&mut self) -> std::io::Result<FlushOutcome> {
         while let Some(front_boundary) = self.pending_writes.front().map(|write| write.boundary) {
             let is_byte_zero = self.current_write_offset == 0;
             let is_text_byte_zero =
                 front_boundary == Some(SubmissionBoundary::Text) && is_byte_zero;
+            let is_enter_byte_zero =
+                front_boundary == Some(SubmissionBoundary::Enter) && is_byte_zero;
+            if is_enter_byte_zero && !self.active_submission_enter_allowed() {
+                self.pending_writes.pop_front();
+                self.withhold_active_submission_enter();
+                return Ok(FlushOutcome::SubmissionAborted);
+            }
             if is_text_byte_zero {
                 if self.expire_active_submission_if_deadline_passed() {
                     return Ok(FlushOutcome::SubmissionAborted);
@@ -3036,6 +3054,98 @@ mod tests {
         let n2 = peer.read(&mut buf).unwrap();
         assert_eq!(&buf[..n2], b"SECOND");
 
+        handle.shutdown();
+    }
+
+    /// The Enter guard must hold at the first Enter byte: a guard that passed
+    /// when the submit delay elapsed but fails while the Enter write is
+    /// blocked (`WouldBlock`) must withhold Enter.
+    #[test]
+    fn blocked_unix_writer_rechecks_enter_guard_right_before_first_enter_byte() {
+        let (actor_socket, mut peer) = UnixStream::pair().expect("socket pair");
+        actor_socket
+            .set_nonblocking(true)
+            .expect("actor socket nonblocking");
+        // Same socket as the actor's PTY end: writing here fills the buffer
+        // the actor's Enter write needs.
+        let mut filler_end = actor_socket.try_clone().expect("clone actor socket");
+        let owned = unsafe { OwnedFd::from_raw_fd(actor_socket.into_raw_fd()) };
+        let handle = PtyIoActor::spawn(PtyIoActorConfig {
+            pane_id: 1,
+            master_fd: owned,
+            initially_quiesced: false,
+            on_read: Box::new(|_| PtyReadResult::empty()),
+            on_reader_exit: None,
+        })
+        .expect("actor spawn");
+
+        let allowed = Arc::new(AtomicBool::new(true));
+        let guard_flag = Arc::clone(&allowed);
+        let reply_rx = handle
+            .queue_user_input_submission_guarded(
+                Bytes::from_static(b"T"),
+                Bytes::from_static(b"\r"),
+                Duration::from_millis(150),
+                None,
+                Some(super::super::SubmissionGuard {
+                    before_text: None,
+                    on_first_byte_written: None,
+                    occupant_unchanged: Arc::new(move || guard_flag.load(Ordering::SeqCst)),
+                    watch: None,
+                }),
+            )
+            .expect("queue submission");
+
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut text = [0u8; 1];
+        peer.read_exact(&mut text).expect("peer reads text");
+        assert_eq!(&text, b"T");
+
+        // Fill the socket during the submit delay, so the Enter write blocks.
+        let chunk = [b'X'; 4096];
+        let mut total_filler = 0usize;
+        loop {
+            match filler_end.write(&chunk) {
+                Ok(n) => total_filler += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("filler write error: {e}"),
+            }
+        }
+        // The delay elapses (guard still true) and the Enter write blocks.
+        std::thread::sleep(Duration::from_millis(300));
+        allowed.store(false, Ordering::SeqCst);
+
+        peer.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut received = Vec::new();
+        let mut buf = [0u8; 16384];
+        loop {
+            match peer.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => received.extend_from_slice(&buf[..n]),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    break
+                }
+                Err(e) => panic!("peer read error: {e}"),
+            }
+        }
+
+        let ack = reply_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reply");
+        assert!(
+            !received.contains(&b'\r'),
+            "Enter must not be written once its guard fails while blocked"
+        );
+        assert_eq!(received.len(), total_filler);
+        assert!(ack.text_written);
+        assert_eq!(
+            ack.result.unwrap_err().kind(),
+            std::io::ErrorKind::Interrupted
+        );
         handle.shutdown();
     }
 

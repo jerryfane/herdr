@@ -209,15 +209,21 @@ impl App {
 
     /// Whether `agent` is an eligible live local member of `folder`: local
     /// (never federated), non-archived, not mid-transfer, named, and its
-    /// current live name is listed in `folder.members`.
+    /// current live name is listed in `folder.members`. A settled transfer
+    /// record (kept only to report its outcome) does not make it ineligible.
     #[cfg(unix)]
     fn is_folder_agent_eligible(
+        &self,
         folder: &crate::api::schema::AgentGroupFolder,
         agent: &crate::api::schema::AgentInfo,
     ) -> bool {
         agent.machine_id.is_none()
             && agent.archived.is_none()
-            && agent.session_transfer.is_none()
+            && !self
+                .state
+                .terminals
+                .get(agent.terminal_id.as_str())
+                .is_some_and(|terminal| terminal.session_transfer_active())
             && agent
                 .name
                 .as_deref()
@@ -303,7 +309,7 @@ impl App {
         let agent = self.agent_info(resolved.ws_idx, resolved.pane_id);
         if let Some(folder) = &folder {
             match &agent {
-                Some(agent) if Self::is_folder_agent_eligible(folder, agent) => {}
+                Some(agent) if self.is_folder_agent_eligible(folder, agent) => {}
                 Some(_) => {
                     return encode_success(
                         id,
@@ -445,7 +451,7 @@ impl App {
                     let Some(terminal) = self.state.terminals.get(terminal_id) else {
                         continue;
                     };
-                    if terminal.session_transfer.is_some() || !terminal.is_agent_terminal() {
+                    if terminal.session_transfer_active() || !terminal.is_agent_terminal() {
                         continue;
                     }
                     let Some(agent_name) = terminal
@@ -546,7 +552,7 @@ impl App {
             let Some(agent) = self.agent_info(ws_idx, pane_id) else {
                 continue;
             };
-            if !Self::is_folder_agent_eligible(&folder, &agent) {
+            if !self.is_folder_agent_eligible(&folder, &agent) {
                 continue;
             }
             let running = self.agent_pane_runs_agent(ws_idx, pane_id);
@@ -607,7 +613,7 @@ impl App {
                 let Some(agent) = self.agent_info(resolved.ws_idx, resolved.pane_id) else {
                     return Err(forbidden());
                 };
-                if !Self::is_folder_agent_eligible(&folder, &agent) {
+                if !self.is_folder_agent_eligible(&folder, &agent) {
                     return Err(forbidden());
                 }
                 if *require_running
@@ -716,7 +722,7 @@ impl App {
         let Some(terminal) = self.state.terminals.get(terminal_id) else {
             return false;
         };
-        terminal.session_transfer.is_none()
+        !terminal.session_transfer_active()
             && terminal.is_agent_terminal()
             && terminal
                 .agent_name
@@ -1075,42 +1081,33 @@ impl App {
                     let Some(live_state) = live_state.as_ref() else {
                         return false;
                     };
-                    let (current_name, renaming_from) = {
-                        let guard = live_state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if guard.removed || guard.transfer_active {
+                    live_terminal_listed_in_folder(live_state, |name, renaming_from| {
+                        let store = crate::persist::agent_groups::AgentGroupsStore::open(
+                            groups_root.clone(),
+                        );
+                        let Ok(snapshot) = store.try_get_snapshot() else {
                             return false;
-                        }
-                        match guard
-                            .agent_name
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|name| !name.is_empty())
-                        {
-                            Some(name) => (name.to_string(), guard.renaming_from.clone()),
-                            None => return false,
-                        }
-                    };
-                    let store =
-                        crate::persist::agent_groups::AgentGroupsStore::open(groups_root.clone());
-                    let Ok(snapshot) = store.try_get_snapshot() else {
-                        return false;
-                    };
-                    let Some(folder) =
-                        snapshot.folder_matching(&folder_id, Some(&folder_incarnation))
-                    else {
-                        return false;
-                    };
-                    folder.members.iter().any(|member| {
-                        member == &current_name
-                            || renaming_from.as_deref().is_some_and(|prev| member == prev)
+                        };
+                        snapshot
+                            .folder_matching(&folder_id, Some(&folder_incarnation))
+                            .is_some_and(|folder| {
+                                folder.members.iter().any(|member| {
+                                    member == name || renaming_from == Some(member.as_str())
+                                })
+                            })
                     })
                 }) as std::sync::Arc<dyn Fn() -> bool + Send + Sync>
             });
         #[cfg(not(unix))]
         let folder_scope_check: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>> = None;
-        let waiter_scope_check = folder_scope_check.clone();
+        let guest_authority = GuestWriteAuthority::new(
+            folder_scope_check,
+            params
+                .guest_prompt
+                .as_ref()
+                .map(|guest| guest.revoked.clone()),
+        );
+        let write_guard = guest_authority.as_ref().map(GuestWriteAuthority::check);
         // Start the completion waiter before submitting, so a refused thread
         // fails the request while nothing has been sent yet.
         let (handoff_tx, handoff_rx) = std::sync::mpsc::channel::<PromptSubmission>();
@@ -1179,22 +1176,8 @@ impl App {
                     tracing::debug!("app event channel closed before a prompt log entry settled");
                 }
             }
-            let response = match wait_result {
-                PromptWaitResult::Completion {
-                    result: Ok(ack), ..
-                } if !ack.text_written
-                    && ack.result.as_ref().is_err_and(|err| {
-                        err.kind() == crate::pty::actor::SUBMISSION_TEXT_UNWRITTEN
-                    })
-                    && waiter_scope_check.as_ref().is_some_and(|check| !check()) =>
-                {
-                    encode_error(id, "guest_forbidden", "guests may not call this method")
-                }
-                PromptWaitResult::Completion { result, .. } => {
-                    encode_prompt_completion_response(id, agent, result)
-                }
-                PromptWaitResult::Error { code, message } => encode_error(id, code, message),
-            };
+            let response =
+                deferred_prompt_response(id, agent, wait_result, guest_authority.as_ref());
             let _ = waiter_respond_to.send(response);
         });
         if let Err(err) = spawned {
@@ -1206,7 +1189,7 @@ impl App {
             ));
             return true;
         }
-        match self.submit_agent_prompt(validated, &params, folder_scope_check) {
+        match self.submit_agent_prompt(validated, &params, write_guard) {
             Ok(submission) => {
                 if let Err(std::sync::mpsc::SendError(submission)) = handoff_tx.send(submission) {
                     // The waiter is gone: nobody will report this submission.
@@ -2946,6 +2929,135 @@ enum PromptWaitResult {
 pub(crate) struct ActiveGuestFolderScope {
     pub(crate) folder_id: String,
     pub(crate) folder_incarnation: String,
+}
+
+/// The deferred folder-scope decision for a pinned terminal: it must be
+/// present, not mid-transfer, and named, and `listed(name, renaming_from)`
+/// (which reads the folder index) must accept its live name or the name it
+/// is being renamed from. The terminal facts are copied before the index is
+/// read; if they changed meanwhile (a cleared or new name, removal, a
+/// transfer) the decision would pair a stale name with a fresh index, so it
+/// is discarded and taken again from the new facts. A rename in progress
+/// settles within a few rounds; facts still moving after that deny.
+#[cfg(unix)]
+fn live_terminal_listed_in_folder(
+    live_state: &std::sync::Mutex<crate::terminal::state::LiveTerminalFolderState>,
+    mut listed: impl FnMut(&str, Option<&str>) -> bool,
+) -> bool {
+    const ROUNDS: usize = 3;
+    let eligibility = || {
+        let guard = live_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.removed || guard.transfer_active {
+            return None;
+        }
+        guard
+            .agent_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(|name| (name.to_string(), guard.renaming_from.clone()))
+    };
+    let Some(mut facts) = eligibility() else {
+        return false;
+    };
+    for _ in 0..ROUNDS {
+        let allowed = listed(&facts.0, facts.1.as_deref());
+        match eligibility() {
+            Some(current) if current == facts => return allowed,
+            Some(current) => facts = current,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// A guest's authority over one deferred prompt write: its folder scope, if
+/// any, and its revocation, evaluated together at every write boundary. The
+/// first refusal is recorded so the reply names the writer's actual reason
+/// instead of a later re-evaluation.
+#[derive(Clone)]
+struct GuestWriteAuthority {
+    folder_scope: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    revoked: Option<crate::api::schema::GuestRevocationCheck>,
+    refusal: std::sync::Arc<std::sync::OnceLock<&'static str>>,
+}
+
+impl GuestWriteAuthority {
+    /// `None` when the prompt carries no guest authority to enforce.
+    fn new(
+        folder_scope: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+        revoked: Option<crate::api::schema::GuestRevocationCheck>,
+    ) -> Option<Self> {
+        (folder_scope.is_some() || revoked.is_some()).then(|| Self {
+            folder_scope,
+            revoked,
+            refusal: std::sync::Arc::default(),
+        })
+    }
+
+    fn allows(&self) -> bool {
+        let refusal = if self.revoked.as_ref().is_some_and(|check| check.revoked()) {
+            "guest_revoked"
+        } else if self.folder_scope.as_ref().is_some_and(|check| !check()) {
+            "guest_forbidden"
+        } else {
+            return true;
+        };
+        let _ = self.refusal.set(refusal);
+        false
+    }
+
+    /// The write guard handed to the submission and the PTY writer.
+    fn check(&self) -> std::sync::Arc<dyn Fn() -> bool + Send + Sync> {
+        let authority = self.clone();
+        std::sync::Arc::new(move || authority.allows())
+    }
+
+    /// The error code of the first refusal, if this authority refused.
+    fn refusal(&self) -> Option<&'static str> {
+        self.refusal.get().copied()
+    }
+}
+
+/// The reply to a deferred prompt. A write withheld or aborted because the
+/// guest's authority refused it reports that refusal; any other outcome is the
+/// submission's own.
+fn deferred_prompt_response(
+    id: String,
+    agent: crate::api::schema::AgentInfo,
+    wait_result: PromptWaitResult,
+    guest_authority: Option<&GuestWriteAuthority>,
+) -> String {
+    let refused_by_guest_authority = match &wait_result {
+        PromptWaitResult::Completion {
+            result: Ok(ack), ..
+        } => {
+            !ack.text_written
+                && ack
+                    .result
+                    .as_ref()
+                    .is_err_and(|err| err.kind() == crate::pty::actor::SUBMISSION_TEXT_UNWRITTEN)
+        }
+        PromptWaitResult::Completion { result: Err(_), .. } => false,
+        PromptWaitResult::Error { code, .. } => *code == "guest_forbidden",
+    };
+    if refused_by_guest_authority {
+        if let Some(code) = guest_authority.and_then(GuestWriteAuthority::refusal) {
+            let message = match code {
+                "guest_revoked" => "guest access was revoked",
+                _ => "guests may not call this method",
+            };
+            return encode_error(id, code, message);
+        }
+    }
+    match wait_result {
+        PromptWaitResult::Completion { result, .. } => {
+            encode_prompt_completion_response(id, agent, result)
+        }
+        PromptWaitResult::Error { code, message } => encode_error(id, code, message),
+    }
 }
 
 struct DeferredAgySurveySubmit {
@@ -6782,6 +6894,134 @@ How is Antigravity doing this session? (optional)
             );
             assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\r"));
         }
+    }
+
+    /// A guest revoked after the gate admitted its prompt but before the
+    /// deferred write reaches the PTY: the writer refuses the text and the
+    /// reply says the guest was revoked.
+    #[tokio::test]
+    async fn revoked_guests_deferred_prompt_writes_nothing() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_detected_state(Some(Agent::Codex), AgentState::Idle);
+        let (runtime, mut rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        let response = run_deferred_agent_prompt(
+            &mut app,
+            "req-revoked",
+            AgentPromptParams {
+                target: "reviewer".into(),
+                text: "Ana (via HerdrUp): fix the build".into(),
+                wait: None,
+                input_source: None,
+                guest_prompt: Some(crate::api::schema::GuestPromptContext {
+                    id: "guest-1".into(),
+                    name: "Ana".into(),
+                    raw_text: "fix the build".into(),
+                    revoked: crate::api::schema::GuestRevocationCheck::new(|| true),
+                }),
+                expected_occupant: None,
+            },
+        );
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(response["error"]["code"], "guest_revoked", "{response}");
+        assert!(
+            rx.try_recv().is_err(),
+            "a revoked guest's prompt must not reach the PTY"
+        );
+    }
+
+    /// The reply names the refusal the writer actually made: a write withheld
+    /// by another guard stays that guard's failure even when the folder scope
+    /// is lost before the reply, and a scope refusal stays `guest_forbidden`
+    /// even when membership returns before the reply.
+    #[tokio::test]
+    async fn deferred_prompt_reply_reports_the_writers_own_refusal() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_detected_state(Some(Agent::Claude), AgentState::Idle);
+        let agent = app.agent_info(0, pane_id).expect("agent info");
+        let (runtime, _rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        let input = runtime.direct_input_handle();
+        let unwritten = || PromptWaitResult::Completion {
+            result: Ok(crate::pty::SubmissionAck::unwritten(
+                crate::pty::actor::submission_text_unwritten(&std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "pane state changed before prompt text write",
+                )),
+            )),
+            attribution: Box::new(PromptAttributionState::new(
+                terminal_id.to_string(),
+                runtime.epoch(),
+                Agent::Claude,
+                crate::terminal::fresh_composer_attempt_id(),
+                std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                crate::terminal::TurnOrigin::Other,
+                std::sync::Arc::new(crate::terminal::PromptSubmitWatch::default()),
+                false,
+                std::sync::Arc::new(|| {
+                    (
+                        crate::pane::TerminalComposerFrame {
+                            screen: String::new(),
+                            cursor: None,
+                            frame_stable: true,
+                        },
+                        0,
+                    )
+                }),
+                input.clone(),
+                std::sync::Arc::clone(&app.byte_zero_attribution_queue),
+                app.event_tx.clone(),
+            )),
+        };
+        let in_folder = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let scope_member = std::sync::Arc::clone(&in_folder);
+        let authority = |member: std::sync::Arc<std::sync::atomic::AtomicBool>| {
+            GuestWriteAuthority::new(
+                Some(std::sync::Arc::new(move || {
+                    member.load(std::sync::atomic::Ordering::SeqCst)
+                })),
+                None,
+            )
+            .unwrap()
+        };
+
+        // The guest authority allowed the write; another guard withheld it.
+        let allowed = authority(scope_member);
+        assert!(allowed.check()());
+        in_folder.store(false, std::sync::atomic::Ordering::SeqCst);
+        let reply: serde_json::Value = serde_json::from_str(&deferred_prompt_response(
+            "req-other-guard".into(),
+            agent.clone(),
+            unwritten(),
+            Some(&allowed),
+        ))
+        .unwrap();
+        assert_eq!(reply["error"]["code"], "agent_prompt_failed", "{reply}");
+
+        // The folder scope withheld the write; membership is back by the reply.
+        let refused = authority(std::sync::Arc::clone(&in_folder));
+        assert!(!refused.check()());
+        in_folder.store(true, std::sync::atomic::Ordering::SeqCst);
+        let reply: serde_json::Value = serde_json::from_str(&deferred_prompt_response(
+            "req-scope".into(),
+            agent,
+            unwritten(),
+            Some(&refused),
+        ))
+        .unwrap();
+        assert_eq!(reply["error"]["code"], "guest_forbidden", "{reply}");
     }
 
     #[test]
@@ -12646,6 +12886,7 @@ How is Antigravity doing this session? (optional)
                         id: "guest-1".into(),
                         name: "Ana".into(),
                         raw_text: "fix the build".into(),
+                        revoked: crate::api::schema::GuestRevocationCheck::new(|| false),
                     }),
                     expected_occupant: None,
                 },
@@ -13884,5 +14125,132 @@ Help us improve:\r\n\
             "Enter MUST NOT be written after agent was removed from folder during submit delay"
         );
         let _ = std::fs::remove_dir_all(&groups_root);
+    }
+
+    /// A deferred folder decision whose index read races a change to the
+    /// terminal's name (cleared, or renamed without moving the folder entry)
+    /// must be discarded rather than pair the stale name with the fresh index.
+    #[cfg(unix)]
+    #[test]
+    fn deferred_folder_decision_discards_index_read_racing_a_name_change() {
+        let live = std::sync::Mutex::new(crate::terminal::state::LiveTerminalFolderState {
+            agent_name: Some("alpha".into()),
+            ..Default::default()
+        });
+        assert!(
+            !live_terminal_listed_in_folder(&live, |name, _| {
+                live.lock().unwrap().agent_name = None;
+                name == "alpha"
+            }),
+            "a name cleared during the index read must deny"
+        );
+        live.lock().unwrap().agent_name = Some("alpha".into());
+        assert!(
+            !live_terminal_listed_in_folder(&live, |name, _| {
+                live.lock().unwrap().agent_name = Some("beta".into());
+                name == "alpha"
+            }),
+            "a name changed during the index read must deny"
+        );
+        assert!(
+            live_terminal_listed_in_folder(&live, |name, _| name == "beta"),
+            "a stable listed name is allowed"
+        );
+    }
+
+    /// A settled session transfer record (kept only to report `Completed`,
+    /// `RolledBack` or `Failed`) must not keep a folder member hidden, in the
+    /// app-loop checks or in the mirrored state the deferred guard reads;
+    /// a live transfer still does.
+    #[cfg(unix)]
+    #[test]
+    fn settled_session_transfer_keeps_folder_member_eligible() {
+        use crate::api::schema::AgentSessionTransferPhase as Phase;
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_agent_name("alpha".into());
+        let folder = crate::api::schema::AgentGroupFolder {
+            id: "f1".into(),
+            name: "Reviews".into(),
+            order: 0,
+            members: vec!["alpha".into()],
+        };
+        let source_session = crate::agent_resume::PersistedAgentSession {
+            source: "herdr:claude".into(),
+            agent: "claude".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::id("source-session").unwrap(),
+        };
+        for (phase, awaiting_report, eligible) in [
+            (Phase::Completed, false, true),
+            (Phase::RolledBack, false, true),
+            (Phase::Failed, false, true),
+            (Phase::Completed, true, false),
+            (Phase::AwaitingTarget, false, false),
+            (Phase::RollingBack, false, false),
+        ] {
+            let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+            terminal.session_transfer = Some(crate::session_transfer::RuntimeSessionTransfer {
+                id: "transfer-1".into(),
+                source_kind: crate::session_transfer::HarnessKind::Claude,
+                source_session: source_session.clone(),
+                source_account: None,
+                source_config_home: std::path::PathBuf::from("/tmp/claude-source"),
+                source_sessions_root: std::path::PathBuf::from("/tmp/claude-source"),
+                source_cursor: None,
+                source_process_pid: None,
+                target_kind: crate::session_transfer::HarnessKind::Codex,
+                target_account: None,
+                target_config_home: std::path::PathBuf::from("/tmp/codex-target"),
+                target_sessions_root: std::path::PathBuf::from("/tmp/codex-target"),
+                phase,
+                message_count: 0,
+                omissions: Default::default(),
+                error: None,
+                source_path: None,
+                source_fingerprint: None,
+                target_session_ref: None,
+                target_cursor: None,
+                target_transcript_path: None,
+                target_fingerprint: None,
+                target_deadline: None,
+                target_process: None,
+                source_rollback_process: None,
+                verification_in_flight: None,
+                verification_observation_deadline: None,
+                awaiting_deferred_target_report: awaiting_report,
+                target_report_accepted: false,
+            });
+            terminal.sync_live_folder_state();
+            let mirrored_active = terminal.live_folder_state().lock().unwrap().transfer_active;
+            let label = format!("{phase:?} (awaiting report: {awaiting_report})");
+            assert_eq!(
+                !mirrored_active, eligible,
+                "deferred guard mirror for {label}"
+            );
+            assert_eq!(
+                app.terminal_matches_folder(0, pane_id, &folder),
+                eligible,
+                "folder pre-filter for {label}"
+            );
+            let agent = app.agent_info(0, pane_id).unwrap();
+            assert_eq!(
+                app.is_folder_agent_eligible(&folder, &agent),
+                eligible,
+                "folder eligibility for {label}"
+            );
+            let occupants = app.folder_member_occupants_map(std::slice::from_ref(&folder));
+            assert_eq!(
+                !occupants["f1"].is_empty(),
+                eligible,
+                "folder occupants for {label}"
+            );
+        }
     }
 }

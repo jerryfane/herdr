@@ -778,6 +778,30 @@ pub(crate) static FAIL_STORE_WRITE_PATH: LazyLock<Mutex<HashSet<PathBuf>>> =
 pub(crate) static FAIL_STORE_REMOVE_PATH: LazyLock<Mutex<HashSet<PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
+#[cfg(test)]
+pub(crate) static FAIL_DIR_SYNC_PATH: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Make the renames and unlinks already done in `dir` survive a system crash:
+/// a file's own `fsync` does not persist its directory entry.
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    {
+        let mut fail = FAIL_DIR_SYNC_PATH
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if fail.remove(dir) {
+            return Err(io::Error::other("injected directory sync failure"));
+        }
+    }
+    fs::File::open(dir)?.sync_all()
+}
+
+/// The directory holding `path`, for [`sync_dir`].
+fn parent_dir(path: &Path) -> &Path {
+    path.parent().unwrap_or_else(|| Path::new("."))
+}
+
 fn write_store_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     #[cfg(test)]
     {
@@ -806,6 +830,59 @@ fn remove_store_file(path: &Path) -> io::Result<()> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
     }
+}
+
+/// Drop unused invites past [`EXPIRED_INVITE_RETENTION_MS`].
+fn retain_live_invites(invites: &mut Vec<InviteRecord>, now: u64) {
+    invites.retain(|invite| {
+        invite.used_by.is_some()
+            || invite
+                .expires_ms
+                .saturating_add(EXPIRED_INVITE_RETENTION_MS)
+                > now
+    });
+}
+
+/// The retention every commit of `guests.json` applies.
+fn retain_legacy(store: &mut GuestStore, now: u64) {
+    retain_live_invites(&mut store.invites, now);
+    super::owner::prune(&mut store.owners, now);
+}
+
+/// The retention every commit of `folder_guests.json` applies.
+fn retain_folder(store: &mut FolderGuestStore, now: u64) {
+    retain_live_invites(&mut store.invites, now);
+}
+
+/// Replace `guests.json` with `store` and drop the cached stores.
+fn write_legacy_unlocked(dir: &Path, store: &GuestStore) -> io::Result<()> {
+    write_store_file(&dir.join(GUESTS_FILE), &serde_json::to_vec_pretty(store)?)?;
+    invalidate_store_cache(dir);
+    Ok(())
+}
+
+/// Replace `folder_guests.json` with `store` and drop the cached stores.
+fn write_folder_unlocked(dir: &Path, store: &FolderGuestStore) -> io::Result<()> {
+    write_store_file(
+        &dir.join(FOLDER_GUESTS_FILE),
+        &serde_json::to_vec_pretty(store)?,
+    )?;
+    invalidate_store_cache(dir);
+    Ok(())
+}
+
+/// Commit a changed `guests.json` alone, under the already-held store lock:
+/// its retention, then the write. The one single-partition commit path, so a
+/// caller choosing the partition never re-implements its rules.
+fn commit_legacy_unlocked(dir: &Path, store: &mut GuestStore) -> io::Result<()> {
+    retain_legacy(store, now_ms());
+    write_legacy_unlocked(dir, store)
+}
+
+/// [`commit_legacy_unlocked`] for `folder_guests.json`.
+fn commit_folder_unlocked(dir: &Path, store: &mut FolderGuestStore) -> io::Result<()> {
+    retain_folder(store, now_ms());
+    write_folder_unlocked(dir, store)
 }
 
 fn partition_store(store: &GuestStore) -> (GuestStore, FolderGuestStore) {
@@ -1057,17 +1134,23 @@ fn apply_pending_tx_legacy_unlocked(dir: &Path, tx: &PendingStoreTx) -> io::Resu
 }
 
 /// Retire `store-tx.json` after its commit or rollback finished: try to unlink
-/// it first; if unlink fails, durably mark `completed: true` in `store-tx.json`
-/// so no later read can replay the stale snapshot over a newer mutation. Returns
-/// `Err` if neither unlink nor durable completion succeeds (failing closed so
-/// newer mutations cannot proceed behind an active journal).
+/// it durably (the directory synced) first; if that fails, durably mark
+/// `completed: true` in `store-tx.json` so no later read, even after a system
+/// crash, can replay the stale snapshot over a newer mutation. Returns `Err`
+/// if neither durable unlink nor durable completion succeeds (failing closed
+/// so newer mutations cannot proceed behind an active journal).
 fn retire_pending_tx_unlocked(tx_path: &Path, tx: &PendingStoreTx) -> io::Result<()> {
-    if remove_store_file(tx_path).is_ok() {
+    let dir = parent_dir(tx_path);
+    if remove_store_file(tx_path)
+        .and_then(|()| sync_dir(dir))
+        .is_ok()
+    {
         return Ok(());
     }
     let mut completed = tx.clone();
     completed.completed = true;
-    write_store_file(tx_path, &serde_json::to_vec_pretty(&completed)?)
+    write_store_file(tx_path, &serde_json::to_vec_pretty(&completed)?)?;
+    sync_dir(dir)
 }
 
 fn recover_pending_tx_unlocked(dir: &Path) -> io::Result<()> {
@@ -1086,6 +1169,9 @@ fn recover_pending_tx_unlocked(dir: &Path) -> io::Result<()> {
     if !tx.folder.guests.is_empty() || !tx.folder.invites.is_empty() || folder_path.exists() {
         write_store_file(&folder_path, &serde_json::to_vec_pretty(&tx.folder)?)?;
     }
+    // The finished store files must be durable before the journal that would
+    // finish them again is gone.
+    sync_dir(dir)?;
     retire_pending_tx_unlocked(&tx_path, &tx)?;
     invalidate_store_cache(dir);
     Ok(())
@@ -1109,22 +1195,45 @@ fn recover_pending_tx_legacy_only_unlocked(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn load_legacy_store_unlocked(dir: &Path) -> io::Result<GuestStore> {
+/// One partition file: `None` when it does not exist.
+fn read_partition_unlocked<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    read_private(path)?
+        .map(|bytes| {
+            serde_json::from_slice(&bytes)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+        })
+        .transpose()
+}
+
+/// `guests.json` after journal recovery: `None` when it does not exist.
+fn read_legacy_store_unlocked(dir: &Path) -> io::Result<Option<GuestStore>> {
     recover_pending_tx_legacy_only_unlocked(dir)?;
-    match read_private(&dir.join(GUESTS_FILE))? {
-        Some(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err)),
-        None => Ok(GuestStore::default()),
-    }
+    read_partition_unlocked(&dir.join(GUESTS_FILE))
+}
+
+/// `folder_guests.json` after journal recovery: `None` when it does not exist.
+fn read_folder_store_unlocked(dir: &Path) -> io::Result<Option<FolderGuestStore>> {
+    recover_pending_tx_unlocked(dir)?;
+    read_partition_unlocked(&dir.join(FOLDER_GUESTS_FILE))
+}
+
+fn load_legacy_store_unlocked(dir: &Path) -> io::Result<GuestStore> {
+    Ok(read_legacy_store_unlocked(dir)?.unwrap_or_default())
 }
 
 fn load_folder_store_unlocked(dir: &Path) -> io::Result<FolderGuestStore> {
-    recover_pending_tx_unlocked(dir)?;
-    match read_private(&dir.join(FOLDER_GUESTS_FILE))? {
-        Some(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err)),
-        None => Ok(FolderGuestStore::default()),
-    }
+    Ok(read_folder_store_unlocked(dir)?.unwrap_or_default())
+}
+
+/// `guests.json` for a destructive cleanup: `None` while the file is absent,
+/// so a store missing mid-restore is never mistaken for one without guests.
+pub(crate) fn load_existing_legacy_store(dir: &Path) -> io::Result<Option<GuestStore>> {
+    with_lock(dir, || read_legacy_store_unlocked(dir))
+}
+
+/// [`load_existing_legacy_store`] for `folder_guests.json`.
+pub(crate) fn load_existing_folder_store(dir: &Path) -> io::Result<Option<FolderGuestStore>> {
+    with_lock(dir, || read_folder_store_unlocked(dir))
 }
 
 /// Check under an already-held [`with_lock`] whether `guest_id` is currently
@@ -1239,16 +1348,8 @@ fn write_store_diff_unlocked(
 
     match (legacy_changed, folder_changed) {
         (false, false) => Ok(()),
-        (true, false) => {
-            write_store_file(&guests_path, &serde_json::to_vec_pretty(legacy_after)?)?;
-            invalidate_store_cache(dir);
-            Ok(())
-        }
-        (false, true) => {
-            write_store_file(&folder_path, &serde_json::to_vec_pretty(folder_after)?)?;
-            invalidate_store_cache(dir);
-            Ok(())
-        }
+        (true, false) => write_legacy_unlocked(dir, legacy_after),
+        (false, true) => write_folder_unlocked(dir, folder_after),
         (true, true) => {
             let legacy_bytes = serde_json::to_vec_pretty(legacy_after)?;
             let folder_bytes = serde_json::to_vec_pretty(folder_after)?;
@@ -1267,6 +1368,13 @@ fn write_store_diff_unlocked(
             };
             let tx_bytes = serde_json::to_vec_pretty(&pending_tx)?;
             write_store_file(&tx_path, &tx_bytes)?;
+            // The journal must be durable before either store file changes,
+            // or a crash could keep one half of the commit with nothing to
+            // finish or undo it.
+            if let Err(err) = sync_dir(dir) {
+                let _ = remove_store_file(&tx_path);
+                return Err(err);
+            }
             if let Err(err) = write_store_file(&guests_path, &legacy_bytes) {
                 let _ = retire_pending_tx_unlocked(&tx_path, &pending_tx);
                 invalidate_store_cache(dir);
@@ -1287,8 +1395,11 @@ fn write_store_diff_unlocked(
                 invalidate_store_cache(dir);
                 return Err(err);
             }
-            retire_pending_tx_unlocked(&tx_path, &pending_tx)?;
             invalidate_store_cache(dir);
+            // Both files are committed; until their entries are durable the
+            // journal stays active, so a crash rolls forward to this pair.
+            sync_dir(dir)?;
+            retire_pending_tx_unlocked(&tx_path, &pending_tx)?;
             Ok(())
         }
     }
@@ -1402,18 +1513,7 @@ pub(crate) fn update_legacy_store<T>(
         let mut store = load_legacy_store_unlocked(dir)?;
         let (value, changed) = mutate(&mut store);
         if changed {
-            let now = now_ms();
-            store.invites.retain(|invite| {
-                invite.used_by.is_some()
-                    || invite
-                        .expires_ms
-                        .saturating_add(EXPIRED_INVITE_RETENTION_MS)
-                        > now
-            });
-            super::owner::prune(&mut store.owners, now);
-            let guests_path = dir.join(GUESTS_FILE);
-            write_store_file(&guests_path, &serde_json::to_vec_pretty(&store)?)?;
-            invalidate_store_cache(dir);
+            commit_legacy_unlocked(dir, &mut store)?;
         }
         Ok(value)
     })
@@ -1556,23 +1656,10 @@ fn update_partitions<T>(
             }
             let now = now_ms();
             if legacy_mutated {
-                legacy_after.invites.retain(|invite| {
-                    invite.used_by.is_some()
-                        || invite
-                            .expires_ms
-                            .saturating_add(EXPIRED_INVITE_RETENTION_MS)
-                            > now
-                });
-                super::owner::prune(&mut legacy_after.owners, now);
+                retain_legacy(&mut legacy_after, now);
             }
             if folder_mutated {
-                folder_after.invites.retain(|invite| {
-                    invite.used_by.is_some()
-                        || invite
-                            .expires_ms
-                            .saturating_add(EXPIRED_INVITE_RETENTION_MS)
-                            > now
-                });
+                retain_folder(&mut folder_after, now);
             }
             write_store_diff_unlocked(
                 dir,
@@ -2525,10 +2612,23 @@ pub(crate) enum Revoked {
     Guest(GuestRecord),
     Invite(InviteRecord),
     Person(Vec<GuestRecord>),
-    /// The person's single-agent shares in `guests.json` were revoked (these
-    /// records), but `folder_guests.json` could not be read or written, so any
-    /// folder shares of theirs may still be active. Carries the store error.
-    PersonIncomplete(Vec<GuestRecord>, String),
+    /// The person's shares in one partition were revoked (`revoked`), but the
+    /// `uncommitted` partition could not be read or written, so shares of
+    /// theirs there may still be active. Carries the store error.
+    PersonIncomplete {
+        revoked: Vec<GuestRecord>,
+        uncommitted: StorePartition,
+        error: String,
+    },
+}
+
+/// One of the two guest store files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StorePartition {
+    /// `guests.json`: single-agent shares.
+    SingleAgent,
+    /// `folder_guests.json`: folder shares.
+    Folder,
 }
 
 /// Revoke a guest, a person's guests, or delete an invite. `None` when the
@@ -2536,9 +2636,9 @@ pub(crate) enum Revoked {
 ///
 /// Revoking a guest or an invite commits through [`update_partitions`], so a
 /// damaged `folder_guests.json` never blocks one `guests.json` holds. A
-/// person's shares are revoked one partition at a time: a folder half that
-/// cannot be read or written never rolls back (or blocks) the single-agent
-/// half, and the result says so.
+/// person's shares are revoked one partition at a time and both are always
+/// attempted: a half that cannot be read or written never rolls back (or
+/// blocks) the other, and the result names the one that did not commit.
 pub(crate) fn revoke_in(
     dir: &Path,
     target: RevokeTarget<'_>,
@@ -2590,35 +2690,47 @@ pub(crate) fn revoke_in(
                 }
                 (known, revoked)
             }
-            let mut legacy = load_legacy_store_unlocked(dir)?;
-            let (legacy_known, mut revoked) = revoke_person(&mut legacy.guests, person, now);
-            if !revoked.is_empty() {
-                write_store_file(&dir.join(GUESTS_FILE), &serde_json::to_vec_pretty(&legacy)?)?;
-                invalidate_store_cache(dir);
-            }
-            let folder = (|| {
-                let mut folder = load_folder_store_unlocked(dir)?;
-                let (known, folder_revoked) = revoke_person(&mut folder.guests, person, now);
-                if !folder_revoked.is_empty() {
-                    write_store_file(
-                        &dir.join(FOLDER_GUESTS_FILE),
-                        &serde_json::to_vec_pretty(&folder)?,
-                    )?;
-                    invalidate_store_cache(dir);
+            let legacy = load_legacy_store_unlocked(dir).and_then(|mut legacy| {
+                let (known, revoked) = revoke_person(&mut legacy.guests, person, now);
+                if !revoked.is_empty() {
+                    commit_legacy_unlocked(dir, &mut legacy)?;
                 }
-                io::Result::Ok((known, folder_revoked))
-            })();
-            match folder {
-                Ok((folder_known, folder_revoked)) => {
+                Ok((known, revoked))
+            });
+            let folder = load_folder_store_unlocked(dir).and_then(|mut folder| {
+                let (known, revoked) = revoke_person(&mut folder.guests, person, now);
+                if !revoked.is_empty() {
+                    commit_folder_unlocked(dir, &mut folder)?;
+                }
+                Ok((known, revoked))
+            });
+            let incomplete = |(known, revoked): (bool, Vec<GuestRecord>),
+                              uncommitted: StorePartition,
+                              err: io::Error| {
+                // The person is known: report what was revoked so its live
+                // sessions close, and which shares may remain. Unknown to the
+                // committed half, the person cannot be resolved at all.
+                if known {
+                    Ok(Some(Revoked::PersonIncomplete {
+                        revoked,
+                        uncommitted,
+                        error: err.to_string(),
+                    }))
+                } else {
+                    Err(err)
+                }
+            };
+            match (legacy, folder) {
+                (Ok((legacy_known, mut revoked)), Ok((folder_known, folder_revoked))) => {
                     revoked.extend(folder_revoked);
                     Ok((legacy_known || folder_known).then_some(Revoked::Person(revoked)))
                 }
-                // The person is known: report what was revoked so its live
-                // sessions close, and that folder shares may remain.
-                Err(err) if legacy_known => {
-                    Ok(Some(Revoked::PersonIncomplete(revoked, err.to_string())))
-                }
-                Err(err) => Err(err),
+                (Ok(legacy), Err(err)) => incomplete(legacy, StorePartition::Folder, err),
+                (Err(err), Ok(folder)) => incomplete(folder, StorePartition::SingleAgent, err),
+                (Err(legacy_err), Err(folder_err)) => Err(io::Error::new(
+                    legacy_err.kind(),
+                    format!("single-agent shares: {legacy_err}; folder shares: {folder_err}"),
+                )),
             }
         }),
     }
@@ -3624,7 +3736,12 @@ pub(crate) mod tests {
             at(5_000),
         )
         .expect("the single-agent half of a person revoke commits on its own");
-        let Some(Revoked::PersonIncomplete(records, _)) = partial else {
+        let Some(Revoked::PersonIncomplete {
+            revoked: records,
+            uncommitted: StorePartition::Folder,
+            ..
+        }) = partial
+        else {
             panic!("expected an incomplete person revoke, got {partial:?}");
         };
         assert_eq!(
@@ -4437,7 +4554,12 @@ pub(crate) mod tests {
             single_agent_guest_with_damaged_folder_store("damaged-folder-revoke-person");
         let revoked = revoke_in(&dir.0, RevokeTarget::Person(guest.person()), now + 30)
             .expect("a known person's single-agent shares are revoked despite the damaged store");
-        let Some(Revoked::PersonIncomplete(records, _)) = revoked else {
+        let Some(Revoked::PersonIncomplete {
+            revoked: records,
+            uncommitted: StorePartition::Folder,
+            ..
+        }) = revoked
+        else {
             panic!("expected an incomplete person revoke, got {revoked:?}");
         };
         assert_eq!(records.len(), 1);
@@ -4446,5 +4568,232 @@ pub(crate) mod tests {
 
         // A person unknown to guests.json cannot be resolved without the folder store.
         assert!(revoke_in(&dir.0, RevokeTarget::Person("nobody-0123456789"), now + 40).is_err());
+    }
+
+    /// A single-agent share and a folder share of one person (same device).
+    fn person_with_both_partitions(name: &str) -> (TempDir, GuestRecord, GuestRecord) {
+        let dir = TempDir::new(name);
+        let single_inv = invite(&dir.0, at(1_000));
+        let AdmitOutcome::Accepted {
+            guest: single_guest,
+            ..
+        } = accept(&single_inv, &[41; 32], at(2_000), &dir.0)
+        else {
+            panic!("expected single guest acceptance");
+        };
+        let folder_inv = create_invite_with_incarnation(
+            &dir.0,
+            "folder-guest",
+            GuestGrantInfo::folder("f1".into(), "Reviews".into()),
+            Some("inc-1".into()),
+            "Jerry",
+            "Mac",
+            0,
+            3600,
+            true,
+            at(3_000),
+        )
+        .unwrap();
+        let folder_hello = serde_json::json!({
+            "v": 1,
+            "invite_id": folder_inv.record.invite_id,
+            "secret": folder_inv.secret,
+            "device": "iPhone"
+        });
+        let AdmitOutcome::Accepted {
+            guest: folder_guest,
+            ..
+        } = admit_in(
+            &dir.0,
+            &[41; 32],
+            &folder_hello,
+            &AccountHello::Absent,
+            at(4_000),
+        )
+        .unwrap()
+        else {
+            panic!("expected folder guest acceptance");
+        };
+        assert_eq!(single_guest.person(), folder_guest.person());
+        (dir, single_guest, folder_guest)
+    }
+
+    /// A `guests.json` write failure never skips the person's folder shares:
+    /// both partitions are attempted and the result names the one that did
+    /// not commit.
+    #[test]
+    fn person_revoke_commits_folder_shares_when_guests_json_write_fails() {
+        let (dir, single_guest, folder_guest) =
+            person_with_both_partitions("person-revoke-legacy-write-fails");
+        FAIL_STORE_WRITE_PATH
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(dir.0.join(GUESTS_FILE));
+        let revoked = revoke_in(
+            &dir.0,
+            RevokeTarget::Person(single_guest.person()),
+            at(5_000),
+        )
+        .expect("the folder half of a person revoke commits on its own");
+        let Some(Revoked::PersonIncomplete {
+            revoked: records,
+            uncommitted: StorePartition::SingleAgent,
+            ..
+        }) = revoked
+        else {
+            panic!("expected the single-agent half reported uncommitted, got {revoked:?}");
+        };
+        assert_eq!(
+            records
+                .iter()
+                .map(|guest| guest.guest_id.as_str())
+                .collect::<Vec<_>>(),
+            [folder_guest.guest_id.as_str()]
+        );
+        assert!(is_revoked(
+            &dir.0,
+            &folder_guest.guest_id,
+            &folder_guest.fingerprint
+        ));
+        assert!(!is_revoked(
+            &dir.0,
+            &single_guest.guest_id,
+            &single_guest.fingerprint
+        ));
+
+        // Retried once `guests.json` is writable, the person is fully revoked.
+        let retried = revoke_in(
+            &dir.0,
+            RevokeTarget::Person(single_guest.person()),
+            at(6_000),
+        )
+        .unwrap();
+        let Some(Revoked::Person(records)) = retried else {
+            panic!("expected a complete person revoke, got {retried:?}");
+        };
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].guest_id, single_guest.guest_id);
+    }
+
+    /// A person revoke commits each partition through its one commit path, so
+    /// it applies the same retention as every other mutation.
+    #[test]
+    fn person_revoke_applies_partition_retention() {
+        let (dir, single_guest, _) = person_with_both_partitions("person-revoke-retention");
+        // Plant an unused invite long past retention in each partition,
+        // written directly so no commit has pruned it yet.
+        fn plant_stale(invites: &mut Vec<InviteRecord>, id: &str) {
+            let mut stale = invites[0].clone();
+            stale.invite_id = id.into();
+            stale.used_by = None;
+            stale.short = None;
+            stale.expires_ms = 1;
+            invites.push(stale);
+        }
+        let mut legacy: GuestStore =
+            serde_json::from_slice(&fs::read(dir.0.join(GUESTS_FILE)).unwrap()).unwrap();
+        plant_stale(&mut legacy.invites, "stale-legacy");
+        write_private(
+            &dir.0.join(GUESTS_FILE),
+            &serde_json::to_vec_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+        let mut folder: FolderGuestStore =
+            serde_json::from_slice(&fs::read(dir.0.join(FOLDER_GUESTS_FILE)).unwrap()).unwrap();
+        plant_stale(&mut folder.invites, "stale-folder");
+        write_private(
+            &dir.0.join(FOLDER_GUESTS_FILE),
+            &serde_json::to_vec_pretty(&folder).unwrap(),
+        )
+        .unwrap();
+
+        revoke_in(
+            &dir.0,
+            RevokeTarget::Person(single_guest.person()),
+            at(5_000),
+        )
+        .unwrap();
+        let store = load_store(&dir.0).unwrap();
+        let ids: Vec<_> = store.invites.iter().map(|i| i.invite_id.as_str()).collect();
+        assert!(
+            !ids.contains(&"stale-legacy") && !ids.contains(&"stale-folder"),
+            "expired invites past retention must be dropped by the revoke's commits: {ids:?}"
+        );
+    }
+
+    /// Retiring the journal is durable: when the directory entry of the unlink
+    /// cannot be synced, the journal is durably marked completed instead, so a
+    /// crash cannot bring back an active journal behind a newer mutation.
+    #[test]
+    fn journal_retirement_falls_back_to_completed_marker_without_directory_sync() {
+        let dir = TempDir::new("journal-retire-dir-sync");
+        ensure_dir(&dir.0).unwrap();
+        let tx_path = dir.0.join(STORE_TX_FILE);
+        let tx = PendingStoreTx {
+            pre_legacy_sha256: None,
+            post_legacy_sha256: None,
+            legacy_ops: Vec::new(),
+            legacy: GuestStore::default(),
+            folder: FolderGuestStore::default(),
+            completed: false,
+        };
+        write_private(&tx_path, &serde_json::to_vec_pretty(&tx).unwrap()).unwrap();
+        FAIL_DIR_SYNC_PATH
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(dir.0.clone());
+        retire_pending_tx_unlocked(&tx_path, &tx).unwrap();
+        let marker: PendingStoreTx =
+            serde_json::from_slice(&fs::read(&tx_path).expect("completed marker written")).unwrap();
+        assert!(marker.completed);
+    }
+
+    /// The journal is durable before either store file changes: when its
+    /// directory entry cannot be synced, the mixed-scope commit aborts with
+    /// both store files and no journal left behind.
+    #[test]
+    fn mixed_scope_commit_aborts_when_journal_installation_is_not_durable() {
+        let (dir, single_guest, folder_guest) =
+            person_with_both_partitions("journal-install-dir-sync");
+        let legacy_before = fs::read(dir.0.join(GUESTS_FILE)).unwrap();
+        let folder_before = fs::read(dir.0.join(FOLDER_GUESTS_FILE)).unwrap();
+        let mut legacy_after: GuestStore = serde_json::from_slice(&legacy_before).unwrap();
+        legacy_after.guests[0].share_gram = !legacy_after.guests[0].share_gram;
+        let mut folder_after: FolderGuestStore = serde_json::from_slice(&folder_before).unwrap();
+        folder_after.guests[0].share_gram = !folder_after.guests[0].share_gram;
+        FAIL_DIR_SYNC_PATH
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(dir.0.clone());
+        let result = with_lock(&dir.0, || {
+            write_store_diff_unlocked(
+                &dir.0,
+                &serde_json::from_slice(&legacy_before).unwrap(),
+                &serde_json::from_slice(&folder_before).unwrap(),
+                &legacy_after,
+                &folder_after,
+                None,
+            )
+        });
+        assert!(
+            result.is_err(),
+            "a journal that is not durable aborts the commit"
+        );
+        assert!(!dir.0.join(STORE_TX_FILE).exists());
+        assert_eq!(fs::read(dir.0.join(GUESTS_FILE)).unwrap(), legacy_before);
+        assert_eq!(
+            fs::read(dir.0.join(FOLDER_GUESTS_FILE)).unwrap(),
+            folder_before
+        );
+        assert!(!is_revoked(
+            &dir.0,
+            &single_guest.guest_id,
+            &single_guest.fingerprint
+        ));
+        assert!(!is_revoked(
+            &dir.0,
+            &folder_guest.guest_id,
+            &folder_guest.fingerprint
+        ));
     }
 }

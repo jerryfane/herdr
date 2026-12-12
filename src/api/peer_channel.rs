@@ -35,7 +35,6 @@ use std::ops::Range;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -163,7 +162,7 @@ impl PeerChannel {
             .connection
             .take();
         // Outside the lock: with no lease holding it, dropping it stops the
-        // bridge and joins its reader here.
+        // bridge here.
         drop(retired);
     }
 
@@ -510,11 +509,13 @@ struct Reply {
     id: Range<usize>,
 }
 
-/// One running `api-bridge --multi` process and its reader thread.
+/// One running `api-bridge --multi` process. Its reader thread is detached:
+/// it ends on its own once the process output closes, which a descendant
+/// still holding stdout can delay well past the kill, so dropping a
+/// connection never waits for it.
 struct Connection {
     shared: Arc<ConnectionShared>,
     stdin: Mutex<Option<ChildStdin>>,
-    reader: Mutex<Option<JoinHandle<()>>>,
 }
 
 struct ConnectionShared {
@@ -646,21 +647,17 @@ impl Connection {
             child: Mutex::new(child),
         });
         let reader_shared = Arc::clone(&shared);
-        let reader = std::thread::Builder::new()
+        if let Err(error) = std::thread::Builder::new()
             .name("herdr-peer-channel".into())
-            .spawn(move || read_replies(stdout, &reader_shared));
-        let reader = match reader {
-            Ok(reader) => reader,
-            Err(error) => {
-                shared.kill();
-                return Err(error);
-            }
-        };
-        // From here dropping `connection` kills the process and joins the reader.
+            .spawn(move || read_replies(stdout, &reader_shared))
+        {
+            shared.kill();
+            return Err(error);
+        }
+        // From here dropping `connection` kills the process.
         let connection = Self {
             shared,
             stdin: Mutex::new(Some(stdin)),
-            reader: Mutex::new(Some(reader)),
         };
         connection.verify(handshake_id, hello_id, open_deadline, abort)?;
         Ok(connection)
@@ -839,14 +836,6 @@ impl Drop for Connection {
             io::ErrorKind::ConnectionAborted,
             "federation peer channel closed",
         ));
-        let reader = self
-            .reader
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(reader) = reader {
-            let _ = reader.join();
-        }
     }
 }
 
@@ -1288,6 +1277,33 @@ mod tests {
         let mut expected = serde_json::to_value(&request).unwrap();
         expected["id"] = "herdr-peer-channel:3".into();
         assert_eq!(wire, expected);
+    }
+
+    /// A failed cold open must return within its open deadline even when a
+    /// descendant of the launched process keeps its stdout open: dropping the
+    /// connection must not wait for the reader to see end of output.
+    #[cfg(unix)]
+    #[test]
+    fn failed_cold_open_does_not_wait_for_inherited_stdout() {
+        let launcher: ChannelLauncher = Arc::new(|| {
+            let mut command = Command::new("sh");
+            command.args(["-c", "sleep 5 & exec sleep 5"]);
+            Ok(command)
+        });
+        let started = Instant::now();
+        let opened = Connection::open(
+            &launcher,
+            "herdr-peer-channel:handshake",
+            "herdr-peer-channel:hello",
+            Instant::now() + Duration::from_millis(100),
+            &|| false,
+        );
+        let elapsed = started.elapsed();
+        assert!(opened.is_err(), "a silent bridge must fail verification");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "failed cold open blocked on the reader for {elapsed:?}"
+        );
     }
 
     #[test]

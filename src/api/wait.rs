@@ -953,20 +953,10 @@ fn wait_for_resolved_agent(
                             // exhausted, or app loop unavailable), stop
                             // observing and keep the last authorized receipt
                             // without disclosing `final_status`.
-                            let probe_timeout = match deadline {
-                                Some(deadline) => match deadline
-                                    .checked_duration_since(std::time::Instant::now())
-                                {
-                                    Some(remaining) if !remaining.is_zero() => {
-                                        remaining.min(APP_RESPONSE_TIMEOUT)
-                                    }
-                                    _ => {
-                                        return Ok(Some(AgentWaitOutcome::ScopeLost(Box::new(
-                                            last_authorized.unwrap_or_else(|| wait.initial.clone()),
-                                        ))));
-                                    }
-                                },
-                                None => APP_RESPONSE_TIMEOUT,
+                            let Some(probe_timeout) = wait_probe_timeout(scope, deadline) else {
+                                return Ok(Some(AgentWaitOutcome::ScopeLost(Box::new(
+                                    last_authorized.unwrap_or_else(|| wait.initial.clone()),
+                                ))));
                             };
                             if agent_get_with_timeout(
                                 &request_id,
@@ -1055,13 +1045,26 @@ fn wait_for_resolved_agent(
             }
         }
 
-        if should_probe {
+        // A spent scoped budget skips the probe; the deadline branch below
+        // then reports the timeout.
+        let probe_timeout = if should_probe {
+            wait_probe_timeout(scope, deadline)
+        } else {
+            None
+        };
+        if let Some(probe_timeout) = probe_timeout {
             if is_guest_revoked(guest_revoked, true) {
                 return guest_revoked_response(&request_id)
                     .map(AgentWaitOutcome::Response)
                     .map(Some);
             }
-            let current = match agent_get_scoped(&request_id, &wait.target, scope, api_tx) {
+            let current = match agent_get_with_timeout(
+                &request_id,
+                &wait.target,
+                scope,
+                api_tx,
+                probe_timeout,
+            ) {
                 Ok(agent) => agent,
                 Err(response) => {
                     if is_guest_revoked(guest_revoked, true) {
@@ -1073,6 +1076,19 @@ fn wait_for_resolved_agent(
                         return Ok(Some(AgentWaitOutcome::ScopeLost(Box::new(
                             last_authorized.unwrap_or_else(|| wait.initial.clone()),
                         ))));
+                    }
+                    if scope.is_some()
+                        && deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                    {
+                        // The probe ran out of the caller's budget: a timeout,
+                        // reported with the last authorized snapshot.
+                        return agent_wait_timeout(
+                            request_id,
+                            wait.timeout_kind,
+                            last_authorized.as_ref().unwrap_or(&wait.initial),
+                        )
+                        .map(AgentWaitOutcome::Response)
+                        .map(Some);
                     }
                     return agent_wait_probe_error(response)
                         .map(AgentWaitOutcome::Response)
@@ -1112,6 +1128,18 @@ fn wait_for_resolved_agent(
                 return guest_revoked_response(&request_id)
                     .map(AgentWaitOutcome::Response)
                     .map(Some);
+            }
+            if scope.is_some() {
+                // The caller's budget is spent: no new probe, so a stalled
+                // app cannot extend the wait and a late status cannot
+                // satisfy it. Report the last authorized snapshot.
+                return agent_wait_timeout(
+                    request_id,
+                    wait.timeout_kind,
+                    last_authorized.as_ref().unwrap_or(&wait.initial),
+                )
+                .map(AgentWaitOutcome::Response)
+                .map(Some);
             }
             let current = match agent_get_scoped(&request_id, &wait.target, scope, api_tx) {
                 Ok(agent) => agent,
@@ -1154,6 +1182,22 @@ fn wait_for_resolved_agent(
                 .map(Some);
         }
         std::thread::sleep(CONNECTION_POLL_INTERVAL);
+    }
+}
+
+/// How long a wait may block on one `agent.get` probe. Scoped (guest) waits
+/// get the caller's remaining budget capped at [`APP_RESPONSE_TIMEOUT`], and
+/// `None` once it is spent; unscoped waits keep the full app timeout.
+fn wait_probe_timeout(
+    scope: Option<&ActiveGuestFolderScope>,
+    deadline: Option<std::time::Instant>,
+) -> Option<std::time::Duration> {
+    match (scope, deadline) {
+        (Some(_), Some(deadline)) => deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .map(|remaining| remaining.min(APP_RESPONSE_TIMEOUT)),
+        _ => Some(APP_RESPONSE_TIMEOUT),
     }
 }
 
@@ -3168,6 +3212,137 @@ mod tests {
             }
             AgentWaitOutcome::Response(resp) => {
                 panic!("expected ScopeLost on budget exhaustion, got Response({resp})");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn scoped_terminal(initial: &crate::api::schema::AgentInfo) -> ActiveGuestFolderScope {
+        ActiveGuestFolderScope {
+            folder_id: "f1".into(),
+            folder_incarnation: "inc-1".into(),
+            target: crate::api::schema::GuestFolderTarget::Terminal {
+                terminal_id: initial.terminal_id.clone(),
+                require_running: true,
+            },
+        }
+    }
+
+    #[cfg(unix)]
+    fn run_scoped_wait(
+        initial: &crate::api::schema::AgentInfo,
+        api_tx: &ApiRequestSender,
+        event_hub: &EventHub,
+        last_seq: u64,
+        timeout_ms: u64,
+    ) -> (AgentWaitOutcome, std::time::Duration) {
+        let scope = scoped_terminal(initial);
+        let (client, _server, path) = local_stream_pair();
+        let mut client = ApiStream::Local(client);
+        let started = std::time::Instant::now();
+        let outcome = wait_for_resolved_agent(
+            "scoped-budget".into(),
+            ResolvedAgentWait {
+                target: "reviewer".into(),
+                until: vec![crate::api::schema::AgentStatus::Done],
+                timeout_ms: Some(timeout_ms),
+                initial: initial.clone(),
+                last_event_sequence: last_seq,
+                after_state_change_seq: None,
+                accept_transient_status: false,
+                timeout_kind: AgentWaitTimeoutKind::Status,
+            },
+            Some(&scope),
+            None,
+            &mut client,
+            api_tx,
+            event_hub,
+            &Arc::new(AtomicBool::new(true)),
+        )
+        .expect("wait succeeds")
+        .expect("connection active");
+        let elapsed = started.elapsed();
+        drop(client);
+        let _ = std::fs::remove_file(path);
+        (outcome, elapsed)
+    }
+
+    /// An ordinary scoped status probe against a stalled app is bounded by the
+    /// caller's remaining budget and ends as a timeout, not a multi-second
+    /// `server_unavailable` after the wait already expired.
+    #[cfg(unix)]
+    #[test]
+    fn scoped_status_probe_respects_remaining_wait_deadline() {
+        let (api_tx, _api_rx_stalled) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+        let event_hub = EventHub::default();
+        let initial = test_agent(crate::api::schema::AgentStatus::Working, 1);
+        let last_seq = event_hub.current_sequence();
+        event_hub.push(crate::api::schema::EventEnvelope {
+            event: crate::api::schema::EventKind::PaneAgentStatusChanged,
+            data: EventData::PaneAgentStatusChanged {
+                workspace_id: initial.workspace_id.clone(),
+                pane_id: initial.pane_id.clone(),
+                agent_status: crate::api::schema::AgentStatus::Blocked,
+                input_pending: false,
+                input_prompt_kind: None,
+                agent: Some("claude".into()),
+                title: None,
+                display_agent: None,
+                state_labels: std::collections::HashMap::new(),
+                turn: Some(1),
+                turn_epoch: None,
+            },
+        });
+        let (outcome, elapsed) = run_scoped_wait(&initial, &api_tx, &event_hub, last_seq, 80);
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "scoped status probe exceeded caller's 80ms wait deadline: {elapsed:?}"
+        );
+        match outcome {
+            AgentWaitOutcome::Response(resp) => assert!(
+                resp.contains("\"timeout\""),
+                "expected a timeout response, got {resp}"
+            ),
+            AgentWaitOutcome::Matched(agent) => panic!("expected timeout, got Matched({agent:?})"),
+            AgentWaitOutcome::ScopeLost(agent) => {
+                panic!("expected timeout, got ScopeLost({agent:?})")
+            }
+        }
+    }
+
+    /// Once a scoped wait's budget is spent it reports the timeout without a
+    /// fresh probe, so a status that arrived after the deadline cannot
+    /// satisfy the expired wait.
+    #[cfg(unix)]
+    #[test]
+    fn expired_scoped_wait_is_not_satisfied_by_a_late_status() {
+        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+        let event_hub = EventHub::default();
+        let initial = test_agent(crate::api::schema::AgentStatus::Working, 1);
+        let app_initial = initial.clone();
+        let app_thread = std::thread::spawn(move || {
+            while let Some(msg) = api_rx.blocking_recv() {
+                let mut agent = app_initial.clone();
+                agent.agent_status = crate::api::schema::AgentStatus::Done;
+                agent.state_change_seq = 2;
+                let resp = success_agent_response(msg.request.id, agent, false);
+                let _ = msg.respond_to.send(resp);
+            }
+        });
+        let last_seq = event_hub.current_sequence();
+        let (outcome, _) = run_scoped_wait(&initial, &api_tx, &event_hub, last_seq, 30);
+        drop(api_tx);
+        let _ = app_thread.join();
+        match outcome {
+            AgentWaitOutcome::Response(resp) => assert!(
+                resp.contains("\"timeout\""),
+                "expected a timeout response, got {resp}"
+            ),
+            AgentWaitOutcome::Matched(agent) => {
+                panic!("expired scoped wait was satisfied by a late status: {agent:?}")
+            }
+            AgentWaitOutcome::ScopeLost(agent) => {
+                panic!("expected timeout, got ScopeLost({agent:?})")
             }
         }
     }
