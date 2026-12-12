@@ -5,8 +5,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::api::transcript::TranscriptKind;
-use super::background_work::{count_item, BackgroundWorkResult, BackgroundWorker, ProbeItem};
+use super::background_work::{
+    count_item, BackgroundWorkResult, BackgroundWorkSession, BackgroundWorkTarget,
+    BackgroundWorker, Counted, ProbeItem,
+};
 use crate::agent_transcript::background_work::BackgroundWorkProbe;
 use crate::agent_transcript::tests::{call, spawn_details, text, Fixture};
 use crate::api::schema::{
@@ -28,10 +30,16 @@ fn refreshed(
     AppEvent::AgentBackgroundWorkRefreshed {
         results: vec![BackgroundWorkResult {
             terminal_id: terminal_id.clone(),
-            kind: TranscriptKind::Omp {
-                path: path.to_path_buf(),
+            session: BackgroundWorkSession {
+                target: BackgroundWorkTarget::Omp {
+                    path: path.to_path_buf(),
+                },
+                accepted: None,
             },
-            work,
+            counted: Counted {
+                conversation: None,
+                work,
+            },
         }],
     }
 }
@@ -343,22 +351,119 @@ fn probe_agy(
 ) {
     let pane_id = app.state.workspaces[ws_idx].tabs[0].root_pane;
     let terminal = app.state.terminals.get(terminal_id).expect("terminal");
-    let kind = app
+    let session = app
         .background_work_session(ws_idx, pane_id, terminal)
         .expect("an agy agent");
     let item = ProbeItem {
         terminal_id: terminal_id.clone(),
-        kind,
+        session,
         force: false,
     };
-    let work = count_item(probe, &item);
+    let counted = count_item(probe, &item);
     app.handle_internal_event(AppEvent::AgentBackgroundWorkRefreshed {
         results: vec![BackgroundWorkResult {
             terminal_id: item.terminal_id,
-            kind: item.kind,
-            work,
+            session: item.session,
+            counted,
         }],
     });
+}
+
+/// The agy session of the root pane of `app`'s first workspace as a count
+/// sees it now.
+fn agy_session(app: &App, terminal_id: &TerminalId) -> BackgroundWorkSession {
+    let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+    let terminal = app.state.terminals.get(terminal_id).expect("terminal");
+    app.background_work_session(0, pane_id, terminal)
+        .expect("an agy agent")
+}
+
+/// The worker's count of `work`, asked for `session` and taken from the agy
+/// conversation `conversation`.
+fn agy_refreshed(
+    terminal_id: &TerminalId,
+    session: &BackgroundWorkSession,
+    conversation: &str,
+    work: AgentBackgroundWork,
+) -> AppEvent {
+    AppEvent::AgentBackgroundWorkRefreshed {
+        results: vec![BackgroundWorkResult {
+            terminal_id: terminal_id.clone(),
+            session: session.clone(),
+            counted: Counted {
+                conversation: Some(conversation.into()),
+                work: Some(work),
+            },
+        }],
+    }
+}
+
+/// agy switches A -> B in the same process and its hook reports B: A's count
+/// is unknown at once, before any probe, and a count of A asked for before
+/// the switch cannot bring it back. A count already taken from B stays.
+#[test]
+fn an_accepted_agy_session_change_invalidates_the_other_conversations_count() {
+    let conv_a = "aaaaaaaa-0000-0000-0000-00000000000a";
+    let conv_b = "bbbbbbbb-0000-0000-0000-00000000000b";
+    let (mut app, terminal_id) = app_with_agent(Agent::Antigravity);
+    let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+    let public_pane = app.public_pane_id(0, pane_id).expect("public pane id");
+    let _ = listed_agent(&mut app);
+
+    report_agy_session(&mut app, &public_pane, 1, conv_a, None);
+    let on_a = agy_session(&app, &terminal_id);
+    app.handle_internal_event(agy_refreshed(&terminal_id, &on_a, conv_a, ONE_SUBAGENT));
+    assert_eq!(
+        listed_agent(&mut app)["background_work"],
+        json!({"subagents": 1, "reviews": 0, "ci_checks": 0})
+    );
+
+    report_agy_session(&mut app, &public_pane, 2, conv_b, None);
+    assert!(
+        listed_agent(&mut app).get("background_work").is_none(),
+        "A's count is not reported once B is accepted"
+    );
+
+    // A count of A asked for before the switch answers late.
+    app.handle_internal_event(agy_refreshed(&terminal_id, &on_a, conv_a, ONE_SUBAGENT));
+    assert!(
+        listed_agent(&mut app).get("background_work").is_none(),
+        "an older count of A cannot restore it"
+    );
+
+    // One asked for before the switch that already found B open counts.
+    let two = AgentBackgroundWork {
+        subagents: 2,
+        reviews: 0,
+        ci_checks: 0,
+    };
+    app.handle_internal_event(agy_refreshed(&terminal_id, &on_a, conv_b, two));
+    assert_eq!(
+        listed_agent(&mut app)["background_work"],
+        json!({"subagents": 2, "reviews": 0, "ci_checks": 0})
+    );
+}
+
+/// agy switched to B without telling herdr, and its B count is shown; the
+/// hook then reports B: the count already is B's, so it stays.
+#[test]
+fn an_accepted_agy_session_change_keeps_a_count_of_that_conversation() {
+    let conv_a = "aaaaaaaa-0000-0000-0000-0000000000a1";
+    let conv_b = "bbbbbbbb-0000-0000-0000-0000000000b1";
+    let (mut app, terminal_id) = app_with_agent(Agent::Antigravity);
+    let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+    let public_pane = app.public_pane_id(0, pane_id).expect("public pane id");
+    let _ = listed_agent(&mut app);
+
+    report_agy_session(&mut app, &public_pane, 1, conv_a, None);
+    let on_a = agy_session(&app, &terminal_id);
+    app.handle_internal_event(agy_refreshed(&terminal_id, &on_a, conv_b, ONE_SUBAGENT));
+    report_agy_session(&mut app, &public_pane, 2, conv_b, None);
+
+    assert_eq!(
+        listed_agent(&mut app)["background_work"],
+        json!({"subagents": 1, "reviews": 0, "ci_checks": 0})
+    );
 }
 
 /// agy switches conversations in the same process: the count follows the

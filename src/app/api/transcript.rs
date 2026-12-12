@@ -13,6 +13,23 @@ use crate::app::App;
 
 use super::responses::{encode_error, encode_error_body, encode_success};
 
+/// The session file the terminal's report of `session_ref` names, else the
+/// reference itself when it is a path.
+pub(crate) fn reported_session_path(
+    terminal: &crate::terminal::TerminalState,
+    source: &str,
+    agent: &str,
+    session_ref: &crate::agent_resume::AgentSessionRef,
+) -> Option<PathBuf> {
+    terminal
+        .reported_agent_session_path_for(source, agent, session_ref)
+        .map(PathBuf::from)
+        .or_else(|| {
+            (session_ref.kind == crate::agent_resume::AgentSessionRefKind::Path)
+                .then(|| PathBuf::from(&session_ref.value))
+        })
+}
+
 /// Which harness backs a transcript, and how the worker thread locates its store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TranscriptKind {
@@ -153,13 +170,7 @@ impl App {
 
         if let Some((source, agent, session_ref)) = resume_source.as_ref() {
             if crate::detect::parse_agent_label(agent) == Some(crate::detect::Agent::Omp) {
-                let path = terminal
-                    .reported_agent_session_path_for(source, agent, session_ref)
-                    .map(PathBuf::from)
-                    .or_else(|| {
-                        (session_ref.kind == crate::agent_resume::AgentSessionRefKind::Path)
-                            .then(|| PathBuf::from(&session_ref.value))
-                    })
+                let path = reported_session_path(terminal, source, agent, session_ref)
                     .ok_or("the agent has not reported a session file")?;
                 return Ok(TranscriptKind::Omp { path });
             }
@@ -183,13 +194,7 @@ impl App {
                 .map(|(source, agent, session_ref)| {
                     let id = (session_ref.kind == crate::agent_resume::AgentSessionRefKind::Id)
                         .then(|| session_ref.value.clone());
-                    let path = terminal
-                        .reported_agent_session_path_for(source, agent, session_ref)
-                        .map(PathBuf::from)
-                        .or_else(|| {
-                            (session_ref.kind == crate::agent_resume::AgentSessionRefKind::Path)
-                                .then(|| PathBuf::from(&session_ref.value))
-                        });
+                    let path = reported_session_path(terminal, source, agent, session_ref);
                     (id, path)
                 })
                 .unwrap_or((None, None));

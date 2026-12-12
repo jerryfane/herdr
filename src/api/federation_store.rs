@@ -205,6 +205,10 @@ pub struct PeerCacheEntry {
     /// longer lists it or the relay saw it close. A poll that started earlier
     /// may still list the pane, so it must not bring it back.
     pub vanished: HashMap<String, Instant>,
+    /// Per remote pane (qualified id), when a relay resync listed it while
+    /// the roster did not have it yet and added it. A poll that started
+    /// earlier may not list the pane, so it must not drop it.
+    pub discovered: HashMap<String, Instant>,
 }
 
 impl PeerCacheEntry {
@@ -233,6 +237,7 @@ impl PeerCacheEntry {
             relayed: HashMap::new(),
             completions: HashMap::new(),
             vanished: HashMap::new(),
+            discovered: HashMap::new(),
         }
     }
 }
@@ -288,8 +293,9 @@ impl FederationStore {
     ///
     /// Ordering against the event relay: a pane whose status the relay
     /// published after `poll_started` keeps that status (and its turn), since
-    /// this poll's answer may predate it, and a pane a resync found gone after
-    /// `poll_started` stays gone. The relay's baselines are kept, except for
+    /// this poll's answer may predate it, a pane a resync found gone after
+    /// `poll_started` stays gone, and a pane a resync added to the roster
+    /// after `poll_started` stays listed. The relay's baselines are kept, except for
     /// panes the peer no longer lists that nothing relayed since the poll
     /// started.
     pub fn set_polled_peer(
@@ -304,6 +310,22 @@ impl FederationStore {
             entry.relayed = std::mem::take(&mut previous.relayed);
             entry.completions = std::mem::take(&mut previous.completions);
             entry.vanished = std::mem::take(&mut previous.vanished);
+            entry.discovered = std::mem::take(&mut previous.discovered);
+            entry
+                .discovered
+                .retain(|_, discovered_at| *discovered_at > poll_started);
+            // Panes a resync added after this poll started may be missing
+            // from its answer; keep them until a later poll speaks for them.
+            for agent in previous.agents.drain(..) {
+                if entry.discovered.contains_key(&agent.pane_id)
+                    && !entry
+                        .agents
+                        .iter()
+                        .any(|listed| listed.pane_id == agent.pane_id)
+                {
+                    entry.agents.push(agent);
+                }
+            }
         }
         entry
             .vanished
@@ -517,7 +539,31 @@ impl FederationStore {
         } else {
             CompletionSource::List { requested_at }
         };
+        let presentation = self.presentations.get(alias);
         if let Some(entry) = self.peers.get_mut(alias) {
+            // A pane the roster does not have yet joins it now, not one poll
+            // later, carrying the status the relay just settled on for it.
+            for agent in &agents {
+                if entry
+                    .agents
+                    .iter()
+                    .any(|cached| cached.pane_id == agent.pane_id)
+                {
+                    continue;
+                }
+                let mut added = agent.clone();
+                if let Some(relayed) = entry.relayed.get(&agent.pane_id) {
+                    apply_status_event(&mut added, &relayed.event);
+                }
+                if let Some(presentation) = presentation {
+                    added
+                        .machine_profile_id
+                        .clone_from(&presentation.profile_id);
+                    added.machine_label = Some(presentation.label.clone());
+                }
+                entry.discovered.insert(agent.pane_id.clone(), now);
+                entry.agents.push(added);
+            }
             for agent in &agents {
                 entry.offer_completion(&agent.pane_id, agent.last_completed_turn, source, now);
             }
@@ -741,6 +787,7 @@ impl FederationStore {
                         relayed: HashMap::new(),
                         completions: HashMap::new(),
                         vanished: HashMap::new(),
+                        discovered: HashMap::new(),
                     },
                 );
             }
@@ -1102,6 +1149,7 @@ mod tests {
                 relayed: HashMap::new(),
                 completions: HashMap::new(),
                 vanished: HashMap::new(),
+                discovered: HashMap::new(),
             },
         );
         let merged = store.merged_agents();
@@ -1134,6 +1182,7 @@ mod tests {
                 relayed: HashMap::new(),
                 completions: HashMap::new(),
                 vanished: HashMap::new(),
+                discovered: HashMap::new(),
             },
         );
         let merged = store.merged_agents();
@@ -1474,6 +1523,76 @@ mod tests {
             completed_origin(&store, "home/p1"),
             Some((2, 3, Some(crate::terminal::TurnOrigin::Other)))
         );
+    }
+
+    #[test]
+    fn a_resync_adds_a_newly_listed_pane_to_the_roster() {
+        let mut store = FederationStore::default();
+        let now = Instant::now();
+        store.set_peer(
+            "home",
+            PeerCacheEntry::reachable(vec![pane_agent("home/p1", AgentStatus::Idle)], now),
+        );
+        store.update_peer_presentation("home", Some("prof-1"), "Box");
+        let missed = store.relay_resync_agents(
+            "home",
+            vec![
+                pane_agent("home/p1", AgentStatus::Idle),
+                pane_agent("home/p2", AgentStatus::Working),
+            ],
+            RelayResync::Diff,
+            now,
+            now,
+        );
+        assert!(
+            missed.iter().any(|event| event.pane_id == "home/p2"),
+            "{missed:?}"
+        );
+        let merged = store.merged_agents();
+        let added = merged
+            .iter()
+            .find(|agent| agent.pane_id == "home/p2")
+            .expect("resync lists the new pane in agent.list");
+        assert_eq!(added.agent_status, AgentStatus::Working);
+        assert_eq!(added.machine_label.as_deref(), Some("Box"));
+        assert_eq!(added.machine_profile_id.as_deref(), Some("prof-1"));
+    }
+
+    #[test]
+    fn an_older_poll_keeps_a_pane_a_later_resync_added() {
+        let mut store = FederationStore::default();
+        let poll_started = Instant::now();
+        store.set_peer(
+            "home",
+            PeerCacheEntry::reachable(vec![pane_agent("home/p1", AgentStatus::Idle)], poll_started),
+        );
+        let resynced = poll_started + std::time::Duration::from_millis(1);
+        store.relay_resync_agents(
+            "home",
+            vec![
+                pane_agent("home/p1", AgentStatus::Idle),
+                pane_agent("home/p2", AgentStatus::Working),
+            ],
+            RelayResync::Diff,
+            resynced,
+            resynced,
+        );
+        // A poll asked before the resync answers after it without the pane.
+        store.set_polled_peer(
+            "home",
+            PeerCacheEntry::reachable(vec![pane_agent("home/p1", AgentStatus::Idle)], poll_started),
+            poll_started,
+        );
+        assert_eq!(cached_status(&store, "home/p2"), AgentStatus::Working);
+        // A poll asked after the resync speaks for the pane.
+        let later = resynced + std::time::Duration::from_millis(1);
+        store.set_polled_peer(
+            "home",
+            PeerCacheEntry::reachable(vec![pane_agent("home/p1", AgentStatus::Idle)], later),
+            later,
+        );
+        let entry = store.peer("home").expect("home cached");
+        assert!(entry.agents.iter().all(|agent| agent.pane_id != "home/p2"));
     }
 
     #[test]

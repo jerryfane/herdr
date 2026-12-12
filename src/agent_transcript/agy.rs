@@ -106,15 +106,7 @@ pub(crate) fn resolve_db_path(
     reported_session_id: Option<&str>,
     reported_session_path: Option<&Path>,
 ) -> Option<PathBuf> {
-    let mut preferred_id = reported_session_id
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            reported_session_path
-                .and_then(conversation_id_from_brain_path)
-                .map(str::to_owned)
-        });
+    let mut preferred_id = reported_conversation_id(reported_session_id, reported_session_path);
 
     if let Some(pid) = shell_pid {
         let (proc_ev, argv_id) = ProcessDbEvidence::collect_foreground(pid, preferred_id.is_none());
@@ -135,6 +127,19 @@ pub(crate) fn resolve_db_path(
         reported_session_path,
         antigravity_app_data_dir,
     )
+}
+
+/// The conversation a session report names: its id, else the one its
+/// `brain/<id>/...` path lies under.
+pub(crate) fn reported_conversation_id(
+    reported_session_id: Option<&str>,
+    reported_session_path: Option<&Path>,
+) -> Option<String> {
+    reported_session_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .or_else(|| reported_session_path.and_then(conversation_id_from_brain_path))
+        .map(str::to_owned)
 }
 
 /// The conversation `.db` of the session `id` (else the one
@@ -162,27 +167,23 @@ fn reported_conversation_db<P: AsRef<Path>>(
 
 /// The conversation `.db` a pane's agy shows now, from positive descriptor
 /// evidence only: the conversation whose presence lock (else whose `.db`)
-/// the pane's foreground processes, else its other session processes, hold
-/// open. `None` when no process has one open, when the strongest evidence
-/// names more than one conversation, or where open files cannot be
-/// inspected. Unlike [`resolve_db_path`], no reported, remembered or
+/// the processes the pane's agy owns hold open: its foreground job (the
+/// agy in front and the helpers in its process group) and the pane's own
+/// process. `None` when none has one open, when the strongest evidence names
+/// more than one conversation, or where open files cannot be inspected.
+///
+/// Other jobs of the pane's session (a suspended or background agy) are
+/// never asked: a lock they hold belongs to a conversation the agy in front
+/// does not show. Unlike [`resolve_db_path`], no reported, remembered or
 /// launch-flag id picks or filters the conversation: agy can switch
 /// conversations in the same process without telling herdr, so only what it
 /// holds open now is trusted. Scans open files: call it off the app thread.
 pub(crate) fn resolve_live_db_path(shell_pid: Option<u32>) -> Option<PathBuf> {
-    let pid = shell_pid?;
-    let (proc_ev, _) = ProcessDbEvidence::collect_foreground(pid, false);
-    if let Some(found) = sole_locked_conversation(&proc_ev.fg) {
+    let owned = ProcessDbEvidence::collect_owned(shell_pid?);
+    if let Some(found) = sole_locked_conversation(&owned) {
         return found;
     }
-    let session = proc_ev.collect_session();
-    if let Some(found) = sole_locked_conversation(&session) {
-        return found;
-    }
-    if let Some(found) = sole_open_conversation(&proc_ev.fg) {
-        return found;
-    }
-    sole_open_conversation(&session).flatten()
+    sole_open_conversation(&owned).flatten()
 }
 
 /// The conversation whose presence lock `evidence` holds: `None` without a
@@ -239,9 +240,10 @@ fn foreground_processes(shell_pid: u32, find_argv_id: bool) -> (Vec<u32>, Option
 }
 
 /// Lazily acquired open-file evidence for a pane's foreground process group
-/// and remaining session processes. Shared by [`resolve_db_path`] and
-/// [`resolve_live_db_path`] so descriptor collection is not duplicated while
-/// each resolver keeps its own selection policy.
+/// and remaining session processes. [`resolve_db_path`] ranks both;
+/// [`resolve_live_db_path`] asks only [`Self::collect_owned`]. Both collect
+/// through [`foreground_processes`] and [`OpenDbEvidence::from_processes`]
+/// while each resolver keeps its own selection policy.
 struct ProcessDbEvidence {
     shell_pid: u32,
     fg_pids: Vec<u32>,
@@ -251,11 +253,7 @@ struct ProcessDbEvidence {
 impl ProcessDbEvidence {
     fn collect_foreground(shell_pid: u32, find_argv_id: bool) -> (Self, Option<String>) {
         let (fg_pids, argv_id) = foreground_processes(shell_pid, find_argv_id);
-        let mut fg_files = Vec::new();
-        for &proc_pid in &fg_pids {
-            fg_files.extend(crate::platform::process_open_files(proc_pid));
-        }
-        let fg = OpenDbEvidence::from_paths(&fg_files);
+        let fg = OpenDbEvidence::from_processes(&fg_pids);
         (
             Self {
                 shell_pid,
@@ -268,13 +266,22 @@ impl ProcessDbEvidence {
 
     fn collect_session(&self) -> OpenDbEvidence {
         let seen: HashSet<u32> = self.fg_pids.iter().copied().collect();
-        let mut session_files = Vec::new();
-        for proc_pid in crate::platform::session_processes(self.shell_pid) {
-            if !seen.contains(&proc_pid) {
-                session_files.extend(crate::platform::process_open_files(proc_pid));
-            }
+        let others: Vec<u32> = crate::platform::session_processes(self.shell_pid)
+            .into_iter()
+            .filter(|proc_pid| !seen.contains(proc_pid))
+            .collect();
+        OpenDbEvidence::from_processes(&others)
+    }
+
+    /// Evidence from the processes whose descriptors belong to the pane's
+    /// current agy: its foreground job, plus the pane's own process (agy
+    /// itself when the pane was started with it).
+    fn collect_owned(shell_pid: u32) -> OpenDbEvidence {
+        let (mut pids, _) = foreground_processes(shell_pid, false);
+        if !pids.contains(&shell_pid) {
+            pids.push(shell_pid);
         }
-        OpenDbEvidence::from_paths(&session_files)
+        OpenDbEvidence::from_processes(&pids)
     }
 }
 
@@ -441,6 +448,15 @@ struct OpenDbEvidence {
 }
 
 impl OpenDbEvidence {
+    /// The evidence the open files of `pids` carry.
+    fn from_processes(pids: &[u32]) -> Self {
+        let mut files = Vec::new();
+        for &pid in pids {
+            files.extend(crate::platform::process_open_files(pid));
+        }
+        Self::from_paths(&files)
+    }
+
     fn from_paths(paths: &[PathBuf]) -> Self {
         let mut db_candidates: Vec<(String, PathBuf)> = Vec::new();
         let mut presence_locks: HashMap<String, PathBuf> = HashMap::new();
@@ -9917,6 +9933,119 @@ wait "$bg_pid" 2>/dev/null || true
             child_only_resolved.as_deref(),
             Some(db_a.as_path()),
             "reported root A on disk must still beat an unlocked DB C open only in a child/descendant process"
+        );
+    }
+
+    /// A background job of the pane's shell (a suspended agy) holds A's
+    /// presence lock while the agy in front has only B's `.db` open: the live
+    /// resolver names B, never the other job's A.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn agy_live_db_ignores_a_background_jobs_presence_lock() {
+        use std::os::unix::process::CommandExt as _;
+        use std::process::Command;
+
+        let root = std::env::temp_dir().join(format!(
+            "herdr-agy-live-bg-job-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let conv_dir = root.join("conversations");
+        let pres_dir = root.join("presence");
+        std::fs::create_dir_all(&conv_dir).expect("conversations dir");
+        std::fs::create_dir_all(&pres_dir).expect("presence dir");
+        let id_a = "aaaaaaaa-5555-4555-8555-555555555555";
+        let id_b = "bbbbbbbb-6666-4666-8666-666666666666";
+        let lock_a = pres_dir.join(format!("{id_a}.lock"));
+        let db_a = conv_dir.join(format!("{id_a}.db"));
+        let db_b = conv_dir.join(format!("{id_b}.db"));
+        for path in [&lock_a, &db_a, &db_b] {
+            std::fs::write(path, b"").expect("evidence file");
+        }
+        let bg_ready = root.join("bg-ready");
+        let fg_ready = root.join("fg-ready");
+        let done = root.join("done");
+
+        let mut master: libc::c_int = -1;
+        let mut slave: libc::c_int = -1;
+        let rc = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0, "openpty failed");
+
+        // The pane's shell runs a background job holding A's lock and `.db`,
+        // then a foreground job holding only B's `.db`.
+        let script = r#"
+set -m
+/bin/sh -c 'exec 4< "$1" 5< "$2"; : > "$3"; while [ ! -f "$4" ]; do sleep 0.02; done' sh "$1" "$2" "$4" "$6" &
+while [ ! -f "$4" ]; do sleep 0.02; done
+/bin/sh -c 'exec 3< "$1"; : > "$2"; while [ ! -f "$3" ]; do sleep 0.02; done' sh "$3" "$5" "$6"
+wait
+"#;
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(script)
+            .arg("sh")
+            .arg(&lock_a)
+            .arg(&db_a)
+            .arg(&db_b)
+            .arg(&bg_ready)
+            .arg(&fg_ready)
+            .arg(&done);
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::ioctl(slave, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                libc::dup2(slave, 0);
+                libc::dup2(slave, 1);
+                libc::dup2(slave, 2);
+                if slave > 2 {
+                    libc::close(slave);
+                }
+                if master > 2 {
+                    libc::close(master);
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().expect("spawn pty shell");
+        unsafe {
+            libc::close(slave);
+        }
+        let shell_pid = child.id();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !fg_ready.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let ready = fg_ready.exists();
+        let live = ready.then(|| resolve_live_db_path(Some(shell_pid)));
+
+        let _ = std::fs::write(&done, b"done");
+        let _ = child.wait();
+        unsafe {
+            libc::close(master);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(ready, "the foreground job did not become ready");
+        assert_eq!(
+            live.flatten().as_deref(),
+            Some(db_b.as_path()),
+            "the foreground agy's B, not the background job's locked A"
         );
     }
 

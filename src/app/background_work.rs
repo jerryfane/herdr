@@ -21,6 +21,7 @@
 //! unknown (`null`), never a stale number.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -33,7 +34,6 @@ use crate::detect::{Agent, AgentState};
 use crate::events::{AppEvent, AppEventSender};
 use crate::terminal::{TerminalId, TerminalState};
 
-use super::api::transcript::TranscriptKind;
 use super::App;
 
 /// How often the followed agents are probed.
@@ -41,21 +41,67 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(5);
 /// A client that listed agents this recently still follows their work.
 const AGENT_LIST_INTEREST: Duration = Duration::from_secs(60);
 
+/// Where an agent's background work is counted from: an omp agent's session
+/// file, or the process an agy agent runs in, whose open conversation the
+/// worker looks up ([`session_source`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BackgroundWorkTarget {
+    Omp { path: PathBuf },
+    Agy { shell_pid: Option<u32> },
+}
+
+/// The session a terminal runs now, as its background work count sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BackgroundWorkSession {
+    pub(crate) target: BackgroundWorkTarget,
+    /// The agy conversation herdr last accepted for the terminal (reported
+    /// by its hook, restored or transferred). It never picks the conversation
+    /// counted, which is the one agy holds open; it only invalidates a count
+    /// of another conversation once it changes ([`counted_for`]).
+    pub(crate) accepted: Option<String>,
+}
+
+/// Whether a count taken under `session`, from the agy conversation
+/// `conversation` (if any), still reports the session `current`: the same
+/// target, and no session change accepted since, unless the newly accepted
+/// conversation is the one counted.
+fn counted_for(
+    session: &BackgroundWorkSession,
+    conversation: Option<&str>,
+    current: &BackgroundWorkSession,
+) -> bool {
+    session.target == current.target
+        && (session.accepted == current.accepted
+            || current
+                .accepted
+                .as_deref()
+                .is_some_and(|accepted| conversation == Some(accepted)))
+}
+
 /// One agent the worker counts.
 pub(super) struct ProbeItem {
     pub(super) terminal_id: TerminalId,
-    pub(super) kind: TranscriptKind,
-    /// Its status changed (or it is new): count it now.
+    pub(super) session: BackgroundWorkSession,
+    /// Its status or session changed (or it is new): count it now.
     pub(super) force: bool,
 }
 
-/// One agent's count, and the session it was taken from: a count of a
-/// session the terminal no longer runs is dropped.
+/// What the worker counted for one agent.
+#[derive(Debug, Default)]
+pub(crate) struct Counted {
+    /// The agy conversation the count was taken from.
+    pub(super) conversation: Option<String>,
+    pub(super) work: Option<AgentBackgroundWork>,
+}
+
+/// One agent's count, the session it was asked for and the conversation it
+/// was taken from: a count no longer [`counted_for`] the terminal's session
+/// is dropped.
 #[derive(Debug)]
 pub(crate) struct BackgroundWorkResult {
     pub(super) terminal_id: TerminalId,
-    pub(super) kind: TranscriptKind,
-    pub(super) work: Option<AgentBackgroundWork>,
+    pub(super) session: BackgroundWorkSession,
+    pub(super) counted: Counted,
 }
 
 /// The worker thread batches are handed to.
@@ -72,9 +118,7 @@ impl BackgroundWorker {
     /// Starts a worker that counts each batch's agents with `count`.
     pub(super) fn spawn(
         event_tx: AppEventSender,
-        count: impl FnMut(&mut BackgroundWorkProbe, &ProbeItem) -> Option<AgentBackgroundWork>
-            + Send
-            + 'static,
+        count: impl FnMut(&mut BackgroundWorkProbe, &ProbeItem) -> Counted + Send + 'static,
     ) -> std::io::Result<(Self, JoinHandle<()>)> {
         let (batches, rx) = mpsc::channel();
         let alive = Arc::new(());
@@ -117,11 +161,19 @@ impl BackgroundWorker {
     }
 }
 
-/// One terminal's count, and the session it was counted from.
+/// One terminal's count, the session it was counted for and the agy
+/// conversation it was taken from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StoredBackgroundWork {
-    kind: TranscriptKind,
+    session: BackgroundWorkSession,
+    conversation: Option<String>,
     work: AgentBackgroundWork,
+}
+
+impl StoredBackgroundWork {
+    fn counts_for(&self, current: &BackgroundWorkSession) -> bool {
+        counted_for(&self.session, self.conversation.as_deref(), current)
+    }
 }
 
 /// The main thread's side of the background work refresh.
@@ -130,7 +182,7 @@ pub(crate) struct BackgroundWorkRefresher {
     pub(super) worker: Option<BackgroundWorker>,
     /// Followed omp/agy agents, with the status and session each had at the
     /// last probe.
-    tracked: HashMap<TerminalId, (AgentState, TranscriptKind)>,
+    tracked: HashMap<TerminalId, (AgentState, BackgroundWorkSession)>,
     /// An agent's status changed since the last probe.
     status_changed: bool,
     next_probe: Option<Instant>,
@@ -153,17 +205,16 @@ impl BackgroundWorkRefresher {
         self.counts.contains_key(terminal_id)
     }
 
-    /// The count stored for `terminal_id`, only when it was counted from
-    /// `current`, the session the terminal runs now (whatever the worker is
-    /// doing).
+    /// The count stored for `terminal_id`, only while it reports `current`,
+    /// the session the terminal runs now (whatever the worker is doing).
     pub(crate) fn count_for(
         &self,
         terminal_id: &TerminalId,
-        current: &TranscriptKind,
+        current: &BackgroundWorkSession,
     ) -> Option<AgentBackgroundWork> {
         self.counts
             .get(terminal_id)
-            .filter(|stored| stored.kind == *current)
+            .filter(|stored| stored.counts_for(current))
             .map(|stored| stored.work)
     }
 
@@ -238,35 +289,56 @@ impl App {
     /// share: a count is reported only for the session this returns.
     ///
     /// An agy agent's conversation is the database its process holds open,
-    /// found on the worker; every session id herdr knows (reported by a
-    /// hook, discovered, restored or transferred) is dropped here. agy can
-    /// switch conversations in the same process without telling herdr, so
-    /// any of them may name a conversation agy left.
+    /// found on the worker from the process alone. agy can switch
+    /// conversations in the same process without telling herdr, so no
+    /// session id herdr knows (reported by a hook, discovered, restored or
+    /// transferred) picks it; the accepted one only marks a change.
     pub(crate) fn background_work_session(
         &self,
         ws_idx: usize,
         pane_id: crate::layout::PaneId,
         terminal: &TerminalState,
-    ) -> Option<TranscriptKind> {
+    ) -> Option<BackgroundWorkSession> {
         let agent = background_work_agent(terminal)?;
-        let mut kind = self
-            .transcript_kind(
-                ws_idx,
-                pane_id,
+        let current = terminal.current_session();
+        let session_agent =
+            current.and_then(|(_, agent, _)| crate::detect::parse_agent_label(agent));
+        if session_agent == Some(Agent::Omp) {
+            let (source, agent, session_ref) = current?;
+            let path = super::api::transcript::reported_session_path(
                 terminal,
-                Some(crate::detect::agent_label(agent)),
-            )
-            .ok()?;
-        if let TranscriptKind::Agy {
-            reported_session_id,
-            reported_session_path,
-            ..
-        } = &mut kind
-        {
-            *reported_session_id = None;
-            *reported_session_path = None;
+                source,
+                agent,
+                session_ref,
+            )?;
+            return Some(BackgroundWorkSession {
+                target: BackgroundWorkTarget::Omp { path },
+                accepted: None,
+            });
         }
-        Some(kind)
+        if agent != Agent::Antigravity && session_agent != Some(Agent::Antigravity) {
+            return None;
+        }
+        let shell_pid = self
+            .lookup_runtime(ws_idx, pane_id)
+            .and_then(|(runtime, _)| runtime.child_pid());
+        let accepted = current
+            .filter(|_| session_agent == Some(Agent::Antigravity))
+            .and_then(|(source, agent, session_ref)| {
+                let id = (session_ref.kind == crate::agent_resume::AgentSessionRefKind::Id)
+                    .then_some(session_ref.value.as_str());
+                let path = super::api::transcript::reported_session_path(
+                    terminal,
+                    source,
+                    agent,
+                    session_ref,
+                );
+                crate::agent_transcript::agy::reported_conversation_id(id, path.as_deref())
+            });
+        Some(BackgroundWorkSession {
+            target: BackgroundWorkTarget::Agy { shell_pid },
+            accepted,
+        })
     }
 
     /// `agent.list` was answered: its client follows background work for a while.
@@ -314,19 +386,21 @@ impl App {
                     let Some(terminal) = self.state.terminals.get(terminal_id) else {
                         continue;
                     };
-                    let Some(kind) = self.background_work_session(ws_idx, *pane_id, terminal)
+                    let Some(session) = self.background_work_session(ws_idx, *pane_id, terminal)
                     else {
                         continue;
                     };
                     // Retraction already forgot the count of a session the
                     // agent left; here a switch only forces the recount.
                     let force = self.background_work.tracked.get(terminal_id).is_none_or(
-                        |(state, tracked_kind)| *tracked_kind != kind || *state != terminal.state,
+                        |(state, tracked_session)| {
+                            *tracked_session != session || *state != terminal.state
+                        },
                     );
-                    tracked.insert(terminal_id.clone(), (terminal.state, kind.clone()));
+                    tracked.insert(terminal_id.clone(), (terminal.state, session.clone()));
                     items.push(ProbeItem {
                         terminal_id: terminal_id.clone(),
-                        kind,
+                        session,
                         force,
                     });
                 }
@@ -356,9 +430,10 @@ impl App {
         self.background_work.send(&event_tx, items);
     }
 
-    /// The worker answered a batch. A count of a session its terminal no
-    /// longer runs is dropped; that terminal forgets its count and is
-    /// recounted at the next probe.
+    /// The worker answered a batch. A count no longer [`counted_for`] the
+    /// session its terminal runs (it switched, or a session change was
+    /// accepted since the probe) is dropped; that terminal forgets its count
+    /// and is recounted at the next probe.
     pub(crate) fn handle_agent_background_work_refreshed(
         &mut self,
         results: Vec<BackgroundWorkResult>,
@@ -383,9 +458,19 @@ impl App {
                         self.background_work_session(ws_idx, *pane_id, terminal)
                     });
                     match current {
-                        Some(kind) if kind == result.kind => {
-                            let stored =
-                                result.work.map(|work| StoredBackgroundWork { kind, work });
+                        Some(session)
+                            if counted_for(
+                                &result.session,
+                                result.counted.conversation.as_deref(),
+                                &session,
+                            ) =>
+                        {
+                            let conversation = result.counted.conversation;
+                            let stored = result.counted.work.map(|work| StoredBackgroundWork {
+                                session,
+                                conversation,
+                                work,
+                            });
                             accepted.push((result.terminal_id, ws_idx, *pane_id, stored));
                         }
                         Some(_) => {
@@ -425,7 +510,10 @@ impl App {
                     let current = self.state.terminals.get(terminal_id).and_then(|terminal| {
                         self.background_work_session(ws_idx, *pane_id, terminal)
                     });
-                    if current.as_ref() != Some(&stored.kind) {
+                    if !current
+                        .as_ref()
+                        .is_some_and(|current| stored.counts_for(current))
+                    {
                         stale.push((terminal_id.clone(), ws_idx, *pane_id));
                     }
                     unchecked -= 1;
@@ -490,24 +578,15 @@ impl App {
     }
 }
 
-/// The session file whose work `kind` reports now, `None` when herdr cannot
-/// find it. An agy agent's conversation is looked up again on every probe,
-/// from descriptor evidence only: the one conversation database agy holds
-/// open now ([`crate::agent_transcript::agy::resolve_live_db_path`]). This
-/// scans the agy process's open files, so it runs here, on the worker.
-fn session_source(kind: &TranscriptKind) -> Option<SessionSource> {
-    match kind {
-        TranscriptKind::Omp { path } => Some(SessionSource::Omp(path.clone())),
-        TranscriptKind::Agy {
-            shell_pid,
-            #[cfg(test)]
-            direct_path,
-            ..
-        } => {
-            #[cfg(test)]
-            if let Some(path) = direct_path {
-                return Some(SessionSource::Agy(path.clone()));
-            }
+/// The session file whose work `target` reports now, `None` when herdr
+/// cannot find it. An agy agent's conversation is looked up again on every
+/// probe, from descriptor evidence only: the one conversation database agy
+/// holds open now ([`crate::agent_transcript::agy::resolve_live_db_path`]).
+/// This scans the agy process's open files, so it runs here, on the worker.
+fn session_source(target: &BackgroundWorkTarget) -> Option<SessionSource> {
+    match target {
+        BackgroundWorkTarget::Omp { path } => Some(SessionSource::Omp(path.clone())),
+        BackgroundWorkTarget::Agy { shell_pid } => {
             crate::agent_transcript::agy::resolve_live_db_path(*shell_pid).map(SessionSource::Agy)
         }
     }
@@ -516,12 +595,20 @@ fn session_source(kind: &TranscriptKind) -> Option<SessionSource> {
 /// Counts one agent's background work with its probe, which remembers its
 /// last count: unknown when herdr cannot tell which session it runs. A
 /// session other than the one last counted is recounted from scratch.
-pub(super) fn count_item(
-    probe: &mut BackgroundWorkProbe,
-    item: &ProbeItem,
-) -> Option<AgentBackgroundWork> {
-    let source = session_source(&item.kind)?;
-    probe.refresh(&source, item.force)
+pub(super) fn count_item(probe: &mut BackgroundWorkProbe, item: &ProbeItem) -> Counted {
+    let Some(source) = session_source(&item.session.target) else {
+        return Counted::default();
+    };
+    let conversation = match &source {
+        SessionSource::Agy(path) => {
+            crate::agent_transcript::agy::conversation_id_from_db_path(path)
+        }
+        SessionSource::Omp(_) => None,
+    };
+    Counted {
+        conversation,
+        work: probe.refresh(&source, item.force),
+    }
 }
 
 /// Counts each batch's agents with `count`, one batch at a time, until the
@@ -530,7 +617,7 @@ pub(super) fn count_item(
 fn run_worker(
     batches: mpsc::Receiver<Vec<ProbeItem>>,
     event_tx: AppEventSender,
-    mut count: impl FnMut(&mut BackgroundWorkProbe, &ProbeItem) -> Option<AgentBackgroundWork>,
+    mut count: impl FnMut(&mut BackgroundWorkProbe, &ProbeItem) -> Counted,
 ) {
     let mut probes: HashMap<TerminalId, BackgroundWorkProbe> = HashMap::new();
     while let Ok(items) = batches.recv() {
@@ -538,11 +625,11 @@ fn run_worker(
         let results = items
             .into_iter()
             .map(|item| {
-                let work = count(probes.entry(item.terminal_id.clone()).or_default(), &item);
+                let counted = count(probes.entry(item.terminal_id.clone()).or_default(), &item);
                 BackgroundWorkResult {
                     terminal_id: item.terminal_id,
-                    kind: item.kind,
-                    work,
+                    session: item.session,
+                    counted,
                 }
             })
             .collect();
