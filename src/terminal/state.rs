@@ -3087,7 +3087,15 @@ impl TerminalState {
         if self.agent_name.is_none() {
             guard.renaming_from = None;
         }
-        guard.transfer_active = self.session_transfer.is_some();
+        guard.transfer_active = self.session_transfer_active();
+    }
+
+    /// Whether a session transfer still owns this terminal; see
+    /// [`crate::session_transfer::RuntimeSessionTransfer::is_active`].
+    pub(crate) fn session_transfer_active(&self) -> bool {
+        self.session_transfer
+            .as_ref()
+            .is_some_and(crate::session_transfer::RuntimeSessionTransfer::is_active)
     }
 
     pub(crate) fn begin_agent_rename_sync(&self, from: Option<&str>) {

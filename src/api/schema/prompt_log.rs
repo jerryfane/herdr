@@ -129,4 +129,39 @@ pub(crate) struct GuestPromptContext {
     pub name: String,
     /// Original prompt text before the `<name> (via HerdrUp): ` label was prepended.
     pub raw_text: String,
+    /// The guest's revocation, rechecked at the prompt's write boundary.
+    pub revoked: GuestRevocationCheck,
 }
+
+/// Whether the submitting guest has been revoked since the gate admitted its
+/// prompt. Carried in memory with the request so the PTY write boundary can
+/// refuse a revoked guest's deferred prompt; never serialized.
+#[derive(Clone)]
+pub(crate) struct GuestRevocationCheck(std::sync::Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl GuestRevocationCheck {
+    // Guest prompts are only admitted by the Unix guest gate.
+    #[cfg(any(unix, test))]
+    pub(crate) fn new(revoked: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(revoked))
+    }
+
+    pub(crate) fn revoked(&self) -> bool {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for GuestRevocationCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GuestRevocationCheck(..)")
+    }
+}
+
+/// Two checks are equal when they are the same check.
+impl PartialEq for GuestRevocationCheck {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for GuestRevocationCheck {}

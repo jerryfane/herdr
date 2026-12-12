@@ -1032,17 +1032,38 @@ mod windows {
                             } else if enter.is_empty() {
                                 Ok(())
                             } else {
+                                // Recheck the Enter guard at the writer boundary,
+                                // right before the first Enter byte: writes queued
+                                // ahead of Enter can outlast the check above.
+                                let enter_guard = guard
+                                    .as_ref()
+                                    .map(|guard| Arc::clone(&guard.occupant_unchanged));
                                 let written = write_submission_part(
                                     &write_tx,
                                     enter,
                                     None,
-                                    None,
+                                    enter_guard,
                                     None,
                                     false,
                                     Some(&accepting),
                                 )
                                 .await
-                                .result;
+                                .result
+                                .map_err(|err| {
+                                    if err.kind() == super::SUBMISSION_TEXT_UNWRITTEN {
+                                        tracing::warn!(
+                                            event = "pty.submission.withheld",
+                                            subsystem = "pty",
+                                            "delayed PTY input withheld: Enter guard failed at the writer boundary"
+                                        );
+                                        std::io::Error::new(
+                                            std::io::ErrorKind::Interrupted,
+                                            "pane occupant changed before prompt submission",
+                                        )
+                                    } else {
+                                        err
+                                    }
+                                });
                                 if written.is_ok() {
                                     if let Some(watch) =
                                         guard.as_ref().and_then(|guard| guard.watch.as_ref())

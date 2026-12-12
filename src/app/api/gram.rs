@@ -1912,6 +1912,8 @@ impl App {
                 sender_machine_label(item, &labels),
                 #[cfg(unix)]
                 folder_member_occupants,
+                #[cfg(unix)]
+                true,
             )],
         );
     }
@@ -2646,6 +2648,7 @@ pub(crate) fn gram_push_notification(
     #[cfg(unix)] folder_member_occupants: Option<
         std::collections::BTreeMap<String, Vec<crate::persist::agent_groups::FolderMemberOccupant>>,
     >,
+    #[cfg(unix)] folder_eligible: bool,
 ) -> crate::push::PushNotification {
     let sender = match machine_label {
         Some(label) => {
@@ -2686,6 +2689,7 @@ pub(crate) fn gram_push_notification(
             created_unix_ms: item.guest_cutoff_unix_ms(),
             sender_default_session: item.sender_default_session == Some(true),
             folder_member_occupants,
+            folder_eligible,
         }),
         ask_source: None,
         ask: None,

@@ -914,6 +914,24 @@ impl LiveSession {
     pub(crate) fn revoked(&self) -> bool {
         self.revoked.load(Ordering::Acquire)
     }
+
+    /// A view of this session's revocation flag that does not keep the
+    /// session live (it never counts against the connection cap).
+    pub(crate) fn watch(&self) -> LiveRevocationWatch {
+        LiveRevocationWatch(Arc::downgrade(&self.revoked))
+    }
+}
+
+/// See [`LiveSession::watch`]. Once the session is gone, its flag can no
+/// longer report a revoke; callers also check the store.
+pub(crate) struct LiveRevocationWatch(Weak<AtomicBool>);
+
+impl LiveRevocationWatch {
+    pub(crate) fn tripped(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|revoked| revoked.load(Ordering::Acquire))
+    }
 }
 
 #[cfg(test)]
@@ -1397,7 +1415,11 @@ pub(crate) fn revoke_at(
     let (records, incomplete) = match revoked {
         Revoked::Guest(record) => (vec![record], None),
         Revoked::Person(records) => (records, None),
-        Revoked::PersonIncomplete(records, err) => (records, Some(err)),
+        Revoked::PersonIncomplete {
+            revoked,
+            uncommitted,
+            error,
+        } => (revoked, Some((uncommitted, error))),
         Revoked::Invite(invite) => {
             if let Some(short) = invite.short {
                 delete_short_invite(&dir, short);
@@ -1416,14 +1438,18 @@ pub(crate) fn revoke_at(
             None,
         );
     }
-    // The single-agent shares are revoked and closed, but the person's folder
-    // shares could not be: never report the person as fully revoked.
-    if let Some(err) = incomplete {
+    // One partition's shares are revoked and closed, but the other's could not
+    // be: never report the person as fully revoked.
+    if let Some((uncommitted, err)) = incomplete {
+        let (done, failed) = match uncommitted {
+            store::StorePartition::Folder => ("single-agent", "folder"),
+            store::StorePartition::SingleAgent => ("folder", "single-agent"),
+        };
         return Err((
             "guest_store_failed",
             format!(
-                "revoked this person's single-agent shares ({closed} live connections closed), \
-                 but their folder shares could not be revoked: {err}"
+                "revoked this person's {done} shares ({closed} live connections closed), \
+                 but their {failed} shares could not be revoked: {err}"
             ),
         ));
     }
@@ -1533,7 +1559,10 @@ pub(crate) fn prune_mirror_for_session(
         return;
     }
     gram::ensure_legacy_single_agent_posts_migrated(dir, &crate::persist::gram::store_dir());
-    if let Ok(legacy_store) = store::load_legacy_store(dir) {
+    // Destructive cleanup needs each partition's store file present and
+    // readable: one absent (e.g. mid-restore) or unreadable is unknown, never
+    // "no guests", so its copies and witnesses are kept.
+    if let Ok(Some(legacy_store)) = store::load_existing_legacy_store(dir) {
         let single_guests: Vec<_> = legacy_store
             .guests
             .into_iter()
@@ -1559,8 +1588,12 @@ pub(crate) fn prune_mirror_for_session(
     // snapshot and `folder_guests.json` so a missing (`NotFound` during
     // restoration) or unreadable store is NEVER mistaken for "all folders
     // deleted", without blocking legacy single-agent cleanup above.
-    let folder_store = match store::load_folder_store(dir) {
-        Ok(store) => store,
+    let folder_store = match store::load_existing_folder_store(dir) {
+        Ok(Some(store)) => store,
+        Ok(None) => {
+            tracing::warn!("folder guest gram copies prune skipped: folder guest store is absent");
+            return;
+        }
         Err(err) => {
             tracing::warn!(err = %err, "folder guest gram copies prune failed");
             return;
@@ -3379,6 +3412,9 @@ mod tests {
         std::fs::create_dir_all(&groups_root).unwrap();
         std::fs::write(groups_root.join("index.json"), b"{corrupt").unwrap();
         let groups_store = AgentGroupsStore::open(groups_root.clone());
+        // A read, empty guests.json is authoritative; an absent one defers.
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::write(dir.0.join("guests.json"), b"{}").unwrap();
 
         let item = crate::persist::gram::GramItem {
             id: "relay-corrupt-1".into(),
@@ -3478,7 +3514,8 @@ mod tests {
             bound_to: None,
         };
         mirror::add_in(&dir.0, mirror::MirrorPartition::Folder, item.clone(), None).unwrap();
-        mirror::witness_in(&dir.0, mirror::MirrorPartition::Folder, item).unwrap();
+        mirror::witness_in(&dir.0, mirror::MirrorPartition::Folder, item.clone()).unwrap();
+        mirror::add_in(&dir.0, mirror::MirrorPartition::Legacy, item, None).unwrap();
 
         // 1. `index.json` is absent -> Folder copies and witnesses MUST survive!
         prune_mirror_for_session(&dir.0, None, &groups_store);
@@ -3497,11 +3534,46 @@ mod tests {
             "missing index.json must NOT erase Folder witnesses"
         );
 
-        // 2. Real folder deletion writes an explicit empty `index.json` -> NOW prune!
+        // 2. Real folder deletion writes an explicit empty `index.json`, but
+        //    `folder_guests.json` is still absent (mid-restore): unknown, not
+        //    "no folder guests" -> Folder copies and witnesses MUST survive.
         groups_store
             .set(0, Vec::new(), Vec::new(), |_| true)
             .unwrap();
         prune_mirror_for_session(&dir.0, None, &groups_store);
+        assert_eq!(
+            mirror::load_in(&dir.0, mirror::MirrorPartition::Folder)
+                .unwrap()
+                .len(),
+            1,
+            "an absent folder_guests.json must NOT erase Folder mirror copies"
+        );
+        assert_eq!(
+            mirror::witnessed_with_gen_in(&dir.0, mirror::MirrorPartition::Folder)
+                .unwrap()
+                .len(),
+            1,
+            "an absent folder_guests.json must NOT erase Folder witnesses"
+        );
+        assert_eq!(
+            mirror::load_in(&dir.0, mirror::MirrorPartition::Legacy)
+                .unwrap()
+                .len(),
+            1,
+            "an absent guests.json must NOT erase Legacy mirror copies"
+        );
+
+        // 3. Both guest stores read as empty and an explicit empty
+        //    `index.json` -> NOW prune!
+        store::write_private(&dir.0.join("folder_guests.json"), b"{}").unwrap();
+        store::write_private(&dir.0.join("guests.json"), b"{}").unwrap();
+        prune_mirror_for_session(&dir.0, None, &groups_store);
+        assert!(
+            mirror::load_in(&dir.0, mirror::MirrorPartition::Legacy)
+                .unwrap()
+                .is_empty(),
+            "an empty guests.json must prune Legacy mirror copies"
+        );
         assert!(
             mirror::load_in(&dir.0, mirror::MirrorPartition::Folder)
                 .unwrap()
@@ -3939,7 +4011,7 @@ mod tests {
                     match store::revoke_in(&dir, RevokeTarget::Person(guest.person()), now)
                         .map_err(io)?
                     {
-                        Some(store::Revoked::PersonIncomplete(..)) => {
+                        Some(store::Revoked::PersonIncomplete { .. }) => {
                             persisted(legacy_guest(&guest.guest_id).revoked, "person revoked")
                         }
                         other => Err(format!("{other:?}")),

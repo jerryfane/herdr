@@ -603,6 +603,25 @@ pub(crate) enum RuntimeVerificationKind {
 }
 
 impl RuntimeSessionTransfer {
+    /// Whether the transfer still owns the terminal. A settled record kept
+    /// only to report `Completed`, `RolledBack` or `Failed` does not, except
+    /// a completion still awaiting the target's deferred session report,
+    /// which can yet roll back.
+    pub(crate) fn is_active(&self) -> bool {
+        use crate::api::schema::AgentSessionTransferPhase;
+
+        match self.phase {
+            AgentSessionTransferPhase::Preparing
+            | AgentSessionTransferPhase::Ready
+            | AgentSessionTransferPhase::VerifyingCutover
+            | AgentSessionTransferPhase::LaunchingTarget
+            | AgentSessionTransferPhase::AwaitingTarget
+            | AgentSessionTransferPhase::RollingBack => true,
+            AgentSessionTransferPhase::Completed => self.awaiting_deferred_target_report,
+            AgentSessionTransferPhase::RolledBack | AgentSessionTransferPhase::Failed => false,
+        }
+    }
+
     pub(crate) fn restart_owns_source(&self) -> bool {
         self.phase != crate::api::schema::AgentSessionTransferPhase::Completed
             || self.awaiting_deferred_target_report

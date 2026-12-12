@@ -10,13 +10,20 @@
 //! `AppEvent::AgentBackgroundWorkRefreshed` per batch brings the counts back.
 //! `agent.list` copies the stored counts and reads no file.
 //!
+//! A batch is out only while the worker that took it still runs
+//! ([`BackgroundWorker`]): a worker that stops without answering (it
+//! panicked, or returned) releases the probes by being gone, so no answer
+//! has to reach the app for the next probe to start another worker.
+//!
 //! A stored count carries the session it was counted from
 //! ([`StoredBackgroundWork`]), and is reported only while its terminal still
 //! runs that session: a count herdr cannot tie to the current session is
 //! unknown (`null`), never a stale number.
 
 use std::collections::HashMap;
-use std::sync::mpsc;
+use std::path::PathBuf;
+use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use tracing::warn;
@@ -27,7 +34,6 @@ use crate::detect::{Agent, AgentState};
 use crate::events::{AppEvent, AppEventSender};
 use crate::terminal::{TerminalId, TerminalState};
 
-use super::api::transcript::TranscriptKind;
 use super::App;
 
 /// How often the followed agents are probed.
@@ -35,47 +41,148 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(5);
 /// A client that listed agents this recently still follows their work.
 const AGENT_LIST_INTEREST: Duration = Duration::from_secs(60);
 
+/// Where an agent's background work is counted from: an omp agent's session
+/// file, or the process an agy agent runs in, whose open conversation the
+/// worker looks up ([`session_source`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BackgroundWorkTarget {
+    Omp { path: PathBuf },
+    Agy { shell_pid: Option<u32> },
+}
+
+/// The session a terminal runs now, as its background work count sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BackgroundWorkSession {
+    pub(crate) target: BackgroundWorkTarget,
+    /// The agy conversation herdr last accepted for the terminal (reported
+    /// by its hook, restored or transferred). It never picks the conversation
+    /// counted, which is the one agy holds open; it only invalidates a count
+    /// of another conversation once it changes ([`counted_for`]).
+    pub(crate) accepted: Option<String>,
+}
+
+/// Whether a count taken under `session`, from the agy conversation
+/// `conversation` (if any), still reports the session `current`: the same
+/// target, and no session change accepted since, unless the newly accepted
+/// conversation is the one counted.
+fn counted_for(
+    session: &BackgroundWorkSession,
+    conversation: Option<&str>,
+    current: &BackgroundWorkSession,
+) -> bool {
+    session.target == current.target
+        && (session.accepted == current.accepted
+            || current
+                .accepted
+                .as_deref()
+                .is_some_and(|accepted| conversation == Some(accepted)))
+}
+
 /// One agent the worker counts.
 pub(super) struct ProbeItem {
     pub(super) terminal_id: TerminalId,
-    pub(super) kind: TranscriptKind,
-    /// Its status changed (or it is new): count it now.
+    pub(super) session: BackgroundWorkSession,
+    /// Its status or session changed (or it is new): count it now.
     pub(super) force: bool,
 }
 
-/// One agent's count, and the session it was taken from: a count of a
-/// session the terminal no longer runs is dropped.
-#[derive(Debug)]
-pub(crate) struct BackgroundWorkResult {
-    pub(super) terminal_id: TerminalId,
-    pub(super) kind: TranscriptKind,
+/// What the worker counted for one agent.
+#[derive(Debug, Default)]
+pub(crate) struct Counted {
+    /// The agy conversation the count was taken from.
+    pub(super) conversation: Option<String>,
     pub(super) work: Option<AgentBackgroundWork>,
 }
 
-/// The worker's answer to one batch.
+/// One agent's count, the session it was asked for and the conversation it
+/// was taken from: a count no longer [`counted_for`] the terminal's session
+/// is dropped.
 #[derive(Debug)]
-pub(crate) enum BackgroundWorkBatch {
-    /// Every agent of the batch, counted for the session it read.
-    Counted(Vec<BackgroundWorkResult>),
-    /// The worker died (panicked) before it counted the batch.
-    WorkerDied,
+pub(crate) struct BackgroundWorkResult {
+    pub(super) terminal_id: TerminalId,
+    pub(super) session: BackgroundWorkSession,
+    pub(super) counted: Counted,
 }
 
-/// One terminal's count, and the session it was counted from.
+/// The worker thread batches are handed to.
+pub(super) struct BackgroundWorker {
+    batches: mpsc::Sender<Vec<ProbeItem>>,
+    /// The worker thread holds the only other reference until it is gone
+    /// (returned, or unwound from a panic), whether or not it answered.
+    alive: Arc<()>,
+    /// It took a batch it has not answered yet.
+    counting: bool,
+}
+
+impl BackgroundWorker {
+    /// Starts a worker that counts each batch's agents with `count`.
+    pub(super) fn spawn(
+        event_tx: AppEventSender,
+        count: impl FnMut(&mut BackgroundWorkProbe, &ProbeItem) -> Counted + Send + 'static,
+    ) -> std::io::Result<(Self, JoinHandle<()>)> {
+        let (batches, rx) = mpsc::channel();
+        let alive = Arc::new(());
+        let worker_alive = Arc::clone(&alive);
+        let thread = crate::thread_spawn::spawn_named("herdr-background-work", move || {
+            let _alive = worker_alive;
+            run_worker(rx, event_tx, count);
+        })?;
+        Ok((
+            Self {
+                batches,
+                alive,
+                counting: false,
+            },
+            thread,
+        ))
+    }
+
+    /// The worker thread is gone; it takes no batch and answers none.
+    fn is_gone(&self) -> bool {
+        Arc::strong_count(&self.alive) == 1
+    }
+
+    /// A worker the test drives by hand: it takes the batches the returned
+    /// queue receives, and is gone once the test drops the returned token.
+    #[cfg(test)]
+    pub(super) fn by_hand() -> (Self, mpsc::Receiver<Vec<ProbeItem>>, Arc<()>) {
+        let (batches, rx) = mpsc::channel();
+        let alive = Arc::new(());
+        let token = Arc::clone(&alive);
+        (
+            Self {
+                batches,
+                alive,
+                counting: false,
+            },
+            rx,
+            token,
+        )
+    }
+}
+
+/// One terminal's count, the session it was counted for and the agy
+/// conversation it was taken from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StoredBackgroundWork {
-    kind: TranscriptKind,
+    session: BackgroundWorkSession,
+    conversation: Option<String>,
     work: AgentBackgroundWork,
+}
+
+impl StoredBackgroundWork {
+    fn counts_for(&self, current: &BackgroundWorkSession) -> bool {
+        counted_for(&self.session, self.conversation.as_deref(), current)
+    }
 }
 
 /// The main thread's side of the background work refresh.
 #[derive(Default)]
 pub(crate) struct BackgroundWorkRefresher {
-    pub(super) worker: Option<mpsc::Sender<Vec<ProbeItem>>>,
+    pub(super) worker: Option<BackgroundWorker>,
     /// Followed omp/agy agents, with the status and session each had at the
     /// last probe.
-    tracked: HashMap<TerminalId, (AgentState, TranscriptKind)>,
-    in_flight: bool,
+    tracked: HashMap<TerminalId, (AgentState, BackgroundWorkSession)>,
     /// An agent's status changed since the last probe.
     status_changed: bool,
     next_probe: Option<Instant>,
@@ -98,17 +205,16 @@ impl BackgroundWorkRefresher {
         self.counts.contains_key(terminal_id)
     }
 
-    /// The count stored for `terminal_id`, only when it was counted from
-    /// `current`, the session the terminal runs now (whatever the worker is
-    /// doing).
+    /// The count stored for `terminal_id`, only while it reports `current`,
+    /// the session the terminal runs now (whatever the worker is doing).
     pub(crate) fn count_for(
         &self,
         terminal_id: &TerminalId,
-        current: &TranscriptKind,
+        current: &BackgroundWorkSession,
     ) -> Option<AgentBackgroundWork> {
         self.counts
             .get(terminal_id)
-            .filter(|stored| stored.kind == *current)
+            .filter(|stored| stored.counts_for(current))
             .map(|stored| stored.work)
     }
 
@@ -117,40 +223,53 @@ impl BackgroundWorkRefresher {
         self.status_changed = true;
     }
 
+    /// A batch is out: its worker took it, has not answered, and still runs.
+    pub(super) fn in_flight(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|worker| worker.counting && !worker.is_gone())
+    }
+
     /// When the main loop should next call [`App::sync_background_work`].
+    /// While a batch is out, only to look whether its worker still runs.
     pub(crate) fn deadline(&self, now: Instant) -> Option<Instant> {
-        if self.in_flight || !self.interested(now) {
+        if !self.interested(now) {
             return None;
         }
-        if self.status_changed {
+        if self.status_changed && !self.in_flight() {
             return Some(now);
         }
         Some(self.next_probe.unwrap_or(now))
     }
 
-    /// Hands `items` to the worker, starting it the first time.
-    fn send(&mut self, event_tx: &AppEventSender, items: Vec<ProbeItem>) -> bool {
-        let items = match self.worker.as_ref() {
-            Some(worker) => match worker.send(items) {
-                Ok(()) => return true,
-                // The worker died; start another below.
+    /// Hands `items` to the worker, starting another when there is none, or
+    /// it is gone.
+    fn send(&mut self, event_tx: &AppEventSender, items: Vec<ProbeItem>) {
+        let items = match self.worker.as_mut() {
+            Some(worker) if !worker.is_gone() => match worker.batches.send(items) {
+                Ok(()) => {
+                    worker.counting = true;
+                    return;
+                }
+                // It is stopping; start another below.
                 Err(mpsc::SendError(items)) => items,
             },
-            None => items,
+            Some(worker) if worker.counting => {
+                warn!("background work thread stopped before answering its batch; restarting it");
+                items
+            }
+            _ => items,
         };
-        let (tx, rx) = mpsc::channel();
-        let event_tx = event_tx.clone();
-        let spawned = crate::thread_spawn::spawn_named("herdr-background-work", move || {
-            run_worker(rx, event_tx, count_item);
-        });
-        if let Err(err) = spawned {
-            warn!(err = %err, "failed to spawn background work thread; retrying later");
-            self.worker = None;
-            return false;
+        self.worker = None;
+        match BackgroundWorker::spawn(event_tx.clone(), count_item) {
+            Ok((mut worker, _thread)) => {
+                worker.counting = worker.batches.send(items).is_ok();
+                self.worker = Some(worker);
+            }
+            Err(err) => {
+                warn!(err = %err, "failed to spawn background work thread; retrying later");
+            }
         }
-        let sent = tx.send(items).is_ok();
-        self.worker = Some(tx);
-        sent
     }
 }
 
@@ -170,35 +289,56 @@ impl App {
     /// share: a count is reported only for the session this returns.
     ///
     /// An agy agent's conversation is the database its process holds open,
-    /// found on the worker; every session id herdr knows (reported by a
-    /// hook, discovered, restored or transferred) is dropped here. agy can
-    /// switch conversations in the same process without telling herdr, so
-    /// any of them may name a conversation agy left.
+    /// found on the worker from the process alone. agy can switch
+    /// conversations in the same process without telling herdr, so no
+    /// session id herdr knows (reported by a hook, discovered, restored or
+    /// transferred) picks it; the accepted one only marks a change.
     pub(crate) fn background_work_session(
         &self,
         ws_idx: usize,
         pane_id: crate::layout::PaneId,
         terminal: &TerminalState,
-    ) -> Option<TranscriptKind> {
+    ) -> Option<BackgroundWorkSession> {
         let agent = background_work_agent(terminal)?;
-        let mut kind = self
-            .transcript_kind(
-                ws_idx,
-                pane_id,
+        let current = terminal.current_session();
+        let session_agent =
+            current.and_then(|(_, agent, _)| crate::detect::parse_agent_label(agent));
+        if session_agent == Some(Agent::Omp) {
+            let (source, agent, session_ref) = current?;
+            let path = super::api::transcript::reported_session_path(
                 terminal,
-                Some(crate::detect::agent_label(agent)),
-            )
-            .ok()?;
-        if let TranscriptKind::Agy {
-            reported_session_id,
-            reported_session_path,
-            ..
-        } = &mut kind
-        {
-            *reported_session_id = None;
-            *reported_session_path = None;
+                source,
+                agent,
+                session_ref,
+            )?;
+            return Some(BackgroundWorkSession {
+                target: BackgroundWorkTarget::Omp { path },
+                accepted: None,
+            });
         }
-        Some(kind)
+        if agent != Agent::Antigravity && session_agent != Some(Agent::Antigravity) {
+            return None;
+        }
+        let shell_pid = self
+            .lookup_runtime(ws_idx, pane_id)
+            .and_then(|(runtime, _)| runtime.child_pid());
+        let accepted = current
+            .filter(|_| session_agent == Some(Agent::Antigravity))
+            .and_then(|(source, agent, session_ref)| {
+                let id = (session_ref.kind == crate::agent_resume::AgentSessionRefKind::Id)
+                    .then_some(session_ref.value.as_str());
+                let path = super::api::transcript::reported_session_path(
+                    terminal,
+                    source,
+                    agent,
+                    session_ref,
+                );
+                crate::agent_transcript::agy::reported_conversation_id(id, path.as_deref())
+            });
+        Some(BackgroundWorkSession {
+            target: BackgroundWorkTarget::Agy { shell_pid },
+            accepted,
+        })
     }
 
     /// `agent.list` was answered: its client follows background work for a while.
@@ -224,10 +364,16 @@ impl App {
             return;
         }
         self.retract_unprojected_background_work();
-        let refresher = &self.background_work;
-        if refresher.in_flight
-            || !(refresher.status_changed || refresher.next_probe.is_none_or(|at| now >= at))
-        {
+        let refresher = &mut self.background_work;
+        let due = refresher.next_probe.is_none_or(|at| now >= at);
+        if refresher.in_flight() {
+            if due {
+                // Still counting: look again in a while.
+                refresher.next_probe = Some(now + PROBE_INTERVAL);
+            }
+            return;
+        }
+        if !(refresher.status_changed || due) {
             return;
         }
 
@@ -240,19 +386,21 @@ impl App {
                     let Some(terminal) = self.state.terminals.get(terminal_id) else {
                         continue;
                     };
-                    let Some(kind) = self.background_work_session(ws_idx, *pane_id, terminal)
+                    let Some(session) = self.background_work_session(ws_idx, *pane_id, terminal)
                     else {
                         continue;
                     };
                     // Retraction already forgot the count of a session the
                     // agent left; here a switch only forces the recount.
                     let force = self.background_work.tracked.get(terminal_id).is_none_or(
-                        |(state, tracked_kind)| *tracked_kind != kind || *state != terminal.state,
+                        |(state, tracked_session)| {
+                            *tracked_session != session || *state != terminal.state
+                        },
                     );
-                    tracked.insert(terminal_id.clone(), (terminal.state, kind.clone()));
+                    tracked.insert(terminal_id.clone(), (terminal.state, session.clone()));
                     items.push(ProbeItem {
                         terminal_id: terminal_id.clone(),
-                        kind,
+                        session,
                         force,
                     });
                 }
@@ -279,26 +427,20 @@ impl App {
             return;
         }
         let event_tx = self.event_tx.clone();
-        let refresher = &mut self.background_work;
-        refresher.in_flight = refresher.send(&event_tx, items);
+        self.background_work.send(&event_tx, items);
     }
 
-    /// The worker answered a batch. A count of a session its terminal no
-    /// longer runs is dropped; that terminal forgets its count and is
-    /// recounted at the next probe.
-    pub(crate) fn handle_agent_background_work_refreshed(&mut self, batch: BackgroundWorkBatch) {
-        let refresher = &mut self.background_work;
-        refresher.in_flight = false;
-        let results = match batch {
-            BackgroundWorkBatch::Counted(results) => results,
-            BackgroundWorkBatch::WorkerDied => {
-                // The dying worker may not have dropped its queue yet, so
-                // forget it here: the next batch starts another worker
-                // instead of queueing to the dying one.
-                refresher.worker = None;
-                return;
-            }
-        };
+    /// The worker answered a batch. A count no longer [`counted_for`] the
+    /// session its terminal runs (it switched, or a session change was
+    /// accepted since the probe) is dropped; that terminal forgets its count
+    /// and is recounted at the next probe.
+    pub(crate) fn handle_agent_background_work_refreshed(
+        &mut self,
+        results: Vec<BackgroundWorkResult>,
+    ) {
+        if let Some(worker) = self.background_work.worker.as_mut() {
+            worker.counting = false;
+        }
         let mut pending: HashMap<TerminalId, BackgroundWorkResult> = results
             .into_iter()
             .map(|result| (result.terminal_id.clone(), result))
@@ -316,9 +458,19 @@ impl App {
                         self.background_work_session(ws_idx, *pane_id, terminal)
                     });
                     match current {
-                        Some(kind) if kind == result.kind => {
-                            let stored =
-                                result.work.map(|work| StoredBackgroundWork { kind, work });
+                        Some(session)
+                            if counted_for(
+                                &result.session,
+                                result.counted.conversation.as_deref(),
+                                &session,
+                            ) =>
+                        {
+                            let conversation = result.counted.conversation;
+                            let stored = result.counted.work.map(|work| StoredBackgroundWork {
+                                session,
+                                conversation,
+                                work,
+                            });
                             accepted.push((result.terminal_id, ws_idx, *pane_id, stored));
                         }
                         Some(_) => {
@@ -358,7 +510,10 @@ impl App {
                     let current = self.state.terminals.get(terminal_id).and_then(|terminal| {
                         self.background_work_session(ws_idx, *pane_id, terminal)
                     });
-                    if current.as_ref() != Some(&stored.kind) {
+                    if !current
+                        .as_ref()
+                        .is_some_and(|current| stored.counts_for(current))
+                    {
                         stale.push((terminal_id.clone(), ws_idx, *pane_id));
                     }
                     unchecked -= 1;
@@ -423,24 +578,15 @@ impl App {
     }
 }
 
-/// The session file whose work `kind` reports now, `None` when herdr cannot
-/// find it. An agy agent's conversation is looked up again on every probe,
-/// from descriptor evidence only: the one conversation database agy holds
-/// open now ([`crate::agent_transcript::agy::resolve_live_db_path`]). This
-/// scans the agy process's open files, so it runs here, on the worker.
-fn session_source(kind: &TranscriptKind) -> Option<SessionSource> {
-    match kind {
-        TranscriptKind::Omp { path } => Some(SessionSource::Omp(path.clone())),
-        TranscriptKind::Agy {
-            shell_pid,
-            #[cfg(test)]
-            direct_path,
-            ..
-        } => {
-            #[cfg(test)]
-            if let Some(path) = direct_path {
-                return Some(SessionSource::Agy(path.clone()));
-            }
+/// The session file whose work `target` reports now, `None` when herdr
+/// cannot find it. An agy agent's conversation is looked up again on every
+/// probe, from descriptor evidence only: the one conversation database agy
+/// holds open now ([`crate::agent_transcript::agy::resolve_live_db_path`]).
+/// This scans the agy process's open files, so it runs here, on the worker.
+fn session_source(target: &BackgroundWorkTarget) -> Option<SessionSource> {
+    match target {
+        BackgroundWorkTarget::Omp { path } => Some(SessionSource::Omp(path.clone())),
+        BackgroundWorkTarget::Agy { shell_pid } => {
             crate::agent_transcript::agy::resolve_live_db_path(*shell_pid).map(SessionSource::Agy)
         }
     }
@@ -449,163 +595,49 @@ fn session_source(kind: &TranscriptKind) -> Option<SessionSource> {
 /// Counts one agent's background work with its probe, which remembers its
 /// last count: unknown when herdr cannot tell which session it runs. A
 /// session other than the one last counted is recounted from scratch.
-pub(super) fn count_item(
-    probe: &mut BackgroundWorkProbe,
-    item: &ProbeItem,
-) -> Option<AgentBackgroundWork> {
-    let source = session_source(&item.kind)?;
-    probe.refresh(&source, item.force)
-}
-
-/// Clears the main thread's in-flight batch if the worker stops before
-/// answering it (it panicked), so the next probe starts another worker.
-struct BatchGuard<'a> {
-    event_tx: &'a AppEventSender,
-    answered: bool,
-}
-
-impl Drop for BatchGuard<'_> {
-    fn drop(&mut self) {
-        // Waits for room rather than dropping the answer when the queue is
-        // full: an unanswered batch would keep the probes stopped for good.
-        // Fails only once the app is gone.
-        if !self.answered {
-            let _ = self
-                .event_tx
-                .blocking_send(AppEvent::AgentBackgroundWorkRefreshed {
-                    batch: BackgroundWorkBatch::WorkerDied,
-                });
+pub(super) fn count_item(probe: &mut BackgroundWorkProbe, item: &ProbeItem) -> Counted {
+    let Some(source) = session_source(&item.session.target) else {
+        return Counted::default();
+    };
+    let conversation = match &source {
+        SessionSource::Agy(path) => {
+            crate::agent_transcript::agy::conversation_id_from_db_path(path)
         }
+        SessionSource::Omp(_) => None,
+    };
+    Counted {
+        conversation,
+        work: probe.refresh(&source, item.force),
     }
 }
 
 /// Counts each batch's agents with `count`, one batch at a time, until the
-/// app goes away.
+/// app goes away. A batch it stops on (`count` panicked) goes unanswered:
+/// the app sees the worker gone instead ([`BackgroundWorker::is_gone`]).
 fn run_worker(
     batches: mpsc::Receiver<Vec<ProbeItem>>,
     event_tx: AppEventSender,
-    mut count: impl FnMut(&mut BackgroundWorkProbe, &ProbeItem) -> Option<AgentBackgroundWork>,
+    mut count: impl FnMut(&mut BackgroundWorkProbe, &ProbeItem) -> Counted,
 ) {
     let mut probes: HashMap<TerminalId, BackgroundWorkProbe> = HashMap::new();
     while let Ok(items) = batches.recv() {
-        let mut guard = BatchGuard {
-            event_tx: &event_tx,
-            answered: false,
-        };
         probes.retain(|terminal_id, _| items.iter().any(|item| item.terminal_id == *terminal_id));
         let results = items
             .into_iter()
             .map(|item| {
-                let work = count(probes.entry(item.terminal_id.clone()).or_default(), &item);
+                let counted = count(probes.entry(item.terminal_id.clone()).or_default(), &item);
                 BackgroundWorkResult {
                     terminal_id: item.terminal_id,
-                    kind: item.kind,
-                    work,
+                    session: item.session,
+                    counted,
                 }
             })
             .collect();
-        guard.answered = true;
         if event_tx
-            .blocking_send(AppEvent::AgentBackgroundWorkRefreshed {
-                batch: BackgroundWorkBatch::Counted(results),
-            })
+            .blocking_send(AppEvent::AgentBackgroundWorkRefreshed { results })
             .is_err()
         {
             return;
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn omp(path: &str) -> TranscriptKind {
-        TranscriptKind::Omp { path: path.into() }
-    }
-
-    #[test]
-    fn a_worker_that_dies_mid_batch_still_answers_the_batch() {
-        let (event_tx, mut event_rx) = crate::events::app_event_channel(4);
-        let (batches, rx) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            run_worker(rx, event_tx, |_, _| panic!("counting failed"));
-        });
-        batches
-            .send(vec![ProbeItem {
-                terminal_id: TerminalId::alloc(),
-                kind: omp("/tmp/herdr-bgwork-dies.jsonl"),
-                force: true,
-            }])
-            .expect("worker accepts the batch");
-        assert!(worker.join().is_err(), "the worker died");
-        match event_rx.try_recv() {
-            Ok(AppEvent::AgentBackgroundWorkRefreshed {
-                batch: BackgroundWorkBatch::WorkerDied,
-            }) => {}
-            other => panic!("expected the dead worker's answer, got {other:?}"),
-        }
-        assert!(
-            batches.send(Vec::new()).is_err(),
-            "the next batch finds the worker gone and starts another"
-        );
-    }
-
-    #[test]
-    fn a_worker_that_dies_with_the_queue_full_still_answers_the_batch() {
-        let (event_tx, mut event_rx) = crate::events::app_event_channel(1);
-        let filler = TerminalId::alloc();
-        event_tx
-            .try_send(AppEvent::AgentBackgroundWorkRefreshed {
-                batch: BackgroundWorkBatch::Counted(vec![BackgroundWorkResult {
-                    terminal_id: filler.clone(),
-                    kind: omp("/tmp/herdr-bgwork-filler.jsonl"),
-                    work: None,
-                }]),
-            })
-            .expect("the queue takes the filler");
-        let (batches, rx) = mpsc::channel();
-        let (dying_tx, dying) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            run_worker(rx, event_tx, move |_, _| {
-                let _ = dying_tx.send(());
-                panic!("counting failed")
-            });
-        });
-        batches
-            .send(vec![ProbeItem {
-                terminal_id: TerminalId::alloc(),
-                kind: omp("/tmp/herdr-bgwork-full.jsonl"),
-                force: true,
-            }])
-            .expect("worker accepts the batch");
-        dying.recv().expect("the worker starts counting");
-        // No clock: wait until the dying worker either waits for room in the
-        // full queue (its answer is a pending send) or gave up on it (its
-        // counting closure, dropped after the batch guard, hangs up).
-        loop {
-            if event_rx.min_pending_send_seq().is_some()
-                || matches!(dying.try_recv(), Err(mpsc::TryRecvError::Disconnected))
-            {
-                break;
-            }
-            std::thread::yield_now();
-        }
-        match event_rx.try_recv() {
-            Ok(AppEvent::AgentBackgroundWorkRefreshed {
-                batch: BackgroundWorkBatch::Counted(results),
-            }) => {
-                assert_eq!(results.len(), 1);
-                assert_eq!(results[0].terminal_id, filler);
-            }
-            other => panic!("expected the filler, got {other:?}"),
-        }
-        assert!(worker.join().is_err(), "the worker died");
-        match event_rx.try_recv() {
-            Ok(AppEvent::AgentBackgroundWorkRefreshed {
-                batch: BackgroundWorkBatch::WorkerDied,
-            }) => {}
-            other => panic!("expected the dead worker's answer, got {other:?}"),
         }
     }
 }

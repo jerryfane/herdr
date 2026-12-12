@@ -5052,6 +5052,35 @@ fn legacy_coordinator_delivers_fresh_single_agent_outbound_gram_while_folder_sta
     })
     .to_string();
 
+    let token = "fe".repeat(32);
+    harness.call(
+        &folder_guest,
+        register(&token, json!({"notify_gram": true})),
+    );
+    // The folder guest's devices' sends for these guest alerts, judged against
+    // the live folder snapshot.
+    let folder_sends = |alerts: &[crate::push::PushNotification]| {
+        let groups = crate::api::server::remote_gate::load_agent_groups_snapshot(&harness.api_tx);
+        let guests: Vec<_> = crate::guest::store::load_store(&folder_guest.dir)
+            .unwrap()
+            .guests
+            .into_iter()
+            .filter(|guest| guest.guest_id == folder_guest.guest_id)
+            .collect();
+        let devices = crate::guest::push::devices(&folder_guest.dir).unwrap();
+        crate::guest::push::plan_for_session(
+            &relay_only(),
+            alerts,
+            &guests,
+            &devices,
+            "host-1",
+            groups.as_ref(),
+            None,
+        )
+        .payloads
+    };
+
+    let capture = crate::push::test_sink::Capture::install();
     let (fwd, sent_from) =
         prepare_relayed_gram_request_in(&fresh_req, &harness.api_tx, &single_guest.dir);
     after_relayed_gram_in(
@@ -5060,6 +5089,16 @@ fn legacy_coordinator_delivers_fresh_single_agent_outbound_gram_while_folder_sta
         &fresh_resp,
         &harness.api_tx,
         sent_from,
+    );
+    let first_alerts = capture.take().guest_alerts;
+    assert!(
+        !first_alerts.is_empty(),
+        "the single-agent guest's copy must be alerted"
+    );
+    let reached = folder_sends(&first_alerts);
+    assert!(
+        reached.is_empty(),
+        "an unconfirmed legacy coordinator reply must not alert folder guests: {reached:?}"
     );
 
     // Single-agent Legacy partition MUST witness and mirror the fresh outbound Gram!
@@ -5088,6 +5127,42 @@ fn legacy_coordinator_delivers_fresh_single_agent_outbound_gram_while_folder_sta
         )
         .is_none(),
         "folder partition must stay fail-closed on unconfirmed legacy coordinator reply"
+    );
+
+    // A retry finds the Legacy witness of the unconfirmed first reply. It is
+    // not folder provenance: neither the Folder partition nor the alert may
+    // pick the message up.
+    let (fwd, sent_from) =
+        prepare_relayed_gram_request_in(&fresh_req, &harness.api_tx, &single_guest.dir);
+    after_relayed_gram_in(
+        &single_guest.dir,
+        &fwd,
+        &fresh_resp,
+        &harness.api_tx,
+        sent_from,
+    );
+    let retry_alerts = capture.take().guest_alerts;
+    drop(capture);
+    assert!(
+        crate::guest::mirror::get_in(
+            &folder_guest.dir,
+            crate::guest::mirror::MirrorPartition::Folder,
+            "relay-legacy-fresh-1",
+        )
+        .is_none()
+            && crate::guest::mirror::witnessed_with_gen_in(
+                &folder_guest.dir,
+                crate::guest::mirror::MirrorPartition::Folder,
+            )
+            .unwrap()
+            .iter()
+            .all(|(item, _)| item.id != "relay-legacy-fresh-1"),
+        "a retry must not treat the Legacy-only witness as folder provenance"
+    );
+    let reached = folder_sends(&retry_alerts);
+    assert!(
+        reached.is_empty(),
+        "a retry of an unconfirmed legacy coordinator reply must not alert folder guests: {reached:?}"
     );
 }
 

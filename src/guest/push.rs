@@ -44,6 +44,10 @@ pub(crate) enum GuestScope {
         created_unix_ms: u64,
         sender_default_session: bool,
         folder_member_occupants: Option<BTreeMap<String, Vec<FolderMemberOccupant>>>,
+        /// Whether the Gram's provenance is confirmed for folder guests. A
+        /// relayed Gram mirrored for single-agent guests alone (an older
+        /// coordinator's unconfirmed reply) never reaches a folder guest.
+        folder_eligible: bool,
     },
 }
 
@@ -160,9 +164,11 @@ fn reaches(scope: &GuestScope, guest: &GuestRecord, groups: Option<&AgentGroupsS
                 created_unix_ms,
                 sender_default_session,
                 folder_member_occupants,
+                folder_eligible,
                 ..
             } => {
-                if !guest.share_gram
+                if !*folder_eligible
+                    || !guest.share_gram
                     || !*sender_default_session
                     || *created_unix_ms < guest.created_ms
                 {
@@ -531,6 +537,7 @@ mod tests {
                     created_unix_ms: 2000,
                     sender_default_session: true,
                     folder_member_occupants: None,
+                    folder_eligible: true,
                 }),
                 ask_source: None,
                 ask: None,
@@ -555,6 +562,7 @@ mod tests {
                     created_unix_ms: 2000,
                     sender_default_session: true,
                     folder_member_occupants: None,
+                    folder_eligible: true,
                 }),
                 ask_source: None,
                 ask: None,
@@ -657,6 +665,7 @@ mod tests {
                     created_unix_ms,
                     sender_default_session,
                     folder_member_occupants: None,
+                    folder_eligible: true,
                 }),
                 ask_source: None,
                 ask: None,
@@ -780,6 +789,7 @@ mod tests {
                 created_unix_ms: 2000,
                 sender_default_session: true,
                 folder_member_occupants: None,
+                folder_eligible: true,
             }),
             ask_source: None,
             ask: None,
@@ -819,6 +829,7 @@ mod tests {
                 created_unix_ms: 2000,
                 sender_default_session: true,
                 folder_member_occupants: None,
+                folder_eligible: true,
             }),
             ask_source: None,
             ask: None,
@@ -857,6 +868,7 @@ mod tests {
                 created_unix_ms: 2000,
                 sender_default_session: true,
                 folder_member_occupants: None,
+                folder_eligible: true,
             }),
             ask_source: None,
             ask: None,

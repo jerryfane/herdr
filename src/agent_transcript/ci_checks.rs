@@ -1726,7 +1726,7 @@ enum SourceResolution {
     /// `MAX_CHECK_RUN_PAGES` policy cap (no errors, early stops, missing IDs,
     /// or shifted pages) with the first failed page revalidated unchanged,
     /// currently merged into `combined`. Conclusive ONLY for durable merged
-    /// failure (`confirmed_merged_failure_sha`) on a permanently closed
+    /// failure (`confirmed_merged_failure`) on a permanently closed
     /// (`Merged`) PR; never sets `slot.finished = true` and never settles as
     /// `Passed` or `Cancelled`.
     FreshCapped,
@@ -1738,7 +1738,7 @@ enum SourceResolution {
     /// Fresh truncated Commit Statuses payload confirming `Failed` (via
     /// server-side aggregate `state` or an observed failed row), currently
     /// merged into `combined`. Conclusive ONLY for durable merged failure
-    /// (`confirmed_merged_failure_sha`) on a `Merged` PR; never sets
+    /// (`confirmed_merged_failure`) on a `Merged` PR; never sets
     /// `slot.finished = true` so truncated rows and counts remain refreshable
     /// when visible under healthy quota.
     FreshAggregateFailed,
@@ -1768,6 +1768,29 @@ struct PrProjectionRef<'a> {
     outcome_settled: bool,
 }
 
+/// Durable aggregate failure proof for a permanently merged PR, see
+/// `PrSlotState::confirmed_merged_failure`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfirmedMergedFailure {
+    sha: String,
+    /// Whether the latest readable Check Runs payload on `sha` proved `Failed`.
+    check_runs: bool,
+    /// Whether the latest readable Commit Statuses payload on `sha` proved
+    /// `Failed`.
+    commit_statuses: bool,
+}
+
+impl ConfirmedMergedFailure {
+    /// True when a source that proved this failure is now only freshly denied:
+    /// a permission denial says nothing about that source's outcome, so it
+    /// can neither clear the failure nor settle the PR as complete.
+    fn proof_denied(&self, sha: &str, cr: SourceResolution, cs: SourceResolution) -> bool {
+        self.sha == sha
+            && ((self.check_runs && cr == SourceResolution::FreshDenied)
+                || (self.commit_statuses && cs == SourceResolution::FreshDenied))
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct PrSlotState {
     pr_meta: CachedEndpoint<PrMeta>,
@@ -1775,20 +1798,23 @@ struct PrSlotState {
     commit_statuses: CommitEndpointCache<CommitStatusesPayload>,
     combined: Option<CombinedSnapshot>,
     hint_sha: Option<String>,
-    /// Durable aggregate failure proof for a permanently merged PR: set to
-    /// `Some(head_sha)` ONLY when `pr_meta` confirms `PrState::Merged` on
+    /// Durable aggregate failure proof for a permanently merged PR: set for
+    /// `head_sha` ONLY when `pr_meta` confirms `PrState::Merged` on
     /// `head_sha` AND at least one independently confirmed source proves
     /// `Failed` on `head_sha` (`FreshComplete`/`FreshCapped` Check Runs with a
     /// failed row, or `FreshComplete`/`FreshAggregateFailed` Commit Statuses
-    /// with `is_confirmed_failed()`). Cleared whenever both sources freshly
-    /// resolve with a conclusive non-failing outcome on `head_sha`.
+    /// with `is_confirmed_failed()`), remembering which sources proved it.
+    /// Cleared only when both sources freshly resolve with a conclusive
+    /// non-failing outcome on `head_sha` and every proving source has since
+    /// been read as non-failing (a fresh permission denial on a proving
+    /// source never clears it).
     ///
     /// Decouples durable aggregate outcome (`Failed`, `unresolved = 0`,
     /// survives cooldown without degrading to `Unknown`, excluded from hidden
     /// revalidation) from complete detail finality (`slot.finished = true`), so
     /// capped/incomplete merged PRs still repoll and correct incomplete rows
     /// when visible under healthy quota.
-    confirmed_merged_failure_sha: Option<String>,
+    confirmed_merged_failure: Option<ConfirmedMergedFailure>,
 }
 
 impl PrSlotState {
@@ -1950,93 +1976,108 @@ impl PrSlotState {
             && self
                 .resolve_head_sha()
                 .and_then(PrHeadSha::confirmed_meta)
-                .is_some_and(|sha| self.confirmed_merged_failure_sha.as_deref() == Some(sha))
+                .is_some_and(|sha| {
+                    self.confirmed_merged_failure
+                        .as_ref()
+                        .is_some_and(|failure| failure.sha == sha)
+                })
     }
 
-    /// True when `pr_meta` confirms `PrState::Merged` on `sha` AND at least
-    /// one independently confirmed source proves `Failed` on `sha`.
-    fn source_confirms_merged_failure(&self, sha: &str, now: Instant) -> bool {
-        if self.current_closure() != Some(PrState::Merged) {
-            return false;
+    /// Merged-settled rollup for `sha`, present only when `pr_meta` confirms
+    /// `PrState::Merged` on `sha`.
+    fn merged_rollup_for(&self, sha: &str) -> Option<&JobsSnapshot> {
+        if self.current_closure() != Some(PrState::Merged)
+            || self.resolve_head_sha().and_then(PrHeadSha::confirmed_meta) != Some(sha)
+        {
+            return None;
         }
-        if self.resolve_head_sha().and_then(PrHeadSha::confirmed_meta) != Some(sha) {
-            return false;
-        }
-        let combined_settled = self
-            .combined
+        self.combined
             .as_ref()
-            .is_some_and(|c| c.sha == sha && c.settled_for == Some(PrState::Merged));
-        if !combined_settled {
-            return false;
-        }
-        let (cr, cs) = self.source_resolutions(sha, now);
-        let cr_confirmed_failed = matches!(
-            cr,
-            SourceResolution::FreshComplete | SourceResolution::FreshCapped
-        ) && self.check_runs.fresh_payload_for(sha, now).is_some_and(
-            |p| {
-                p.jobs
-                    .iter()
-                    .any(|job| job.status == TranscriptCiCheckStatus::Failed)
-            },
-        );
-        let cs_confirmed_failed = matches!(
-            cs,
-            SourceResolution::FreshComplete | SourceResolution::FreshAggregateFailed
-        ) && self
-            .commit_statuses
-            .fresh_payload_for(sha, now)
-            .is_some_and(CommitStatusesPayload::is_confirmed_failed);
-        (cr_confirmed_failed || cs_confirmed_failed)
-            && self
-                .combined
-                .as_ref()
-                .is_some_and(|c| c.snapshot.status == TranscriptCiCheckStatus::Failed)
+            .filter(|c| c.sha == sha && c.settled_for == Some(PrState::Merged))
+            .map(|c| &c.snapshot)
     }
 
-    /// True when `pr_meta` confirms `PrState::Merged` on `sha` and both
-    /// sources are freshly resolved with outcome-conclusive data (neither
-    /// `Incomplete`, `FreshCapped`, nor `FreshAggregateFailed`, with at least
-    /// one readable source) and the fresh merged rollup is non-`Failed` —
-    /// proving any previously recorded `confirmed_merged_failure_sha` on `sha`
-    /// has been superseded.
-    fn sources_clear_merged_failure(&self, sha: &str, now: Instant) -> bool {
-        if self.current_closure() != Some(PrState::Merged) {
-            return false;
-        }
-        if self.resolve_head_sha().and_then(PrHeadSha::confirmed_meta) != Some(sha) {
-            return false;
-        }
-        let non_failing_combined = self.combined.as_ref().is_some_and(|c| {
-            c.sha == sha
-                && c.settled_for == Some(PrState::Merged)
-                && c.snapshot.status != TranscriptCiCheckStatus::Failed
-        });
-        if !non_failing_combined {
-            return false;
-        }
-        let (cr, cs) = self.source_resolutions(sha, now);
-        let cr_conclusive = matches!(
+    /// Per-source outcome evidence on `sha` from the current fresh
+    /// resolutions: `Some(true)` proves `Failed`, `Some(false)` proves a
+    /// conclusive non-failing outcome, and `None` says nothing about the
+    /// outcome (denied, incomplete, or capped without a failed row).
+    fn source_failure_evidence(
+        &self,
+        sha: &str,
+        (cr, cs): (SourceResolution, SourceResolution),
+        now: Instant,
+    ) -> (Option<bool>, Option<bool>) {
+        let cr_evidence = match cr {
+            SourceResolution::FreshComplete | SourceResolution::FreshCapped => {
+                let failed = self
+                    .check_runs
+                    .fresh_payload_for(sha, now)
+                    .is_some_and(|p| {
+                        p.jobs
+                            .iter()
+                            .any(|job| job.status == TranscriptCiCheckStatus::Failed)
+                    });
+                (failed || cr == SourceResolution::FreshComplete).then_some(failed)
+            }
+            _ => None,
+        };
+        let cs_evidence = match cs {
+            SourceResolution::FreshComplete
+            | SourceResolution::FreshAggregatePassed
+            | SourceResolution::FreshAggregateFailed => Some(
+                self.commit_statuses
+                    .fresh_payload_for(sha, now)
+                    .is_some_and(CommitStatusesPayload::is_confirmed_failed),
+            ),
+            _ => None,
+        };
+        (cr_evidence, cs_evidence)
+    }
+
+    /// Updates `confirmed_merged_failure` from the current fresh source
+    /// resolutions on a merged `sha`: records durable failure (and its proving
+    /// sources) when at least one source proves `Failed` in a `Failed` rollup,
+    /// and clears a superseded failure only when both sources freshly resolve
+    /// conclusively (`FreshComplete`, `FreshAggregatePassed`, or `FreshDenied`,
+    /// at least one readable) in a non-`Failed` rollup AND no proving source
+    /// is left unread (denied) since it proved the failure.
+    fn reconcile_merged_failure(&mut self, sha: &str, now: Instant) {
+        let Some(rollup_failed) = self
+            .merged_rollup_for(sha)
+            .map(|rollup| rollup.status == TranscriptCiCheckStatus::Failed)
+        else {
+            return;
+        };
+        let resolutions = self.source_resolutions(sha, now);
+        let (cr_failed, cs_failed) = self.source_failure_evidence(sha, resolutions, now);
+        let prior = self
+            .confirmed_merged_failure
+            .as_ref()
+            .filter(|failure| failure.sha == sha);
+        let has_prior = prior.is_some();
+        let check_runs = cr_failed.unwrap_or_else(|| prior.is_some_and(|f| f.check_runs));
+        let commit_statuses = cs_failed.unwrap_or_else(|| prior.is_some_and(|f| f.commit_statuses));
+        let (cr, cs) = resolutions;
+        let conclusive = matches!(
             cr,
             SourceResolution::FreshComplete | SourceResolution::FreshDenied
-        );
-        let cs_conclusive = matches!(
+        ) && matches!(
             cs,
             SourceResolution::FreshComplete
                 | SourceResolution::FreshAggregatePassed
                 | SourceResolution::FreshDenied
-        );
-        cr_conclusive && cs_conclusive && (cr.is_readable() || cs.is_readable())
-    }
-
-    /// Updates `confirmed_merged_failure_sha` from the current fresh source
-    /// resolutions: records durable failure when confirmed, and clears any
-    /// superseded failure when both sources freshly resolve as non-`Failed`.
-    fn reconcile_merged_failure(&mut self, sha: &str, now: Instant) {
-        if self.source_confirms_merged_failure(sha, now) {
-            self.confirmed_merged_failure_sha = Some(sha.to_owned());
-        } else if self.sources_clear_merged_failure(sha, now) {
-            self.confirmed_merged_failure_sha = None;
+        ) && (cr.is_readable() || cs.is_readable());
+        let proof = ConfirmedMergedFailure {
+            sha: sha.to_owned(),
+            check_runs,
+            commit_statuses,
+        };
+        if rollup_failed && (cr_failed == Some(true) || cs_failed == Some(true)) {
+            self.confirmed_merged_failure = Some(proof);
+        } else if !rollup_failed && conclusive && !check_runs && !commit_statuses {
+            self.confirmed_merged_failure = None;
+        } else if has_prior {
+            self.confirmed_merged_failure = Some(proof);
         }
     }
 
@@ -2059,6 +2100,13 @@ impl PrSlotState {
             return false;
         }
         let (cr, cs) = self.source_resolutions(sha, now);
+        if self
+            .confirmed_merged_failure
+            .as_ref()
+            .is_some_and(|failure| failure.proof_denied(sha, cr, cs))
+        {
+            return false;
+        }
         let cr_complete = matches!(
             cr,
             SourceResolution::FreshComplete | SourceResolution::FreshDenied
@@ -2921,9 +2969,10 @@ struct CiState {
     known_finished: KnownFinished,
     /// Bounded history of evicted slots whose aggregate outcome was durably
     /// settled (`has_confirmed_merged_failure()`) without `slot.finished = true`.
-    /// Consulted ONLY for earlier-turn hiding (`Held::Inactive` -> zero cards,
-    /// `unresolved = 0`); never suppresses a visible newest-turn card's detail
-    /// refresh.
+    /// Consulted ONLY for earlier-turn hiding (`Held::Finished` -> zero cards,
+    /// `unresolved = 0`, no hidden revalidation) while the key has no slot or
+    /// its replacement slot has no outcome evidence yet (`Held::Unknown`);
+    /// never suppresses a visible newest-turn card's detail refresh.
     settled_outcome_history: KnownFinished,
     workers: usize,
     rate_limited_until: Option<Instant>,
@@ -2948,14 +2997,56 @@ fn is_secondary_rate_limit_403(response: &HttpResponse) -> bool {
 
 impl CiState {
     fn held_for(&mut self, mention: &Mention, now: Instant) -> Held {
-        if let Some(slot) = self.slots.get_mut(&mention.key) {
-            slot.held(now)
-        } else if self.known_finished.is_finished_for(mention) {
+        let held = match self.slots.get_mut(&mention.key) {
+            Some(slot) => slot.held(now),
+            None if self.known_finished.is_finished_for(mention) => Held::Finished,
+            None => Held::Unknown,
+        };
+        // A replacement slot without outcome evidence (e.g. blank, inserted by
+        // a newest-turn view during cooldown) must not mask the remembered
+        // evicted outcome; any evidence it gathers overrides the mark, and a
+        // clean poll removes it.
+        if held == Held::Unknown && self.settled_outcome_history.is_finished_for(mention) {
             Held::Finished
-        } else if self.settled_outcome_history.is_finished_for(mention) {
-            Held::Inactive
         } else {
-            Held::Unknown
+            held
+        }
+    }
+
+    /// LRU eviction of settled slots only; never drops in-flight, never-asked
+    /// or still-followed unfinished slots. Those do not count against `bound`
+    /// either: a cache full of followed checks still keeps the settled ones a
+    /// page reads next. An evicted slot whose aggregate outcome is durably
+    /// settled without `finished` leaves a `settled_outcome_history` mark; the
+    /// slot itself is dropped at removal.
+    fn evict_slots(&mut self, bound: usize, now: Instant) {
+        let evictable = self
+            .slots
+            .values()
+            .filter(|slot| slot.evictable(now).is_some())
+            .count();
+        let excess = evictable.saturating_sub(bound);
+        if excess == 0 {
+            return;
+        }
+        let mut oldest: Vec<(Instant, &CheckKey)> = self
+            .slots
+            .iter()
+            .filter_map(|(key, slot)| slot.evictable(now).map(|used| (used, key)))
+            .collect();
+        oldest.select_nth_unstable_by_key(excess - 1, |(used, _)| *used);
+        let doomed: Vec<CheckKey> = oldest[..excess]
+            .iter()
+            .map(|(_, key)| (*key).clone())
+            .collect();
+        for key in doomed {
+            let Some(slot) = self.slots.remove(&key) else {
+                continue;
+            };
+            if !slot.finished && slot.has_confirmed_merged_failure() {
+                self.settled_outcome_history
+                    .record(key, slot.latest_mention_ms, true);
+            }
         }
     }
 
@@ -3533,16 +3624,7 @@ impl CiPoller {
         if clear_settled_outcome {
             state.settled_outcome_history.remove(key);
         }
-        for (evicted_key, evicted_slot) in evict_slots(&mut state.slots, CACHED_CHECKS, settled_now)
-        {
-            if !evicted_slot.finished && evicted_slot.has_confirmed_merged_failure() {
-                state.settled_outcome_history.record(
-                    evicted_key,
-                    evicted_slot.latest_mention_ms,
-                    true,
-                );
-            }
-        }
+        state.evict_slots(CACHED_CHECKS, settled_now);
     }
 
     /// Shared first-page HTTP/ETag/403/404/NoAuth/Transient transition used by
@@ -4131,12 +4213,12 @@ impl CiPoller {
                                     pr.check_runs.clear();
                                     pr.commit_statuses.clear();
                                     pr.combined = None;
-                                    pr.confirmed_merged_failure_sha = None;
+                                    pr.confirmed_merged_failure = None;
                                     slot.confirmed = None;
                                     slot.fetched_ms = None;
                                     slot.last_confirmed_inactive = false;
                                 } else if reopened {
-                                    pr.confirmed_merged_failure_sha = None;
+                                    pr.confirmed_merged_failure = None;
                                     slot.last_confirmed_inactive = false;
                                 }
                                 pr.pr_meta.etag = resp.etag;
@@ -4168,7 +4250,7 @@ impl CiPoller {
                             pr.check_runs.clear();
                             pr.commit_statuses.clear();
                             pr.combined = None;
-                            pr.confirmed_merged_failure_sha = None;
+                            pr.confirmed_merged_failure = None;
                             slot.confirmed = None;
                             slot.finished = true;
                             slot.last_confirmed_inactive = false;
@@ -4202,7 +4284,7 @@ impl CiPoller {
                                             if pr.combined.as_ref().is_none_or(|c| {
                                                 c.snapshot.status != TranscriptCiCheckStatus::Failed
                                             }) {
-                                                pr.confirmed_merged_failure_sha = None;
+                                                pr.confirmed_merged_failure = None;
                                             }
                                         }
                                     }
@@ -4417,7 +4499,7 @@ impl CiPoller {
                     .as_ref()
                     .is_none_or(|c| c.snapshot.status != TranscriptCiCheckStatus::Failed)
             {
-                pr.confirmed_merged_failure_sha = None;
+                pr.confirmed_merged_failure = None;
             }
 
             if let Some(status) = fresh_status {
@@ -4854,41 +4936,6 @@ impl CiPoller {
             confirmed_endpoints,
         }
     }
-}
-
-/// LRU eviction of settled slots only; never drops in-flight, never-asked or
-/// still-followed unfinished slots. Those do not count against `bound`
-/// either: a cache full of followed checks still keeps the settled ones a
-/// page reads next.
-fn evict_slots(
-    map: &mut HashMap<CheckKey, CheckSlot>,
-    bound: usize,
-    now: Instant,
-) -> Vec<(CheckKey, CheckSlot)> {
-    let evictable = map
-        .values()
-        .filter(|slot| slot.evictable(now).is_some())
-        .count();
-    let excess = evictable.saturating_sub(bound);
-    if excess == 0 {
-        return Vec::new();
-    }
-    let mut oldest: Vec<(Instant, &CheckKey)> = map
-        .iter()
-        .filter_map(|(key, slot)| slot.evictable(now).map(|used| (used, key)))
-        .collect();
-    oldest.select_nth_unstable_by_key(excess - 1, |(used, _)| *used);
-    let doomed: Vec<CheckKey> = oldest[..excess]
-        .iter()
-        .map(|(_, key)| (*key).clone())
-        .collect();
-    let mut evicted = Vec::with_capacity(doomed.len());
-    for key in doomed {
-        if let Some(slot) = map.remove(&key) {
-            evicted.push((key, slot));
-        }
-    }
-    evicted
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -5858,7 +5905,7 @@ pub(super) fn seed_finished_pr_for_test(
                 settled_for: Some(PrState::Merged),
             }),
             hint_sha: Some("deadbeef1234".to_owned()),
-            confirmed_merged_failure_sha: None,
+            confirmed_merged_failure: None,
         }),
         finished: true,
         last_confirmed_inactive: true,
@@ -6920,11 +6967,15 @@ mod tests {
         );
         slots.insert(never_asked_key.clone(), never_asked);
 
-        evict_slots(
-            &mut slots,
+        let mut state = CiState {
+            slots,
+            ..CiState::default()
+        };
+        state.evict_slots(
             CACHED_CHECKS,
             now + Duration::from_secs(CACHED_CHECKS as u64 + 2) + WANTED_FOR,
         );
+        let slots = state.slots;
         // The bound applies to the settled slots; the two kept ones take none
         // of it.
         assert_eq!(slots.len(), CACHED_CHECKS + 2);
@@ -16801,10 +16852,10 @@ mod tests {
     #[test]
     fn r9_p1_1_fresh_passing_snapshot_clears_confirmed_merged_failure() {
         // Round 8 [1] P1: Merged PR has Check Runs 503 + Commit Status failure crossing
-        // quota reserve (sets confirmed_merged_failure_sha). Before reset, external service
+        // quota reserve (sets confirmed_merged_failure). Before reset, external service
         // posts success to the same context on the same SHA. Next visible poll gets 1
         // passing Check Run + replacement passing Commit Status -> MUST clear
-        // confirmed_merged_failure_sha and report Passed (passed=2, failed=0), NOT freeze
+        // confirmed_merged_failure and report Passed (passed=2, failed=0), NOT freeze
         // Failed with passed=2, failed=0.
         let t0 = 1_765_000_000_000u64;
         let clock = FakeClock::new(t0);
@@ -16908,7 +16959,7 @@ mod tests {
             assert!(slot.finished);
             assert!(
                 !slot.has_confirmed_merged_failure(),
-                "confirmed_merged_failure_sha must be cleared once fresh authoritative snapshot passes"
+                "confirmed_merged_failure must be cleared once fresh authoritative snapshot passes"
             );
         }
     }
@@ -17361,6 +17412,24 @@ mod tests {
         );
         assert_eq!(calls.load(Ordering::SeqCst), calls_after_eviction);
 
+        // Still paused: a newest-turn view inserts a blank replacement slot (no fetch).
+        // The next earlier-turn view MUST keep honoring the remembered outcome instead of
+        // relisting the blank slot as Unknown with unresolved=1.
+        let _ = poller.select_tallied(vec![pr1.clone()], Some(0), t0 + 260_000);
+        assert!(lock(&poller.state).slots.contains_key(&pr1.key));
+        assert_eq!(calls.load(Ordering::SeqCst), calls_after_eviction);
+        let (replaced_cards, replaced_tally) =
+            poller.select_tallied(vec![pr1.clone()], Some(10), t0 + 270_000);
+        assert!(
+            replaced_cards.is_empty(),
+            "blank replacement slot must not mask the remembered evicted outcome: {replaced_cards:?}"
+        );
+        assert_eq!(
+            replaced_tally.unresolved, 0,
+            "blank replacement slot must not turn the remembered outcome unresolved: {replaced_tally:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), calls_after_eviction);
+
         // After quota resets, viewing PR #1 in the newest turn (visible!) MUST still repoll
         // and refresh detail instead of being suppressed by bounded history.
         clock.advance(Duration::from_secs(1_000));
@@ -17374,5 +17443,134 @@ mod tests {
         assert_eq!(visible_cards[0].status, TranscriptCiCheckStatus::Failed);
         assert_eq!(visible_cards[0].failed, 1);
         assert_eq!(visible_tally.unresolved, 0);
+    }
+
+    /// Merged PR whose failure is proved by one source while the other source
+    /// errors. The proving source then temporarily answers an explicit 403
+    /// permission denial while the other source passes; once permission is
+    /// restored the proving source still reports the failure.
+    fn assert_denied_proving_source_keeps_merged_failure(proving_check_runs: bool) {
+        let t0 = 1_765_000_000_000u64;
+        let clock = FakeClock::new(t0);
+        // 0: proving source fails, other source 503. 1: proving source 403,
+        // other source passes. 2: proving source fails again, other passes.
+        let phase = Arc::new(AtomicUsize::new(0));
+        let phase_c = Arc::clone(&phase);
+        let (client, _, _, _) = MockGitHub::build(move |path, inm, _| {
+            let phase = phase_c.load(Ordering::SeqCst);
+            if path == "/repos/o/r/pulls/1" {
+                if inm == Some("\"p1\"") {
+                    return not_modified("\"p1\"", 4900);
+                }
+                return ok_json(
+                    "\"p1\"",
+                    4900,
+                    pr_body("Merged Denied Proof", "closed", true, "aaaa1111"),
+                );
+            }
+            let check_runs = path.starts_with("/repos/o/r/commits/aaaa1111/check-runs");
+            let statuses = path.starts_with("/repos/o/r/commits/aaaa1111/status");
+            if !check_runs && !statuses {
+                panic!("unexpected path: {path}");
+            }
+            let proving = check_runs == proving_check_runs;
+            if proving && phase == 1 {
+                return Ok(HttpResponse {
+                    status: 403,
+                    etag: None,
+                    rate_limit_remaining: Some(4900),
+                    rate_limit_reset_secs: Some(2_000_000_000),
+                    retry_after_secs: None,
+                    body: b"{\"message\":\"Resource not accessible by integration\"}".to_vec(),
+                });
+            }
+            if !proving && phase == 0 {
+                return Ok(HttpResponse {
+                    status: 503,
+                    etag: None,
+                    rate_limit_remaining: Some(4900),
+                    rate_limit_reset_secs: Some(2_000_000_000),
+                    retry_after_secs: None,
+                    body: b"{\"message\":\"Service Unavailable\"}".to_vec(),
+                });
+            }
+            let state = if proving { "failure" } else { "success" };
+            if check_runs {
+                return ok_json(
+                    &format!("\"cr-{state}\""),
+                    4900,
+                    json!({
+                        "total_count": 1,
+                        "check_runs": [{
+                            "id": 1,
+                            "name": "ci",
+                            "status": "completed",
+                            "conclusion": state
+                        }]
+                    }),
+                );
+            }
+            ok_json(
+                &format!("\"cs-{state}\""),
+                4900,
+                json!({
+                    "state": state,
+                    "total_count": 1,
+                    "statuses": [{"context": "external-gate", "state": state}]
+                }),
+            )
+        });
+
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        let pr1 = pr_mentions(1).pop().unwrap();
+
+        let (p0, t0_tally) = poller.select_tallied(vec![pr1.clone()], Some(0), t0 + 10);
+        assert_eq!(p0[0].status, TranscriptCiCheckStatus::Failed);
+        assert_eq!(t0_tally.unresolved, 0);
+        assert!(lock(&poller.state).slots[&pr1.key].has_confirmed_merged_failure());
+        assert!(!lock(&poller.state).slots[&pr1.key].finished);
+
+        // The proving source is now only denied: that says nothing about its
+        // outcome, so the failure must survive and the PR must not settle.
+        phase.store(1, Ordering::SeqCst);
+        clock.advance(Duration::from_secs(65));
+        let (p1, t1_tally) = poller.select_tallied(vec![pr1.clone()], Some(0), t0 + 65_000);
+        assert_eq!(
+            p1[0].status,
+            TranscriptCiCheckStatus::Failed,
+            "denial of the proving source must not clear the merged failure: {:?}",
+            p1[0]
+        );
+        assert_eq!(t1_tally.unresolved, 0);
+        {
+            let state = lock(&poller.state);
+            let slot = &state.slots[&pr1.key];
+            assert!(slot.has_confirmed_merged_failure());
+            assert!(
+                !slot.finished,
+                "denial of the proving source must not settle the merged PR"
+            );
+        }
+
+        // Permission restored: the proving source still fails -> refreshed
+        // complete detail settles as Failed.
+        phase.store(2, Ordering::SeqCst);
+        clock.advance(Duration::from_secs(65));
+        let (p2, t2_tally) = poller.select_tallied(vec![pr1.clone()], Some(0), t0 + 130_000);
+        assert_eq!(p2[0].status, TranscriptCiCheckStatus::Failed, "{:?}", p2[0]);
+        assert_eq!(p2[0].failed, 1);
+        assert_eq!(p2[0].passed, 1);
+        assert_eq!(t2_tally.unresolved, 0);
+        assert!(lock(&poller.state).slots[&pr1.key].finished);
+    }
+
+    #[test]
+    fn denied_commit_statuses_never_clear_merged_failure_they_proved() {
+        assert_denied_proving_source_keeps_merged_failure(false);
+    }
+
+    #[test]
+    fn denied_check_runs_never_clear_merged_failure_they_proved() {
+        assert_denied_proving_source_keeps_merged_failure(true);
     }
 }

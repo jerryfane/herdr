@@ -71,8 +71,8 @@ impl App {
                 self.handle_agent_topics_changed(&terminal_id, generation, change);
                 false
             }
-            AppEvent::AgentBackgroundWorkRefreshed { batch } => {
-                self.handle_agent_background_work_refreshed(batch);
+            AppEvent::AgentBackgroundWorkRefreshed { results } => {
+                self.handle_agent_background_work_refreshed(results);
                 // Background work is API-only and never dirties a TUI render.
                 false
             }
@@ -462,8 +462,8 @@ impl App {
             return Vec::new();
         }
 
-        if let AppEvent::AgentBackgroundWorkRefreshed { batch } = ev {
-            self.handle_agent_background_work_refreshed(batch);
+        if let AppEvent::AgentBackgroundWorkRefreshed { results } = ev {
+            self.handle_agent_background_work_refreshed(results);
             return Vec::new();
         }
 
