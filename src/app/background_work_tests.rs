@@ -6,8 +6,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::api::transcript::TranscriptKind;
-use super::background_work::{count_item, BackgroundWorkResult, ProbeItem};
-use super::BackgroundWorkBatch;
+use super::background_work::{count_item, BackgroundWorkResult, BackgroundWorker, ProbeItem};
 use crate::agent_transcript::background_work::BackgroundWorkProbe;
 use crate::agent_transcript::tests::{call, spawn_details, text, Fixture};
 use crate::api::schema::{
@@ -27,13 +26,13 @@ fn refreshed(
     work: Option<AgentBackgroundWork>,
 ) -> AppEvent {
     AppEvent::AgentBackgroundWorkRefreshed {
-        batch: BackgroundWorkBatch::Counted(vec![BackgroundWorkResult {
+        results: vec![BackgroundWorkResult {
             terminal_id: terminal_id.clone(),
             kind: TranscriptKind::Omp {
                 path: path.to_path_buf(),
             },
             work,
-        }]),
+        }],
     }
 }
 
@@ -354,11 +353,11 @@ fn probe_agy(
     };
     let work = count_item(probe, &item);
     app.handle_internal_event(AppEvent::AgentBackgroundWorkRefreshed {
-        batch: BackgroundWorkBatch::Counted(vec![BackgroundWorkResult {
+        results: vec![BackgroundWorkResult {
             terminal_id: item.terminal_id,
             kind: item.kind,
             work,
-        }]),
+        }],
     });
 }
 
@@ -537,25 +536,131 @@ fn an_agy_count_is_unknown_without_an_open_conversation() {
     );
 }
 
-#[test]
-fn a_batch_after_a_worker_died_goes_to_a_new_worker() {
-    let session = session_with_a_running_subagent("bgwork-dead-worker");
+/// The probe interval, past which the next probe is due.
+const NEXT_PROBE: Duration = Duration::from_secs(5);
+
+/// Delivers the app's next background work answer as the main loop does,
+/// returning `agent.list`'s count after it. Waits on the worker thread;
+/// the timeout only turns a lost answer into a failure instead of a hang.
+async fn deliver_next_refresh(app: &mut App) -> Value {
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(30), app.event_rx.recv())
+            .await
+            .expect("the fresh worker answers its batch")
+            .expect("the app queue is open");
+        if matches!(event, AppEvent::AgentBackgroundWorkRefreshed { .. }) {
+            app.handle_internal_event(event);
+            return listed_agent(app)["background_work"].clone();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_worker_gone_after_taking_a_batch_is_replaced_at_the_next_probe() {
+    let session = session_with_a_running_subagent("bgwork-worker-gone");
     let (mut app, _) = app_with_omp_agent(&session.path);
     let _ = listed_agent(&mut app);
-    // A worker that died counting its batch has answered it, but has not
-    // dropped its queue yet when the next probe is due.
-    let (dying, queue) = std::sync::mpsc::channel();
-    app.background_work.worker = Some(dying);
-    app.handle_internal_event(AppEvent::AgentBackgroundWorkRefreshed {
-        batch: BackgroundWorkBatch::WorkerDied,
-    });
-    app.sync_background_work(Instant::now());
+    let (worker, queue, alive) = BackgroundWorker::by_hand();
+    app.background_work.worker = Some(worker);
+    let now = Instant::now();
+    app.sync_background_work(now);
+    assert_eq!(
+        queue.try_recv().expect("the worker takes the batch").len(),
+        1
+    );
+
+    // It stops without answering.
+    drop((queue, alive));
+    assert!(
+        !app.background_work.in_flight(),
+        "a gone worker holds no batch"
+    );
+    assert_eq!(
+        app.background_work.deadline(now + NEXT_PROBE),
+        Some(now + NEXT_PROBE),
+        "the next probe is scheduled"
+    );
+    app.sync_background_work(now + NEXT_PROBE);
+    assert!(
+        app.background_work.in_flight(),
+        "a fresh worker took the next probe's batch"
+    );
+    assert_eq!(
+        deliver_next_refresh(&mut app).await,
+        json!({"subagents": 1, "reviews": 0, "ci_checks": 0})
+    );
+}
+
+#[tokio::test]
+async fn a_worker_that_panics_with_the_app_queue_full_is_replaced() {
+    let session = session_with_a_running_subagent("bgwork-worker-panics");
+    let (mut app, terminal_id) = app_with_omp_agent(&session.path);
+    let _ = listed_agent(&mut app);
+    let (full_tx, _full_rx) = crate::events::app_event_channel(1);
+    full_tx
+        .try_send(refreshed(&terminal_id, &session.path, None))
+        .expect("room for the filler");
+    let (worker, thread) =
+        BackgroundWorker::spawn(full_tx.clone(), |_, _| panic!("counting failed"))
+            .expect("spawn the worker");
+    app.background_work.worker = Some(worker);
+    let now = Instant::now();
+    app.sync_background_work(now);
+    assert!(thread.join().is_err(), "the worker panicked counting");
+    assert!(
+        matches!(
+            full_tx.try_send(refreshed(&terminal_id, &session.path, None)),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+        ),
+        "the app queue stayed full: no answer could reach it"
+    );
+
+    assert!(
+        !app.background_work.in_flight(),
+        "the panicked worker's batch is out no more"
+    );
+    app.sync_background_work(now + NEXT_PROBE);
+    assert!(
+        app.background_work.in_flight(),
+        "a fresh worker took the next probe's batch"
+    );
+    assert_eq!(
+        deliver_next_refresh(&mut app).await,
+        json!({"subagents": 1, "reviews": 0, "ci_checks": 0})
+    );
+}
+
+#[tokio::test]
+async fn a_probe_due_while_a_worker_dies_goes_to_a_fresh_worker() {
+    let session = session_with_a_running_subagent("bgwork-worker-dying");
+    let (mut app, _) = app_with_omp_agent(&session.path);
+    let _ = listed_agent(&mut app);
+    let (worker, queue, alive) = BackgroundWorker::by_hand();
+    app.background_work.worker = Some(worker);
+    let now = Instant::now();
+    app.sync_background_work(now);
+    assert_eq!(
+        queue.try_recv().expect("the worker takes the batch").len(),
+        1
+    );
+
+    // It panicked counting and unwinds, its queue not dropped yet, while a
+    // probe is due.
+    app.background_work.note_status_changed();
+    app.sync_background_work(now + NEXT_PROBE);
     assert!(
         queue.try_recv().is_err(),
         "the dying worker is handed no batch it would drop"
     );
+
+    drop((queue, alive));
+    app.sync_background_work(now + NEXT_PROBE * 2);
     assert!(
-        app.background_work.worker.is_some(),
-        "another worker counts it"
+        app.background_work.in_flight(),
+        "a fresh worker took the due batch"
+    );
+    assert_eq!(
+        deliver_next_refresh(&mut app).await,
+        json!({"subagents": 1, "reviews": 0, "ci_checks": 0})
     );
 }

@@ -666,9 +666,9 @@ pub enum AppEvent {
     },
     /// The background work worker answered a batch of agents
     /// (`App::sync_background_work`): their counts, each for the session it
-    /// read, or that it died before counting them.
+    /// read.
     AgentBackgroundWorkRefreshed {
-        batch: crate::app::BackgroundWorkBatch,
+        results: Vec<crate::app::BackgroundWorkResult>,
     },
     /// A background transcript read for a terminal-typed prompt finished.
     /// `page` is `None` when the transcript could not be read.

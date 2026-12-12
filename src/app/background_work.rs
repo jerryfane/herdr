@@ -10,13 +10,19 @@
 //! `AppEvent::AgentBackgroundWorkRefreshed` per batch brings the counts back.
 //! `agent.list` copies the stored counts and reads no file.
 //!
+//! A batch is out only while the worker that took it still runs
+//! ([`BackgroundWorker`]): a worker that stops without answering (it
+//! panicked, or returned) releases the probes by being gone, so no answer
+//! has to reach the app for the next probe to start another worker.
+//!
 //! A stored count carries the session it was counted from
 //! ([`StoredBackgroundWork`]), and is reported only while its terminal still
 //! runs that session: a count herdr cannot tie to the current session is
 //! unknown (`null`), never a stale number.
 
 use std::collections::HashMap;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use tracing::warn;
@@ -52,13 +58,63 @@ pub(crate) struct BackgroundWorkResult {
     pub(super) work: Option<AgentBackgroundWork>,
 }
 
-/// The worker's answer to one batch.
-#[derive(Debug)]
-pub(crate) enum BackgroundWorkBatch {
-    /// Every agent of the batch, counted for the session it read.
-    Counted(Vec<BackgroundWorkResult>),
-    /// The worker died (panicked) before it counted the batch.
-    WorkerDied,
+/// The worker thread batches are handed to.
+pub(super) struct BackgroundWorker {
+    batches: mpsc::Sender<Vec<ProbeItem>>,
+    /// The worker thread holds the only other reference until it is gone
+    /// (returned, or unwound from a panic), whether or not it answered.
+    alive: Arc<()>,
+    /// It took a batch it has not answered yet.
+    counting: bool,
+}
+
+impl BackgroundWorker {
+    /// Starts a worker that counts each batch's agents with `count`.
+    pub(super) fn spawn(
+        event_tx: AppEventSender,
+        count: impl FnMut(&mut BackgroundWorkProbe, &ProbeItem) -> Option<AgentBackgroundWork>
+            + Send
+            + 'static,
+    ) -> std::io::Result<(Self, JoinHandle<()>)> {
+        let (batches, rx) = mpsc::channel();
+        let alive = Arc::new(());
+        let worker_alive = Arc::clone(&alive);
+        let thread = crate::thread_spawn::spawn_named("herdr-background-work", move || {
+            let _alive = worker_alive;
+            run_worker(rx, event_tx, count);
+        })?;
+        Ok((
+            Self {
+                batches,
+                alive,
+                counting: false,
+            },
+            thread,
+        ))
+    }
+
+    /// The worker thread is gone; it takes no batch and answers none.
+    fn is_gone(&self) -> bool {
+        Arc::strong_count(&self.alive) == 1
+    }
+
+    /// A worker the test drives by hand: it takes the batches the returned
+    /// queue receives, and is gone once the test drops the returned token.
+    #[cfg(test)]
+    pub(super) fn by_hand() -> (Self, mpsc::Receiver<Vec<ProbeItem>>, Arc<()>) {
+        let (batches, rx) = mpsc::channel();
+        let alive = Arc::new(());
+        let token = Arc::clone(&alive);
+        (
+            Self {
+                batches,
+                alive,
+                counting: false,
+            },
+            rx,
+            token,
+        )
+    }
 }
 
 /// One terminal's count, and the session it was counted from.
@@ -71,11 +127,10 @@ struct StoredBackgroundWork {
 /// The main thread's side of the background work refresh.
 #[derive(Default)]
 pub(crate) struct BackgroundWorkRefresher {
-    pub(super) worker: Option<mpsc::Sender<Vec<ProbeItem>>>,
+    pub(super) worker: Option<BackgroundWorker>,
     /// Followed omp/agy agents, with the status and session each had at the
     /// last probe.
     tracked: HashMap<TerminalId, (AgentState, TranscriptKind)>,
-    in_flight: bool,
     /// An agent's status changed since the last probe.
     status_changed: bool,
     next_probe: Option<Instant>,
@@ -117,40 +172,53 @@ impl BackgroundWorkRefresher {
         self.status_changed = true;
     }
 
+    /// A batch is out: its worker took it, has not answered, and still runs.
+    pub(super) fn in_flight(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|worker| worker.counting && !worker.is_gone())
+    }
+
     /// When the main loop should next call [`App::sync_background_work`].
+    /// While a batch is out, only to look whether its worker still runs.
     pub(crate) fn deadline(&self, now: Instant) -> Option<Instant> {
-        if self.in_flight || !self.interested(now) {
+        if !self.interested(now) {
             return None;
         }
-        if self.status_changed {
+        if self.status_changed && !self.in_flight() {
             return Some(now);
         }
         Some(self.next_probe.unwrap_or(now))
     }
 
-    /// Hands `items` to the worker, starting it the first time.
-    fn send(&mut self, event_tx: &AppEventSender, items: Vec<ProbeItem>) -> bool {
-        let items = match self.worker.as_ref() {
-            Some(worker) => match worker.send(items) {
-                Ok(()) => return true,
-                // The worker died; start another below.
+    /// Hands `items` to the worker, starting another when there is none, or
+    /// it is gone.
+    fn send(&mut self, event_tx: &AppEventSender, items: Vec<ProbeItem>) {
+        let items = match self.worker.as_mut() {
+            Some(worker) if !worker.is_gone() => match worker.batches.send(items) {
+                Ok(()) => {
+                    worker.counting = true;
+                    return;
+                }
+                // It is stopping; start another below.
                 Err(mpsc::SendError(items)) => items,
             },
-            None => items,
+            Some(worker) if worker.counting => {
+                warn!("background work thread stopped before answering its batch; restarting it");
+                items
+            }
+            _ => items,
         };
-        let (tx, rx) = mpsc::channel();
-        let event_tx = event_tx.clone();
-        let spawned = crate::thread_spawn::spawn_named("herdr-background-work", move || {
-            run_worker(rx, event_tx, count_item);
-        });
-        if let Err(err) = spawned {
-            warn!(err = %err, "failed to spawn background work thread; retrying later");
-            self.worker = None;
-            return false;
+        self.worker = None;
+        match BackgroundWorker::spawn(event_tx.clone(), count_item) {
+            Ok((mut worker, _thread)) => {
+                worker.counting = worker.batches.send(items).is_ok();
+                self.worker = Some(worker);
+            }
+            Err(err) => {
+                warn!(err = %err, "failed to spawn background work thread; retrying later");
+            }
         }
-        let sent = tx.send(items).is_ok();
-        self.worker = Some(tx);
-        sent
     }
 }
 
@@ -224,10 +292,16 @@ impl App {
             return;
         }
         self.retract_unprojected_background_work();
-        let refresher = &self.background_work;
-        if refresher.in_flight
-            || !(refresher.status_changed || refresher.next_probe.is_none_or(|at| now >= at))
-        {
+        let refresher = &mut self.background_work;
+        let due = refresher.next_probe.is_none_or(|at| now >= at);
+        if refresher.in_flight() {
+            if due {
+                // Still counting: look again in a while.
+                refresher.next_probe = Some(now + PROBE_INTERVAL);
+            }
+            return;
+        }
+        if !(refresher.status_changed || due) {
             return;
         }
 
@@ -279,26 +353,19 @@ impl App {
             return;
         }
         let event_tx = self.event_tx.clone();
-        let refresher = &mut self.background_work;
-        refresher.in_flight = refresher.send(&event_tx, items);
+        self.background_work.send(&event_tx, items);
     }
 
     /// The worker answered a batch. A count of a session its terminal no
     /// longer runs is dropped; that terminal forgets its count and is
     /// recounted at the next probe.
-    pub(crate) fn handle_agent_background_work_refreshed(&mut self, batch: BackgroundWorkBatch) {
-        let refresher = &mut self.background_work;
-        refresher.in_flight = false;
-        let results = match batch {
-            BackgroundWorkBatch::Counted(results) => results,
-            BackgroundWorkBatch::WorkerDied => {
-                // The dying worker may not have dropped its queue yet, so
-                // forget it here: the next batch starts another worker
-                // instead of queueing to the dying one.
-                refresher.worker = None;
-                return;
-            }
-        };
+    pub(crate) fn handle_agent_background_work_refreshed(
+        &mut self,
+        results: Vec<BackgroundWorkResult>,
+    ) {
+        if let Some(worker) = self.background_work.worker.as_mut() {
+            worker.counting = false;
+        }
         let mut pending: HashMap<TerminalId, BackgroundWorkResult> = results
             .into_iter()
             .map(|result| (result.terminal_id.clone(), result))
@@ -457,30 +524,9 @@ pub(super) fn count_item(
     probe.refresh(&source, item.force)
 }
 
-/// Clears the main thread's in-flight batch if the worker stops before
-/// answering it (it panicked), so the next probe starts another worker.
-struct BatchGuard<'a> {
-    event_tx: &'a AppEventSender,
-    answered: bool,
-}
-
-impl Drop for BatchGuard<'_> {
-    fn drop(&mut self) {
-        // Waits for room rather than dropping the answer when the queue is
-        // full: an unanswered batch would keep the probes stopped for good.
-        // Fails only once the app is gone.
-        if !self.answered {
-            let _ = self
-                .event_tx
-                .blocking_send(AppEvent::AgentBackgroundWorkRefreshed {
-                    batch: BackgroundWorkBatch::WorkerDied,
-                });
-        }
-    }
-}
-
 /// Counts each batch's agents with `count`, one batch at a time, until the
-/// app goes away.
+/// app goes away. A batch it stops on (`count` panicked) goes unanswered:
+/// the app sees the worker gone instead ([`BackgroundWorker::is_gone`]).
 fn run_worker(
     batches: mpsc::Receiver<Vec<ProbeItem>>,
     event_tx: AppEventSender,
@@ -488,10 +534,6 @@ fn run_worker(
 ) {
     let mut probes: HashMap<TerminalId, BackgroundWorkProbe> = HashMap::new();
     while let Ok(items) = batches.recv() {
-        let mut guard = BatchGuard {
-            event_tx: &event_tx,
-            answered: false,
-        };
         probes.retain(|terminal_id, _| items.iter().any(|item| item.terminal_id == *terminal_id));
         let results = items
             .into_iter()
@@ -504,108 +546,11 @@ fn run_worker(
                 }
             })
             .collect();
-        guard.answered = true;
         if event_tx
-            .blocking_send(AppEvent::AgentBackgroundWorkRefreshed {
-                batch: BackgroundWorkBatch::Counted(results),
-            })
+            .blocking_send(AppEvent::AgentBackgroundWorkRefreshed { results })
             .is_err()
         {
             return;
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn omp(path: &str) -> TranscriptKind {
-        TranscriptKind::Omp { path: path.into() }
-    }
-
-    #[test]
-    fn a_worker_that_dies_mid_batch_still_answers_the_batch() {
-        let (event_tx, mut event_rx) = crate::events::app_event_channel(4);
-        let (batches, rx) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            run_worker(rx, event_tx, |_, _| panic!("counting failed"));
-        });
-        batches
-            .send(vec![ProbeItem {
-                terminal_id: TerminalId::alloc(),
-                kind: omp("/tmp/herdr-bgwork-dies.jsonl"),
-                force: true,
-            }])
-            .expect("worker accepts the batch");
-        assert!(worker.join().is_err(), "the worker died");
-        match event_rx.try_recv() {
-            Ok(AppEvent::AgentBackgroundWorkRefreshed {
-                batch: BackgroundWorkBatch::WorkerDied,
-            }) => {}
-            other => panic!("expected the dead worker's answer, got {other:?}"),
-        }
-        assert!(
-            batches.send(Vec::new()).is_err(),
-            "the next batch finds the worker gone and starts another"
-        );
-    }
-
-    #[test]
-    fn a_worker_that_dies_with_the_queue_full_still_answers_the_batch() {
-        let (event_tx, mut event_rx) = crate::events::app_event_channel(1);
-        let filler = TerminalId::alloc();
-        event_tx
-            .try_send(AppEvent::AgentBackgroundWorkRefreshed {
-                batch: BackgroundWorkBatch::Counted(vec![BackgroundWorkResult {
-                    terminal_id: filler.clone(),
-                    kind: omp("/tmp/herdr-bgwork-filler.jsonl"),
-                    work: None,
-                }]),
-            })
-            .expect("the queue takes the filler");
-        let (batches, rx) = mpsc::channel();
-        let (dying_tx, dying) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            run_worker(rx, event_tx, move |_, _| {
-                let _ = dying_tx.send(());
-                panic!("counting failed")
-            });
-        });
-        batches
-            .send(vec![ProbeItem {
-                terminal_id: TerminalId::alloc(),
-                kind: omp("/tmp/herdr-bgwork-full.jsonl"),
-                force: true,
-            }])
-            .expect("worker accepts the batch");
-        dying.recv().expect("the worker starts counting");
-        // No clock: wait until the dying worker either waits for room in the
-        // full queue (its answer is a pending send) or gave up on it (its
-        // counting closure, dropped after the batch guard, hangs up).
-        loop {
-            if event_rx.min_pending_send_seq().is_some()
-                || matches!(dying.try_recv(), Err(mpsc::TryRecvError::Disconnected))
-            {
-                break;
-            }
-            std::thread::yield_now();
-        }
-        match event_rx.try_recv() {
-            Ok(AppEvent::AgentBackgroundWorkRefreshed {
-                batch: BackgroundWorkBatch::Counted(results),
-            }) => {
-                assert_eq!(results.len(), 1);
-                assert_eq!(results[0].terminal_id, filler);
-            }
-            other => panic!("expected the filler, got {other:?}"),
-        }
-        assert!(worker.join().is_err(), "the worker died");
-        match event_rx.try_recv() {
-            Ok(AppEvent::AgentBackgroundWorkRefreshed {
-                batch: BackgroundWorkBatch::WorkerDied,
-            }) => {}
-            other => panic!("expected the dead worker's answer, got {other:?}"),
         }
     }
 }
