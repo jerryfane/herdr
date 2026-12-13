@@ -148,6 +148,8 @@ struct PeerRouteState {
     agent_transcript_review: AtomicBool,
     /// The peer's latest poll advertised `agent_prompt_expected_occupant`.
     agent_prompt_expected_occupant: AtomicBool,
+    /// The peer's latest poll advertised `transcript_images`.
+    transcript_images: AtomicBool,
 }
 impl PeerRoute {
     pub(crate) fn new(
@@ -179,6 +181,7 @@ impl PeerRoute {
                 transcript_relay_entries: AtomicBool::new(false),
                 agent_transcript_review: AtomicBool::new(false),
                 agent_prompt_expected_occupant: AtomicBool::new(false),
+                transcript_images: AtomicBool::new(false),
             }),
             presentation: None,
             peer_channel: None,
@@ -266,6 +269,10 @@ impl PeerRoute {
             capabilities.is_some_and(|capabilities| capabilities.agent_prompt_expected_occupant),
             Ordering::Release,
         );
+        self.state.transcript_images.store(
+            capabilities.is_some_and(|capabilities| capabilities.transcript_images),
+            Ordering::Release,
+        );
     }
 
     /// Record whether the peer's latest poll advertised `api_bridge_multi`.
@@ -335,6 +342,12 @@ impl PeerRoute {
         self.state
             .agent_prompt_expected_occupant
             .load(Ordering::Acquire)
+    }
+
+    /// Whether the peer is known to serve `agent.transcript.image`. An unpolled
+    /// peer, or one whose boot changed since its last poll, is not.
+    pub(crate) fn transcript_images(&self) -> bool {
+        self.state.transcript_images.load(Ordering::Acquire)
     }
 
     /// Whether the peer is known to serve `agent.answer_form`. An unpolled
@@ -483,6 +496,7 @@ impl PeerRoute {
                 self.state
                     .agent_prompt_expected_occupant
                     .store(false, Ordering::Release);
+                self.state.transcript_images.store(false, Ordering::Release);
             }
             *current = Some(remote_boot_id.to_owned());
             restarted

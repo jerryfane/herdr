@@ -496,6 +496,7 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         ),
         #[cfg(not(unix))]
         guest_folder_share: false,
+        transcript_images: true,
     })
 }
 
@@ -2401,6 +2402,7 @@ fn routable_target_mut(method: &mut Method) -> Option<&mut String> {
         Method::AgentGet(params) => Some(&mut params.target),
         Method::AgentRead(params) => Some(&mut params.target),
         Method::AgentTranscript(params) => Some(&mut params.target),
+        Method::AgentTranscriptImage(params) => Some(&mut params.target),
         // A remote agent's topics are served by its own Herdr, which reaches
         // the agent's control socket locally; the socket never crosses machines.
         Method::AgentTopicsList(params) => Some(&mut params.target),
@@ -2719,6 +2721,8 @@ fn maybe_route_to_peer(
     // a success.
     const TOPICS: (&str, &str) = ("topics_unsupported", "topics");
     const REVIEWS: (&str, &str) = ("reviews_unsupported", "gitmoot review conversations");
+    const TRANSCRIPT_IMAGES: (&str, &str) =
+        ("transcript_images_unsupported", "inline transcript images");
     let unsupported = if request.method.is_agent_topics() && !peer_target.agent_topics() {
         Some(("agent_topics", TOPICS))
     } else if matches!(&request.method, Method::AgentTopicsSetEnabled(_))
@@ -2733,11 +2737,21 @@ fn maybe_route_to_peer(
     } else if request.method.is_agent_topic_suggestions() && !peer_target.agent_topic_suggestions()
     {
         Some(("agent_topic_suggestions", TOPICS))
-    } else if matches!(&request.method, Method::AgentTranscript(params) if params.topic.is_some())
-        && !peer_target.agent_transcript_topic()
+    } else if matches!(&request.method, Method::AgentTranscriptImage(_))
+        && !peer_target.transcript_images()
+    {
+        Some(("transcript_images", TRANSCRIPT_IMAGES))
+    } else if (matches!(
+        &request.method,
+        Method::AgentTranscript(params) if params.topic.is_some()
+    ) || matches!(
+        &request.method,
+        Method::AgentTranscriptImage(params) if params.topic.is_some()
+    )) && !peer_target.agent_transcript_topic()
     {
         Some(("agent_transcript_topic", TOPICS))
-    } else if matches!(&request.method, Method::AgentTranscript(params) if params.review.is_some())
+    } else if (matches!(&request.method, Method::AgentTranscript(params) if params.review.is_some())
+        || matches!(&request.method, Method::AgentTranscriptImage(params) if params.review.is_some()))
         && !peer_target.agent_transcript_review()
     {
         Some(("agent_transcript_review", REVIEWS))
@@ -4776,6 +4790,7 @@ mod tests {
                 gram_reply: false,
                 agent_prompt_expected_occupant: false,
                 guest_folder_share: false,
+                transcript_images: false,
             }),
             None,
             None,
@@ -6340,6 +6355,7 @@ mod federation_tests {
             ("agent.get", AllowedAt(Observe)),
             ("agent.read", AllowedAt(Observe)),
             ("agent.transcript", AllowedAt(Observe)),
+            ("agent.transcript.image", AllowedAt(Observe)),
             ("agent.topics.list", AllowedAt(Observe)),
             ("agent.topics.new", AllowedAt(Interact)),
             ("agent.topics.send", AllowedAt(Interact)),
@@ -10000,6 +10016,55 @@ mod federation_tests {
         assert_eq!(forwarded[0]["params"]["limit"], 5);
         assert_eq!(forwarded[1]["params"]["after"], "peer-cursor");
         assert!(home.api_rx.try_recv().is_err(), "nothing ran on the home");
+    }
+
+    #[test]
+    fn proxy_routes_agent_transcript_image_when_peer_advertises_transcript_images() {
+        let ok = serde_json::json!({
+            "id": "img1",
+            "result": {
+                "type": "transcript_image_chunk",
+                "name": "shot.png",
+                "mime": "image/png",
+                "size": 8,
+                "sha256": "a".repeat(64),
+                "offset": 0,
+                "data_base64": "iVBORw0KGgo=",
+            }
+        })
+        .to_string();
+        let request = serde_json::json!({
+            "id": "img1",
+            "method": "agent.transcript.image",
+            "params": {"target": "remote/w1:p9", "path": "/tmp/shot.png", "offset": 0},
+        });
+
+        // Capable peer: forwards with alias stripped and returns chunk verbatim.
+        let (peer, route) =
+            polled_rename_peer(default_capabilities().expect("capabilities"), ok.clone());
+        let mut home = drive_home_routes(HashMap::from([("remote".to_string(), route)]));
+        assert_eq!(home_roundtrip(&mut home, request.clone()), ok);
+        let seen = peer.seen.lock().expect("seen lock");
+        let forwarded: serde_json::Value = serde_json::from_str(&seen[1]).unwrap();
+        assert_eq!(forwarded["method"], "agent.transcript.image");
+        assert_eq!(forwarded["params"]["target"], "w1:p9");
+        assert_eq!(forwarded["params"]["path"], "/tmp/shot.png");
+        drop(seen);
+
+        // Older peer without `transcript_images`: refused cleanly without hitting peer.
+        let old_peer = ServerCapabilities {
+            transcript_images: false,
+            ..default_capabilities().expect("capabilities")
+        };
+        let (peer, route) = polled_rename_peer(old_peer, ok);
+        let mut refused = drive_home_routes(HashMap::from([("remote".to_string(), route)]));
+        let response: serde_json::Value =
+            serde_json::from_str(&home_roundtrip(&mut refused, request)).unwrap();
+        assert_eq!(
+            response["error"]["code"], "transcript_images_unsupported",
+            "{response}"
+        );
+        assert_eq!(peer.seen.lock().expect("seen lock").len(), 1);
     }
 
     #[test]

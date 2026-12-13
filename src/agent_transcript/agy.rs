@@ -1127,6 +1127,111 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
     Ok(page)
 }
 
+enum ResolvedAgyScope<'a> {
+    Review {
+        requests: Vec<super::gitmoot_reviews::Request>,
+        run_id: &'a str,
+    },
+    Subagent {
+        child_path: PathBuf,
+    },
+    EmptyRoot,
+    Root,
+}
+
+fn resolve_agy_scope<'a>(
+    path: &Path,
+    topic: Option<&str>,
+    subagent: Option<&str>,
+    review: Option<&'a str>,
+) -> Result<ResolvedAgyScope<'a>, TranscriptError> {
+    if topic.is_some() {
+        return Err(TranscriptError::TopicNotFound);
+    }
+    if let Some(run_id) = review {
+        if subagent.is_some() {
+            return Err(TranscriptError::InvalidRequest(
+                "pass either subagent or review, not both",
+            ));
+        }
+        if !path.exists() {
+            return Err(TranscriptError::ReviewNotFound);
+        }
+        let requests = with_conversation(path, |conv| Ok(conv.collect_review_requests().0))?;
+        return Ok(ResolvedAgyScope::Review { requests, run_id });
+    }
+    if let Some(sub_id) = subagent {
+        if !is_valid_subagent_id(sub_id) || !path.exists() {
+            return Err(TranscriptError::SubagentNotFound);
+        }
+        let allowed = with_conversation(path, |parent| {
+            Ok(sub_id != parent.session_id && has_spawned_subagent(&parent.steps, sub_id))
+        })?;
+        if !allowed {
+            return Err(TranscriptError::SubagentNotFound);
+        }
+        let child_path = child_db_path(path, sub_id).ok_or(TranscriptError::SubagentNotFound)?;
+        return Ok(ResolvedAgyScope::Subagent { child_path });
+    }
+    if !path.exists() {
+        if path.parent().is_some_and(Path::is_dir) {
+            return Ok(ResolvedAgyScope::EmptyRoot);
+        }
+        return Err(TranscriptError::Unavailable(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("conversation database not found: {}", path.display()),
+        )));
+    }
+    Ok(ResolvedAgyScope::Root)
+}
+
+/// Whether any assistant `reply` entry in an `agy` conversation (or its
+/// selected `subagent` or `review`) explicitly references `target_path`.
+pub(crate) fn contains_reply_image(
+    path: &Path,
+    scope: &super::ImageScope,
+    target_path: &Path,
+) -> Result<bool, TranscriptError> {
+    match resolve_agy_scope(
+        path,
+        scope.topic.as_deref(),
+        scope.subagent.as_deref(),
+        scope.review.as_deref(),
+    )? {
+        ResolvedAgyScope::Review { requests, run_id } => {
+            super::gitmoot_reviews::checked_review_contains_reply_image_with(
+                super::gitmoot_reviews::default_gitmoot(),
+                &requests,
+                run_id,
+                target_path,
+            )
+        }
+        ResolvedAgyScope::Subagent { child_path } => with_conversation(&child_path, |child| {
+            Ok(steps_contain_reply_image(&child.steps, target_path))
+        }),
+        ResolvedAgyScope::EmptyRoot => Ok(false),
+        ResolvedAgyScope::Root => with_conversation(path, |conv| {
+            Ok(steps_contain_reply_image(&conv.steps, target_path))
+        }),
+    }
+}
+
+fn steps_contain_reply_image(steps: &[Arc<CachedDecodedStep>], target_path: &Path) -> bool {
+    for step in steps.iter().rev() {
+        if let StepPayload::Planner { reply, .. } = &step.payload {
+            if !reply.trim().is_empty()
+                && super::inline_images::reply_may_contain_image(reply)
+                && super::inline_images::extract_local_image_paths(reply)
+                    .iter()
+                    .any(|p| p == target_path)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The background work an `agy` conversation `.db` still runs: its running
 /// subagents, gitmoot reviews, and CI checks.
 pub(super) fn background_work(
@@ -1175,90 +1280,65 @@ fn read_page_uncounted_with(
             "pass either before or after, not both",
         ));
     }
-    if request.topic.is_some() {
-        return Err(TranscriptError::TopicNotFound);
-    }
 
     let limit = request.limit.unwrap_or(DEFAULT_TURNS).clamp(1, MAX_TURNS) as usize;
-    if let Some(run_id) = request.review.as_deref() {
-        if request.subagent.is_some() {
-            return Err(TranscriptError::InvalidRequest(
-                "pass either subagent or review, not both",
-            ));
-        }
-        if !path.exists() {
-            return Err(TranscriptError::ReviewNotFound);
-        }
-        let requests = with_conversation(path, |conv| Ok(conv.collect_review_requests().0))?;
-        return super::gitmoot_reviews::checked_review_page_with(
-            gitmoot, &requests, run_id, request, limit,
-        );
-    }
-
-    if let Some(sub_id) = request.subagent.as_deref() {
-        if !is_valid_subagent_id(sub_id) || !path.exists() {
-            return Err(TranscriptError::SubagentNotFound);
-        }
-        let allowed = with_conversation(path, |parent| {
-            Ok(sub_id != parent.session_id && has_spawned_subagent(&parent.steps, sub_id))
-        })?;
-        if !allowed {
-            return Err(TranscriptError::SubagentNotFound);
-        }
-        let child_path = child_db_path(path, sub_id).ok_or(TranscriptError::SubagentNotFound)?;
-        let child_request = PageRequest {
-            subagent: None,
-            brokered_prompts: Vec::new(),
-            ..request.clone()
-        };
-        return with_conversation(&child_path, |child| {
-            page_steps_with_db(
-                &child.session_id,
-                &child.steps,
-                &child_request,
-                limit,
-                Some(&child_path),
-                child.model.clone(),
-                PrecomputedPageData::default(),
+    match resolve_agy_scope(
+        path,
+        request.topic.as_deref(),
+        request.subagent.as_deref(),
+        request.review.as_deref(),
+    )? {
+        ResolvedAgyScope::Review { requests, run_id } => {
+            super::gitmoot_reviews::checked_review_page_with(
+                gitmoot, &requests, run_id, request, limit,
             )
-        });
-    }
-
-    if !path.exists() {
-        if path.parent().is_some_and(Path::is_dir) {
-            return empty_page(path, request);
         }
-        return Err(TranscriptError::Unavailable(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("conversation database not found: {}", path.display()),
-        )));
+        ResolvedAgyScope::Subagent { child_path } => {
+            let child_request = PageRequest {
+                subagent: None,
+                brokered_prompts: Vec::new(),
+                ..request.clone()
+            };
+            with_conversation(&child_path, |child| {
+                page_steps_with_db(
+                    &child.session_id,
+                    &child.steps,
+                    &child_request,
+                    limit,
+                    Some(&child_path),
+                    child.model.clone(),
+                    PrecomputedPageData::default(),
+                )
+            })
+        }
+        ResolvedAgyScope::EmptyRoot => empty_page(path, request),
+        ResolvedAgyScope::Root => with_conversation(path, |conv| {
+            let precomputed = PrecomputedPageData {
+                ci: ci_checks_eligible(request).then(|| conv.collect_ci_mentions()),
+                reviews: reviews_eligible(request).then(|| {
+                    let (requests, newest_prompt, newest_record_ms) =
+                        conv.collect_review_requests();
+                    PrecomputedReviewInputs {
+                        requests,
+                        newest_prompt,
+                        newest_record_ms,
+                        gitmoot,
+                    }
+                }),
+            };
+            // The model goes in before the page admits origin updates, so the reply
+            // it measures is the reply sent.
+            page_steps_with_db(
+                &conv.session_id,
+                &conv.steps,
+                request,
+                limit,
+                Some(path),
+                conv.model.clone(),
+                precomputed,
+            )
+        }),
     }
-
-    with_conversation(path, |conv| {
-        let precomputed = PrecomputedPageData {
-            ci: ci_checks_eligible(request).then(|| conv.collect_ci_mentions()),
-            reviews: reviews_eligible(request).then(|| {
-                let (requests, newest_prompt, newest_record_ms) = conv.collect_review_requests();
-                PrecomputedReviewInputs {
-                    requests,
-                    newest_prompt,
-                    newest_record_ms,
-                    gitmoot,
-                }
-            }),
-        };
-        // The model goes in before the page admits origin updates, so the reply
-        // it measures is the reply sent.
-        page_steps_with_db(
-            &conv.session_id,
-            &conv.steps,
-            request,
-            limit,
-            Some(path),
-            conv.model.clone(),
-            precomputed,
-        )
-    })
 }
 
 /// The newest pending `ask_question` in an `agy` conversation `.db`.
@@ -4079,6 +4159,27 @@ pub(crate) fn write_test_conversation_db(
 }
 
 #[cfg(test)]
+pub(crate) fn write_test_reply_db(
+    path: &Path,
+    cascade_id: &str,
+    user_text: &str,
+    reply_text: &str,
+) {
+    let conn = tests::init_agy_db(path, cascade_id);
+    tests::insert_user_step(&conn, 0, "u0", 1_000, user_text);
+    tests::insert_planner_step(
+        &conn,
+        1,
+        "p1",
+        STATUS_DONE,
+        1_100,
+        Some(1_200),
+        reply_text,
+        false,
+    );
+}
+
+#[cfg(test)]
 pub(crate) fn write_test_ask_db(
     path: &Path,
     cascade_id: &str,
@@ -6446,7 +6547,7 @@ mod tests {
         .unwrap();
     }
 
-    fn insert_planner_step(
+    pub(super) fn insert_planner_step(
         conn: &Connection,
         idx: i64,
         step_id: &str,

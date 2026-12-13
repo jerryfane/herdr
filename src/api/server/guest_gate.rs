@@ -29,13 +29,13 @@ use super::{
     ConnectionPrincipal, EventHub,
 };
 use crate::api::schema::{
-    AgentGroupFolder, AgentInfo, AgentTranscriptParams, EmptyParams, ErrorResponse,
-    GramGetFileChunkParams, GramGetFileParams, GramPostParams, GramRelayBoundPostParams,
-    GramRelayCall, GramRelayParams, GramRelayPostParams, GramUploadChunkParams,
-    GramUploadDiscardParams, GuestAgentProbeParams, GuestAuditEvent, GuestAuditFile,
-    GuestFolderTarget, GuestGrantInfo, Method, PaneHistoryParams, PanePtyLeaseReleaseParams,
-    PaneReadParams, PaneSetPtySizeParams, ReadIntent, ReadSource, Request, ResponseResult,
-    SuccessResponse, TranscriptEntry,
+    AgentGroupFolder, AgentInfo, AgentTranscriptImageParams, AgentTranscriptParams, EmptyParams,
+    ErrorResponse, GramGetFileChunkParams, GramGetFileParams, GramPostParams,
+    GramRelayBoundPostParams, GramRelayCall, GramRelayParams, GramRelayPostParams,
+    GramUploadChunkParams, GramUploadDiscardParams, GuestAgentProbeParams, GuestAuditEvent,
+    GuestAuditFile, GuestFolderTarget, GuestGrantInfo, Method, PaneHistoryParams,
+    PanePtyLeaseReleaseParams, PaneReadParams, PaneSetPtySizeParams, ReadIntent, ReadSource,
+    Request, ResponseResult, SuccessResponse, TranscriptEntry,
 };
 use crate::api::transport::ApiStream;
 use crate::guest::mirror::RelaySendCutoffLookup;
@@ -676,7 +676,7 @@ fn project_pong(result: ResponseResult) -> Option<serde_json::Value> {
         "type": "pong",
         "version": version,
         "protocol": protocol,
-        "capabilities": {"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true, "transcript_origin_updates": true},
+        "capabilities": {"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true, "transcript_origin_updates": true, "transcript_images": true},
     }))
 }
 
@@ -1380,6 +1380,48 @@ fn serve_request(
             write_text_line_allow_disconnect(
                 stream,
                 &guest_reply(&id, &response, project_transcript),
+            )
+        }
+        Method::AgentTranscriptImage(params) if guest.shares_gram() => {
+            // Subagents and gitmoot reviews are owner-only, just like `agent.transcript`.
+            if params.subagent.is_some() || params.review.is_some() {
+                return forbidden(stream);
+            }
+            let agent = match resolve_target(guest, &params.target, api_tx) {
+                TargetState::Forbidden => return forbidden(stream),
+                TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
+                TargetState::Live(agent) => agent,
+            };
+            let scope = folder_scope(
+                guest,
+                GuestFolderTarget::Terminal {
+                    terminal_id: agent.terminal_id.clone(),
+                    require_running: true,
+                },
+            );
+            let request = Request {
+                id: id.clone(),
+                method: Method::AgentTranscriptImage(AgentTranscriptImageParams {
+                    target: agent.pane_id.clone(),
+                    guest: true,
+                    ..params
+                }),
+            };
+            let response =
+                dispatch_scoped_to_app_with_timeout(request, scope.as_ref(), api_tx, None);
+            note_scoped_gate_rejection(&response, guest, method, ends);
+            if is_revoked(guest, live) {
+                return revoked(stream);
+            }
+            if !guest.shares_gram() {
+                return forbidden(stream);
+            }
+            if api_response_outcome(&response) == "ok" {
+                audit_transcript_image_fetch(guest, method, &agent, &response);
+            }
+            write_text_line_allow_disconnect(
+                stream,
+                &guest_reply(&id, &response, project_transcript_image),
             )
         }
         Method::PaneSetPtySize(params) => {
@@ -2390,6 +2432,41 @@ fn find_authorized_gram(
     } else {
         Some((item, None, None))
     }
+}
+
+/// Record a `GramFile` audit entry once a guest `agent.transcript.image` fetch
+/// succeeds, deduplicated per `(guest, terminal, sha256)`.
+fn audit_transcript_image_fetch(
+    guest: &GuestPrincipal,
+    method: &str,
+    agent: &AgentInfo,
+    response: &str,
+) {
+    let Ok(SuccessResponse { result, .. }) = serde_json::from_str::<SuccessResponse>(response)
+    else {
+        return;
+    };
+    let (name, size, sha256) = match result {
+        ResponseResult::TranscriptImageThumbnail {
+            name, size, sha256, ..
+        }
+        | ResponseResult::TranscriptImageChunk {
+            name, size, sha256, ..
+        } => (name, size, sha256),
+        _ => return,
+    };
+    let key = format!("{}\0img\0{}\0{}", guest.guest_id, agent.terminal_id, sha256);
+    if !audit_due(GuestAuditEvent::GramFile, &key) {
+        return;
+    }
+    audit_agent_action(
+        guest,
+        GuestAuditEvent::GramFile,
+        Some(method),
+        None,
+        Some(GuestAuditFile { name, size, sha256 }),
+        agent,
+    );
 }
 
 /// Record a `GramFile` audit entry once a file fetch is authorized. Uses the
@@ -3877,6 +3954,14 @@ fn project_file(result: ResponseResult) -> Option<serde_json::Value> {
         ResponseResult::GramFileContent { .. }
         | ResponseResult::GramFileChunk { .. }
         | ResponseResult::GramFileThumbnail { .. } => serde_json::to_value(result).ok(),
+        _ => None,
+    }
+}
+
+fn project_transcript_image(result: ResponseResult) -> Option<serde_json::Value> {
+    match result {
+        ResponseResult::TranscriptImageThumbnail { .. }
+        | ResponseResult::TranscriptImageChunk { .. } => serde_json::to_value(result).ok(),
         _ => None,
     }
 }
@@ -6329,6 +6414,214 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn guest_can_fetch_reply_referenced_image_only_on_granted_agent() {
+        let harness = start("transcript-image-guest");
+        let mut sessions = omp_sessions(&harness);
+
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-guest-img-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let work_dir = dir.join("work");
+        let outside_dir = dir.join("outside");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let work_dir_for_terminal = work_dir.clone();
+        harness.with_granted_terminal(move |terminal| {
+            terminal.cwd = work_dir_for_terminal;
+        });
+
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 12, 8);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&vec![42u8; 12 * 8 * 3]).unwrap();
+        }
+        let reply_img = work_dir.join("reply.png");
+        let guest_prompt_img = work_dir.join("guest-prompt.png");
+        let unreferenced_img = work_dir.join("secret.png");
+        let outside_img = outside_dir.join("outside.png");
+        let escape_symlink = work_dir.join("escape-link.png");
+        std::fs::write(&reply_img, &png_bytes).unwrap();
+        std::fs::write(&guest_prompt_img, &png_bytes).unwrap();
+        std::fs::write(&unreferenced_img, &png_bytes).unwrap();
+        std::fs::write(&outside_img, &png_bytes).unwrap();
+        std::os::unix::fs::symlink(&outside_img, &escape_symlink).unwrap();
+
+        // Guest's prompt mentions guest_prompt_img; assistant reply mentions reply_img,
+        // outside_img, and escape_symlink.
+        sessions[0].user(&format!(
+            "Alice (via HerdrUp): ![steal]({})",
+            guest_prompt_img.display()
+        ));
+        sessions[0].assistant(
+            vec![crate::agent_transcript::tests::text(&format!(
+                "Here is the screenshot: ![Shot]({}) ![Out]({}) ![Sym]({})",
+                reply_img.display(),
+                outside_img.display(),
+                escape_symlink.display(),
+            ))],
+            "stop",
+        );
+
+        // 1. With share_gram=false, guest is denied even for an assistant-referenced image inside cwd.
+        let guest_no_gram = harness.admit();
+        let denied_no_gram = harness.call(
+            &guest_no_gram,
+            json!({
+                "id": "i0",
+                "method": "agent.transcript.image",
+                "params": {"target": "llm-opt", "path": reply_img.to_str().unwrap(), "thumbnail": {"max_px": 64}}
+            }),
+        );
+        assert_eq!(
+            code(&denied_no_gram),
+            "guest_forbidden",
+            "{denied_no_gram:?}"
+        );
+
+        // 2. With share_gram=true, guest can fetch assistant-referenced reply image inside cwd
+        //    AND a GuestAuditEvent::GramFile entry is recorded in audit.jsonl.
+        let guest = harness.admit_with(0, true);
+        let ok = harness.call(
+            &guest,
+            json!({
+                "id": "i1",
+                "method": "agent.transcript.image",
+                "params": {"target": "llm-opt", "path": reply_img.to_str().unwrap(), "thumbnail": {"max_px": 64}}
+            }),
+        );
+        assert_eq!(
+            ok[0]["result"]["type"], "transcript_image_thumbnail",
+            "{ok:?}"
+        );
+        assert_eq!(ok[0]["result"]["name"], "reply.png");
+        let expected_sha = ok[0]["result"]["sha256"].as_str().unwrap().to_owned();
+        let expected_size = png_bytes.len() as u64;
+        assert_eq!(ok[0]["result"]["size"], expected_size);
+
+        // Second fetch (chunk) succeeds and is deduplicated in the audit log.
+        let ok_chunk = harness.call(
+            &guest,
+            json!({
+                "id": "i1b",
+                "method": "agent.transcript.image",
+                "params": {"target": "llm-opt", "path": reply_img.to_str().unwrap(), "offset": 0}
+            }),
+        );
+        assert_eq!(
+            ok_chunk[0]["result"]["type"], "transcript_image_chunk",
+            "{ok_chunk:?}"
+        );
+
+        let file_audits: Vec<_> =
+            crate::guest::audit::read(&guest.dir, Some(&guest.guest_id), None, 100)
+                .unwrap()
+                .into_iter()
+                .filter(|entry| entry.event == GuestAuditEvent::GramFile)
+                .collect();
+        assert_eq!(
+            file_audits.len(),
+            1,
+            "expected 1 deduped GramFile audit: {file_audits:?}"
+        );
+        assert_eq!(
+            file_audits[0].method.as_deref(),
+            Some("agent.transcript.image")
+        );
+        let audited_file = file_audits[0].file.as_ref().expect("audit file metadata");
+        assert_eq!(audited_file.name, "reply.png");
+        assert_eq!(audited_file.size, expected_size);
+        assert_eq!(audited_file.sha256, expected_sha);
+
+        // 3. Even with share_gram=true and referenced in assistant reply, images outside agent cwd
+        //    and symlinks inside cwd pointing outside cwd are rejected with guest_forbidden.
+        let outside_res = harness.call(
+            &guest,
+            json!({
+                "id": "i_out",
+                "method": "agent.transcript.image",
+                "params": {"target": "llm-opt", "path": outside_img.to_str().unwrap()}
+            }),
+        );
+        assert_eq!(code(&outside_res), "guest_forbidden", "{outside_res:?}");
+
+        let symlink_res = harness.call(
+            &guest,
+            json!({
+                "id": "i_sym",
+                "method": "agent.transcript.image",
+                "params": {"target": "llm-opt", "path": escape_symlink.to_str().unwrap()}
+            }),
+        );
+        assert_eq!(code(&symlink_res), "guest_forbidden", "{symlink_res:?}");
+
+        // 4. Guest CANNOT fetch image from own user prompt or unreferenced host file.
+        let from_prompt = harness.call(
+            &guest,
+            json!({
+                "id": "i2",
+                "method": "agent.transcript.image",
+                "params": {"target": "llm-opt", "path": guest_prompt_img.to_str().unwrap()}
+            }),
+        );
+        assert_eq!(
+            code(&from_prompt),
+            "image_not_referenced",
+            "{from_prompt:?}"
+        );
+
+        let unref = harness.call(
+            &guest,
+            json!({
+                "id": "i3",
+                "method": "agent.transcript.image",
+                "params": {"target": "llm-opt", "path": unreferenced_img.to_str().unwrap()}
+            }),
+        );
+        assert_eq!(code(&unref), "image_not_referenced", "{unref:?}");
+
+        // 5. Guest CANNOT fetch from another agent or via subagent/review.
+        let other = harness.call(
+            &guest,
+            json!({
+                "id": "i4",
+                "method": "agent.transcript.image",
+                "params": {"target": harness.pane_ids[1], "path": reply_img.to_str().unwrap()}
+            }),
+        );
+        assert_eq!(code(&other), "guest_forbidden", "{other:?}");
+
+        let sub = harness.call(
+            &guest,
+            json!({
+                "id": "i5",
+                "method": "agent.transcript.image",
+                "params": {"target": "llm-opt", "path": reply_img.to_str().unwrap(), "subagent": "Rev"}
+            }),
+        );
+        assert_eq!(code(&sub), "guest_forbidden", "{sub:?}");
+
+        let rev = harness.call(
+            &guest,
+            json!({
+                "id": "i6",
+                "method": "agent.transcript.image",
+                "params": {"target": "llm-opt", "path": reply_img.to_str().unwrap(), "review": "run-1"}
+            }),
+        );
+        assert_eq!(code(&rev), "guest_forbidden", "{rev:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_guest_sees_subagents_without_assignments_and_cannot_page_one() {
         use crate::agent_transcript::tests::{call, child_file, spawn_details};
         let harness = start("transcript-subagents");
@@ -6847,7 +7140,7 @@ pub(super) mod tests {
         );
         assert_eq!(
             pong[0]["result"]["capabilities"],
-            json!({"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true, "transcript_origin_updates": true}),
+            json!({"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true, "transcript_origin_updates": true, "transcript_images": true}),
             "only what the gate serves"
         );
 

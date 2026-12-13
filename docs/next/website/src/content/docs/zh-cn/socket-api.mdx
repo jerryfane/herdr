@@ -102,7 +102,7 @@ herdr pane read w1:p2 --source recent --lines 50
 | 窗格 | `pane.split`、`pane.swap`、`pane.move`、`pane.zoom`、`pane.layout`、`pane.process_info`、`pane.neighbor`、`pane.edges`、`pane.focus_direction`、`pane.resize`、`pane.list`、`pane.current`、`pane.get`、`pane.rename`、`pane.send_text`、`pane.send_keys`、`pane.send_input`、`pane.read`、`pane.report_agent`、`pane.report_agent_session`、`pane.report_metadata`、`pane.clear_agent_authority`、`pane.release_agent`、`pane.close`、`pane.wait_for_output` |
 | 弹窗 | `popup.close` |
 | 布局 | `layout.export`、`layout.apply`、`layout.set_split_ratio` |
-| 智能体 | `agent.list`、`agent.get`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.start`、`agent.transfer_session` |
+| 智能体 | `agent.list`、`agent.get`、`agent.read`、`agent.transcript`、`agent.transcript.image`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.start`、`agent.transfer_session` |
 | 事件 | `events.subscribe`、`events.wait` |
 | 集成 | `integration.install`、`integration.uninstall` |
 | 插件 | `plugin.link`、`plugin.list`、`plugin.unlink`、`plugin.enable`、`plugin.disable`、`plugin.action.list`、`plugin.action.invoke`、`plugin.log.list`、`plugin.pane.open`、`plugin.pane.focus`、`plugin.pane.close` |
@@ -794,6 +794,8 @@ Worktree 事件订阅包括 `worktree.created`、`worktree.opened` 和 `worktree
 访客的 `ping` 还会返回 `capabilities.transcript_origin_updates: true`:其 `after` 页面同样带有 `origin_updates`。访客只看到 `other` origin:其条目、`origin_updates` 以及游标记录的 origin 都不会带有所有者的 `mine`。所有者发起的条目在访客的页面上没有 `origin`,针对它的更新为 `null`。
 
 `agent.transcript` 按轮次分页(`limit`,默认 20,最多 50)。最新页和 `before` 页还接受 `max_bytes`:该页只保留 JSON(`entries` 数组)能放进 `max_bytes` 的最新条目,其余部分用它的 `before` 游标分页获取。慢速链路上的客户端可以先显示长对话的末尾(`"max_bytes": 32768`),滚动时再加载更早的条目。记录不会被拆分:即使最新一条记录的条目单独就超出预算(例如一条很长的回复),它也会被保留;更早的页面之间没有空缺也不重叠。`after` 页忽略该参数。支持它的服务器会通告 `capabilities.transcript_max_bytes`;较旧的服务器会忽略该参数,只按轮次分页。
+
+`agent.transcript.image`(`{ target, path, topic?, subagent?, review?, thumbnail?: { max_px }, offset? }`)用于获取该智能体会话记录(或所选 `topic`、`subagent`、`review`)活动分支中,由助手 `reply` 条目显式引用的本地光栅图片(Markdown `![alt](/path)` 或 HTML `<img src="/path">`,排除代码块、行内代码与 HTML 注释)。仅接受不含 `..` 路径穿越的规范化本地绝对路径(或 `file://` / `file://localhost/` URI),目标必须是不超过 25 MiB 的普通文件,且魔数匹配 PNG、JPEG、GIF 或 WebP。传入 `thumbnail: { max_px }`(钳制在 16..1024)时返回 `{"type": "transcript_image_thumbnail", name, mime, size, sha256, width, height, thumbnail_size, data_base64}`(不超过 50 MP 的 PNG/JPEG 预览图,否则 `thumbnail_unavailable`);不传 `thumbnail` 时从 `offset`(默认 `0`,EOF 时返回空 `data_base64`)按 512 KiB 分块流式返回 `{"type": "transcript_image_chunk", name, mime, size, sha256, offset, data_base64}`。错误码:`image_not_referenced`、`invalid_image`、`image_too_large`、`thumbnail_unavailable`、`busy`、`not_found` 与 `transcript_images_unsupported`。所有者浏览器可在 `chat` 作用域内对本地智能体窗格调用。访客必须启用 `share_gram: true`,不可传入 `subagent` 或 `review`,并进一步限制在被授权智能体当前工作目录内的规范化路径(越界或符号链接逃逸返回 `guest_forbidden`),每次成功读取都会在 `guest.audit` 中记为 `gram_file` 条目。联邦对等方需要 `Observe` 权限,并在目标对等方通告 `capabilities.transcript_images` 时路由至该机器。服务器通过 `capabilities.transcript_images` 通告支持此能力。
 
 通过 `notifications.register_device` 注册的设备也会收到远程代理的推送通知,并按各设备的“需要你”“已完成”“已退出”偏好发送。标题会写明机器,例如 `llm-opt on Jerry's Mac Studio needs attention`;通知携带带 `<alias>/` 前缀的窗格 ID,因此在 `muted_panes` 中写入该 ID 即可静音远程窗格。每次状态变化只推送一次:重复中继的事件、重新同步,或重复已知状态的轮询都不会再发送。没有 `events_v2` 的对等方通过每 5 秒一次的轮询通知。可达对等方不再列出的代理窗格视为已退出,因此对等方离线期间丢失的退出事件仍会通知一次。Live Activity 会把可达对等方上的代理与本地代理一起计数。
 

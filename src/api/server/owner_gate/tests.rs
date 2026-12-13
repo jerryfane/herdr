@@ -99,6 +99,7 @@ const TABLE: &[(&str, &str)] = &[
     ("agent.get", "chat"),
     ("agent.read", "chat"),
     ("agent.transcript", "chat"),
+    ("agent.transcript.image", "chat"),
     ("agent.explain", "-"),
     ("fence.explain", "-"),
     ("agent.send_keys", "terminal"),

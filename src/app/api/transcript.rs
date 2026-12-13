@@ -2,16 +2,52 @@
 //! then read and page it on a worker thread, since a cold index of a long
 //! session scans a file of over a hundred megabytes.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
-use crate::agent_transcript::{self, Page, PageRequest, ReplyLimit};
-use crate::api::schema::{AgentTranscriptParams, ErrorBody, Method, Request, ResponseResult};
+use crate::agent_transcript::{self, ImageScope, Page, PageRequest, ReplyLimit};
+use crate::api::schema::{
+    AgentTranscriptImageParams, AgentTranscriptParams, ErrorBody, Method, Request, ResponseResult,
+};
 use crate::api::FEDERATION_MAX_RESPONSE_BYTES;
 use crate::app::App;
 
 use super::responses::{encode_error, encode_error_body, encode_success};
+
+/// Maximum concurrent `agent.transcript.image` worker threads so a burst of
+/// image loads never spawns unbounded OS threads or exhausts memory.
+const MAX_INFLIGHT_IMAGE_READS: usize = 16;
+static INFLIGHT_IMAGE_READS: AtomicUsize = AtomicUsize::new(0);
+
+struct InFlightImageGuard;
+
+impl InFlightImageGuard {
+    fn try_acquire() -> Option<Self> {
+        let mut current = INFLIGHT_IMAGE_READS.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_INFLIGHT_IMAGE_READS {
+                return None;
+            }
+            match INFLIGHT_IMAGE_READS.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for InFlightImageGuard {
+    fn drop(&mut self) {
+        INFLIGHT_IMAGE_READS.fetch_sub(1, Ordering::Release);
+    }
+}
 
 /// The session file the terminal's report of `session_ref` names, else the
 /// reference itself when it is a path.
@@ -51,6 +87,9 @@ pub(crate) struct TranscriptSource {
     pub(crate) kind: TranscriptKind,
     pub(crate) agent: String,
     pub(crate) pane_id: String,
+    /// The agent's active working directory (live runtime cwd, else terminal cwd),
+    /// used to enforce the guest `agent.transcript.image` path boundary.
+    pub(crate) cwd: Option<PathBuf>,
     /// The pane's remembered brokered prompts, to mark their user turns.
     pub(crate) brokered_prompts: Vec<agent_transcript::BrokeredPrompt>,
 }
@@ -64,6 +103,29 @@ pub(crate) enum TranscriptReadError {
 }
 
 impl TranscriptSource {
+    fn agy_db_path(
+        shell_pid: Option<u32>,
+        reported_session_id: Option<&str>,
+        reported_session_path: Option<&Path>,
+        #[cfg(test)] direct_path: Option<&Path>,
+    ) -> Result<PathBuf, TranscriptReadError> {
+        #[cfg(test)]
+        let db_path = direct_path.map(Path::to_path_buf).or_else(|| {
+            agent_transcript::agy::resolve_db_path(
+                shell_pid,
+                reported_session_id,
+                reported_session_path,
+            )
+        });
+        #[cfg(not(test))]
+        let db_path = agent_transcript::agy::resolve_db_path(
+            shell_pid,
+            reported_session_id,
+            reported_session_path,
+        );
+        db_path.ok_or(TranscriptReadError::NoConversation)
+    }
+
     /// Read one page of this agent's transcript. Disk I/O: call it on a
     /// worker thread, never on the main loop.
     pub(crate) fn read_page(
@@ -81,22 +143,46 @@ impl TranscriptSource {
                 #[cfg(test)]
                 direct_path,
             } => {
-                #[cfg(test)]
-                let db_path = direct_path.clone().or_else(|| {
-                    agent_transcript::agy::resolve_db_path(
-                        *shell_pid,
-                        reported_session_id.as_deref(),
-                        reported_session_path.as_deref(),
-                    )
-                });
-                #[cfg(not(test))]
-                let db_path = agent_transcript::agy::resolve_db_path(
+                let path = Self::agy_db_path(
                     *shell_pid,
                     reported_session_id.as_deref(),
                     reported_session_path.as_deref(),
-                );
-                let path = db_path.ok_or(TranscriptReadError::NoConversation)?;
+                    #[cfg(test)]
+                    direct_path.as_deref(),
+                )?;
                 agent_transcript::agy::read_page(&path, request).map_err(TranscriptReadError::Read)
+            }
+        }
+    }
+
+    /// Whether any assistant `reply` entry in this agent's transcript (under
+    /// `scope`) explicitly references `target_path`. Disk I/O: worker thread only.
+    pub(crate) fn contains_reply_image(
+        &self,
+        scope: &ImageScope,
+        target_path: &Path,
+    ) -> Result<bool, TranscriptReadError> {
+        match &self.kind {
+            TranscriptKind::Omp { path } => {
+                agent_transcript::contains_reply_image(path, scope, target_path)
+                    .map_err(TranscriptReadError::Read)
+            }
+            TranscriptKind::Agy {
+                shell_pid,
+                reported_session_id,
+                reported_session_path,
+                #[cfg(test)]
+                direct_path,
+            } => {
+                let path = Self::agy_db_path(
+                    *shell_pid,
+                    reported_session_id.as_deref(),
+                    reported_session_path.as_deref(),
+                    #[cfg(test)]
+                    direct_path.as_deref(),
+                )?;
+                agent_transcript::agy::contains_reply_image(&path, scope, target_path)
+                    .map_err(TranscriptReadError::Read)
             }
         }
     }
@@ -148,10 +234,15 @@ impl App {
                 .or_else(|| info.agent.clone())
                 .unwrap_or_else(|| "agy".into()),
         };
+        let cwd = self
+            .lookup_runtime(resolved.ws_idx, resolved.pane_id)
+            .and_then(|(rt, _)| rt.cwd())
+            .or_else(|| (!terminal.cwd.as_os_str().is_empty()).then(|| terminal.cwd.clone()));
         Ok(TranscriptSource {
             kind,
             agent,
             pane_id: info.pane_id,
+            cwd,
             brokered_prompts: terminal.brokered_prompts.delivered(),
         })
     }
@@ -213,38 +304,182 @@ impl App {
         Err("transcripts are read from omp and agy agents only")
     }
 
-    /// Answers `agent.transcript` through `respond_to` from a worker thread.
-    /// Returns false for any other method.
+    /// Answers `agent.transcript` and `agent.transcript.image` through
+    /// `respond_to` from a worker thread. Returns false for any other method.
     pub(crate) fn handle_deferred_transcript_request(
         &self,
         request: Request,
         respond_to: Sender<String>,
     ) -> bool {
-        let Method::AgentTranscript(params) = request.method else {
-            return false;
+        match request.method {
+            Method::AgentTranscript(params) => {
+                let id = request.id;
+                let source = match self.agent_transcript_source(&params.target) {
+                    Ok(source) => source,
+                    Err(error) => {
+                        let _ = respond_to.send(encode_error_body(id, error));
+                        return true;
+                    }
+                };
+                let reply = respond_to.clone();
+                let reply_id = id.clone();
+                let spawned =
+                    crate::thread_spawn::spawn_named("herdr-agent-transcript", move || {
+                        let _ = reply.send(transcript_response(reply_id, &source, params));
+                    });
+                if let Err(err) = spawned {
+                    tracing::warn!(err = %err, "failed to spawn agent transcript reader");
+                    let _ = respond_to.send(encode_error(
+                        id,
+                        "transcript_unavailable",
+                        format!("could not start the transcript reader: {err}"),
+                    ));
+                }
+                true
+            }
+            Method::AgentTranscriptImage(params) => {
+                let id = request.id;
+                let Some(normalized) =
+                    agent_transcript::inline_images::normalize_local_image_path(&params.path)
+                else {
+                    let _ = respond_to.send(encode_error(
+                        id,
+                        "invalid_params",
+                        "path must be a normalized local absolute image path without traversal",
+                    ));
+                    return true;
+                };
+                let source = match self.agent_transcript_source(&params.target) {
+                    Ok(source) => source,
+                    Err(error) => {
+                        let _ = respond_to.send(encode_error_body(id, error));
+                        return true;
+                    }
+                };
+                let Some(guard) = InFlightImageGuard::try_acquire() else {
+                    let _ = respond_to.send(encode_error(
+                        id,
+                        "busy",
+                        "too many transcript image requests in progress; retry shortly",
+                    ));
+                    return true;
+                };
+                let reply = respond_to.clone();
+                let reply_id = id.clone();
+                let spawned =
+                    crate::thread_spawn::spawn_named("herdr-transcript-image", move || {
+                        let _guard = guard;
+                        let _ = reply.send(transcript_image_response(
+                            reply_id,
+                            &source,
+                            params,
+                            &normalized,
+                        ));
+                    });
+                if let Err(err) = spawned {
+                    tracing::warn!(err = %err, "failed to spawn transcript image reader");
+                    let _ = respond_to.send(encode_error(
+                        id,
+                        "image_read_error",
+                        format!("could not start the image reader: {err}"),
+                    ));
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+fn transcript_image_response(
+    id: String,
+    source: &TranscriptSource,
+    params: AgentTranscriptImageParams,
+    normalized_path: &Path,
+) -> String {
+    let scope = ImageScope {
+        topic: params.topic,
+        subagent: params.subagent,
+        review: params.review,
+    };
+    let referenced = match source.contains_reply_image(&scope, normalized_path) {
+        Ok(referenced) => referenced,
+        Err(TranscriptReadError::NoConversation) => {
+            return encode_error(
+                id,
+                "transcript_unsupported",
+                "the agent has not opened a conversation database",
+            );
+        }
+        Err(TranscriptReadError::Read(error)) => {
+            return encode_error(id, error.code(), error.message());
+        }
+    };
+    if !referenced {
+        return encode_error(
+            id,
+            "image_not_referenced",
+            "image path is not referenced in an assistant reply of this transcript",
+        );
+    }
+    let read_path: PathBuf = if params.guest {
+        let Some(canonical_cwd) = source
+            .cwd
+            .as_deref()
+            .and_then(|cwd| std::fs::canonicalize(cwd).ok())
+            .filter(|cwd| cwd.parent().is_some())
+        else {
+            return encode_error(
+                id,
+                "guest_forbidden",
+                "guest image access requires an active agent working directory",
+            );
         };
-        let id = request.id;
-        let source = match self.agent_transcript_source(&params.target) {
-            Ok(source) => source,
-            Err(error) => {
-                let _ = respond_to.send(encode_error_body(id, error));
-                return true;
+        let canonical_target = match std::fs::canonicalize(normalized_path) {
+            Ok(path) => path,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return encode_error(id, "not_found", "referenced image file was not found");
+            }
+            Err(_) => {
+                return encode_error(
+                    id,
+                    "guest_forbidden",
+                    "guest image access is restricted to files inside the agent's working directory",
+                );
             }
         };
-        let reply = respond_to.clone();
-        let reply_id = id.clone();
-        let spawned = crate::thread_spawn::spawn_named("herdr-agent-transcript", move || {
-            let _ = reply.send(transcript_response(reply_id, &source, params));
-        });
-        if let Err(err) = spawned {
-            tracing::warn!(err = %err, "failed to spawn agent transcript reader");
-            let _ = respond_to.send(encode_error(
+        if !canonical_target.starts_with(&canonical_cwd) {
+            return encode_error(
                 id,
-                "transcript_unavailable",
-                format!("could not start the transcript reader: {err}"),
-            ));
+                "guest_forbidden",
+                "guest image access is restricted to files inside the agent's working directory",
+            );
         }
-        true
+        canonical_target
+    } else {
+        normalized_path.to_path_buf()
+    };
+    if let Some(thumb_params) = params.thumbnail {
+        let image = match agent_transcript::inline_images::read_verified_image(&read_path) {
+            Ok(image) => image,
+            Err(error) => return encode_error_body(id, error),
+        };
+        match agent_transcript::inline_images::build_thumbnail_response(image, thumb_params) {
+            Ok(result) => encode_success(id, result),
+            Err(error) => encode_error_body(id, error),
+        }
+    } else {
+        let chunk = match agent_transcript::inline_images::read_verified_image_chunk(
+            &read_path,
+            params.offset.unwrap_or(0),
+        ) {
+            Ok(chunk) => chunk,
+            Err(error) => return encode_error_body(id, error),
+        };
+        encode_success(
+            id,
+            agent_transcript::inline_images::build_chunk_response(chunk),
+        )
     }
 }
 
@@ -418,6 +653,7 @@ mod tests {
             },
             agent: "omp".into(),
             pane_id: "w1:p1".into(),
+            cwd: None,
             brokered_prompts: Vec::new(),
         };
         let request = PageRequest {
@@ -509,6 +745,7 @@ mod tests {
             },
             agent: "omp".into(),
             pane_id: "w1:p1".into(),
+            cwd: None,
             brokered_prompts: Vec::new(),
         };
         // A client holding the whole session: every entry before the newest
@@ -590,6 +827,7 @@ mod tests {
             },
             agent: "omp".into(),
             pane_id: "w1:p1".into(),
+            cwd: None,
             brokered_prompts: Vec::new(),
         };
         // The newest turn only: the client holds the three turns before it
@@ -638,6 +876,7 @@ mod tests {
             },
             agent: "omp".into(),
             pane_id: "w1:p1".into(),
+            cwd: None,
             brokered_prompts: Vec::new(),
         };
 
@@ -666,6 +905,7 @@ mod tests {
             },
             agent: "agy".into(),
             pane_id: "w1:p2".into(),
+            cwd: None,
             brokered_prompts: Vec::new(),
         };
         let reply = respond(&source, None);
@@ -694,6 +934,7 @@ mod tests {
             },
             agent: "agy".into(),
             pane_id: "w1:p2".into(),
+            cwd: None,
             brokered_prompts: Vec::new(),
         };
         let reply = respond(&source, None);
@@ -709,5 +950,356 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut encoder = png::Encoder::new(&mut buf, width, height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        let pixels = vec![120u8; (width * height * 3) as usize];
+        writer.write_image_data(&pixels).unwrap();
+        drop(writer);
+        buf
+    }
+
+    fn image_call(
+        source: &TranscriptSource,
+        path: &str,
+        thumbnail: Option<u32>,
+        offset: Option<u64>,
+    ) -> Value {
+        let normalized = agent_transcript::inline_images::normalize_local_image_path(path).unwrap();
+        let params = AgentTranscriptImageParams {
+            target: source.agent.clone(),
+            path: path.to_owned(),
+            topic: None,
+            subagent: None,
+            review: None,
+            thumbnail: thumbnail.map(|max_px| crate::api::schema::GramThumbnailParams { max_px }),
+            offset,
+            guest: false,
+        };
+        serde_json::from_str(&transcript_image_response(
+            "img".into(),
+            source,
+            params,
+            &normalized,
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn transcript_image_serves_referenced_markdown_and_html_images_and_blocks_others() {
+        use base64::Engine as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-transcript-image-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let md_png = dir.join("shot.png");
+        let png_bytes = test_png_bytes(64, 48);
+        std::fs::write(&md_png, &png_bytes).unwrap();
+
+        let html_webp = dir.join("anim.webp");
+        let webp_bytes = b"RIFF\x10\x00\x00\x00WEBPfakewebpbody".to_vec();
+        std::fs::write(&html_webp, &webp_bytes).unwrap();
+
+        // Multi-chunk (> 512 KiB) PNG so we prove chunked transfer & reassembly.
+        let big_png = dir.join("big.png");
+        let mut big_bytes = test_png_bytes(4, 4);
+        big_bytes.extend(vec![0u8; 600 * 1024]);
+        std::fs::write(&big_png, &big_bytes).unwrap();
+
+        let user_only_png = dir.join("user-only.png");
+        std::fs::write(&user_only_png, &png_bytes).unwrap();
+
+        let fenced_only_png = dir.join("fenced-only.png");
+        std::fs::write(&fenced_only_png, &png_bytes).unwrap();
+
+        let secret_txt = dir.join("not-image.png");
+        std::fs::write(&secret_txt, b"plain secret text").unwrap();
+
+        let missing_png = dir.join("deleted.png");
+
+        let mut session = Fixture::new("api-transcript-images");
+        // User turn references user_only_png — MUST NOT authorize it!
+        session.user(&format!("Look at ![user]({})", user_only_png.display()));
+        session.assistant(
+            vec![text(&format!(
+                "Here are the shots:\n![Main]({})\n<img src=\"{}\" alt=\"webp\">\n![Big](file://{})\n![Fake]({})\n![Gone]({})\n```md\n![Code]({})\n```",
+                md_png.display(),
+                html_webp.display(),
+                big_png.display(),
+                secret_txt.display(),
+                missing_png.display(),
+                fenced_only_png.display(),
+            ))],
+            "stop",
+        );
+
+        let source = TranscriptSource {
+            kind: TranscriptKind::Omp {
+                path: session.path.clone(),
+            },
+            agent: "omp".into(),
+            pane_id: "w1:p1".into(),
+            cwd: None,
+            brokered_prompts: Vec::new(),
+        };
+
+        // 1. Thumbnail for Markdown PNG
+        let thumb = image_call(&source, md_png.to_str().unwrap(), Some(32), None);
+        assert_eq!(
+            thumb["result"]["type"], "transcript_image_thumbnail",
+            "{thumb}"
+        );
+        assert_eq!(thumb["result"]["name"], "shot.png");
+        assert_eq!(thumb["result"]["mime"], "image/png");
+        assert_eq!(thumb["result"]["size"], png_bytes.len() as u64);
+        assert_eq!(thumb["result"]["width"], 32);
+        assert_eq!(thumb["result"]["height"], 24);
+        let decoded_thumb = base64::engine::general_purpose::STANDARD
+            .decode(thumb["result"]["data_base64"].as_str().unwrap())
+            .unwrap();
+        assert!(decoded_thumb.starts_with(&[0xFF, 0xD8, 0xFF]));
+
+        // 2. HTML <img src> WebP: thumbnail_unavailable, chunk succeeds
+        let webp_thumb = image_call(&source, html_webp.to_str().unwrap(), Some(256), None);
+        assert_eq!(
+            webp_thumb["error"]["code"], "thumbnail_unavailable",
+            "{webp_thumb}"
+        );
+        let webp_chunk = image_call(&source, html_webp.to_str().unwrap(), None, Some(0));
+        assert_eq!(
+            webp_chunk["result"]["type"], "transcript_image_chunk",
+            "{webp_chunk}"
+        );
+        assert_eq!(webp_chunk["result"]["mime"], "image/webp");
+        let decoded_webp = base64::engine::general_purpose::STANDARD
+            .decode(webp_chunk["result"]["data_base64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(decoded_webp, webp_bytes);
+
+        // 3. Multi-chunk (> 512 KiB) reassembly via file:// URI
+        let mut assembled = Vec::new();
+        let mut offset = 0u64;
+        let mut expected_sha = String::new();
+        let file_uri = format!("file://{}", big_png.display());
+        loop {
+            let chunk = image_call(&source, &file_uri, None, Some(offset));
+            assert_eq!(chunk["result"]["type"], "transcript_image_chunk", "{chunk}");
+            assert!(
+                chunk.to_string().len() < FEDERATION_MAX_RESPONSE_BYTES,
+                "chunk must fit inside FEDERATION_MAX_RESPONSE_BYTES"
+            );
+            let sha = chunk["result"]["sha256"].as_str().unwrap().to_owned();
+            if expected_sha.is_empty() {
+                expected_sha = sha;
+            } else {
+                assert_eq!(sha, expected_sha);
+            }
+            let part = base64::engine::general_purpose::STANDARD
+                .decode(chunk["result"]["data_base64"].as_str().unwrap())
+                .unwrap();
+            if part.is_empty() {
+                break;
+            }
+            assembled.extend_from_slice(&part);
+            offset += part.len() as u64;
+        }
+        assert_eq!(assembled, big_bytes);
+
+        // Offset past EOF returns invalid_params
+        let oob = image_call(&source, &file_uri, None, Some(big_bytes.len() as u64 + 1));
+        assert_eq!(oob["error"]["code"], "invalid_params", "{oob}");
+
+        // 4. Security boundaries: user-only, fenced-code-only, fake image, missing file
+        let user_err = image_call(&source, user_only_png.to_str().unwrap(), Some(128), None);
+        assert_eq!(
+            user_err["error"]["code"], "image_not_referenced",
+            "{user_err}"
+        );
+
+        let fenced_err = image_call(&source, fenced_only_png.to_str().unwrap(), Some(128), None);
+        assert_eq!(
+            fenced_err["error"]["code"], "image_not_referenced",
+            "{fenced_err}"
+        );
+
+        let fake_err = image_call(&source, secret_txt.to_str().unwrap(), None, Some(0));
+        assert_eq!(fake_err["error"]["code"], "invalid_image", "{fake_err}");
+
+        let gone_err = image_call(&source, missing_png.to_str().unwrap(), None, Some(0));
+        assert_eq!(gone_err["error"]["code"], "not_found", "{gone_err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_transcript_image_authorizes_planner_reply_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-agy-image-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok_png = dir.join("agy-shot.png");
+        let user_png = dir.join("user-shot.png");
+        let bytes = test_png_bytes(16, 16);
+        std::fs::write(&ok_png, &bytes).unwrap();
+        std::fs::write(&user_png, &bytes).unwrap();
+
+        let db = dir.join("conv-img-0001.db");
+        agent_transcript::agy::write_test_reply_db(
+            &db,
+            "conv-img-0001",
+            &format!("Check ![user]({})", user_png.display()),
+            &format!("Done! ![Result]({})", ok_png.display()),
+        );
+
+        let source = TranscriptSource {
+            kind: TranscriptKind::Agy {
+                shell_pid: None,
+                reported_session_id: None,
+                reported_session_path: None,
+                direct_path: Some(db),
+            },
+            agent: "agy".into(),
+            pane_id: "w1:p2".into(),
+            cwd: None,
+            brokered_prompts: Vec::new(),
+        };
+
+        let ok = image_call(&source, ok_png.to_str().unwrap(), None, Some(0));
+        assert_eq!(ok["result"]["type"], "transcript_image_chunk", "{ok}");
+        assert_eq!(ok["result"]["name"], "agy-shot.png");
+
+        let denied = image_call(&source, user_png.to_str().unwrap(), None, Some(0));
+        assert_eq!(denied["error"]["code"], "image_not_referenced", "{denied}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guest_transcript_image_enforces_agent_cwd_and_rejects_root_or_symlink_escape() {
+        let base = std::env::temp_dir().join(format!(
+            "herdr-guest-cwd-image-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let work_dir = base.join("work");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let png_bytes = test_png_bytes(8, 8);
+        let inside_png = work_dir.join("inside.png");
+        let outside_png = outside_dir.join("outside.png");
+        std::fs::write(&inside_png, &png_bytes).unwrap();
+        std::fs::write(&outside_png, &png_bytes).unwrap();
+
+        #[cfg(unix)]
+        let escape_link = {
+            let link = work_dir.join("escape.png");
+            std::os::unix::fs::symlink(&outside_png, &link).unwrap();
+            link
+        };
+
+        let mut session = Fixture::new("api-guest-cwd");
+        #[cfg(unix)]
+        session.assistant(
+            vec![text(&format!(
+                "![in]({}) ![out]({}) ![sym]({})",
+                inside_png.display(),
+                outside_png.display(),
+                escape_link.display(),
+            ))],
+            "stop",
+        );
+        #[cfg(not(unix))]
+        session.assistant(
+            vec![text(&format!(
+                "![in]({}) ![out]({})",
+                inside_png.display(),
+                outside_png.display(),
+            ))],
+            "stop",
+        );
+
+        let call = |cwd: Option<PathBuf>, path: &Path, guest: bool| -> Value {
+            let source = TranscriptSource {
+                kind: TranscriptKind::Omp {
+                    path: session.path.clone(),
+                },
+                agent: "omp".into(),
+                pane_id: "w1:p1".into(),
+                cwd,
+                brokered_prompts: Vec::new(),
+            };
+            let normalized =
+                agent_transcript::inline_images::normalize_local_image_path(path.to_str().unwrap())
+                    .unwrap();
+            let params = AgentTranscriptImageParams {
+                target: "omp".into(),
+                path: path.to_str().unwrap().to_owned(),
+                topic: None,
+                subagent: None,
+                review: None,
+                thumbnail: None,
+                offset: Some(0),
+                guest,
+            };
+            serde_json::from_str(&transcript_image_response(
+                "g".into(),
+                &source,
+                params,
+                &normalized,
+            ))
+            .unwrap()
+        };
+
+        // Missing cwd or root `/` cwd -> fail closed with guest_forbidden.
+        assert_eq!(
+            call(None, &inside_png, true)["error"]["code"],
+            "guest_forbidden"
+        );
+        assert_eq!(
+            call(Some(PathBuf::from("/")), &inside_png, true)["error"]["code"],
+            "guest_forbidden"
+        );
+
+        // Inside cwd succeeds for guest; outside cwd and symlink escape fail closed.
+        assert_eq!(
+            call(Some(work_dir.clone()), &inside_png, true)["result"]["type"],
+            "transcript_image_chunk"
+        );
+        assert_eq!(
+            call(Some(work_dir.clone()), &outside_png, true)["error"]["code"],
+            "guest_forbidden"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            call(Some(work_dir.clone()), &escape_link, true)["error"]["code"],
+            "guest_forbidden"
+        );
+
+        // Owner (`guest: false`) remains unrestricted by cwd.
+        assert_eq!(
+            call(Some(work_dir), &outside_png, false)["result"]["type"],
+            "transcript_image_chunk"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

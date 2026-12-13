@@ -233,7 +233,7 @@ pub(in crate::api::server) fn start(tag: &str) -> Harness {
                                 active_folder_scope,
                             );
                         }
-                        Method::AgentTranscript(_) => {
+                        Method::AgentTranscript(_) | Method::AgentTranscriptImage(_) => {
                             app.handle_deferred_transcript_request(
                                 message.request,
                                 message.respond_to,

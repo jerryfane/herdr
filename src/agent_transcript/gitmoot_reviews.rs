@@ -3233,6 +3233,34 @@ fn review_page_with(
     checked_review_page_with(gitmoot, &requests, run_id, request, limit)
 }
 
+pub(super) fn review_contains_reply_image(
+    path: &Path,
+    run_id: &str,
+    target_path: &Path,
+) -> Result<bool, TranscriptError> {
+    let requests = with_index(path, |view| view.review_requests())?;
+    checked_review_contains_reply_image_with(&GITMOOT, &requests, run_id, target_path)
+}
+
+pub(super) fn checked_review_contains_reply_image_with(
+    gitmoot: &Arc<Gitmoot>,
+    requests: &[Request],
+    run_id: &str,
+    target_path: &Path,
+) -> Result<bool, TranscriptError> {
+    if !requests.iter().any(|req| req.run_id == run_id) {
+        return Err(TranscriptError::ReviewNotFound);
+    }
+    let answer = gitmoot.answer(run_id);
+    if answer == Answer::Missing {
+        return Err(TranscriptError::ReviewUnavailable(
+            "gitmoot is not installed".to_owned(),
+        ));
+    }
+    let file = gitmoot.session_file(run_id, answer.finished())?;
+    with_index(&file, |view| view.contains_reply_image(target_path))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicUsize;

@@ -757,6 +757,30 @@ pub enum ResponseResult {
         offset: u64,
         data_base64: String,
     },
+    /// `agent.transcript.image` with `thumbnail`: a JPEG preview of a local
+    /// raster image referenced in an assistant reply. `name` is the file
+    /// basename only; `mime`, `size`, and `sha256` describe the source image.
+    TranscriptImageThumbnail {
+        name: String,
+        mime: String,
+        size: u64,
+        sha256: String,
+        width: u32,
+        height: u32,
+        thumbnail_size: u64,
+        data_base64: String,
+    },
+    /// `agent.transcript.image` without `thumbnail`: one bounded chunk
+    /// (at most 512 KiB decoded) of a local raster image referenced in an
+    /// assistant reply. `name` is the file basename only.
+    TranscriptImageChunk {
+        name: String,
+        mime: String,
+        size: u64,
+        sha256: String,
+        offset: u64,
+        data_base64: String,
+    },
     /// `gram.upload.discard` — whether a staged upload with that id existed and
     /// was deleted. `false` (unknown, already discarded, or already attached to a
     /// message) is a normal answer, not an error.
