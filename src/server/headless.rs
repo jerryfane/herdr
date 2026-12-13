@@ -3471,8 +3471,13 @@ impl HeadlessServer {
                 .handle_deferred_topics_request(msg.request, msg.respond_to);
             return changed;
         }
-        if matches!(&msg.request.method, api::schema::Method::AgentTranscript(_)) {
-            // Read-only: the page is answered from a worker thread.
+        if matches!(
+            &msg.request.method,
+            api::schema::Method::AgentTranscript(_) | api::schema::Method::AgentTranscriptImage(_)
+        ) {
+            // Read-only: transcript pages and inline reply images are answered
+            // from a worker thread so disk I/O and thumbnail decoding never
+            // stall the main loop.
             self.app
                 .handle_deferred_transcript_request(msg.request, msg.respond_to);
             return changed;

@@ -79,6 +79,27 @@ pub fn render(source: &[u8], max_px: u32) -> Result<Thumbnail, String> {
     })
 }
 
+/// Render a JPEG preview from in-memory bytes using the shared thumbnail
+/// admission controller (`RENDER_PERMITS` / `MAX_WAITING`), deduplicated by
+/// `(sha256, max_px)`. Returns `thumbnail_unavailable` or `busy` on failure.
+pub(crate) fn render_admitted(
+    sha256: String,
+    max_px: u32,
+    source: Vec<u8>,
+) -> Result<Thumbnail, ErrorBody> {
+    let max_px = max_px.clamp(MIN_MAX_PX, MAX_MAX_PX);
+    RENDERER.run((sha256, max_px), move || {
+        let rendered = render(&source, max_px);
+        drop(source);
+        rendered.map_err(|message| {
+            Failure::Refused(ErrorBody {
+                code: "thumbnail_unavailable".into(),
+                message,
+            })
+        })
+    })
+}
+
 /// The `gram.get_file {thumbnail}` result for the attachment `file`: its
 /// cached preview at `max_px` (clamped to [`MIN_MAX_PX`]..=[`MAX_MAX_PX`]),
 /// or one rendered from the bytes `load` returns, read only once the render

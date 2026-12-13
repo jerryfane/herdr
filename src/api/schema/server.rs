@@ -282,4 +282,9 @@ pub struct ServerCapabilities {
     /// sessions only.
     #[serde(default)]
     pub guest_folder_share: bool,
+    /// Serves `agent.transcript.image` to fetch thumbnails and bounded chunks
+    /// of local raster images explicitly referenced in an assistant `reply`
+    /// (Markdown `![alt](/path)` or HTML `<img src="/path">`).
+    #[serde(default)]
+    pub transcript_images: bool,
 }

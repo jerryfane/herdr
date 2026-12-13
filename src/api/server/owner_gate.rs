@@ -46,6 +46,7 @@ const CHAT: &[&str] = &[
     "agent.groups.get",
     "agent.read",
     "agent.transcript",
+    "agent.transcript.image",
     "agent.prompt",
     "agent.answer",
     "agent.answer_form",
@@ -170,6 +171,7 @@ const CHAT_CAPABILITIES: &[&str] = &[
     "agent_transcript_ci",
     "agent_background_work",
     "gram_reply",
+    "transcript_images",
 ];
 const TERMINAL_CAPABILITIES: &[&str] = &[
     "pane_input_stream",
@@ -327,6 +329,7 @@ fn chat_target(method: &Method) -> Result<Option<&str>, ()> {
         Method::AgentAvatarGet(params) => &params.target,
         Method::AgentRead(params) => &params.target,
         Method::AgentTranscript(params) => &params.target,
+        Method::AgentTranscriptImage(params) => &params.target,
         Method::AgentPrompt(params) => &params.target,
         Method::AgentAnswer(params) => &params.target,
         Method::AgentAnswerForm(params) => &params.target,

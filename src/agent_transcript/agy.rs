@@ -1127,6 +1127,78 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
     Ok(page)
 }
 
+/// Whether any assistant `reply` entry in an `agy` conversation (or its
+/// selected `subagent` or `review`) explicitly references `target_path`.
+pub(crate) fn contains_reply_image(
+    path: &Path,
+    scope: &super::ImageScope,
+    target_path: &Path,
+) -> Result<bool, TranscriptError> {
+    if scope.topic.is_some() {
+        return Err(TranscriptError::TopicNotFound);
+    }
+    if let Some(run_id) = scope.review.as_deref() {
+        if scope.subagent.is_some() {
+            return Err(TranscriptError::InvalidRequest(
+                "pass either subagent or review, not both",
+            ));
+        }
+        if !path.exists() {
+            return Err(TranscriptError::ReviewNotFound);
+        }
+        let requests = with_conversation(path, |conv| Ok(conv.collect_review_requests().0))?;
+        return super::gitmoot_reviews::checked_review_contains_reply_image_with(
+            super::gitmoot_reviews::default_gitmoot(),
+            &requests,
+            run_id,
+            target_path,
+        );
+    }
+    if let Some(sub_id) = scope.subagent.as_deref() {
+        if !is_valid_subagent_id(sub_id) || !path.exists() {
+            return Err(TranscriptError::SubagentNotFound);
+        }
+        let allowed = with_conversation(path, |parent| {
+            Ok(sub_id != parent.session_id && has_spawned_subagent(&parent.steps, sub_id))
+        })?;
+        if !allowed {
+            return Err(TranscriptError::SubagentNotFound);
+        }
+        let child_path = child_db_path(path, sub_id).ok_or(TranscriptError::SubagentNotFound)?;
+        return with_conversation(&child_path, |child| {
+            Ok(steps_contain_reply_image(&child.steps, target_path))
+        });
+    }
+    if !path.exists() {
+        if path.parent().is_some_and(Path::is_dir) {
+            return Ok(false);
+        }
+        return Err(TranscriptError::Unavailable(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("conversation database not found: {}", path.display()),
+        )));
+    }
+    with_conversation(path, |conv| {
+        Ok(steps_contain_reply_image(&conv.steps, target_path))
+    })
+}
+
+fn steps_contain_reply_image(steps: &[Arc<CachedDecodedStep>], target_path: &Path) -> bool {
+    for step in steps.iter().rev() {
+        if let StepPayload::Planner { reply, .. } = &step.payload {
+            if !reply.trim().is_empty()
+                && super::inline_images::reply_may_contain_image(reply)
+                && super::inline_images::extract_local_image_paths(reply)
+                    .iter()
+                    .any(|p| p == target_path)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The background work an `agy` conversation `.db` still runs: its running
 /// subagents, gitmoot reviews, and CI checks.
 pub(super) fn background_work(
@@ -4079,6 +4151,27 @@ pub(crate) fn write_test_conversation_db(
 }
 
 #[cfg(test)]
+pub(crate) fn write_test_reply_db(
+    path: &Path,
+    cascade_id: &str,
+    user_text: &str,
+    reply_text: &str,
+) {
+    let conn = tests::init_agy_db(path, cascade_id);
+    tests::insert_user_step(&conn, 0, "u0", 1_000, user_text);
+    tests::insert_planner_step(
+        &conn,
+        1,
+        "p1",
+        STATUS_DONE,
+        1_100,
+        Some(1_200),
+        reply_text,
+        false,
+    );
+}
+
+#[cfg(test)]
 pub(crate) fn write_test_ask_db(
     path: &Path,
     cascade_id: &str,
@@ -6446,7 +6539,7 @@ mod tests {
         .unwrap();
     }
 
-    fn insert_planner_step(
+    pub(super) fn insert_planner_step(
         conn: &Connection,
         idx: i64,
         step_id: &str,

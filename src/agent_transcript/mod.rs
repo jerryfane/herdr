@@ -14,6 +14,7 @@ mod file_identity;
 mod gitmoot_reviews;
 mod history;
 mod index;
+pub(crate) mod inline_images;
 mod normalize;
 mod origin;
 mod origin_updates;
@@ -366,6 +367,54 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
     let page = read_page_uncounted(path, request)?;
     background_work::record_page(path, request, &page);
     Ok(page)
+}
+
+/// Optional conversation scope for [`contains_reply_image`], matching the
+/// `topic` / `subagent` / `review` selectors of `agent.transcript`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ImageScope {
+    pub(crate) topic: Option<String>,
+    pub(crate) subagent: Option<String>,
+    pub(crate) review: Option<String>,
+}
+
+/// Whether `target_path` (already normalized via [`inline_images::normalize_local_image_path`])
+/// is explicitly referenced by any assistant `reply` entry on the active visible
+/// branch of `path`'s conversation (or its selected `topic`, `subagent`, or
+/// `review`). User prompts, thinking, tool calls, summaries, notes, and
+/// inactive branches never authorize an image.
+pub(crate) fn contains_reply_image(
+    path: &Path,
+    scope: &ImageScope,
+    target_path: &Path,
+) -> Result<bool, TranscriptError> {
+    let topic_path;
+    let path = match scope.topic.as_deref() {
+        Some(id) => {
+            topic_path = topics::topic_session(path, id).ok_or(TranscriptError::TopicNotFound)?;
+            topic_path.as_path()
+        }
+        None => path,
+    };
+    if let Some(run_id) = scope.review.as_deref() {
+        if scope.subagent.is_some() {
+            return Err(TranscriptError::InvalidRequest(
+                "pass either subagent or review, not both",
+            ));
+        }
+        return gitmoot_reviews::review_contains_reply_image(path, run_id, target_path);
+    }
+    match scope.subagent.as_deref() {
+        Some(id) => {
+            let child =
+                subagents::child_session(path, id).ok_or(TranscriptError::SubagentNotFound)?;
+            with_index(&child, |view| view.contains_reply_image(target_path))
+        }
+        None => match with_index(path, |view| view.contains_reply_image(target_path)) {
+            Err(TranscriptError::Unavailable(error)) if not_written_yet(path, &error) => Ok(false),
+            res => res,
+        },
+    }
 }
 
 /// [`read_page`] without recording the page's background work.
@@ -2126,6 +2175,37 @@ impl View<'_> {
             working,
             form_html,
         })
+    }
+
+    /// Whether any assistant `reply` entry on the active visible branch
+    /// explicitly references `target_path` as an inline image. Scans newest
+    /// first so recent replies match on the first record.
+    pub(super) fn contains_reply_image(&self, target_path: &Path) -> Result<bool, TranscriptError> {
+        for &record in self.branch.iter().rev() {
+            if self.index.record(record).kind != Kind::Assistant {
+                continue;
+            }
+            let Some(line) = self.parse::<AssistantLine>(record)? else {
+                continue;
+            };
+            let reply = line
+                .message
+                .content
+                .iter()
+                .filter(|part| part.kind == "text")
+                .filter_map(|part| part.text.as_deref())
+                .filter(|text| !text.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if inline_images::reply_may_contain_image(&reply)
+                && inline_images::extract_local_image_paths(&reply)
+                    .iter()
+                    .any(|p| p == target_path)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 

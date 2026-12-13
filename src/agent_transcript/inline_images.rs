@@ -1,0 +1,1215 @@
+//! Inline reply image extraction and bounded, transcript-scoped image serving
+//! for `agent.transcript.image`.
+//!
+//! Only local raster image paths explicitly referenced inside an assistant
+//! `reply` entry (Markdown `![alt](/path)` or HTML `<img src="/path">`) may be
+//! fetched, and only after verifying the target is a regular file within the
+//! byte cap whose magic bytes match PNG, JPEG, GIF, or WebP. Code blocks,
+//! inline code spans, HTML comments, `..` traversals, non-local schemes, and
+//! non-image files are always rejected.
+
+use std::io::Read;
+use std::path::{Component, Path, PathBuf, Prefix};
+
+use base64::Engine as _;
+use sha2::{Digest, Sha256};
+
+use crate::api::schema::{ErrorBody, GramThumbnailParams, ResponseResult};
+
+/// Maximum inline image file size read from disk (25 MiB).
+pub(crate) const MAX_INLINE_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
+
+/// Maximum decoded bytes returned per `agent.transcript.image` chunk (512 KiB).
+/// Base64-encoded (~683 KiB) plus JSON envelope fits comfortably inside
+/// `FEDERATION_MAX_RESPONSE_BYTES` (1 MiB) over SSH/federation bridges.
+pub(crate) const IMAGE_CHUNK_BYTES: usize = 512 * 1024;
+
+/// Maximum accepted raw path string length in bytes.
+const MAX_PATH_LEN: usize = 4096;
+
+const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+const JPEG_MAGIC: &[u8] = &[0xFF, 0xD8, 0xFF];
+const GIF87A_MAGIC: &[u8] = b"GIF87a";
+const GIF89A_MAGIC: &[u8] = b"GIF89a";
+
+/// A validated local image read from disk.
+pub(crate) struct VerifiedImage {
+    pub(crate) name: String,
+    pub(crate) mime: &'static str,
+    pub(crate) sha256: String,
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// Quick prefilter before running the full extractor on an assistant reply.
+pub(crate) fn reply_may_contain_image(text: &str) -> bool {
+    text.contains("![") || contains_ascii_case_insensitive(text.as_bytes(), b"<img")
+}
+
+/// Extract all normalized local image paths referenced by Markdown `![alt](dest)`
+/// or HTML `<img src="dest">` in an assistant reply, ignoring fenced code blocks,
+/// inline code spans, and HTML comments. Linear time in `markdown.len()`.
+pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
+    if !reply_may_contain_image(markdown) {
+        return Vec::new();
+    }
+    let bytes = markdown.as_bytes();
+    let len = bytes.len();
+    let mut out = Vec::new();
+    let mut i = 0;
+
+    // Active fenced code block state: (fence_char, fence_len).
+    let mut fence: Option<(u8, usize)> = None;
+    // Inline scan memoization to guarantee O(N) worst-case on adversarial inputs.
+    // Bit `k` (1..=63) set means no closing run of `k` backticks exists in the
+    // remainder of the input.
+    let mut missing_tick_runs: u64 = 0;
+    let mut missing_comment_end = false;
+    let mut missing_closing_bracket = false;
+    let mut missing_closing_gt = false;
+
+    while i < len {
+        let at_line_start = i == 0 || bytes[i - 1] == b'\n';
+        if at_line_start {
+            if let Some((fch, flen)) = fence {
+                let line_end = next_line_end(bytes, i);
+                if is_closing_fence(&bytes[i..line_end], fch, flen) {
+                    fence = None;
+                }
+                i = advance_past_newline(bytes, line_end);
+                continue;
+            }
+            let line_end = next_line_end(bytes, i);
+            if let Some(opened) = opening_fence(&bytes[i..line_end]) {
+                fence = Some(opened);
+                i = advance_past_newline(bytes, line_end);
+                continue;
+            }
+        }
+
+        match bytes[i] {
+            b'`' => {
+                let run_len = count_byte_run(bytes, i, b'`');
+                let after_open = i + run_len;
+                let cached_miss = run_len < 64 && (missing_tick_runs & (1u64 << run_len)) != 0;
+                if !cached_miss {
+                    if let Some(close_end) = find_closing_backtick_run(bytes, after_open, run_len) {
+                        i = close_end;
+                        continue;
+                    }
+                    if run_len < 64 {
+                        missing_tick_runs |= 1u64 << run_len;
+                    }
+                }
+                i = after_open;
+            }
+            b'!' if i + 1 < len && bytes[i + 1] == b'[' && !is_escaped(bytes, i) => {
+                if !missing_closing_bracket {
+                    match parse_markdown_image(markdown, i) {
+                        MdImageParse::Found { dest, next } => {
+                            if let Some(path) = normalize_local_image_path(&dest) {
+                                out.push(path);
+                            }
+                            i = next;
+                            continue;
+                        }
+                        MdImageParse::NotImage => {}
+                        MdImageParse::NoBracketInRest => {
+                            missing_closing_bracket = true;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            b'<' if !is_escaped(bytes, i) => {
+                if bytes[i..].starts_with(b"<!--") {
+                    if !missing_comment_end {
+                        if let Some(rel) = find_subslice(&bytes[i + 4..], b"-->") {
+                            i = i + 4 + rel + 3;
+                            continue;
+                        }
+                        missing_comment_end = true;
+                    }
+                    i += 4;
+                    continue;
+                }
+                if is_img_tag_start(&bytes[i..]) && !missing_closing_gt {
+                    match parse_html_img_tag(markdown, i) {
+                        HtmlImgParse::Found { src, next } => {
+                            if let Some(raw) = src {
+                                if let Some(path) = normalize_local_image_path(&raw) {
+                                    out.push(path);
+                                }
+                            }
+                            i = next;
+                            continue;
+                        }
+                        HtmlImgParse::NotTag => {}
+                        HtmlImgParse::NoGtInRest => {
+                            missing_closing_gt = true;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    out
+}
+
+/// Normalize a raw Markdown/HTML image destination or RPC `path` argument into
+/// a canonicalized-component local absolute `PathBuf`.
+///
+/// Rejects:
+/// - empty or overly long strings, ASCII control characters (including NUL/CR/LF)
+/// - non-local URI schemes (`http:`, `https:`, `data:`, `javascript:`, etc.)
+/// - `file://` URIs with non-local authorities (anything other than empty or `localhost`)
+/// - relative paths and any path containing `..` (`Component::ParentDir`)
+/// - Windows UNC / device namespace prefixes (`\\server\share`, `\\.\pipe\...`)
+/// - paths without a filename component (e.g. `/`)
+pub(crate) fn normalize_local_image_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_PATH_LEN {
+        return None;
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return None;
+    }
+
+    let decoded_owned: String;
+    let candidate: &str = if starts_with_ascii_case_insensitive(trimmed, "file://") {
+        let rest = &trimmed[7..];
+        let slash = rest.find('/')?;
+        let authority = &rest[..slash];
+        if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        let path_part = &rest[slash..];
+        decoded_owned = percent_decode_utf8(path_part)?;
+        if decoded_owned.bytes().any(|b| b < 0x20 || b == 0x7F) {
+            return None;
+        }
+        let mut slice = decoded_owned.as_str();
+        // Handle `file:///C:/...` on Windows (or cross-platform tests).
+        if cfg!(windows) && is_slash_windows_drive(slice) {
+            slice = &slice[1..];
+        }
+        slice
+    } else {
+        trimmed
+    };
+
+    if candidate.is_empty() || candidate.len() > MAX_PATH_LEN {
+        return None;
+    }
+
+    let path = Path::new(candidate);
+    if !path.is_absolute() {
+        return None;
+    }
+
+    let mut normalized = PathBuf::new();
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => normalized.push(component.as_os_str()),
+                Prefix::UNC(_, _)
+                | Prefix::VerbatimUNC(_, _)
+                | Prefix::DeviceNS(_)
+                | Prefix::Verbatim(_) => return None,
+            },
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => return None,
+            Component::Normal(part) => {
+                has_normal = true;
+                normalized.push(part);
+            }
+        }
+    }
+
+    if !has_normal || !normalized.is_absolute() || normalized.file_name().is_none() {
+        return None;
+    }
+    Some(normalized)
+}
+
+/// Sniff supported raster image MIME types from magic bytes. Never trusts
+/// extensions and never allows SVG or arbitrary files.
+pub(crate) fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(PNG_MAGIC) {
+        Some("image/png")
+    } else if bytes.starts_with(JPEG_MAGIC) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(GIF87A_MAGIC) || bytes.starts_with(GIF89A_MAGIC) {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// Safely open, bound-read, magic-sniff, and hash a referenced local image.
+pub(crate) fn read_verified_image(path: &Path) -> Result<VerifiedImage, ErrorBody> {
+    let file =
+        crate::platform::open_regular_file_readonly(path).map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => ErrorBody {
+                code: "not_found".into(),
+                message: "referenced image file was not found".into(),
+            },
+            std::io::ErrorKind::InvalidInput => ErrorBody {
+                code: "invalid_image".into(),
+                message: "referenced path is not a regular file".into(),
+            },
+            std::io::ErrorKind::PermissionDenied => ErrorBody {
+                code: "image_read_error".into(),
+                message: "permission denied reading image file".into(),
+            },
+            _ => ErrorBody {
+                code: "image_read_error".into(),
+                message: format!("failed to open image file: {err}"),
+            },
+        })?;
+
+    let meta = file.metadata().map_err(|err| ErrorBody {
+        code: "image_read_error".into(),
+        message: format!("failed to inspect image file: {err}"),
+    })?;
+    if !meta.is_file() {
+        return Err(ErrorBody {
+            code: "invalid_image".into(),
+            message: "referenced path is not a regular file".into(),
+        });
+    }
+    if meta.len() == 0 {
+        return Err(ErrorBody {
+            code: "invalid_image".into(),
+            message: "image file is empty".into(),
+        });
+    }
+    if meta.len() > MAX_INLINE_IMAGE_BYTES {
+        return Err(ErrorBody {
+            code: "image_too_large".into(),
+            message: format!(
+                "image exceeds maximum inline image size ({} MiB)",
+                MAX_INLINE_IMAGE_BYTES / (1024 * 1024)
+            ),
+        });
+    }
+
+    let cap = (meta.len() as usize).min(MAX_INLINE_IMAGE_BYTES as usize);
+    let mut bytes = Vec::with_capacity(cap);
+    file.take(MAX_INLINE_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| ErrorBody {
+            code: "image_read_error".into(),
+            message: format!("failed to read image file: {err}"),
+        })?;
+
+    if bytes.is_empty() {
+        return Err(ErrorBody {
+            code: "invalid_image".into(),
+            message: "image file is empty".into(),
+        });
+    }
+    if bytes.len() as u64 > MAX_INLINE_IMAGE_BYTES {
+        return Err(ErrorBody {
+            code: "image_too_large".into(),
+            message: format!(
+                "image exceeds maximum inline image size ({} MiB)",
+                MAX_INLINE_IMAGE_BYTES / (1024 * 1024)
+            ),
+        });
+    }
+
+    let mime = sniff_image_mime(&bytes).ok_or_else(|| ErrorBody {
+        code: "invalid_image".into(),
+        message: "file is not a supported image (PNG, JPEG, GIF, or WebP)".into(),
+    })?;
+
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "image".into());
+
+    let digest = Sha256::digest(&bytes);
+    let sha256 = hex_lower(&digest);
+
+    Ok(VerifiedImage {
+        name,
+        mime,
+        sha256,
+        bytes,
+    })
+}
+
+/// Build the `agent.transcript.image` success response (thumbnail or chunk).
+pub(crate) fn build_image_response(
+    image: VerifiedImage,
+    thumbnail: Option<GramThumbnailParams>,
+    offset: Option<u64>,
+) -> Result<ResponseResult, ErrorBody> {
+    let size = image.bytes.len() as u64;
+    if let Some(thumb_params) = thumbnail {
+        let rendered = crate::gram_thumbnail::render_admitted(
+            image.sha256.clone(),
+            thumb_params.max_px,
+            image.bytes,
+        )?;
+        return Ok(ResponseResult::TranscriptImageThumbnail {
+            name: image.name,
+            mime: image.mime.to_owned(),
+            size,
+            sha256: image.sha256,
+            width: rendered.width,
+            height: rendered.height,
+            thumbnail_size: rendered.jpeg.len() as u64,
+            data_base64: base64::engine::general_purpose::STANDARD.encode(&rendered.jpeg),
+        });
+    }
+
+    let offset = offset.unwrap_or(0);
+    if offset > size {
+        return Err(ErrorBody {
+            code: "invalid_params".into(),
+            message: format!("offset {offset} exceeds image size {size}"),
+        });
+    }
+    let start = offset as usize;
+    let end = start
+        .saturating_add(IMAGE_CHUNK_BYTES)
+        .min(image.bytes.len());
+    Ok(ResponseResult::TranscriptImageChunk {
+        name: image.name,
+        mime: image.mime.to_owned(),
+        size,
+        sha256: image.sha256,
+        offset,
+        data_base64: base64::engine::general_purpose::STANDARD.encode(&image.bytes[start..end]),
+    })
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+fn starts_with_ascii_case_insensitive(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn next_line_end(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < bytes.len() && bytes[i] != b'\n' {
+        i += 1;
+    }
+    i
+}
+
+fn advance_past_newline(bytes: &[u8], line_end: usize) -> usize {
+    if line_end < bytes.len() && bytes[line_end] == b'\n' {
+        line_end + 1
+    } else {
+        line_end
+    }
+}
+
+/// Strip leading optional blockquote markers (`>`) and up to 3 spaces on a line
+/// before checking for a CommonMark code fence.
+fn strip_quote_and_indent(mut line: &[u8]) -> &[u8] {
+    if line.ends_with(b"\r") {
+        line = &line[..line.len() - 1];
+    }
+    loop {
+        let spaces = line.iter().take_while(|&&b| b == b' ').count();
+        if spaces <= 3 && line.get(spaces) == Some(&b'>') {
+            line = &line[spaces + 1..];
+            if line.first() == Some(&b' ') {
+                line = &line[1..];
+            }
+            continue;
+        }
+        break;
+    }
+    let spaces = line.iter().take_while(|&&b| b == b' ').count();
+    if spaces > 3 {
+        return b"";
+    }
+    &line[spaces..]
+}
+
+fn opening_fence(line: &[u8]) -> Option<(u8, usize)> {
+    let rest = strip_quote_and_indent(line);
+    let ch = *rest.first()?;
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let count = rest.iter().take_while(|&&b| b == ch).count();
+    if count < 3 {
+        return None;
+    }
+    // CommonMark: backtick fence info strings cannot contain backticks.
+    if ch == b'`' && rest[count..].contains(&b'`') {
+        return None;
+    }
+    Some((ch, count))
+}
+
+fn is_closing_fence(line: &[u8], fence_ch: u8, min_len: usize) -> bool {
+    let rest = strip_quote_and_indent(line);
+    if rest.first() != Some(&fence_ch) {
+        return false;
+    }
+    let count = rest.iter().take_while(|&&b| b == fence_ch).count();
+    if count < min_len {
+        return false;
+    }
+    rest[count..].iter().all(|&b| b == b' ' || b == b'\t')
+}
+
+fn count_byte_run(bytes: &[u8], start: usize, needle: u8) -> usize {
+    let mut n = 0;
+    while start + n < bytes.len() && bytes[start + n] == needle {
+        n += 1;
+    }
+    n
+}
+
+fn find_closing_backtick_run(bytes: &[u8], mut i: usize, target_len: usize) -> Option<usize> {
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let run = count_byte_run(bytes, i, b'`');
+            if run == target_len {
+                return Some(i + run);
+            }
+            i += run;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn is_escaped(bytes: &[u8], pos: usize) -> bool {
+    let mut backslashes = 0usize;
+    let mut idx = pos;
+    while idx > 0 && bytes[idx - 1] == b'\\' {
+        backslashes += 1;
+        idx -= 1;
+    }
+    backslashes % 2 == 1
+}
+
+enum MdImageParse {
+    Found {
+        dest: String,
+        next: usize,
+    },
+    NotImage,
+    /// Verified that zero `]` bytes remain anywhere after `bang_pos + 2`.
+    NoBracketInRest,
+}
+
+const MAX_ALT_SCAN_BYTES: usize = 2048;
+
+fn parse_markdown_image(markdown: &str, bang_pos: usize) -> MdImageParse {
+    let bytes = markdown.as_bytes();
+    let len = bytes.len();
+    debug_assert!(bang_pos + 1 < len && bytes[bang_pos] == b'!' && bytes[bang_pos + 1] == b'[');
+
+    // 1. Scan balanced alt text `[...]`.
+    let mut i = bang_pos + 2;
+    let scan_limit = len.min(i.saturating_add(MAX_ALT_SCAN_BYTES));
+    let mut bracket_depth = 1usize;
+    let mut saw_any_close = false;
+    while i < scan_limit {
+        match bytes[i] {
+            b'\\' if i + 1 < len => {
+                i += 2;
+            }
+            b'[' => {
+                bracket_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                saw_any_close = true;
+                bracket_depth -= 1;
+                if bracket_depth == 0 {
+                    break;
+                }
+                i += 1;
+            }
+            b'\n' if i + 1 < len && bytes[i + 1] == b'\n' => {
+                // Blank line breaks a paragraph; stop before spanning whole doc.
+                return MdImageParse::NotImage;
+            }
+            _ => i += 1,
+        }
+    }
+    if bracket_depth != 0 {
+        if i >= len && !saw_any_close {
+            return MdImageParse::NoBracketInRest;
+        }
+        return MdImageParse::NotImage;
+    }
+    // `bytes[i] == b']'`; must be immediately followed by `(`.
+    let open_paren = i + 1;
+    if open_paren >= len || bytes[open_paren] != b'(' {
+        return MdImageParse::NotImage;
+    }
+
+    // 2. Skip optional whitespace (at most one newline).
+    let mut p = skip_spaces_and_one_newline(bytes, open_paren + 1);
+    if p >= len {
+        return MdImageParse::NotImage;
+    }
+
+    // 3. Parse destination (either `<...>` or bare destination with balanced parens).
+    let (raw_dest, after_dest) = if bytes[p] == b'<' {
+        let start = p + 1;
+        let mut j = start;
+        let mut found_end = None;
+        while j < len {
+            match bytes[j] {
+                b'\\' if j + 1 < len => j += 2,
+                b'>' => {
+                    found_end = Some(j);
+                    break;
+                }
+                b'\n' | b'\r' | b'<' => return MdImageParse::NotImage,
+                _ => j += 1,
+            }
+        }
+        let Some(end) = found_end else {
+            return MdImageParse::NotImage;
+        };
+        (&markdown[start..end], end + 1)
+    } else {
+        let start = p;
+        let mut j = start;
+        let mut paren_depth = 0usize;
+        while j < len {
+            match bytes[j] {
+                b'\\' if j + 1 < len && bytes[j + 1].is_ascii_punctuation() => {
+                    j += 2;
+                }
+                b'(' => {
+                    paren_depth += 1;
+                    j += 1;
+                }
+                b')' => {
+                    if paren_depth == 0 {
+                        break;
+                    }
+                    paren_depth -= 1;
+                    j += 1;
+                }
+                b' ' | b'\t' | b'\n' | b'\r' => break,
+                b if b < 0x20 || b == 0x7F => return MdImageParse::NotImage,
+                _ => j += 1,
+            }
+        }
+        if paren_depth != 0 || j == start {
+            return MdImageParse::NotImage;
+        }
+        (&markdown[start..j], j)
+    };
+
+    // 4. Optional whitespace + optional title (`"..."`, `'...'`, `(...)`) + `)`.
+    p = skip_spaces_and_one_newline(bytes, after_dest);
+    if p >= len {
+        return MdImageParse::NotImage;
+    }
+    if bytes[p] != b')' {
+        // Must have had whitespace separating destination from title.
+        if p == after_dest {
+            return MdImageParse::NotImage;
+        }
+        let close_delim = match bytes[p] {
+            b'"' => b'"',
+            b'\'' => b'\'',
+            b'(' => b')',
+            _ => return MdImageParse::NotImage,
+        };
+        p += 1;
+        let mut closed = false;
+        while p < len {
+            if bytes[p] == b'\\' && p + 1 < len {
+                p += 2;
+                continue;
+            }
+            if bytes[p] == close_delim {
+                p += 1;
+                closed = true;
+                break;
+            }
+            if bytes[p] == b'\n' && p + 1 < len && bytes[p + 1] == b'\n' {
+                return MdImageParse::NotImage;
+            }
+            p += 1;
+        }
+        if !closed {
+            return MdImageParse::NotImage;
+        }
+        p = skip_spaces_and_one_newline(bytes, p);
+        if p >= len || bytes[p] != b')' {
+            return MdImageParse::NotImage;
+        }
+    }
+
+    MdImageParse::Found {
+        dest: unescape_markdown_dest(raw_dest),
+        next: p + 1,
+    }
+}
+
+fn skip_spaces_and_one_newline(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'\r' {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'\n' {
+        i += 1;
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn unescape_markdown_dest(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_owned();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() {
+            out.push(bytes[i + 1] as char);
+            i += 2;
+        } else {
+            let ch = raw[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn is_img_tag_start(slice: &[u8]) -> bool {
+    if slice.len() < 5 || slice[0] != b'<' {
+        return false;
+    }
+    if !slice[1..4].eq_ignore_ascii_case(b"img") {
+        return false;
+    }
+    matches!(slice[4], b' ' | b'\t' | b'\n' | b'\r' | b'/' | b'>')
+}
+
+enum HtmlImgParse {
+    Found {
+        src: Option<String>,
+        next: usize,
+    },
+    NotTag,
+    /// Verified that zero `>` bytes remain anywhere after `lt_pos + 4`.
+    NoGtInRest,
+}
+
+const MAX_HTML_TAG_BYTES: usize = 8192;
+
+fn parse_html_img_tag(markdown: &str, lt_pos: usize) -> HtmlImgParse {
+    let bytes = markdown.as_bytes();
+    let len = bytes.len();
+    let scan_limit = len.min(lt_pos.saturating_add(MAX_HTML_TAG_BYTES));
+    let mut i = lt_pos + 4; // right after `<img`
+    let mut src: Option<String> = None;
+    let mut saw_gt = false;
+
+    while i < scan_limit {
+        // Skip whitespace and self-closing `/`.
+        while i < scan_limit && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b'/') {
+            i += 1;
+        }
+        if i >= scan_limit {
+            break;
+        }
+        if bytes[i] == b'>' {
+            return HtmlImgParse::Found { src, next: i + 1 };
+        }
+
+        // Read attribute name.
+        let name_start = i;
+        while i < scan_limit
+            && !matches!(
+                bytes[i],
+                b' ' | b'\t' | b'\n' | b'\r' | b'=' | b'>' | b'/' | b'"' | b'\''
+            )
+        {
+            i += 1;
+        }
+        let attr_name = &markdown[name_start..i];
+        if attr_name.is_empty() {
+            i += 1;
+            continue;
+        }
+
+        // Skip whitespace before `=`.
+        let mut j = i;
+        while j < scan_limit && matches!(bytes[j], b' ' | b'\t' | b'\n' | b'\r') {
+            j += 1;
+        }
+        if j >= scan_limit || bytes[j] != b'=' {
+            i = j;
+            continue;
+        }
+        // Consume `=` and whitespace after it.
+        i = j + 1;
+        while i < scan_limit && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        }
+        if i >= scan_limit {
+            break;
+        }
+
+        let raw_val = if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            let val_start = i + 1;
+            let mut k = val_start;
+            while k < scan_limit && bytes[k] != quote {
+                if bytes[k] == b'>' {
+                    saw_gt = true;
+                }
+                if bytes[k] == b'\n' && k + 1 < len && bytes[k + 1] == b'\n' {
+                    return HtmlImgParse::NotTag;
+                }
+                k += 1;
+            }
+            if k >= scan_limit {
+                return if k >= len && !saw_gt {
+                    HtmlImgParse::NoGtInRest
+                } else {
+                    HtmlImgParse::NotTag
+                };
+            }
+            i = k + 1;
+            &markdown[val_start..k]
+        } else {
+            let val_start = i;
+            while i < scan_limit && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b'>') {
+                i += 1;
+            }
+            &markdown[val_start..i]
+        };
+
+        if src.is_none() && attr_name.eq_ignore_ascii_case("src") {
+            src = Some(decode_html_entities(raw_val));
+        }
+    }
+
+    if i >= len && !saw_gt {
+        HtmlImgParse::NoGtInRest
+    } else {
+        HtmlImgParse::NotTag
+    }
+}
+
+fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if let Some(semi_rel) = bytes[i + 1..].iter().take(12).position(|&b| b == b';') {
+                let entity = &input[i + 1..i + 1 + semi_rel];
+                if let Some(decoded) = decode_one_entity(entity) {
+                    out.push(decoded);
+                    i += semi_rel + 2;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn decode_one_entity(entity: &str) -> Option<char> {
+    match entity {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+            let code = u32::from_str_radix(&entity[2..], 16).ok()?;
+            char::from_u32(code).filter(|&c| c != '\0')
+        }
+        _ if entity.starts_with('#') => {
+            let code = entity[1..].parse::<u32>().ok()?;
+            char::from_u32(code).filter(|&c| c != '\0')
+        }
+        _ => None,
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_val(bytes[i + 1])?;
+            let lo = hex_val(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_slash_windows_drive(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_markdown_and_html_images_while_skipping_code_and_comments() {
+        let md = r#"
+Here is the screenshot:
+![Login screen](/tmp/shot-1.png)
+![With title](/var/tmp/shot-2.jpg "Chart title")
+![With spaces](</tmp/my folder/shot (3).webp>)
+![Nested [v2] alt](file:///tmp/my%20file.png)
+<img src="/tmp/html-shot.png" alt="HTML shot" width="400" />
+<IMG alt="cap" SRC='/tmp/a&amp;b.gif'>
+
+Must ignore everything below:
+`![inline code](/tmp/ignore-inline.png)`
+``<img src="/tmp/ignore-inline-html.png">``
+<!-- <img src="/tmp/ignore-comment.png"> -->
+\! [not escaped space](/tmp/ignore-space.png)
+\![escaped bang](/tmp/ignore-escaped.png)
+```markdown
+![in fenced backticks](/tmp/ignore-fence-1.png)
+<img src="/tmp/ignore-fence-2.png">
+```
+~~~html
+<img src="/tmp/ignore-tilde.png">
+~~~
+> ```
+> ![in quoted fence](/tmp/ignore-quoted-fence.png)
+> ```
+![remote](https://example.com/a.png)
+![relative](relative/shot.png)
+![traversal](/tmp/a/../etc/passwd)
+![remote file](file://evil.example/share/shot.png)
+"#;
+
+        let got = extract_local_image_paths(md);
+        let expected: Vec<PathBuf> = vec![
+            PathBuf::from("/tmp/shot-1.png"),
+            PathBuf::from("/var/tmp/shot-2.jpg"),
+            PathBuf::from("/tmp/my folder/shot (3).webp"),
+            PathBuf::from("/tmp/my file.png"),
+            PathBuf::from("/tmp/html-shot.png"),
+            PathBuf::from("/tmp/a&b.gif"),
+        ];
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn escaped_backslash_before_bang_still_parses_image() {
+        let got = extract_local_image_paths(r#"\\![ok](/tmp/ok.png) and \![no](/tmp/no.png)"#);
+        assert_eq!(got, vec![PathBuf::from("/tmp/ok.png")]);
+    }
+
+    #[test]
+    fn unclosed_prefix_does_not_suppress_later_valid_images() {
+        let md = "![broken [bracket then ![ok1](/tmp/ok1.png)\n\n<img alt=\"unclosed\n\n<img src=\"/tmp/ok2.png\">";
+        let got = extract_local_image_paths(md);
+        assert_eq!(
+            got,
+            vec![PathBuf::from("/tmp/ok1.png"), PathBuf::from("/tmp/ok2.png")]
+        );
+    }
+
+    #[test]
+    fn normalize_rejects_traversal_control_chars_and_remote_schemes() {
+        assert_eq!(
+            normalize_local_image_path("/tmp/./a//b.png"),
+            Some(PathBuf::from("/tmp/a/b.png"))
+        );
+        assert_eq!(
+            normalize_local_image_path("file://localhost/tmp/my%20shot.png"),
+            Some(PathBuf::from("/tmp/my shot.png"))
+        );
+        assert_eq!(normalize_local_image_path("/tmp/../etc/passwd"), None);
+        assert_eq!(
+            normalize_local_image_path("file:///tmp/%2e%2e/secret.png"),
+            None
+        );
+        assert_eq!(
+            normalize_local_image_path("file://attacker.com/tmp/a.png"),
+            None
+        );
+        assert_eq!(
+            normalize_local_image_path("https://example.com/a.png"),
+            None
+        );
+        assert_eq!(
+            normalize_local_image_path("data:image/png;base64,AAAA"),
+            None
+        );
+        assert_eq!(normalize_local_image_path("relative/a.png"), None);
+        assert_eq!(normalize_local_image_path("/"), None);
+        assert_eq!(normalize_local_image_path("/tmp/a\0b.png"), None);
+        assert_eq!(normalize_local_image_path("file:///tmp/a%00b.png"), None);
+        assert_eq!(normalize_local_image_path("file:///tmp/bad%ZZ.png"), None);
+    }
+
+    #[test]
+    fn sniff_image_mime_accepts_only_raster_formats() {
+        assert_eq!(
+            sniff_image_mime(b"\x89PNG\r\n\x1a\nrest"),
+            Some("image/png")
+        );
+        assert_eq!(
+            sniff_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            Some("image/jpeg")
+        );
+        assert_eq!(sniff_image_mime(b"GIF89a..."), Some("image/gif"));
+        assert_eq!(
+            sniff_image_mime(b"RIFF\x12\x34\x56\x78WEBP"),
+            Some("image/webp")
+        );
+        assert_eq!(
+            sniff_image_mime(b"<svg xmlns='http://www.w3.org/2000/svg'/>"),
+            None
+        );
+        assert_eq!(sniff_image_mime(b"root:x:0:0:root:/root:/bin/bash\n"), None);
+        assert_eq!(sniff_image_mime(b"RIFF\x12\x34\x56\x78WAVE"), None);
+        assert_eq!(sniff_image_mime(b""), None);
+    }
+
+    #[test]
+    fn read_verified_image_rejects_non_image_and_missing_files() {
+        let dir =
+            std::env::temp_dir().join(format!("herdr-inline-image-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let txt = dir.join("secret.png");
+        std::fs::write(&txt, b"not actually a png").unwrap();
+        let err = read_verified_image(&txt)
+            .err()
+            .expect("must reject fake png");
+        assert_eq!(err.code, "invalid_image");
+
+        let svg = dir.join("evil.svg");
+        std::fs::write(&svg, b"<svg><script>alert(1)</script></svg>").unwrap();
+        let err = read_verified_image(&svg).err().expect("must reject svg");
+        assert_eq!(err.code, "invalid_image");
+
+        let missing = dir.join("gone.png");
+        let err = read_verified_image(&missing)
+            .err()
+            .expect("must reject missing");
+        assert_eq!(err.code, "not_found");
+
+        let dir_err = read_verified_image(&dir)
+            .err()
+            .expect("must reject directory");
+        assert_eq!(dir_err.code, "invalid_image");
+
+        // Valid tiny PNG
+        let png_bytes = make_1x1_png();
+        let png = dir.join("real.png");
+        std::fs::write(&png, &png_bytes).unwrap();
+        let verified = read_verified_image(&png).expect("real png must succeed");
+        assert_eq!(verified.name, "real.png");
+        assert_eq!(verified.mime, "image/png");
+        assert_eq!(verified.bytes, png_bytes);
+        assert_eq!(verified.sha256.len(), 64);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_verified_image_rejects_fifo_without_blocking() {
+        let dir =
+            std::env::temp_dir().join(format!("herdr-inline-image-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("pipe.png");
+        let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+
+        let err = read_verified_image(&fifo)
+            .err()
+            .expect("must reject fifo without hanging");
+        assert_eq!(err.code, "invalid_image");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Seeded deterministic property/fuzz test (owner rule 2026-11-28):
+    /// 400 randomized boundary/nested Markdown+HTML inputs + adversarial
+    /// linear-time cases asserting no panics, no unsafe/traversal outputs,
+    /// and bounded runtime.
+    #[test]
+    fn seeded_fuzz_extractor_and_normalizer_invariants() {
+        let mut seed: u64 = 0x5EED_C4A7_1A6E_2026;
+        let mut next = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let tokens: &[&str] = &[
+            "![",
+            "]",
+            "(",
+            ")",
+            "<",
+            ">",
+            "`",
+            "``",
+            "```",
+            "~~~",
+            "\\",
+            "<img ",
+            "src=",
+            "\"",
+            "'",
+            "<!--",
+            "-->",
+            "\n",
+            "\n\n",
+            "> ",
+            "/tmp/ok.png",
+            "/tmp/../bad.png",
+            "file:///tmp/a%20b.png",
+            "file://evil.com/a.png",
+            "https://x/a.png",
+            "&amp;",
+            "&#0;",
+            "title",
+            " ",
+            "日本語",
+            "![x](/tmp/valid.png)",
+            "<img src=\"/tmp/h.webp\">",
+        ];
+
+        let started = std::time::Instant::now();
+        for case in 0..400 {
+            let count = (next() % 48) as usize + 1;
+            let mut s = String::new();
+            for _ in 0..count {
+                let tok = tokens[(next() as usize) % tokens.len()];
+                s.push_str(tok);
+            }
+            let extracted = extract_local_image_paths(&s);
+            for path in extracted {
+                assert!(path.is_absolute(), "case {case}: non-absolute {path:?}");
+                assert!(
+                    path.file_name().is_some(),
+                    "case {case}: missing filename {path:?}"
+                );
+                assert!(
+                    !path.components().any(|c| matches!(c, Component::ParentDir)),
+                    "case {case}: traversal leaked {path:?}"
+                );
+                let text = path.to_string_lossy();
+                assert!(
+                    !text.bytes().any(|b| b < 0x20 || b == 0x7F),
+                    "case {case}: control char leaked {path:?}"
+                );
+            }
+        }
+
+        // Adversarial quadratic-blowup inputs must complete in milliseconds.
+        let unclosed_ticks = "`a".repeat(20_000);
+        assert!(extract_local_image_paths(&unclosed_ticks).is_empty());
+        let unclosed_imgs = "![x".repeat(20_000);
+        assert!(extract_local_image_paths(&unclosed_imgs).is_empty());
+        let unclosed_html = "<img src=".repeat(20_000);
+        assert!(extract_local_image_paths(&unclosed_html).is_empty());
+        let unclosed_comments = "<!--".repeat(20_000);
+        assert!(extract_local_image_paths(&unclosed_comments).is_empty());
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "extractor took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    fn make_1x1_png() -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut encoder = png::Encoder::new(&mut buf, 1, 1);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[255, 0, 0]).unwrap();
+        drop(writer);
+        buf
+    }
+}

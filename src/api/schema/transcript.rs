@@ -57,6 +57,35 @@ cli_params! {
     }
 }
 
+/// `agent.transcript.image` — fetch a thumbnail or bounded chunk of a local
+/// raster image explicitly referenced in an assistant `reply` of `target`'s
+/// transcript (Markdown `![alt](/path)` or HTML `<img src="/path">`).
+///
+/// Advertised via `capabilities.transcript_images`. With `thumbnail`, answers
+/// `transcript_image_thumbnail`, `thumbnail_unavailable`, or `busy`. Without
+/// `thumbnail`, answers `transcript_image_chunk` (at most 512 KiB decoded per
+/// response) starting at `offset` (default 0).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentTranscriptImageParams {
+    pub target: String,
+    /// Local image path (or `file://` URI) referenced in an assistant `reply`
+    /// of this agent's transcript.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<super::gram::GramThumbnailParams>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    /// Set by the guest gate, never on the wire.
+    #[serde(skip)]
+    pub guest: bool,
+}
+
 /// Which way a `relay` entry went: into the topic whose page shows it, or
 /// from a topic into the Inbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

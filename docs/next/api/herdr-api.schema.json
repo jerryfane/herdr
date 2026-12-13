@@ -2599,6 +2599,59 @@
           ],
           "type": "object"
         },
+        "AgentTranscriptImageParams": {
+          "description": "`agent.transcript.image` — fetch a thumbnail or bounded chunk of a local\nraster image explicitly referenced in an assistant `reply` of `target`'s\ntranscript (Markdown `![alt](/path)` or HTML `<img src=\"/path\">`).\n\nAdvertised via `capabilities.transcript_images`. With `thumbnail`, answers\n`transcript_image_thumbnail`, `thumbnail_unavailable`, or `busy`. Without\n`thumbnail`, answers `transcript_image_chunk` (at most 512 KiB decoded per\nresponse) starting at `offset` (default 0).",
+          "properties": {
+            "offset": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "path": {
+              "description": "Local image path (or `file://` URI) referenced in an assistant `reply`\nof this agent's transcript.",
+              "type": "string"
+            },
+            "review": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "subagent": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "target": {
+              "type": "string"
+            },
+            "thumbnail": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/GramThumbnailParams"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "topic": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "target",
+            "path"
+          ],
+          "type": "object"
+        },
         "AgentTranscriptParams": {
           "properties": {
             "after": {
@@ -8873,6 +8926,22 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/AgentTranscriptParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.transcript.image",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentTranscriptImageParams"
             }
           },
           "required": [
@@ -21996,6 +22065,100 @@
               "type": "object"
             },
             {
+              "description": "`agent.transcript.image` with `thumbnail`: a JPEG preview of a local\nraster image referenced in an assistant reply. `name` is the file\nbasename only; `mime`, `size`, and `sha256` describe the source image.",
+              "properties": {
+                "data_base64": {
+                  "type": "string"
+                },
+                "height": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "mime": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "sha256": {
+                  "type": "string"
+                },
+                "size": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "thumbnail_size": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "transcript_image_thumbnail",
+                  "type": "string"
+                },
+                "width": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "type",
+                "name",
+                "mime",
+                "size",
+                "sha256",
+                "width",
+                "height",
+                "thumbnail_size",
+                "data_base64"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`agent.transcript.image` without `thumbnail`: one bounded chunk\n(at most 512 KiB decoded) of a local raster image referenced in an\nassistant reply. `name` is the file basename only.",
+              "properties": {
+                "data_base64": {
+                  "type": "string"
+                },
+                "mime": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "offset": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "sha256": {
+                  "type": "string"
+                },
+                "size": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "transcript_image_chunk",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "name",
+                "mime",
+                "size",
+                "sha256",
+                "offset",
+                "data_base64"
+              ],
+              "type": "object"
+            },
+            {
               "description": "`gram.upload.discard` — whether a staged upload with that id existed and\nwas deleted. `false` (unknown, already discarded, or already attached to a\nmessage) is a normal answer, not an error.",
               "properties": {
                 "discarded": {
@@ -22393,6 +22556,11 @@
             "transcript_agy": {
               "default": false,
               "description": "`agent.transcript` also serves Antigravity CLI (`agy`) agents by reading\ntheir SQLite conversation database. Clients offer Chat for `agy` only\nwhen this is true.",
+              "type": "boolean"
+            },
+            "transcript_images": {
+              "default": false,
+              "description": "Serves `agent.transcript.image` to fetch thumbnails and bounded chunks\nof local raster images explicitly referenced in an assistant `reply`\n(Markdown `![alt](/path)` or HTML `<img src=\"/path\">`).",
               "type": "boolean"
             },
             "transcript_max_bytes": {

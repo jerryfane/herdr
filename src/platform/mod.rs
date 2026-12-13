@@ -455,6 +455,30 @@ pub(crate) fn unix_stream_peer_pid(stream: &std::os::unix::net::UnixStream) -> O
     socket_peer_pid(stream.as_raw_fd())
 }
 
+/// Open `path` read-only and verify via its open descriptor that it is a regular
+/// file. On Unix, opens with `O_NONBLOCK | O_CLOEXEC` so a FIFO/named pipe never
+/// blocks the worker thread before `fstat` rejects it.
+pub(crate) fn open_regular_file_readonly(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::OpenOptions::new().read(true).open(path)?;
+
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn detach_server_daemon_command(command: &mut std::process::Command) {
     use std::os::unix::process::CommandExt;
