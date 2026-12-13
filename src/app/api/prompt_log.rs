@@ -494,6 +494,7 @@ mod tests {
                     },
                     agent: "omp".into(),
                     pane_id: "p1".into(),
+                    cwd: None,
                     brokered_prompts: Vec::new(),
                 },
                 session_id: session_id.map(str::to_owned),

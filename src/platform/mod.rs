@@ -456,15 +456,16 @@ pub(crate) fn unix_stream_peer_pid(stream: &std::os::unix::net::UnixStream) -> O
 }
 
 /// Open `path` read-only and verify via its open descriptor that it is a regular
-/// file. On Unix, opens with `O_NONBLOCK | O_CLOEXEC` so a FIFO/named pipe never
-/// blocks the worker thread before `fstat` rejects it.
+/// file. On Unix, opens with `O_NONBLOCK | O_CLOEXEC | O_NOCTTY` so a FIFO/named
+/// pipe never blocks and a TTY device never becomes the controlling terminal
+/// before `fstat` rejects it.
 pub(crate) fn open_regular_file_readonly(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     let file = {
         use std::os::unix::fs::OpenOptionsExt;
         std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY)
             .open(path)?
     };
     #[cfg(not(unix))]

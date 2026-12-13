@@ -378,6 +378,43 @@ pub(crate) struct ImageScope {
     pub(crate) review: Option<String>,
 }
 
+enum ResolvedScope<'a> {
+    Review { session: PathBuf, run_id: &'a str },
+    Subagent { child_session: PathBuf },
+    Session { session: PathBuf, is_topic: bool },
+}
+
+fn resolve_scope<'a>(
+    path: &Path,
+    topic: Option<&str>,
+    subagent: Option<&str>,
+    review: Option<&'a str>,
+) -> Result<ResolvedScope<'a>, TranscriptError> {
+    let (session, is_topic) = match topic {
+        Some(id) => (
+            topics::topic_session(path, id).ok_or(TranscriptError::TopicNotFound)?,
+            true,
+        ),
+        None => (path.to_path_buf(), false),
+    };
+    if let Some(run_id) = review {
+        if subagent.is_some() {
+            return Err(TranscriptError::InvalidRequest(
+                "pass either subagent or review, not both",
+            ));
+        }
+        return Ok(ResolvedScope::Review { session, run_id });
+    }
+    match subagent {
+        Some(id) => {
+            let child_session =
+                subagents::child_session(&session, id).ok_or(TranscriptError::SubagentNotFound)?;
+            Ok(ResolvedScope::Subagent { child_session })
+        }
+        None => Ok(ResolvedScope::Session { session, is_topic }),
+    }
+}
+
 /// Whether `target_path` (already normalized via [`inline_images::normalize_local_image_path`])
 /// is explicitly referenced by any assistant `reply` entry on the active visible
 /// branch of `path`'s conversation (or its selected `topic`, `subagent`, or
@@ -388,32 +425,26 @@ pub(crate) fn contains_reply_image(
     scope: &ImageScope,
     target_path: &Path,
 ) -> Result<bool, TranscriptError> {
-    let topic_path;
-    let path = match scope.topic.as_deref() {
-        Some(id) => {
-            topic_path = topics::topic_session(path, id).ok_or(TranscriptError::TopicNotFound)?;
-            topic_path.as_path()
+    match resolve_scope(
+        path,
+        scope.topic.as_deref(),
+        scope.subagent.as_deref(),
+        scope.review.as_deref(),
+    )? {
+        ResolvedScope::Review { session, run_id } => {
+            gitmoot_reviews::review_contains_reply_image(&session, run_id, target_path)
         }
-        None => path,
-    };
-    if let Some(run_id) = scope.review.as_deref() {
-        if scope.subagent.is_some() {
-            return Err(TranscriptError::InvalidRequest(
-                "pass either subagent or review, not both",
-            ));
+        ResolvedScope::Subagent { child_session } => with_index(&child_session, |view| {
+            view.contains_reply_image(target_path)
+        }),
+        ResolvedScope::Session { session, .. } => {
+            match with_index(&session, |view| view.contains_reply_image(target_path)) {
+                Err(TranscriptError::Unavailable(error)) if not_written_yet(&session, &error) => {
+                    Ok(false)
+                }
+                res => res,
+            }
         }
-        return gitmoot_reviews::review_contains_reply_image(path, run_id, target_path);
-    }
-    match scope.subagent.as_deref() {
-        Some(id) => {
-            let child =
-                subagents::child_session(path, id).ok_or(TranscriptError::SubagentNotFound)?;
-            with_index(&child, |view| view.contains_reply_image(target_path))
-        }
-        None => match with_index(path, |view| view.contains_reply_image(target_path)) {
-            Err(TranscriptError::Unavailable(error)) if not_written_yet(path, &error) => Ok(false),
-            res => res,
-        },
     }
 }
 
@@ -426,42 +457,37 @@ fn read_page_uncounted(path: &Path, request: &PageRequest) -> Result<Page, Trans
     }
     let limit = request.limit.unwrap_or(DEFAULT_TURNS).clamp(1, MAX_TURNS) as usize;
     let inbox = path;
-    let topic_path;
-    let (path, brokered_prompts) = match request.topic.as_deref() {
-        Some(id) => {
-            topic_path = topics::topic_session(path, id).ok_or(TranscriptError::TopicNotFound)?;
-            (topic_path.as_path(), &[][..])
+    match resolve_scope(
+        path,
+        request.topic.as_deref(),
+        request.subagent.as_deref(),
+        request.review.as_deref(),
+    )? {
+        ResolvedScope::Review { session, run_id } => {
+            gitmoot_reviews::review_page(&session, run_id, request, limit)
         }
-        None => (path, request.brokered_prompts.as_slice()),
-    };
-    if let Some(run_id) = request.review.as_deref() {
-        if request.subagent.is_some() {
-            return Err(TranscriptError::InvalidRequest(
-                "pass either subagent or review, not both",
-            ));
+        ResolvedScope::Subagent { child_session } => {
+            with_index(&child_session, |view| view.page(request, limit, &[]))
         }
-        return gitmoot_reviews::review_page(path, run_id, request, limit);
-    }
-    match request.subagent.as_deref() {
-        Some(id) => {
-            let child =
-                subagents::child_session(path, id).ok_or(TranscriptError::SubagentNotFound)?;
-            with_index(&child, |view| view.page(request, limit, &[]))
-        }
-        None => {
+        ResolvedScope::Session { session, is_topic } => {
+            let brokered_prompts = if is_topic {
+                &[][..]
+            } else {
+                request.brokered_prompts.as_slice()
+            };
             // Without the session's topics no handover can be told apart:
             // the page says so by its `relay_entries` staying false.
             let titles = request.relay_entries.then(|| topic_titles(inbox)).flatten();
-            let relays = match (titles, &request.topic) {
+            let relays = match (titles, is_topic) {
                 (None, _) => Relays::None,
-                (Some(titles), Some(_)) => Relays::IntoTopic(titles),
-                (Some(titles), None) => Relays::IntoInbox(titles),
+                (Some(titles), true) => Relays::IntoTopic(titles),
+                (Some(titles), false) => Relays::IntoInbox(titles),
             };
-            match with_index_relaying(path, relays, |view| {
+            match with_index_relaying(&session, relays, |view| {
                 view.page(request, limit, brokered_prompts)
             }) {
-                Err(TranscriptError::Unavailable(error)) if not_written_yet(path, &error) => {
-                    unwritten_page(path, request)
+                Err(TranscriptError::Unavailable(error)) if not_written_yet(&session, &error) => {
+                    unwritten_page(&session, request)
                 }
                 read => read,
             }
@@ -1849,15 +1875,7 @@ impl View<'_> {
                     text: thinking,
                 });
             }
-            let reply = message
-                .content
-                .iter()
-                .filter(|part| part.kind == "text")
-                .filter_map(|part| part.text.as_deref())
-                .filter(|text| !text.trim().is_empty())
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            if !reply.is_empty() {
+            if let Some(reply) = assistant_reply_text(message) {
                 entries.push(TranscriptEntry::Reply {
                     id: format!("{id}:reply"),
                     ts_ms,
@@ -2188,15 +2206,9 @@ impl View<'_> {
             let Some(line) = self.parse::<AssistantLine>(record)? else {
                 continue;
             };
-            let reply = line
-                .message
-                .content
-                .iter()
-                .filter(|part| part.kind == "text")
-                .filter_map(|part| part.text.as_deref())
-                .filter(|text| !text.trim().is_empty())
-                .collect::<Vec<_>>()
-                .join("\n\n");
+            let Some(reply) = assistant_reply_text(&line.message) else {
+                continue;
+            };
             if inline_images::reply_may_contain_image(&reply)
                 && inline_images::extract_local_image_paths(&reply)
                     .iter()
@@ -2207,6 +2219,21 @@ impl View<'_> {
         }
         Ok(false)
     }
+}
+
+/// Assemble the visible `reply` text of an assistant message; shared by
+/// `render_assistant` and `contains_reply_image` so rendering and inline-image
+/// authorization cannot drift.
+fn assistant_reply_text(message: &normalize::AssistantMessage) -> Option<String> {
+    let reply = message
+        .content
+        .iter()
+        .filter(|part| part.kind == "text")
+        .filter_map(|part| part.text.as_deref())
+        .filter(|text| !text.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    (!reply.is_empty()).then_some(reply)
 }
 
 struct LiveState {
