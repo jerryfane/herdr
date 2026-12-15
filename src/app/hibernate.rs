@@ -1500,6 +1500,17 @@ mod tests {
             phase(&app, &terminal_id),
             Some(HibernationPhase::Hibernated)
         );
+        // Live, the next detection pass finds no agent process in the pane.
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .detected_agent = None;
+        let hibernated_info = serde_json::to_value(app.pane_info(0, pane_id).unwrap()).unwrap();
+        assert_eq!(
+            hibernated_info["agent"], "omp",
+            "a hibernated pane still names its agent: {hibernated_info}"
+        );
         let terminal = &app.state.terminals[&terminal_id];
         assert_eq!(terminal.agent_name.as_deref(), Some("seat"));
         assert!(terminal.current_session().is_some());
