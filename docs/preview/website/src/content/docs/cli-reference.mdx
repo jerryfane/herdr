@@ -307,7 +307,11 @@ herdr pane move <pane_id> --tab <tab_id> --split right|down [--target-pane ID] [
 herdr pane move <pane_id> --new-tab [--workspace ID] [--label TEXT] [--focus|--no-focus]
 herdr pane move <pane_id> --new-workspace [--label TEXT] [--tab-label TEXT] [--focus|--no-focus]
 herdr pane close <pane_id>
+herdr pane hibernate <pane_id>
+herdr pane wake <pane_id>
 ```
+
+`pane hibernate` and `pane wake` call `pane.hibernate` and `pane.wake` on servers that advertise `capabilities.pane_hibernation` (see [Socket API](/docs/socket-api/)). Both print the pane as `pane_info`. `pane wake` succeeds unchanged on a pane that is not hibernated; otherwise it waits up to 30 seconds for the relaunched agent to report a status and answers `pane_waking` if it is still starting (retry later). Errors (`pane_not_found`, `hibernate_refused`, `pane_waking`, `pane_wake_failed`) print as JSON on stderr with exit status 1.
 
 For pane commands that accept `--current`, Herdr uses the calling pane's
 `HERDR_PANE_ID` when the command runs inside a Herdr pane. For `pane split`,
