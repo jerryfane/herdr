@@ -110,6 +110,7 @@ fn test_headless_server_with_event_hub(event_hub: api::EventHub) -> HeadlessServ
         clients: HashMap::new(),
         native_graphics: Default::default(),
         interactive_input_deadlines: HashMap::new(),
+        held_wake_input: Default::default(),
         interactive_render_budget: None,
         #[cfg(unix)]
         next_client_id: 1,
@@ -8761,4 +8762,122 @@ async fn pasting_through_an_attached_client_makes_the_turn_the_owners() {
         Some(crate::terminal::TurnOrigin::Mine)
     );
     shutdown_test_runtimes(&mut server);
+}
+
+/// A shell client's pane whose agent is waking from hibernation; its runtime
+/// (the relaunch) is already in place.
+fn waking_pane(
+    server: &mut HeadlessServer,
+) -> (
+    String,
+    crate::terminal::TerminalId,
+    tokio::sync::mpsc::Receiver<Bytes>,
+) {
+    let workspace = crate::workspace::Workspace::test_new("waking");
+    let pane = workspace.tabs[0].root_pane;
+    server.app.state.workspaces = vec![workspace];
+    server.app.state.ensure_test_terminals();
+    server.app.state.active = Some(0);
+    server.app.state.selected = 0;
+    server.app.state.mode = crate::app::Mode::Terminal;
+    let terminal_id = server.app.pane_terminal_id(0, pane).expect("terminal");
+    let (runtime, input) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+    server
+        .app
+        .terminal_runtimes
+        .insert(terminal_id.clone(), runtime);
+    server
+        .app
+        .state
+        .terminals
+        .get_mut(&terminal_id)
+        .expect("terminal")
+        .hibernation = Some(crate::terminal::hibernation::Hibernation::new(
+        0,
+        None,
+        crate::agent_resume::AgentResumePlan {
+            agent: "omp".into(),
+            argv: vec!["omp".into()],
+            dedupe_key: "omp".into(),
+        },
+        crate::terminal::hibernation::HibernationPhase::Waking {
+            attempt: 1,
+            launched_at: Instant::now(),
+            agent_seen: false,
+            state_seq: 0,
+        },
+    ));
+    let pane_id = server.app.public_pane_id(0, pane).expect("pane id");
+    (pane_id, terminal_id, input)
+}
+
+fn type_into(server: &mut HeadlessServer, pane_id: &str, text: &str) {
+    server.handle_server_event(ServerEvent::ClientShellPaneInput {
+        client_id: 31,
+        pane_id: pane_id.to_string(),
+        events: vec![crate::protocol::ClientPaneInputEvent::TextCommit(
+            text.into(),
+        )],
+    });
+}
+
+#[tokio::test]
+async fn input_typed_while_a_pane_wakes_reaches_the_agent_once_awake() {
+    let mut server = test_headless_server();
+    let (pane_id, terminal_id, mut input) = waking_pane(&mut server);
+    let (control, _render) = connect_test_shell(&mut server, 31, 100, 30);
+    let _ = control.recv().expect("snapshot");
+
+    type_into(&mut server, &pane_id, "fix ");
+    type_into(&mut server, &pane_id, "the tests");
+    server.deliver_held_wake_input();
+    assert!(input.try_recv().is_err(), "nothing reaches a waking agent");
+
+    server
+        .app
+        .state
+        .terminals
+        .get_mut(&terminal_id)
+        .expect("terminal")
+        .hibernation = None;
+    server.deliver_held_wake_input();
+
+    let mut delivered = Vec::new();
+    while let Ok(bytes) = input.try_recv() {
+        delivered.extend_from_slice(&bytes);
+    }
+    assert_eq!(delivered, b"fix the tests");
+    server.deliver_held_wake_input();
+    assert!(input.try_recv().is_err(), "held input is written once");
+}
+
+#[tokio::test]
+async fn input_typed_while_a_pane_wakes_is_dropped_when_the_wake_gives_up() {
+    let mut server = test_headless_server();
+    let (pane_id, terminal_id, mut input) = waking_pane(&mut server);
+    let (control, _render) = connect_test_shell(&mut server, 31, 100, 30);
+    let _ = control.recv().expect("snapshot");
+
+    type_into(&mut server, &pane_id, "stale");
+    let terminal = server
+        .app
+        .state
+        .terminals
+        .get_mut(&terminal_id)
+        .expect("terminal");
+    if let Some(hibernation) = terminal.hibernation.as_mut() {
+        hibernation.phase = crate::terminal::hibernation::HibernationPhase::Hibernated;
+    }
+    server.deliver_held_wake_input();
+
+    // A later wake (another key) does not replay what the failed one held.
+    server
+        .app
+        .state
+        .terminals
+        .get_mut(&terminal_id)
+        .expect("terminal")
+        .hibernation = None;
+    server.deliver_held_wake_input();
+    assert!(input.try_recv().is_err());
 }

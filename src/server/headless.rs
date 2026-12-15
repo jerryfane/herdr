@@ -85,6 +85,7 @@ mod notifications;
 mod render;
 mod retained_surface;
 mod surface_interest;
+mod wake_input;
 
 // Producers can refill even a bounded channel while it is being drained.
 // Yield to scheduled work and rendering between batches; select! below
@@ -240,6 +241,8 @@ pub struct HeadlessServer {
     clients: HashMap<u64, ClientConnection>,
     native_graphics: native_graphics::NativeGraphics,
     interactive_input_deadlines: HashMap<crate::layout::PaneId, Instant>,
+    /// Keys and pastes typed into hibernated panes, written once each wakes.
+    held_wake_input: wake_input::HeldWakeInputs,
     interactive_render_budget: Option<(Instant, u8)>,
     #[cfg(unix)]
     next_client_id: u64,
@@ -422,6 +425,7 @@ impl HeadlessServer {
             clients: HashMap::new(),
             native_graphics: Default::default(),
             interactive_input_deadlines: HashMap::new(),
+            held_wake_input: Default::default(),
             interactive_render_budget: None,
             #[cfg(unix)]
             next_client_id: 1,
@@ -594,6 +598,7 @@ impl HeadlessServer {
             self.app.sync_background_work(now);
             self.app.run_hibernate_sweep(now);
             self.app.progress_hibernation_wakes(now);
+            self.deliver_held_wake_input();
 
             self.poll_pending_alt_screen_reads(now);
             if self.process_deferred_alt_screen_reads() {
@@ -1314,6 +1319,45 @@ impl HeadlessServer {
             .keys()
             .find(|id| id.to_string() == terminal_id)
             .cloned()
+    }
+
+    /// Writes an attached client's bytes to `terminal_id`'s PTY, attributed
+    /// to the owner as typed. No runtime: nothing is written.
+    fn write_terminal_attach_input(
+        &mut self,
+        terminal_id: &crate::terminal::TerminalId,
+        data: Vec<u8>,
+    ) -> Result<(), String> {
+        let Some(runtime) = self.app.terminal_runtimes.get(terminal_id) else {
+            return Ok(());
+        };
+        let (pending, hook) = if data.is_empty() {
+            (None, None)
+        } else {
+            let (pending, hook) = crate::app::creation::PendingByteZeroAttribution::new(
+                Arc::clone(&self.app.byte_zero_attribution_queue),
+                self.app.event_tx.clone(),
+                crate::app::creation::OrdinaryInputAttribution {
+                    terminal_id: terminal_id.clone(),
+                    runtime_epoch: runtime.epoch(),
+                    composer_write: Some((
+                        crate::terminal::ComposerInputSource::Human,
+                        runtime.detection_content_seq(),
+                        true,
+                        false,
+                    )),
+                    origins: crate::app::creation::TurnOriginSummary::from_origin(Some(
+                        crate::terminal::TurnOrigin::Mine,
+                    )),
+                },
+            );
+            (Some(pending), Some(hook))
+        };
+        apply_terminal_attach_input_with_hook(runtime, data, hook)?;
+        if let Some(pending) = pending {
+            pending.finish(&mut self.app);
+        }
+        Ok(())
     }
 
     fn runtime_for_terminal_id_string(
@@ -2328,59 +2372,19 @@ impl HeadlessServer {
                         .filter(|terminal_id| self.app.terminal_is_hibernated(terminal_id))
                     {
                         // Typing into an attached hibernated pane wakes it;
-                        // the bytes themselves are dropped.
+                        // the bytes are held and written once it is awake.
                         if !data.is_empty() {
                             let terminal_id = internal_terminal_id.clone();
+                            self.held_wake_input.hold_bytes(&terminal_id, data);
                             return self.app.request_pane_wake(&terminal_id, Instant::now());
                         }
                         return false;
                     }
-                    let attribution_queue =
-                        std::sync::Arc::clone(&self.app.byte_zero_attribution_queue);
-                    let event_tx = self.app.event_tx.clone();
-                    let write = self
-                        .runtime_for_terminal_id_string(&terminal_id)
-                        .map(|runtime| {
-                            let baseline = runtime.detection_content_seq();
-                            let runtime_epoch = runtime.epoch();
-                            let (pending, hook) = if !data.is_empty() {
-                                if let Some(internal_terminal_id) = internal_terminal_id.as_ref() {
-                                    let (pending, hook) =
-                                        crate::app::creation::PendingByteZeroAttribution::new(
-                                            attribution_queue,
-                                            event_tx,
-                                            crate::app::creation::OrdinaryInputAttribution {
-                                                terminal_id: internal_terminal_id.clone(),
-                                                runtime_epoch,
-                                                composer_write: Some((
-                                                    crate::terminal::ComposerInputSource::Human,
-                                                    baseline,
-                                                    true,
-                                                    false,
-                                                )),
-                                                origins:
-                                                    crate::app::creation::TurnOriginSummary::from_origin(
-                                                        Some(crate::terminal::TurnOrigin::Mine),
-                                                    ),
-                                            },
-                                        );
-                                    (Some(pending), Some(hook))
-                                } else {
-                                    (None, None)
-                                }
-                            } else {
-                                (None, None)
-                            };
-                            (
-                                pending,
-                                apply_terminal_attach_input_with_hook(runtime, data, hook),
-                            )
-                        });
-                    if let Some((pending, result)) = write {
-                        if let Err(err) = result {
+                    if let Some(internal_terminal_id) = internal_terminal_id {
+                        if let Err(err) =
+                            self.write_terminal_attach_input(&internal_terminal_id, data)
+                        {
                             warn!(client_id, terminal_id = %terminal_id, err = %err);
-                        } else if let Some(pending) = pending {
-                            pending.finish(&mut self.app);
                         }
                     }
                     return true;
@@ -2676,13 +2680,22 @@ impl HeadlessServer {
                 {
                     let popup_blocks_input = self.app.state.popup_pane.is_some()
                         && self.popup_owner_tab_id == self.shell_tab_id_for_client(client_id);
-                    if !popup_blocks_input
-                        && client_pane_input_wakes_hibernated_pane(&events)
-                        && self.shell_client_views_pane(client_id, workspace_index, runtime_pane_id)
+                    if popup_blocks_input
+                        || !self.shell_client_views_pane(
+                            client_id,
+                            workspace_index,
+                            runtime_pane_id,
+                        )
                     {
-                        return self.app.request_pane_wake(&terminal_id, Instant::now());
+                        return false;
                     }
-                    return false;
+                    // Keys and pastes are held and written once the agent is
+                    // awake; later input (key releases too) joins a held run.
+                    let wakes = client_pane_input_wakes_hibernated_pane(&events);
+                    if wakes || self.held_wake_input.holds(&terminal_id) {
+                        self.held_wake_input.hold_events(&terminal_id, events);
+                    }
+                    return wakes && self.app.request_pane_wake(&terminal_id, Instant::now());
                 }
                 let Some(runtime) = self.app.state.runtime_for_pane_in_workspace(
                     &self.app.terminal_runtimes,

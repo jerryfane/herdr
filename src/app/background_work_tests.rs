@@ -12,7 +12,7 @@ use super::background_work::{
 use crate::agent_transcript::background_work::BackgroundWorkProbe;
 use crate::agent_transcript::tests::{call, spawn_details, text, Fixture};
 use crate::api::schema::{
-    AgentBackgroundWork, AgentListParams, EventData, EventKind, Method, Request,
+    AgentBackgroundWork, AgentListParams, EventData, EventKind, Method, PaneTarget, Request,
 };
 use crate::app::{App, Mode};
 use crate::config::Config;
@@ -66,7 +66,12 @@ const ONE_SUBAGENT: AgentBackgroundWork = AgentBackgroundWork {
 
 /// An app whose only pane runs an omp agent on `session`.
 fn app_with_omp_agent(session: &std::path::Path) -> (App, TerminalId) {
-    let (mut app, terminal_id) = app_with_agent(Agent::Omp);
+    app_with_omp_agent_configured(session, &Config::default())
+}
+
+/// [`app_with_omp_agent`] started with `config`.
+fn app_with_omp_agent_configured(session: &std::path::Path, config: &Config) -> (App, TerminalId) {
+    let (mut app, terminal_id) = app_with_agent_configured(Agent::Omp, config);
     app.state
         .terminals
         .get_mut(&terminal_id)
@@ -82,9 +87,14 @@ fn app_with_omp_agent(session: &std::path::Path) -> (App, TerminalId) {
 
 /// An app whose only pane runs an idle `agent` that reported no session.
 fn app_with_agent(agent: Agent) -> (App, TerminalId) {
+    app_with_agent_configured(agent, &Config::default())
+}
+
+/// [`app_with_agent`] started with `config`.
+fn app_with_agent_configured(agent: Agent, config: &Config) -> (App, TerminalId) {
     let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(
-        &Config::default(),
+        config,
         crate::app::AppPolicy::TEST,
         None,
         api_rx,
@@ -180,6 +190,61 @@ fn agent_list_reports_the_stored_background_work_without_counting_the_session() 
         listed_agent(&mut app)["background_work"],
         json!({"subagents": 0, "reviews": 2, "ci_checks": 1})
     );
+}
+
+#[test]
+fn an_agent_with_background_work_running_refuses_to_hibernate() {
+    let session = session_with_a_running_subagent("bgwork-hibernate");
+    let (mut app, terminal_id) = app_with_omp_agent(&session.path);
+    let pane_id = listed_agent(&mut app)["pane_id"]
+        .as_str()
+        .expect("pane id")
+        .to_string();
+    app.handle_internal_event(refreshed(
+        &terminal_id,
+        &session.path,
+        Some(AgentBackgroundWork {
+            subagents: 1,
+            reviews: 2,
+            ci_checks: 0,
+        }),
+    ));
+
+    let response: Value = serde_json::from_str(&app.handle_api_request(Request {
+        id: "hibernate".into(),
+        method: Method::PaneHibernate(PaneTarget { pane_id }),
+    }))
+    .expect("pane.hibernate response");
+
+    assert_eq!(response["error"]["code"], "hibernate_refused", "{response}");
+    let message = response["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("background work running (1 subagents, 2 reviews, 0 CI checks)"),
+        "{message}"
+    );
+    assert!(app.state.terminals[&terminal_id].hibernation.is_none());
+}
+
+#[test]
+fn enabled_hibernation_keeps_every_agents_count_without_a_client() {
+    let session = session_with_a_running_subagent("bgwork-hibernate-follow");
+    let mut config = Config::default();
+    config.hibernate.idle_minutes = 30;
+    let (mut app, terminal_id) = app_with_omp_agent_configured(&session.path, &config);
+    let now = Instant::now();
+    app.sync_background_work(now);
+    // The worker's own answer is never delivered here: this stands in for it.
+    app.handle_internal_event(refreshed(&terminal_id, &session.path, Some(ONE_SUBAGENT)));
+    app.sync_background_work(now + Duration::from_secs(10));
+    assert!(
+        app.background_work.has_count(&terminal_id),
+        "no client listed or subscribed, yet hibernation needs the count"
+    );
+
+    config.hibernate.idle_minutes = 0;
+    app.set_hibernation_follows_background_work(config.hibernate.enabled(), now);
+    app.sync_background_work(now + Duration::from_secs(20));
+    assert!(!app.background_work.has_count(&terminal_id));
 }
 
 #[test]

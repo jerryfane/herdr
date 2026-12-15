@@ -916,6 +916,7 @@ impl App {
         };
         app.configure_tab_bar_status(&config.ui.tab_bar_right, &config.ui.tab_bar_right_separator);
         app.configure_window_title(&config.ui.window_title);
+        app.set_hibernation_follows_background_work(config.hibernate.enabled(), Instant::now());
         app.refresh_restored_workspace_git_metadata();
         Ok(app)
     }
@@ -1434,6 +1435,10 @@ impl App {
         }
         if !invalid_section("hibernate") {
             self.hibernate_config = config.hibernate.clone();
+            self.set_hibernation_follows_background_work(
+                self.hibernate_config.enabled(),
+                Instant::now(),
+            );
         }
         if !invalid_section("topics") {
             self.topics_config = config.topics.clone();

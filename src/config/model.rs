@@ -358,13 +358,15 @@ pub struct HibernateConfig {
     /// Agent names or pane ids that are never hibernated automatically.
     pub pin: Vec<String>,
     /// Seconds the agent gets to exit after SIGTERM before the pane's process
-    /// group is hung up, terminated, and killed. Default: 10.
+    /// group is hung up, terminated, and killed. The drain always waits it
+    /// out. Default: 10.
     pub stop_grace_seconds: u32,
     /// Newest bytes of the pane's scrollback kept while it is hibernated and
     /// replayed when it wakes. Default: 262144.
     pub history_max_bytes: usize,
-    /// Command-line substrings of agent child processes that do not keep an
-    /// agent awake (MCP servers, language servers, kernels).
+    /// Names of agent child processes that do not keep an agent awake (MCP
+    /// servers, language servers, kernels), matched as whole name parts
+    /// against what each process runs, not against its arguments.
     pub helper_commands: Vec<String>,
 }
 
@@ -378,6 +380,8 @@ impl Default for HibernateConfig {
             history_max_bytes: 262_144,
             helper_commands: [
                 "mcp",
+                // The reference MCP servers (`@modelcontextprotocol/server-*`).
+                "@modelcontextprotocol",
                 "language-server",
                 "rust-analyzer",
                 "gopls",
