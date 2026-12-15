@@ -355,6 +355,20 @@ mod tests {
                 json!({"pane_id": "pane"}),
             ),
             (
+                "hibernate",
+                vec!["pane"],
+                "cli:pane:hibernate",
+                "pane.hibernate",
+                json!({"pane_id": "pane"}),
+            ),
+            (
+                "wake",
+                vec!["pane"],
+                "cli:pane:wake",
+                "pane.wake",
+                json!({"pane_id": "pane"}),
+            ),
+            (
                 "send-text",
                 vec!["pane", ""],
                 "cli:request",
