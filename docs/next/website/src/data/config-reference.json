@@ -1770,7 +1770,7 @@
           "key": "hibernate.idle_minutes",
           "type": "integer",
           "default": "0",
-          "description": "Minutes an agent must sit idle, with no input to its pane, before Herdr hibernates it: the agent's processes stop while its pane, scrollback, name and session stay. The next input to the pane relaunches the agent into the same session. An agent with running child processes other than `hibernate.helper_commands` stays awake. `0` disables automatic hibernation; `pane.hibernate` still works. Applies on `herdr server reload-config`."
+          "description": "Minutes an agent must sit idle, with no input to its pane, before Herdr hibernates it: the agent's processes stop while its pane, scrollback, name and session stay. The next input to the pane relaunches the agent into the same session. An agent with running child processes other than `hibernate.helper_commands`, or with subagents, reviews or CI checks still running (`background_work`), stays awake. `0` disables automatic hibernation; `pane.hibernate` still works. Applies on `herdr server reload-config`."
         },
         {
           "key": "hibernate.agents",
@@ -1788,7 +1788,7 @@
           "key": "hibernate.stop_grace_seconds",
           "type": "integer",
           "default": "10",
-          "description": "Seconds a hibernating agent gets to exit after SIGTERM before its pane's process group is hung up, terminated and killed."
+          "description": "Seconds a hibernating agent gets to exit after SIGTERM before its pane's process group is hung up, terminated and killed. The agent always gets the full grace: the pane counts as stopped only after it, plus time for the hang-up, terminate and kill to take effect."
         },
         {
           "key": "hibernate.history_max_bytes",
@@ -1800,7 +1800,7 @@
           "key": "hibernate.helper_commands",
           "type": "array of strings",
           "default": "built-in list",
-          "description": "Command-line substrings of agent child processes that do not keep an agent awake, such as MCP servers, language servers and eval kernels. A child running the same program as a helper parent counts as a helper; anything else a helper starts (a kernel running `cargo test`) keeps the agent awake. Setting the key replaces the built-in list (`mcp`, `language-server`, `rust-analyzer`, `gopls`, `ipykernel`, `jupyter`, `__omp_worker_js_eval_process`, `omp-python-runner`)."
+          "description": "Names of agent child processes that do not keep an agent awake, such as MCP servers, language servers and eval kernels. An entry is matched against what a process runs, never against its other arguments: the executable's name and, for interpreters and package runners (`node`, `python`, `uv`, `npx`, `bunx`, ...), the script, module or package they run. Its `-`, `_` and `.` separated parts must appear as whole parts of one of those names, ignoring case: `mcp` matches `mcp-server-git`, `github-mcp-server` and `python -m mcp_server_time`, but not `node ~/src/mcp-tools/build.js` or `pytest tests/test_mcp.py`. A copy of the agent's own program is matched by the first argument it was started with (`omp __omp_worker_js_eval_process`). A child running the same program as a helper parent counts as a helper; anything else a helper starts (a kernel running `cargo test`) keeps the agent awake. Setting the key replaces the built-in list (`mcp`, `@modelcontextprotocol`, `language-server`, `rust-analyzer`, `gopls`, `ipykernel`, `jupyter`, `__omp_worker_js_eval_process`, `omp-python-runner`)."
         }
       ]
     }

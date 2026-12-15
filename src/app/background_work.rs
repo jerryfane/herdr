@@ -1,7 +1,8 @@
 //! Keeps omp and agy agents' background work (`AgentInfo.background_work`)
 //! current while a client follows it: subscribed to
 //! `agent.background_work_changed`, or listed agents within
-//! [`AGENT_LIST_INTEREST`].
+//! [`AGENT_LIST_INTEREST`]. Idle hibernation follows it too while enabled:
+//! an agent whose work still runs is never hibernated.
 //!
 //! The main thread only walks the panes every [`PROBE_INTERVAL`] (sooner after
 //! an agent status change) and hands the omp/agy agents to one long-lived
@@ -187,13 +188,16 @@ pub(crate) struct BackgroundWorkRefresher {
     status_changed: bool,
     next_probe: Option<Instant>,
     last_agent_list: Option<Instant>,
+    /// Idle hibernation is enabled and needs every agent's count.
+    hibernation_follows: bool,
     /// Each followed terminal's newest count, with its session.
     counts: HashMap<TerminalId, StoredBackgroundWork>,
 }
 
 impl BackgroundWorkRefresher {
     fn interested(&self, now: Instant) -> bool {
-        crate::api::background_work_subscribed()
+        self.hibernation_follows
+            || crate::api::background_work_subscribed()
             || self
                 .last_agent_list
                 .is_some_and(|at| now.saturating_duration_since(at) < AGENT_LIST_INTEREST)
@@ -348,6 +352,17 @@ impl App {
             refresher.next_probe = None;
         }
         refresher.last_agent_list = Some(now);
+    }
+
+    /// Idle hibernation was enabled or disabled: while enabled it follows
+    /// every agent's background work, so a count is known before the idle
+    /// window passes.
+    pub(crate) fn set_hibernation_follows_background_work(&mut self, on: bool, now: Instant) {
+        let refresher = &mut self.background_work;
+        if on && !refresher.interested(now) {
+            refresher.next_probe = None;
+        }
+        refresher.hibernation_follows = on;
     }
 
     /// Probes the followed agents when due; forgets every count once nobody
