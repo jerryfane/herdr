@@ -107,9 +107,10 @@ fn drain_timeout(stop_grace: Duration) -> Duration {
 pub(crate) enum HeldWakeInputFate {
     /// The wake is under way: keep it.
     Hold,
-    /// The agent is awake: write it, in order, as if typed now.
+    /// The agent is awake at its prompt: write it, in order, as if typed now.
     Deliver,
-    /// The wake gave up or the pane is gone: drop it.
+    /// The wake gave up, the pane is gone, its agent is gone again, or the
+    /// resumed agent asks a question the input was not typed for: drop it.
     Discard,
 }
 
@@ -268,7 +269,25 @@ impl App {
         }
         self.hibernate_sweep.next_sweep_at = Some(now + SWEEP_INTERVAL);
 
-        let now_unix_ms = super::actions::current_unix_ms();
+        let candidates = self.hibernate_sweep_candidates(now, super::actions::current_unix_ms());
+        for terminal_id in candidates {
+            let Some(agent_pid) = self.idle_agent_pid(&terminal_id) else {
+                continue;
+            };
+            if let Err(err) = self.hibernate_terminal(&terminal_id, Some(agent_pid)) {
+                tracing::debug!(terminal = %terminal_id, err = %err, "idle agent not hibernated");
+            }
+        }
+    }
+
+    /// The sweep's first step: refresh each terminal's input-quiet mark and
+    /// return the terminals whose state alone lets the sweep hibernate them
+    /// ([`hibernate_candidate`]). Their processes are checked after.
+    pub(super) fn hibernate_sweep_candidates(
+        &mut self,
+        now: Instant,
+        now_unix_ms: u64,
+    ) -> Vec<TerminalId> {
         let mut marks = std::mem::take(&mut self.hibernate_sweep.input_marks);
         let mut candidates = Vec::new();
         for (terminal_id, runtime) in self.terminal_runtimes.iter() {
@@ -309,15 +328,7 @@ impl App {
                 candidates.push(terminal_id.clone());
             }
         }
-
-        for terminal_id in candidates {
-            let Some(agent_pid) = self.idle_agent_pid(&terminal_id) else {
-                continue;
-            };
-            if let Err(err) = self.hibernate_terminal(&terminal_id, Some(agent_pid)) {
-                tracing::debug!(terminal = %terminal_id, err = %err, "idle agent not hibernated");
-            }
-        }
+        candidates
     }
 
     /// The pid of the agent in `terminal_id` when its session runs nothing
@@ -631,7 +642,11 @@ impl App {
     }
 
     /// What becomes of input a client typed into the pane holding
-    /// `terminal_id` while its agent woke.
+    /// `terminal_id` while its agent woke. A wake ends on any status the
+    /// resumed agent reports, but the input was typed for its prompt: it is
+    /// written only once the agent is idle, kept while the agent works, and
+    /// dropped when the agent asks a question (a confirmation's default
+    /// choice must not be picked by an Enter typed for the prompt) or is gone.
     pub(crate) fn held_wake_input_fate(&self, terminal_id: &TerminalId) -> HeldWakeInputFate {
         let Some(terminal) = self.state.terminals.get(terminal_id) else {
             return HeldWakeInputFate::Discard;
@@ -641,7 +656,11 @@ impl App {
             .as_ref()
             .map(|hibernation| hibernation.phase)
         {
-            None if self.terminal_runtimes.get(terminal_id).is_some() => HeldWakeInputFate::Deliver,
+            None if self.terminal_runtimes.get(terminal_id).is_some() => match terminal.state {
+                AgentState::Idle => HeldWakeInputFate::Deliver,
+                AgentState::Working => HeldWakeInputFate::Hold,
+                AgentState::Blocked | AgentState::Unknown => HeldWakeInputFate::Discard,
+            },
             // The pane lost its process, or every relaunch failed: the input
             // was for an agent that never came back.
             None | Some(HibernationPhase::Hibernated) => HeldWakeInputFate::Discard,
@@ -1771,6 +1790,36 @@ mod tests {
             .as_ref()
             .unwrap()
             .is_waking());
+    }
+
+    #[tokio::test]
+    async fn held_wake_input_is_written_only_at_the_resumed_agents_prompt() {
+        let (mut app, _hub) = test_app();
+        // The wake has finished: the relaunched agent runs and reported a status.
+        let (_, terminal_id, _) = idle_omp_pane(&mut app);
+        let fate_in = |app: &mut App, state: AgentState| {
+            app.state
+                .terminals
+                .get_mut(&terminal_id)
+                .unwrap()
+                .set_detected_state(Some(Agent::Omp), state);
+            app.held_wake_input_fate(&terminal_id)
+        };
+
+        assert_eq!(
+            fate_in(&mut app, AgentState::Blocked),
+            HeldWakeInputFate::Discard,
+            "input typed for the prompt must not answer the resumed agent's question"
+        );
+        assert_eq!(
+            fate_in(&mut app, AgentState::Working),
+            HeldWakeInputFate::Hold
+        );
+        assert_eq!(
+            fate_in(&mut app, AgentState::Idle),
+            HeldWakeInputFate::Deliver
+        );
+        super::super::api::test_support::shutdown_test_runtimes(&mut app);
     }
 
     #[tokio::test]

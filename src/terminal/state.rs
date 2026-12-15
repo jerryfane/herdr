@@ -3008,6 +3008,18 @@ impl TerminalState {
             })
     }
 
+    /// The agent this terminal reports as its occupant: the effective agent,
+    /// or, while hibernated, the agent its resume plan relaunches. A
+    /// hibernated agent has no process to detect, yet writers and clients
+    /// that route by agent kind must keep finding it.
+    pub fn reported_agent_label(&self) -> Option<&str> {
+        self.effective_agent_label().or_else(|| {
+            self.hibernation
+                .as_ref()
+                .map(|hibernation| hibernation.plan.agent.as_str())
+        })
+    }
+
     pub fn effective_known_agent(&self) -> Option<Agent> {
         self.effective_agent_label()
             .and_then(crate::detect::parse_agent_label)
@@ -3526,7 +3538,7 @@ impl TerminalState {
     }
 
     pub fn is_agent_terminal(&self) -> bool {
-        self.agent_name.is_some() || self.effective_agent_label().is_some()
+        self.agent_name.is_some() || self.reported_agent_label().is_some()
     }
 
     /// Runtime-scoped incarnation token identifying the current agent occupant
@@ -7312,6 +7324,27 @@ mod tests {
             "a confirmed exit must release the name"
         );
         assert!(!terminal.is_agent_terminal());
+    }
+
+    #[test]
+    fn an_unnamed_hibernated_terminal_is_agent_terminal() {
+        let mut terminal = test_terminal();
+        assert!(!terminal.is_agent_terminal());
+        // Its process is stopped: nothing is detected and no name is held.
+        terminal.hibernation = Some(crate::terminal::Hibernation::new(
+            0,
+            None,
+            crate::agent_resume::AgentResumePlan {
+                agent: "omp".into(),
+                argv: vec!["omp".into()],
+                dedupe_key: "omp".into(),
+            },
+            crate::terminal::HibernationPhase::Hibernated,
+        ));
+        assert_eq!(terminal.effective_agent_label(), None);
+        assert_eq!(terminal.reported_agent_label(), Some("omp"));
+        assert!(terminal.is_agent_terminal());
+        assert!(terminal.agent_incarnation_token().is_some());
     }
 
     #[test]

@@ -8811,6 +8811,30 @@ fn waking_pane(
     (pane_id, terminal_id, input)
 }
 
+/// The wake finished: the relaunched agent reported `state`.
+fn finish_wake(
+    server: &mut HeadlessServer,
+    terminal_id: &crate::terminal::TerminalId,
+    state: crate::detect::AgentState,
+) {
+    let terminal = server
+        .app
+        .state
+        .terminals
+        .get_mut(terminal_id)
+        .expect("terminal");
+    terminal.hibernation = None;
+    terminal.set_detected_state(Some(crate::detect::Agent::Omp), state);
+}
+
+fn drain_input(input: &mut tokio::sync::mpsc::Receiver<Bytes>) -> Vec<u8> {
+    let mut delivered = Vec::new();
+    while let Ok(bytes) = input.try_recv() {
+        delivered.extend_from_slice(&bytes);
+    }
+    delivered
+}
+
 fn type_into(server: &mut HeadlessServer, pane_id: &str, text: &str) {
     server.handle_server_event(ServerEvent::ClientShellPaneInput {
         client_id: 31,
@@ -8833,22 +8857,77 @@ async fn input_typed_while_a_pane_wakes_reaches_the_agent_once_awake() {
     server.deliver_held_wake_input();
     assert!(input.try_recv().is_err(), "nothing reaches a waking agent");
 
-    server
-        .app
-        .state
-        .terminals
-        .get_mut(&terminal_id)
-        .expect("terminal")
-        .hibernation = None;
+    finish_wake(&mut server, &terminal_id, crate::detect::AgentState::Idle);
     server.deliver_held_wake_input();
 
-    let mut delivered = Vec::new();
-    while let Ok(bytes) = input.try_recv() {
-        delivered.extend_from_slice(&bytes);
-    }
-    assert_eq!(delivered, b"fix the tests");
+    assert_eq!(drain_input(&mut input), b"fix the tests");
     server.deliver_held_wake_input();
     assert!(input.try_recv().is_err(), "held input is written once");
+}
+
+#[tokio::test]
+async fn input_typed_while_a_pane_wakes_never_answers_a_question_the_resumed_agent_asks() {
+    let mut server = test_headless_server();
+    let (pane_id, terminal_id, mut input) = waking_pane(&mut server);
+    let (control, _render) = connect_test_shell(&mut server, 31, 100, 30);
+    let _ = control.recv().expect("snapshot");
+
+    type_into(&mut server, &pane_id, "yes");
+    finish_wake(
+        &mut server,
+        &terminal_id,
+        crate::detect::AgentState::Blocked,
+    );
+    server.deliver_held_wake_input();
+    assert!(
+        input.try_recv().is_err(),
+        "held input must not reach a question"
+    );
+
+    // Once the question is answered, the dropped input does not come back.
+    finish_wake(&mut server, &terminal_id, crate::detect::AgentState::Idle);
+    server.deliver_held_wake_input();
+    assert!(input.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn input_typed_while_a_pane_wakes_waits_out_a_working_resume() {
+    let mut server = test_headless_server();
+    let (pane_id, terminal_id, mut input) = waking_pane(&mut server);
+    let (control, _render) = connect_test_shell(&mut server, 31, 100, 30);
+    let _ = control.recv().expect("snapshot");
+
+    type_into(&mut server, &pane_id, "next task");
+    finish_wake(
+        &mut server,
+        &terminal_id,
+        crate::detect::AgentState::Working,
+    );
+    server.deliver_held_wake_input();
+    assert!(input.try_recv().is_err(), "held input waits for the prompt");
+    finish_wake(&mut server, &terminal_id, crate::detect::AgentState::Idle);
+    server.deliver_held_wake_input();
+    assert_eq!(drain_input(&mut input), b"next task");
+}
+
+#[tokio::test]
+async fn input_typed_into_a_woken_working_agent_replaces_what_the_wake_held() {
+    let mut server = test_headless_server();
+    let (pane_id, terminal_id, mut input) = waking_pane(&mut server);
+    let (control, _render) = connect_test_shell(&mut server, 31, 100, 30);
+    let _ = control.recv().expect("snapshot");
+
+    type_into(&mut server, &pane_id, "stale");
+    finish_wake(
+        &mut server,
+        &terminal_id,
+        crate::detect::AgentState::Working,
+    );
+    server.deliver_held_wake_input();
+    type_into(&mut server, &pane_id, "live");
+    finish_wake(&mut server, &terminal_id, crate::detect::AgentState::Idle);
+    server.deliver_held_wake_input();
+    assert_eq!(drain_input(&mut input), b"live");
 }
 
 #[tokio::test]
