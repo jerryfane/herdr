@@ -239,6 +239,8 @@ fn harness(questions: Value) -> Harness {
         topics_enabled: None,
         topics_switch_pending: false,
         background_work: None,
+        hibernated: false,
+        hibernated_since_unix_ms: None,
     };
     Harness {
         omp: Arc::new(Mutex::new(omp)),

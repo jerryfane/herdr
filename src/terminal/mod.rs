@@ -1,4 +1,5 @@
 mod composer;
+pub mod hibernation;
 mod history_read;
 mod id;
 mod runtime;
@@ -11,6 +12,7 @@ pub(crate) use composer::{
     ComposerCursorObservation, ComposerInputSource, ComposerRegionObservation,
     ComposerStyleObservation, ComposerVisualObservation, ComposerWrite, PromptSubmitWatch,
 };
+pub use hibernation::{Hibernation, HibernationPhase};
 pub(crate) use history_read::{merge_scrolled_up, snapshot_text, ScreenSnapshot, UpwardMerge};
 pub use id::TerminalId;
 pub use runtime::TerminalRuntime;

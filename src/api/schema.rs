@@ -239,6 +239,13 @@ operations::define_operations! {
     PaneSendBracketedText(PaneSendBracketedTextParams) => "pane.send_bracketed_text", false, false;
     PaneSendKeys(PaneSendKeysParams) => "pane.send_keys", false, false;
     PaneSendInput(PaneSendInputParams) => "pane.send_input", false, false;
+    /// Stop an idle agent now and keep its pane as a hibernated placeholder
+    /// (`capabilities.pane_hibernation`).
+    PaneHibernate(PaneTarget) => "pane.hibernate", true, false;
+    /// Relaunch a hibernated agent on its saved session.
+    PaneWake(PaneTarget) => "pane.wake", true, false;
+    /// Keep (or stop keeping) one pane's agent from ever being hibernated.
+    PaneSetHibernatePin(PaneSetHibernatePinParams) => "pane.set_hibernate_pin", false, false;
     PaneRead(PaneReadParams) => "pane.read", false, false;
     PaneHistory(PaneHistoryParams) => "pane.history", false, false;
     #[schemars(skip)]

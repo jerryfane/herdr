@@ -28,25 +28,49 @@ impl App {
     }
 
     pub(crate) fn shutdown_terminal_runtime(&mut self, terminal_id: crate::terminal::TerminalId) {
+        if let Some(runtime) = self.detach_terminal_runtime_for_shutdown(&terminal_id) {
+            runtime.shutdown();
+        }
+    }
+
+    /// [`Self::shutdown_terminal_runtime`] without blocking the event loop:
+    /// `agent_pids` get SIGTERM and up to `grace` to exit before the session is
+    /// stopped as usual. The pane's exit arrives later as its PaneDied.
+    pub(crate) fn stop_terminal_runtime_gracefully(
+        &mut self,
+        terminal_id: &crate::terminal::TerminalId,
+        agent_pids: Vec<u32>,
+        grace: std::time::Duration,
+    ) {
+        if let Some(runtime) = self.detach_terminal_runtime_for_shutdown(terminal_id) {
+            runtime.shutdown_gracefully_in_background(agent_pids, grace);
+        }
+    }
+
+    /// Unregister a terminal's runtime and expect its exit, leaving the caller
+    /// to stop it.
+    fn detach_terminal_runtime_for_shutdown(
+        &mut self,
+        terminal_id: &crate::terminal::TerminalId,
+    ) -> Option<crate::terminal::TerminalRuntime> {
         // The agent process goes with its terminal, and its control socket too.
         #[cfg(unix)]
         self.agent_controls.remove(terminal_id.as_str());
         if let Some(registry) = self.direct_input.as_ref() {
-            registry.unregister_terminal(&terminal_id);
+            registry.unregister_terminal(terminal_id);
         }
-        if let Some(runtime) = self.terminal_runtimes.remove(&terminal_id) {
-            if let Some(pane_id) = self.state.workspaces.iter().find_map(|workspace| {
-                workspace.tabs.iter().find_map(|tab| {
-                    tab.panes.iter().find_map(|(pane_id, pane)| {
-                        (pane.attached_terminal_id == terminal_id).then_some(*pane_id)
-                    })
+        let runtime = self.terminal_runtimes.remove(terminal_id)?;
+        if let Some(pane_id) = self.state.workspaces.iter().find_map(|workspace| {
+            workspace.tabs.iter().find_map(|tab| {
+                tab.panes.iter().find_map(|(pane_id, pane)| {
+                    (&pane.attached_terminal_id == terminal_id).then_some(*pane_id)
                 })
-            }) {
-                self.expected_pane_exit_epochs
-                    .insert(pane_id, runtime.epoch());
-            }
-            runtime.shutdown();
+            })
+        }) {
+            self.expected_pane_exit_epochs
+                .insert(pane_id, runtime.epoch());
         }
+        Some(runtime)
     }
 
     pub(crate) fn shutdown_detached_terminal_runtimes(&mut self) {

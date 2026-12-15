@@ -878,6 +878,43 @@ pub fn process_agent_hint(pid: u32) -> Option<crate::detect::Agent> {
     super::parse_agent_env_hint(&environ)
 }
 
+/// Every process in `child_pid`'s session with its parent and command line. A
+/// process whose argv cannot be read reports its `comm` name. `None` when the
+/// session cannot be read.
+pub fn session_process_commands(child_pid: u32) -> Option<Vec<super::SessionProcess>> {
+    if child_pid == 0 {
+        return None;
+    }
+    let pids = session_processes(child_pid);
+    if pids.is_empty() {
+        return None;
+    }
+    let processes = pids
+        .into_iter()
+        .filter_map(|pid| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let (parent_pid, comm) = process_parent_and_comm_from_stat(&stat)?;
+            let command = process_argv(pid).map(|argv| argv.join(" ")).unwrap_or(comm);
+            Some(super::SessionProcess {
+                pid,
+                parent_pid,
+                command,
+            })
+        })
+        .collect();
+    Some(processes)
+}
+
+fn process_parent_and_comm_from_stat(stat: &str) -> Option<(u32, String)> {
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    let comm = stat.get(open + 1..close)?.to_string();
+    let rest = stat.get(close + 2..)?;
+    // After (comm): state(0) ppid(1)
+    let parent = rest.split_whitespace().nth(1)?.parse().ok()?;
+    Some((parent, comm))
+}
+
 pub fn session_processes(child_pid: u32) -> Vec<u32> {
     let Some(session_id) = process_session_id(child_pid) else {
         return Vec::new();

@@ -1122,6 +1122,104 @@
                 "pane_id"
               ],
               "type": "object"
+            },
+            {
+              "description": "The idle agent in `pane_id` was stopped and the pane kept with its\nhistory (`pane.hibernated`). Input to the pane resumes it.",
+              "properties": {
+                "agent": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "hibernated_since_unix_ms": {
+                  "description": "Unix timestamp in milliseconds.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "pane_hibernated",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id",
+                "workspace_id",
+                "hibernated_since_unix_ms"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The hibernated agent in `pane_id` is running again (`pane.woke`).",
+              "properties": {
+                "agent": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "pane_woke",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id",
+                "workspace_id"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Every relaunch of the hibernated agent in `pane_id` failed\n(`pane.wake_failed`). The pane stays hibernated with `error` as its\nrestore error; the next input tries again.",
+              "properties": {
+                "agent": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "attempts": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "error": {
+                  "type": "string"
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "pane_wake_failed",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id",
+                "workspace_id",
+                "error",
+                "attempts"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -1156,7 +1254,10 @@
             "layout_updated",
             "agent_topics_changed",
             "prompt_log_changed",
-            "agent_background_work_changed"
+            "agent_background_work_changed",
+            "pane_hibernated",
+            "pane_woke",
+            "pane_wake_failed"
           ],
           "type": "string"
         },
@@ -1263,6 +1364,19 @@
             "foreground_cwd": {
               "type": [
                 "string",
+                "null"
+              ]
+            },
+            "hibernated": {
+              "description": "The pane's idle agent was stopped to free memory; the pane keeps its\nsaved screen and any write, key or `pane.wake` relaunches the agent on\nits session. Absent while the agent runs (`capabilities.pane_hibernation`).",
+              "type": "boolean"
+            },
+            "hibernated_since_unix_ms": {
+              "description": "When the agent was hibernated, in Unix milliseconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
                 "null"
               ]
             },
@@ -5968,6 +6082,22 @@
           ],
           "type": "object"
         },
+        "PaneSetHibernatePinParams": {
+          "description": "`pane.set_hibernate_pin`: `pinned: true` keeps the pane's agent from being\nhibernated. Pinning does not wake an agent that is already hibernated; use\n`pane.wake` for that.",
+          "properties": {
+            "pane_id": {
+              "type": "string"
+            },
+            "pinned": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "pane_id",
+            "pinned"
+          ],
+          "type": "object"
+        },
         "PaneSetPtySizeParams": {
           "description": "Sets the real PTY window size (cols/rows) of a pane and takes or releases\ngeometry ownership so a remote client can drive the pane size. Distinct from\n`pane.resize`, which changes the layout split ratio rather than the winsize.",
           "properties": {
@@ -7250,6 +7380,45 @@
               "properties": {
                 "type": {
                   "const": "agent.background_work_changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "An idle agent was stopped and its pane kept (servers advertising\n`pane_hibernation`).",
+              "properties": {
+                "type": {
+                  "const": "pane.hibernated",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "A hibernated agent is running again (servers advertising\n`pane_hibernation`).",
+              "properties": {
+                "type": {
+                  "const": "pane.woke",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "A hibernated agent could not be relaunched; the pane stays hibernated\n(servers advertising `pane_hibernation`).",
+              "properties": {
+                "type": {
+                  "const": "pane.wake_failed",
                   "type": "string"
                 }
               },
@@ -9928,6 +10097,57 @@
           "type": "object"
         },
         {
+          "description": "Stop an idle agent now and keep its pane as a hibernated placeholder\n(`capabilities.pane_hibernation`).",
+          "properties": {
+            "method": {
+              "const": "pane.hibernate",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Relaunch a hibernated agent on its saved session.",
+          "properties": {
+            "method": {
+              "const": "pane.wake",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Keep (or stop keeping) one pane's agent from ever being hibernated.",
+          "properties": {
+            "method": {
+              "const": "pane.set_hibernate_pin",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneSetHibernatePinParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "method": {
               "const": "pane.read",
@@ -10956,6 +11176,19 @@
             "foreground_cwd": {
               "type": [
                 "string",
+                "null"
+              ]
+            },
+            "hibernated": {
+              "description": "The pane's idle agent was stopped to free memory; the pane keeps its\nsaved screen and any write, key or `pane.wake` relaunches the agent on\nits session. Absent while the agent runs (`capabilities.pane_hibernation`).",
+              "type": "boolean"
+            },
+            "hibernated_since_unix_ms": {
+              "description": "When the agent was hibernated, in Unix milliseconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
                 "null"
               ]
             },
@@ -12416,6 +12649,104 @@
                 "pane_id"
               ],
               "type": "object"
+            },
+            {
+              "description": "The idle agent in `pane_id` was stopped and the pane kept with its\nhistory (`pane.hibernated`). Input to the pane resumes it.",
+              "properties": {
+                "agent": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "hibernated_since_unix_ms": {
+                  "description": "Unix timestamp in milliseconds.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "pane_hibernated",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id",
+                "workspace_id",
+                "hibernated_since_unix_ms"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The hibernated agent in `pane_id` is running again (`pane.woke`).",
+              "properties": {
+                "agent": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "pane_woke",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id",
+                "workspace_id"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Every relaunch of the hibernated agent in `pane_id` failed\n(`pane.wake_failed`). The pane stays hibernated with `error` as its\nrestore error; the next input tries again.",
+              "properties": {
+                "agent": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "attempts": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "error": {
+                  "type": "string"
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "pane_wake_failed",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id",
+                "workspace_id",
+                "error",
+                "attempts"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -12465,7 +12796,10 @@
             "layout_updated",
             "agent_topics_changed",
             "prompt_log_changed",
-            "agent_background_work_changed"
+            "agent_background_work_changed",
+            "pane_hibernated",
+            "pane_woke",
+            "pane_wake_failed"
           ],
           "type": "string"
         },
@@ -12646,6 +12980,19 @@
             "foreground_cwd": {
               "type": [
                 "string",
+                "null"
+              ]
+            },
+            "hibernated": {
+              "description": "The pane's idle agent was stopped to free memory; the pane keeps its\nsaved screen and any write, key or `pane.wake` relaunches the agent on\nits session. Absent while the agent runs (`capabilities.pane_hibernation`).",
+              "type": "boolean"
+            },
+            "hibernated_since_unix_ms": {
+              "description": "When the agent was hibernated, in Unix milliseconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
                 "null"
               ]
             },
@@ -13847,6 +14194,19 @@
               "description": "Federation, coordinator `agent.list` only: whether `gram.post` may name\nthis agent in `to`, that is whether this daemon's Gram relay policy\nallows the agent's machine. Read from the live policy per response, so it\nfollows `server.reload_config`. A post also needs the peer `reachable`.\n`None` for a local agent, which a post can always name. Servers that set\nit advertise `capabilities.gram_reachable`.",
               "type": [
                 "boolean",
+                "null"
+              ]
+            },
+            "hibernated": {
+              "description": "The idle agent was stopped to free memory; a prompt or `pane.wake`\nrelaunches it on its session. Same value as `hibernated` on `PaneInfo`.",
+              "type": "boolean"
+            },
+            "hibernated_since_unix_ms": {
+              "description": "When the agent was hibernated, in Unix milliseconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
                 "null"
               ]
             },
@@ -15953,6 +16313,104 @@
                 "pane_id"
               ],
               "type": "object"
+            },
+            {
+              "description": "The idle agent in `pane_id` was stopped and the pane kept with its\nhistory (`pane.hibernated`). Input to the pane resumes it.",
+              "properties": {
+                "agent": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "hibernated_since_unix_ms": {
+                  "description": "Unix timestamp in milliseconds.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "pane_hibernated",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id",
+                "workspace_id",
+                "hibernated_since_unix_ms"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The hibernated agent in `pane_id` is running again (`pane.woke`).",
+              "properties": {
+                "agent": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "pane_woke",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id",
+                "workspace_id"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Every relaunch of the hibernated agent in `pane_id` failed\n(`pane.wake_failed`). The pane stays hibernated with `error` as its\nrestore error; the next input tries again.",
+              "properties": {
+                "agent": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "attempts": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "error": {
+                  "type": "string"
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "pane_wake_failed",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id",
+                "workspace_id",
+                "error",
+                "attempts"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -16002,7 +16460,10 @@
             "layout_updated",
             "agent_topics_changed",
             "prompt_log_changed",
-            "agent_background_work_changed"
+            "agent_background_work_changed",
+            "pane_hibernated",
+            "pane_woke",
+            "pane_wake_failed"
           ],
           "type": "string"
         },
@@ -17660,6 +18121,19 @@
             "foreground_cwd": {
               "type": [
                 "string",
+                "null"
+              ]
+            },
+            "hibernated": {
+              "description": "The pane's idle agent was stopped to free memory; the pane keeps its\nsaved screen and any write, key or `pane.wake` relaunches the agent on\nits session. Absent while the agent runs (`capabilities.pane_hibernation`).",
+              "type": "boolean"
+            },
+            "hibernated_since_unix_ms": {
+              "description": "When the agent was hibernated, in Unix milliseconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
                 "null"
               ]
             },
@@ -22501,6 +22975,11 @@
             "pair_add_key": {
               "default": false,
               "description": "`pair.add_key`, `pair.keys.list` and `pair.keys.remove` manage device\nkeys in `authorized_keys` (macOS and Linux). Owner's own connection\nonly; an owner browser's `ping` never reports it.",
+              "type": "boolean"
+            },
+            "pane_hibernation": {
+              "default": false,
+              "description": "Serves `pane.hibernate`, `pane.wake` and `pane.set_hibernate_pin`, and\nreports `hibernated` on panes and agents. Writers to a hibernated pane\nwake it and wait up to 30 s, then fail with `pane_waking` or\n`pane_wake_failed`.",
               "type": "boolean"
             },
             "pane_history": {

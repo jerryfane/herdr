@@ -367,6 +367,15 @@ impl App {
             }
         }
 
+        if ev
+            .agent_report_pane_id()
+            .is_some_and(|pane_id| self.pane_agent_is_stopped_for_hibernation(pane_id))
+        {
+            // The stopping agent's last reports must not release the seat a
+            // hibernated pane keeps.
+            return Vec::new();
+        }
+
         let mut worktree_restore_failed = false;
         let ev = match ev {
             AppEvent::WorktreeRuntimeRestoreFailed {
@@ -540,6 +549,9 @@ impl App {
                 .is_some_and(|popup| popup.pane_id == *pane_id)
             {
                 self.close_popup_pane();
+                return Vec::new();
+            }
+            if !worktree_restore_failed && self.absorb_hibernated_pane_exit(*pane_id) {
                 return Vec::new();
             }
             if let Some((ws_idx, _)) = self.find_pane(*pane_id) {
@@ -1712,6 +1724,14 @@ impl App {
             ErrorBody, ErrorResponse, Method, ResponseResult, SuccessResponse,
         };
 
+        // Writers to a hibernated pane wake it first. Every access check ran
+        // before the request got here (a fenced request is still wrapped).
+        if let Some(terminal_id) = self.hibernation_writer_target(&request.method) {
+            if let Err(blocked) = self.wake_pane_for_writer(&terminal_id, Instant::now()) {
+                return responses::encode_error(request.id, blocked.code, blocked.message);
+            }
+        }
+
         let response = match request.method {
             Method::ServerStop(_) => {
                 self.state.should_quit = true;
@@ -2256,6 +2276,11 @@ impl App {
                 };
             }
             Method::PaneSendKeys(params) => return self.handle_pane_send_keys(request.id, params),
+            Method::PaneHibernate(target) => return self.handle_pane_hibernate(request.id, target),
+            Method::PaneWake(target) => return self.handle_pane_wake(request.id, target),
+            Method::PaneSetHibernatePin(params) => {
+                return self.handle_pane_set_hibernate_pin(request.id, params);
+            }
             Method::IntegrationList(_) => {
                 return self.handle_integration_list(request.id);
             }

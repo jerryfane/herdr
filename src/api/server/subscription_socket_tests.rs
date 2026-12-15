@@ -244,6 +244,8 @@ fn reply_to_probe(request: ApiRequestMessage) {
                 scroll: None,
                 alternate_screen: false,
                 revision: 0,
+                hibernated: false,
+                hibernated_since_unix_ms: None,
             },
         },
         Method::PaneRead(_) => ResponseResult::PaneRead {

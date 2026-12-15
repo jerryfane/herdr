@@ -2856,6 +2856,12 @@ fn nul_terminated_utf16_to_string(buffer: &[u16]) -> String {
     String::from_utf16_lossy(&buffer[..len])
 }
 
+/// Session command lines are not read on Windows; idle hibernation treats the
+/// pane's processes as unknown and keeps the agent awake.
+pub fn session_process_commands(_child_pid: u32) -> Option<Vec<super::SessionProcess>> {
+    None
+}
+
 pub fn session_processes(child_pid: u32) -> Vec<u32> {
     if child_pid == 0 {
         return Vec::new();

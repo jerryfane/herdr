@@ -723,6 +723,19 @@ impl AppEvent {
         )
     }
 
+    /// The pane an agent's own report (a hook or a self-reported shell return)
+    /// is about.
+    pub(crate) fn agent_report_pane_id(&self) -> Option<PaneId> {
+        match self {
+            Self::HookStateReported { pane_id, .. }
+            | Self::HookMetadataReported { pane_id, .. }
+            | Self::HookAuthorityCleared { pane_id, .. }
+            | Self::HookAgentReleased { pane_id, .. }
+            | Self::ReportedAgentShellReturned { pane_id, .. } => Some(*pane_id),
+            _ => None,
+        }
+    }
+
     pub(crate) fn detector_runtime(&self) -> Option<(PaneId, Option<u64>)> {
         match self {
             Self::AgentProcessDetected {

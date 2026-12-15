@@ -749,6 +749,21 @@ pub(crate) fn qualify_remote_event(
             workspace_id,
             ..
         }
+        | EventData::PaneHibernated {
+            pane_id,
+            workspace_id,
+            ..
+        }
+        | EventData::PaneWoke {
+            pane_id,
+            workspace_id,
+            ..
+        }
+        | EventData::PaneWakeFailed {
+            pane_id,
+            workspace_id,
+            ..
+        }
         | EventData::PaneAgentStatusChanged {
             pane_id,
             workspace_id,
@@ -927,6 +942,17 @@ mod tests {
             EventKind::AgentBackgroundWorkChanged => json!({
                 "type": "agent_background_work_changed", "pane_id": "w1:p1",
                 "background_work": {"subagents": 2, "reviews": 1, "ci_checks": 0},
+            }),
+            EventKind::PaneHibernated => json!({
+                "type": "pane_hibernated", "pane_id": "w1:p1", "workspace_id": "w1",
+                "agent": "omp", "hibernated_since_unix_ms": 1,
+            }),
+            EventKind::PaneWoke => json!({
+                "type": "pane_woke", "pane_id": "w1:p1", "workspace_id": "w1", "agent": "omp",
+            }),
+            EventKind::PaneWakeFailed => json!({
+                "type": "pane_wake_failed", "pane_id": "w1:p1", "workspace_id": "w1",
+                "agent": "omp", "error": "agent did not start", "attempts": 3,
             }),
         };
         EventEnvelope {

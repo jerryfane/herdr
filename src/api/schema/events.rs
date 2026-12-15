@@ -115,6 +115,18 @@ pub enum Subscription {
     /// advertising `agent_background_work`).
     #[serde(rename = "agent.background_work_changed")]
     AgentBackgroundWorkChanged {},
+    /// An idle agent was stopped and its pane kept (servers advertising
+    /// `pane_hibernation`).
+    #[serde(rename = "pane.hibernated")]
+    PaneHibernated {},
+    /// A hibernated agent is running again (servers advertising
+    /// `pane_hibernation`).
+    #[serde(rename = "pane.woke")]
+    PaneWoke {},
+    /// A hibernated agent could not be relaunched; the pane stays hibernated
+    /// (servers advertising `pane_hibernation`).
+    #[serde(rename = "pane.wake_failed")]
+    PaneWakeFailed {},
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -255,6 +267,9 @@ pub enum EventKind {
     AgentTopicsChanged,
     PromptLogChanged,
     AgentBackgroundWorkChanged,
+    PaneHibernated,
+    PaneWoke,
+    PaneWakeFailed,
 }
 
 impl EventKind {
@@ -290,6 +305,9 @@ impl EventKind {
             EventKind::AgentTopicsChanged => "agent.topics.changed",
             EventKind::PromptLogChanged => "prompt_log.changed",
             EventKind::AgentBackgroundWorkChanged => "agent.background_work_changed",
+            EventKind::PaneHibernated => "pane.hibernated",
+            EventKind::PaneWoke => "pane.woke",
+            EventKind::PaneWakeFailed => "pane.wake_failed",
         }
     }
 }
@@ -326,6 +344,9 @@ pub const KNOWN_EVENT_KINDS: &[EventKind] = &[
     EventKind::AgentTopicsChanged,
     EventKind::PromptLogChanged,
     EventKind::AgentBackgroundWorkChanged,
+    EventKind::PaneHibernated,
+    EventKind::PaneWoke,
+    EventKind::PaneWakeFailed,
 ];
 
 pub const PLUGIN_HOOK_EVENT_KINDS: &[EventKind] = &[
@@ -741,5 +762,33 @@ pub enum EventData {
     AgentBackgroundWorkChanged {
         pane_id: String,
         background_work: Option<super::agents::AgentBackgroundWork>,
+    },
+    /// The idle agent in `pane_id` was stopped and the pane kept with its
+    /// history (`pane.hibernated`). Input to the pane resumes it.
+    PaneHibernated {
+        pane_id: String,
+        workspace_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+        /// Unix timestamp in milliseconds.
+        hibernated_since_unix_ms: u64,
+    },
+    /// The hibernated agent in `pane_id` is running again (`pane.woke`).
+    PaneWoke {
+        pane_id: String,
+        workspace_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+    },
+    /// Every relaunch of the hibernated agent in `pane_id` failed
+    /// (`pane.wake_failed`). The pane stays hibernated with `error` as its
+    /// restore error; the next input tries again.
+    PaneWakeFailed {
+        pane_id: String,
+        workspace_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+        error: String,
+        attempts: u32,
     },
 }

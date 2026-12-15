@@ -30,6 +30,24 @@ impl TerminalRuntime {
         self.0.shutdown();
     }
 
+    /// Stop the pane without blocking the caller: SIGTERM `agent_pids`, wait up to
+    /// `grace` for them on a background thread, then shut the session down as
+    /// [`Self::shutdown`] does. The pane's exit is reported as usual.
+    pub fn shutdown_gracefully_in_background(
+        self,
+        agent_pids: Vec<u32>,
+        grace: std::time::Duration,
+    ) {
+        let spawned = std::thread::Builder::new()
+            .name("herdr-pane-stop".into())
+            .spawn(move || self.0.shutdown_after_grace(&agent_pids, grace));
+        // A thread that never started drops the runtime, and dropping a runtime
+        // shuts its session down, so the pane still stops.
+        if let Err(err) = spawned {
+            tracing::warn!(err = %err, "failed to start the graceful pane stop thread");
+        }
+    }
+
     #[cfg(unix)]
     pub fn duplicate_handoff_fd(&self) -> std::io::Result<std::os::fd::RawFd> {
         self.0.duplicate_handoff_fd()

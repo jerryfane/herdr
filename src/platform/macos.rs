@@ -1262,6 +1262,29 @@ pub fn process_open_files(pid: u32) -> Vec<PathBuf> {
     paths
 }
 
+/// Every process in `child_pid`'s session with its parent and command line. A
+/// process whose argv cannot be read reports its name. `None` when the session
+/// cannot be read.
+pub fn session_process_commands(child_pid: u32) -> Option<Vec<super::SessionProcess>> {
+    let pids = session_processes(child_pid);
+    if pids.is_empty() {
+        return None;
+    }
+    let processes = pids
+        .into_iter()
+        .filter_map(|pid| {
+            let (name, parent_pid) = process_name_and_parent(pid)?;
+            let command = process_argv(pid).map(|argv| argv.join(" ")).unwrap_or(name);
+            Some(super::SessionProcess {
+                pid,
+                parent_pid,
+                command,
+            })
+        })
+        .collect();
+    Some(processes)
+}
+
 pub fn session_processes(child_pid: u32) -> Vec<u32> {
     if child_pid == 0 {
         return Vec::new();

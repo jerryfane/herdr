@@ -34,6 +34,7 @@ pub(crate) mod creation;
 pub(crate) use creation::input_origin;
 mod custom_commands;
 mod git_refresh;
+pub(crate) mod hibernate;
 mod ids;
 mod popup;
 mod runtime;
@@ -229,6 +230,10 @@ pub struct App {
     pub(crate) loaded_accounts: Vec<crate::config::AccountConfig>,
     /// `[topics]`: the topics-enabled omp build behind `agent.topics.set_enabled`.
     pub(crate) topics_config: crate::config::TopicsConfig,
+    /// `[hibernate]`: idle agent hibernation policy, refreshed on config reload.
+    pub(crate) hibernate_config: crate::config::HibernateConfig,
+    /// Idle-hibernation bookkeeping: per-terminal input marks and the next sweep.
+    pub(crate) hibernate_sweep: crate::app::hibernate::HibernateSweep,
     /// `when_idle` Topics switches armed at their agent's idle transition: when,
     /// and the pane's user input mark then. Applied after `TOPICS_SWITCH_QUIET`
     /// only if that mark has not moved.
@@ -839,6 +844,8 @@ impl App {
             loaded_host_cursor: config.ui.host_cursor,
             loaded_accounts: config.accounts.clone(),
             topics_config: config.topics.clone(),
+            hibernate_config: config.hibernate.clone(),
+            hibernate_sweep: crate::app::hibernate::HibernateSweep::default(),
             topics_switch_armed: std::collections::HashMap::new(),
             topics_busy_input_mark: std::collections::HashMap::new(),
             agent_metadata_deadline: None,
@@ -1019,6 +1026,11 @@ impl App {
         replace_target: bool,
     ) -> Option<Arc<crate::api::input_registry::DirectInputTarget>> {
         let registry = self.direct_input.as_ref()?;
+        // A hibernated pane's writes go through the app, which wakes it first.
+        if self.terminal_is_hibernated(terminal_id) {
+            registry.unregister_terminal(terminal_id);
+            return None;
+        }
         let runtime = self.terminal_runtimes.get(terminal_id)?;
         let target = if replace_target {
             crate::api::input_registry::DirectInputTarget::new(
@@ -1060,6 +1072,9 @@ impl App {
             for tab in &ws.tabs {
                 for (&pane_id, pane) in &tab.panes {
                     let terminal_id = &pane.attached_terminal_id;
+                    if self.terminal_is_hibernated(terminal_id) {
+                        continue;
+                    }
                     let target = if let Some(existing) = targets.get(terminal_id) {
                         Arc::clone(existing)
                     } else {
@@ -1416,6 +1431,9 @@ impl App {
         // Applies to panes started from now on; running panes keep their fence.
         if !invalid_section("fence") {
             crate::fence::set_config(&config.fence);
+        }
+        if !invalid_section("hibernate") {
+            self.hibernate_config = config.hibernate.clone();
         }
         if !invalid_section("topics") {
             self.topics_config = config.topics.clone();

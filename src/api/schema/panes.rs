@@ -777,6 +777,15 @@ crate::cli::projection::cli_params! {
     }
 }
 
+/// `pane.set_hibernate_pin`: `pinned: true` keeps the pane's agent from being
+/// hibernated. Pinning does not wake an agent that is already hibernated; use
+/// `pane.wake` for that.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneSetHibernatePinParams {
+    pub pane_id: String,
+    pub pinned: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PaneInfo {
     pub pane_id: String,
@@ -793,6 +802,14 @@ pub struct PaneInfo {
     /// fails with `pane_unavailable`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_error: Option<String>,
+    /// The pane's idle agent was stopped to free memory; the pane keeps its
+    /// saved screen and any write, key or `pane.wake` relaunches the agent on
+    /// its session. Absent while the agent runs (`capabilities.pane_hibernation`).
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub hibernated: bool,
+    /// When the agent was hibernated, in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hibernated_since_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

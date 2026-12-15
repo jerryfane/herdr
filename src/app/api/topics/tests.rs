@@ -71,7 +71,7 @@ fn send(app: &mut App, method: Method) -> Value {
 }
 
 /// An `agent.topics.*` request answered from its worker thread.
-fn topics(app: &App, method: Method) -> Value {
+fn topics(app: &mut App, method: Method) -> Value {
     let (respond_to, response) = std::sync::mpsc::channel();
     app.handle_deferred_topics_request(
         Request {
@@ -160,7 +160,7 @@ fn the_control_token_never_leaves_server_memory() {
     let response = send(&mut app, Method::PaneReportAgentControl(params.clone()));
     assert!(response.get("result").is_some(), "{response}");
     // Exercise the topics path so its events and logs exist too.
-    let listed = topics(&app, list(&pane));
+    let listed = topics(&mut app, list(&pane));
     assert_eq!(listed["result"]["topics"], json!([]), "{listed}");
 
     let mut outputs = vec![
@@ -206,7 +206,7 @@ fn topics_list_tells_an_unreachable_agent_from_one_without_topics() {
     let (mut app, pane, _) = omp_app(&session.path, omp);
 
     // Nothing offered yet.
-    let response = topics(&app, list(&pane));
+    let response = topics(&mut app, list(&pane));
     assert_eq!(
         response["error"]["code"], "topics_unreachable",
         "{response}"
@@ -217,17 +217,17 @@ fn topics_list_tells_an_unreachable_agent_from_one_without_topics() {
         &mut app,
         Method::PaneReportAgentControl(report(&pane, Some(&fake.path), omp, Some(omp))),
     );
-    let response = topics(&app, list(&pane));
+    let response = topics(&mut app, list(&pane));
     assert_eq!(response["result"]["type"], "agent_topics", "{response}");
     assert_eq!(response["result"]["topics"], json!([]));
 
     // The socket went away under a still-registered endpoint: the kept list
     // still answers, and turns stale once the refresh behind it fails.
     drop(fake);
-    let response = topics(&app, list(&pane));
+    let response = topics(&mut app, list(&pane));
     assert_eq!(response["result"]["topics"], json!([]), "{response}");
     eventually("the kept list turns stale", || {
-        topics(&app, list(&pane))["result"]["stale"] == true
+        topics(&mut app, list(&pane))["result"]["stale"] == true
     });
 }
 
@@ -385,7 +385,7 @@ fn a_topic_change_from_the_agent_becomes_an_agent_topics_changed_event() {
         Method::PaneReportAgentControl(report(&pane, Some(&fake.path), omp, Some(omp))),
     );
     // The first topics request also subscribes to the agent's changes.
-    topics(&app, list(&pane));
+    topics(&mut app, list(&pane));
     received(&fake, "subscribe");
     fake.updates
         .send(json!({"id": "Plan", "ownerId": "o", "parentSessionId": "p", "reason": "spawned"}))
@@ -448,7 +448,7 @@ fn after_a_handoff_the_agents_re_report_restores_its_topics_idempotently() {
     app.state = std::mem::replace(&mut old.state, crate::app::AppState::test_new());
     app.agent_controls.inspected_pid_for_test = Some(Some(omp));
     drop(old);
-    let response = topics(&app, list(&pane));
+    let response = topics(&mut app, list(&pane));
     assert_eq!(
         response["error"]["code"], "topics_unreachable",
         "{response}"
@@ -458,7 +458,7 @@ fn after_a_handoff_the_agents_re_report_restores_its_topics_idempotently() {
     let response = send(&mut app, Method::PaneReportAgentControl(offer.clone()));
     assert!(response.get("result").is_some(), "{response}");
     let generation = app.agent_controls.handle(&terminal).unwrap().generation;
-    let response = topics(&app, list(&pane));
+    let response = topics(&mut app, list(&pane));
     assert_eq!(response["result"]["topics"], json!([]), "{response}");
 
     // The same offer again changes nothing and announces nothing.
@@ -544,7 +544,7 @@ fn a_session_report_naming_another_process_is_accepted_and_moves_no_control() {
         app.agent_controls.handle(&terminal).unwrap().endpoint.pid,
         omp
     );
-    let listed = topics(&app, list(&pane));
+    let listed = topics(&mut app, list(&pane));
     assert_eq!(listed["result"]["topics"], json!([]), "{listed}");
 }
 
@@ -686,11 +686,11 @@ fn the_owner_acts_on_suggestions_as_owner_and_a_repeat_is_a_success() {
     let (_session, mut app, pane) = offered("sg-owner", &fake);
     // The first topics request also subscribes to the agent's changes; wait
     // for it before the commands, whose frames `received` skips past.
-    topics(&app, list(&pane));
+    topics(&mut app, list(&pane));
     received(&fake, "subscribe");
 
     let accepted = topics(
-        &app,
+        &mut app,
         wire(
             "agent.topics.accept_suggestion",
             json!({"target": pane, "suggestion_id": "sg_1"}),
@@ -710,7 +710,7 @@ fn the_owner_acts_on_suggestions_as_owner_and_a_repeat_is_a_success() {
 
     // A repeat answers the same topic as a success.
     let again = topics(
-        &app,
+        &mut app,
         wire(
             "agent.topics.accept_suggestion",
             json!({"target": pane, "suggestion_id": "sg_again"}),
@@ -720,7 +720,7 @@ fn the_owner_acts_on_suggestions_as_owner_and_a_repeat_is_a_success() {
     assert_eq!(again["result"]["topic_id"], "T1", "{again}");
 
     let dismissed = topics(
-        &app,
+        &mut app,
         wire(
             "agent.topics.dismiss_suggestion",
             json!({"target": pane, "suggestion_id": "sg_2"}),
@@ -734,7 +734,7 @@ fn the_owner_acts_on_suggestions_as_owner_and_a_repeat_is_a_success() {
     );
     assert_eq!(received(&fake, "topics_dismiss_suggestion")["by"], "owner");
     let again = topics(
-        &app,
+        &mut app,
         wire(
             "agent.topics.dismiss_suggestion",
             json!({"target": pane, "suggestion_id": "sg_again"}),
@@ -742,7 +742,10 @@ fn the_owner_acts_on_suggestions_as_owner_and_a_repeat_is_a_success() {
     );
     assert_eq!(again["result"]["already_dismissed"], true, "{again}");
 
-    let organised = topics(&app, wire("agent.topics.organise", json!({"target": pane})));
+    let organised = topics(
+        &mut app,
+        wire("agent.topics.organise", json!({"target": pane})),
+    );
     assert_eq!(
         organised["result"],
         json!({"type": "agent_topics_organise_started", "agent": "omp", "pane_id": pane,
@@ -753,7 +756,7 @@ fn the_owner_acts_on_suggestions_as_owner_and_a_repeat_is_a_success() {
 
     // The guest gate names a guest; herdr passes the name as `by`.
     topics(
-        &app,
+        &mut app,
         Method::AgentTopicsOrganise(crate::api::schema::AgentTopicsOrganiseParams {
             target: pane.clone(),
             acting_guest: Some("Ana (via HerdrUp)".into()),
@@ -811,14 +814,14 @@ fn a_suggestion_refusal_keeps_the_agents_code() {
         };
         json!({"success": false, "error": format!("refused: {code}"), "code": code})
     });
-    let (_session, app, pane) = offered("sg-codes", &fake);
+    let (_session, mut app, pane) = offered("sg-codes", &fake);
     for code in [
         "suggestion_not_found",
         "invalid_message_ids",
         "topics_disabled",
     ] {
         let response = topics(
-            &app,
+            &mut app,
             wire(
                 "agent.topics.accept_suggestion",
                 json!({"target": pane, "suggestion_id": code}),
@@ -828,14 +831,17 @@ fn a_suggestion_refusal_keeps_the_agents_code() {
         assert_eq!(response["error"]["message"], format!("refused: {code}"));
     }
     let response = topics(
-        &app,
+        &mut app,
         wire(
             "agent.topics.dismiss_suggestion",
             json!({"target": pane, "suggestion_id": "already_accepted"}),
         ),
     );
     assert_eq!(response["error"]["code"], "already_accepted", "{response}");
-    let response = topics(&app, wire("agent.topics.organise", json!({"target": pane})));
+    let response = topics(
+        &mut app,
+        wire("agent.topics.organise", json!({"target": pane})),
+    );
     assert_eq!(response["error"]["code"], "organise_running", "{response}");
 }
 
@@ -856,11 +862,11 @@ fn an_oversized_seed_refuses_the_accept_and_the_suggestion_stays_open() {
         }
     });
     let (_session, mut app, pane) = offered("sg-seed", &fake);
-    topics(&app, list(&pane));
+    topics(&mut app, list(&pane));
     received(&fake, "subscribe");
 
     let response = topics(
-        &app,
+        &mut app,
         wire(
             "agent.topics.accept_suggestion",
             json!({"target": pane, "suggestion_id": "sg_big"}),
@@ -876,7 +882,7 @@ fn an_oversized_seed_refuses_the_accept_and_the_suggestion_stays_open() {
         "sg_big"
     );
 
-    let response = topics(&app, list(&pane));
+    let response = topics(&mut app, list(&pane));
     assert_eq!(
         response["result"]["suggestions"][0]["suggestion_id"], "sg_big",
         "{response}"
@@ -904,7 +910,7 @@ fn an_oversized_seed_refuses_the_accept_and_the_suggestion_stays_open() {
 fn a_topic_that_never_started_is_an_agent_topics_change_naming_the_suggestion() {
     let fake = FakeControl::start("sg-late", empty_topics);
     let (_session, mut app, pane) = offered("sg-late", &fake);
-    topics(&app, list(&pane));
+    topics(&mut app, list(&pane));
     received(&fake, "subscribe");
 
     fake.updates
@@ -942,8 +948,8 @@ fn topics_list_passes_only_open_suggestions_through() {
                 "state": "dismissed"},
         ]}})
     });
-    let (_session, app, pane) = offered("sg-list", &fake);
-    let response = topics(&app, list(&pane));
+    let (_session, mut app, pane) = offered("sg-list", &fake);
+    let response = topics(&mut app, list(&pane));
     assert_eq!(
         response["result"]["suggestions"],
         json!([{"suggestion_id": "sg_open", "title": "Release notes",
@@ -954,8 +960,8 @@ fn topics_list_passes_only_open_suggestions_through() {
 
     // An omp without suggestions lists none rather than an empty list.
     let older = FakeControl::start("sg-list-0", empty_topics);
-    let (_session, app, pane) = offered("sg-list-0", &older);
-    let response = topics(&app, list(&pane));
+    let (_session, mut app, pane) = offered("sg-list-0", &older);
+    let response = topics(&mut app, list(&pane));
     assert_eq!(response["result"]["topics"], json!([]), "{response}");
     assert!(
         response["result"].get("suggestions").is_none(),
@@ -972,9 +978,9 @@ fn an_omp_without_suggestions_answers_topics_unsupported() {
             json!({"success": false, "error": "Unknown command."})
         }
     });
-    let (_session, app, pane) = offered("sg-old", &fake);
+    let (_session, mut app, pane) = offered("sg-old", &fake);
     let response = topics(
-        &app,
+        &mut app,
         wire(
             "agent.topics.dismiss_suggestion",
             json!({"target": pane, "suggestion_id": "sg_1"}),
@@ -1059,7 +1065,7 @@ fn handle_next_topics_change(app: &mut App) {
 fn a_busy_agent_is_answered_from_the_kept_list_and_a_refresh_follows() {
     let (agent, fake) = BusyAgent::start("cache-busy", json!([omp_topic("Plan", "Plan", "idle")]));
     let (_session, mut app, pane) = offered("cache-busy", &fake);
-    let first = topics(&app, list(&pane));
+    let first = topics(&mut app, list(&pane));
     assert_eq!(first["result"]["topics"][0]["topic_id"], "Plan", "{first}");
     assert_eq!(first["result"]["stale"], false, "{first}");
     let as_of = first["result"]["as_of_unix_ms"].as_u64().unwrap();
@@ -1073,7 +1079,7 @@ fn a_busy_agent_is_answered_from_the_kept_list_and_a_refresh_follows() {
         omp_topic("Ship", "Ship it", "running"),
     ]);
     let asked = Instant::now();
-    let kept = topics(&app, list(&pane));
+    let kept = topics(&mut app, list(&pane));
     assert!(
         asked.elapsed() < Duration::from_secs(1),
         "the kept list answers without waiting for the agent"
@@ -1093,7 +1099,7 @@ fn a_busy_agent_is_answered_from_the_kept_list_and_a_refresh_follows() {
     assert_eq!(changes[0]["reason"], "listed");
     assert_eq!(changes[0]["topic_id"], "");
     assert_eq!(changes[0]["pane_id"], pane);
-    let fresh = topics(&app, list(&pane));
+    let fresh = topics(&mut app, list(&pane));
     assert_eq!(fresh["result"]["topics"][1]["topic_id"], "Ship", "{fresh}");
     assert_eq!(fresh["result"]["stale"], false, "{fresh}");
     assert!(fresh["result"]["as_of_unix_ms"].as_u64().unwrap() >= as_of);
@@ -1118,7 +1124,7 @@ fn before_the_agent_first_answers_the_list_comes_from_the_session_file() {
         Method::PaneReportAgentControl(report(&pane, Some(&fake.path), omp, Some(omp))),
     );
 
-    let seeded = topics(&app, list(&pane));
+    let seeded = topics(&mut app, list(&pane));
     assert_eq!(seeded["result"]["stale"], true, "{seeded}");
     assert_eq!(
         seeded["result"]["topics"],
@@ -1130,7 +1136,7 @@ fn before_the_agent_first_answers_the_list_comes_from_the_session_file() {
     agent.set_busy(false);
     handle_next_topics_change(&mut app);
     assert_eq!(emitted_topic_changes(&app)[0]["reason"], "listed");
-    let live = topics(&app, list(&pane));
+    let live = topics(&mut app, list(&pane));
     assert_eq!(live["result"]["stale"], false, "{live}");
     assert_eq!(live["result"]["topics"][0]["state"], "idle", "{live}");
     assert_eq!(live["result"]["topics"][0]["title"], "Plan the release");
@@ -1141,7 +1147,7 @@ fn a_streamed_change_updates_the_kept_list_while_the_agent_is_busy() {
     let (agent, fake) =
         BusyAgent::start("cache-stream", json!([omp_topic("Plan", "Plan", "idle")]));
     let (_session, mut app, pane) = offered("cache-stream", &fake);
-    topics(&app, list(&pane));
+    topics(&mut app, list(&pane));
     received(&fake, "subscribe");
 
     agent.set_busy(true);
@@ -1151,7 +1157,7 @@ fn a_streamed_change_updates_the_kept_list_while_the_agent_is_busy() {
         )
         .unwrap();
     handle_next_topics_change(&mut app);
-    let kept = topics(&app, list(&pane));
+    let kept = topics(&mut app, list(&pane));
     assert_eq!(kept["result"]["topics"][0]["state"], "running", "{kept}");
     assert_eq!(kept["result"]["stale"], true, "{kept}");
     agent.set_busy(false);
@@ -1179,7 +1185,7 @@ fn list_requests_with_nothing_kept_share_the_one_ask() {
             json!({"success": true, "data": {"topics": [omp_topic("Plan", "Plan", "idle")]}})
         })
     };
-    let (_session, app, pane) = offered("cache-join", &fake);
+    let (_session, mut app, pane) = offered("cache-join", &fake);
     let (respond_to, responses) = std::sync::mpsc::channel();
     for id in ["first", "second"] {
         app.handle_deferred_topics_request(
@@ -1231,8 +1237,8 @@ fn a_list_request_with_nothing_kept_gets_the_answer_of_a_retried_ask() {
             json!({"success": true, "data": {"topics": [omp_topic("Plan", "Plan", "idle")]}})
         })
     };
-    let (_session, app, pane) = offered("cache-retry", &fake);
-    let response = topics(&app, list(&pane));
+    let (_session, mut app, pane) = offered("cache-retry", &fake);
+    let response = topics(&mut app, list(&pane));
     assert_eq!(
         response["result"]["topics"][0]["topic_id"], "Plan",
         "{response}"
@@ -1246,7 +1252,7 @@ fn a_probe_miss_is_unreachable_for_an_agent_with_topics_and_unsupported_otherwis
     let session = Fixture::new("probe-none");
     let (mut app, pane, _) = omp_app(&session.path, omp);
     app.agent_controls.inspected_pid_for_test = Some(None);
-    let response = topics(&app, list(&pane));
+    let response = topics(&mut app, list(&pane));
     assert_eq!(
         response["error"]["code"], "topics_unsupported",
         "{response}"
@@ -1260,7 +1266,7 @@ fn a_probe_miss_is_unreachable_for_an_agent_with_topics_and_unsupported_otherwis
         Method::PaneReportAgentControl(report(&pane, Some(&fake.path), omp, Some(omp))),
     );
     app.agent_controls.inspected_pid_for_test = Some(None);
-    let response = topics(&app, list(&pane));
+    let response = topics(&mut app, list(&pane));
     assert_eq!(
         response["error"]["code"], "topics_unreachable",
         "{response}"
@@ -1274,7 +1280,7 @@ fn a_probe_miss_is_unreachable_for_an_agent_with_topics_and_unsupported_otherwis
     std::fs::write(&child, "{\"type\":\"session\"}\n").unwrap();
     let (mut app, pane, _) = omp_app(&session.path, omp);
     app.agent_controls.inspected_pid_for_test = Some(None);
-    let response = topics(&app, list(&pane));
+    let response = topics(&mut app, list(&pane));
     assert_eq!(
         response["error"]["code"], "topics_unreachable",
         "{response}"
@@ -1295,13 +1301,13 @@ fn topics_list_returns_topics_disabled_when_switch_is_configured_and_topics_are_
 
     // Live omp with `[topics]` configured and `agent_topics_enabled == false`
     // and no control socket: explicitly disabled, not retryable unreachable.
-    let response = topics(&app, list(&pane));
+    let response = topics(&mut app, list(&pane));
     assert_eq!(response["error"]["code"], "topics_disabled", "{response}");
 
     // Even when a probe miss happens and historical disk topic_sessions exist,
     // a topics-disabled seat stays `topics_disabled` instead of prompting retries.
     app.agent_controls.inspected_pid_for_test = Some(None);
-    let response = topics(&app, list(&pane));
+    let response = topics(&mut app, list(&pane));
     assert_eq!(response["error"]["code"], "topics_disabled", "{response}");
 
     // Once Topics is enabled on this seat (e.g. still booting its control socket
@@ -1314,7 +1320,7 @@ fn topics_list_returns_topics_disabled_when_switch_is_configured_and_topics_are_
         .get_mut(&terminal_id)
         .unwrap()
         .agent_topics_enabled = true;
-    let response = topics(&app, list(&pane));
+    let response = topics(&mut app, list(&pane));
     assert_eq!(
         response["error"]["code"], "topics_unreachable",
         "{response}"
@@ -1328,7 +1334,7 @@ fn topics_list_returns_topics_disabled_when_switch_is_configured_and_topics_are_
         .unwrap()
         .agent_topics_enabled = false;
     app.topics_config = crate::config::TopicsConfig::default();
-    let response = topics(&app, list(&pane));
+    let response = topics(&mut app, list(&pane));
     assert_eq!(
         response["error"]["code"], "topics_unreachable",
         "{response}"

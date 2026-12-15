@@ -1113,6 +1113,11 @@ impl App {
                 .foreground_cwd_for_pane(pane_id, &self.terminal_runtimes)
                 .map(|cwd| cwd.display().to_string()),
             restore_error: terminal.restore_error.clone(),
+            hibernated: terminal.hibernation.is_some(),
+            hibernated_since_unix_ms: terminal
+                .hibernation
+                .as_ref()
+                .map(|hibernation| hibernation.since_unix_ms),
             label: terminal.manual_label.clone(),
             agent: terminal.effective_agent_label().map(str::to_string),
             title: presentation.title,

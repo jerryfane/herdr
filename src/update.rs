@@ -2703,6 +2703,7 @@ mod tests {
                 agent_prompt_expected_occupant: false,
                 guest_folder_share: false,
                 transcript_images: false,
+                pane_hibernation: false,
             }),
         };
         let missing_baseline = crate::api::RuntimeStatus {
@@ -2824,6 +2825,7 @@ mod tests {
                     agent_prompt_expected_occupant: false,
                     guest_folder_share: false,
                     transcript_images: false,
+                    pane_hibernation: false,
                 }),
             },
         };
@@ -3132,6 +3134,7 @@ mod tests {
                     agent_prompt_expected_occupant: false,
                     guest_folder_share: false,
                     transcript_images: false,
+                    pane_hibernation: false,
                 }),
             },
         };

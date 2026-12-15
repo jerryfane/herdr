@@ -95,7 +95,10 @@ const TERMINAL: &[&str] = &[
     "pane.send_input",
     "pane.input.stream",
     "agent.send_keys",
+    "pane.wake",
     // Administer agents.
+    "pane.hibernate",
+    "pane.set_hibernate_pin",
     "agent.groups.set",
     "agent.rename",
     "agent.avatar.set",
@@ -184,6 +187,7 @@ const TERMINAL_CAPABILITIES: &[&str] = &[
     "guest_relabel",
     "guest_relabel_rev",
     "guest_folder_share",
+    "pane_hibernation",
 ];
 
 /// The `agent.read` sources an owner browser may read: never the whole

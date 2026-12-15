@@ -186,7 +186,8 @@ pub(crate) fn federation_method_policy(method_wire_name: &str) -> FederationMeth
         | "agent.topics.organise"
         | "pane.send_text"
         | "pane.send_bracketed_text"
-        | "pane.send_keys" => (AllowedAt(Interact), true),
+        | "pane.send_keys"
+        | "pane.wake" => (AllowedAt(Interact), true),
         // Admin methods with an explicit remote-owned target.
         "agent.focus"
         | "agent.rename"
@@ -202,7 +203,9 @@ pub(crate) fn federation_method_policy(method_wire_name: &str) -> FederationMeth
         | "pane.send_input"
         | "pane.input.set"
         | "pane.rename"
-        | "pane.set_pty_size" => (AllowedAt(Admin), true),
+        | "pane.set_pty_size"
+        | "pane.hibernate"
+        | "pane.set_hibernate_pin" => (AllowedAt(Admin), true),
         // Admin methods whose payload has no remote ownership target.
         "agent.view.set" | "agent.view.clear" => (AllowedAt(Admin), false),
         // Updating the server is the owner's call alone: a peer, at any tier,

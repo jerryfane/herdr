@@ -305,7 +305,7 @@ mod control {
         /// worker thread: the agent may take a while, and the app thread
         /// never waits on it.
         pub(crate) fn handle_deferred_topics_request(
-            &self,
+            &mut self,
             request: Request,
             respond_to: Sender<String>,
         ) {
@@ -374,6 +374,35 @@ mod control {
                     return;
                 }
             };
+            // A request that starts agent work wakes a hibernated agent; one
+            // that only reads or files topics does not.
+            let starts_work = matches!(
+                command,
+                TopicCommand::New { .. }
+                    | TopicCommand::Send { .. }
+                    | TopicCommand::AcceptSuggestion { .. }
+                    | TopicCommand::Organise { .. }
+            );
+            if starts_work {
+                let hibernated = self
+                    .resolve_agent_target(&target)
+                    .ok()
+                    .and_then(|resolved| {
+                        self.state
+                            .terminals
+                            .get_key_value(resolved.terminal_id.as_str())
+                            .map(|(terminal_id, _)| terminal_id.clone())
+                    })
+                    .filter(|terminal_id| self.terminal_is_hibernated(terminal_id));
+                if let Some(terminal_id) = hibernated {
+                    if let Err(blocked) =
+                        self.wake_pane_for_writer(&terminal_id, std::time::Instant::now())
+                    {
+                        let _ = respond_to.send(encode_error(id, blocked.code, blocked.message));
+                        return;
+                    }
+                }
+            }
             let target = match self.topics_target(&target) {
                 Ok(target) => target,
                 Err(error) => {
