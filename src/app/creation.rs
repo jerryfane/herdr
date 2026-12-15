@@ -1119,7 +1119,18 @@ impl App {
                 .as_ref()
                 .map(|hibernation| hibernation.since_unix_ms),
             label: terminal.manual_label.clone(),
-            agent: terminal.effective_agent_label().map(str::to_string),
+            // A hibernated agent has no process to detect; it is still the
+            // agent its resume plan relaunches, so writers and clients that
+            // route by agent kind keep finding it.
+            agent: terminal
+                .effective_agent_label()
+                .map(str::to_string)
+                .or_else(|| {
+                    terminal
+                        .hibernation
+                        .as_ref()
+                        .map(|hibernation| hibernation.plan.agent.clone())
+                }),
             title: presentation.title,
             terminal_title: terminal.terminal_title.clone(),
             terminal_title_stripped: terminal.terminal_title_stripped(),
