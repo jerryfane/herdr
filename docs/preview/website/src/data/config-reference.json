@@ -1761,6 +1761,48 @@
           "description": "Optional absolute path to a config file passed to the topics build as `--config <path>` whenever an agent is launched on it."
         }
       ]
+    },
+    {
+      "id": "hibernate",
+      "title": "Agent hibernation",
+      "keys": [
+        {
+          "key": "hibernate.idle_minutes",
+          "type": "integer",
+          "default": "0",
+          "description": "Minutes an agent must sit idle, with no input to its pane, before Herdr hibernates it: the agent's processes stop while its pane, scrollback, name and session stay. The next input to the pane relaunches the agent into the same session. An agent with running child processes other than `hibernate.helper_commands` stays awake. `0` disables automatic hibernation; `pane.hibernate` still works. Applies on `herdr server reload-config`."
+        },
+        {
+          "key": "hibernate.agents",
+          "type": "array of strings",
+          "default": "[\"omp\"]",
+          "description": "Agent labels eligible for automatic hibernation (for example `omp`, `claude`, `codex`). Only agents whose session Herdr can resume are hibernated."
+        },
+        {
+          "key": "hibernate.pin",
+          "type": "array of strings",
+          "default": "[]",
+          "description": "Agent names or pane ids that are never hibernated automatically. `pane.set_hibernate_pin` pins a single pane at runtime."
+        },
+        {
+          "key": "hibernate.stop_grace_seconds",
+          "type": "integer",
+          "default": "10",
+          "description": "Seconds a hibernating agent gets to exit after SIGTERM before its pane's process group is hung up, terminated and killed."
+        },
+        {
+          "key": "hibernate.history_max_bytes",
+          "type": "integer",
+          "default": "262144",
+          "description": "Newest bytes of the pane's scrollback kept while it is hibernated, saved with the session and replayed when the agent wakes."
+        },
+        {
+          "key": "hibernate.helper_commands",
+          "type": "array of strings",
+          "default": "built-in list",
+          "description": "Command-line substrings of agent child processes that do not keep an agent awake, such as MCP servers, language servers and eval kernels. A child running the same program as a helper parent counts as a helper; anything else a helper starts (a kernel running `cargo test`) keeps the agent awake. Setting the key replaces the built-in list (`mcp`, `language-server`, `rust-analyzer`, `gopls`, `ipykernel`, `jupyter`, `__omp_worker_js_eval_process`, `omp-python-runner`)."
+        }
+      ]
     }
   ]
 }
