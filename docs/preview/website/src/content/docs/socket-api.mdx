@@ -117,7 +117,7 @@ Raw socket method names use dot notation:
 | Workspace | `workspace.create`, `workspace.list`, `workspace.get`, `workspace.focus`, `workspace.rename`, `workspace.move`, `workspace.move_block`, `workspace.report_metadata`, `workspace.close` |
 | Worktree | `worktree.list`, `worktree.create`, `worktree.open`, `worktree.remove` |
 | Tab | `tab.create`, `tab.list`, `tab.get`, `tab.focus`, `tab.rename`, `tab.move`, `tab.close` |
-| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.rename`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.read`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
+| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.rename`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.read`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output`, `pane.hibernate`, `pane.wake`, `pane.set_hibernate_pin` |
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
 | Agent | `agent.list`, `agent.get`, `agent.read`, `agent.transcript`, `agent.transcript.image`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.wait`, `agent.rename`, `agent.avatar.set`, `agent.avatar.get`, `agent.groups.get`, `agent.groups.set`, `agent.focus`, `agent.start`, `agent.transfer_session`, `agent.view.set`, `agent.view.clear` |
@@ -956,6 +956,8 @@ External tools rely on these two fields: workspace-janitor protects `agent_sessi
 
 `pane.get`, `pane.list`, `agent.get`, and `agent.list` also expose `foreground_cwd` when Herdr can resolve the cwd of the process currently controlling the pane PTY. The existing `cwd` field remains the pane/workspace cwd used for labels, follow-cwd behavior, and restored session state.
 
+Servers that advertise `capabilities.pane_hibernation` in `ping` can hibernate an idle agent: its processes stop while its pane, terminal identity, scrollback, agent name, and session stay, and the next write relaunches it into the same session over the saved scrollback. `[hibernate] idle_minutes` turns on automatic hibernation (see the [config reference](/docs/config-reference/)). `pane.hibernate` with `pane_id` hibernates an agent now whatever its child processes; it fails with `hibernate_refused` while the agent is `working` or `blocked`, or when its session cannot be resumed, and succeeds unchanged on a pane that is already hibernated. `pane.wake` with `pane_id` relaunches it. `pane.set_hibernate_pin` with `pane_id` and `pinned` keeps a pane's agent from being hibernated automatically; pinning does not wake an agent that is already hibernated. All three return the pane as `pane_info`. While an agent is hibernated or waking, `pane.get`, `pane.list`, `agent.get`, and `agent.list` report `hibernated: true` and `hibernated_since_unix_ms`; both are omitted while it runs. `pane.send_text`, `pane.send_bracketed_text`, `pane.send_keys`, `pane.send_input`, `agent.send_keys`, `agent.prompt`, `pane.wake`, and the `agent.topics.*` requests that start work wake the agent and wait up to 30 seconds for it to reach its prompt, then run. If it is not back by then they fail with `pane_waking`; retry later. Herdr tries a relaunch three times; when every attempt fails the pane stays hibernated with the reason as `restore_error`, `pane.wake_failed` is emitted, and writes fail with `pane_wake_failed` for 30 seconds before the next write tries again. A hibernated pane is saved with the session and restores hibernated.
+
 When a pane cannot be brought back after a restart (its saved directory is gone, or its shell or deferred agent resume fails to start), `pane.get`, `pane.list`, `agent.get`, and `agent.list` keep the pane and its terminal identity and expose the reason as `restore_error`. While nothing runs in that pane, its `agent_status` is `unknown` instead of the state it was saved with, `pane.process_info` fails with `pane_unavailable`, and `agent.prompt` fails with `agent_not_found` and the reason. Restarting the agent clears `restore_error` once it runs again.
 
 `PaneInfo` and `AgentInfo` expose optional `terminal_title` and `terminal_title_stripped` fields. `terminal_title` is the latest OSC 0/2 title after safety normalization. `terminal_title_stripped` removes one recognized leading activity or spinner glyph and following whitespace. These server-owned values are ephemeral across a cold restart and are independent of the metadata `title` and semantic agent state.
@@ -1065,7 +1067,12 @@ Tab event subscriptions include `tab.created`, `tab.closed`, `tab.focused`,
 that workspace.
 Pane event subscriptions include `pane.created`, `pane.updated`, `pane.closed`, `pane.focused`,
 `pane.moved`, `pane.exited`, `pane.agent_detected`,
-`pane.output_matched`, `pane.agent_status_changed`, and `pane.scroll_changed`.
+`pane.output_matched`, `pane.agent_status_changed`, `pane.scroll_changed`,
+`pane.hibernated`, `pane.woke`, and `pane.wake_failed`.
+`pane.hibernated` carries `pane_id`, `workspace_id`, optional `agent`, and
+`hibernated_since_unix_ms`; `pane.woke` carries `pane_id`, `workspace_id`, and
+optional `agent`; `pane.wake_failed` adds the last `error` and the number of
+`attempts`.
 `pane.focused` also reports manual pane selection changes from any client attached
 to this server. It does not move other clients' views, and its payload does not
 identify the client. Selecting an already-selected pane does not emit it again.
