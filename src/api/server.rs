@@ -4001,13 +4001,16 @@ fn request_may_wake_hibernated_pane(method: &Method) -> bool {
 /// and never past the caller's `timeout`. Each attempt is a whole request:
 /// the app checks access again and writes nothing until the agent is back,
 /// so a caller that gave up leaves nothing typed later.
+///
+/// The local socket hands every generic request a `response_write_complete`
+/// receiver; only `server.handoff` reads it, so a waking request drops it.
 fn dispatch_to_app_raw(
     request: Request,
     api_tx: &ApiRequestSender,
     timeout: Option<Duration>,
     response_write_complete: Option<std::sync::mpsc::Receiver<()>>,
 ) -> DispatchOutcome {
-    if response_write_complete.is_some() || !request_may_wake_hibernated_pane(&request.method) {
+    if !request_may_wake_hibernated_pane(&request.method) {
         return dispatch_to_app_once(request, api_tx, timeout, response_write_complete);
     }
     let started = Instant::now();
@@ -4991,6 +4994,59 @@ mod tests {
         let response: SuccessResponse = serde_json::from_str(&read_line(&mut client)).unwrap();
         assert_eq!(response.id, "req_write");
         server_thread.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn local_socket_write_retries_while_pane_wakes() {
+        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let responder = std::thread::spawn(move || {
+            let mut attempts = 0;
+            while let Some(msg) = api_rx.blocking_recv() {
+                assert!(matches!(msg.request.method, Method::PaneSendText(_)));
+                attempts += 1;
+                let response = if attempts < 3 {
+                    error_response_json(
+                        msg.request.id,
+                        crate::app::hibernate::PANE_WAKING,
+                        "agent is waking".into(),
+                    )
+                } else {
+                    serde_json::to_string(&SuccessResponse {
+                        id: msg.request.id,
+                        result: ResponseResult::Ok {},
+                    })
+                    .unwrap()
+                };
+                msg.respond_to.send(response).unwrap();
+            }
+            attempts
+        });
+        // The local socket's generic path always passes a write receiver.
+        let (_response_write_tx, response_write_rx) = std::sync::mpsc::channel();
+
+        let response = handle_request_with_input(
+            Request {
+                id: "req_wake".into(),
+                method: Method::PaneSendText(crate::api::schema::PaneSendTextParams {
+                    pane_id: "pane_1".into(),
+                    text: "hello".into(),
+                    input_source: None,
+                    bracketed: false,
+                }),
+            },
+            &api_tx,
+            None,
+            None,
+            None,
+            Some(response_write_rx),
+            None,
+        );
+        drop(api_tx);
+
+        let response: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(response.id, "req_wake");
+        assert!(matches!(response.result, ResponseResult::Ok {}));
+        assert_eq!(responder.join().unwrap(), 3);
     }
 
     #[test]
