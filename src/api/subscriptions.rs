@@ -368,6 +368,9 @@ impl ActiveSubscription {
             Subscription::AgentBackgroundWorkChanged {} => {
                 Ok(event_subscription(EventKind::AgentBackgroundWorkChanged))
             }
+            Subscription::PaneHibernated {} => Ok(event_subscription(EventKind::PaneHibernated)),
+            Subscription::PaneWoke {} => Ok(event_subscription(EventKind::PaneWoke)),
+            Subscription::PaneWakeFailed {} => Ok(event_subscription(EventKind::PaneWakeFailed)),
             Subscription::PaneOutputMatched {
                 pane_id,
                 source,
@@ -1169,6 +1172,8 @@ mod tests {
             scroll,
             alternate_screen: false,
             revision: 0,
+            hibernated: false,
+            hibernated_since_unix_ms: None,
         }
     }
 

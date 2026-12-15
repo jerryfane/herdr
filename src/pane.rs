@@ -2890,6 +2890,31 @@ fn publish_reported_cwd(
 }
 
 impl PaneRuntime {
+    /// Ask `agent_pids` to exit with SIGTERM and give them up to `grace` before the
+    /// normal session shutdown (HUP, TERM, KILL). Blocks for up to `grace` plus the
+    /// shutdown's own escalation, so callers run it off the event loop.
+    pub fn shutdown_after_grace(mut self, agent_pids: &[u32], grace: std::time::Duration) {
+        if let Some(handle) = self.detect_handle.take() {
+            handle.abort();
+        }
+        if !agent_pids.is_empty() && !grace.is_zero() {
+            crate::platform::signal_processes(agent_pids, crate::platform::Signal::Terminate);
+            let exited = wait_for_processes_to_exit(
+                agent_pids,
+                self.child_pid.load(Ordering::Acquire),
+                self.child_wait_completed.as_deref(),
+                grace,
+            );
+            info!(
+                pane = self.pane_id.raw(),
+                pids = ?agent_pids,
+                exited,
+                "agent stop grace period ended"
+            );
+        }
+        self.shutdown();
+    }
+
     pub fn shutdown(mut self) {
         if let Some(handle) = self.detect_handle.take() {
             handle.abort();

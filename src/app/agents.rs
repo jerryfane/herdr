@@ -1595,6 +1595,8 @@ impl App {
             restore_error: pane
                 .restore_error
                 .filter(|_| self.terminal_restore_failed(terminal)),
+            hibernated: pane.hibernated,
+            hibernated_since_unix_ms: pane.hibernated_since_unix_ms,
             session_transfer: terminal
                 .session_transfer
                 .as_ref()
@@ -1996,6 +1998,8 @@ fn archived_agent_info(
         account_config_dir: None,
         account_unresolved: false,
         restore_error: None,
+        hibernated: false,
+        hibernated_since_unix_ms: None,
         session_transfer: None,
         avatar: avatars.get(&record.terminal_id).cloned(),
         topic_sessions: None,

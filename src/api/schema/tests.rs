@@ -1334,6 +1334,7 @@ fn success_response_round_trips() {
                 agent_prompt_expected_occupant: false,
                 guest_folder_share: false,
                 transcript_images: false,
+                pane_hibernation: false,
             }),
         },
     };
@@ -1466,6 +1467,8 @@ fn worktree_request_and_response_round_trip() {
                 scroll: None,
                 alternate_screen: false,
                 revision: 0,
+                hibernated: false,
+                hibernated_since_unix_ms: None,
             },
             worktree: WorktreeInfo {
                 path: "/worktrees/herdr/worktree-api".into(),
@@ -1914,6 +1917,8 @@ fn create_response_round_trips_with_root_pane() {
                 scroll: None,
                 alternate_screen: false,
                 revision: 0,
+                hibernated: false,
+                hibernated_since_unix_ms: None,
             },
         },
     };
@@ -2233,4 +2238,16 @@ fn guest_invite_schema_enforces_exclusive_selector_and_groups_get_stays_empty_pa
         groups_get_branch["properties"]["params"]["$ref"],
         "#/schemas/request/$defs/EmptyParams"
     );
+}
+
+#[test]
+fn capabilities_from_a_server_without_hibernation_do_not_offer_it() {
+    let mut older =
+        serde_json::to_value(crate::api::server::default_capabilities().unwrap()).unwrap();
+    assert_eq!(older["pane_hibernation"], true);
+    older.as_object_mut().unwrap().remove("pane_hibernation");
+
+    let parsed: ServerCapabilities = serde_json::from_value(older).unwrap();
+
+    assert!(!parsed.pane_hibernation);
 }

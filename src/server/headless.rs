@@ -592,6 +592,8 @@ impl HeadlessServer {
             // one place, after every mutation this tick could make.
             self.app.sync_prompt_log();
             self.app.sync_background_work(now);
+            self.app.run_hibernate_sweep(now);
+            self.app.progress_hibernation_wakes(now);
 
             self.poll_pending_alt_screen_reads(now);
             if self.process_deferred_alt_screen_reads() {
@@ -2048,6 +2050,10 @@ impl HeadlessServer {
         let _ =
             self.app
                 .start_pending_agent_resume_for_terminal(&real_terminal_id, rows, cols, true);
+        // Attaching to a hibernated pane is a request to use it.
+        let _ = self
+            .app
+            .request_pane_wake(&real_terminal_id, Instant::now());
         if let Some(runtime) = self.app.terminal_runtimes.get(&real_terminal_id) {
             runtime.resize(rows, cols, cell_size.width_px, cell_size.height_px);
         }
@@ -2317,6 +2323,18 @@ impl HeadlessServer {
                         })
                 {
                     let internal_terminal_id = self.terminal_id_by_string(&terminal_id);
+                    if let Some(internal_terminal_id) = internal_terminal_id
+                        .as_ref()
+                        .filter(|terminal_id| self.app.terminal_is_hibernated(terminal_id))
+                    {
+                        // Typing into an attached hibernated pane wakes it;
+                        // the bytes themselves are dropped.
+                        if !data.is_empty() {
+                            let terminal_id = internal_terminal_id.clone();
+                            return self.app.request_pane_wake(&terminal_id, Instant::now());
+                        }
+                        return false;
+                    }
                     let attribution_queue =
                         std::sync::Arc::clone(&self.app.byte_zero_attribution_queue);
                     let event_tx = self.app.event_tx.clone();
@@ -2649,6 +2667,23 @@ impl HeadlessServer {
                 else {
                     return false;
                 };
+                // A hibernated pane takes no input: a key, paste or click on it
+                // wakes its agent and is otherwise dropped.
+                if let Some(terminal_id) = self
+                    .app
+                    .pane_terminal_id(workspace_index, runtime_pane_id)
+                    .filter(|terminal_id| self.app.terminal_is_hibernated(terminal_id))
+                {
+                    let popup_blocks_input = self.app.state.popup_pane.is_some()
+                        && self.popup_owner_tab_id == self.shell_tab_id_for_client(client_id);
+                    if !popup_blocks_input
+                        && client_pane_input_wakes_hibernated_pane(&events)
+                        && self.shell_client_views_pane(client_id, workspace_index, runtime_pane_id)
+                    {
+                        return self.app.request_pane_wake(&terminal_id, Instant::now());
+                    }
+                    return false;
+                }
                 let Some(runtime) = self.app.state.runtime_for_pane_in_workspace(
                     &self.app.terminal_runtimes,
                     workspace_index,
@@ -3848,6 +3883,21 @@ fn client_pane_input_releases_press(event: &protocol::ClientPaneInputEvent) -> b
             ..
         }
     )
+}
+
+/// A key press, typed text, paste or click: input that asks a hibernated
+/// pane to wake. Releases, hovering and scrolling do not.
+fn client_pane_input_wakes_hibernated_pane(events: &[protocol::ClientPaneInputEvent]) -> bool {
+    events.iter().any(|event| match event {
+        protocol::ClientPaneInputEvent::Key { kind, .. } => {
+            !matches!(kind, protocol::ClientKeyKind::Release)
+        }
+        protocol::ClientPaneInputEvent::TextCommit(text)
+        | protocol::ClientPaneInputEvent::Paste(text) => !text.is_empty(),
+        protocol::ClientPaneInputEvent::Mouse { kind, .. } => {
+            matches!(kind, protocol::ClientMouseKind::Down(_))
+        }
+    })
 }
 
 fn client_pane_input_has_interaction(events: &[protocol::ClientPaneInputEvent]) -> bool {

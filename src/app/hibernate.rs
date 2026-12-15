@@ -1,0 +1,1657 @@
+//! Idle agent hibernation: stop an idle agent's processes while keeping its
+//! pane, history and session, and relaunch it into the same session when input
+//! arrives.
+//!
+//! The sweep runs from the server tick, never from rendering. A pane is
+//! examined in two steps: cheap terminal-state checks for every runtime, then a
+//! process-table read only for panes that passed them.
+
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use crate::api::schema::{
+    EventData, EventEnvelope, EventKind, Method, PaneSetHibernatePinParams, PaneTarget,
+    ResponseResult,
+};
+use crate::config::HibernateConfig;
+use crate::detect::AgentState;
+use crate::platform::SessionProcess;
+use crate::terminal::{Hibernation, HibernationPhase, TerminalId, TerminalState};
+
+use super::api::responses::{encode_error, encode_success};
+use super::App;
+
+fn hibernation_pane_not_found(id: String, pane_id: &str) -> String {
+    encode_error(id, "pane_not_found", format!("pane {pane_id} not found"))
+}
+
+/// How often idle panes are looked for.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+/// How long one relaunch may take to bring the agent back to its idle prompt.
+const WAKE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Delay before the second and third relaunch attempts.
+const WAKE_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(20)];
+const WAKE_ATTEMPTS: u8 = WAKE_RETRY_DELAYS.len() as u8 + 1;
+/// How long a stopping terminal may take to report its exit before its
+/// processes are killed and the pane counts as hibernated anyway.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long after a wake gave up a writer is told so instead of starting
+/// another wake, so the writer's own retries cannot restart it.
+const WAKE_FAILURE_HOLD: Duration = Duration::from_secs(30);
+
+/// Error code for a write to a pane whose agent is still coming back.
+pub(crate) const PANE_WAKING: &str = "pane_waking";
+/// Error code for a write to a pane whose agent could not be woken.
+pub(crate) const PANE_WAKE_FAILED: &str = "pane_wake_failed";
+
+/// Sweep bookkeeping: when the next sweep is due, when each terminal last saw
+/// user input, and which terminals are stopping or waking.
+#[derive(Debug, Default)]
+pub(crate) struct HibernateSweep {
+    next_sweep_at: Option<Instant>,
+    /// The runtime's user-input mark at the last sweep, and since when it has
+    /// been unchanged.
+    input_marks: HashMap<TerminalId, ((u64, u64), Instant)>,
+    /// Terminals in `Waking` or `RetryWait`, so the tick touches only them.
+    waking: HashSet<TerminalId>,
+    /// Terminals in `Draining`, with what to kill if their exit never comes.
+    draining: HashMap<TerminalId, DrainWatch>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DrainWatch {
+    deadline: Instant,
+    shell_pid: Option<u32>,
+    agent_pid: Option<u32>,
+}
+
+/// One `Waking` phase, as [`App::check_wake_attempt`] reads it.
+#[derive(Debug, Clone, Copy)]
+struct WakeAttempt {
+    attempt: u8,
+    launched_at: Instant,
+    agent_seen: bool,
+    state_seq: u64,
+}
+
+/// Why a writer cannot reach a hibernated pane's agent yet: an API error
+/// code ([`PANE_WAKING`] or [`PANE_WAKE_FAILED`]) and its message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WakeBlocked {
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+}
+
+/// Whether `terminal` may be hibernated by the idle sweep, judged from its
+/// state alone. The process check comes after (see [`has_blocking_processes`]).
+pub(crate) fn hibernate_candidate(
+    terminal: &TerminalState,
+    public_pane_id: Option<&str>,
+    input_quiet_for: Duration,
+    now_unix_ms: u64,
+    config: &HibernateConfig,
+) -> bool {
+    if !config.enabled() || terminal.hibernation.is_some() || terminal.hibernate_pin {
+        return false;
+    }
+    let pinned = |value: &str| config.pin.iter().any(|pin| pin == value);
+    if terminal.agent_name.as_deref().is_some_and(pinned) || public_pane_id.is_some_and(pinned) {
+        return false;
+    }
+    let Some(label) = terminal.effective_agent_label() else {
+        return false;
+    };
+    if !config.agents.iter().any(|agent| agent == label) {
+        return false;
+    }
+    if terminal.state != AgentState::Idle || terminal.input_pending {
+        return false;
+    }
+    let idle_for = Duration::from_secs(u64::from(config.idle_minutes) * 60);
+    // A restored agent preset to idle has no stamp; the input window still
+    // bounds it, as it starts at the first sweep that saw the pane.
+    if terminal
+        .agent_status_since_unix_ms
+        .is_some_and(|since| now_unix_ms.saturating_sub(since) < idle_for.as_millis() as u64)
+    {
+        return false;
+    }
+    input_quiet_for >= idle_for
+        && terminal.current_session_resume().is_some()
+        && !terminal.managed_agent_launch_pending()
+        && terminal.pending_agent_resume_plan.is_none()
+        && !terminal.restart_in_flight()
+        && terminal.session_transfer.is_none()
+        && terminal.restore_error.is_none()
+}
+
+/// Whether the pane's session runs work that must keep its agent awake: any
+/// process other than the shell, the agent and the agent's ancestors that is
+/// not a helper. A helper's command line contains one of `helpers`; a child
+/// running the same executable as a helper parent is a helper too (worker
+/// forks), while anything else a helper starts (a kernel running
+/// `cargo test`) is work.
+pub(crate) fn has_blocking_processes(
+    processes: &[SessionProcess],
+    shell_pid: u32,
+    agent_pid: u32,
+    helpers: &[String],
+) -> bool {
+    let by_pid: HashMap<u32, &SessionProcess> = processes
+        .iter()
+        .map(|process| (process.pid, process))
+        .collect();
+    let mut exempt = HashSet::from([shell_pid, agent_pid]);
+    let mut ancestor = by_pid.get(&agent_pid).map(|process| process.parent_pid);
+    while let Some(pid) = ancestor.filter(|pid| exempt.insert(*pid)) {
+        ancestor = by_pid.get(&pid).map(|process| process.parent_pid);
+    }
+    let names_helper = |command: &str| {
+        helpers
+            .iter()
+            .any(|helper| !helper.is_empty() && command.contains(helper.as_str()))
+    };
+    let executable = |command: &str| {
+        command
+            .split_whitespace()
+            .next()
+            .and_then(|program| program.rsplit('/').next())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let mut helper_memo: HashMap<u32, bool> = HashMap::new();
+    fn is_helper(
+        pid: u32,
+        by_pid: &HashMap<u32, &SessionProcess>,
+        exempt: &HashSet<u32>,
+        names_helper: &dyn Fn(&str) -> bool,
+        executable: &dyn Fn(&str) -> String,
+        memo: &mut HashMap<u32, bool>,
+        depth: usize,
+    ) -> bool {
+        if let Some(known) = memo.get(&pid) {
+            return *known;
+        }
+        let Some(process) = by_pid.get(&pid) else {
+            return false;
+        };
+        let helper = names_helper(&process.command)
+            || (depth < 64
+                && !exempt.contains(&process.parent_pid)
+                && by_pid.get(&process.parent_pid).is_some_and(|parent| {
+                    executable(&parent.command) == executable(&process.command)
+                        && is_helper(
+                            parent.pid,
+                            by_pid,
+                            exempt,
+                            names_helper,
+                            executable,
+                            memo,
+                            depth + 1,
+                        )
+                }));
+        memo.insert(pid, helper);
+        helper
+    }
+    processes.iter().any(|process| {
+        !exempt.contains(&process.pid)
+            && !is_helper(
+                process.pid,
+                &by_pid,
+                &exempt,
+                &names_helper,
+                &executable,
+                &mut helper_memo,
+                0,
+            )
+    })
+}
+
+impl App {
+    /// The idle sweep, at most once per [`SWEEP_INTERVAL`].
+    pub(crate) fn run_hibernate_sweep(&mut self, now: Instant) {
+        if !self.hibernate_config.enabled() {
+            self.hibernate_sweep.next_sweep_at = None;
+            self.hibernate_sweep.input_marks.clear();
+            return;
+        }
+        if self
+            .hibernate_sweep
+            .next_sweep_at
+            .is_some_and(|due| now < due)
+        {
+            return;
+        }
+        self.hibernate_sweep.next_sweep_at = Some(now + SWEEP_INTERVAL);
+
+        let now_unix_ms = super::actions::current_unix_ms();
+        let mut marks = std::mem::take(&mut self.hibernate_sweep.input_marks);
+        let mut candidates = Vec::new();
+        for (terminal_id, runtime) in self.terminal_runtimes.iter() {
+            let mark = runtime.user_input_mark();
+            let quiet_since = match marks.remove(terminal_id) {
+                Some((previous, since)) if previous == mark => since,
+                _ => now,
+            };
+            self.hibernate_sweep
+                .input_marks
+                .insert(terminal_id.clone(), (mark, quiet_since));
+            let Some(terminal) = self.state.terminals.get(terminal_id) else {
+                continue;
+            };
+            // Cheap gates before any id formatting.
+            if terminal.state != AgentState::Idle || terminal.hibernation.is_some() {
+                continue;
+            }
+            let Some((ws_idx, pane_id)) = self.state.pane_location_for_terminal(terminal_id) else {
+                continue;
+            };
+            let public_pane_id = if self.hibernate_config.pin.is_empty() {
+                None
+            } else {
+                self.public_pane_id(ws_idx, pane_id)
+            };
+            if hibernate_candidate(
+                terminal,
+                public_pane_id.as_deref(),
+                now.saturating_duration_since(quiet_since),
+                now_unix_ms,
+                &self.hibernate_config,
+            ) {
+                candidates.push(terminal_id.clone());
+            }
+        }
+
+        for terminal_id in candidates {
+            let Some(agent_pid) = self.idle_agent_pid(&terminal_id) else {
+                continue;
+            };
+            if let Err(err) = self.hibernate_terminal(&terminal_id, Some(agent_pid)) {
+                tracing::debug!(terminal = %terminal_id, err = %err, "idle agent not hibernated");
+            }
+        }
+    }
+
+    /// The pid of the agent in `terminal_id` when its session runs nothing
+    /// but the shell, the agent and helpers. `None` when anything else runs or
+    /// the session cannot be read.
+    fn idle_agent_pid(&self, terminal_id: &TerminalId) -> Option<u32> {
+        let shell_pid = self.terminal_runtimes.get(terminal_id)?.child_pid()?;
+        let (_, _, agent_pid) = crate::detect::identify_agent_process_in_job(
+            &crate::detect::foreground_job(shell_pid)?,
+        )?;
+        let processes = crate::platform::session_process_commands(shell_pid)?;
+        (!has_blocking_processes(
+            &processes,
+            shell_pid,
+            agent_pid,
+            &self.hibernate_config.helper_commands,
+        ))
+        .then_some(agent_pid)
+    }
+
+    /// The agent pid an explicit `pane.hibernate` stops first, if one is found.
+    fn running_agent_pid(&self, terminal_id: &TerminalId) -> Option<u32> {
+        let shell_pid = self.terminal_runtimes.get(terminal_id)?.child_pid()?;
+        crate::detect::identify_agent_process_in_job(&crate::detect::foreground_job(shell_pid)?)
+            .map(|(_, _, pid)| pid)
+    }
+
+    /// `pane.hibernate`: stop the agent in `terminal_id` now, whatever its
+    /// child processes, as long as its session can be resumed.
+    pub(crate) fn hibernate_terminal_now(
+        &mut self,
+        terminal_id: &TerminalId,
+    ) -> Result<(), String> {
+        let agent_pid = self.running_agent_pid(terminal_id);
+        self.hibernate_terminal(terminal_id, agent_pid)
+    }
+
+    /// Snapshot the pane, record its hibernation, then stop its terminal in
+    /// the background: SIGTERM to `agent_pid` and the configured grace period
+    /// before the usual hang-up, terminate and kill.
+    fn hibernate_terminal(
+        &mut self,
+        terminal_id: &TerminalId,
+        agent_pid: Option<u32>,
+    ) -> Result<(), String> {
+        let Some(terminal) = self.state.terminals.get(terminal_id) else {
+            return Err("pane not found".into());
+        };
+        if terminal.hibernation.is_some() {
+            return Err("pane is already hibernated".into());
+        }
+        if terminal.pending_agent_resume_plan.is_some()
+            || terminal.restart_in_flight()
+            || terminal.session_transfer.is_some()
+            || terminal.managed_agent_launch_pending()
+        {
+            return Err("the agent is being relaunched".into());
+        }
+        let Some(((source, agent, session_ref), reported)) = terminal.current_session_resume()
+        else {
+            return Err("the agent has no resumable session".into());
+        };
+        if !terminal.cwd.is_dir() {
+            return Err(format!(
+                "the agent's directory {} is missing",
+                terminal.cwd.display()
+            ));
+        }
+        // As `agent.restart` resumes: the agent's own command keeps its launch
+        // flags unless Herdr picks the account or the build.
+        let reported = reported
+            .filter(|_| {
+                terminal.agent_account.is_none()
+                    && !super::agent_resume::topics_selects_build(agent)
+            })
+            .map(|resume| resume.plan(&terminal.cwd));
+        let Some(plan) = reported.or_else(|| crate::agent_resume::plan(source, agent, session_ref))
+        else {
+            return Err("the agent has no resumable session for its harness".into());
+        };
+        let agent = agent.to_string();
+        let Some(runtime) = self.terminal_runtimes.get(terminal_id) else {
+            return Err("the pane has no running terminal".into());
+        };
+        let shell_pid = runtime.child_pid();
+        let history = runtime.snapshot_history().and_then(|history| {
+            crate::terminal::hibernation::truncate_history_tail(
+                history,
+                self.hibernate_config.history_max_bytes,
+            )
+        });
+
+        let topics_enabled = self.resolve_launch_topics(terminal_id, None);
+        let plan = self.topics_build_plan(plan, topics_enabled);
+        let since_unix_ms = super::actions::current_unix_ms();
+        if let Some(terminal) = self.state.terminals.get_mut(terminal_id) {
+            terminal.hibernation = Some(Hibernation::new(
+                since_unix_ms,
+                history,
+                plan,
+                HibernationPhase::Draining {
+                    wake_requested: false,
+                },
+            ));
+            terminal.revision = terminal.revision.saturating_add(1);
+        }
+        self.hibernate_sweep.input_marks.remove(terminal_id);
+        self.hibernate_sweep.draining.insert(
+            terminal_id.clone(),
+            DrainWatch {
+                deadline: Instant::now() + DRAIN_TIMEOUT,
+                shell_pid,
+                agent_pid,
+            },
+        );
+        let grace = Duration::from_secs(u64::from(self.hibernate_config.stop_grace_seconds));
+        self.stop_terminal_runtime_gracefully(terminal_id, agent_pid.into_iter().collect(), grace);
+        tracing::info!(terminal = %terminal_id, agent = %agent, "hibernating idle agent");
+
+        if let Some((ws_idx, pane_id)) = self.state.pane_location_for_terminal(terminal_id) {
+            if let Some(pane_public_id) = self.public_pane_id(ws_idx, pane_id) {
+                self.emit_event(EventEnvelope {
+                    event: EventKind::PaneHibernated,
+                    data: EventData::PaneHibernated {
+                        pane_id: pane_public_id,
+                        workspace_id: self.public_workspace_id(ws_idx),
+                        agent: Some(agent),
+                        hibernated_since_unix_ms: since_unix_ms,
+                    },
+                });
+            }
+            self.emit_pane_updated(ws_idx, pane_id);
+        }
+        self.schedule_session_save();
+        Ok(())
+    }
+
+    /// The pane's agent was stopped for hibernation and is not starting
+    /// again: its own late reports are stale.
+    pub(crate) fn pane_agent_is_stopped_for_hibernation(
+        &self,
+        pane_id: crate::layout::PaneId,
+    ) -> bool {
+        let Some((_, pane)) = self.find_pane(pane_id) else {
+            return false;
+        };
+        self.state
+            .terminals
+            .get(&pane.attached_terminal_id)
+            .and_then(|terminal| terminal.hibernation.as_ref())
+            .is_some_and(|hibernation| {
+                !matches!(hibernation.phase, HibernationPhase::Waking { .. })
+            })
+    }
+
+    /// A hibernating pane's terminal exited: keep the pane, never relaunch a
+    /// shell, never notify. Returns whether the exit was a hibernation's.
+    pub(crate) fn absorb_hibernated_pane_exit(&mut self, pane_id: crate::layout::PaneId) -> bool {
+        let Some((_, pane)) = self.find_pane(pane_id) else {
+            return false;
+        };
+        let terminal_id = pane.attached_terminal_id.clone();
+        let Some(phase) = self
+            .state
+            .terminals
+            .get(&terminal_id)
+            .and_then(|terminal| terminal.hibernation.as_ref())
+            .map(|hibernation| hibernation.phase)
+        else {
+            return false;
+        };
+        // A relaunch that exited by itself is still registered.
+        self.discard_terminal_runtime(&terminal_id);
+        self.hibernate_sweep.draining.remove(&terminal_id);
+        match phase {
+            HibernationPhase::Draining { wake_requested } => {
+                self.set_hibernation_phase(&terminal_id, HibernationPhase::Hibernated);
+                if wake_requested {
+                    self.start_wake_attempt(&terminal_id, 1, Instant::now());
+                }
+            }
+            HibernationPhase::Waking { attempt, .. } => {
+                self.fail_wake_attempt(
+                    &terminal_id,
+                    attempt,
+                    "the agent exited while starting",
+                    Instant::now(),
+                );
+            }
+            HibernationPhase::Hibernated | HibernationPhase::RetryWait { .. } => {}
+        }
+        true
+    }
+
+    /// Start bringing a hibernated pane's agent back, for input that reached
+    /// it (keys, attach, `pane.wake`). Returns whether the pane is hibernated.
+    /// Callers check the caller's access first: a wake is a write.
+    pub(crate) fn request_pane_wake(&mut self, terminal_id: &TerminalId, now: Instant) -> bool {
+        let Some(phase) = self
+            .state
+            .terminals
+            .get(terminal_id)
+            .and_then(|terminal| terminal.hibernation.as_ref())
+            .map(|hibernation| hibernation.phase)
+        else {
+            return false;
+        };
+        match phase {
+            HibernationPhase::Draining { .. } => {
+                self.set_hibernation_phase(
+                    terminal_id,
+                    HibernationPhase::Draining {
+                        wake_requested: true,
+                    },
+                );
+            }
+            HibernationPhase::Hibernated => {
+                if let Some(terminal) = self.state.terminals.get_mut(terminal_id) {
+                    // New input retries a wake that gave up.
+                    terminal.restore_error = None;
+                    if let Some(hibernation) = terminal.hibernation.as_mut() {
+                        hibernation.failed_at = None;
+                    }
+                }
+                self.start_wake_attempt(terminal_id, 1, now);
+            }
+            HibernationPhase::Waking { .. } | HibernationPhase::RetryWait { .. } => {}
+        }
+        true
+    }
+
+    /// The wake chokepoint every API writer goes through, after its access
+    /// check: `Ok` when the pane's agent runs and the write may go ahead;
+    /// otherwise the wake is started (or is under way) and the writer gets
+    /// [`PANE_WAKING`] to retry, or [`PANE_WAKE_FAILED`] once every relaunch
+    /// failed. A wake that just gave up is reported, not restarted, so a
+    /// writer's retries end instead of relaunching forever.
+    pub(crate) fn wake_pane_for_writer(
+        &mut self,
+        terminal_id: &TerminalId,
+        now: Instant,
+    ) -> Result<(), WakeBlocked> {
+        let Some(hibernation) = self
+            .state
+            .terminals
+            .get(terminal_id)
+            .and_then(|terminal| terminal.hibernation.as_ref())
+        else {
+            return Ok(());
+        };
+        let recently_failed = hibernation.phase == HibernationPhase::Hibernated
+            && hibernation
+                .failed_at
+                .is_some_and(|at| now.saturating_duration_since(at) < WAKE_FAILURE_HOLD);
+        if !recently_failed {
+            self.request_pane_wake(terminal_id, now);
+        }
+        let Some(terminal) = self.state.terminals.get(terminal_id) else {
+            return Ok(());
+        };
+        match terminal.hibernation.as_ref() {
+            None => Ok(()),
+            Some(hibernation) if hibernation.is_waking() => Err(WakeBlocked {
+                code: PANE_WAKING,
+                message: "the pane's agent is waking from hibernation; retry".into(),
+            }),
+            Some(_) => Err(WakeBlocked {
+                code: PANE_WAKE_FAILED,
+                message: terminal
+                    .restore_error
+                    .clone()
+                    .unwrap_or_else(|| "the pane's agent could not be woken".into()),
+            }),
+        }
+    }
+
+    /// Whether the pane holding `terminal_id` is hibernated in any phase.
+    pub(crate) fn terminal_is_hibernated(&self, terminal_id: &TerminalId) -> bool {
+        self.state
+            .terminals
+            .get(terminal_id)
+            .is_some_and(|terminal| terminal.hibernation.is_some())
+    }
+
+    /// Advance waking panes: start due retries, finish attempts whose agent
+    /// reached its idle prompt, fail attempts that stalled or lost the agent.
+    pub(crate) fn progress_hibernation_wakes(&mut self, now: Instant) {
+        self.expire_hibernation_drains(now);
+        if self.hibernate_sweep.waking.is_empty() {
+            return;
+        }
+        let waking: Vec<TerminalId> = self.hibernate_sweep.waking.iter().cloned().collect();
+        for terminal_id in waking {
+            let Some(hibernation) = self
+                .state
+                .terminals
+                .get(&terminal_id)
+                .and_then(|terminal| terminal.hibernation.as_ref())
+            else {
+                self.hibernate_sweep.waking.remove(&terminal_id);
+                continue;
+            };
+            match hibernation.phase {
+                HibernationPhase::RetryWait { next_attempt, at } if now >= at => {
+                    self.start_wake_attempt(&terminal_id, next_attempt, now);
+                }
+                HibernationPhase::Waking {
+                    attempt,
+                    launched_at,
+                    agent_seen,
+                    state_seq,
+                } => self.check_wake_attempt(
+                    &terminal_id,
+                    WakeAttempt {
+                        attempt,
+                        launched_at,
+                        agent_seen,
+                        state_seq,
+                    },
+                    now,
+                ),
+                HibernationPhase::RetryWait { .. } => {}
+                HibernationPhase::Draining { .. } | HibernationPhase::Hibernated => {
+                    self.hibernate_sweep.waking.remove(&terminal_id);
+                }
+            }
+        }
+    }
+
+    /// A stopping terminal whose exit never came: kill what is left of it the
+    /// way a pane close does, stop expecting its exit, and count the pane as
+    /// hibernated, or start the wake asked for meanwhile.
+    fn expire_hibernation_drains(&mut self, now: Instant) {
+        if self.hibernate_sweep.draining.is_empty() {
+            return;
+        }
+        let expired: Vec<TerminalId> = self
+            .hibernate_sweep
+            .draining
+            .iter()
+            .filter(|(_, watch)| now >= watch.deadline)
+            .map(|(terminal_id, _)| terminal_id.clone())
+            .collect();
+        for terminal_id in expired {
+            let Some(watch) = self.hibernate_sweep.draining.remove(&terminal_id) else {
+                continue;
+            };
+            let Some(HibernationPhase::Draining { wake_requested }) = self
+                .state
+                .terminals
+                .get(&terminal_id)
+                .and_then(|terminal| terminal.hibernation.as_ref())
+                .map(|hibernation| hibernation.phase)
+            else {
+                continue;
+            };
+            tracing::warn!(
+                terminal = %terminal_id,
+                "hibernating terminal did not exit in time; killing it"
+            );
+            let mut pids = watch
+                .shell_pid
+                .map(crate::platform::session_processes)
+                .unwrap_or_default();
+            pids.extend(watch.shell_pid);
+            pids.extend(watch.agent_pid);
+            pids.sort_unstable();
+            pids.dedup();
+            crate::platform::signal_processes(&pids, crate::platform::Signal::Kill);
+            // Its exit, if it ever comes, is now a retired runtime's.
+            if let Some((_, pane_id)) = self.state.pane_location_for_terminal(&terminal_id) {
+                self.expected_pane_exit_epochs.remove(&pane_id);
+            }
+            self.set_hibernation_phase(&terminal_id, HibernationPhase::Hibernated);
+            if wake_requested {
+                self.start_wake_attempt(&terminal_id, 1, now);
+            }
+        }
+    }
+
+    fn check_wake_attempt(&mut self, terminal_id: &TerminalId, wake: WakeAttempt, now: Instant) {
+        let WakeAttempt {
+            attempt,
+            launched_at,
+            agent_seen,
+            state_seq,
+        } = wake;
+        let Some(terminal) = self.state.terminals.get(terminal_id) else {
+            return;
+        };
+        let Some(agent_name) = terminal
+            .hibernation
+            .as_ref()
+            .map(|hibernation| hibernation.plan.agent.clone())
+        else {
+            return;
+        };
+        // No runtime: the relaunch is still deferred, or its exit is being
+        // handled by `absorb_hibernated_pane_exit`.
+        let hosts_agent = self
+            .terminal_runtimes
+            .get(terminal_id)
+            .is_some_and(|runtime| {
+                crate::detect::parse_agent_label(&agent_name)
+                    .is_some_and(|agent| super::agents::runtime_hosts_agent(runtime, agent))
+            });
+        // Only a status the relaunched agent reported counts: one changed
+        // after the wake started, not the stopped agent's or the saved
+        // screen's idle.
+        let reported_since_wake = terminal
+            .last_agent_state_change_seq
+            .is_some_and(|seq| seq > state_seq);
+        if hosts_agent
+            && reported_since_wake
+            && terminal.state == AgentState::Idle
+            && terminal.effective_agent_label() == Some(agent_name.as_str())
+            && terminal.pending_agent_resume_plan.is_none()
+            && !terminal.managed_agent_launch_pending()
+        {
+            self.finish_wake(terminal_id);
+            return;
+        }
+        if agent_seen && !hosts_agent {
+            self.fail_wake_attempt(terminal_id, attempt, "the agent exited after starting", now);
+            return;
+        }
+        if now.saturating_duration_since(launched_at) >= WAKE_ATTEMPT_TIMEOUT {
+            self.fail_wake_attempt(
+                terminal_id,
+                attempt,
+                "the agent did not reach its prompt in time",
+                now,
+            );
+            return;
+        }
+        if hosts_agent && !agent_seen {
+            self.set_hibernation_phase(
+                terminal_id,
+                HibernationPhase::Waking {
+                    attempt,
+                    launched_at,
+                    agent_seen: true,
+                    state_seq,
+                },
+            );
+        }
+    }
+
+    /// Relaunch the hibernated agent into its session (`attempt` is 1-based).
+    fn start_wake_attempt(&mut self, terminal_id: &TerminalId, attempt: u8, now: Instant) {
+        let Some((_, pane_id)) = self.state.pane_location_for_terminal(terminal_id) else {
+            return;
+        };
+        let state_seq = self.state.next_agent_state_change_seq;
+        let Some(terminal) = self.state.terminals.get_mut(terminal_id) else {
+            return;
+        };
+        let Some(hibernation) = terminal.hibernation.as_mut() else {
+            return;
+        };
+        hibernation.phase = HibernationPhase::Waking {
+            attempt,
+            launched_at: now,
+            agent_seen: false,
+            state_seq,
+        };
+        let plan = hibernation.plan.clone();
+        // The relaunch is a restart: the seat's name, kind and owner survive it.
+        terminal.arm_restart(plan);
+        // The stopped agent's last status does not describe the relaunch; the
+        // new process reports its own, and only its idle prompt ends the wake.
+        terminal.state = AgentState::Unknown;
+        terminal.input_pending = false;
+        terminal.revision = terminal.revision.saturating_add(1);
+        self.hibernate_sweep.waking.insert(terminal_id.clone());
+        tracing::info!(terminal = %terminal_id, attempt, "waking hibernated agent");
+
+        use super::agent_resume::AgentResumeStart;
+        match self.resume_pending_agent_for_pane(pane_id) {
+            AgentResumeStart::Started | AgentResumeStart::Deferred => {
+                if let Some(ws_idx) = self.find_pane(pane_id).map(|(ws_idx, _)| ws_idx) {
+                    self.emit_pane_updated(ws_idx, pane_id);
+                }
+            }
+            AgentResumeStart::Failed | AgentResumeStart::Declined => {
+                // Only this terminal's own state can say why.
+                let reason = self
+                    .state
+                    .terminals
+                    .get(terminal_id)
+                    .and_then(|terminal| terminal.restore_error.clone())
+                    .unwrap_or_else(|| "the agent could not be relaunched".into());
+                self.fail_wake_attempt(terminal_id, attempt, &reason, now);
+            }
+        }
+    }
+
+    /// One relaunch failed: stop what it started, then retry after the next
+    /// delay, or give up and keep the pane hibernated with the reason.
+    fn fail_wake_attempt(
+        &mut self,
+        terminal_id: &TerminalId,
+        attempt: u8,
+        reason: &str,
+        now: Instant,
+    ) {
+        tracing::warn!(terminal = %terminal_id, attempt, reason, "hibernated agent wake attempt failed");
+        // Its exit is expected, and absorbed as a hibernated pane's.
+        self.stop_terminal_runtime_gracefully(terminal_id, Vec::new(), Duration::ZERO);
+        let retry_at = WAKE_RETRY_DELAYS
+            .get(usize::from(attempt.saturating_sub(1)))
+            .map(|delay| now + *delay);
+        let Some(terminal) = self.state.terminals.get_mut(terminal_id) else {
+            return;
+        };
+        terminal.pending_agent_resume_plan = None;
+        terminal.restore_dir_wait = None;
+        let Some(hibernation) = terminal.hibernation.as_mut() else {
+            return;
+        };
+        let agent = hibernation.plan.agent.clone();
+        match retry_at.filter(|_| attempt < WAKE_ATTEMPTS) {
+            Some(at) => {
+                hibernation.phase = HibernationPhase::RetryWait {
+                    next_attempt: attempt + 1,
+                    at,
+                };
+                terminal.restore_error = None;
+            }
+            None => {
+                hibernation.phase = HibernationPhase::Hibernated;
+                hibernation.failed_at = Some(now);
+                let error = format!(
+                    "Could not wake the agent after {attempt} attempts: {reason}. Its history is kept; input tries again."
+                );
+                terminal.restore_error = Some(error.clone());
+                terminal.revision = terminal.revision.saturating_add(1);
+                self.hibernate_sweep.waking.remove(terminal_id);
+                if let Some((ws_idx, pane_id)) = self.state.pane_location_for_terminal(terminal_id)
+                {
+                    if let Some(pane_public_id) = self.public_pane_id(ws_idx, pane_id) {
+                        self.emit_event(EventEnvelope {
+                            event: EventKind::PaneWakeFailed,
+                            data: EventData::PaneWakeFailed {
+                                pane_id: pane_public_id,
+                                workspace_id: self.public_workspace_id(ws_idx),
+                                agent: Some(agent),
+                                error,
+                                attempts: u32::from(attempt),
+                            },
+                        });
+                    }
+                    self.emit_pane_updated(ws_idx, pane_id);
+                }
+                self.schedule_session_save();
+                return;
+            }
+        }
+        terminal.revision = terminal.revision.saturating_add(1);
+        if let Some((ws_idx, pane_id)) = self.state.pane_location_for_terminal(terminal_id) {
+            self.emit_pane_updated(ws_idx, pane_id);
+        }
+    }
+
+    /// The relaunched agent is at its prompt: the pane is awake.
+    fn finish_wake(&mut self, terminal_id: &TerminalId) {
+        let Some(terminal) = self.state.terminals.get_mut(terminal_id) else {
+            return;
+        };
+        let agent = terminal
+            .hibernation
+            .take()
+            .map(|hibernation| hibernation.plan.agent);
+        terminal.restore_error = None;
+        terminal.revision = terminal.revision.saturating_add(1);
+        self.hibernate_sweep.waking.remove(terminal_id);
+        // The idle window restarts from the wake.
+        self.hibernate_sweep.input_marks.remove(terminal_id);
+        tracing::info!(terminal = %terminal_id, "hibernated agent is awake");
+        self.sync_direct_input_routes_for_terminal(terminal_id);
+        if let Some((ws_idx, pane_id)) = self.state.pane_location_for_terminal(terminal_id) {
+            if let Some(pane_public_id) = self.public_pane_id(ws_idx, pane_id) {
+                self.emit_event(EventEnvelope {
+                    event: EventKind::PaneWoke,
+                    data: EventData::PaneWoke {
+                        pane_id: pane_public_id,
+                        workspace_id: self.public_workspace_id(ws_idx),
+                        agent,
+                    },
+                });
+            }
+            self.emit_pane_updated(ws_idx, pane_id);
+        }
+        self.schedule_session_save();
+    }
+
+    /// The pane an API request writes to, when that pane is hibernated: the
+    /// request must wake it before it runs. `pane.wake` counts as a write.
+    pub(crate) fn hibernation_writer_target(&self, method: &Method) -> Option<TerminalId> {
+        let terminal_id = match method {
+            Method::PaneSendText(params) => self.pane_terminal_id_by_public_id(&params.pane_id)?,
+            Method::PaneSendBracketedText(params) => {
+                self.pane_terminal_id_by_public_id(&params.pane_id)?
+            }
+            Method::PaneSendKeys(params) => self.pane_terminal_id_by_public_id(&params.pane_id)?,
+            Method::PaneSendInput(params) => self.pane_terminal_id_by_public_id(&params.pane_id)?,
+            Method::PaneWake(target) => self.pane_terminal_id_by_public_id(&target.pane_id)?,
+            Method::AgentSendKeys(params) => {
+                let target = self.resolve_agent_target(&params.target).ok()?;
+                self.state
+                    .terminals
+                    .get_key_value(target.terminal_id.as_str())?
+                    .0
+                    .clone()
+            }
+            _ => return None,
+        };
+        self.terminal_is_hibernated(&terminal_id)
+            .then_some(terminal_id)
+    }
+
+    fn pane_terminal_id_by_public_id(&self, pane_id: &str) -> Option<TerminalId> {
+        let (ws_idx, pane_id) = self.parse_pane_id(pane_id)?;
+        self.pane_terminal_id(ws_idx, pane_id)
+    }
+
+    /// `pane.hibernate`: an owner stops the pane's agent now, whatever its
+    /// child processes, unless it is in a turn or cannot be resumed.
+    pub(crate) fn handle_pane_hibernate(&mut self, id: String, target: PaneTarget) -> String {
+        let Some((ws_idx, pane_id)) = self.parse_pane_id(&target.pane_id) else {
+            return hibernation_pane_not_found(id, &target.pane_id);
+        };
+        let Some(terminal_id) = self.pane_terminal_id(ws_idx, pane_id) else {
+            return hibernation_pane_not_found(id, &target.pane_id);
+        };
+        let busy = self
+            .state
+            .terminals
+            .get(&terminal_id)
+            .is_some_and(|terminal| {
+                terminal.hibernation.is_none()
+                    && matches!(terminal.state, AgentState::Working | AgentState::Blocked)
+            });
+        if busy {
+            return encode_error(
+                id,
+                "hibernate_refused",
+                "the agent is busy; hibernate it once it is idle",
+            );
+        }
+        let already = self.terminal_is_hibernated(&terminal_id);
+        if !already {
+            if let Err(reason) = self.hibernate_terminal_now(&terminal_id) {
+                return encode_error(id, "hibernate_refused", reason);
+            }
+        }
+        match self.pane_info(ws_idx, pane_id) {
+            Some(pane) => encode_success(id, ResponseResult::PaneInfo { pane }),
+            None => hibernation_pane_not_found(id, &target.pane_id),
+        }
+    }
+
+    /// `pane.wake`: the writer gate already woke the pane, so only an awake
+    /// pane reaches here.
+    pub(crate) fn handle_pane_wake(&mut self, id: String, target: PaneTarget) -> String {
+        let Some((ws_idx, pane_id)) = self.parse_pane_id(&target.pane_id) else {
+            return hibernation_pane_not_found(id, &target.pane_id);
+        };
+        match self.pane_info(ws_idx, pane_id) {
+            Some(pane) => encode_success(id, ResponseResult::PaneInfo { pane }),
+            None => hibernation_pane_not_found(id, &target.pane_id),
+        }
+    }
+
+    /// `pane.set_hibernate_pin`.
+    pub(crate) fn handle_pane_set_hibernate_pin(
+        &mut self,
+        id: String,
+        params: PaneSetHibernatePinParams,
+    ) -> String {
+        let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
+            return hibernation_pane_not_found(id, &params.pane_id);
+        };
+        let Some(terminal_id) = self.pane_terminal_id(ws_idx, pane_id) else {
+            return hibernation_pane_not_found(id, &params.pane_id);
+        };
+        self.set_terminal_hibernate_pin(&terminal_id, params.pinned);
+        match self.pane_info(ws_idx, pane_id) {
+            Some(pane) => encode_success(id, ResponseResult::PaneInfo { pane }),
+            None => hibernation_pane_not_found(id, &params.pane_id),
+        }
+    }
+
+    /// `pane.set_hibernate_pin`.
+    pub(crate) fn set_terminal_hibernate_pin(&mut self, terminal_id: &TerminalId, pinned: bool) {
+        let Some(terminal) = self.state.terminals.get_mut(terminal_id) else {
+            return;
+        };
+        if terminal.hibernate_pin == pinned {
+            return;
+        }
+        terminal.hibernate_pin = pinned;
+        terminal.revision = terminal.revision.saturating_add(1);
+        if let Some((ws_idx, pane_id)) = self.state.pane_location_for_terminal(terminal_id) {
+            self.emit_pane_updated(ws_idx, pane_id);
+        }
+        self.schedule_session_save();
+    }
+
+    fn set_hibernation_phase(&mut self, terminal_id: &TerminalId, phase: HibernationPhase) {
+        if let Some(hibernation) = self
+            .state
+            .terminals
+            .get_mut(terminal_id)
+            .and_then(|terminal| terminal.hibernation.as_mut())
+        {
+            hibernation.phase = phase;
+        }
+    }
+
+    /// Drop a terminal runtime that already exited, without expecting another
+    /// exit from it.
+    fn discard_terminal_runtime(&mut self, terminal_id: &TerminalId) {
+        #[cfg(unix)]
+        self.agent_controls.remove(terminal_id.as_str());
+        if let Some(registry) = self.direct_input.as_ref() {
+            registry.unregister_terminal(terminal_id);
+        }
+        if let Some(runtime) = self.terminal_runtimes.remove(terminal_id) {
+            runtime.shutdown_gracefully_in_background(Vec::new(), Duration::ZERO);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_resume::{AgentSessionRef, PersistedAgentSession};
+    use crate::api::schema::Request;
+    use crate::detect::Agent;
+    use crate::events::AppEvent;
+    use crate::layout::PaneId;
+    use crate::platform::ChildExitReason;
+    use crate::terminal::TerminalRuntime;
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    fn enabled_config() -> HibernateConfig {
+        HibernateConfig {
+            idle_minutes: 30,
+            ..HibernateConfig::default()
+        }
+    }
+
+    /// Make `terminal` an idle omp seat named `seat` holding session `sess-1`.
+    fn make_idle_omp(terminal: &mut TerminalState) {
+        terminal.cwd = std::env::temp_dir();
+        terminal.set_agent_name("seat".into());
+        terminal.set_detected_state(Some(Agent::Omp), AgentState::Idle);
+        terminal.set_persisted_agent_session(PersistedAgentSession {
+            source: "herdr:omp".into(),
+            agent: "omp".into(),
+            session_ref: AgentSessionRef::id("sess-1").unwrap(),
+        });
+    }
+
+    fn test_app() -> (App, crate::api::EventHub) {
+        let hub = crate::api::EventHub::default();
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &crate::config::Config::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            api_rx,
+            hub.clone(),
+        );
+        let workspace = crate::workspace::Workspace::test_new("hibernate");
+        let area = ratatui::layout::Rect::new(0, 0, 100, 30);
+        app.state.view.pane_infos = workspace.tabs[0].layout.panes(area);
+        app.state.view.terminal_area = area;
+        app.state.workspaces = vec![workspace];
+        app.state.active = Some(0);
+        app.state.ensure_test_terminals();
+        (app, hub)
+    }
+
+    /// The root pane holds an idle omp seat with a live terminal. Returns the
+    /// pane, its terminal and the terminal's runtime epoch.
+    fn idle_omp_pane(app: &mut App) -> (PaneId, TerminalId, u64) {
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0]
+            .terminal_id(pane_id)
+            .cloned()
+            .unwrap();
+        make_idle_omp(app.state.terminals.get_mut(&terminal_id).unwrap());
+        let (runtime, _rx) = TerminalRuntime::test_with_channel(80, 24);
+        let epoch = runtime.epoch();
+        app.terminal_runtimes.insert(terminal_id.clone(), runtime);
+        (pane_id, terminal_id, epoch)
+    }
+
+    fn report_exit(app: &mut App, pane_id: PaneId, epoch: u64) {
+        app.handle_internal_event(AppEvent::PaneDied {
+            pane_id,
+            runtime_epoch: Some(epoch),
+            exit_reason: ChildExitReason::Exited,
+        });
+    }
+
+    /// An idle omp pane whose agent was stopped and whose terminal exited.
+    fn hibernated_pane(app: &mut App) -> (PaneId, TerminalId) {
+        let (pane_id, terminal_id, epoch) = idle_omp_pane(app);
+        app.hibernate_terminal(&terminal_id, None).unwrap();
+        report_exit(app, pane_id, epoch);
+        assert_eq!(phase(app, &terminal_id), Some(HibernationPhase::Hibernated));
+        (pane_id, terminal_id)
+    }
+
+    fn phase(app: &App, terminal_id: &TerminalId) -> Option<HibernationPhase> {
+        app.state.terminals[terminal_id]
+            .hibernation
+            .as_ref()
+            .map(|hibernation| hibernation.phase)
+    }
+
+    /// Relaunches of this terminal are refused before anything is spawned:
+    /// its account cannot be resolved.
+    fn refuse_relaunches(app: &mut App, terminal_id: &TerminalId) {
+        app.state
+            .terminals
+            .get_mut(terminal_id)
+            .unwrap()
+            .agent_account = Some("missing-account".into());
+    }
+
+    fn events(hub: &crate::api::EventHub) -> Vec<EventData> {
+        hub.events_after(0)
+            .into_iter()
+            .map(|(_, envelope)| envelope.data)
+            .collect()
+    }
+
+    fn request(app: &mut App, method: Method) -> serde_json::Value {
+        let request = Request {
+            id: "req".into(),
+            method,
+        };
+        serde_json::from_str(&app.handle_api_request(request)).unwrap()
+    }
+
+    fn error_code(response: &serde_json::Value) -> Option<&str> {
+        response["error"]["code"].as_str()
+    }
+
+    #[test]
+    fn candidate_requires_every_condition() {
+        let config = enabled_config();
+        let now_unix_ms = 10 * 60 * 60 * 1000;
+        let quiet = 31 * MINUTE;
+        let base = || {
+            let mut terminal = TerminalState::new(TerminalId::alloc(), std::env::temp_dir());
+            make_idle_omp(&mut terminal);
+            terminal.agent_status_since_unix_ms = Some(now_unix_ms - 31 * 60 * 1000);
+            terminal
+        };
+        assert!(hibernate_candidate(
+            &base(),
+            Some("w1-p1"),
+            quiet,
+            now_unix_ms,
+            &config
+        ));
+        // A restored agent without a status stamp is bounded by input alone.
+        let mut unstamped = base();
+        unstamped.agent_status_since_unix_ms = None;
+        assert!(hibernate_candidate(
+            &unstamped,
+            None,
+            quiet,
+            now_unix_ms,
+            &config
+        ));
+
+        let disabled = HibernateConfig::default();
+        assert!(!hibernate_candidate(
+            &base(),
+            None,
+            quiet,
+            now_unix_ms,
+            &disabled
+        ));
+        let pinned_by_name = HibernateConfig {
+            pin: vec!["seat".into()],
+            ..enabled_config()
+        };
+        assert!(!hibernate_candidate(
+            &base(),
+            Some("w1-p1"),
+            quiet,
+            now_unix_ms,
+            &pinned_by_name
+        ));
+        let pinned_by_pane = HibernateConfig {
+            pin: vec!["w1-p1".into()],
+            ..enabled_config()
+        };
+        assert!(!hibernate_candidate(
+            &base(),
+            Some("w1-p1"),
+            quiet,
+            now_unix_ms,
+            &pinned_by_pane
+        ));
+        let other_agents = HibernateConfig {
+            agents: vec!["claude".into()],
+            ..enabled_config()
+        };
+        assert!(!hibernate_candidate(
+            &base(),
+            None,
+            quiet,
+            now_unix_ms,
+            &other_agents
+        ));
+        assert!(!hibernate_candidate(
+            &base(),
+            None,
+            29 * MINUTE,
+            now_unix_ms,
+            &config
+        ));
+
+        type Change = fn(&mut TerminalState, u64);
+        let changes: [(&str, Change); 12] = [
+            ("already hibernated", |terminal, now| {
+                terminal.hibernation = Some(Hibernation::new(
+                    now,
+                    None,
+                    crate::agent_resume::AgentResumePlan {
+                        agent: "omp".into(),
+                        argv: vec!["omp".into()],
+                        dedupe_key: "key".into(),
+                    },
+                    HibernationPhase::Hibernated,
+                ));
+            }),
+            ("pinned pane", |terminal, _| terminal.hibernate_pin = true),
+            ("working", |terminal, _| {
+                terminal.state = AgentState::Working
+            }),
+            ("blocked", |terminal, _| {
+                terminal.state = AgentState::Blocked
+            }),
+            ("input pending", |terminal, _| terminal.input_pending = true),
+            ("idle too briefly", |terminal, now| {
+                terminal.agent_status_since_unix_ms = Some(now - 29 * 60 * 1000);
+            }),
+            ("no session", |terminal, _| {
+                terminal.persisted_agent_session = None;
+            }),
+            ("managed launch pending", |terminal, _| {
+                terminal.begin_managed_agent(
+                    "seat".into(),
+                    Agent::Omp,
+                    Instant::now(),
+                    Duration::ZERO,
+                    MINUTE,
+                );
+            }),
+            ("resume armed", |terminal, _| {
+                terminal.pending_agent_resume_plan = Some(crate::agent_resume::AgentResumePlan {
+                    agent: "omp".into(),
+                    argv: vec!["omp".into()],
+                    dedupe_key: "key".into(),
+                });
+            }),
+            ("restart in flight", |terminal, _| {
+                terminal.arm_restart(crate::agent_resume::AgentResumePlan {
+                    agent: "omp".into(),
+                    argv: vec!["omp".into()],
+                    dedupe_key: "key".into(),
+                });
+                terminal.pending_agent_resume_plan = None;
+            }),
+            ("restore error", |terminal, _| {
+                terminal.restore_error = Some("failed".into());
+            }),
+            ("other agent", |terminal, _| {
+                terminal.set_detected_state(Some(Agent::Claude), AgentState::Idle);
+            }),
+        ];
+        for (name, change) in changes {
+            let mut terminal = base();
+            change(&mut terminal, now_unix_ms);
+            assert!(
+                !hibernate_candidate(&terminal, Some("w1-p1"), quiet, now_unix_ms, &config),
+                "{name} must keep the pane awake"
+            );
+        }
+    }
+
+    fn process(pid: u32, parent_pid: u32, command: &str) -> SessionProcess {
+        SessionProcess {
+            pid,
+            parent_pid,
+            command: command.into(),
+        }
+    }
+
+    #[test]
+    fn helper_processes_do_not_keep_an_agent_awake() {
+        let helpers = HibernateConfig::default().helper_commands;
+        let helpers_only = vec![
+            process(100, 1, "/bin/zsh"),
+            process(150, 100, "bash -c omp"),
+            process(200, 150, "omp"),
+            process(300, 200, "node /opt/servers/mcp-server-git/index.js"),
+            process(301, 300, "/usr/bin/node worker.js"),
+            process(400, 200, "/home/u/.omp/bin/omp-python-runner --kernel"),
+            process(500, 200, "rust-analyzer"),
+        ];
+        assert!(!has_blocking_processes(&helpers_only, 100, 200, &helpers));
+
+        let mut with_test = helpers_only.clone();
+        with_test.push(process(401, 400, "cargo test --workspace"));
+        assert!(has_blocking_processes(&with_test, 100, 200, &helpers));
+
+        let mut with_build = helpers_only.clone();
+        with_build.push(process(600, 200, "make -j8"));
+        assert!(has_blocking_processes(&with_build, 100, 200, &helpers));
+
+        // The same session with no helper list: its servers count as work.
+        assert!(has_blocking_processes(&helpers_only, 100, 200, &[]));
+    }
+
+    #[tokio::test]
+    async fn hibernation_keeps_the_pane_and_absorbs_its_exit() {
+        let (mut app, hub) = test_app();
+        let (pane_id, terminal_id, epoch) = idle_omp_pane(&mut app);
+        let public_pane_id = app.public_pane_id(0, pane_id).unwrap();
+        let awake_info = serde_json::to_value(app.pane_info(0, pane_id).unwrap()).unwrap();
+        assert!(awake_info.get("hibernated").is_none());
+        let parsed: crate::api::schema::PaneInfo = serde_json::from_value(awake_info).unwrap();
+        assert!(!parsed.hibernated);
+
+        app.hibernate_terminal(&terminal_id, None).unwrap();
+
+        assert_eq!(
+            phase(&app, &terminal_id),
+            Some(HibernationPhase::Draining {
+                wake_requested: false
+            })
+        );
+        assert!(app.terminal_runtimes.get(&terminal_id).is_none());
+        let plan = &app.state.terminals[&terminal_id]
+            .hibernation
+            .as_ref()
+            .unwrap()
+            .plan;
+        assert_eq!(plan.argv.last().unwrap(), "--resume=sess-1");
+        assert!(events(&hub).iter().any(|event| matches!(
+            event,
+            EventData::PaneHibernated { pane_id, agent: Some(agent), .. }
+                if *pane_id == public_pane_id && agent == "omp"
+        )));
+        let info = serde_json::to_value(app.pane_info(0, pane_id).unwrap()).unwrap();
+        assert_eq!(info["hibernated"], true);
+        assert!(info["hibernated_since_unix_ms"].as_u64().is_some());
+        let events_before_exit = hub.events_after(0).len();
+
+        report_exit(&mut app, pane_id, epoch);
+
+        assert!(app.find_pane(pane_id).is_some());
+        assert!(app.terminal_runtimes.get(&terminal_id).is_none());
+        assert_eq!(
+            phase(&app, &terminal_id),
+            Some(HibernationPhase::Hibernated)
+        );
+        let terminal = &app.state.terminals[&terminal_id];
+        assert_eq!(terminal.agent_name.as_deref(), Some("seat"));
+        assert!(terminal.current_session().is_some());
+        assert!(terminal.pending_agent_resume_plan.is_none());
+        assert!(hub.events_after(0)[events_before_exit..]
+            .iter()
+            .all(|(_, envelope)| !matches!(
+                envelope.data,
+                EventData::PaneExited { .. }
+                    | EventData::PaneClosed { .. }
+                    | EventData::PaneAgentDetected { .. }
+            )));
+    }
+
+    #[tokio::test]
+    async fn a_wake_while_draining_relaunches_only_after_the_exit() {
+        let (mut app, _hub) = test_app();
+        let (pane_id, terminal_id, epoch) = idle_omp_pane(&mut app);
+        app.hibernate_terminal(&terminal_id, None).unwrap();
+        refuse_relaunches(&mut app, &terminal_id);
+
+        let blocked = app
+            .wake_pane_for_writer(&terminal_id, Instant::now())
+            .unwrap_err();
+
+        assert_eq!(blocked.code, PANE_WAKING);
+        assert_eq!(
+            phase(&app, &terminal_id),
+            Some(HibernationPhase::Draining {
+                wake_requested: true
+            })
+        );
+        assert!(app.state.terminals[&terminal_id]
+            .account_resume_blocked
+            .is_none());
+
+        report_exit(&mut app, pane_id, epoch);
+
+        assert_eq!(
+            app.state.terminals[&terminal_id]
+                .account_resume_blocked
+                .as_deref(),
+            Some("missing-account")
+        );
+        assert!(matches!(
+            phase(&app, &terminal_id),
+            Some(HibernationPhase::RetryWait {
+                next_attempt: 2,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_drain_that_never_reports_its_exit_ends_hibernated() {
+        let (mut app, _hub) = test_app();
+        let (pane_id, terminal_id, _) = idle_omp_pane(&mut app);
+        app.hibernate_terminal(&terminal_id, None).unwrap();
+        assert!(app.expected_pane_exit_epochs.contains_key(&pane_id));
+
+        app.progress_hibernation_wakes(Instant::now() + DRAIN_TIMEOUT - Duration::from_secs(2));
+        assert_eq!(
+            phase(&app, &terminal_id),
+            Some(HibernationPhase::Draining {
+                wake_requested: false
+            })
+        );
+
+        app.progress_hibernation_wakes(Instant::now() + DRAIN_TIMEOUT + Duration::from_secs(1));
+        assert_eq!(
+            phase(&app, &terminal_id),
+            Some(HibernationPhase::Hibernated)
+        );
+        assert!(!app.expected_pane_exit_epochs.contains_key(&pane_id));
+    }
+
+    #[tokio::test]
+    async fn a_wake_requested_during_a_stuck_drain_starts_when_it_times_out() {
+        let (mut app, _hub) = test_app();
+        let (_, terminal_id, _) = idle_omp_pane(&mut app);
+        app.hibernate_terminal(&terminal_id, None).unwrap();
+        refuse_relaunches(&mut app, &terminal_id);
+        assert!(app.request_pane_wake(&terminal_id, Instant::now()));
+
+        app.progress_hibernation_wakes(Instant::now() + DRAIN_TIMEOUT + Duration::from_secs(1));
+
+        assert!(app.state.terminals[&terminal_id]
+            .account_resume_blocked
+            .is_some());
+        assert!(matches!(
+            phase(&app, &terminal_id),
+            Some(HibernationPhase::RetryWait { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn writes_to_a_hibernated_pane_wake_it_unless_the_caller_is_refused() {
+        let (mut app, _hub) = test_app();
+        let (pane_id, terminal_id) = hibernated_pane(&mut app);
+        refuse_relaunches(&mut app, &terminal_id);
+        let public_pane_id = app.public_pane_id(0, pane_id).unwrap();
+        let send_text: Method = serde_json::from_value(serde_json::json!({
+            "method": "pane.send_text",
+            "params": {"pane_id": public_pane_id, "text": "hello"},
+        }))
+        .unwrap();
+
+        let fenced = request(
+            &mut app,
+            Method::FenceScoped(crate::api::schema::FenceScopedParams {
+                mount_namespace: 1,
+                method: Box::new(send_text.clone()),
+            }),
+        );
+        assert_eq!(error_code(&fenced), Some("fence_refused"), "{fenced}");
+        assert_eq!(
+            phase(&app, &terminal_id),
+            Some(HibernationPhase::Hibernated)
+        );
+
+        #[cfg(unix)]
+        {
+            let guest = request(
+                &mut app,
+                Method::GuestFolderScoped(crate::api::schema::GuestFolderScopedParams {
+                    folder_id: "no-such-folder".into(),
+                    folder_incarnation: "1".into(),
+                    target: crate::api::schema::GuestFolderTarget::Terminal {
+                        terminal_id: terminal_id.as_str().into(),
+                        require_running: false,
+                    },
+                    method: Box::new(send_text.clone()),
+                }),
+            );
+            assert_eq!(error_code(&guest), Some("guest_forbidden"), "{guest}");
+            assert_eq!(
+                phase(&app, &terminal_id),
+                Some(HibernationPhase::Hibernated)
+            );
+        }
+
+        let response = request(&mut app, send_text);
+        assert_eq!(error_code(&response), Some(PANE_WAKING), "{response}");
+        assert!(app.state.terminals[&terminal_id]
+            .hibernation
+            .as_ref()
+            .unwrap()
+            .is_waking());
+    }
+
+    #[tokio::test]
+    async fn every_failed_attempt_leaves_the_pane_hibernated_with_the_error() {
+        let (mut app, hub) = test_app();
+        let (_, terminal_id) = hibernated_pane(&mut app);
+        refuse_relaunches(&mut app, &terminal_id);
+        let start = Instant::now();
+
+        assert_eq!(
+            app.wake_pane_for_writer(&terminal_id, start)
+                .unwrap_err()
+                .code,
+            PANE_WAKING
+        );
+        let first_retry = start + WAKE_RETRY_DELAYS[0];
+        assert_eq!(
+            phase(&app, &terminal_id),
+            Some(HibernationPhase::RetryWait {
+                next_attempt: 2,
+                at: first_retry
+            })
+        );
+        app.progress_hibernation_wakes(first_retry - Duration::from_millis(1));
+        assert!(matches!(
+            phase(&app, &terminal_id),
+            Some(HibernationPhase::RetryWait {
+                next_attempt: 2,
+                ..
+            })
+        ));
+        app.progress_hibernation_wakes(first_retry);
+        let second_retry = first_retry + WAKE_RETRY_DELAYS[1];
+        assert_eq!(
+            phase(&app, &terminal_id),
+            Some(HibernationPhase::RetryWait {
+                next_attempt: 3,
+                at: second_retry
+            })
+        );
+        app.progress_hibernation_wakes(second_retry);
+
+        assert_eq!(
+            phase(&app, &terminal_id),
+            Some(HibernationPhase::Hibernated)
+        );
+        let terminal = &app.state.terminals[&terminal_id];
+        assert!(terminal.hibernation.as_ref().unwrap().failed_at.is_some());
+        assert!(terminal
+            .restore_error
+            .as_deref()
+            .is_some_and(|error| error.contains("after 3 attempts")));
+        assert!(!app.hibernate_sweep.waking.contains(&terminal_id));
+        assert!(events(&hub)
+            .iter()
+            .any(|event| matches!(event, EventData::PaneWakeFailed { attempts: 3, .. })));
+
+        // A writer retrying right after the failure does not restart it.
+        let held = app
+            .wake_pane_for_writer(&terminal_id, second_retry + WAKE_FAILURE_HOLD / 2)
+            .unwrap_err();
+        assert_eq!(held.code, PANE_WAKE_FAILED);
+        assert_eq!(
+            phase(&app, &terminal_id),
+            Some(HibernationPhase::Hibernated)
+        );
+
+        // Later input tries again.
+        let retried = app
+            .wake_pane_for_writer(&terminal_id, second_retry + WAKE_FAILURE_HOLD)
+            .unwrap_err();
+        assert_eq!(retried.code, PANE_WAKING);
+        assert!(app.state.terminals[&terminal_id]
+            .hibernation
+            .as_ref()
+            .unwrap()
+            .is_waking());
+    }
+
+    #[tokio::test]
+    async fn a_wake_finishes_only_on_idle_reported_after_the_relaunch() {
+        let (mut app, hub) = test_app();
+        let (_, terminal_id) = hibernated_pane(&mut app);
+        let state_seq = 41;
+        let launched_at = Instant::now();
+        app.set_hibernation_phase(
+            &terminal_id,
+            HibernationPhase::Waking {
+                attempt: 1,
+                launched_at,
+                agent_seen: false,
+                state_seq,
+            },
+        );
+        app.hibernate_sweep.waking.insert(terminal_id.clone());
+        let (runtime, _rx) = TerminalRuntime::test_with_channel(80, 24);
+        app.terminal_runtimes.insert(terminal_id.clone(), runtime);
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_detected_state(Some(Agent::Omp), AgentState::Idle);
+        // The idle the old agent reported before it was stopped.
+        terminal.last_agent_state_change_seq = Some(state_seq);
+
+        app.progress_hibernation_wakes(launched_at + Duration::from_secs(1));
+        assert!(matches!(
+            phase(&app, &terminal_id),
+            Some(HibernationPhase::Waking { .. })
+        ));
+
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .last_agent_state_change_seq = Some(state_seq + 1);
+        app.progress_hibernation_wakes(launched_at + Duration::from_secs(2));
+
+        assert!(app.state.terminals[&terminal_id].hibernation.is_none());
+        assert!(!app.hibernate_sweep.waking.contains(&terminal_id));
+        assert!(events(&hub)
+            .iter()
+            .any(|event| matches!(event, EventData::PaneWoke { .. })));
+        super::super::api::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_wake_relaunches_the_saved_command_over_the_saved_history() {
+        let (mut app, _hub) = test_app();
+        let (pane_id, terminal_id) = hibernated_pane(&mut app);
+        let hibernation = app
+            .state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .hibernation
+            .as_mut()
+            .unwrap();
+        hibernation.plan.argv = vec!["/bin/sh".into(), "-c".into(), "sleep 5".into()];
+        hibernation.history = Some("hibernated-history-marker\r\n".into());
+
+        assert!(app.request_pane_wake(&terminal_id, Instant::now()));
+
+        assert!(matches!(
+            phase(&app, &terminal_id),
+            Some(HibernationPhase::Waking { attempt: 1, .. })
+        ));
+        assert!(app.state.terminals[&terminal_id]
+            .pending_agent_resume_plan
+            .is_none());
+        let runtime = app
+            .terminal_runtimes
+            .get(&terminal_id)
+            .expect("the wake must spawn a terminal");
+        assert!(runtime
+            .snapshot_history()
+            .is_some_and(|history| history.contains("hibernated-history-marker")));
+        assert!(app.find_pane(pane_id).is_some());
+        super::super::api::test_support::shutdown_test_runtimes(&mut app);
+    }
+}

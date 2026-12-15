@@ -497,6 +497,7 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         #[cfg(not(unix))]
         guest_folder_share: false,
         transcript_images: true,
+        pane_hibernation: true,
     })
 }
 
@@ -2457,6 +2458,9 @@ fn routable_target_mut(method: &mut Method) -> Option<&mut String> {
         Method::PaneSendText(params) => Some(&mut params.pane_id),
         Method::PaneSendBracketedText(params) => Some(&mut params.pane_id),
         Method::PaneSendInput(params) => Some(&mut params.pane_id),
+        Method::PaneHibernate(params) => Some(&mut params.pane_id),
+        Method::PaneWake(params) => Some(&mut params.pane_id),
+        Method::PaneSetHibernatePin(params) => Some(&mut params.pane_id),
         // `pane.set_pty_size` carries the target in `pane_id` too (an
         // `Option<String>`); a `None`/current-pane resize stays local, while a
         // federated `<alias>/pane` routes to the owning peer, where the width
@@ -3964,7 +3968,79 @@ impl ActiveGuestFolderScope {
     }
 }
 
+/// How long a write to a hibernated pane waits for its agent to come back.
+const HIBERNATED_PANE_WAKE_WAIT: Duration = Duration::from_secs(30);
+/// How often that write is retried meanwhile.
+const HIBERNATED_PANE_WAKE_POLL: Duration = Duration::from_millis(200);
+
+/// A request that wakes a hibernated pane before it writes to it (the app
+/// answers `pane_waking` while the agent comes back).
+fn request_may_wake_hibernated_pane(method: &Method) -> bool {
+    match method {
+        Method::PaneSendText(_)
+        | Method::PaneSendBracketedText(_)
+        | Method::PaneSendKeys(_)
+        | Method::PaneSendInput(_)
+        | Method::PaneWake(_)
+        | Method::AgentSendKeys(_)
+        | Method::AgentPrompt(_)
+        | Method::AgentPromptPinned(_)
+        | Method::AgentTopicsNew(_)
+        | Method::AgentTopicsSend(_)
+        | Method::AgentTopicsAcceptSuggestion(_)
+        | Method::AgentTopicsOrganise(_) => true,
+        Method::FenceScoped(params) => request_may_wake_hibernated_pane(&params.method),
+        #[cfg(unix)]
+        Method::GuestFolderScoped(params) => request_may_wake_hibernated_pane(&params.method),
+        _ => false,
+    }
+}
+
+/// Dispatch `request`, and while its pane's agent wakes from hibernation
+/// (`pane_waking`) dispatch it again, for up to [`HIBERNATED_PANE_WAKE_WAIT`]
+/// and never past the caller's `timeout`. Each attempt is a whole request:
+/// the app checks access again and writes nothing until the agent is back,
+/// so a caller that gave up leaves nothing typed later.
 fn dispatch_to_app_raw(
+    request: Request,
+    api_tx: &ApiRequestSender,
+    timeout: Option<Duration>,
+    response_write_complete: Option<std::sync::mpsc::Receiver<()>>,
+) -> DispatchOutcome {
+    if response_write_complete.is_some() || !request_may_wake_hibernated_pane(&request.method) {
+        return dispatch_to_app_once(request, api_tx, timeout, response_write_complete);
+    }
+    let started = Instant::now();
+    let deadline = timeout.map(|timeout| started + timeout);
+    loop {
+        let attempt_timeout =
+            deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let outcome = dispatch_to_app_once(request.clone(), api_tx, attempt_timeout, None);
+        let DispatchOutcome::Response(response) = &outcome else {
+            return match (outcome, timeout) {
+                (DispatchOutcome::TimedOut(_), Some(timeout)) => DispatchOutcome::TimedOut(timeout),
+                (outcome, _) => outcome,
+            };
+        };
+        if !response.contains(crate::app::hibernate::PANE_WAKING)
+            || api_response_outcome_and_code(response).1.as_deref()
+                != Some(crate::app::hibernate::PANE_WAKING)
+        {
+            return outcome;
+        }
+        let now = Instant::now();
+        let wait_left = HIBERNATED_PANE_WAKE_WAIT.saturating_sub(now.duration_since(started));
+        let caller_left = deadline.map_or(wait_left, |deadline| {
+            deadline.saturating_duration_since(now)
+        });
+        if wait_left.is_zero() || caller_left.is_zero() {
+            return outcome;
+        }
+        std::thread::sleep(HIBERNATED_PANE_WAKE_POLL.min(wait_left).min(caller_left));
+    }
+}
+
+fn dispatch_to_app_once(
     request: Request,
     api_tx: &ApiRequestSender,
     timeout: Option<Duration>,
@@ -4442,6 +4518,8 @@ mod tests {
             scroll: None,
             alternate_screen: false,
             revision: 0,
+            hibernated: false,
+            hibernated_since_unix_ms: None,
         }
     }
 
@@ -4791,6 +4869,7 @@ mod tests {
                 agent_prompt_expected_occupant: false,
                 guest_folder_share: false,
                 transcript_images: false,
+                pane_hibernation: false,
             }),
             None,
             None,
@@ -6427,6 +6506,9 @@ mod federation_tests {
             ("pane.send_bracketed_text", AllowedAt(Interact)),
             ("pane.send_keys", AllowedAt(Interact)),
             ("pane.send_input", AllowedAt(Admin)),
+            ("pane.hibernate", AllowedAt(Admin)),
+            ("pane.wake", AllowedAt(Interact)),
+            ("pane.set_hibernate_pin", AllowedAt(Admin)),
             ("pane.read", AllowedAt(Observe)),
             ("pane.history", AllowedAt(Observe)),
             ("pane.clear", Denied),

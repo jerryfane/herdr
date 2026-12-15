@@ -738,6 +738,13 @@ pub struct AgentInfo {
     /// pane, `agent_status` is `unknown`, and prompts and process queries fail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_error: Option<String>,
+    /// The idle agent was stopped to free memory; a prompt or `pane.wake`
+    /// relaunches it on its session. Same value as `hibernated` on `PaneInfo`.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub hibernated: bool,
+    /// When the agent was hibernated, in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hibernated_since_unix_ms: Option<u64>,
     /// Present while an agent session is being moved between Claude Code and
     /// Codex, and retained with the final completed/rolled-back outcome until a
     /// later transfer replaces it.

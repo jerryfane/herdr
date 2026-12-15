@@ -207,6 +207,8 @@ fn pane_scroll_result(
             }),
             alternate_screen: false,
             revision: 0,
+            hibernated: false,
+            hibernated_since_unix_ms: None,
         },
     }
 }

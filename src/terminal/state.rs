@@ -534,6 +534,11 @@ pub struct TerminalState {
     /// separate from presentation state; the API projects it into `AgentInfo`.
     pub(crate) session_transfer: Option<crate::session_transfer::RuntimeSessionTransfer>,
     pub restore_error: Option<String>,
+    /// The agent was stopped while idle and resumes on the next input. Persisted
+    /// while stopped, so a restored server keeps the pane hibernated.
+    pub hibernation: Option<crate::terminal::Hibernation>,
+    /// Never hibernate this pane automatically (`pane.set_hibernate_pin`). Persisted.
+    pub hibernate_pin: bool,
 }
 
 /// A pane's agent session: its source, agent and session reference.
@@ -616,6 +621,8 @@ impl TerminalState {
             fence_identity: crate::fence::FenceIdentity::Anonymous,
             session_transfer: None,
             restore_error: None,
+            hibernation: None,
+            hibernate_pin: false,
         }
     }
 
@@ -3363,8 +3370,9 @@ impl TerminalState {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn restart_in_flight_for_test(&self) -> bool {
+    /// An `agent.restart` (or a hibernated agent's wake) is relaunching this
+    /// pane's agent.
+    pub(crate) fn restart_in_flight(&self) -> bool {
         self.restart_in_flight
     }
 
@@ -3373,6 +3381,7 @@ impl TerminalState {
     /// shell in between leave the seat's name in place.
     fn deliberate_relaunch_keeps_name(&self) -> bool {
         self.restart_in_flight
+            || self.hibernation.is_some()
             || self.pending_agent_resume_plan.is_some()
             || self
                 .session_transfer

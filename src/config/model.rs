@@ -342,6 +342,63 @@ pub struct Config {
     pub accounts: Vec<AccountConfig>,
     pub fence: FenceConfig,
     pub topics: TopicsConfig,
+    pub hibernate: HibernateConfig,
+}
+
+/// `[hibernate]`: stop idle agent processes while keeping their panes, and
+/// resume them into the same session on the next input.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct HibernateConfig {
+    /// Minutes an agent must sit idle, with no input, before it is hibernated.
+    /// Zero disables automatic hibernation. Default: 0.
+    pub idle_minutes: u32,
+    /// Agent labels eligible for automatic hibernation. Default: `["omp"]`.
+    pub agents: Vec<String>,
+    /// Agent names or pane ids that are never hibernated automatically.
+    pub pin: Vec<String>,
+    /// Seconds the agent gets to exit after SIGTERM before the pane's process
+    /// group is hung up, terminated, and killed. Default: 10.
+    pub stop_grace_seconds: u32,
+    /// Newest bytes of the pane's scrollback kept while it is hibernated and
+    /// replayed when it wakes. Default: 262144.
+    pub history_max_bytes: usize,
+    /// Command-line substrings of agent child processes that do not keep an
+    /// agent awake (MCP servers, language servers, kernels).
+    pub helper_commands: Vec<String>,
+}
+
+impl Default for HibernateConfig {
+    fn default() -> Self {
+        Self {
+            idle_minutes: 0,
+            agents: vec!["omp".to_string()],
+            pin: Vec::new(),
+            stop_grace_seconds: 10,
+            history_max_bytes: 262_144,
+            helper_commands: [
+                "mcp",
+                "language-server",
+                "rust-analyzer",
+                "gopls",
+                "ipykernel",
+                "jupyter",
+                // omp's resident eval kernels.
+                "__omp_worker_js_eval_process",
+                "omp-python-runner",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        }
+    }
+}
+
+impl HibernateConfig {
+    /// Automatic hibernation runs at all.
+    pub fn enabled(&self) -> bool {
+        self.idle_minutes > 0
+    }
 }
 
 /// `[topics]`: the topics-enabled omp build behind the per-agent Topics switch

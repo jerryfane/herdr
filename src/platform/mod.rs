@@ -183,6 +183,14 @@ pub struct ForegroundJob {
     pub processes: Vec<ForegroundProcess>,
 }
 
+/// One process of a pane's session, as `session_process_commands` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionProcess {
+    pub pid: u32,
+    pub parent_pid: u32,
+    pub command: String,
+}
+
 /// A request from outside the process to stop the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ServerQuitSignal {

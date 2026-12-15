@@ -246,6 +246,11 @@ pub fn process_open_files(_pid: u32) -> Vec<PathBuf> {
     Vec::new()
 }
 
+/// Unsupported platform stub: session processes are unknown.
+pub fn session_process_commands(_child_pid: u32) -> Option<Vec<super::SessionProcess>> {
+    None
+}
+
 /// Unsupported platform stub.
 pub fn session_processes(_child_pid: u32) -> Vec<u32> {
     Vec::new()

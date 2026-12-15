@@ -537,7 +537,20 @@ impl App {
         if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
             terminal.restore_dir_wait = None;
         }
-        let runtime = match crate::terminal::TerminalRuntime::spawn(
+        // A hibernated agent wakes into the history it was stopped with.
+        let wake_history = self
+            .state
+            .terminals
+            .get(&terminal_id)
+            .and_then(|terminal| terminal.hibernation.as_ref())
+            .filter(|hibernation| {
+                matches!(
+                    hibernation.phase,
+                    crate::terminal::HibernationPhase::Waking { .. }
+                )
+            })
+            .and_then(|hibernation| hibernation.history.clone());
+        let runtime = match crate::terminal::TerminalRuntime::spawn_with_initial_history(
             pane_id,
             rows,
             cols,
@@ -547,6 +560,7 @@ impl App {
             self.pane_host_terminal_appearance(),
             shell_config,
             &launch_env,
+            wake_history.as_deref(),
             self.event_tx.clone(),
             self.render_notify.clone(),
             self.render_dirty.clone(),

@@ -174,6 +174,53 @@ pub struct PaneSnapshot {
     /// still be taken for theirs, so those stay unmarked after a restart.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forgotten_prompts: Vec<crate::agent_transcript::ForgottenText>,
+    /// The pane was hibernated: it restores hibernated, without starting its
+    /// agent, and wakes on input. Additive: absent when awake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hibernation: Option<PaneHibernationSnapshot>,
+    /// Never hibernate this pane automatically (`pane.set_hibernate_pin`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hibernate_pin: bool,
+}
+
+/// A hibernated pane as a snapshot saves it. A pane saved while it drained or
+/// woke restores hibernated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneHibernationSnapshot {
+    pub since_unix_ms: u64,
+    /// The pane's scrollback as ANSI when it hibernated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<String>,
+    /// How the agent resumes into its session.
+    pub agent: String,
+    pub argv: Vec<String>,
+    pub dedupe_key: String,
+}
+
+impl PaneHibernationSnapshot {
+    fn capture(hibernation: &crate::terminal::hibernation::Hibernation) -> Self {
+        Self {
+            since_unix_ms: hibernation.since_unix_ms,
+            history: hibernation.history.clone(),
+            agent: hibernation.plan.agent.clone(),
+            argv: hibernation.plan.argv.clone(),
+            dedupe_key: hibernation.plan.dedupe_key.clone(),
+        }
+    }
+
+    /// The restored pane's hibernation: stopped, waiting for input.
+    pub(crate) fn restore(&self) -> crate::terminal::hibernation::Hibernation {
+        crate::terminal::hibernation::Hibernation::new(
+            self.since_unix_ms,
+            self.history.clone(),
+            crate::agent_resume::AgentResumePlan {
+                agent: self.agent.clone(),
+                argv: self.argv.clone(),
+                dedupe_key: self.dedupe_key.clone(),
+            },
+            crate::terminal::hibernation::HibernationPhase::Hibernated,
+        )
+    }
 }
 
 /// A delivered brokered prompt as a snapshot saves it. The list holding it
@@ -705,6 +752,10 @@ fn capture_tab(
                 other_prompts,
                 owner_prompts,
                 forgotten_prompts,
+                hibernation: terminal
+                    .and_then(|terminal| terminal.hibernation.as_ref())
+                    .map(PaneHibernationSnapshot::capture),
+                hibernate_pin: terminal.is_some_and(|terminal| terminal.hibernate_pin),
             },
         );
     }
@@ -1257,6 +1308,8 @@ mod tests {
                 other_prompts: Vec::new(),
                 owner_prompts: Vec::new(),
                 forgotten_prompts: Vec::new(),
+                hibernation: None,
+                hibernate_pin: false,
                 cwd: PathBuf::from("/home/can/Projects/herdr"),
                 label: None,
                 agent_name: None,
@@ -1278,6 +1331,8 @@ mod tests {
                 other_prompts: Vec::new(),
                 owner_prompts: Vec::new(),
                 forgotten_prompts: Vec::new(),
+                hibernation: None,
+                hibernate_pin: false,
                 cwd: PathBuf::from("/home/can/Projects/website"),
                 label: Some("website".into()),
                 agent_name: None,
@@ -2246,6 +2301,8 @@ mod tests {
                 other_prompts: Vec::new(),
                 owner_prompts: Vec::new(),
                 forgotten_prompts: Vec::new(),
+                hibernation: None,
+                hibernate_pin: false,
                 cwd: PathBuf::from("/tmp/this-directory-does-not-exist-for-herdr-test"),
                 label: None,
                 agent_name: None,
@@ -2267,6 +2324,8 @@ mod tests {
                 other_prompts: Vec::new(),
                 owner_prompts: Vec::new(),
                 forgotten_prompts: Vec::new(),
+                hibernation: None,
+                hibernate_pin: false,
                 cwd: std::env::var("HOME")
                     .map(PathBuf::from)
                     .unwrap_or_else(|_| PathBuf::from("/tmp")),

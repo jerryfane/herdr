@@ -287,4 +287,10 @@ pub struct ServerCapabilities {
     /// (Markdown `![alt](/path)` or HTML `<img src="/path">`).
     #[serde(default)]
     pub transcript_images: bool,
+    /// Serves `pane.hibernate`, `pane.wake` and `pane.set_hibernate_pin`, and
+    /// reports `hibernated` on panes and agents. Writers to a hibernated pane
+    /// wake it and wait up to 30 s, then fail with `pane_waking` or
+    /// `pane_wake_failed`.
+    #[serde(default)]
+    pub pane_hibernation: bool,
 }

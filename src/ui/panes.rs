@@ -2,6 +2,7 @@ use ratatui::{
     buffer::Buffer,
     layout::{Direction, Rect},
     style::{Color, Modifier, Style},
+    text::Line,
     widgets::{Block, Borders, Paragraph, Wrap},
     Frame,
 };
@@ -504,21 +505,71 @@ pub(super) fn render_panes(
                 && app.pane_exposes_host_cursor(ws_idx, info.id);
             rt.render(frame, info.inner_rect, show_cursor);
             render_pane_scrollbar(app, frame, info, rt);
-        } else if let Some(reason) = ws
+        } else if let Some(terminal) = ws
             .tabs
             .get(target.tab_index)
             .and_then(|tab| tab.terminal_id(info.id))
             .and_then(|id| app.terminals.get(id))
-            .and_then(|terminal| terminal.restore_error.as_deref())
         {
-            frame.render_widget(
-                Paragraph::new(reason).wrap(Wrap { trim: false }),
-                info.inner_rect,
-            );
+            if let Some(hibernation) = terminal.hibernation.as_ref() {
+                render_hibernated_pane(
+                    frame,
+                    info.inner_rect,
+                    hibernation,
+                    terminal.restore_error.as_deref(),
+                );
+            } else if let Some(reason) = terminal.restore_error.as_deref() {
+                frame.render_widget(
+                    Paragraph::new(reason).wrap(Wrap { trim: false }),
+                    info.inner_rect,
+                );
+            }
         }
     }
 
     render_pane_borders(app, ws, pane_infos, split_borders, frame);
+}
+
+/// A hibernated pane has no terminal: show the end of its saved history and
+/// a status line saying how to wake it.
+fn render_hibernated_pane(
+    frame: &mut Frame,
+    area: Rect,
+    hibernation: &crate::terminal::hibernation::Hibernation,
+    wake_error: Option<&str>,
+) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let status: std::borrow::Cow<'_, str> = match wake_error {
+        Some(error) => format!("hibernated · wake failed: {error} · press any key to retry").into(),
+        None if hibernation.is_waking() => "hibernated · waking…".into(),
+        None => "hibernated · press any key to wake".into(),
+    };
+    let history_rows = usize::from(area.height - 1);
+    let mut lines = hibernation
+        .preview
+        .lines()
+        .rev()
+        .take(history_rows)
+        .map(Line::raw)
+        .collect::<Vec<_>>();
+    lines.reverse();
+    let history_area = Rect {
+        y: area.y + (area.height - 1) - lines.len() as u16,
+        height: lines.len() as u16,
+        ..area
+    };
+    frame.render_widget(Paragraph::new(lines), history_area);
+    let status_area = Rect {
+        y: area.y + area.height - 1,
+        height: 1,
+        ..area
+    };
+    frame.render_widget(
+        Paragraph::new(status).style(Style::default().add_modifier(Modifier::DIM)),
+        status_area,
+    );
 }
 
 pub(crate) fn popup_pane_rects(app: &AppState, area: Rect) -> Option<(Rect, Rect)> {

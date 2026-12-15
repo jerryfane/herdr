@@ -180,6 +180,21 @@ impl App {
                 workspace_id,
                 ..
             }
+            | EventData::PaneHibernated {
+                pane_id,
+                workspace_id,
+                ..
+            }
+            | EventData::PaneWoke {
+                pane_id,
+                workspace_id,
+                ..
+            }
+            | EventData::PaneWakeFailed {
+                pane_id,
+                workspace_id,
+                ..
+            }
             | EventData::PaneAgentStatusChanged {
                 pane_id,
                 workspace_id,

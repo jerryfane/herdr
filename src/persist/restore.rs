@@ -567,10 +567,16 @@ fn restore_tab(
                 &mut agent_restore,
             )
         };
+        // A hibernated pane comes back hibernated: no terminal, no agent, until
+        // input wakes it. Its session must still be this pane's own.
+        let saved_hibernation = saved_pane
+            .and_then(|pane| pane.hibernation.as_ref())
+            .filter(|_| !has_import && !startup.duplicate_agent_session);
+        let saved_hibernate_pin = saved_pane.is_some_and(|pane| pane.hibernate_pin);
         // A missing directory fails a plain pane at once. An agent pane is deferred like
         // any resume and waits for the directory (issue #477): mounts often come up just
         // after the server, and the wait must not hold up the panes restored after it.
-        if cwd_missing && startup.restore_plan.is_none() {
+        if cwd_missing && startup.restore_plan.is_none() && saved_hibernation.is_none() {
             let terminal = unavailable_restored_terminal(
                 saved_pane,
                 cwd,
@@ -586,10 +592,15 @@ fn restore_tab(
             .map(reported_resume_from_snapshot);
         let restored_agent_session =
             restored_terminal_agent_session(saved_agent_session, startup.duplicate_agent_session);
-        let initial_restore_agent = startup
-            .restore_plan
-            .as_ref()
-            .and_then(|plan| crate::detect::parse_agent_label(&plan.agent));
+        let initial_restore_agent = saved_hibernation
+            .map(|hibernation| hibernation.agent.as_str())
+            .or_else(|| {
+                startup
+                    .restore_plan
+                    .as_ref()
+                    .map(|plan| plan.agent.as_str())
+            })
+            .and_then(crate::detect::parse_agent_label);
 
         let old_pane_id = reverse_id_map.get(id).copied();
         let public_pane_id = old_pane_id
@@ -616,12 +627,12 @@ fn restore_tab(
         let handoff_agent_incarnation = imported_runtime
             .as_ref()
             .and_then(|imported| imported.state.agent_incarnation.clone());
-        let pending_native_agent_restore = if was_imported {
+        let pending_native_agent_restore = if was_imported || saved_hibernation.is_some() {
             None
         } else {
             startup.restore_plan.clone()
         };
-        if let Some(plan) = pending_native_agent_restore {
+        if saved_hibernation.is_some() || pending_native_agent_restore.is_some() {
             // Reuse the persisted terminal identity so it survives the restart;
             // fall back to a fresh id only for pre-W6 snapshots that lack one.
             let terminal_id = saved_pane
@@ -629,11 +640,16 @@ fn restore_tab(
                 .map(TerminalId::from_persisted)
                 .unwrap_or_else(TerminalId::alloc);
             let mut terminal = TerminalState::new(terminal_id.clone(), cwd.clone())
-                .with_pending_agent_resume_plan(plan)
                 .with_occupant_generation(saved_pane.map(|p| p.occupant_generation).unwrap_or(0));
-            if cwd_missing {
-                terminal.restore_dir_wait = Some(crate::terminal::RestoreDirWait::default());
+            if let Some(hibernation) = saved_hibernation {
+                terminal.hibernation = Some(hibernation.restore());
+            } else if let Some(plan) = pending_native_agent_restore {
+                terminal = terminal.with_pending_agent_resume_plan(plan);
+                if cwd_missing {
+                    terminal.restore_dir_wait = Some(crate::terminal::RestoreDirWait::default());
+                }
             }
+            terminal.hibernate_pin = saved_hibernate_pin;
             if let Some(label) = saved_label {
                 terminal.set_manual_label(label);
             }
@@ -762,6 +778,7 @@ fn restore_tab(
                 terminal.topics_switch_pending = saved_topics_switch_pending;
                 terminal.fence_identity = saved_fence.clone();
                 terminal.brokered_prompts = saved_brokered_prompts.clone();
+                terminal.hibernate_pin = saved_hibernate_pin;
                 if let Some(session) = restored_agent_session {
                     terminal.set_persisted_agent_session(session);
                 }
@@ -1126,6 +1143,8 @@ mod tests {
                             other_prompts: Vec::new(),
                             owner_prompts: Vec::new(),
                             forgotten_prompts: Vec::new(),
+                            hibernation: None,
+                            hibernate_pin: false,
                             cwd,
                             label: None,
                             agent_name: None,
@@ -1424,6 +1443,8 @@ mod tests {
                             other_prompts: Vec::new(),
                             owner_prompts: Vec::new(),
                             forgotten_prompts: Vec::new(),
+                            hibernation: None,
+                            hibernate_pin: false,
                             cwd: cwd.clone(),
                             label: Some("herdr-app".into()),
                             agent_name: Some("herdr-app".into()),
@@ -2006,6 +2027,8 @@ mod tests {
                             other_prompts: Vec::new(),
                             owner_prompts: Vec::new(),
                             forgotten_prompts: Vec::new(),
+                            hibernation: None,
+                            hibernate_pin: false,
                             cwd,
                             label: Some("reviewer".into()),
                             agent_name: Some("reviewer".into()),
@@ -2075,6 +2098,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_hibernated_pane_restores_hibernated_and_saves_the_same_way() {
+        let cwd = std::env::current_dir().unwrap();
+        let hibernation = super::super::snapshot::PaneHibernationSnapshot {
+            since_unix_ms: 1_700_000_000_000,
+            history: Some("saved scrollback\r\n".into()),
+            agent: "omp".into(),
+            argv: vec!["omp".into(), "--resume=omp-session".into()],
+            dedupe_key: "omp-session-key".into(),
+        };
+        let snapshot = SessionSnapshot {
+            version: super::super::snapshot::SNAPSHOT_VERSION,
+            workspaces: vec![WorkspaceSnapshot {
+                id: Some("workspace".into()),
+                custom_name: None,
+                identity_cwd: cwd.clone(),
+                worktree_space: None,
+                public_pane_numbers: HashMap::new(),
+                next_public_pane_number: 0,
+                public_tab_numbers: Vec::new(),
+                next_public_tab_number: 0,
+                tabs: vec![TabSnapshot {
+                    custom_name: None,
+                    layout: LayoutSnapshot::Pane(0),
+                    panes: HashMap::from([(
+                        0,
+                        super::super::snapshot::PaneSnapshot {
+                            other_prompts: Vec::new(),
+                            owner_prompts: Vec::new(),
+                            forgotten_prompts: Vec::new(),
+                            hibernation: Some(hibernation.clone()),
+                            hibernate_pin: true,
+                            cwd,
+                            label: None,
+                            agent_name: Some("seat".into()),
+                            managed_agent_kind: None,
+                            agent_session: Some(super::super::snapshot::PaneAgentSessionSnapshot {
+                                source: "herdr:omp".into(),
+                                agent: "omp".into(),
+                                kind: crate::agent_resume::AgentSessionRefKind::Id,
+                                value: "omp-session".into(),
+                            }),
+                            agent_resume: None,
+                            launch_argv: None,
+                            terminal_id: None,
+                            occupant_generation: 0,
+                            agent_account: None,
+                            agent_topics_enabled: false,
+                            topics_switch_pending: None,
+                            fence: None,
+                        },
+                    )]),
+                    zoomed: false,
+                    focused: Some(0),
+                    root_pane: Some(0),
+                }],
+                active_tab: 0,
+            }],
+            active: Some(0),
+            selected: 0,
+            sidebar_width: None,
+            sidebar_section_split: None,
+            collapsed_space_keys: Default::default(),
+            archived_agents: Vec::new(),
+        };
+        let (events, _event_rx) = crate::events::app_event_channel(4);
+
+        let (workspaces, terminals, runtimes) = restore(
+            &snapshot,
+            None,
+            24,
+            80,
+            0,
+            test_restore_shell(),
+            crate::config::ShellModeConfig::NonLogin,
+            true,
+            events,
+            Arc::new(Notify::new()),
+            Arc::new(RenderSignal::new()),
+        );
+
+        let (terminal_id, terminal) = terminals
+            .iter()
+            .next()
+            .expect("restored terminal should exist");
+        assert!(
+            !runtimes.contains_key(terminal_id),
+            "a hibernated pane must not start a terminal on restore"
+        );
+        assert!(terminal.pending_agent_resume_plan.is_none());
+        assert!(terminal.hibernate_pin);
+        let restored = terminal
+            .hibernation
+            .as_ref()
+            .expect("the pane should restore hibernated");
+        assert_eq!(
+            restored.phase,
+            crate::terminal::HibernationPhase::Hibernated
+        );
+        assert_eq!(restored.history, hibernation.history);
+        assert_eq!(restored.plan.argv, hibernation.argv);
+        assert!(terminal.current_session().is_some());
+
+        let runtimes = crate::terminal::TerminalRuntimeRegistry::from(runtimes);
+        let saved = crate::persist::capture(&workspaces, &terminals, &runtimes, Some(0), 0, &[]);
+        let pane = saved.workspaces[0].tabs[0].panes.values().next().unwrap();
+        assert_eq!(pane.hibernation.as_ref(), Some(&hibernation));
+        assert!(pane.hibernate_pin);
+        assert_eq!(pane.agent_name.as_deref(), Some("seat"));
+    }
+
+    #[tokio::test]
     async fn restore_reuses_persisted_terminal_id_and_occupant_generation() {
         let cwd = std::env::current_dir().unwrap();
         let snapshot = SessionSnapshot {
@@ -2097,6 +2231,8 @@ mod tests {
                             other_prompts: Vec::new(),
                             owner_prompts: Vec::new(),
                             forgotten_prompts: Vec::new(),
+                            hibernation: None,
+                            hibernate_pin: false,
                             cwd,
                             label: None,
                             agent_name: None,
@@ -2191,6 +2327,8 @@ mod tests {
                                 other_prompts: Vec::new(),
                                 owner_prompts: Vec::new(),
                                 forgotten_prompts: Vec::new(),
+                                hibernation: None,
+                                hibernate_pin: false,
                                 cwd: cwd.clone(),
                                 label: None,
                                 agent_name: None,
@@ -2212,6 +2350,8 @@ mod tests {
                                 other_prompts: Vec::new(),
                                 owner_prompts: Vec::new(),
                                 forgotten_prompts: Vec::new(),
+                                hibernation: None,
+                                hibernate_pin: false,
                                 cwd: cwd.clone(),
                                 label: None,
                                 agent_name: None,
@@ -2276,6 +2416,8 @@ mod tests {
                     other_prompts: Vec::new(),
                     owner_prompts: Vec::new(),
                     forgotten_prompts: Vec::new(),
+                    hibernation: None,
+                    hibernate_pin: false,
                     cwd: cwd.clone(),
                     label: None,
                     agent_name: None,
@@ -2296,6 +2438,8 @@ mod tests {
             other_prompts: Vec::new(),
             owner_prompts: Vec::new(),
             forgotten_prompts: Vec::new(),
+            hibernation: None,
+            hibernate_pin: false,
             cwd: cwd.clone(),
             label: Some("planner".into()),
             agent_name: Some("planner".into()),
@@ -2466,6 +2610,8 @@ mod tests {
                             other_prompts: Vec::new(),
                             owner_prompts: Vec::new(),
                             forgotten_prompts: Vec::new(),
+                            hibernation: None,
+                            hibernate_pin: false,
                             cwd,
                             label: None,
                             agent_name: None,
@@ -2951,6 +3097,8 @@ mod tests {
                 other_prompts: Vec::new(),
                 owner_prompts: Vec::new(),
                 forgotten_prompts: Vec::new(),
+                hibernation: None,
+                hibernate_pin: false,
                 cwd: cwd.clone(),
                 label: None,
                 agent_name: None,

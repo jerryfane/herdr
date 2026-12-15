@@ -349,8 +349,14 @@ impl App {
                 }
             }
         }
-        let running =
-            agent.is_some() && self.agent_pane_runs_agent(resolved.ws_idx, resolved.pane_id);
+        // A hibernated agent counts as running: a prompt to it wakes it.
+        let running = agent.is_some()
+            && (self.agent_pane_runs_agent(resolved.ws_idx, resolved.pane_id)
+                || self
+                    .state
+                    .terminals
+                    .get_key_value(resolved.terminal_id.as_str())
+                    .is_some_and(|(terminal_id, _)| self.terminal_is_hibernated(terminal_id)));
         let avatar = self.agent_avatars.get(&resolved.terminal_id).cloned();
         encode_success(
             id,
@@ -1056,7 +1062,22 @@ impl App {
             _ => return false,
         };
         self.drain_direct_input_meta_at_api_boundary();
-        let validated = match self.validate_agent_prompt(request.id, &params) {
+        // A hibernated agent wakes for a prompt only once the prompt's target
+        // and `expected_occupant` check out; the caller's access was checked
+        // before the request got here.
+        let terminal_id = match self.resolve_agent_prompt_terminal(&request.id, &params) {
+            Ok(terminal_id) => terminal_id,
+            Err(response) => {
+                let _ = respond_to.send(response);
+                return true;
+            }
+        };
+        if let Err(blocked) = self.wake_pane_for_writer(&terminal_id, std::time::Instant::now()) {
+            let _ = respond_to.send(encode_error(request.id, blocked.code, blocked.message));
+            return true;
+        }
+        let validated = match self.validate_resolved_agent_prompt(request.id, &params, terminal_id)
+        {
             Ok(validated) => validated,
             Err(response) => {
                 let _ = respond_to.send(response);
@@ -1947,11 +1968,24 @@ impl App {
     }
 
     /// Runs every check that can reject a prompt without touching the pane.
+    #[cfg(test)]
     fn validate_agent_prompt<'a>(
         &self,
         id: String,
         params: &'a AgentPromptParams,
     ) -> Result<ValidatedAgentPrompt<'a>, String> {
+        let terminal_id = self.resolve_agent_prompt_terminal(&id, params)?;
+        self.validate_resolved_agent_prompt(id, params, terminal_id)
+    }
+
+    /// The terminal an `agent.prompt` goes to: non-empty text, a target that
+    /// resolves, and a live occupant matching `expected_occupant`.
+    fn resolve_agent_prompt_terminal(
+        &self,
+        id: &str,
+        params: &AgentPromptParams,
+    ) -> Result<crate::terminal::TerminalId, String> {
+        let id = id.to_owned();
         if params.text.is_empty() {
             return Err(encode_error(
                 id,
@@ -2004,6 +2038,21 @@ impl App {
                 return Err(encode_error(id, "agent_not_found", message));
             }
         }
+        Ok(terminal_id)
+    }
+
+    fn validate_resolved_agent_prompt<'a>(
+        &self,
+        id: String,
+        params: &'a AgentPromptParams,
+        terminal_id: crate::terminal::TerminalId,
+    ) -> Result<ValidatedAgentPrompt<'a>, String> {
+        let Some(terminal) = self.state.terminals.get(&terminal_id) else {
+            return Err(agent_not_found(id, &params.target));
+        };
+        let Some((ws_idx, pane_id)) = self.state.pane_location_for_terminal(&terminal_id) else {
+            return Err(agent_not_found(id, &params.target));
+        };
         if self.terminal_restore_failed(terminal) {
             // Listed by `agent.list`, so "not found" alone reads as a transient miss, and
             // the readiness guards below would answer `agent_not_ready` for a cold restore
@@ -2045,7 +2094,7 @@ impl App {
                 ),
             ));
         }
-        let Some(runtime) = self.lookup_runtime_sender(resolved.ws_idx, resolved.pane_id) else {
+        let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
             return Err(agent_not_found(id, &params.target));
         };
         let bracketed = runtime.bracketed_paste_enabled();
@@ -2068,13 +2117,13 @@ impl App {
                 ),
             ));
         }
-        let Some(agent) = self.agent_info(resolved.ws_idx, resolved.pane_id) else {
+        let Some(agent) = self.agent_info(ws_idx, pane_id) else {
             return Err(agent_not_found(id, &params.target));
         };
         Ok(ValidatedAgentPrompt {
             id,
-            ws_idx: resolved.ws_idx,
-            pane_id: resolved.pane_id,
+            ws_idx,
+            pane_id,
             expected_agent,
             sanitized_text,
             agent,
@@ -9694,7 +9743,7 @@ How is Antigravity doing this session? (optional)
         // The same seat comes back: the name is kept and the restart is in flight,
         // so the relaunch on the same session reclaims it (#485).
         assert_eq!(terminal.agent_name.as_deref(), Some("ordinals"));
-        assert!(terminal.restart_in_flight_for_test());
+        assert!(terminal.restart_in_flight());
         super::super::test_support::shutdown_test_runtimes(&mut app);
     }
 
@@ -9879,7 +9928,7 @@ How is Antigravity doing this session? (optional)
         let terminal = &app.state.terminals[&terminal_id];
         assert!(terminal.agent_topics_enabled);
         assert_eq!(terminal.topics_switch_pending, None);
-        assert!(terminal.restart_in_flight_for_test());
+        assert!(terminal.restart_in_flight());
         super::super::test_support::shutdown_test_runtimes(&mut app);
     }
 
@@ -9905,7 +9954,7 @@ How is Antigravity doing this session? (optional)
         assert_eq!(agent.topics_enabled, Some(false));
         let terminal = &app.state.terminals[&terminal_id];
         assert!(terminal.pending_agent_resume_plan.is_none());
-        assert!(!terminal.restart_in_flight_for_test());
+        assert!(!terminal.restart_in_flight());
         assert!(!terminal.agent_topics_enabled);
         assert_eq!(terminal.topics_switch_pending, Some(true));
         assert!(app
@@ -9943,7 +9992,7 @@ How is Antigravity doing this session? (optional)
         let terminal = &app.state.terminals[&terminal_id];
         assert!(terminal.agent_topics_enabled);
         assert_eq!(terminal.topics_switch_pending, None);
-        assert!(terminal.restart_in_flight_for_test());
+        assert!(terminal.restart_in_flight());
         assert_eq!(terminal.agent_name.as_deref(), Some("ordinals"));
         assert!(
             !app.agent_info_for_target("ordinals")
@@ -9991,7 +10040,7 @@ How is Antigravity doing this session? (optional)
         assert!(!app.apply_due_topics_switches(std::time::Instant::now() + QUIET_ELAPSED));
         let terminal = &app.state.terminals[terminal_id];
         assert!(terminal.pending_agent_resume_plan.is_none());
-        assert!(!terminal.restart_in_flight_for_test());
+        assert!(!terminal.restart_in_flight());
         assert_eq!(terminal.topics_switch_pending, Some(true));
 
         report_omp_state(app, AgentState::Working);

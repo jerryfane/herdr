@@ -45,6 +45,8 @@ pub(crate) fn fenced_access(method: &Method) -> FencedAccess {
         Method::PaneSendBracketedText(p) => Own(Pane(Some(p.pane_id.clone()))),
         Method::PaneSendKeys(p) => Own(Pane(Some(p.pane_id.clone()))),
         Method::PaneSendInput(p) => Own(Pane(Some(p.pane_id.clone()))),
+        // Waking is what any write to the pane does first.
+        Method::PaneWake(p) => Own(Pane(Some(p.pane_id.clone()))),
         Method::PaneInputSet(p) => Own(Pane(Some(p.pane_id.clone()))),
         Method::PaneRename(p) => Own(Pane(Some(p.pane_id.clone()))),
         Method::PaneScroll(p) => Own(Pane(Some(p.pane_id.clone()))),
@@ -193,6 +195,8 @@ mod tests {
             "integration.install",
             "layout.apply",
             "pane.link.activate",
+            "pane.hibernate",
+            "pane.set_hibernate_pin",
             "gram.relay",
             "guest.invite.create",
             "workspace.close",

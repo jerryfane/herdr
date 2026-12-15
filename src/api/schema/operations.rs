@@ -252,6 +252,8 @@ mod tests {
             "pane.clear_agent_authority",
             "pane.release_agent",
             "pane.close",
+            "pane.hibernate",
+            "pane.wake",
             "popup.close",
             "plugin.unlink",
             "plugin.disable",
