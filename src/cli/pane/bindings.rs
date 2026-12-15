@@ -661,6 +661,22 @@ pub(super) const LEAVES: &[Leaf] = &[
         PaneClose
     ),
     leaf!(
+        "hibernate",
+        "Hibernate a pane's idle agent now",
+        "cli:pane:hibernate",
+        Json,
+        PaneTargetProjection,
+        PaneHibernate
+    ),
+    leaf!(
+        "wake",
+        "Relaunch a hibernated pane's agent",
+        "cli:pane:wake",
+        Json,
+        PaneTargetProjection,
+        PaneWake
+    ),
+    leaf!(
         "send-text",
         "Send literal text to a pane",
         "cli:request",
