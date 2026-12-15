@@ -276,6 +276,43 @@ fn hibernating_an_agent_nobody_followed_waits_for_its_count() {
     assert!(app.state.terminals[&terminal_id].hibernation.is_none());
 }
 
+#[tokio::test]
+async fn the_idle_sweep_hibernates_an_agent_only_once_its_work_is_counted_clear() {
+    let session = session_with_a_running_subagent("bgwork-sweep-hibernate");
+    let mut config = Config::default();
+    config.hibernate.idle_minutes = 30;
+    let (mut app, terminal_id) = app_with_omp_agent_configured(&session.path, &config);
+    let (runtime, _input) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+    app.terminal_runtimes.insert(terminal_id.clone(), runtime);
+    // Idle and untouched long past `idle_minutes`; the first sweep starts the
+    // input-quiet window.
+    let start = Instant::now();
+    let quiet = start + Duration::from_secs(31 * 60);
+    let now_unix_ms = crate::app::actions::current_unix_ms() + 2 * 60 * 60 * 1000;
+    assert!(app
+        .hibernate_sweep_candidates(start, now_unix_ms)
+        .is_empty());
+    assert!(!app.background_work.has_count(&terminal_id));
+
+    assert!(
+        app.hibernate_sweep_candidates(quiet, now_unix_ms)
+            .is_empty(),
+        "an agent whose background work is not counted yet must not be hibernated"
+    );
+
+    app.handle_internal_event(refreshed(
+        &terminal_id,
+        &session.path,
+        Some(AgentBackgroundWork::default()),
+    ));
+    assert_eq!(
+        app.hibernate_sweep_candidates(quiet + Duration::from_secs(60), now_unix_ms),
+        vec![terminal_id.clone()],
+        "an agent counted with no background work is hibernated"
+    );
+    crate::app::api::test_support::shutdown_test_runtimes(&mut app);
+}
+
 #[test]
 fn an_agent_whose_work_cannot_be_counted_may_still_hibernate() {
     let session = session_with_a_running_subagent("bgwork-hibernate-uncountable");

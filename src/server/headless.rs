@@ -2381,6 +2381,8 @@ impl HeadlessServer {
                         return false;
                     }
                     if let Some(internal_terminal_id) = internal_terminal_id {
+                        self.held_wake_input
+                            .supersede_with_bytes(&internal_terminal_id, &data);
                         if let Err(err) =
                             self.write_terminal_attach_input(&internal_terminal_id, data)
                         {
@@ -2751,6 +2753,9 @@ impl HeadlessServer {
                 let geometry_changed =
                     interaction && self.claim_shell_tab_geometry(client_id, false);
                 let owner_terminal_id = self.app.pane_terminal_id(workspace_index, runtime_pane_id);
+                if let Some(terminal_id) = owner_terminal_id.as_ref() {
+                    self.held_wake_input.supersede_with(terminal_id, &events);
+                }
                 let Some(runtime) = self.app.state.runtime_for_pane_in_workspace(
                     &self.app.terminal_runtimes,
                     workspace_index,

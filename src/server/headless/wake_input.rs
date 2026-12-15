@@ -2,11 +2,17 @@
 //! agent and are held until it is awake, then written in the order they were
 //! typed; a wake that gives up drops them. Clicks wake the agent too but are
 //! not held: their positions point into the saved screen, not the relaunch.
+//!
+//! They were typed for the agent's prompt, so they are written only once the
+//! resumed agent is idle. A resumed agent that asks a question first drops
+//! them, and so does input the user types into the woken agent before it is
+//! idle: that input was typed for what the user now sees, and the held input
+//! must not follow it.
 
 use std::collections::HashMap;
 use std::time::Instant;
 
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use super::HeadlessServer;
 use crate::app::hibernate::HeldWakeInputFate;
@@ -74,6 +80,36 @@ impl HeldWakeInputs {
         self.hold(terminal_id, HeldInput::Bytes(data), size);
     }
 
+    /// Drops what is held for `terminal_id` when `events` type into its woken
+    /// agent before the held input was written.
+    pub(super) fn supersede_with(
+        &mut self,
+        terminal_id: &TerminalId,
+        events: &[ClientPaneInputEvent],
+    ) {
+        if self.holds(terminal_id) && events.iter().any(types_text) {
+            self.supersede(terminal_id);
+        }
+    }
+
+    /// Drops what is held for `terminal_id` when `data` types into its woken
+    /// agent before the held input was written.
+    pub(super) fn supersede_with_bytes(&mut self, terminal_id: &TerminalId, data: &[u8]) {
+        if !data.is_empty() {
+            self.supersede(terminal_id);
+        }
+    }
+
+    fn supersede(&mut self, terminal_id: &TerminalId) {
+        if let Some(held) = self.by_terminal.remove(terminal_id) {
+            debug!(
+                terminal = %terminal_id,
+                bytes = held.bytes,
+                "dropped input held for a woken pane: newer input reached its agent first"
+            );
+        }
+    }
+
     fn hold(&mut self, terminal_id: &TerminalId, input: HeldInput, size: usize) {
         let held = self.by_terminal.entry(terminal_id.clone()).or_default();
         if held.overflowed || held.bytes.saturating_add(size) > MAX_HELD_BYTES {
@@ -90,6 +126,19 @@ impl HeldWakeInputs {
         }
         held.bytes += size;
         held.items.push(input);
+    }
+}
+
+/// A key press or repeat, committed text or a paste.
+fn types_text(event: &ClientPaneInputEvent) -> bool {
+    match event {
+        ClientPaneInputEvent::Key { kind, .. } => {
+            !matches!(kind, crate::protocol::ClientKeyKind::Release)
+        }
+        ClientPaneInputEvent::TextCommit(text) | ClientPaneInputEvent::Paste(text) => {
+            !text.is_empty()
+        }
+        ClientPaneInputEvent::Mouse { .. } => false,
     }
 }
 
@@ -124,11 +173,26 @@ impl HeadlessServer {
                 continue;
             };
             if fate == HeldWakeInputFate::Discard {
-                debug!(
-                    terminal = %terminal_id,
-                    bytes = held.bytes,
-                    "dropped input typed into a pane whose wake gave up"
-                );
+                let agent_state = self
+                    .app
+                    .state
+                    .terminals
+                    .get(&terminal_id)
+                    .map(|terminal| terminal.state);
+                if agent_state == Some(crate::detect::AgentState::Blocked) {
+                    info!(
+                        terminal = %terminal_id,
+                        bytes = held.bytes,
+                        "dropped input typed into a waking pane: the resumed agent asks a question"
+                    );
+                } else {
+                    debug!(
+                        terminal = %terminal_id,
+                        bytes = held.bytes,
+                        ?agent_state,
+                        "dropped input typed into a pane whose wake gave up"
+                    );
+                }
                 continue;
             }
             for input in held.items {
