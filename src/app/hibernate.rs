@@ -21,6 +21,15 @@ use crate::terminal::{Hibernation, HibernationPhase, TerminalId, TerminalState};
 use super::api::responses::{encode_error, encode_success};
 use super::App;
 
+/// What herdr knows of an agent's in-process background work.
+enum BackgroundWorkCheck {
+    /// None runs, or herdr cannot count it for this agent.
+    Clear,
+    Running(AgentBackgroundWork),
+    /// An omp/agy agent whose work has not been counted yet.
+    Unknown,
+}
+
 mod helpers;
 
 fn hibernation_pane_not_found(id: String, pane_id: &str) -> String {
@@ -291,8 +300,10 @@ impl App {
                 public_pane_id.as_deref(),
                 now.saturating_duration_since(quiet_since),
                 now_unix_ms,
-                self.running_background_work(ws_idx, pane_id, terminal_id, terminal)
-                    .is_some(),
+                !matches!(
+                    self.background_work_check(ws_idx, pane_id, terminal_id, terminal),
+                    BackgroundWorkCheck::Clear
+                ),
                 &self.hibernate_config,
             ) {
                 candidates.push(terminal_id.clone());
@@ -327,22 +338,31 @@ impl App {
         .then_some(agent_pid)
     }
 
-    /// The agent's in-process background work, when its newest count (kept
-    /// current while hibernation or a client follows it) shows any running.
-    fn running_background_work(
+    /// The agent's in-process background work, from its newest count (kept
+    /// current while hibernation or a client follows it). An omp/agy agent
+    /// whose count is not known yet is [`BackgroundWorkCheck::Unknown`], so
+    /// nothing hibernates it before its work is counted.
+    fn background_work_check(
         &self,
         ws_idx: usize,
         pane_id: crate::layout::PaneId,
         terminal_id: &TerminalId,
         terminal: &TerminalState,
-    ) -> Option<AgentBackgroundWork> {
-        if !self.background_work.has_count(terminal_id) {
-            return None;
+    ) -> BackgroundWorkCheck {
+        let Some(session) = self.background_work_session(ws_idx, pane_id, terminal) else {
+            return BackgroundWorkCheck::Clear;
+        };
+        match self.background_work.count_for(terminal_id, &session) {
+            Some(work) if work.total() > 0 => BackgroundWorkCheck::Running(work),
+            Some(_) => BackgroundWorkCheck::Clear,
+            None if self
+                .background_work
+                .answered_without_count(terminal_id, &session) =>
+            {
+                BackgroundWorkCheck::Clear
+            }
+            None => BackgroundWorkCheck::Unknown,
         }
-        let session = self.background_work_session(ws_idx, pane_id, terminal)?;
-        self.background_work
-            .count_for(terminal_id, &session)
-            .filter(|work| work.total() > 0)
     }
 
     /// The agent pid an explicit `pane.hibernate` stops first, if one is found.
@@ -997,17 +1017,28 @@ impl App {
                     "the agent is busy; hibernate it once it is idle",
                 );
             }
-            if let Some(work) =
-                self.running_background_work(ws_idx, pane_id, &terminal_id, terminal)
-            {
-                return encode_error(
-                    id,
-                    "hibernate_refused",
-                    format!(
-                        "the agent has background work running ({} subagents, {} reviews, {} CI checks); hibernate it once it finishes",
-                        work.subagents, work.reviews, work.ci_checks
-                    ),
-                );
+            match self.background_work_check(ws_idx, pane_id, &terminal_id, terminal) {
+                BackgroundWorkCheck::Clear => {}
+                BackgroundWorkCheck::Running(work) => {
+                    return encode_error(
+                        id,
+                        "hibernate_refused",
+                        format!(
+                            "the agent has background work running ({} subagents, {} reviews, {} CI checks); hibernate it once it finishes",
+                            work.subagents, work.reviews, work.ci_checks
+                        ),
+                    );
+                }
+                BackgroundWorkCheck::Unknown => {
+                    // Nobody followed this agent's work: count it now, as an
+                    // `agent.list` would, so a retry finds the count.
+                    self.note_background_work_listed(Instant::now());
+                    return encode_error(
+                        id,
+                        "hibernate_refused",
+                        "the agent's background work is being counted; try again in a few seconds",
+                    );
+                }
             }
         }
         let already = self.terminal_is_hibernated(&terminal_id);

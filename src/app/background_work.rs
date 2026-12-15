@@ -222,6 +222,21 @@ impl BackgroundWorkRefresher {
             .map(|stored| stored.work)
     }
 
+    /// Whether the worker answered a probe of `terminal_id` under `current`
+    /// and stored no count since: herdr cannot count that agent's work.
+    pub(crate) fn answered_without_count(
+        &self,
+        terminal_id: &TerminalId,
+        current: &BackgroundWorkSession,
+    ) -> bool {
+        !self.in_flight()
+            && !self.counts.contains_key(terminal_id)
+            && self
+                .tracked
+                .get(terminal_id)
+                .is_some_and(|(_, session)| session == current)
+    }
+
     /// An agent's status changed: probe soon, recounting that agent.
     pub(crate) fn note_status_changed(&mut self) {
         self.status_changed = true;

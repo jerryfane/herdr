@@ -226,6 +226,81 @@ fn an_agent_with_background_work_running_refuses_to_hibernate() {
 }
 
 #[test]
+fn hibernating_an_agent_nobody_followed_waits_for_its_count() {
+    let session = session_with_a_running_subagent("bgwork-hibernate-unfollowed");
+    let (mut app, terminal_id) = app_with_omp_agent(&session.path);
+    let pane_id = listed_agent(&mut app)["pane_id"]
+        .as_str()
+        .expect("pane id")
+        .to_string();
+    // Default config, and the client stopped following: no count is kept.
+    app.sync_background_work(Instant::now() + Duration::from_secs(3600));
+    assert!(!app.background_work.has_count(&terminal_id));
+    let hibernate = |app: &mut App| -> Value {
+        serde_json::from_str(&app.handle_api_request(Request {
+            id: "hibernate".into(),
+            method: Method::PaneHibernate(PaneTarget {
+                pane_id: pane_id.clone(),
+            }),
+        }))
+        .expect("pane.hibernate response")
+    };
+
+    let unknown = hibernate(&mut app);
+    assert_eq!(unknown["error"]["code"], "hibernate_refused", "{unknown}");
+    assert!(
+        unknown["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("being counted"),
+        "{unknown}"
+    );
+    assert!(app.state.terminals[&terminal_id].hibernation.is_none());
+
+    // The refusal started a count; while it runs the answer is the same.
+    app.sync_background_work(Instant::now());
+    assert!(hibernate(&mut app)["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("being counted"));
+
+    app.handle_internal_event(refreshed(&terminal_id, &session.path, Some(ONE_SUBAGENT)));
+    let running = hibernate(&mut app);
+    assert!(
+        running["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("background work running (1 subagents"),
+        "{running}"
+    );
+    assert!(app.state.terminals[&terminal_id].hibernation.is_none());
+}
+
+#[test]
+fn an_agent_whose_work_cannot_be_counted_may_still_hibernate() {
+    let session = session_with_a_running_subagent("bgwork-hibernate-uncountable");
+    let (mut app, terminal_id) = app_with_omp_agent(&session.path);
+    let pane_id = listed_agent(&mut app)["pane_id"]
+        .as_str()
+        .expect("pane id")
+        .to_string();
+    app.sync_background_work(Instant::now());
+    app.handle_internal_event(refreshed(&terminal_id, &session.path, None));
+
+    let response: Value = serde_json::from_str(&app.handle_api_request(Request {
+        id: "hibernate".into(),
+        method: Method::PaneHibernate(PaneTarget { pane_id }),
+    }))
+    .expect("pane.hibernate response");
+
+    let message = response["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        !message.contains("being counted") && !message.contains("background work"),
+        "a probe that found nothing to count does not block: {response}"
+    );
+}
+
+#[test]
 fn enabled_hibernation_keeps_every_agents_count_without_a_client() {
     let session = session_with_a_running_subagent("bgwork-hibernate-follow");
     let mut config = Config::default();
