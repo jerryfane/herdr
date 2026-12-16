@@ -171,6 +171,12 @@ pub(crate) struct HandoffAgentState {
     authority: HookAuthority,
     sequence: Option<u64>,
     acquisition_pending: bool,
+    /// The agent's last reported background-job count. The running agent only
+    /// re-reports it on its next state change, so a handoff that dropped it
+    /// would keep an idle agent from hibernating. Absent from manifests
+    /// written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    background_jobs: Option<u32>,
 }
 
 /// Verified runtime incarnation carried across a live daemon handoff when the
@@ -677,6 +683,7 @@ impl TerminalState {
             authority: authority.clone(),
             sequence: self.hook_report_sequences.get(&authority.source).copied(),
             acquisition_pending: self.agent_process_acquisition_pending,
+            background_jobs: self.reported_background_jobs,
         })
     }
 
@@ -690,6 +697,7 @@ impl TerminalState {
         self.state = snapshot.authority.state;
         self.hook_authority = Some(snapshot.authority);
         self.agent_process_acquisition_pending = snapshot.acquisition_pending;
+        self.reported_background_jobs = snapshot.background_jobs;
     }
 
     #[cfg(unix)]
@@ -2564,8 +2572,9 @@ impl TerminalState {
                 agent_label.clone(),
                 replaced_hook_session,
             );
+            // The same agent process moved to another session; the jobs it
+            // counted still run in it, so its count stays.
             self.hook_authority = None;
-            self.reported_background_jobs = None;
         } else if foreground_takeover_allowed {
             self.suppress_current_full_lifecycle_hook_authority(
                 FullLifecycleHookSuppressionReason::HookClear,
