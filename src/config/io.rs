@@ -12,6 +12,7 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "federation",
     "gram_relay",
     "guest",
+    "hibernate",
     "keys",
     "onboarding",
     "push",
@@ -437,6 +438,14 @@ fn load_live_config_from_str(content: &str) -> Result<LoadedConfig, Vec<String>>
         &mut diagnostics,
         &mut invalid_sections,
         |section| config.topics = section,
+    );
+    load_live_section(
+        table,
+        "hibernate",
+        "hibernate config",
+        &mut diagnostics,
+        &mut invalid_sections,
+        |section| config.hibernate = section,
     );
 
     diagnostics.extend(config.theme.diagnostics());
@@ -1101,6 +1110,24 @@ resume_agents_on_restore = true
 
         assert!(loaded.config.session.resume_agents_on_restore);
         assert!(loaded.diagnostics.is_empty());
+        assert!(loaded.invalid_sections.is_empty());
+    }
+
+    #[test]
+    fn load_live_config_applies_hibernate_section() {
+        let loaded = load_live_config_from_str(
+            r#"
+[hibernate]
+idle_minutes = 1440
+pin = ["jarvis"]
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(loaded.config.hibernate.idle_minutes, 1440);
+        assert_eq!(loaded.config.hibernate.pin, vec!["jarvis".to_string()]);
+        assert_eq!(loaded.config.hibernate.agents, vec!["omp".to_string()]);
+        assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
         assert!(loaded.invalid_sections.is_empty());
     }
 
