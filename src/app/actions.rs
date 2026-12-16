@@ -1649,13 +1649,8 @@ impl AppState {
                             );
                         }
                     }
-                    if mutation
-                        .as_ref()
-                        .is_some_and(|mutation| mutation.session_ref_changed)
-                    {
-                        // The jobs were counted for the session the agent left.
-                        terminal.reported_background_jobs = None;
-                    }
+                    // A session change keeps the background-job count: the jobs
+                    // belong to the agent process, which a session switch keeps.
                     mutation
                 })
                 .into_iter()
@@ -4153,6 +4148,61 @@ mod tests {
         report_session(&mut state, 3, "session-b");
         assert!(state.terminals[&terminal_id].reported_resume().is_none());
         assert!(state.session_dirty);
+    }
+
+    #[test]
+    fn background_jobs_count_survives_a_session_change_of_the_same_agent() {
+        let session = |id: &str| crate::agent_resume::AgentSessionRef::id(id);
+        for (seq, jobs) in [(1, Some(0)), (2, Some(2))] {
+            let mut state = app_with_workspaces(&["one"]);
+            let (pane_id, terminal_id) = first_pane_terminal(&state);
+            {
+                let terminal = state.terminals.get_mut(&terminal_id).unwrap();
+                terminal.set_detected_state(Some(Agent::Omp), AgentState::Idle);
+                terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                    source: "herdr:omp".into(),
+                    agent: "omp".into(),
+                    session_ref: session("session-a").unwrap(),
+                });
+            }
+            state.handle_app_event(AppEvent::HookStateReported {
+                pane_id,
+                source: "herdr:omp".into(),
+                agent_label: "omp".into(),
+                state: AgentState::Idle,
+                message: None,
+                seq: Some(seq),
+                session_ref: session("session-a"),
+                session_cursor: None,
+                process_pid: None,
+                background_jobs: jobs,
+            });
+            assert_eq!(state.terminals[&terminal_id].reported_background_jobs, jobs);
+
+            // A fork reports the new session without a state
+            // report after it; the omp process and its jobs are unchanged.
+            state.handle_app_event(AppEvent::AgentSessionReported {
+                pane_id,
+                source: "herdr:omp".into(),
+                agent_label: "omp".into(),
+                seq: Some(seq * 10),
+                session_ref: session(&format!("session-b{seq}")),
+                session_path: None,
+                session_cursor: None,
+                process_pid: None,
+                session_start_source: Some("fork".into()),
+            });
+            let terminal = &state.terminals[&terminal_id];
+            assert_eq!(
+                terminal
+                    .persisted_agent_session
+                    .as_ref()
+                    .map(|persisted| persisted.session_ref.clone()),
+                session(&format!("session-b{seq}")),
+                "the session change must be accepted"
+            );
+            assert_eq!(terminal.reported_background_jobs, jobs);
+        }
     }
 
     #[test]

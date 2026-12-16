@@ -2808,6 +2808,93 @@ mod tests {
 
     #[tokio::test]
     #[cfg(unix)]
+    async fn live_handoff_preserves_reported_background_jobs() {
+        for jobs in [Some(0), Some(2)] {
+            let (snapshot, _) = snapshot_with_saved_pane_history();
+            let (events, _events_rx) = crate::events::app_event_channel(32);
+            let (workspaces, mut terminals, runtimes) = restore(
+                &snapshot,
+                None,
+                24,
+                80,
+                4096,
+                test_restore_shell(),
+                crate::config::ShellModeConfig::NonLogin,
+                false,
+                events.clone(),
+                Arc::new(Notify::new()),
+                Arc::new(RenderSignal::new()),
+            );
+            let session_ref =
+                crate::agent_resume::AgentSessionRef::path("/var/tmp/handoff-test.jsonl").unwrap();
+            let terminal = terminals.values_mut().next().unwrap();
+            terminal.set_detected_agent_process_at(
+                crate::detect::Agent::Omp,
+                std::time::Instant::now(),
+            );
+            terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                source: "herdr:omp".into(),
+                agent: "omp".into(),
+                session_ref: session_ref.clone(),
+            });
+            terminal.set_hook_authority_with_session_ref(
+                "herdr:omp".into(),
+                "omp".into(),
+                AgentState::Idle,
+                None,
+                Some(session_ref),
+                Some(1),
+            );
+            terminal.reported_background_jobs = jobs;
+            let runtimes = crate::terminal::TerminalRuntimeRegistry::from(runtimes);
+            let snapshot =
+                crate::persist::capture(&workspaces, &terminals, &runtimes, Some(0), 0, &[]);
+            let pane_id = workspaces[0].tabs[0].panes.keys().next().copied().unwrap();
+            let runtime = runtimes.values().next().unwrap();
+            runtime
+                .pause_handoff_reader(std::time::Duration::from_secs(2))
+                .unwrap();
+            let terminal = terminals.values().next().unwrap();
+            let mut state = runtime.handoff_runtime_state(pane_id.raw());
+            state.agent_state = terminal.handoff_agent_state();
+            state.agent_incarnation = terminal.handoff_agent_incarnation();
+            let state = serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+            let mut imports = HashMap::from([(
+                pane_id.raw(),
+                crate::handoff_runtime::ImportedHandoffRuntime {
+                    master_fd: runtime.duplicate_handoff_fd().unwrap(),
+                    state,
+                },
+            )]);
+            let (_, mut restored_terminals, restored_runtimes) = restore_handoff(
+                &snapshot,
+                4096,
+                test_restore_shell(),
+                crate::config::ShellModeConfig::NonLogin,
+                &mut imports,
+                events,
+                Arc::new(Notify::new()),
+                Arc::new(RenderSignal::new()),
+            )
+            .unwrap();
+            drop(restored_runtimes);
+            drop(runtimes);
+            let restored = restored_terminals.values_mut().next().unwrap();
+            assert_eq!(restored.reported_background_jobs, jobs);
+            // The new server re-detects the same live omp process.
+            restored.set_detected_agent_process_at(
+                crate::detect::Agent::Omp,
+                std::time::Instant::now(),
+            );
+            assert_eq!(
+                restored.reported_background_jobs, jobs,
+                "an idle agent's count must survive until its next report"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
     async fn live_handoff_preserves_state_only_agent_incarnation_while_respawn_rotates_it() {
         let (snapshot, _) = snapshot_with_saved_pane_history();
         let (events, _events_rx) = crate::events::app_event_channel(32);
