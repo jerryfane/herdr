@@ -1005,6 +1005,75 @@ fn a_turn_ends_only_where_omp_did_not_continue() {
 }
 
 #[test]
+fn a_provider_refusal_ends_its_turn_in_an_error() {
+    let mut session = Fixture::new("refusal");
+    let first = session.user("first");
+    // omp records a refusal instead of an assistant message.
+    let refused = session.push(json!({"type": "custom", "customType": "provider_refusal", "data": {
+        "api": "anthropic-messages", "provider": "anthropic", "model": "x",
+        "stopType": "refusal", "category": "cyber", "explanation": "Classifiers flagged this message.",
+        "errorMessage": "Refusal (cyber): Classifiers flagged this message.",
+    }}));
+    let second = session.user("second");
+    // Without omp's message the error is built from the category and explanation.
+    let bare = session.push(
+        json!({"type": "custom", "customType": "provider_refusal", "data": {
+            "stopType": "refusal", "category": "cyber", "explanation": "Flagged again.",
+        }}),
+    );
+    let third = session.user("third");
+    session.assistant(vec![text("Done.")], "stop");
+
+    let page = session.newest();
+    let entry_ids = ids(&page.entries);
+    let at = |id: &str| entry_ids.iter().position(|entry| entry == id).unwrap();
+    let first_end = format!("{refused}:end");
+    let second_end = format!("{bare}:end");
+    assert!(at(&first) < at(&first_end) && at(&first_end) < at(&second));
+    assert!(at(&second) < at(&second_end) && at(&second_end) < at(&third));
+    let ends: Vec<_> = page
+        .entries
+        .iter()
+        .filter_map(|entry| match entry {
+            TranscriptEntry::TurnEnd {
+                id,
+                ts_ms,
+                status,
+                error,
+            } => Some((id.clone(), *ts_ms, *status, error.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ends[..2],
+        [
+            (
+                first_end,
+                session.ms(2),
+                TranscriptTurnStatus::Error,
+                Some("Refusal (cyber): Classifiers flagged this message.".into())
+            ),
+            (
+                second_end,
+                session.ms(4),
+                TranscriptTurnStatus::Error,
+                Some("Refusal (cyber): Flagged again.".into())
+            ),
+        ]
+    );
+
+    // The next prompt starts a new turn: one turn back is the newest prompt alone.
+    let newest_turn = session.page(None, None, Some(1));
+    assert_eq!(user_texts(&newest_turn.entries), vec!["third"]);
+    let two_turns = session.page(None, None, Some(2));
+    assert_eq!(user_texts(&two_turns.entries), vec!["second", "third"]);
+    assert_eq!(
+        kinds(&two_turns.entries),
+        vec!["user", "turn_end", "user", "reply", "turn_end"]
+    );
+}
+
+#[test]
 fn only_the_active_branch_is_shown_after_a_rewind() {
     let mut session = Fixture::new("branch");
     session.user("one");
@@ -2377,6 +2446,47 @@ fn rewinding_off_a_task_spawn_does_not_list_its_subagent_without_its_record() {
         Some(&kept),
     );
     assert_eq!(session.newest().subagents, None);
+}
+
+#[test]
+fn a_subagent_whose_request_was_refused_fails_when_it_exits() {
+    let mut session = Fixture::new("subagent-refusal");
+    let parent_session = session.path.to_string_lossy().into_owned();
+    session.user("Review it");
+    session.assistant(
+        vec![call(
+            "t1",
+            "task",
+            None,
+            json!({"name": "Refused", "agent": "task", "task": "Review"}),
+        )],
+        "toolUse",
+    );
+    session.result(
+        "t1",
+        "task",
+        false,
+        spawn_details(&[("Refused", "Review", None)]),
+    );
+    let child = eval_child(
+        &session.path,
+        "Refused",
+        &parent_session,
+        "2026-10-23T10:00:04.000Z",
+    );
+    append(
+        &child,
+        &[
+            json!({"type": "message", "id": "r1", "parentId": null, "timestamp": "2026-10-23T10:00:05.000Z", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "k1", "name": "read", "arguments": {"path": "src/main.rs"}}], "stopReason": "toolUse", "timestamp": 1}}),
+            json!({"type": "message", "id": "r2", "parentId": "r1", "timestamp": "2026-10-23T10:00:06.000Z", "message": {"role": "toolResult", "toolCallId": "k1", "toolName": "read", "isError": false, "content": [{"type": "text", "text": "fn main() {}"}], "timestamp": 2}}),
+            json!({"type": "custom", "customType": "provider_refusal", "id": "r3", "parentId": "r2", "timestamp": "2026-10-23T10:00:07.000Z", "data": {"stopType": "refusal", "category": "cyber", "errorMessage": "Refusal (cyber): flagged."}}),
+            json!({"type": "custom", "customType": "session_exit", "id": "r4", "parentId": "r3", "timestamp": "2026-10-23T10:00:08.000Z", "data": {"reason": "dispose", "kind": "normal"}}),
+        ],
+    );
+    assert_eq!(
+        subagent_states(&session.newest()),
+        vec![("Refused".into(), TranscriptSubagentStatus::Failed)]
+    );
 }
 
 #[test]

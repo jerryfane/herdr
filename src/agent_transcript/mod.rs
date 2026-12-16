@@ -40,8 +40,8 @@ use crate::api::schema::{
 };
 use index::{read_line, Kind, SessionIndex};
 use normalize::{
-    AssistantLine, NoteLine, ResultLine, StampLine, SuggestionLine, SuggestionStateLine, UserLine,
-    SUMMARY_TEXT,
+    AssistantLine, NoteLine, RefusalLine, ResultLine, StampLine, SuggestionLine,
+    SuggestionStateLine, UserLine, SUMMARY_TEXT,
 };
 pub(crate) use origin::{
     BrokeredPrompt, BrokeredPromptLog, ForgottenText, PromptOutcome, TooManyPendingPrompts,
@@ -1379,6 +1379,7 @@ impl View<'_> {
                     | Kind::TodoResult
                     | Kind::Compaction
                     | Kind::ResetBoundary
+                    | Kind::Refusal
             )
         }) else {
             return Ok(None);
@@ -1492,6 +1493,7 @@ impl View<'_> {
                                     | Kind::TodoResult
                                     | Kind::Compaction
                                     | Kind::ResetBoundary
+                                    | Kind::Refusal
                             )
                         })
                         .filter(|entry| entry.kind == Kind::Assistant)
@@ -1515,7 +1517,8 @@ impl View<'_> {
                 | Kind::ReviewResult
                 | Kind::TodoResult
                 | Kind::Compaction
-                | Kind::ResetBoundary => return Ok(None),
+                | Kind::ResetBoundary
+                | Kind::Refusal => return Ok(None),
                 _ => {}
             }
         }
@@ -1608,21 +1611,25 @@ impl View<'_> {
 
     /// omp may continue after a stop (retries, todo nudges, a pending async
     /// wake): the turn settled only if what comes next is not more model
-    /// output, i.e. the user, a note that wakes the agent, an exit, or nothing.
+    /// output (a reply or a refusal), i.e. the user, a note that wakes the
+    /// agent, an exit, or nothing.
     fn continues_after(&self, position: usize) -> bool {
-        (position + 1..self.branch.len())
-            .map(|candidate| self.kind(candidate))
-            .find(|kind| {
-                matches!(
-                    kind,
-                    Kind::User
-                        | Kind::Assistant
-                        | Kind::Note
-                        | Kind::AsyncResult
-                        | Kind::SessionExit
-                )
-            })
-            == Some(Kind::Assistant)
+        matches!(
+            (position + 1..self.branch.len())
+                .map(|candidate| self.kind(candidate))
+                .find(|kind| {
+                    matches!(
+                        kind,
+                        Kind::User
+                            | Kind::Assistant
+                            | Kind::Refusal
+                            | Kind::Note
+                            | Kind::AsyncResult
+                            | Kind::SessionExit
+                    )
+                }),
+            Some(Kind::Assistant | Kind::Refusal)
+        )
     }
 
     fn assistant_after(&self, position: usize) -> bool {
@@ -1825,6 +1832,19 @@ impl View<'_> {
                     });
                 }
                 Kind::Suggestion => entries.extend(self.suggestion_entry(record)?),
+                Kind::Refusal => {
+                    if self.continues_after(position) {
+                        continue;
+                    }
+                    if let Some(line) = self.parse::<RefusalLine>(record)? {
+                        entries.push(TranscriptEntry::TurnEnd {
+                            id: format!("{id}:end"),
+                            ts_ms: normalize::ts_ms(None, line.timestamp.as_deref()),
+                            status: TranscriptTurnStatus::Error,
+                            error: Some(normalize::refusal_error(line.data)),
+                        });
+                    }
+                }
                 Kind::ToolResult
                 | Kind::TaskResult
                 | Kind::WaitResult
