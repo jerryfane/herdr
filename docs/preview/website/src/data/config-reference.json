@@ -1770,7 +1770,7 @@
           "key": "hibernate.idle_minutes",
           "type": "integer",
           "default": "0",
-          "description": "Minutes an agent must sit idle, with no input to its pane, before Herdr hibernates it: the agent's processes stop while its pane, scrollback, name and session stay. The next input to the pane relaunches the agent into the same session. An agent with running child processes other than `hibernate.helper_commands`, or with subagents, reviews or CI checks still running (`background_work`), stays awake. `0` disables automatic hibernation; `pane.hibernate` still works. Applies on `herdr server reload-config`."
+          "description": "Minutes an agent must sit idle, with no input to its pane, before Herdr hibernates it: the agent's processes stop while its pane, scrollback, name and session stay. The next input to the pane relaunches the agent into the same session. An agent with running child processes other than `hibernate.helper_commands`, or with subagents, reviews or CI checks still running (`background_work`), or with background jobs running inside its process, stays awake; an omp agent stays awake until its integration has reported that none run. `0` disables automatic hibernation; `pane.hibernate` still works. Applies on `herdr server reload-config`."
         },
         {
           "key": "hibernate.agents",
