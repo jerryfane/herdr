@@ -117,7 +117,10 @@ pub(crate) enum HeldWakeInputFate {
 /// Whether `terminal` may be hibernated by the idle sweep, judged from its
 /// state alone. `background_work_running` is the agent's in-process work
 /// (`AgentInfo.background_work`: subagents, reviews, CI checks), which an
-/// omp agent runs while it shows idle. The process check comes after (see
+/// omp agent runs while it shows idle. The agent's own count of the jobs it
+/// runs in process (`TerminalState::reported_background_jobs`) must be zero;
+/// an omp agent that has not reported one stays awake, since its jobs start
+/// no process the later check could see. The process check comes after (see
 /// [`has_blocking_processes`]).
 pub(crate) fn hibernate_candidate(
     terminal: &TerminalState,
@@ -143,6 +146,12 @@ pub(crate) fn hibernate_candidate(
     };
     if !config.agents.iter().any(|agent| agent == label) {
         return false;
+    }
+    match terminal.reported_background_jobs {
+        Some(0) => {}
+        Some(_) => return false,
+        None if label == crate::detect::agent_label(crate::detect::Agent::Omp) => return false,
+        None => {}
     }
     if terminal.state != AgentState::Idle || terminal.input_pending {
         return false;
@@ -452,6 +461,8 @@ impl App {
         let plan = self.topics_build_plan(plan, topics_enabled);
         let since_unix_ms = super::actions::current_unix_ms();
         if let Some(terminal) = self.state.terminals.get_mut(terminal_id) {
+            // The woken agent counts its jobs afresh.
+            terminal.reported_background_jobs = None;
             terminal.hibernation = Some(Hibernation::new(
                 since_unix_ms,
                 history,
@@ -1036,6 +1047,15 @@ impl App {
                     "the agent is busy; hibernate it once it is idle",
                 );
             }
+            if let Some(jobs) = terminal.reported_background_jobs.filter(|jobs| *jobs > 0) {
+                return encode_error(
+                    id,
+                    "hibernate_refused",
+                    format!(
+                        "the agent is running {jobs} background job(s); hibernate it once they finish"
+                    ),
+                );
+            }
             match self.background_work_check(ws_idx, pane_id, &terminal_id, terminal) {
                 BackgroundWorkCheck::Clear => {}
                 BackgroundWorkCheck::Running(work) => {
@@ -1164,7 +1184,8 @@ mod tests {
         }
     }
 
-    /// Make `terminal` an idle omp seat named `seat` holding session `sess-1`.
+    /// Make `terminal` an idle omp seat named `seat` holding session `sess-1`
+    /// that reported no background jobs running.
     fn make_idle_omp(terminal: &mut TerminalState) {
         terminal.cwd = std::env::temp_dir();
         terminal.set_agent_name("seat".into());
@@ -1174,6 +1195,7 @@ mod tests {
             agent: "omp".into(),
             session_ref: AgentSessionRef::id("sess-1").unwrap(),
         });
+        terminal.reported_background_jobs = Some(0);
     }
 
     fn test_app() -> (App, crate::api::EventHub) {
@@ -1262,6 +1284,52 @@ mod tests {
 
     fn error_code(response: &serde_json::Value) -> Option<&str> {
         response["error"]["code"].as_str()
+    }
+
+    #[test]
+    fn an_omp_agent_is_a_candidate_only_once_it_reports_no_background_jobs() {
+        let config = enabled_config();
+        let now_unix_ms = 10 * 60 * 60 * 1000;
+        let with_jobs = |jobs: Option<u32>| {
+            let mut terminal = TerminalState::new(TerminalId::alloc(), std::env::temp_dir());
+            make_idle_omp(&mut terminal);
+            terminal.agent_status_since_unix_ms = Some(now_unix_ms - 31 * 60 * 1000);
+            terminal.reported_background_jobs = jobs;
+            terminal
+        };
+        let candidate = |terminal: &TerminalState| {
+            hibernate_candidate(terminal, None, 31 * MINUTE, now_unix_ms, false, &config)
+        };
+
+        assert!(candidate(&with_jobs(Some(0))));
+        // Jobs run inside the agent's process, where no process check sees them.
+        assert!(!candidate(&with_jobs(Some(2))));
+        // An omp agent that never counted its jobs (an older integration, or
+        // no report yet) might be running some.
+        assert!(!candidate(&with_jobs(None)));
+
+        // Agents whose integrations count no jobs are judged as before.
+        let mut claude = TerminalState::new(TerminalId::alloc(), std::env::temp_dir());
+        claude.set_agent_name("seat".into());
+        claude.set_detected_state(Some(Agent::Claude), AgentState::Idle);
+        claude.set_persisted_agent_session(PersistedAgentSession {
+            source: "herdr:claude".into(),
+            agent: "claude".into(),
+            session_ref: AgentSessionRef::id("sess-1").unwrap(),
+        });
+        claude.agent_status_since_unix_ms = Some(now_unix_ms - 31 * 60 * 1000);
+        let claude_config = HibernateConfig {
+            agents: vec!["claude".into()],
+            ..enabled_config()
+        };
+        assert!(hibernate_candidate(
+            &claude,
+            None,
+            31 * MINUTE,
+            now_unix_ms,
+            false,
+            &claude_config
+        ));
     }
 
     #[test]

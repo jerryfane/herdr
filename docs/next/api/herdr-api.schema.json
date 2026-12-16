@@ -5662,6 +5662,15 @@
                 "null"
               ]
             },
+            "background_jobs": {
+              "description": "Background jobs the agent runs inside its own process (no child\nprocess shows them) at the time of this report. Omitted when the\nagent cannot count them; idle hibernation then leaves an agent\nthat needs the count awake.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "message": {
               "type": [
                 "string",

@@ -79,6 +79,7 @@ fn pi_report(app: &mut AppState, pane_id: PaneId, state: AgentState, seq: u64) {
         session_ref: Some(pi_session()),
         session_cursor: None,
         process_pid: None,
+        background_jobs: None,
     });
 }
 
@@ -336,6 +337,7 @@ fn omp_starts_on(
         session_ref: Some(session.clone()),
         session_cursor: None,
         process_pid: Some(process_pid),
+        background_jobs: None,
     });
 }
 

@@ -1543,6 +1543,7 @@ impl AppState {
                 session_ref,
                 session_cursor,
                 process_pid,
+                background_jobs,
             } => {
                 let native_state_only =
                     crate::agent_resume::is_reserved_native_state_source(&source, &agent_label);
@@ -1563,6 +1564,11 @@ impl AppState {
                             seq,
                         )
                     };
+                    if mutation.is_some() && !native_state_only {
+                        // Every accepted report carries the current count or
+                        // none, so a report without it never keeps an old one.
+                        terminal.reported_background_jobs = background_jobs;
+                    }
                     if mutation.is_some() && reports_omp_runtime {
                         if let Some(session_ref) = runtime_session_ref.as_ref() {
                             // OMP state reports carry the same exact leaf/PID proof as
@@ -1642,6 +1648,13 @@ impl AppState {
                                 process_pid,
                             );
                         }
+                    }
+                    if mutation
+                        .as_ref()
+                        .is_some_and(|mutation| mutation.session_ref_changed)
+                    {
+                        // The jobs were counted for the session the agent left.
+                        terminal.reported_background_jobs = None;
                     }
                     mutation
                 })
@@ -3657,6 +3670,7 @@ mod tests {
                 session_ref: None,
                 session_cursor: None,
                 process_pid: None,
+                background_jobs: None,
             });
             if seq == 2 {
                 assert!(!app.workspaces[1].panes[&pane_id].seen);
@@ -4045,6 +4059,7 @@ mod tests {
             session_ref: None,
             session_cursor: None,
             process_pid: None,
+            background_jobs: None,
         });
         state.handle_app_event(AppEvent::AgentResumeReported {
             pane_id,
@@ -4157,6 +4172,7 @@ mod tests {
             session_ref: None,
             session_cursor: None,
             process_pid: None,
+            background_jobs: None,
         });
 
         assert!(state.terminals[&terminal_id].reported_resume().is_none());
@@ -4265,6 +4281,7 @@ mod tests {
             session_ref: None,
             session_cursor: None,
             process_pid: None,
+            background_jobs: None,
         });
         assert!(!state.terminals[&terminal_id].self_reported_agent_active());
 
@@ -4296,6 +4313,7 @@ mod tests {
             session_ref: None,
             session_cursor: None,
             process_pid: None,
+            background_jobs: None,
         });
 
         let toast = state.toast.as_ref().unwrap();
@@ -4337,6 +4355,7 @@ mod tests {
             session_ref: None,
             session_cursor: None,
             process_pid: None,
+            background_jobs: None,
         });
         state.handle_app_event(AppEvent::StateChanged {
             runtime_epoch: None,
@@ -4389,6 +4408,7 @@ mod tests {
             session_ref: crate::agent_resume::AgentSessionRef::id("claude-session"),
             session_cursor: None,
             process_pid: None,
+            background_jobs: None,
         });
         let terminal = state.terminals.get(&terminal_id).unwrap();
         assert_eq!(terminal.state, AgentState::Working);
@@ -4503,6 +4523,7 @@ mod tests {
             session_ref: crate::agent_resume::AgentSessionRef::id("devin-session"),
             session_cursor: None,
             process_pid: None,
+            background_jobs: None,
         });
 
         let terminal = state.terminals.get(&terminal_id).unwrap();
@@ -4529,6 +4550,7 @@ mod tests {
             session_ref: crate::agent_resume::AgentSessionRef::path(first_session),
             session_cursor: None,
             process_pid: None,
+            background_jobs: None,
         });
         assert_eq!(first_updates.len(), 1);
         state.session_dirty = false;
@@ -4543,6 +4565,7 @@ mod tests {
             session_ref: crate::agent_resume::AgentSessionRef::path(second_session),
             session_cursor: None,
             process_pid: None,
+            background_jobs: None,
         });
 
         assert!(second_updates.is_empty());

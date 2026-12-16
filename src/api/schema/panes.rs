@@ -622,6 +622,12 @@ crate::cli::projection::cli_params! {
         /// first element must be a plain command name.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub resume_argv: Option<Vec<String>> => Field::new(None).input(binding::resume()),
+        /// Background jobs the agent runs inside its own process (no child
+        /// process shows them) at the time of this report. Omitted when the
+        /// agent cannot count them; idle hibernation then leaves an agent
+        /// that needs the count awake.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub background_jobs: Option<u32> => Field::new(None::<u32>),
     }
 }
 

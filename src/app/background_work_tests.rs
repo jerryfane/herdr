@@ -226,6 +226,65 @@ fn an_agent_with_background_work_running_refuses_to_hibernate() {
 }
 
 #[test]
+fn an_agent_running_background_jobs_refuses_to_hibernate() {
+    let session = session_with_a_running_subagent("bgjobs-hibernate");
+    let (mut app, terminal_id) = app_with_omp_agent(&session.path);
+    let pane_id = listed_agent(&mut app)["pane_id"]
+        .as_str()
+        .expect("pane id")
+        .to_string();
+    // Its transcript-derived work is counted clear: only the jobs remain.
+    app.handle_internal_event(refreshed(
+        &terminal_id,
+        &session.path,
+        Some(AgentBackgroundWork::default()),
+    ));
+    let report_idle = |app: &mut App, seq: u64, background_jobs: Option<u32>| {
+        let response: Value = serde_json::from_str(&app.handle_api_request(Request {
+            id: "report".into(),
+            method: Method::PaneReportAgent(crate::api::schema::PaneReportAgentParams {
+                pane_id: pane_id.clone(),
+                source: "herdr:omp".into(),
+                agent: "omp".into(),
+                state: crate::api::schema::PaneAgentState::Idle,
+                message: None,
+                seq: Some(seq),
+                agent_session_id: None,
+                agent_session_path: Some(session.path.display().to_string()),
+                agent_session_cursor: None,
+                agent_process_pid: None,
+                resume_argv: None,
+                background_jobs,
+            }),
+        }))
+        .expect("pane.report_agent response");
+        assert!(response.get("error").is_none(), "{response}");
+    };
+    let hibernate = |app: &mut App| -> Value {
+        serde_json::from_str(&app.handle_api_request(Request {
+            id: "hibernate".into(),
+            method: Method::PaneHibernate(PaneTarget {
+                pane_id: pane_id.clone(),
+            }),
+        }))
+        .expect("pane.hibernate response")
+    };
+
+    report_idle(&mut app, 10, Some(1));
+    let response = hibernate(&mut app);
+    assert_eq!(response["error"]["code"], "hibernate_refused", "{response}");
+    let message = response["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("running 1 background job(s)"), "{message}");
+    assert!(app.state.terminals[&terminal_id].hibernation.is_none());
+
+    // An agent that does not count its jobs is the operator's call.
+    report_idle(&mut app, 11, None);
+    let response = hibernate(&mut app);
+    let message = response["error"]["message"].as_str().unwrap_or_default();
+    assert!(!message.contains("background job"), "{response}");
+}
+
+#[test]
 fn hibernating_an_agent_nobody_followed_waits_for_its_count() {
     let session = session_with_a_running_subagent("bgwork-hibernate-unfollowed");
     let (mut app, terminal_id) = app_with_omp_agent(&session.path);
@@ -282,6 +341,12 @@ async fn the_idle_sweep_hibernates_an_agent_only_once_its_work_is_counted_clear(
     let mut config = Config::default();
     config.hibernate.idle_minutes = 30;
     let (mut app, terminal_id) = app_with_omp_agent_configured(&session.path, &config);
+    // The agent itself runs no in-process jobs.
+    app.state
+        .terminals
+        .get_mut(&terminal_id)
+        .expect("test terminal")
+        .reported_background_jobs = Some(0);
     let (runtime, _input) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
     app.terminal_runtimes.insert(terminal_id.clone(), runtime);
     // Idle and untouched long past `idle_minutes`; the first sweep starts the

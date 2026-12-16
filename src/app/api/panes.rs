@@ -2230,6 +2230,7 @@ impl App {
             state: detect_state_from_api(params.state),
             message: params.message,
             seq: params.seq,
+            background_jobs: params.background_jobs,
         });
         #[cfg(unix)]
         self.reconcile_agent_control(ws_idx, pane_id);
@@ -3278,6 +3279,7 @@ mod tests {
                 agent_session_cursor: cursor.map(str::to_string),
                 agent_process_pid: process_pid,
                 resume_argv: None,
+                background_jobs: None,
             };
 
         let response = app
@@ -3306,6 +3308,74 @@ mod tests {
             .unwrap();
         assert_eq!(runtime.cursor, None);
         assert_eq!(runtime.process_pid, Some(42));
+    }
+
+    #[test]
+    fn pane_report_agent_params_parse_with_and_without_background_jobs() {
+        let base = serde_json::json!({
+            "pane_id": "w1:p1",
+            "source": "herdr:omp",
+            "agent": "omp",
+            "state": "idle",
+        });
+        let without: PaneReportAgentParams = serde_json::from_value(base.clone()).unwrap();
+        assert_eq!(without.background_jobs, None);
+
+        let mut with = base;
+        with["background_jobs"] = serde_json::json!(3);
+        let with: PaneReportAgentParams = serde_json::from_value(with).unwrap();
+        assert_eq!(with.background_jobs, Some(3));
+    }
+
+    #[test]
+    fn pane_report_agent_keeps_only_the_newest_reports_background_job_count() {
+        let (mut app, public_pane_id) = app_with_test_workspace();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.terminal_id_for_pane(0, pane_id).unwrap();
+        let session_path = std::env::current_dir()
+            .unwrap()
+            .join("omp-background-jobs.jsonl")
+            .display()
+            .to_string();
+        {
+            let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+            terminal.set_detected_state(Some(Agent::Omp), AgentState::Idle);
+            terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                source: "herdr:omp".into(),
+                agent: "omp".into(),
+                session_ref: crate::agent_resume::AgentSessionRef::path(session_path.clone())
+                    .unwrap(),
+            });
+        }
+        let report = |seq: u64, background_jobs: Option<u32>| PaneReportAgentParams {
+            pane_id: public_pane_id.clone(),
+            source: "herdr:omp".into(),
+            agent: "omp".into(),
+            state: crate::api::schema::PaneAgentState::Idle,
+            message: None,
+            seq: Some(seq),
+            agent_session_id: None,
+            agent_session_path: Some(session_path.clone()),
+            agent_session_cursor: None,
+            agent_process_pid: None,
+            resume_argv: None,
+            background_jobs,
+        };
+        let jobs = |app: &App| app.state.terminals[&terminal_id].reported_background_jobs;
+
+        let response = app.handle_pane_report_agent("jobs".into(), report(10, Some(2)));
+        let _: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(jobs(&app), Some(2));
+
+        // A stale report is refused with its count.
+        let response = app.handle_pane_report_agent("stale".into(), report(9, Some(0)));
+        let _: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(jobs(&app), Some(2));
+
+        // A report that carries no count leaves none, not the old one.
+        let response = app.handle_pane_report_agent("uncounted".into(), report(11, None));
+        let _: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(jobs(&app), None);
     }
 
     #[test]

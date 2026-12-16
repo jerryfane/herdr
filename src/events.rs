@@ -527,6 +527,9 @@ pub enum AppEvent {
         session_cursor: Option<String>,
         /// Harness process that owns `session_cursor`.
         process_pid: Option<u32>,
+        /// In-process background jobs the agent counted with this report;
+        /// `None` when the report carried no count.
+        background_jobs: Option<u32>,
     },
     /// Agent session identity was reported without state authority.
     AgentSessionReported {

@@ -3679,6 +3679,7 @@ action = "missing"
                 agent_session_cursor: None,
                 agent_process_pid: None,
                 resume_argv: None,
+                background_jobs: None,
             },
         );
 

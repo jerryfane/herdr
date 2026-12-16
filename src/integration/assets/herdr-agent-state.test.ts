@@ -11,6 +11,7 @@ const originalEnvironment = {
   HERDR_ENV: process.env.HERDR_ENV,
   HERDR_OMP_CONTROL_REFRESH_MS: process.env.HERDR_OMP_CONTROL_REFRESH_MS,
   HERDR_OMP_IDLE_DEBOUNCE_MS: process.env.HERDR_OMP_IDLE_DEBOUNCE_MS,
+  HERDR_OMP_JOB_REFRESH_MS: process.env.HERDR_OMP_JOB_REFRESH_MS,
   HERDR_PANE_ID: process.env.HERDR_PANE_ID,
   HERDR_SOCKET_PATH: process.env.HERDR_SOCKET_PATH,
   OMPCODE: process.env.OMPCODE,
@@ -759,6 +760,71 @@ test("Oh My Pi settles when a turn yields while background jobs run", async () =
   handlers.get("agent_start")?.({}, context);
   await waitFor(() => requestStates(requests).length === 4);
   expect(requestStates(requests)).toEqual(["idle", "working", "idle", "working"]);
+});
+
+function stateReports(requests: unknown[]): Record<string, unknown>[] {
+  return requests
+    .filter((request) => isRecord(request) && request.method === "pane.report_agent")
+    .map((request) => (isRecord(request) && isRecord(request.params) ? request.params : {}));
+}
+
+test("Oh My Pi reports the async jobs it runs with each state", async () => {
+  const requests = await startRecordingServer("omp-jobs");
+  process.env.HERDR_OMP_IDLE_DEBOUNCE_MS = "0";
+  process.env.HERDR_OMP_JOB_REFRESH_MS = "20";
+  const { handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./omp/herdr-agent-state.ts");
+  install(pi);
+  let running = [{ id: "bg-1" }, { id: "bg-2" }];
+  let idle = true;
+  const context = {
+    hasUI: true,
+    isIdle: () => idle,
+    getAsyncJobSnapshot: () => ({ running, recent: [] }),
+    sessionManager: { getSessionFile: () => undefined, getSessionId: () => undefined },
+  };
+
+  handlers.get("session_start")?.({ reason: "startup" }, context);
+  await waitFor(() => stateReports(requests).length === 1);
+  expect(stateReports(requests)[0]).toMatchObject({ state: "idle", background_jobs: 2 });
+
+  idle = false;
+  handlers.get("agent_start")?.({}, context);
+  await waitFor(() => stateReports(requests).length === 2);
+  running = [{ id: "bg-1" }];
+  idle = true;
+  handlers.get("agent_end")?.({ messages: [] }, context);
+  await waitFor(() => stateReports(requests).length === 3);
+  expect(stateReports(requests)[2]).toMatchObject({ state: "idle", background_jobs: 1 });
+
+  // The job ends without starting a run: the idle refresh reports it.
+  running = [];
+  await waitFor(() => stateReports(requests).length === 4);
+  expect(stateReports(requests)[3]).toMatchObject({ state: "idle", background_jobs: 0 });
+  // With no job running nothing is re-reported. Reports cross a real socket,
+  // so an absence is checked over several 20 ms refresh periods of real time.
+  await Bun.sleep(80);
+  expect(stateReports(requests)).toHaveLength(4);
+});
+
+test("Oh My Pi omits the job count when omp cannot take a snapshot", async () => {
+  const requests = await startRecordingServer("omp-no-jobs");
+  const { handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./omp/herdr-agent-state.ts");
+  install(pi);
+
+  handlers.get("session_start")?.(
+    { reason: "startup" },
+    {
+      hasUI: true,
+      isIdle: () => true,
+      getAsyncJobSnapshot: () => null,
+      sessionManager: { getSessionFile: () => undefined, getSessionId: () => undefined },
+    },
+  );
+  await waitFor(() => stateReports(requests).length === 1);
+  expect(stateReports(requests)[0].state).toBe("idle");
+  expect("background_jobs" in stateReports(requests)[0]).toBe(false);
 });
 
 // Answers each request as it arrives, except the one a test holds: its answer
