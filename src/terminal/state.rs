@@ -384,6 +384,10 @@ pub struct TerminalState {
     pub persisted_agent_session: Option<crate::agent_resume::PersistedAgentSession>,
     pub(crate) reported_agent_session_path: Option<ReportedAgentSessionPath>,
     pub(crate) reported_agent_session_runtime: Option<ReportedAgentSessionRuntime>,
+    /// In-process background jobs the agent counted with its newest accepted
+    /// state report. `None` until this agent incarnation reports a count
+    /// (an integration that cannot count them never does).
+    pub(crate) reported_background_jobs: Option<u32>,
     reported_resume: Option<crate::agent_resume::ReportedAgentResume>,
     /// The session the pane held when the resume command was stored.
     reported_resume_session: Option<crate::agent_resume::AgentSessionRef>,
@@ -559,6 +563,7 @@ impl TerminalState {
             persisted_agent_session: None,
             reported_agent_session_path: None,
             reported_agent_session_runtime: None,
+            reported_background_jobs: None,
             reported_resume: None,
             reported_resume_session: None,
             reported_resume_revision: 0,
@@ -629,6 +634,7 @@ impl TerminalState {
     fn bump_agent_incarnation(&mut self) {
         self.handoff_incarnation_token = None;
         self.handoff_reattach_agent = None;
+        self.reported_background_jobs = None;
         self.agent_incarnation = self.agent_incarnation.wrapping_add(1);
     }
 
@@ -1339,6 +1345,7 @@ impl TerminalState {
             if let Some(source) = cleared_hook_source {
                 self.hook_report_sequences.remove(&source);
                 self.hook_authority = None;
+                self.reported_background_jobs = None;
             }
             if !newer_custom_authority
                 && self
@@ -1421,6 +1428,7 @@ impl TerminalState {
                 FullLifecycleHookSuppressionReason::HookClear,
             );
             self.hook_authority = None;
+            self.reported_background_jobs = None;
             self.persisted_agent_session = durable_session;
         }
         if agent_released {
@@ -2557,11 +2565,13 @@ impl TerminalState {
                 replaced_hook_session,
             );
             self.hook_authority = None;
+            self.reported_background_jobs = None;
         } else if foreground_takeover_allowed {
             self.suppress_current_full_lifecycle_hook_authority(
                 FullLifecycleHookSuppressionReason::HookClear,
             );
             self.hook_authority = None;
+            self.reported_background_jobs = None;
         }
         self.reconcile_agent_name_owner(&agent_label, Some(&session_ref));
         let persisted_session = crate::agent_resume::PersistedAgentSession {
@@ -2769,6 +2779,7 @@ impl TerminalState {
             self.release_agent_name_on_exit();
         }
         self.hook_authority = None;
+        self.reported_background_jobs = None;
         self.composer_write = None;
         self.forget_reported_resume_of(source, agent_label);
         if !preserve_foreign_persisted_session {
@@ -3598,6 +3609,7 @@ impl TerminalState {
         self.set_reported_resume(None);
         self.reported_agent_session_path = None;
         self.reported_agent_session_runtime = None;
+        self.reported_background_jobs = None;
         self.agent_account = None;
         self.agent_topics_enabled = false;
         self.topics_switch_pending = None;

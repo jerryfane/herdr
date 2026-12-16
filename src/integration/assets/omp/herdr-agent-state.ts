@@ -94,6 +94,9 @@ function sendRequest(request: unknown): Promise<void> {
 type AgentState = "working" | "blocked" | "idle";
 
 const idleDebounceMs = parseDurationEnv("HERDR_OMP_IDLE_DEBOUNCE_MS", 250);
+// While the agent idles with jobs running, its job count is checked this
+// often: a job that ends without starting a run must still reach Herdr.
+const jobRefreshMs = parseDurationEnv("HERDR_OMP_JOB_REFRESH_MS", 60_000);
 const retryGraceMs = parseDurationEnv("HERDR_OMP_RETRY_GRACE_MS", 2500);
 const retryableErrorPattern =
   /overloaded|provider.?returned.?error|rate.?limit|too many requests|429|500|502|503|504|service.?unavailable|server.?error|internal.?error|network.?error|connection.?error|connection.?refused|connection.?lost|websocket.?closed|websocket.?error|other side closed|fetch failed|upstream.?connect|reset before headers|socket hang up|ended without|http2 request did not get a response|timed? out|timeout|terminated|retry delay/i;
@@ -101,6 +104,12 @@ let reportSeq = Date.now() * 1000;
 let currentAgentSessionId: string | undefined;
 let currentAgentSessionPath: string | undefined;
 let currentAgentSessionCursor: string | undefined;
+// omp's handler context, kept for `getAsyncJobSnapshot()` so every state
+// report can count the session's async jobs, including reports a timer or
+// the event bus queues outside a handler.
+let jobContext: unknown;
+// The count the newest queued state report carried.
+let reportedBackgroundJobs: number | undefined;
 
 function nextReportSeq(): number {
   reportSeq += 1;
@@ -114,7 +123,22 @@ export function isAbsoluteSessionPath(file: unknown): file is string {
   );
 }
 
+// Async jobs (bash, eval, extension jobs) run inside omp's process, where
+// Herdr sees no child process: their count keeps idle hibernation from
+// stopping them. `undefined` when this omp cannot say.
+export function runningBackgroundJobs(ctx: unknown): number | undefined {
+  try {
+    const running = ctx?.getAsyncJobSnapshot?.()?.running;
+    return Array.isArray(running) ? running.length : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function updateSessionRef(ctx: any): void {
+  if (ctx) {
+    jobContext = ctx;
+  }
   try {
     const file = ctx?.sessionManager?.getSessionFile?.();
     currentAgentSessionPath = isAbsoluteSessionPath(file) ? file : undefined;
@@ -278,6 +302,7 @@ function reportControl(pi: unknown, shutdown = false): Promise<void> {
 }
 
 function stateRequest(state: AgentState, message?: string): unknown {
+  reportedBackgroundJobs = runningBackgroundJobs(jobContext);
   return {
     id: `${source}:${Date.now()}:${Math.random().toString(36).slice(2)}`,
     method: "pane.report_agent",
@@ -288,6 +313,7 @@ function stateRequest(state: AgentState, message?: string): unknown {
       state,
       message,
       seq: nextReportSeq(),
+      ...(reportedBackgroundJobs === undefined ? {} : { background_jobs: reportedBackgroundJobs }),
     }),
   };
 }
@@ -403,6 +429,27 @@ export default function (pi) {
   let rootSession = false;
   // The assistant's last words since the last reported prompt.
   let lastAssistantText: string | undefined;
+  let jobRefresh: ReturnType<typeof setInterval> | undefined;
+
+  // Re-report the idle state when its job count changed since the last
+  // report; the refresh runs only while idle with jobs counted running.
+  function refreshJobs() {
+    if (lastState === "idle" && runningBackgroundJobs(jobContext) !== reportedBackgroundJobs) {
+      publishState(true);
+    }
+    syncJobRefresh();
+  }
+
+  function syncJobRefresh() {
+    const wanted = lastState === "idle" && (reportedBackgroundJobs ?? 0) > 0 && jobRefreshMs > 0;
+    if (wanted && !jobRefresh) {
+      jobRefresh = setInterval(refreshJobs, jobRefreshMs);
+      jobRefresh.unref?.();
+    } else if (!wanted && jobRefresh) {
+      clearInterval(jobRefresh);
+      jobRefresh = undefined;
+    }
+  }
 
   function clearTimer(timer: ReturnType<typeof setTimeout> | undefined) {
     if (timer) {
@@ -445,6 +492,7 @@ export default function (pi) {
     lastState = next.state;
     lastMessage = next.message;
     queueState(next.state, next.message, boundary);
+    syncJobRefresh();
   }
 
   function scheduleIdle() {
@@ -684,6 +732,10 @@ export default function (pi) {
   pi.on("session_shutdown", () => {
     if (rootSession) {
       clearPendingTimers();
+      if (jobRefresh) {
+        clearInterval(jobRefresh);
+        jobRefresh = undefined;
+      }
       void reportControl(pi, true);
     }
   });
