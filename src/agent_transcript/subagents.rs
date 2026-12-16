@@ -338,8 +338,8 @@ struct ChildTail {
 /// The newest tool intent in the last `CHILD_TAIL_BYTES` of a subagent's file
 /// and, when its session exited after its last activity, how it ended: a
 /// `yield` (answered or still pending at exit) or a final `stop` completed
-/// it, an `error` stop failed it, and an exit in the middle of its work
-/// aborted it.
+/// it, an `error` stop or a provider refusal failed it, and an exit in the
+/// middle of its work aborted it.
 fn read_child_tail(path: &Path) -> std::io::Result<ChildTail> {
     #[derive(Deserialize)]
     struct TailLine {
@@ -424,6 +424,11 @@ fn read_child_tail(path: &Path) -> std::io::Result<ChildTail> {
                     }
                 };
                 tail.ended = ms.map(|ms| (status, ms));
+            }
+            // A refusal ends the request in an error, like an `error` stop.
+            ("custom", Some("provider_refusal")) => {
+                tail.ended = None;
+                last_stop = Some("error".to_owned());
             }
             ("message", _) => {
                 let Some(message) = line.message else {

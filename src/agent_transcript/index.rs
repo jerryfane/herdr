@@ -72,6 +72,9 @@ pub(super) enum Kind {
     ResetBoundary,
     /// The omp process exited; nothing still pending can complete.
     SessionExit,
+    /// An omp `provider_refusal` record: the provider refused the request, so
+    /// the turn ends in an error without an assistant message.
+    Refusal,
     Hidden,
 }
 
@@ -645,6 +648,7 @@ impl SessionIndex {
             "thinking_level_change" => Kind::ThinkingLevelChange,
             "custom" if head.custom_type.as_deref() == Some("session_exit") => Kind::SessionExit,
             "custom" if head.custom_type.as_deref() == Some("completion-recap") => Kind::Recap,
+            "custom" if head.custom_type.as_deref() == Some("provider_refusal") => Kind::Refusal,
             "custom" if head.custom_type.as_deref() == Some(SUGGESTION_STATE_TYPE) => {
                 match suggestion_id(body) {
                     Some(suggestion) => {

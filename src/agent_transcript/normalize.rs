@@ -169,6 +169,41 @@ pub(super) struct StampLine {
     pub(super) timestamp: Option<String>,
 }
 
+/// A `provider_refusal` record: the provider refused the request.
+#[derive(Deserialize)]
+pub(super) struct RefusalLine {
+    #[serde(default)]
+    pub(super) timestamp: Option<String>,
+    #[serde(default)]
+    pub(super) data: RefusalData,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RefusalData {
+    #[serde(default)]
+    pub(super) error_message: Option<String>,
+    #[serde(default)]
+    pub(super) category: Option<String>,
+    #[serde(default)]
+    pub(super) explanation: Option<String>,
+}
+
+/// The error a refusal ends its turn with: omp's own message, else one built
+/// from the refusal's category and explanation.
+pub(super) fn refusal_error(data: RefusalData) -> String {
+    let present = |text: Option<String>| text.filter(|text| !text.trim().is_empty());
+    if let Some(message) = present(data.error_message) {
+        return message;
+    }
+    match (present(data.category), present(data.explanation)) {
+        (Some(category), Some(explanation)) => format!("Refusal ({category}): {explanation}"),
+        (None, Some(explanation)) => format!("Refusal: {explanation}"),
+        (Some(category), None) => format!("Refusal ({category})"),
+        (None, None) => "Refusal".to_owned(),
+    }
+}
+
 /// Milliseconds since the epoch: the message's own clock when it has one,
 /// else the entry's ISO-8601 `timestamp`.
 pub(super) fn ts_ms(message: Option<u64>, entry: Option<&str>) -> u64 {
