@@ -1336,6 +1336,7 @@ fn success_response_round_trips() {
                 transcript_images: false,
                 pane_hibernation: false,
                 transcript_compacting: false,
+                pane_show_tool: false,
             }),
         },
     };
@@ -2308,4 +2309,64 @@ fn capabilities_and_transcript_compacting_fields_are_additive() {
         serde_json::from_value::<TranscriptCompacting>(compacting_json).unwrap(),
         compacting
     );
+}
+
+#[test]
+fn pane_show_tool_and_capability_round_trip() {
+    let mut caps =
+        serde_json::to_value(crate::api::server::default_capabilities().unwrap()).unwrap();
+    assert_eq!(caps["pane_show_tool"], true);
+    caps.as_object_mut().unwrap().remove("pane_show_tool");
+    let parsed: ServerCapabilities = serde_json::from_value(caps).unwrap();
+    assert!(!parsed.pane_show_tool);
+
+    let req: Request = serde_json::from_value(serde_json::json!({
+        "id": "show_1",
+        "method": "pane.show_tool",
+        "params": {
+            "pane_id": "w1:p1",
+            "tool": "preview",
+            "path": "/tmp/demo.png"
+        }
+    }))
+    .unwrap();
+    assert_eq!(
+        req.method,
+        Method::PaneShowTool(PaneShowToolParams {
+            pane_id: "w1:p1".into(),
+            tool: PaneToolKind::Preview,
+            path: Some("/tmp/demo.png".into()),
+            terminal_id: None,
+        })
+    );
+
+    let sub: Subscription =
+        serde_json::from_value(serde_json::json!({"type": "pane.tool_requested"})).unwrap();
+    assert_eq!(sub, Subscription::PaneToolRequested {});
+
+    let env = EventEnvelope {
+        event: EventKind::PaneToolRequested,
+        data: EventData::PaneToolRequested {
+            pane_id: "w1:p1".into(),
+            tool: PaneToolKind::Terminal,
+            path: None,
+            terminal_id: Some("w1:p2".into()),
+            requested_at_ms: 1_700_000_000_000,
+        },
+    };
+    let json = serde_json::to_value(&env).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "event": "pane_tool_requested",
+            "data": {
+                "type": "pane_tool_requested",
+                "pane_id": "w1:p1",
+                "tool": "terminal",
+                "terminal_id": "w1:p2",
+                "requested_at_ms": 1_700_000_000_000u64,
+            }
+        })
+    );
+    assert_eq!(serde_json::from_value::<EventEnvelope>(json).unwrap(), env);
 }

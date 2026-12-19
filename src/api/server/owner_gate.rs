@@ -141,6 +141,7 @@ const CHAT_EVENTS: &[&str] = &[
     "agent.topics.changed",
     "prompt_log.changed",
     "agent.background_work_changed",
+    "pane.tool_requested",
 ];
 
 /// Capabilities an owner browser's `ping` reports: only what this gate
@@ -176,6 +177,7 @@ const CHAT_CAPABILITIES: &[&str] = &[
     "gram_reply",
     "transcript_images",
     "transcript_compacting",
+    "pane_show_tool",
 ];
 const TERMINAL_CAPABILITIES: &[&str] = &[
     "pane_input_stream",

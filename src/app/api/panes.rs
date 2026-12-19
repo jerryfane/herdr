@@ -12,10 +12,10 @@ use crate::api::schema::{
     PaneReleaseAgentParams, PaneRenameParams, PaneReportAgentParams, PaneReportAgentPromptParams,
     PaneReportAgentSessionParams, PaneReportMetadataParams, PaneResizeParams, PaneResizeReason,
     PaneResizeResult, PaneScrollParams, PaneSelectionReadParams, PaneSendInputParams,
-    PaneSendKeysParams, PaneSendTextParams, PaneSetPtySizeParams, PaneSplitParams,
-    PaneStreamParams, PaneSwapParams, PaneSwapReason, PaneSwapResult, PaneTarget, PaneTextPoint,
-    PaneTextRange, PaneTurnRecord, PaneTurnsParams, PaneTurnsResult, PaneZoomMode, PaneZoomParams,
-    PaneZoomReason, PaneZoomResult, ResponseResult,
+    PaneSendKeysParams, PaneSendTextParams, PaneSetPtySizeParams, PaneShowToolParams,
+    PaneSplitParams, PaneStreamParams, PaneSwapParams, PaneSwapReason, PaneSwapResult, PaneTarget,
+    PaneTextPoint, PaneTextRange, PaneToolKind, PaneTurnRecord, PaneTurnsParams, PaneTurnsResult,
+    PaneZoomMode, PaneZoomParams, PaneZoomReason, PaneZoomResult, ResponseResult,
 };
 use crate::app::actions::{PaneZoomCommand, PaneZoomNoopReason};
 use crate::app::App;
@@ -568,6 +568,91 @@ impl App {
             return pane_not_found(id, &target.pane_id);
         };
         encode_success(id, ResponseResult::PaneInfo { pane })
+    }
+
+    pub(super) fn handle_pane_show_tool(
+        &mut self,
+        id: String,
+        params: PaneShowToolParams,
+    ) -> String {
+        let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
+            return pane_not_found(id, &params.pane_id);
+        };
+        let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
+            return pane_not_found(id, &params.pane_id);
+        };
+
+        let (path, terminal_id) = match params.tool {
+            PaneToolKind::Preview => {
+                let Some(raw_path) = params.path.filter(|p| !p.is_empty()) else {
+                    return encode_error(
+                        id,
+                        "invalid_params",
+                        "path is required for tool 'preview'",
+                    );
+                };
+                let fs_path = std::path::Path::new(&raw_path);
+                if !fs_path.is_absolute() {
+                    return encode_error(
+                        id,
+                        "invalid_params",
+                        format!("preview path must be absolute: {raw_path}"),
+                    );
+                }
+                match std::fs::metadata(fs_path) {
+                    Ok(meta) if meta.is_file() => (Some(raw_path), None),
+                    Ok(_) => {
+                        return encode_error(
+                            id,
+                            "invalid_params",
+                            format!("preview path must be a regular file: {raw_path}"),
+                        );
+                    }
+                    Err(_) => {
+                        return encode_error(
+                            id,
+                            "invalid_params",
+                            format!("preview path does not exist: {raw_path}"),
+                        );
+                    }
+                }
+            }
+            PaneToolKind::Terminal => {
+                let Some(raw_target) = params.terminal_id.filter(|t| !t.is_empty()) else {
+                    return encode_error(
+                        id,
+                        "invalid_params",
+                        "terminal_id is required for tool 'terminal'",
+                    );
+                };
+                let target_loc = self.parse_pane_id(&raw_target).or_else(|| {
+                    self.state
+                        .terminals
+                        .get_key_value(raw_target.as_str())
+                        .and_then(|(tid, _)| self.state.pane_location_for_terminal(tid))
+                });
+                let Some((t_ws_idx, t_pane_id)) = target_loc else {
+                    return pane_not_found(id, &raw_target);
+                };
+                let Some(target_public_id) = self.public_pane_id(t_ws_idx, t_pane_id) else {
+                    return pane_not_found(id, &raw_target);
+                };
+                (None, Some(target_public_id))
+            }
+            PaneToolKind::Files | PaneToolKind::Prompts => (None, None),
+        };
+
+        self.emit_event(EventEnvelope {
+            event: EventKind::PaneToolRequested,
+            data: EventData::PaneToolRequested {
+                pane_id: public_pane_id,
+                tool: params.tool,
+                path,
+                terminal_id,
+                requested_at_ms: crate::app::actions::current_unix_ms(),
+            },
+        });
+        encode_success(id, ResponseResult::Ok {})
     }
 
     pub(super) fn handle_pane_layout(&mut self, id: String, params: PaneLayoutParams) -> String {
@@ -7238,5 +7323,241 @@ mod tests {
 
             assert_eq!(metadata_error_code(&response), "invalid_metadata_ttl");
         }
+    }
+
+    #[test]
+    fn pane_show_tool_validates_pane_preview_path_and_terminal_target() {
+        let (mut app, pane_id) = app_with_test_workspace();
+        let temp_dir =
+            std::env::temp_dir().join(format!("herdr-show-tool-validate-{}", std::process::id()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let dir_path = temp_dir.to_string_lossy().into_owned();
+        let missing_path = temp_dir.join("missing.txt").to_string_lossy().into_owned();
+
+        let unknown_pane = app.handle_pane_show_tool(
+            "req_unknown".into(),
+            PaneShowToolParams {
+                pane_id: "w99:p99".into(),
+                tool: PaneToolKind::Files,
+                path: None,
+                terminal_id: None,
+            },
+        );
+        assert_eq!(metadata_error_code(&unknown_pane), "pane_not_found");
+
+        let missing_preview_path = app.handle_pane_show_tool(
+            "req_no_path".into(),
+            PaneShowToolParams {
+                pane_id: pane_id.clone(),
+                tool: PaneToolKind::Preview,
+                path: None,
+                terminal_id: None,
+            },
+        );
+        assert_eq!(metadata_error_code(&missing_preview_path), "invalid_params");
+
+        let relative_preview_path = app.handle_pane_show_tool(
+            "req_rel_path".into(),
+            PaneShowToolParams {
+                pane_id: pane_id.clone(),
+                tool: PaneToolKind::Preview,
+                path: Some("relative/file.txt".into()),
+                terminal_id: None,
+            },
+        );
+        assert_eq!(
+            metadata_error_code(&relative_preview_path),
+            "invalid_params"
+        );
+
+        let nonexistent_preview_path = app.handle_pane_show_tool(
+            "req_missing_file".into(),
+            PaneShowToolParams {
+                pane_id: pane_id.clone(),
+                tool: PaneToolKind::Preview,
+                path: Some(missing_path),
+                terminal_id: None,
+            },
+        );
+        assert_eq!(
+            metadata_error_code(&nonexistent_preview_path),
+            "invalid_params"
+        );
+
+        let dir_preview_path = app.handle_pane_show_tool(
+            "req_dir".into(),
+            PaneShowToolParams {
+                pane_id: pane_id.clone(),
+                tool: PaneToolKind::Preview,
+                path: Some(dir_path),
+                terminal_id: None,
+            },
+        );
+        assert_eq!(metadata_error_code(&dir_preview_path), "invalid_params");
+
+        let missing_terminal_id = app.handle_pane_show_tool(
+            "req_no_term".into(),
+            PaneShowToolParams {
+                pane_id: pane_id.clone(),
+                tool: PaneToolKind::Terminal,
+                path: None,
+                terminal_id: None,
+            },
+        );
+        assert_eq!(metadata_error_code(&missing_terminal_id), "invalid_params");
+
+        let unknown_terminal_id = app.handle_pane_show_tool(
+            "req_bad_term".into(),
+            PaneShowToolParams {
+                pane_id,
+                tool: PaneToolKind::Terminal,
+                path: None,
+                terminal_id: Some("w99:p99".into()),
+            },
+        );
+        assert_eq!(metadata_error_code(&unknown_terminal_id), "pane_not_found");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn pane_show_tool_emits_pane_tool_requested_event_for_all_tools() {
+        let (mut app, pane_id) = app_with_test_workspace();
+        let temp_dir =
+            std::env::temp_dir().join(format!("herdr-show-tool-emit-{}", std::process::id()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let file_path = temp_dir.join("report.md");
+        std::fs::write(&file_path, b"hello").unwrap();
+        let file_path_str = file_path.to_string_lossy().into_owned();
+        let (ws_idx, raw_pane_id) = app.parse_pane_id(&pane_id).unwrap();
+        let terminal_id = app
+            .pane_terminal_id(ws_idx, raw_pane_id)
+            .unwrap()
+            .to_string();
+
+        let seq_before = app.event_hub.current_sequence();
+
+        let preview_resp = app.handle_pane_show_tool(
+            "req_preview".into(),
+            PaneShowToolParams {
+                pane_id: pane_id.clone(),
+                tool: PaneToolKind::Preview,
+                path: Some(file_path_str.clone()),
+                terminal_id: None,
+            },
+        );
+        let parsed: SuccessResponse = serde_json::from_str(&preview_resp).unwrap();
+        assert_eq!(parsed.result, ResponseResult::Ok {});
+
+        // Terminal target accepts either a public pane_id or an internal terminal_id.
+        let term_resp = app.handle_pane_show_tool(
+            "req_term".into(),
+            PaneShowToolParams {
+                pane_id: pane_id.clone(),
+                tool: PaneToolKind::Terminal,
+                path: None,
+                terminal_id: Some(terminal_id),
+            },
+        );
+        let parsed: SuccessResponse = serde_json::from_str(&term_resp).unwrap();
+        assert_eq!(parsed.result, ResponseResult::Ok {});
+
+        let files_resp = app.handle_pane_show_tool(
+            "req_files".into(),
+            PaneShowToolParams {
+                pane_id: pane_id.clone(),
+                tool: PaneToolKind::Files,
+                path: None,
+                terminal_id: None,
+            },
+        );
+        let parsed: SuccessResponse = serde_json::from_str(&files_resp).unwrap();
+        assert_eq!(parsed.result, ResponseResult::Ok {});
+
+        let prompts_resp = app.handle_pane_show_tool(
+            "req_prompts".into(),
+            PaneShowToolParams {
+                pane_id: pane_id.clone(),
+                tool: PaneToolKind::Prompts,
+                path: None,
+                terminal_id: None,
+            },
+        );
+        let parsed: SuccessResponse = serde_json::from_str(&prompts_resp).unwrap();
+        assert_eq!(parsed.result, ResponseResult::Ok {});
+
+        let events: Vec<_> = app
+            .event_hub
+            .events_after(seq_before)
+            .into_iter()
+            .filter(|(_, ev)| ev.event == EventKind::PaneToolRequested)
+            .map(|(_, ev)| ev.data)
+            .collect();
+        assert_eq!(events.len(), 4);
+
+        match &events[0] {
+            EventData::PaneToolRequested {
+                pane_id: emitted_pane,
+                tool,
+                path,
+                terminal_id,
+                requested_at_ms,
+            } => {
+                assert_eq!(emitted_pane, &pane_id);
+                assert_eq!(*tool, PaneToolKind::Preview);
+                assert_eq!(path.as_deref(), Some(file_path_str.as_str()));
+                assert_eq!(*terminal_id, None);
+                assert!(*requested_at_ms > 0);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        match &events[1] {
+            EventData::PaneToolRequested {
+                pane_id: emitted_pane,
+                tool,
+                path,
+                terminal_id,
+                requested_at_ms,
+            } => {
+                assert_eq!(emitted_pane, &pane_id);
+                assert_eq!(*tool, PaneToolKind::Terminal);
+                assert_eq!(*path, None);
+                assert_eq!(terminal_id.as_deref(), Some(pane_id.as_str()));
+                assert!(*requested_at_ms > 0);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        match &events[2] {
+            EventData::PaneToolRequested {
+                pane_id: emitted_pane,
+                tool,
+                path,
+                terminal_id,
+                ..
+            } => {
+                assert_eq!(emitted_pane, &pane_id);
+                assert_eq!(*tool, PaneToolKind::Files);
+                assert_eq!(*path, None);
+                assert_eq!(*terminal_id, None);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        match &events[3] {
+            EventData::PaneToolRequested {
+                pane_id: emitted_pane,
+                tool,
+                path,
+                terminal_id,
+                ..
+            } => {
+                assert_eq!(emitted_pane, &pane_id);
+                assert_eq!(*tool, PaneToolKind::Prompts);
+                assert_eq!(*path, None);
+                assert_eq!(*terminal_id, None);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

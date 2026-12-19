@@ -805,6 +805,30 @@ pub struct PaneSetHibernatePinParams {
     pub pinned: bool,
 }
 
+/// Which tool in the HerdrUp Chat tools panel an agent is asking clients to open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneToolKind {
+    Preview,
+    Terminal,
+    Files,
+    Prompts,
+}
+
+/// `pane.show_tool`: ask connected clients to open the tools panel for `pane_id`
+/// on the requested tool (`capabilities.pane_show_tool`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneShowToolParams {
+    pub pane_id: String,
+    pub tool: PaneToolKind,
+    /// Absolute path to a regular file to open in Preview. Required when `tool` is `preview`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Pane or terminal id to show in Terminal. Required when `tool` is `terminal`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_id: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PaneInfo {
     pub pane_id: String,

@@ -1220,6 +1220,46 @@
                 "attempts"
               ],
               "type": "object"
+            },
+            {
+              "description": "An agent in `pane_id` asked connected clients to open the tools panel\n(`pane.tool_requested`).",
+              "properties": {
+                "pane_id": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "requested_at_ms": {
+                  "description": "Unix timestamp in milliseconds when the request was emitted.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "terminal_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "tool": {
+                  "$ref": "#/schemas/event/$defs/PaneToolKind"
+                },
+                "type": {
+                  "const": "pane_tool_requested",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id",
+                "tool",
+                "requested_at_ms"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -1257,7 +1297,8 @@
             "agent_background_work_changed",
             "pane_hibernated",
             "pane_woke",
-            "pane_wake_failed"
+            "pane_wake_failed",
+            "pane_tool_requested"
           ],
           "type": "string"
         },
@@ -1650,6 +1691,16 @@
             "viewport_rows"
           ],
           "type": "object"
+        },
+        "PaneToolKind": {
+          "description": "Which tool in the HerdrUp Chat tools panel an agent is asking clients to open.",
+          "enum": [
+            "preview",
+            "terminal",
+            "files",
+            "prompts"
+          ],
+          "type": "string"
         },
         "Reachability": {
           "description": "Reachability of a federation peer, derived from consecutive poll outcomes.\n\nSerialized onto remote [`AgentInfo`]s so a client can tell a live peer from\none that has gone quiet. A C-like enum, so it derives `Eq`.",
@@ -6206,6 +6257,36 @@
           ],
           "type": "object"
         },
+        "PaneShowToolParams": {
+          "description": "`pane.show_tool`: ask connected clients to open the tools panel for `pane_id`\non the requested tool (`capabilities.pane_show_tool`).",
+          "properties": {
+            "pane_id": {
+              "type": "string"
+            },
+            "path": {
+              "description": "Absolute path to a regular file to open in Preview. Required when `tool` is `preview`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "terminal_id": {
+              "description": "Pane or terminal id to show in Terminal. Required when `tool` is `terminal`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "tool": {
+              "$ref": "#/schemas/request/$defs/PaneToolKind"
+            }
+          },
+          "required": [
+            "pane_id",
+            "tool"
+          ],
+          "type": "object"
+        },
         "PaneSplitParams": {
           "properties": {
             "cwd": {
@@ -6334,6 +6415,16 @@
             "end"
           ],
           "type": "object"
+        },
+        "PaneToolKind": {
+          "description": "Which tool in the HerdrUp Chat tools panel an agent is asking clients to open.",
+          "enum": [
+            "preview",
+            "terminal",
+            "files",
+            "prompts"
+          ],
+          "type": "string"
         },
         "PaneTurnsParams": {
           "properties": {
@@ -7461,6 +7552,19 @@
               "properties": {
                 "type": {
                   "const": "pane.wake_failed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "An agent asked connected clients to open the tools panel on its pane\n(servers advertising `pane_show_tool`).",
+              "properties": {
+                "type": {
+                  "const": "pane.tool_requested",
                   "type": "string"
                 }
               },
@@ -10190,6 +10294,23 @@
           "type": "object"
         },
         {
+          "description": "Ask connected clients to open the tools panel on `pane_id` (`capabilities.pane_show_tool`).",
+          "properties": {
+            "method": {
+              "const": "pane.show_tool",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneShowToolParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "method": {
               "const": "pane.read",
@@ -12789,6 +12910,46 @@
                 "attempts"
               ],
               "type": "object"
+            },
+            {
+              "description": "An agent in `pane_id` asked connected clients to open the tools panel\n(`pane.tool_requested`).",
+              "properties": {
+                "pane_id": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "requested_at_ms": {
+                  "description": "Unix timestamp in milliseconds when the request was emitted.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "terminal_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "tool": {
+                  "$ref": "#/schemas/subscription_stream_event/$defs/PaneToolKind"
+                },
+                "type": {
+                  "const": "pane_tool_requested",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id",
+                "tool",
+                "requested_at_ms"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -12841,7 +13002,8 @@
             "agent_background_work_changed",
             "pane_hibernated",
             "pane_woke",
-            "pane_wake_failed"
+            "pane_wake_failed",
+            "pane_tool_requested"
           ],
           "type": "string"
         },
@@ -13387,6 +13549,16 @@
             "viewport_rows"
           ],
           "type": "object"
+        },
+        "PaneToolKind": {
+          "description": "Which tool in the HerdrUp Chat tools panel an agent is asking clients to open.",
+          "enum": [
+            "preview",
+            "terminal",
+            "files",
+            "prompts"
+          ],
+          "type": "string"
         },
         "PaneTurnCompletedEvent": {
           "properties": {
@@ -16453,6 +16625,46 @@
                 "attempts"
               ],
               "type": "object"
+            },
+            {
+              "description": "An agent in `pane_id` asked connected clients to open the tools panel\n(`pane.tool_requested`).",
+              "properties": {
+                "pane_id": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "requested_at_ms": {
+                  "description": "Unix timestamp in milliseconds when the request was emitted.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "terminal_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "tool": {
+                  "$ref": "#/schemas/success_response/$defs/PaneToolKind"
+                },
+                "type": {
+                  "const": "pane_tool_requested",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id",
+                "tool",
+                "requested_at_ms"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -16505,7 +16717,8 @@
             "agent_background_work_changed",
             "pane_hibernated",
             "pane_woke",
-            "pane_wake_failed"
+            "pane_wake_failed",
+            "pane_tool_requested"
           ],
           "type": "string"
         },
@@ -18844,6 +19057,16 @@
             "end"
           ],
           "type": "object"
+        },
+        "PaneToolKind": {
+          "description": "Which tool in the HerdrUp Chat tools panel an agent is asking clients to open.",
+          "enum": [
+            "preview",
+            "terminal",
+            "files",
+            "prompts"
+          ],
+          "type": "string"
         },
         "PaneTurnRecord": {
           "properties": {
@@ -23052,6 +23275,11 @@
             "pane_send_text_bracketed": {
               "default": false,
               "description": "Deprecated: use `pane.send_bracketed_text` (`pane_send_bracketed_text`).\n`pane.send_text` honours `bracketed`: the text goes out as one bracketed\npaste, or is refused with `bracketed_paste_unavailable` while the pane's\nprogram has bracketed paste off. Older servers ignore the field and\nwrite the text as it is, so a shell would run its lines, and a client\nthat checked this flag can still reach an older server on its next\nconnection.",
+              "type": "boolean"
+            },
+            "pane_show_tool": {
+              "default": false,
+              "description": "Serves `pane.show_tool` and emits `pane.tool_requested` so an agent can\nask connected clients to open its tools panel.",
               "type": "boolean"
             },
             "pane_stream_resync": {

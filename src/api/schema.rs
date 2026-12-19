@@ -246,6 +246,8 @@ operations::define_operations! {
     PaneWake(PaneTarget) => "pane.wake", true, false;
     /// Keep (or stop keeping) one pane's agent from ever being hibernated.
     PaneSetHibernatePin(PaneSetHibernatePinParams) => "pane.set_hibernate_pin", false, false;
+    /// Ask connected clients to open the tools panel on `pane_id` (`capabilities.pane_show_tool`).
+    PaneShowTool(PaneShowToolParams) => "pane.show_tool", false, false;
     PaneRead(PaneReadParams) => "pane.read", false, false;
     PaneHistory(PaneHistoryParams) => "pane.history", false, false;
     #[schemars(skip)]

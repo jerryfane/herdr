@@ -499,6 +499,7 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         transcript_images: true,
         pane_hibernation: true,
         transcript_compacting: true,
+        pane_show_tool: true,
     })
 }
 
@@ -3742,7 +3743,37 @@ fn stream_subscriptions_watched(
     event_hub: &EventHub,
     running: &Arc<AtomicBool>,
     heartbeat_interval: Duration,
+    watch: Option<&mut dyn FnMut() -> Option<String>>,
+) -> std::io::Result<()> {
+    stream_subscriptions_watched_filtered(
+        stream,
+        request_id,
+        params,
+        api_tx,
+        event_hub,
+        running,
+        heartbeat_interval,
+        watch,
+        None,
+    )
+}
+
+/// Like [`stream_subscriptions_watched`], plus an optional per-event filter
+/// (used by the guest gate so a guest only receives events for its granted
+/// pane).
+#[allow(clippy::too_many_arguments)]
+fn stream_subscriptions_watched_filtered(
+    stream: &mut ApiStream,
+    request_id: String,
+    params: crate::api::schema::EventsSubscribeParams,
+    api_tx: &ApiRequestSender,
+    event_hub: &EventHub,
+    running: &Arc<AtomicBool>,
+    heartbeat_interval: Duration,
     mut watch: Option<&mut dyn FnMut() -> Option<String>>,
+    mut event_filter: Option<
+        &mut dyn FnMut(&crate::api::schema::SubscriptionStreamPayload) -> bool,
+    >,
 ) -> std::io::Result<()> {
     let events_v2 = params.events_v2;
     let local_only = params.local_only;
@@ -3845,6 +3876,11 @@ fn stream_subscriptions_watched(
             wrote = true;
         }
         for (_, line) in lines.drain(..) {
+            if let Some(filter) = event_filter.as_deref_mut() {
+                if !filter(&line.payload) {
+                    continue;
+                }
+            }
             let event = crate::api::schema::SubscriptionStreamEvent {
                 seq: line.seq,
                 payload: line.payload,
@@ -4875,6 +4911,7 @@ mod tests {
                 transcript_images: false,
                 pane_hibernation: false,
                 transcript_compacting: false,
+                pane_show_tool: false,
             }),
             None,
             None,
@@ -6567,6 +6604,7 @@ mod federation_tests {
             ("pane.hibernate", AllowedAt(Admin)),
             ("pane.wake", AllowedAt(Interact)),
             ("pane.set_hibernate_pin", AllowedAt(Admin)),
+            ("pane.show_tool", Denied),
             ("pane.read", AllowedAt(Observe)),
             ("pane.history", AllowedAt(Observe)),
             ("pane.clear", Denied),

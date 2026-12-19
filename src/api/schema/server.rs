@@ -297,4 +297,8 @@ pub struct ServerCapabilities {
     /// progress, and `Summary` entries may carry `tokens_before`/`tokens_after`.
     #[serde(default)]
     pub transcript_compacting: bool,
+    /// Serves `pane.show_tool` and emits `pane.tool_requested` so an agent can
+    /// ask connected clients to open its tools panel.
+    #[serde(default)]
+    pub pane_show_tool: bool,
 }
