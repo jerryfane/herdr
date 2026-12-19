@@ -4823,6 +4823,8 @@ fn terminal_control_rejects_attach_during_alt_screen_read() {
                     text: String::new(),
                     revision: 0,
                     truncated: false,
+                    hibernated: false,
+                    hibernated_since_unix_ms: None,
                 },
                 120,
                 false,
@@ -4880,6 +4882,8 @@ fn scoped_pane_read_classifies_alt_screen_conflict_and_preserves_scope_when_defe
                     text: String::new(),
                     revision: 0,
                     truncated: false,
+                    hibernated: false,
+                    hibernated_since_unix_ms: None,
                 },
                 120,
                 false,
@@ -8969,4 +8973,73 @@ async fn input_typed_while_a_pane_wakes_is_dropped_when_the_wake_gives_up() {
         .hibernation = None;
     server.deliver_held_wake_input();
     assert!(input.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn hibernated_omp_pane_exit_preserves_session_and_transcript_source() {
+    let mut server = test_headless_server();
+    let workspace = crate::workspace::Workspace::test_new("ws");
+    let pane_id = workspace.tabs[0].root_pane;
+    server.app.state.workspaces = vec![workspace];
+    server.app.state.ensure_test_terminals();
+    let terminal_id = server.app.state.workspaces[0]
+        .pane_state(pane_id)
+        .unwrap()
+        .attached_terminal_id
+        .clone();
+    let session_path = std::env::temp_dir().join("hibernated-omp-session.jsonl");
+    let session_path_str = session_path.to_string_lossy().into_owned();
+    let terminal = server.app.state.terminals.get_mut(&terminal_id).unwrap();
+    terminal.cwd = std::env::temp_dir();
+    terminal.set_agent_name("seat".into());
+    terminal.set_detected_state(
+        Some(crate::detect::Agent::Omp),
+        crate::detect::AgentState::Idle,
+    );
+    terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+        source: "herdr:omp".into(),
+        agent: "omp".into(),
+        session_ref: crate::agent_resume::AgentSessionRef::path(session_path_str.clone()).unwrap(),
+    });
+    terminal.reported_background_jobs = Some(0);
+    let (runtime, _rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+    let epoch = runtime.epoch();
+    server
+        .app
+        .terminal_runtimes
+        .insert(terminal_id.clone(), runtime);
+
+    server.app.hibernate_terminal_now(&terminal_id).unwrap();
+    server.handle_internal_event_with_forwarding(AppEvent::PaneDied {
+        pane_id,
+        runtime_epoch: Some(epoch),
+        exit_reason: crate::platform::ChildExitReason::Exited,
+    });
+
+    let terminal = &server.app.state.terminals[&terminal_id];
+    assert_eq!(
+        terminal.hibernation.as_ref().map(|h| h.phase),
+        Some(crate::terminal::HibernationPhase::Hibernated)
+    );
+    assert!(
+        terminal.current_session().is_some(),
+        "absorbing a hibernated pane's exit must not wipe its session pointer"
+    );
+    let source = server
+        .app
+        .agent_transcript_source("seat")
+        .expect("hibernated omp pane must still resolve its transcript source");
+    assert!(
+        format!("{:?}", source.kind).contains(&session_path_str),
+        "expected Omp transcript path {session_path_str}, got {:?}",
+        source.kind
+    );
+    assert_eq!(
+        server.app.state.terminals[&terminal_id]
+            .hibernation
+            .as_ref()
+            .map(|h| h.phase),
+        Some(crate::terminal::HibernationPhase::Hibernated),
+        "reading transcript source must never wake a hibernated pane"
+    );
 }

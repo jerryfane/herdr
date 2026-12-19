@@ -1956,7 +1956,8 @@ impl App {
     }
 
     /// The `(source, agent, session_ref)` needed to resume a terminal's agent,
-    /// from the live hook authority, else the persisted session.
+    /// from the live hook authority, else the persisted session, else a
+    /// hibernated pane's saved resume plan.
     pub(in crate::app) fn terminal_resume_source(
         terminal: &crate::terminal::TerminalState,
     ) -> Option<(String, String, crate::agent_resume::AgentSessionRef)> {
@@ -1964,6 +1965,15 @@ impl App {
             .current_session()
             .map(|(source, agent, session_ref)| {
                 (source.to_string(), agent.to_string(), session_ref.clone())
+            })
+            .or_else(|| {
+                terminal
+                    .hibernation
+                    .as_ref()
+                    .and_then(|hibernation| hibernation.plan.session())
+                    .map(|(source, agent, session_ref)| {
+                        (source.to_string(), agent.to_string(), session_ref)
+                    })
             })
     }
 
@@ -2452,16 +2462,40 @@ impl App {
             Ok(resolved) => resolved,
             Err(err) => return encode_error_body(id, self.agent_target_error_body(err)),
         };
-        let Some((pane, workspace_id)) = self.lookup_runtime(resolved.ws_idx, resolved.pane_id)
-        else {
-            return agent_not_found(id, &params.target);
-        };
-        let snapshot = crate::app::api_helpers::read_terminal_snapshot(
-            pane,
-            params.source,
-            params.format,
-            params.lines,
-        );
+        let (snapshot, workspace_id, hibernated, hibernated_since_unix_ms) =
+            if let Some((pane, workspace_id)) =
+                self.lookup_runtime(resolved.ws_idx, resolved.pane_id)
+            {
+                let snapshot = crate::app::api_helpers::read_terminal_snapshot(
+                    pane,
+                    params.source,
+                    params.format,
+                    params.lines,
+                );
+                (snapshot, workspace_id, false, None)
+            } else if let Some(hibernation) = self
+                .state
+                .workspaces
+                .get(resolved.ws_idx)
+                .and_then(|workspace| workspace.terminal_id(resolved.pane_id))
+                .and_then(|terminal_id| self.state.terminals.get(terminal_id))
+                .and_then(|terminal| terminal.hibernation.as_ref())
+            {
+                let snapshot = crate::app::api_helpers::read_hibernated_snapshot(
+                    hibernation,
+                    params.source,
+                    params.format,
+                    params.lines,
+                );
+                (
+                    snapshot,
+                    self.public_workspace_id(resolved.ws_idx),
+                    true,
+                    Some(hibernation.since_unix_ms),
+                )
+            } else {
+                return agent_not_found(id, &params.target);
+            };
 
         encode_success(
             id,
@@ -2479,6 +2513,8 @@ impl App {
                     text: snapshot.text,
                     revision: 0,
                     truncated: snapshot.truncated,
+                    hibernated,
+                    hibernated_since_unix_ms,
                 },
             },
         )
@@ -2488,10 +2524,6 @@ impl App {
         let resolved = match self.resolve_agent_target(&target.target) {
             Ok(resolved) => resolved,
             Err(err) => return encode_error_body(id, self.agent_target_error_body(err)),
-        };
-        let Some((pane, _workspace_id)) = self.lookup_runtime(resolved.ws_idx, resolved.pane_id)
-        else {
-            return agent_not_found(id, &target.target);
         };
         let Some(terminal_id) = self
             .state
@@ -2503,6 +2535,21 @@ impl App {
             return agent_not_found(id, &target.target);
         };
         let Some(terminal) = self.state.terminals.get(&terminal_id) else {
+            return agent_not_found(id, &target.target);
+        };
+        if let Some(hibernation) = terminal.hibernation.as_ref() {
+            let since = crate::app::api_helpers::format_hibernated_since(hibernation.since_unix_ms);
+            return encode_error(
+                id,
+                "agent_hibernated",
+                format!(
+                    "agent target {} is sleeping since {since} and wakes on input",
+                    target.target
+                ),
+            );
+        }
+        let Some((pane, _workspace_id)) = self.lookup_runtime(resolved.ws_idx, resolved.pane_id)
+        else {
             return agent_not_found(id, &target.target);
         };
         let Some(agent) = terminal.effective_known_agent().or(terminal.detected_agent) else {

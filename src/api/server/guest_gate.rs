@@ -553,6 +553,12 @@ struct GuestAgentView<'a> {
     /// The owner's chosen picture; guests always see it.
     #[serde(skip_serializing_if = "Option::is_none")]
     avatar: Option<&'a crate::api::schema::AgentAvatar>,
+    /// The agent is hibernated (sleeping until input or `pane.wake`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    hibernated: bool,
+    /// When the agent was hibernated, in Unix milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hibernated_since_unix_ms: Option<u64>,
 }
 
 fn guest_view(agent: &AgentInfo, running: bool) -> serde_json::Value {
@@ -566,6 +572,8 @@ fn guest_view(agent: &AgentInfo, running: bool) -> serde_json::Value {
         guest_running: running,
         input_pending: agent.input_pending,
         avatar: agent.avatar.as_ref(),
+        hibernated: agent.hibernated,
+        hibernated_since_unix_ms: agent.hibernated_since_unix_ms,
     })
     .unwrap_or_default()
 }
@@ -587,6 +595,8 @@ fn paused_agent_fields_view(
         guest_running: false,
         input_pending: false,
         avatar,
+        hibernated: false,
+        hibernated_since_unix_ms: None,
     })
     .unwrap_or_default()
 }
@@ -810,15 +820,55 @@ fn project_read(result: ResponseResult) -> Option<serde_json::Value> {
     let ResponseResult::PaneRead { read } = result else {
         return None;
     };
+    let mut obj = serde_json::Map::new();
+    obj.insert("pane_id".into(), serde_json::Value::String(read.pane_id));
+    obj.insert("source".into(), serde_json::to_value(read.source).ok()?);
+    obj.insert("format".into(), serde_json::to_value(read.format).ok()?);
+    obj.insert("text".into(), serde_json::Value::String(read.text));
+    obj.insert("truncated".into(), serde_json::Value::Bool(read.truncated));
+    if read.hibernated {
+        obj.insert("hibernated".into(), serde_json::Value::Bool(true));
+    }
+    if let Some(since) = read.hibernated_since_unix_ms {
+        obj.insert(
+            "hibernated_since_unix_ms".into(),
+            serde_json::Value::Number(since.into()),
+        );
+    }
     Some(serde_json::json!({
         "type": "pane_read",
-        "read": {
-            "pane_id": read.pane_id,
-            "source": read.source,
-            "format": read.format,
-            "text": read.text,
-            "truncated": read.truncated,
-        },
+        "read": serde_json::Value::Object(obj),
+    }))
+}
+
+/// The guest-safe view of a `pane.wake` reply (when the pane is already awake;
+/// a wake in progress returns `pane_waking` as an error passed through by
+/// [`guest_reply`]).
+fn project_pane_wake(result: ResponseResult) -> Option<serde_json::Value> {
+    let ResponseResult::PaneInfo { pane } = result else {
+        return None;
+    };
+    let mut obj = serde_json::Map::new();
+    obj.insert("pane_id".into(), serde_json::Value::String(pane.pane_id));
+    if let Some(agent) = pane.agent {
+        obj.insert("agent".into(), serde_json::Value::String(agent));
+    }
+    obj.insert(
+        "agent_status".into(),
+        serde_json::to_value(pane.agent_status).ok()?,
+    );
+    if pane.hibernated {
+        obj.insert("hibernated".into(), serde_json::Value::Bool(true));
+    }
+    if let Some(since) = pane.hibernated_since_unix_ms {
+        obj.insert(
+            "hibernated_since_unix_ms".into(),
+            serde_json::Value::Number(since.into()),
+        );
+    }
+    Some(serde_json::json!({
+        "type": "pane_info",
+        "pane": serde_json::Value::Object(obj),
     }))
 }
 
@@ -1844,6 +1894,33 @@ fn serve_request(
             note_scoped_gate_rejection(&response, guest, method, ends);
             let reply = guest_reply(&id, &response, project_dismissed);
             finish_wait_response(stream, Some(reply), &id, method, false)
+        }
+        Method::PaneWake(target) => {
+            let agent = match resolve_target(guest, &target.pane_id, api_tx) {
+                TargetState::Forbidden => return forbidden(stream),
+                TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
+                TargetState::Live(agent) => agent,
+            };
+            let scope = folder_scope(
+                guest,
+                GuestFolderTarget::Terminal {
+                    terminal_id: agent.terminal_id.clone(),
+                    require_running: true,
+                },
+            );
+            let request = Request {
+                id: id.clone(),
+                method: Method::PaneWake(crate::api::schema::PaneTarget {
+                    pane_id: agent.pane_id,
+                }),
+            };
+            let response =
+                dispatch_scoped_to_app_with_timeout(request, scope.as_ref(), api_tx, None);
+            note_scoped_gate_rejection(&response, guest, method, ends);
+            write_text_line_allow_disconnect(
+                stream,
+                &guest_reply(&id, &response, project_pane_wake),
+            )
         }
         Method::PaneSendKeys(params) => {
             // Menu keys only, and only while the agent awaits a menu: a guest
@@ -9804,6 +9881,137 @@ pub(super) mod tests {
         }
         drop(running_tx);
         running_handle.join().unwrap();
+    }
+
+    #[test]
+    fn guest_sees_hibernated_fields_and_can_wake_only_granted_pane() {
+        let harness = start("hibernate-guest");
+        let guest = harness.admit();
+        let since = 1_797_660_686_821u64;
+        let granted_pane_id = harness.pane_ids[0].clone();
+        let other_pane_id = harness.pane_ids[1].clone();
+        let (done_tx, done_rx) = std_mpsc::channel();
+        harness
+            .control
+            .send(Box::new(move |app: &mut App| {
+                let pane = app.state.workspaces[0].tabs[0].root_pane;
+                let terminal_id = app.state.workspaces[0]
+                    .pane_state(pane)
+                    .unwrap()
+                    .attached_terminal_id
+                    .clone();
+                let session_ref = crate::agent_resume::AgentSessionRef::id("session-0").unwrap();
+                let plan = crate::agent_resume::plan("herdr:pi", "pi", &session_ref).unwrap();
+                let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+                terminal.hibernation = Some(crate::terminal::Hibernation::new(
+                    since,
+                    Some("sleeping screen line\r\n".into()),
+                    plan,
+                    crate::terminal::HibernationPhase::Hibernated,
+                ));
+                app.state.workspaces[0].test_runtimes.remove(&pane);
+                app.terminal_runtimes.remove(&terminal_id);
+                let _ = done_tx.send(());
+            }))
+            .unwrap();
+        done_rx.recv().unwrap();
+
+        // 1. agent.list & agent.get expose hibernated + hibernated_since_unix_ms.
+        let list = harness.call(
+            &guest,
+            json!({"id": "l1", "method": "agent.list", "params": {}}),
+        );
+        let listed = &list[0]["result"]["agents"][0];
+        assert_eq!(listed["hibernated"], true, "{list:?}");
+        assert_eq!(listed["hibernated_since_unix_ms"], since, "{list:?}");
+
+        let got = harness.call(
+            &guest,
+            json!({"id": "g1", "method": "agent.get", "params": {"target": granted_pane_id}}),
+        );
+        assert_eq!(got[0]["result"]["agent"]["hibernated"], true, "{got:?}");
+        assert_eq!(
+            got[0]["result"]["agent"]["hibernated_since_unix_ms"], since,
+            "{got:?}"
+        );
+
+        // 2. agent.read returns saved history with hibernated markers.
+        let read = harness.call(
+            &guest,
+            json!({
+                "id": "r1",
+                "method": "agent.read",
+                "params": {"target": granted_pane_id, "source": "recent"}
+            }),
+        );
+        assert_eq!(
+            read[0]["result"]["read"]["text"], "sleeping screen line\n",
+            "{read:?}"
+        );
+        assert_eq!(read[0]["result"]["read"]["hibernated"], true, "{read:?}");
+        assert_eq!(
+            read[0]["result"]["read"]["hibernated_since_unix_ms"], since,
+            "{read:?}"
+        );
+
+        // 3. pane.wake on another pane is forbidden.
+        let denied = harness.call(
+            &guest,
+            json!({"id": "w-other", "method": "pane.wake", "params": {"pane_id": other_pane_id}}),
+        );
+        assert_eq!(denied[0]["error"]["code"], "guest_forbidden", "{denied:?}");
+
+        // 4. pane.wake on the granted pane is allowed: it starts waking the
+        //    pane, and once the agent finishes waking the guest gets a
+        //    guest-safe pane_info reply without owner-private fields.
+        let (mut wake_reader, wake_handle) = harness.open(
+            &guest,
+            json!({"id": "w-own", "method": "pane.wake", "params": {"pane_id": granted_pane_id}}),
+        );
+        // Wait until the wake attempt begins, then mark the agent awake.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (tx, rx) = std_mpsc::channel();
+            harness
+                .control
+                .send(Box::new(move |app: &mut App| {
+                    let pane = app.state.workspaces[0].tabs[0].root_pane;
+                    let terminal_id = app.state.workspaces[0]
+                        .pane_state(pane)
+                        .unwrap()
+                        .attached_terminal_id
+                        .clone();
+                    let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+                    let waking = terminal.hibernation.as_ref().is_some_and(|h| h.is_waking());
+                    if waking {
+                        terminal.hibernation = None;
+                    }
+                    let _ = tx.send(waking);
+                }))
+                .unwrap();
+            if rx.recv().unwrap() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pane.wake did not transition the granted pane to waking"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let woke = read_reply(&mut wake_reader).expect("pane.wake reply");
+        hang_up_after_reply(wake_reader.get_ref());
+        wake_handle.join().unwrap();
+        assert_eq!(woke["result"]["type"], "pane_info", "{woke}");
+        assert_eq!(woke["result"]["pane"]["pane_id"], granted_pane_id, "{woke}");
+        assert!(woke["result"]["pane"].get("hibernated").is_none(), "{woke}");
+        assert!(
+            woke["result"]["pane"].get("workspace_id").is_none(),
+            "pane.wake must not leak owner workspace_id to guests: {woke}"
+        );
+        assert!(
+            woke["result"]["pane"].get("cwd").is_none(),
+            "pane.wake must not leak owner cwd to guests: {woke}"
+        );
     }
 
     mod background_work;

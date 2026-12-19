@@ -1065,6 +1065,8 @@ fn subscription_event_envelope_round_trips() {
                 text: "auth: received\n".into(),
                 revision: 0,
                 truncated: false,
+                hibernated: false,
+                hibernated_since_unix_ms: None,
             },
         }),
     };

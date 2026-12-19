@@ -107,7 +107,7 @@ pub fn plain_preview(ansi: &str) -> String {
     strip_escapes(&ansi[start..])
 }
 
-fn strip_escapes(text: &str) -> String {
+pub(crate) fn strip_escapes(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {

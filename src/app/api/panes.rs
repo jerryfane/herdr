@@ -2213,9 +2213,6 @@ impl App {
         let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };
-        let Some((pane, workspace_id)) = self.lookup_runtime(ws_idx, pane_id) else {
-            return pane_not_found(id, &params.pane_id);
-        };
         let Some(tab_idx) = self
             .state
             .workspaces
@@ -2224,12 +2221,38 @@ impl App {
         else {
             return pane_not_found(id, &params.pane_id);
         };
-        let snapshot = crate::app::api_helpers::read_terminal_snapshot(
-            pane,
-            params.source,
-            params.format,
-            params.lines,
-        );
+        let (snapshot, workspace_id, hibernated, hibernated_since_unix_ms) =
+            if let Some((pane, workspace_id)) = self.lookup_runtime(ws_idx, pane_id) {
+                let snapshot = crate::app::api_helpers::read_terminal_snapshot(
+                    pane,
+                    params.source,
+                    params.format,
+                    params.lines,
+                );
+                (snapshot, workspace_id, false, None)
+            } else if let Some(hibernation) = self
+                .state
+                .workspaces
+                .get(ws_idx)
+                .and_then(|ws| ws.terminal_id(pane_id))
+                .and_then(|terminal_id| self.state.terminals.get(terminal_id))
+                .and_then(|terminal| terminal.hibernation.as_ref())
+            {
+                let snapshot = crate::app::api_helpers::read_hibernated_snapshot(
+                    hibernation,
+                    params.source,
+                    params.format,
+                    params.lines,
+                );
+                (
+                    snapshot,
+                    self.public_workspace_id(ws_idx),
+                    true,
+                    Some(hibernation.since_unix_ms),
+                )
+            } else {
+                return pane_not_found(id, &params.pane_id);
+            };
 
         encode_success(
             id,
@@ -2243,6 +2266,8 @@ impl App {
                     text: snapshot.text,
                     revision: 0,
                     truncated: snapshot.truncated,
+                    hibernated,
+                    hibernated_since_unix_ms,
                 },
             },
         )

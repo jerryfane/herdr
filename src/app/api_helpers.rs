@@ -239,6 +239,38 @@ pub(super) fn read_terminal_snapshot(
     }
 }
 
+pub(super) fn read_hibernated_snapshot(
+    hibernation: &crate::terminal::Hibernation,
+    source: crate::api::schema::ReadSource,
+    format: crate::api::schema::ReadFormat,
+    lines: Option<u32>,
+) -> crate::pane::TerminalReadSnapshot {
+    use crate::api::schema::{ReadFormat, ReadSource};
+
+    let raw = hibernation.history.as_deref().unwrap_or("");
+    let content = match format {
+        ReadFormat::Ansi => raw.to_string(),
+        ReadFormat::Text => crate::terminal::hibernation::strip_escapes(raw),
+    };
+    let line_limit = lines.map(|lines| lines.min(1000) as usize);
+    let effective_limit = match source {
+        ReadSource::Recent | ReadSource::RecentUnwrapped => Some(line_limit.unwrap_or(80)),
+        ReadSource::Visible | ReadSource::Detection => line_limit,
+    };
+    limit_snapshot_lines(content, effective_limit)
+}
+
+pub(super) fn format_hibernated_since(since_unix_ms: u64) -> String {
+    let secs = (since_unix_ms / 1000) as i64;
+    time::OffsetDateTime::from_unix_timestamp(secs)
+        .ok()
+        .and_then(|dt| {
+            dt.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .unwrap_or_else(|| format!("{since_unix_ms}ms"))
+}
+
 pub(crate) fn limit_snapshot_lines(
     text: String,
     limit: Option<usize>,

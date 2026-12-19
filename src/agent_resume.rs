@@ -27,6 +27,30 @@ pub struct AgentResumePlan {
     pub dedupe_key: String,
 }
 
+impl AgentResumePlan {
+    /// The `(source, agent, session_ref)` encoded in `dedupe_key`, when this
+    /// plan was built from a resumable session rather than a raw argv fallback.
+    pub fn session(&self) -> Option<(&str, &str, AgentSessionRef)> {
+        let mut parts = self.dedupe_key.split('\u{0}');
+        let source = parts.next()?;
+        let agent = parts.next()?;
+        let kind = parts.next()?;
+        let value = parts.next()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let session_ref = match kind {
+            "Id" => AgentSessionRef::id(value)?,
+            "Path" => AgentSessionRef::path(value)?,
+            _ => return None,
+        };
+        if !is_official_agent_source(source, agent) {
+            return None;
+        }
+        Some((source, agent, session_ref))
+    }
+}
+
 /// A resume command reported by the agent itself, run in the restored pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportedAgentResume {

@@ -11506,6 +11506,19 @@
             "format": {
               "$ref": "#/schemas/subscription_event/$defs/ReadFormat"
             },
+            "hibernated": {
+              "description": "The pane's idle agent is hibernated; `text` comes from its saved\nscrollback history rather than a live terminal.",
+              "type": "boolean"
+            },
+            "hibernated_since_unix_ms": {
+              "description": "When the agent was hibernated, in Unix milliseconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "pane_id": {
               "type": "string"
             },
@@ -13469,6 +13482,19 @@
           "properties": {
             "format": {
               "$ref": "#/schemas/subscription_stream_event/$defs/ReadFormat"
+            },
+            "hibernated": {
+              "description": "The pane's idle agent is hibernated; `text` comes from its saved\nscrollback history rather than a live terminal.",
+              "type": "boolean"
+            },
+            "hibernated_since_unix_ms": {
+              "description": "When the agent was hibernated, in Unix milliseconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "pane_id": {
               "type": "string"
@@ -18874,6 +18900,19 @@
           "properties": {
             "format": {
               "$ref": "#/schemas/success_response/$defs/ReadFormat"
+            },
+            "hibernated": {
+              "description": "The pane's idle agent is hibernated; `text` comes from its saved\nscrollback history rather than a live terminal.",
+              "type": "boolean"
+            },
+            "hibernated_since_unix_ms": {
+              "description": "When the agent was hibernated, in Unix milliseconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "pane_id": {
               "type": "string"

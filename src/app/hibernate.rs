@@ -652,6 +652,12 @@ impl App {
             .is_some_and(|terminal| terminal.hibernation.is_some())
     }
 
+    /// Whether `pane_id`'s terminal is hibernated in any phase.
+    pub(crate) fn pane_is_hibernated(&self, pane_id: crate::layout::PaneId) -> bool {
+        self.find_pane(pane_id)
+            .is_some_and(|(_, pane)| self.terminal_is_hibernated(&pane.attached_terminal_id))
+    }
+
     /// What becomes of input a client typed into the pane holding
     /// `terminal_id` while its agent woke. A wake ends on any status the
     /// resumed agent reports, but the input was typed for its prompt: it is
@@ -1973,5 +1979,174 @@ mod tests {
             .is_some_and(|history| history.contains("hibernated-history-marker")));
         assert!(app.find_pane(pane_id).is_some());
         super::super::api::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[tokio::test]
+    async fn restored_hibernated_omp_and_agy_panes_keep_transcript_source_without_waking() {
+        let (mut app, _hub) = test_app();
+        let (_pane_id, terminal_id) = hibernated_pane(&mut app);
+        let omp_path = std::env::temp_dir().join("restored-hibernated-omp.jsonl");
+        let omp_ref = AgentSessionRef::path(omp_path.to_string_lossy().into_owned()).unwrap();
+        let omp_plan = crate::agent_resume::plan("herdr:omp", "omp", &omp_ref).unwrap();
+        {
+            let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+            // Simulate a pane restored from a pre-fix session.json where
+            // agent_session was null and only hibernation.plan survived.
+            terminal.hook_authority = None;
+            terminal.persisted_agent_session = None;
+            terminal.detected_agent = None;
+            terminal.hibernation = Some(Hibernation::new(
+                1_797_660_686_821,
+                Some("omp line\r\n".into()),
+                omp_plan,
+                HibernationPhase::Hibernated,
+            ));
+        }
+
+        let omp_source = app
+            .agent_transcript_source("seat")
+            .expect("restored hibernated omp pane must resolve its transcript source");
+        assert_eq!(
+            omp_source.kind,
+            crate::app::api::transcript::TranscriptKind::Omp { path: omp_path }
+        );
+        assert_eq!(
+            phase(&app, &terminal_id),
+            Some(HibernationPhase::Hibernated)
+        );
+
+        // Same for a restored hibernated agy pane (no shell_pid, session id in plan).
+        let agy_id = "354a2879-34e3-4608-ae48-48ff0ab1ed35";
+        let agy_ref = AgentSessionRef::id(agy_id).unwrap();
+        let agy_plan = crate::agent_resume::plan("herdr:antigravity_cli", "agy", &agy_ref).unwrap();
+        {
+            let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+            terminal.hook_authority = None;
+            terminal.persisted_agent_session = None;
+            terminal.detected_agent = None;
+            terminal.hibernation = Some(Hibernation::new(
+                1_797_660_686_821,
+                Some("agy line\r\n".into()),
+                agy_plan,
+                HibernationPhase::Hibernated,
+            ));
+        }
+        let agy_source = app
+            .agent_transcript_source("seat")
+            .expect("restored hibernated agy pane must resolve its transcript source");
+        assert_eq!(
+            agy_source.kind,
+            crate::app::api::transcript::TranscriptKind::Agy {
+                shell_pid: None,
+                reported_session_id: Some(agy_id.to_string()),
+                reported_session_path: None,
+                direct_path: None,
+            }
+        );
+        assert_eq!(
+            phase(&app, &terminal_id),
+            Some(HibernationPhase::Hibernated)
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_read_and_pane_read_return_hibernated_history_without_waking() {
+        let (mut app, _hub) = test_app();
+        let (pane_id, terminal_id) = hibernated_pane(&mut app);
+        let public_pane_id = app.public_pane_id(0, pane_id).unwrap();
+        let since = 1_797_660_686_821u64;
+        {
+            let hibernation = app
+                .state
+                .terminals
+                .get_mut(&terminal_id)
+                .unwrap()
+                .hibernation
+                .as_mut()
+                .unwrap();
+            hibernation.since_unix_ms = since;
+            hibernation.history = Some("\u{1b}[32mline 1\u{1b}[0m\r\nline 2\r\nline 3\r\n".into());
+        }
+
+        let agent_read_req = Request {
+            id: "r1".into(),
+            method: Method::AgentRead(crate::api::schema::AgentReadParams {
+                target: "seat".into(),
+                source: crate::api::schema::ReadSource::Recent,
+                lines: Some(2),
+                format: crate::api::schema::ReadFormat::Text,
+                strip_ansi: true,
+            }),
+        };
+        let agent_read: serde_json::Value =
+            serde_json::from_str(&app.handle_api_request(agent_read_req)).unwrap();
+        assert_eq!(agent_read["result"]["type"], "pane_read", "{agent_read}");
+        assert_eq!(agent_read["result"]["read"]["text"], "line 2\nline 3\n");
+        assert_eq!(agent_read["result"]["read"]["truncated"], true);
+        assert_eq!(agent_read["result"]["read"]["hibernated"], true);
+        assert_eq!(
+            agent_read["result"]["read"]["hibernated_since_unix_ms"],
+            since
+        );
+
+        let pane_read_req = Request {
+            id: "r2".into(),
+            method: Method::PaneRead(crate::api::schema::PaneReadParams {
+                pane_id: public_pane_id,
+                source: crate::api::schema::ReadSource::Visible,
+                lines: None,
+                format: crate::api::schema::ReadFormat::Ansi,
+                strip_ansi: false,
+                intent: crate::api::schema::ReadIntent::Passive,
+            }),
+        };
+        let pane_read: serde_json::Value =
+            serde_json::from_str(&app.handle_api_request(pane_read_req)).unwrap();
+        assert_eq!(pane_read["result"]["type"], "pane_read", "{pane_read}");
+        assert_eq!(
+            pane_read["result"]["read"]["text"],
+            "\u{1b}[32mline 1\u{1b}[0m\r\nline 2\r\nline 3\r\n"
+        );
+        assert_eq!(pane_read["result"]["read"]["hibernated"], true);
+        assert_eq!(
+            pane_read["result"]["read"]["hibernated_since_unix_ms"],
+            since
+        );
+        assert_eq!(
+            phase(&app, &terminal_id),
+            Some(HibernationPhase::Hibernated),
+            "reads must never wake a hibernated pane"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_explain_on_hibernated_pane_returns_agent_hibernated() {
+        let (mut app, _hub) = test_app();
+        let (_pane_id, terminal_id) = hibernated_pane(&mut app);
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .hibernation
+            .as_mut()
+            .unwrap()
+            .since_unix_ms = 1_797_660_686_821;
+
+        let req = Request {
+            id: "e1".into(),
+            method: Method::AgentExplain(crate::api::schema::AgentTarget {
+                target: "seat".into(),
+            }),
+        };
+        let resp: serde_json::Value = serde_json::from_str(&app.handle_api_request(req)).unwrap();
+        assert_eq!(resp["error"]["code"], "agent_hibernated", "{resp}");
+        let msg = resp["error"]["message"].as_str().unwrap_or("");
+        assert!(msg.contains("sleeping since"), "unexpected message: {msg}");
+        assert!(msg.contains("wakes on input"), "unexpected message: {msg}");
+        assert_eq!(
+            phase(&app, &terminal_id),
+            Some(HibernationPhase::Hibernated),
+            "agent.explain must never wake a hibernated pane"
+        );
     }
 }
