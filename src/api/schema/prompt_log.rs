@@ -105,6 +105,18 @@ pub struct PromptLogListParams {
     /// Saved SSH machine alias to route this call to (coordinator only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
+    /// Optional agent/pane target. For owners, filters to that agent's terminal
+    /// when supplied; for guests, scopes to that granted agent (required for
+    /// folder grants; optional for single-agent grants, where it must match the
+    /// granted agent if supplied).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Internal server-only terminal filter attached by `guest_gate` so the
+    /// guest's `prompt_log.list` page, counts, and cursors stay bound to the
+    /// resolved granted terminal. Never serialized on the wire.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(crate) terminal_id: Option<String>,
 }
 
 /// `prompt_log.mark_read`: mark finished prompt log entries as read.

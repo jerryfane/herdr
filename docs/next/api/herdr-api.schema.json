@@ -3757,15 +3757,51 @@
           "type": "object"
         },
         "FsListDirParams": {
-          "description": "Parameters for `fs.list_dir` — list a single directory's entries, for an app\nfolder picker. `path` is absolute; a leading `~` is expanded and `None`\ndefaults to `$HOME`. Read-only; never writes or traverses recursively.",
+          "description": "Parameters for `fs.list_dir` — list a single directory's entries, for an app\nfolder picker or guest project-folder browser. `path` is absolute (or\nrelative to the target agent's working directory for guests); for owners, a\nleading `~` is expanded and `None` defaults to `$HOME`. Read-only; never\nwrites or traverses recursively.",
           "properties": {
             "path": {
               "type": [
                 "string",
                 "null"
               ]
+            },
+            "target": {
+              "description": "Optional agent/pane target. Ignored by owner calls; for guests, selects\nwhich granted agent's project folder to browse (required for folder\ngrants; optional for single-agent grants, where it must match the\ngranted agent if supplied).",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
+          "type": "object"
+        },
+        "FsReadFileParams": {
+          "description": "Parameters for `fs.read_file` — read one bounded regular file (read-only),\nfor previewing files mentioned in chat or browsed in the Files tab.",
+          "properties": {
+            "max_bytes": {
+              "description": "Maximum bytes to read. Clamped by the server (default 2 MiB, hard cap 10 MiB).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "path": {
+              "description": "Path to read (absolute, or relative to `target`'s working directory).",
+              "type": "string"
+            },
+            "target": {
+              "description": "Optional agent/pane target. Resolves relative paths against that agent's\nworking directory; for guests, scopes access to that granted agent's\nproject folder (required for folder grants; optional for single-agent\ngrants, where it must match the granted agent if supplied).",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "path"
+          ],
           "type": "object"
         },
         "GramDeleteParams": {
@@ -6971,6 +7007,13 @@
                 "string",
                 "null"
               ]
+            },
+            "target": {
+              "description": "Optional agent/pane target. For owners, filters to that agent's terminal\nwhen supplied; for guests, scopes to that granted agent (required for\nfolder grants; optional for single-agent grants, where it must match the\ngranted agent if supplied).",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "type": "object"
@@ -9706,6 +9749,22 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/FsListDirParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "fs.read_file",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FsReadFileParams"
             }
           },
           "required": [
@@ -20668,6 +20727,36 @@
             },
             {
               "properties": {
+                "data_base64": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                },
+                "size": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "file_read",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "path",
+                "name",
+                "size",
+                "data_base64"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
                 "active": {
                   "type": "boolean"
                 },
@@ -23238,6 +23327,11 @@
               "description": "`events.subscribe` accepts `events_v2: true` (sequence-numbered lines,\n`lagged` and `heartbeat` control lines, per-entry `pane_not_found`\nrejection) and all-pane `pane.agent_status_changed` and\n`pane.turn_completed` entries without a `pane_id`.",
               "type": "boolean"
             },
+            "fs_read_file": {
+              "default": false,
+              "description": "Serves `fs.read_file` to read one bounded regular file (for chat file\npreview and project-folder browsing).",
+              "type": "boolean"
+            },
             "gram_reachable": {
               "default": false,
               "description": "`agent.list` marks each remote agent with `gram_reachable`, whether\n`gram.post` may name it. Without this, a client cannot tell and should\nkeep offering every live agent.",
@@ -23271,6 +23365,11 @@
             "guest_relabel_rev": {
               "default": false,
               "description": "`guest.update` and `guest.invite.create` take `machine_label_rev`:\na relabel lands only on records holding a lower revision, so one\nheld across a reconnect never reverts a newer one. Older servers\nignore the field and overwrite unconditionally.",
+              "type": "boolean"
+            },
+            "guest_tools": {
+              "default": false,
+              "description": "Advertised in guest `ping` replies when guests have access to the full\nChat tools panel (`fs.list_dir`, `fs.read_file`, full transcript\ndetails, subagent/review transcripts, and `agent.transcript.image`\nwithout `share_gram`), strictly scoped to the granted agent/pane.",
               "type": "boolean"
             },
             "health_check": {

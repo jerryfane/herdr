@@ -7023,7 +7023,7 @@ mod tests {
     }
 
     #[test]
-    fn guest_page_request_never_populates_ci_checks() {
+    fn guest_page_request_populates_ci_checks_like_owner() {
         let mut session = Fixture::new("ci-guest-gate");
         let t0 = 1_765_000_000_000u64;
         session.user("open pr");
@@ -7034,7 +7034,15 @@ mod tests {
             "https://github.com/private/repo/pull/99\n",
             t0 + 1_000,
         );
-        let page = super::super::read_page(
+        let owner_page = super::super::read_page(
+            &session.path,
+            &super::super::PageRequest {
+                guest: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let guest_page = super::super::read_page(
             &session.path,
             &super::super::PageRequest {
                 guest: true,
@@ -7042,7 +7050,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(page.ci_checks.is_empty());
+        assert_eq!(guest_page.ci_checks, owner_page.ci_checks);
     }
 
     #[test]

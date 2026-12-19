@@ -301,4 +301,14 @@ pub struct ServerCapabilities {
     /// ask connected clients to open its tools panel.
     #[serde(default)]
     pub pane_show_tool: bool,
+    /// Serves `fs.read_file` to read one bounded regular file (for chat file
+    /// preview and project-folder browsing).
+    #[serde(default)]
+    pub fs_read_file: bool,
+    /// Advertised in guest `ping` replies when guests have access to the full
+    /// Chat tools panel (`fs.list_dir`, `fs.read_file`, full transcript
+    /// details, subagent/review transcripts, and `agent.transcript.image`
+    /// without `share_gram`), strictly scoped to the granted agent/pane.
+    #[serde(default)]
+    pub guest_tools: bool,
 }

@@ -1,19 +1,23 @@
-//! Guest principal gate: an explicit allowlist bound to one agent grant.
-//! Everything else answers `guest_forbidden`. Prompts are labeled, and a guest
-//! answers the agent's questions as the owner can: `agent.answer` for an ask,
-//! `agent.answer_form` for an omp form ask, `agent.dismiss_ask` to cancel
-//! either, and menu keys (arrows, Enter, Tab,
+//! Guest principal gate: an explicit allowlist bound to one agent grant (or
+//! shared folder). Everything else answers `guest_forbidden`. Prompts are
+//! labeled, and a guest answers the agent's questions as the owner can:
+//! `agent.answer` for an ask, `agent.answer_form` for an omp form ask,
+//! `agent.dismiss_ask` to cancel either, and menu keys (arrows, Enter, Tab,
 //! Escape, Space, 1-9, y, n) through `pane.send_keys` only while the agent
 //! awaits menu input; a choosing key ends its batch, and no more keys are
-//! taken until a new menu is seen. The terminal
-//! takes no other input: no text, no other keys, nothing while the agent is not
-//! awaiting a menu, so a guest can never type into a shell. A guest may watch
-//! the terminal, read its scrollback and, while watching, resize it for
-//! everyone viewing. Streams close with `guest_paused` when the agent leaves
-//! the foreground or `guest_revoked` on revoke. With `share_gram` the guest
-//! also reads the agent's Grams (see `crate::guest::gram`), and any guest may
-//! register a phone for the agent's push notifications (see
-//! `crate::guest::push`).
+//! taken until a new menu is seen. The terminal takes no other input: no text,
+//! no other keys, nothing while the agent is not awaiting a menu, so a guest
+//! can never type into a shell. A guest may watch the terminal, read its
+//! scrollback and, while watching, resize it for everyone viewing. Guests see
+//! the granted agent's full transcript (including notes, step details,
+//! subagent/review conversations, CI checks, recap, and plan blockers; keeping
+//! only owner-relative `mine` origin marks private) and may browse/read files
+//! strictly inside the granted agent's canonical working directory via
+//! `fs.list_dir` and `fs.read_file` (read-only). Streams close with
+//! `guest_paused` when the agent leaves the foreground or `guest_revoked` on
+//! revoke. With `share_gram` the guest also reads the agent's Grams (see
+//! `crate::guest::gram`), and any guest may register a phone for the agent's
+//! push notifications (see `crate::guest::push`).
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -30,12 +34,12 @@ use super::{
 };
 use crate::api::schema::{
     AgentGroupFolder, AgentInfo, AgentTranscriptImageParams, AgentTranscriptParams, EmptyParams,
-    ErrorResponse, GramGetFileChunkParams, GramGetFileParams, GramPostParams,
-    GramRelayBoundPostParams, GramRelayCall, GramRelayParams, GramRelayPostParams,
+    ErrorResponse, FsListDirParams, FsReadFileParams, GramGetFileChunkParams, GramGetFileParams,
+    GramPostParams, GramRelayBoundPostParams, GramRelayCall, GramRelayParams, GramRelayPostParams,
     GramUploadChunkParams, GramUploadDiscardParams, GuestAgentProbeParams, GuestAuditEvent,
     GuestAuditFile, GuestFolderTarget, GuestGrantInfo, Method, PaneHistoryParams,
-    PanePtyLeaseReleaseParams, PaneReadParams, PaneSetPtySizeParams, ReadIntent, ReadSource,
-    Request, ResponseResult, SuccessResponse, TranscriptEntry,
+    PanePtyLeaseReleaseParams, PaneReadParams, PaneSetPtySizeParams, PromptLogListParams,
+    ReadIntent, ReadSource, Request, ResponseResult, SuccessResponse, TranscriptEntry,
 };
 use crate::api::transport::ApiStream;
 use crate::guest::mirror::RelaySendCutoffLookup;
@@ -681,12 +685,35 @@ fn project_pong(result: ResponseResult) -> Option<serde_json::Value> {
     // private. `ask_form`: a guest answers form asks with `agent.answer_form`;
     // `ask_dismiss`: it cancels a pending ask with `agent.dismiss_ask`;
     // `transcript_origin_updates`: its `after` pages carry `origin_updates`,
-    // projected to what a guest may see.
+    // projected to what a guest may see; `agent_transcript_review` and
+    // `agent_transcript_ci`: guests see review conversations and CI checks for
+    // the granted agent; `fs_read_file` and `guest_tools`: guests get the Chat
+    // tools panel (Preview, view-only Terminal, Prompts, Files) scoped to the
+    // granted agent's project folder.
     Some(serde_json::json!({
         "type": "pong",
         "version": version,
         "protocol": protocol,
-        "capabilities": {"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true, "transcript_origin_updates": true, "transcript_images": true, "transcript_compacting": true, "pane_show_tool": true},
+        "capabilities": {
+            "agent_transcript": true,
+            "agent_transcript_review": true,
+            "agent_transcript_ci": true,
+            "agent_avatar": true,
+            "gram_thumbnails": true,
+            "ask_form": true,
+            "ask_dismiss": true,
+            "agent_topics": true,
+            "agent_transcript_topic": true,
+            "agent_topic_suggestions": true,
+            "transcript_relay_entries": true,
+            "transcript_agy": true,
+            "transcript_origin_updates": true,
+            "transcript_images": true,
+            "transcript_compacting": true,
+            "fs_read_file": true,
+            "guest_tools": true,
+            "pane_show_tool": true
+        },
     }))
 }
 
@@ -893,13 +920,12 @@ fn project_history(result: ResponseResult) -> Option<serde_json::Value> {
     }))
 }
 
-/// The granted agent's conversation without the owner's private parts: no
-/// notes (the owner's fleet traffic), no step details (commands and paths), no
-/// subagent assignments and no review verdicts or review conversations. A
-/// pending ask keeps its `answerable` and
-/// `dismissable`: the guest answers or dismisses it as the owner would (the
-/// gate serves only the granted agent's transcript, the one agent where it
-/// may call `agent.answer*` and `agent.dismiss_ask`).
+/// The granted agent's conversation with every detail the owner sees (owner
+/// decision 2026-12-19): notes, ToInbox relays, step details, subagent tasks
+/// and conversations, review verdicts and conversations, CI checks, recap, and
+/// plan blockers. Viewer-relative `mine` origin marks still stay owner-only
+/// (`other` reaches guests as before). A pending ask keeps its `answerable`
+/// and `dismissable`: the guest answers or dismisses it as the owner would.
 fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
     let ResponseResult::AgentTranscript {
         agent,
@@ -913,10 +939,10 @@ fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
         compacting,
         model,
         plan,
-        recap: _,
+        recap,
         subagents,
         reviews,
-        ci_checks: _,
+        ci_checks,
         resent,
         origin_updates,
         relay_entries,
@@ -926,13 +952,7 @@ fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
     };
     let entries: Vec<TranscriptEntry> = entries
         .into_iter()
-        .filter_map(|entry| match entry {
-            TranscriptEntry::Note { .. } => None,
-            // What a topic sends the Inbox was a note, the owner's only.
-            TranscriptEntry::Relay {
-                direction: crate::api::schema::TranscriptRelayDirection::ToInbox,
-                ..
-            } => None,
+        .map(|entry| match entry {
             // Guests are never told `transcript_owner_origin`, so the owner's
             // `mine` marks are not theirs to see; `other` reaches them as before.
             TranscriptEntry::User {
@@ -942,71 +962,17 @@ fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
                 author,
                 author_name,
                 origin,
-            } => Some(TranscriptEntry::User {
+            } => TranscriptEntry::User {
                 id,
                 ts_ms,
                 text,
                 author,
                 author_name,
                 origin: origin.filter(|origin| *origin == crate::terminal::TurnOrigin::Other),
-            }),
-            TranscriptEntry::Step {
-                id,
-                ts_ms,
-                tool,
-                intent,
-                status,
-                detail: _,
-            } => Some(TranscriptEntry::Step {
-                id,
-                ts_ms,
-                tool,
-                intent,
-                status,
-                detail: None,
-            }),
-            TranscriptEntry::Plan {
-                id,
-                ts_ms,
-                mut items,
-            } => {
-                for item in &mut items {
-                    item.blocker = None;
-                }
-                Some(TranscriptEntry::Plan { id, ts_ms, items })
-            }
-            other => Some(other),
+            },
+            other => other,
         })
         .collect();
-    // Only the re-sent entries the guest sees.
-    let resent = resent.map(|resent| {
-        resent
-            .into_iter()
-            .filter(|id| entries.iter().any(|entry| entry.id() == id))
-            .collect::<Vec<_>>()
-    });
-    let plan = plan.map(|mut items| {
-        for item in &mut items {
-            item.blocker = None;
-        }
-        items
-    });
-    // A subagent's assignment and its conversation are the owner's.
-    let subagents = subagents.map(|mut subagents| {
-        for subagent in &mut subagents {
-            subagent.task = None;
-            subagent.has_transcript = false;
-        }
-        subagents
-    });
-    // A review's verdict and its conversation are the owner's.
-    let reviews = reviews.map(|mut reviews| {
-        for review in &mut reviews {
-            review.summary = None;
-            review.has_transcript = false;
-        }
-        reviews
-    });
     let mut projected = serde_json::json!({
         "type": "agent_transcript",
         "agent": agent,
@@ -1019,8 +985,7 @@ fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
         "working": serde_json::to_value(working).ok()?,
         "model": serde_json::to_value(model).ok()?,
         "plan": serde_json::to_value(plan).ok()?,
-        // A recap can summarize owner-only notes or step details; do not expose it to guests.
-        "recap": serde_json::Value::Null,
+        "recap": serde_json::to_value(recap).ok()?,
     });
     if let Some(compacting) = compacting {
         projected["compacting"] = serde_json::to_value(compacting).ok()?;
@@ -1030,6 +995,9 @@ fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
     }
     if let Some(reviews) = reviews {
         projected["reviews"] = serde_json::to_value(reviews).ok()?;
+    }
+    if !ci_checks.is_empty() {
+        projected["ci_checks"] = serde_json::to_value(ci_checks).ok()?;
     }
     if let Some(resent) = resent {
         projected["resent"] = serde_json::to_value(resent).ok()?;
@@ -1051,6 +1019,172 @@ fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
         projected["relay_entries"] = serde_json::Value::Bool(true);
     }
     Some(projected)
+}
+
+enum GuestPathError {
+    Forbidden,
+    NotFound,
+    InvalidParams(&'static str),
+}
+
+fn guest_project_root(agent: &AgentInfo) -> Option<std::path::PathBuf> {
+    agent
+        .cwd
+        .as_deref()
+        .filter(|cwd| !cwd.is_empty())
+        .and_then(|cwd| std::fs::canonicalize(cwd).ok())
+        .filter(|cwd| cwd.parent().is_some())
+}
+
+fn normalize_lexical(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+/// Resolve a guest filesystem path strictly inside `root` (the granted agent's
+/// canonical working directory). Refuses `~`, `..` escapes, symlinks pointing
+/// outside `root`, and existence probes outside `root` with `Forbidden`.
+fn resolve_guest_path(
+    root: &std::path::Path,
+    raw: Option<&str>,
+    allow_empty_as_root: bool,
+) -> Result<std::path::PathBuf, GuestPathError> {
+    let raw = match raw.map(str::trim) {
+        None | Some("") | Some(".") if allow_empty_as_root => return Ok(root.to_path_buf()),
+        None | Some("") => return Err(GuestPathError::InvalidParams("path is required")),
+        Some(raw) => raw,
+    };
+    if raw.contains('\0') {
+        return Err(GuestPathError::InvalidParams("path contains NUL byte"));
+    }
+    if raw == "~" || raw.starts_with("~/") {
+        return Err(GuestPathError::Forbidden);
+    }
+    let candidate = if std::path::Path::new(raw).is_absolute() {
+        std::path::PathBuf::from(raw)
+    } else {
+        root.join(raw)
+    };
+    match std::fs::canonicalize(&candidate) {
+        Ok(canonical) => {
+            if canonical.starts_with(root) {
+                Ok(canonical)
+            } else {
+                Err(GuestPathError::Forbidden)
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // Dangling symlink (possibly pointing outside root) is forbidden.
+            if std::fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                return Err(GuestPathError::Forbidden);
+            }
+            let normalized = normalize_lexical(&candidate);
+            if !normalized.starts_with(root) {
+                return Err(GuestPathError::Forbidden);
+            }
+            let mut ancestor = candidate.as_path();
+            while let Some(parent) = ancestor.parent() {
+                if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                    return if canon_parent.starts_with(root) {
+                        Err(GuestPathError::NotFound)
+                    } else {
+                        Err(GuestPathError::Forbidden)
+                    };
+                }
+                ancestor = parent;
+            }
+            Err(GuestPathError::Forbidden)
+        }
+        Err(_) => Err(GuestPathError::Forbidden),
+    }
+}
+
+fn project_dir_list_for_guest(
+    root: &std::path::Path,
+    result: ResponseResult,
+) -> Option<serde_json::Value> {
+    let ResponseResult::DirList { path, entries } = result else {
+        return None;
+    };
+    let dir_path = std::fs::canonicalize(&path).ok()?;
+    if !dir_path.starts_with(root) {
+        return None;
+    }
+    let entries: Vec<_> = entries
+        .into_iter()
+        .filter(|entry| {
+            std::fs::canonicalize(dir_path.join(&entry.name))
+                .is_ok_and(|resolved| resolved.starts_with(root))
+        })
+        .collect();
+    Some(serde_json::json!({
+        "type": "dir_list",
+        "path": dir_path.to_string_lossy(),
+        "entries": entries,
+    }))
+}
+
+fn project_file_read(result: ResponseResult) -> Option<serde_json::Value> {
+    let ResponseResult::FileRead {
+        path,
+        name,
+        size,
+        data_base64,
+    } = result
+    else {
+        return None;
+    };
+    Some(serde_json::json!({
+        "type": "file_read",
+        "path": path,
+        "name": name,
+        "size": size,
+        "data_base64": data_base64,
+    }))
+}
+
+fn project_prompt_log_list_for_guest(
+    terminal_id: &str,
+    result: ResponseResult,
+) -> Option<serde_json::Value> {
+    let ResponseResult::PromptLogList {
+        entries,
+        open,
+        unread,
+        revision,
+        next_before_id,
+    } = result
+    else {
+        return None;
+    };
+    let entries: Vec<_> = entries
+        .into_iter()
+        .filter(|entry| entry.entry.terminal_id == terminal_id)
+        .collect();
+    let mut value = serde_json::json!({
+        "type": "prompt_log_list",
+        "entries": entries,
+        "open": open,
+        "unread": unread,
+        "revision": revision,
+    });
+    if let Some(next_before_id) = next_before_id {
+        value["next_before_id"] = serde_json::Value::String(next_before_id);
+    }
+    Some(value)
 }
 
 /// The size in effect, the same fields the owner's `pane.set_pty_size` returns.
@@ -1430,12 +1564,6 @@ fn serve_request(
             write_text_line_allow_disconnect(stream, &guest_reply(&id, &response, project_topics))
         }
         Method::AgentTranscript(params) => {
-            // A subagent's or a review's conversation is the owner's
-            // (`project_transcript` would have to strip every part of it), so
-            // asking for one is refused like any target outside the grant.
-            if params.subagent.is_some() || params.review.is_some() {
-                return forbidden(stream);
-            }
             let agent = match resolve_target(guest, &params.target, api_tx) {
                 TargetState::Forbidden => return forbidden(stream),
                 TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
@@ -1448,9 +1576,10 @@ fn serve_request(
                     require_running: true,
                 },
             );
-            // The granted agent's own session file; cursors only resolve
-            // against the file they were issued for. `guest` keeps the
-            // owner's `mine` origins out of the page and its cursor.
+            // The granted agent's own session file (including its subagent and
+            // review conversations); cursors only resolve against the file they
+            // were issued for. `guest` keeps the owner's `mine` origins out of
+            // the page and its cursor.
             let request = Request {
                 id: id.clone(),
                 method: Method::AgentTranscript(AgentTranscriptParams {
@@ -1467,11 +1596,7 @@ fn serve_request(
                 &guest_reply(&id, &response, project_transcript),
             )
         }
-        Method::AgentTranscriptImage(params) if guest.shares_gram() => {
-            // Subagents and gitmoot reviews are owner-only, just like `agent.transcript`.
-            if params.subagent.is_some() || params.review.is_some() {
-                return forbidden(stream);
-            }
+        Method::AgentTranscriptImage(params) => {
             let agent = match resolve_target(guest, &params.target, api_tx) {
                 TargetState::Forbidden => return forbidden(stream),
                 TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
@@ -1498,15 +1623,217 @@ fn serve_request(
             if is_revoked(guest, live) {
                 return revoked(stream);
             }
-            if !guest.shares_gram() {
-                return forbidden(stream);
-            }
             if api_response_outcome(&response) == "ok" {
                 audit_transcript_image_fetch(guest, method, &agent, &response);
             }
             write_text_line_allow_disconnect(
                 stream,
                 &guest_reply(&id, &response, project_transcript_image),
+            )
+        }
+        Method::FsListDir(params) => {
+            let agent = match params
+                .target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(target) => match resolve_target(guest, target, api_tx) {
+                    TargetState::Forbidden => return forbidden(stream),
+                    TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
+                    TargetState::Live(agent) => agent,
+                },
+                None if guest.grant.is_folder() => {
+                    return write_text_line_allow_disconnect(
+                        stream,
+                        &error_response_json(
+                            id,
+                            "invalid_params",
+                            "folder guests must pass `target` naming an agent in the shared folder"
+                                .into(),
+                        ),
+                    );
+                }
+                None => match grant_state(guest, api_tx) {
+                    GrantState::Live(agent) => agent,
+                    GrantState::Paused { .. } | GrantState::Gone => return paused(stream),
+                },
+            };
+            let Some(root) = guest_project_root(&agent) else {
+                return forbidden(stream);
+            };
+            let canonical = match resolve_guest_path(&root, params.path.as_deref(), true) {
+                Ok(path) => path,
+                Err(GuestPathError::Forbidden) => return forbidden(stream),
+                Err(GuestPathError::NotFound) => {
+                    return write_text_line_allow_disconnect(
+                        stream,
+                        &error_response_json(
+                            id,
+                            "not_a_directory",
+                            "requested path is not a directory".into(),
+                        ),
+                    );
+                }
+                Err(GuestPathError::InvalidParams(message)) => {
+                    return write_text_line_allow_disconnect(
+                        stream,
+                        &error_response_json(id, "invalid_params", message.into()),
+                    );
+                }
+            };
+            let scope = folder_scope(
+                guest,
+                GuestFolderTarget::Terminal {
+                    terminal_id: agent.terminal_id.clone(),
+                    require_running: true,
+                },
+            );
+            let request = Request {
+                id: id.clone(),
+                method: Method::FsListDir(FsListDirParams {
+                    path: Some(canonical.to_string_lossy().into_owned()),
+                    target: None,
+                }),
+            };
+            let response =
+                dispatch_scoped_to_app_with_timeout(request, scope.as_ref(), api_tx, None);
+            note_scoped_gate_rejection(&response, guest, method, ends);
+            write_text_line_allow_disconnect(
+                stream,
+                &guest_reply(&id, &response, |result| {
+                    project_dir_list_for_guest(&root, result)
+                }),
+            )
+        }
+        Method::FsReadFile(params) => {
+            let agent = match params
+                .target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(target) => match resolve_target(guest, target, api_tx) {
+                    TargetState::Forbidden => return forbidden(stream),
+                    TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
+                    TargetState::Live(agent) => agent,
+                },
+                None if guest.grant.is_folder() => {
+                    return write_text_line_allow_disconnect(
+                        stream,
+                        &error_response_json(
+                            id,
+                            "invalid_params",
+                            "folder guests must pass `target` naming an agent in the shared folder"
+                                .into(),
+                        ),
+                    );
+                }
+                None => match grant_state(guest, api_tx) {
+                    GrantState::Live(agent) => agent,
+                    GrantState::Paused { .. } | GrantState::Gone => return paused(stream),
+                },
+            };
+            let Some(root) = guest_project_root(&agent) else {
+                return forbidden(stream);
+            };
+            let canonical = match resolve_guest_path(&root, Some(&params.path), false) {
+                Ok(path) => path,
+                Err(GuestPathError::Forbidden) => return forbidden(stream),
+                Err(GuestPathError::NotFound) => {
+                    return write_text_line_allow_disconnect(
+                        stream,
+                        &error_response_json(id, "not_found", "file not found".into()),
+                    );
+                }
+                Err(GuestPathError::InvalidParams(message)) => {
+                    return write_text_line_allow_disconnect(
+                        stream,
+                        &error_response_json(id, "invalid_params", message.into()),
+                    );
+                }
+            };
+            let scope = folder_scope(
+                guest,
+                GuestFolderTarget::Terminal {
+                    terminal_id: agent.terminal_id.clone(),
+                    require_running: true,
+                },
+            );
+            let request = Request {
+                id: id.clone(),
+                method: Method::FsReadFile(FsReadFileParams {
+                    path: canonical.to_string_lossy().into_owned(),
+                    target: None,
+                    max_bytes: params.max_bytes,
+                }),
+            };
+            let response =
+                dispatch_scoped_to_app_with_timeout(request, scope.as_ref(), api_tx, None);
+            note_scoped_gate_rejection(&response, guest, method, ends);
+            write_text_line_allow_disconnect(
+                stream,
+                &guest_reply(&id, &response, project_file_read),
+            )
+        }
+        Method::PromptLogList(params) => {
+            if params.machine.is_some() {
+                return forbidden(stream);
+            }
+            let agent = match params
+                .target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(target) => match resolve_target(guest, target, api_tx) {
+                    TargetState::Forbidden => return forbidden(stream),
+                    TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
+                    TargetState::Live(agent) => agent,
+                },
+                None if guest.grant.is_folder() => {
+                    return write_text_line_allow_disconnect(
+                        stream,
+                        &error_response_json(
+                            id,
+                            "invalid_params",
+                            "folder guests must pass `target` naming an agent in the shared folder"
+                                .into(),
+                        ),
+                    );
+                }
+                None => match grant_state(guest, api_tx) {
+                    GrantState::Live(agent) => agent,
+                    GrantState::Paused { .. } | GrantState::Gone => return paused(stream),
+                },
+            };
+            let terminal_id = agent.terminal_id.clone();
+            let scope = folder_scope(
+                guest,
+                GuestFolderTarget::Terminal {
+                    terminal_id: terminal_id.clone(),
+                    require_running: true,
+                },
+            );
+            let request = Request {
+                id: id.clone(),
+                method: Method::PromptLogList(PromptLogListParams {
+                    include_guests: params.include_guests,
+                    limit: params.limit,
+                    before_id: params.before_id,
+                    machine: None,
+                    target: None,
+                    terminal_id: Some(terminal_id.clone()),
+                }),
+            };
+            let response =
+                dispatch_scoped_to_app_with_timeout(request, scope.as_ref(), api_tx, None);
+            note_scoped_gate_rejection(&response, guest, method, ends);
+            write_text_line_allow_disconnect(
+                stream,
+                &guest_reply(&id, &response, |result| {
+                    project_prompt_log_list_for_guest(&terminal_id, result)
+                }),
             )
         }
         Method::PaneSetPtySize(params) => {
@@ -4561,7 +4888,6 @@ pub(super) mod tests {
             json!({"id": "d", "method": "guest.revoke", "params": {"guest_id": guest.guest_id}}),
             json!({"id": "d", "method": "guest.audit", "params": {}}),
             json!({"id": "d", "method": "guest.update", "params": {"machine_label": "Hacked"}}),
-            json!({"id": "d", "method": "prompt_log.list", "params": {"include_guests": true}}),
             json!({"id": "d", "method": "prompt_log.mark_read", "params": {"all": true}}),
             json!({"id": "d", "method": "owner_access.info", "params": {}}),
             json!({"id": "d", "method": "owner_access.list", "params": {}}),
@@ -5639,7 +5965,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_guest_sees_relays_into_a_topic_but_not_into_the_inbox() {
+    fn a_guest_sees_relays_into_both_topic_and_inbox() {
         use crate::api::schema::TranscriptRelayDirection;
         let relay = |id: &str, direction| TranscriptEntry::Relay {
             id: id.into(),
@@ -5650,14 +5976,12 @@ pub(super) mod tests {
             text: "The check passed.".into(),
         };
         let to_topic = relay("r1", TranscriptRelayDirection::ToTopic);
+        let to_inbox = relay("r2", TranscriptRelayDirection::ToInbox);
         let projected = project_transcript(ResponseResult::AgentTranscript {
             agent: "a".into(),
             pane_id: "p".into(),
             session_id: "s".into(),
-            entries: vec![
-                to_topic.clone(),
-                relay("r2", TranscriptRelayDirection::ToInbox),
-            ],
+            entries: vec![to_topic.clone(), to_inbox.clone()],
             before: None,
             after: "cursor".into(),
             pending_ask: None,
@@ -5674,11 +5998,11 @@ pub(super) mod tests {
             relay_entries: true,
         })
         .unwrap();
-        assert_eq!(projected["entries"], json!([to_topic]));
+        assert_eq!(projected["entries"], json!([to_topic, to_inbox]));
     }
 
     #[test]
-    fn a_guest_sees_reviews_without_verdicts_or_conversations() {
+    fn a_guest_sees_reviews_with_verdicts_and_conversations() {
         use crate::api::schema::{
             TranscriptReview, TranscriptReviewLocation, TranscriptReviewStatus,
         };
@@ -5695,7 +6019,7 @@ pub(super) mod tests {
             sandbox: Some("tpl".into()),
             requested_ms: 1,
             finished_ms: Some(2),
-            summary: Some("private-verdict-text".into()),
+            summary: Some("verdict-text".into()),
             findings: Some(3),
             has_transcript: true,
         };
@@ -5724,13 +6048,12 @@ pub(super) mod tests {
         assert_eq!(review["run_id"], "run-1", "{projected}");
         assert_eq!(review["status"], "changes_requested");
         assert_eq!(review["findings"], 3);
-        assert!(review["summary"].is_null());
-        assert_eq!(review["has_transcript"], false);
-        assert!(!projected.to_string().contains("private-verdict-text"));
+        assert_eq!(review["summary"], "verdict-text");
+        assert_eq!(review["has_transcript"], true);
     }
 
     #[test]
-    fn a_guest_never_receives_ci_checks() {
+    fn a_guest_receives_ci_checks() {
         use crate::api::schema::{
             TranscriptCiCheck, TranscriptCiCheckKind, TranscriptCiCheckStatus, TranscriptCiJob,
         };
@@ -5740,8 +6063,8 @@ pub(super) mod tests {
             repo: "private-org/secret-repo".into(),
             pull_request: Some(42),
             run_id: None,
-            title: Some("Secret PR title".into()),
-            branch: Some("feat/secret".into()),
+            title: Some("PR title".into()),
+            branch: Some("feat/ci".into()),
             head_sha: Some("deadbeef1234".into()),
             pr_state: Some("open".into()),
             url: Some("https://github.com/private-org/secret-repo/pull/42".into()),
@@ -5755,7 +6078,7 @@ pub(super) mod tests {
             fetched_ms: Some(100),
             rate_limited: false,
             jobs: vec![TranscriptCiJob {
-                name: "secret-ci-job".into(),
+                name: "ci-job".into(),
                 status: TranscriptCiCheckStatus::Running,
                 conclusion: None,
                 started_ms: Some(90),
@@ -5785,9 +6108,12 @@ pub(super) mod tests {
             relay_entries: false,
         })
         .unwrap();
-        assert!(projected.get("ci_checks").is_none(), "{projected}");
-        assert!(!projected.to_string().contains("secret-repo"));
-        assert!(!projected.to_string().contains("Secret PR title"));
+        assert_eq!(
+            projected["ci_checks"][0]["id"], "pr:private-org/secret-repo#42",
+            "{projected}"
+        );
+        assert_eq!(projected["ci_checks"][0]["title"], "PR title");
+        assert_eq!(projected["ci_checks"][0]["jobs"][0]["name"], "ci-job");
     }
 
     /// Open the granted stream and read up to its `stream_started` ack.
@@ -6386,7 +6712,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_guest_reads_the_granted_transcript_without_the_owners_private_parts() {
+    fn a_guest_reads_full_granted_transcript_details() {
         let harness = start("transcript");
         let _sessions = omp_sessions(&harness);
         let guest = harness.admit();
@@ -6434,21 +6760,19 @@ pub(super) mod tests {
                 .iter()
                 .map(|entry| entry["kind"].as_str().unwrap())
                 .collect();
-            assert_eq!(
-                kinds,
-                vec!["user", "user", "reply", "step", "ask"],
-                "no notes"
-            );
+            assert_eq!(kinds, owner_kinds, "guest sees notes and every entry");
             assert_eq!(
                 entries[0]["text"], "owner prompt 0",
                 "the granted agent's file"
             );
-            assert_eq!(entries[1]["author"], "guest");
-            assert_eq!(entries[1]["author_name"], "Ana");
-            assert_eq!(entries[3]["intent"], "Running the tests");
-            assert!(entries[3].get("detail").is_none(), "{}", entries[3]);
-            assert!(!lines[0].to_string().contains("--secret-flag"));
-            assert!(!lines[0].to_string().contains("deploy keys"));
+            assert!(
+                lines[0].to_string().contains("--secret-flag"),
+                "guest sees step detail: {lines:?}"
+            );
+            assert!(
+                lines[0].to_string().contains("deploy keys"),
+                "guest sees owner notes: {lines:?}"
+            );
             assert_eq!(result["pending_ask"]["id"], "ask-1");
             assert_eq!(
                 result["pending_ask"]["answerable"], true,
@@ -6468,10 +6792,13 @@ pub(super) mod tests {
             assert_eq!(poll[0]["result"]["entries"], json!([]), "{poll:?}");
             assert_eq!(poll[0]["result"]["resent"], json!([]), "{poll:?}");
         }
+        // Another pane's transcript is still refused.
+        let other = harness.call(&guest, transcript(&harness.pane_ids[1]));
+        assert_eq!(code(&other), "guest_forbidden", "{other:?}");
     }
 
     #[test]
-    fn guest_transcript_lists_only_the_visible_resent_entries() {
+    fn guest_transcript_preserves_resent_entries_including_notes() {
         use crate::api::schema::{TranscriptAuthor, TranscriptNoteSource};
         let user = |id: &str| TranscriptEntry::User {
             id: id.into(),
@@ -6487,7 +6814,7 @@ pub(super) mod tests {
             source: TranscriptNoteSource::Gitmoot,
             title: "inbox".into(),
             from: None,
-            body: "owner only".into(),
+            body: "fleet note".into(),
         };
         let page = |resent: Option<Vec<String>>| ResponseResult::AgentTranscript {
             agent: "a".into(),
@@ -6510,14 +6837,14 @@ pub(super) mod tests {
             relay_entries: false,
         };
         let projected = project_transcript(page(Some(vec!["old".into(), "note".into()]))).unwrap();
-        assert_eq!(projected["resent"], json!(["old"]));
+        assert_eq!(projected["resent"], json!(["old", "note"]));
         let ids: Vec<&str> = projected["entries"]
             .as_array()
             .unwrap()
             .iter()
             .map(|entry| entry["id"].as_str().unwrap())
             .collect();
-        assert_eq!(ids, vec!["old", "new"]);
+        assert_eq!(ids, vec!["old", "note", "new"]);
         let projected = project_transcript(page(Some(Vec::new()))).unwrap();
         assert_eq!(projected["resent"], json!([]));
         let projected = project_transcript(page(None)).unwrap();
@@ -6640,7 +6967,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn guest_transcript_metadata_preserves_progress_without_private_blockers() {
+    fn guest_transcript_metadata_preserves_blockers_and_recap() {
         use crate::agent_transcript::tests::call;
         let harness = start("transcript-metadata");
         let mut sessions = omp_sessions(&harness);
@@ -6654,7 +6981,7 @@ pub(super) mod tests {
             false,
             json!({"phases": [
                 {"name": "Release", "tasks": [
-                    {"content": "Review", "status": "blocked", "blocker": "private-review-context"}
+                    {"content": "Review", "status": "blocked", "blocker": "review-blocker-context"}
                 ]}
             ]}),
         );
@@ -6663,7 +6990,7 @@ pub(super) mod tests {
         sessions[0].push(
             json!({"type": "custom", "customType": "completion-recap", "data": {
                 "version": 1, "sessionId": "sess-1", "turnId": recap_turn,
-                "state": "available", "text": "private-recap-context"
+                "state": "available", "text": "recap-summary-context"
             }}),
         );
         let owner = dispatch_to_app_with_timeout(
@@ -6671,8 +6998,8 @@ pub(super) mod tests {
             &harness.api_tx,
             None,
         );
-        assert!(owner.contains("private-review-context"), "{owner}");
-        assert!(owner.contains("private-recap-context"), "{owner}");
+        assert!(owner.contains("review-blocker-context"), "{owner}");
+        assert!(owner.contains("recap-summary-context"), "{owner}");
         let guest = harness.admit();
         let lines = harness.call(&guest, transcript("llm-opt"));
         let result = &lines[0]["result"];
@@ -6680,10 +7007,8 @@ pub(super) mod tests {
         assert_eq!(result["model"]["id"], "selected");
         assert_eq!(result["model"]["provider"], "provider");
         assert_eq!(result["plan"][0]["phase"], "Release");
-        assert!(result["plan"][0].get("blocker").is_none());
-        assert!(!lines[0].to_string().contains("private-review-context"));
-        assert!(result["recap"].is_null());
-        assert!(!lines[0].to_string().contains("private-recap-context"));
+        assert_eq!(result["plan"][0]["blocker"], "review-blocker-context");
+        assert_eq!(result["recap"]["text"], "recap-summary-context");
     }
 
     #[test]
@@ -6761,9 +7086,10 @@ pub(super) mod tests {
             "stop",
         );
 
-        // 1. With share_gram=false, guest is denied even for an assistant-referenced image inside cwd.
+        // 1. Even with share_gram=false, guest can fetch assistant-referenced reply image inside cwd
+        //    (owner decision 2026-12-19: every guest gets Preview without a per-share switch).
         let guest_no_gram = harness.admit();
-        let denied_no_gram = harness.call(
+        let ok_no_gram = harness.call(
             &guest_no_gram,
             json!({
                 "id": "i0",
@@ -6772,9 +7098,8 @@ pub(super) mod tests {
             }),
         );
         assert_eq!(
-            code(&denied_no_gram),
-            "guest_forbidden",
-            "{denied_no_gram:?}"
+            ok_no_gram[0]["result"]["type"], "transcript_image_thumbnail",
+            "{ok_no_gram:?}"
         );
 
         // 2. With share_gram=true, guest can fetch assistant-referenced reply image inside cwd
@@ -6878,7 +7203,8 @@ pub(super) mod tests {
         );
         assert_eq!(code(&unref), "image_not_referenced", "{unref:?}");
 
-        // 5. Guest CANNOT fetch from another agent or via subagent/review.
+        // 5. Guest CANNOT fetch from another agent (including with subagent/review),
+        //    while subagent/review on the granted agent pass the guest gate.
         let other = harness.call(
             &guest,
             json!({
@@ -6889,6 +7215,16 @@ pub(super) mod tests {
         );
         assert_eq!(code(&other), "guest_forbidden", "{other:?}");
 
+        let other_sub = harness.call(
+            &guest,
+            json!({
+                "id": "i4s",
+                "method": "agent.transcript.image",
+                "params": {"target": harness.pane_ids[1], "path": reply_img.to_str().unwrap(), "subagent": "Rev"}
+            }),
+        );
+        assert_eq!(code(&other_sub), "guest_forbidden", "{other_sub:?}");
+
         let sub = harness.call(
             &guest,
             json!({
@@ -6897,7 +7233,7 @@ pub(super) mod tests {
                 "params": {"target": "llm-opt", "path": reply_img.to_str().unwrap(), "subagent": "Rev"}
             }),
         );
-        assert_eq!(code(&sub), "guest_forbidden", "{sub:?}");
+        assert_ne!(code(&sub), "guest_forbidden", "{sub:?}");
 
         let rev = harness.call(
             &guest,
@@ -6907,13 +7243,13 @@ pub(super) mod tests {
                 "params": {"target": "llm-opt", "path": reply_img.to_str().unwrap(), "review": "run-1"}
             }),
         );
-        assert_eq!(code(&rev), "guest_forbidden", "{rev:?}");
+        assert_ne!(code(&rev), "guest_forbidden", "{rev:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn a_guest_sees_subagents_without_assignments_and_cannot_page_one() {
+    fn a_guest_sees_subagent_assignments_and_can_page_subagent_and_review() {
         use crate::agent_transcript::tests::{call, child_file, spawn_details};
         let harness = start("transcript-subagents");
         let mut sessions = omp_sessions(&harness);
@@ -6923,7 +7259,7 @@ pub(super) mod tests {
                 "t1",
                 "task",
                 Some("Dispatching the review"),
-                json!({"name": "Rev", "agent": "reviewer", "task": "private-assignment-text"}),
+                json!({"name": "Rev", "agent": "reviewer", "task": "assignment-text"}),
             )],
             "toolUse",
         );
@@ -6931,30 +7267,10 @@ pub(super) mod tests {
             "t1",
             "task",
             false,
-            spawn_details(&[("Rev", "private-assignment-text", None)]),
+            spawn_details(&[("Rev", "assignment-text", None)]),
         );
         let parent = sessions[0].path.to_string_lossy().into_owned();
         child_file(&sessions[0].path, "Rev", &parent);
-
-        let owner = dispatch_to_app_with_timeout(
-            serde_json::from_value(transcript("llm-opt")).unwrap(),
-            &harness.api_tx,
-            None,
-        );
-        let owner: Value = serde_json::from_str(&owner).unwrap();
-        let subagent = &owner["result"]["subagents"][0];
-        assert_eq!(subagent["task"], "private-assignment-text", "{owner}");
-        assert_eq!(subagent["has_transcript"], true, "{owner}");
-        let owner_child = dispatch_to_app_with_timeout(
-            serde_json::from_value(json!({"id": "c", "method": "agent.transcript", "params": {"target": "llm-opt", "subagent": "Rev"}})).unwrap(),
-            &harness.api_tx,
-            None,
-        );
-        let owner_child: Value = serde_json::from_str(&owner_child).unwrap();
-        assert_eq!(
-            owner_child["result"]["session_id"], "child-Rev",
-            "{owner_child}"
-        );
 
         let guest = harness.admit();
         let lines = harness.call(&guest, transcript("llm-opt"));
@@ -6962,22 +7278,277 @@ pub(super) mod tests {
         assert_eq!(subagent["id"], "Rev", "{lines:?}");
         assert_eq!(subagent["status"], "running");
         assert_eq!(subagent["agent"], "reviewer");
-        assert!(subagent["task"].is_null());
-        assert_eq!(subagent["has_transcript"], false);
-        assert!(!lines[0].to_string().contains("private-assignment-text"));
+        assert_eq!(subagent["task"], "assignment-text");
+        assert_eq!(subagent["has_transcript"], true);
 
-        for subagent in ["Rev", "../Rev", "Missing"] {
-            let lines = harness.call(
-                &guest,
-                json!({"id": "t", "method": "agent.transcript", "params": {"target": "llm-opt", "subagent": subagent}}),
-            );
-            assert_eq!(code(&lines), "guest_forbidden", "{subagent} -> {lines:?}");
-        }
-        let lines = harness.call(
+        // Granted pane's subagent transcript is readable.
+        let child = harness.call(
+            &guest,
+            json!({"id": "t", "method": "agent.transcript", "params": {"target": "llm-opt", "subagent": "Rev"}}),
+        );
+        assert_eq!(child[0]["result"]["session_id"], "child-Rev", "{child:?}");
+
+        // Granted pane's review param passes the guest gate (not guest_forbidden).
+        let review = harness.call(
             &guest,
             json!({"id": "t", "method": "agent.transcript", "params": {"target": "llm-opt", "review": "run-1"}}),
         );
-        assert_eq!(code(&lines), "guest_forbidden", "review -> {lines:?}");
+        assert_ne!(code(&review), "guest_forbidden", "review -> {review:?}");
+
+        // Another pane's subagent and review transcripts are still refused.
+        let other_sub = harness.call(
+            &guest,
+            json!({"id": "t", "method": "agent.transcript", "params": {"target": harness.pane_ids[1], "subagent": "Rev"}}),
+        );
+        assert_eq!(code(&other_sub), "guest_forbidden", "{other_sub:?}");
+        let other_rev = harness.call(
+            &guest,
+            json!({"id": "t", "method": "agent.transcript", "params": {"target": harness.pane_ids[1], "review": "run-1"}}),
+        );
+        assert_eq!(code(&other_rev), "guest_forbidden", "{other_rev:?}");
+    }
+
+    #[test]
+    fn guest_fs_list_dir_and_read_file_are_scoped_to_granted_project_folder() {
+        use base64::Engine as _;
+
+        let harness = start("guest-fs");
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-guest-fs-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let work_dir = dir.join("work");
+        let sub_dir = work_dir.join("src");
+        let outside_dir = dir.join("outside");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(work_dir.join("README.md"), b"hello project").unwrap();
+        std::fs::write(sub_dir.join("main.rs"), b"fn main() {}").unwrap();
+        std::fs::write(outside_dir.join("secret.txt"), b"top-secret").unwrap();
+        std::os::unix::fs::symlink(outside_dir.join("secret.txt"), work_dir.join("escape-file"))
+            .unwrap();
+        std::os::unix::fs::symlink(&outside_dir, work_dir.join("escape-dir")).unwrap();
+        std::os::unix::fs::symlink(
+            outside_dir.join("nonexistent"),
+            work_dir.join("dangling-escape"),
+        )
+        .unwrap();
+
+        let work_dir_for_terminal = work_dir.clone();
+        harness.with_granted_terminal(move |terminal| {
+            terminal.cwd = work_dir_for_terminal;
+        });
+
+        let guest = harness.admit();
+        let canon_work = std::fs::canonicalize(&work_dir).unwrap();
+
+        // 1. fs.list_dir: root (path omitted), relative subdir, absolute subdir inside cwd.
+        let list_root = harness.call(
+            &guest,
+            json!({"id": "l1", "method": "fs.list_dir", "params": {}}),
+        );
+        assert_eq!(list_root[0]["result"]["type"], "dir_list", "{list_root:?}");
+        assert_eq!(
+            list_root[0]["result"]["path"],
+            canon_work.to_string_lossy().as_ref()
+        );
+        let root_names: Vec<&str> = list_root[0]["result"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect();
+        assert!(root_names.contains(&"src"), "{root_names:?}");
+        assert!(root_names.contains(&"README.md"), "{root_names:?}");
+        assert!(
+            !root_names.contains(&"escape-file") && !root_names.contains(&"escape-dir"),
+            "escaping symlinks must be omitted: {root_names:?}"
+        );
+
+        let list_sub = harness.call(
+            &guest,
+            json!({"id": "l2", "method": "fs.list_dir", "params": {"target": "llm-opt", "path": "src"}}),
+        );
+        assert_eq!(list_sub[0]["result"]["type"], "dir_list", "{list_sub:?}");
+        assert_eq!(list_sub[0]["result"]["entries"][0]["name"], "main.rs");
+
+        // Another pane is refused.
+        let list_other = harness.call(
+            &guest,
+            json!({"id": "l3", "method": "fs.list_dir", "params": {"target": harness.pane_ids[1]}}),
+        );
+        assert_eq!(code(&list_other), "guest_forbidden", "{list_other:?}");
+
+        // Path escapes are refused (.., absolute outside, ~, symlink escape, non-existent outside).
+        for bad in [
+            "..",
+            "../outside",
+            "src/../../outside",
+            outside_dir.to_str().unwrap(),
+            "~",
+            "~/secret",
+            "escape-dir",
+            "/etc/herdr-definitely-nonexistent-probe",
+        ] {
+            let res = harness.call(
+                &guest,
+                json!({"id": "le", "method": "fs.list_dir", "params": {"path": bad}}),
+            );
+            assert_eq!(code(&res), "guest_forbidden", "{bad} -> {res:?}");
+        }
+
+        // Non-existent dir strictly inside cwd returns not_a_directory.
+        let missing_dir = harness.call(
+            &guest,
+            json!({"id": "lm", "method": "fs.list_dir", "params": {"path": "does-not-exist"}}),
+        );
+        assert_eq!(code(&missing_dir), "not_a_directory", "{missing_dir:?}");
+
+        // 2. fs.read_file: relative and absolute paths inside cwd work.
+        let read_rel = harness.call(
+            &guest,
+            json!({"id": "r1", "method": "fs.read_file", "params": {"path": "src/main.rs"}}),
+        );
+        assert_eq!(read_rel[0]["result"]["type"], "file_read", "{read_rel:?}");
+        assert_eq!(read_rel[0]["result"]["name"], "main.rs");
+        assert_eq!(read_rel[0]["result"]["size"], 12);
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(read_rel[0]["result"]["data_base64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(decoded, b"fn main() {}");
+
+        let read_abs = harness.call(
+            &guest,
+            json!({"id": "r2", "method": "fs.read_file", "params": {"target": "llm-opt", "path": work_dir.join("README.md").to_str().unwrap()}}),
+        );
+        assert_eq!(read_abs[0]["result"]["name"], "README.md", "{read_abs:?}");
+
+        // Another pane is refused.
+        let read_other = harness.call(
+            &guest,
+            json!({"id": "r3", "method": "fs.read_file", "params": {"target": harness.pane_ids[1], "path": "README.md"}}),
+        );
+        assert_eq!(code(&read_other), "guest_forbidden", "{read_other:?}");
+
+        // Path escapes are refused.
+        for bad in [
+            "../outside/secret.txt",
+            "src/../../outside/secret.txt",
+            outside_dir.join("secret.txt").to_str().unwrap(),
+            "~/secret.txt",
+            "escape-file",
+            "escape-dir/secret.txt",
+            "dangling-escape",
+            "/etc/herdr-definitely-nonexistent-probe",
+        ] {
+            let res = harness.call(
+                &guest,
+                json!({"id": "re", "method": "fs.read_file", "params": {"path": bad}}),
+            );
+            assert_eq!(code(&res), "guest_forbidden", "{bad} -> {res:?}");
+        }
+
+        // Non-existent inside cwd -> not_found; directory -> not_a_file; oversize -> file_too_large.
+        let read_missing = harness.call(
+            &guest,
+            json!({"id": "rm", "method": "fs.read_file", "params": {"path": "nope.txt"}}),
+        );
+        assert_eq!(code(&read_missing), "not_found", "{read_missing:?}");
+
+        let read_dir = harness.call(
+            &guest,
+            json!({"id": "rd", "method": "fs.read_file", "params": {"path": "src"}}),
+        );
+        assert_eq!(code(&read_dir), "not_a_file", "{read_dir:?}");
+
+        let read_big = harness.call(
+            &guest,
+            json!({"id": "rb", "method": "fs.read_file", "params": {"path": "README.md", "max_bytes": 4}}),
+        );
+        assert_eq!(code(&read_big), "file_too_large", "{read_big:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guest_prompt_log_list_is_scoped_to_granted_pane_and_mark_read_is_refused() {
+        let harness = start("guest-prompt-log");
+        let guest = harness.admit();
+
+        // Record an owner prompt on the granted pane and another on the second pane.
+        let _ = dispatch_to_app_with_timeout(
+            serde_json::from_value(json!({
+                "id": "p0",
+                "method": "agent.prompt",
+                "params": {"target": harness.pane_ids[0], "text": "granted-pane-prompt", "input_source": "app"}
+            }))
+            .unwrap(),
+            &harness.api_tx,
+            None,
+        );
+        let _ = dispatch_to_app_with_timeout(
+            serde_json::from_value(json!({
+                "id": "p1",
+                "method": "agent.prompt",
+                "params": {"target": harness.pane_ids[1], "text": "other-pane-secret-prompt", "input_source": "app"}
+            }))
+            .unwrap(),
+            &harness.api_tx,
+            None,
+        );
+
+        // Granted pane works (both with target omitted and with granted target).
+        for params in [
+            json!({"include_guests": true}),
+            json!({"target": "llm-opt", "include_guests": true}),
+            json!({"target": harness.pane_ids[0], "include_guests": true}),
+        ] {
+            let res = harness.call(
+                &guest,
+                json!({"id": "pl", "method": "prompt_log.list", "params": params}),
+            );
+            assert_eq!(res[0]["result"]["type"], "prompt_log_list", "{res:?}");
+            let entries = res[0]["result"]["entries"].as_array().unwrap();
+            assert!(!entries.is_empty(), "{res:?}");
+            assert!(
+                entries
+                    .iter()
+                    .all(|e| e["terminal_id"] == guest.grant.terminal_id),
+                "only granted terminal entries may appear: {res:?}"
+            );
+            assert!(
+                entries.iter().any(|e| e["text"] == "granted-pane-prompt"),
+                "{res:?}"
+            );
+            assert!(
+                !res[0].to_string().contains("other-pane-secret-prompt"),
+                "{res:?}"
+            );
+        }
+
+        // Another pane target is refused.
+        let other = harness.call(
+            &guest,
+            json!({"id": "pl-other", "method": "prompt_log.list", "params": {"target": harness.pane_ids[1], "include_guests": true}}),
+        );
+        assert_eq!(code(&other), "guest_forbidden", "{other:?}");
+
+        // Remote machine routing is refused.
+        let remote = harness.call(
+            &guest,
+            json!({"id": "pl-remote", "method": "prompt_log.list", "params": {"machine": "studio"}}),
+        );
+        assert_eq!(code(&remote), "guest_forbidden", "{remote:?}");
+
+        // prompt_log.mark_read remains refused (owner state).
+        let mark_read = harness.call(
+            &guest,
+            json!({"id": "mr", "method": "prompt_log.mark_read", "params": {"all": true}}),
+        );
+        assert_eq!(code(&mark_read), "guest_forbidden", "{mark_read:?}");
     }
 
     #[test]
@@ -7431,7 +8002,26 @@ pub(super) mod tests {
         );
         assert_eq!(
             pong[0]["result"]["capabilities"],
-            json!({"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true, "transcript_origin_updates": true, "transcript_images": true, "transcript_compacting": true, "pane_show_tool": true}),
+            json!({
+                "agent_transcript": true,
+                "agent_transcript_review": true,
+                "agent_transcript_ci": true,
+                "agent_avatar": true,
+                "gram_thumbnails": true,
+                "ask_form": true,
+                "ask_dismiss": true,
+                "agent_topics": true,
+                "agent_transcript_topic": true,
+                "agent_topic_suggestions": true,
+                "transcript_relay_entries": true,
+                "transcript_agy": true,
+                "transcript_origin_updates": true,
+                "transcript_images": true,
+                "transcript_compacting": true,
+                "fs_read_file": true,
+                "guest_tools": true,
+                "pane_show_tool": true
+            }),
             "only what the gate serves"
         );
 

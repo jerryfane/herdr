@@ -1246,6 +1246,28 @@ impl PromptLog {
         max_bytes: usize,
         needs_you_terminals: &HashSet<&str>,
     ) -> Result<PromptLogListView, &'static str> {
+        self.list_filtered(
+            include_guests,
+            limit,
+            before_id,
+            max_bytes,
+            needs_you_terminals,
+            None,
+        )
+    }
+
+    /// Like [`Self::list`], optionally restricted to entries belonging to one
+    /// `terminal_id` (used for guest-scoped and target-filtered queries so
+    /// counts, cursors, and entries never leak other panes).
+    pub(crate) fn list_filtered(
+        &self,
+        include_guests: bool,
+        limit: Option<u32>,
+        before_id: Option<&str>,
+        max_bytes: usize,
+        needs_you_terminals: &HashSet<&str>,
+        terminal_id: Option<&str>,
+    ) -> Result<PromptLogListView, &'static str> {
         // Identify the oldest open entry per terminal_id (among listed
         // entries) of the agent occupying it now: the live needs-you state
         // is that agent's, never a released one's whose rows still retire.
@@ -1255,6 +1277,9 @@ impl PromptLog {
 
         for entry in &self.entries {
             if !self.is_listed(entry, include_guests) {
+                continue;
+            }
+            if terminal_id.is_some_and(|tid| entry.terminal_id != tid) {
                 continue;
             }
             if entry.state.is_open() {
@@ -1280,6 +1305,9 @@ impl PromptLog {
 
         for entry in self.entries.iter().rev() {
             if !self.is_listed(entry, include_guests) {
+                continue;
+            }
+            if terminal_id.is_some_and(|tid| entry.terminal_id != tid) {
                 continue;
             }
             if !past_cursor {

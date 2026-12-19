@@ -1225,13 +1225,12 @@ impl View<'_> {
         } else {
             Default::default()
         };
-        // Owner only; omitted on guest, subagent, and review pages.
-        let (ci_checks, ci_tally) =
-            if !request.guest && request.subagent.is_none() && request.review.is_none() {
-                self.current_ci_checks()?
-            } else {
-                Default::default()
-            };
+        // Omitted on subagent and review pages; guests see the granted agent's CI checks.
+        let (ci_checks, ci_tally) = if request.subagent.is_none() && request.review.is_none() {
+            self.current_ci_checks()?
+        } else {
+            Default::default()
+        };
         let mut page = Page {
             session_id: session_id.clone(),
             entries,

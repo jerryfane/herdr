@@ -108,13 +108,32 @@ impl App {
         id: String,
         params: PromptLogListParams,
     ) -> String {
+        let filter_terminal_id = if let Some(tid) = params.terminal_id {
+            Some(tid)
+        } else if let Some(target) = params
+            .target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match self.resolve_agent_target(target) {
+                Ok(resolved) => Some(resolved.terminal_id),
+                Err(err) => {
+                    let body = self.agent_target_error_body(err);
+                    return encode_error(id, &body.code, body.message);
+                }
+            }
+        } else {
+            None
+        };
         let needs_you_terminals = self.prompt_log_needs_you_terminals();
-        let view = match self.state.prompt_log.list(
+        let view = match self.state.prompt_log.list_filtered(
             params.include_guests,
             params.limit,
             params.before_id.as_deref(),
             LIST_PAGE_MAX_BYTES,
             &needs_you_terminals,
+            filter_terminal_id.as_deref(),
         ) {
             Ok(view) => view,
             Err(message) => return encode_error(id, "invalid_params", message),

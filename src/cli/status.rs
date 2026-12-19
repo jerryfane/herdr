@@ -476,6 +476,8 @@ mod tests {
                 pane_hibernation: false,
                 transcript_compacting: false,
                 pane_show_tool: false,
+                fs_read_file: false,
+                guest_tools: false,
             }),
         }
     }
