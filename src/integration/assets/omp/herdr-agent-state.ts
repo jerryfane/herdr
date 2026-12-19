@@ -645,20 +645,12 @@ export default function (pi) {
     publishState();
   });
 
-  // Manual `/compact` fires `session.compacting` without `auto_compaction_start`.
-  // Never subscribe to `session_before_compact`: having a handler disables
-  // omp's remote/speculative compaction. Return undefined so compaction runs unchanged.
-  pi.on("session.compacting", (_event, ctx) => {
-    if (!rootSession && !activateRootSession(ctx)) {
-      return;
-    }
-    if (compacting) {
-      return;
-    }
-    updateSessionRef(ctx);
-    compacting = { manual: true };
-    publishState();
-  });
+  // Only `auto_compaction_start` marks a compaction in progress. `session.compacting` is not a
+  // manual-start signal: background speculation and context rollover fire it too, with no
+  // matching end, and a handler makes omp hand over every message being summarised. Manual
+  // `/compact` emits nothing extensions see before it ends, so it shows only as the summary.
+  // Never subscribe to `session_before_compact` either: a handler disables remote/speculative
+  // compaction.
 
   for (const eventName of ["session_branch", "session_tree", "session_compact", "auto_compaction_end"]) {
     pi.on(eventName, (_event, ctx) => {
