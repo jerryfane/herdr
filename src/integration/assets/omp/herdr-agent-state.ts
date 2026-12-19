@@ -2,7 +2,7 @@
 // managed by herdr; reinstalling or updating the integration overwrites this file.
 // add custom hooks/plugins beside this file instead of editing it.
 // HERDR_INTEGRATION_ID=omp
-// HERDR_INTEGRATION_VERSION=17
+// HERDR_INTEGRATION_VERSION=18
 // @ts-nocheck
 
 import net from "node:net";
@@ -92,6 +92,8 @@ function sendRequest(request: unknown): Promise<void> {
 }
 
 type AgentState = "working" | "blocked" | "idle";
+type CompactingState = { reason?: string; manual: boolean };
+type CompactingPayload = { active: true; reason?: string; manual: boolean } | { active: false };
 
 const idleDebounceMs = parseDurationEnv("HERDR_OMP_IDLE_DEBOUNCE_MS", 250);
 // While the agent idles with jobs running, its job count is checked this
@@ -301,7 +303,11 @@ function reportControl(pi: unknown, shutdown = false): Promise<void> {
   });
 }
 
-function stateRequest(state: AgentState, message?: string): unknown {
+function stateRequest(
+  state: AgentState,
+  message?: string,
+  compacting?: CompactingPayload,
+): unknown {
   reportedBackgroundJobs = runningBackgroundJobs(jobContext);
   return {
     id: `${source}:${Date.now()}:${Math.random().toString(36).slice(2)}`,
@@ -314,6 +320,7 @@ function stateRequest(state: AgentState, message?: string): unknown {
       message,
       seq: nextReportSeq(),
       ...(reportedBackgroundJobs === undefined ? {} : { background_jobs: reportedBackgroundJobs }),
+      ...(compacting === undefined ? {} : { compacting }),
     }),
   };
 }
@@ -365,10 +372,16 @@ function reportPrompt(text: string, reply: string | undefined): Promise<void> {
   });
 }
 
-// `boundary`: the state ends a run (Idle after a settle or a yield). It never
-// replaces the Working before it, nor does the next run's Working replace it.
-function queueState(state: AgentState, message: string | undefined, boundary: boolean): void {
-  const item = { request: stateRequest(state, message), replaceable: !boundary };
+// `boundary`: the state ends a run (Idle after a settle or a yield) or marks
+// a compaction transition. It never replaces the Working before it, nor does
+// the next run's Working replace it.
+function queueState(
+  state: AgentState,
+  message: string | undefined,
+  boundary: boolean,
+  compacting?: CompactingPayload,
+): void {
+  const item = { request: stateRequest(state, message, compacting), replaceable: !boundary };
   const last = outbox.length - 1;
   if (!boundary && last >= 0 && outbox[last].replaceable) {
     outbox[last] = item;
@@ -422,8 +435,10 @@ export default function (pi) {
   let failureMessage: string | undefined;
   let blockedCount = 0;
   let blockedMessage: string | undefined;
+  let compacting: CompactingState | undefined;
   let lastState: AgentState | undefined;
   let lastMessage: string | undefined;
+  let lastCompactingKey: string | undefined;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let rootSession = false;
@@ -483,15 +498,31 @@ export default function (pi) {
     return { state: "idle" as const, message: undefined };
   }
 
+  function compactingKey(state: CompactingState | undefined): string | undefined {
+    return state ? `${state.manual ? "m" : "a"}:${state.reason ?? ""}` : undefined;
+  }
+
   // `boundary`: the state ends a run (see `queueState`).
   function publishState(force = false, boundary = false) {
     const next = desiredState();
-    if (!force && next.state === lastState && next.message === lastMessage) {
+    const nextCompactingKey = compactingKey(compacting);
+    const compactingChanged = nextCompactingKey !== lastCompactingKey;
+    if (!force && !compactingChanged && next.state === lastState && next.message === lastMessage) {
       return;
     }
+    const compactingPayload: CompactingPayload | undefined = compacting
+      ? {
+          active: true,
+          ...(compacting.reason ? { reason: compacting.reason } : {}),
+          manual: compacting.manual,
+        }
+      : compactingChanged
+        ? { active: false }
+        : undefined;
     lastState = next.state;
     lastMessage = next.message;
-    queueState(next.state, next.message, boundary);
+    lastCompactingKey = nextCompactingKey;
+    queueState(next.state, next.message, boundary || compactingChanged, compactingPayload);
     syncJobRefresh();
   }
 
@@ -545,6 +576,7 @@ export default function (pi) {
     agentActive = false;
     blockedCount = 0;
     blockedMessage = undefined;
+    compacting = undefined;
   }
 
   function activateBlocked(message: string | undefined) {
@@ -598,12 +630,46 @@ export default function (pi) {
     publishState(true);
   });
 
+  pi.on("auto_compaction_start", (event, ctx) => {
+    if (!rootSession && !activateRootSession(ctx)) {
+      return;
+    }
+    updateSessionRef(ctx);
+    const rawReason =
+      typeof event?.reason === "string" && event.reason.trim().length > 0
+        ? event.reason.trim()
+        : typeof event?.action === "string" && event.action.trim().length > 0
+          ? event.action.trim()
+          : undefined;
+    compacting = { reason: rawReason, manual: false };
+    publishState();
+  });
+
+  // Manual `/compact` fires `session.compacting` without `auto_compaction_start`.
+  // Never subscribe to `session_before_compact`: having a handler disables
+  // omp's remote/speculative compaction. Return undefined so compaction runs unchanged.
+  pi.on("session.compacting", (_event, ctx) => {
+    if (!rootSession && !activateRootSession(ctx)) {
+      return;
+    }
+    if (compacting) {
+      return;
+    }
+    updateSessionRef(ctx);
+    compacting = { manual: true };
+    publishState();
+  });
+
   for (const eventName of ["session_branch", "session_tree", "session_compact", "auto_compaction_end"]) {
     pi.on(eventName, (_event, ctx) => {
       if (!rootSession && !activateRootSession(ctx)) {
         return;
       }
       updateSessionRef(ctx);
+      if (eventName === "session_compact" || eventName === "auto_compaction_end") {
+        compacting = undefined;
+        publishState();
+      }
       void reportSession(eventName === "session_branch" ? "branch" : eventName === "session_tree" ? "select" : "compact");
     });
   }
@@ -618,6 +684,7 @@ export default function (pi) {
     void reportControl(pi);
     clearPendingTimers();
     clearFailureState();
+    compacting = undefined;
     agentActive = true;
     lastAssistantText = undefined;
     publishState();
@@ -732,6 +799,7 @@ export default function (pi) {
   pi.on("session_shutdown", () => {
     if (rootSession) {
       clearPendingTimers();
+      compacting = undefined;
       if (jobRefresh) {
         clearInterval(jobRefresh);
         jobRefresh = undefined;

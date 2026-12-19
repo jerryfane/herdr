@@ -474,6 +474,7 @@ mod tests {
                 guest_folder_share: false,
                 transcript_images: false,
                 pane_hibernation: false,
+                transcript_compacting: false,
             }),
         }
     }

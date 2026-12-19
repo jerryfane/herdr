@@ -293,4 +293,8 @@ pub struct ServerCapabilities {
     /// `pane_wake_failed`.
     #[serde(default)]
     pub pane_hibernation: bool,
+    /// `agent.transcript` may carry `compacting` while context compaction is in
+    /// progress, and `Summary` entries may carry `tokens_before`/`tokens_after`.
+    #[serde(default)]
+    pub transcript_compacting: bool,
 }

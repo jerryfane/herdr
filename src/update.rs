@@ -2704,6 +2704,7 @@ mod tests {
                 guest_folder_share: false,
                 transcript_images: false,
                 pane_hibernation: false,
+                transcript_compacting: false,
             }),
         };
         let missing_baseline = crate::api::RuntimeStatus {
@@ -2826,6 +2827,7 @@ mod tests {
                     guest_folder_share: false,
                     transcript_images: false,
                     pane_hibernation: false,
+                    transcript_compacting: false,
                 }),
             },
         };
@@ -3135,6 +3137,7 @@ mod tests {
                     guest_folder_share: false,
                     transcript_images: false,
                     pane_hibernation: false,
+                    transcript_compacting: false,
                 }),
             },
         };

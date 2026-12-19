@@ -1087,6 +1087,82 @@ test("Oh My Pi forgets the last reply when a new run starts", async () => {
   });
 });
 
+test("Oh My Pi reports compaction start, end, abort, manual, and safety-net clears without subscribing to session_before_compact", async () => {
+  const requests = await startRecordingServer("omp-compacting");
+  const { handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./omp/herdr-agent-state.ts");
+  install(pi);
+
+  expect(handlers.has("session_before_compact")).toBe(false);
+  expect(handlers.has("auto_compaction_start")).toBe(true);
+  expect(handlers.has("session.compacting")).toBe(true);
+  expect(handlers.has("auto_compaction_end")).toBe(true);
+
+  const context = {
+    hasUI: true,
+    isIdle: () => true,
+    sessionManager: {
+      getSessionFile: () => "/tmp/omp-compacting.jsonl",
+      getSessionId: () => "sess-1",
+    },
+  };
+  const agentReports = () =>
+    requests
+      .filter((request) => isRecord(request) && request.method === "pane.report_agent")
+      .map((request) => (isRecord(request) && isRecord(request.params) ? request.params : undefined));
+
+  handlers.get("session_start")?.({ reason: "startup" }, context);
+  await waitFor(() => agentReports().length === 1);
+  expect(agentReports()[0]?.compacting).toBeUndefined();
+
+  // Auto compaction start + end (aborted).
+  handlers.get("auto_compaction_start")?.({ reason: "threshold", action: "context-full" }, context);
+  // session.compacting fired during auto compaction must not overwrite manual: false
+  const compactResult = handlers.get("session.compacting")?.({}, context);
+  expect(compactResult).toBeUndefined();
+  await waitFor(() => agentReports().length === 2);
+  expect(agentReports()[1]?.compacting).toEqual({
+    active: true,
+    reason: "threshold",
+    manual: false,
+  });
+
+  handlers.get("auto_compaction_end")?.({ aborted: true, errorMessage: "cancelled" }, context);
+  await waitFor(() => agentReports().length === 3);
+  expect(agentReports()[2]?.compacting).toEqual({ active: false });
+
+  // Manual /compact via session.compacting + session_compact end.
+  handlers.get("session.compacting")?.({}, context);
+  await waitFor(() => agentReports().length === 4);
+  expect(agentReports()[3]?.compacting).toEqual({ active: true, manual: true });
+
+  handlers.get("session_compact")?.({}, context);
+  await waitFor(() => agentReports().length === 5);
+  expect(agentReports()[4]?.compacting).toEqual({ active: false });
+
+  // Safety net: agent_start clears stale compacting state.
+  handlers.get("auto_compaction_start")?.({ action: "context-full" }, context);
+  await waitFor(() => agentReports().length === 6);
+  expect(agentReports()[5]?.compacting).toEqual({
+    active: true,
+    reason: "context-full",
+    manual: false,
+  });
+
+  handlers.get("agent_start")?.({}, context);
+  await waitFor(() => agentReports().length === 7);
+  expect(agentReports()[6]?.compacting).toEqual({ active: false });
+
+  // Safety net: session_switch clears compacting state.
+  handlers.get("session.compacting")?.({}, context);
+  await waitFor(() => agentReports().length === 8);
+  expect(agentReports()[7]?.compacting).toEqual({ active: true, manual: true });
+
+  handlers.get("session_switch")?.({ reason: "resume" }, context);
+  await waitFor(() => agentReports().length === 9);
+  expect(agentReports()[8]?.compacting).toEqual({ active: false });
+});
+
 test("Pi retries working state after an unanswered socket attempt", async () => {
   const { attemptedRequests, deliveredRequests, connectionCount } =
     await startDroppedFirstResponseServer("pi-retry");

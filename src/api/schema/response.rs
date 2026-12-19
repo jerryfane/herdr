@@ -21,8 +21,8 @@ use super::session::SessionSnapshot;
 use super::tabs::TabInfo;
 use super::topics::{AgentTopicInfo, AgentTopicSendMode, AgentTopicSuggestionInfo};
 use super::transcript::{
-    AskFormAnswer, PendingAsk, TranscriptCiCheck, TranscriptEntry, TranscriptModel,
-    TranscriptOriginUpdate, TranscriptPlanItem, TranscriptRecap, TranscriptReview,
+    AskFormAnswer, PendingAsk, TranscriptCiCheck, TranscriptCompacting, TranscriptEntry,
+    TranscriptModel, TranscriptOriginUpdate, TranscriptPlanItem, TranscriptRecap, TranscriptReview,
     TranscriptSubagent, TranscriptWorking,
 };
 use super::update::{
@@ -262,6 +262,8 @@ pub enum ResponseResult {
         after: String,
         pending_ask: Option<PendingAsk>,
         working: Option<TranscriptWorking>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compacting: Option<TranscriptCompacting>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<TranscriptModel>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

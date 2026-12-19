@@ -676,7 +676,7 @@ fn project_pong(result: ResponseResult) -> Option<serde_json::Value> {
         "type": "pong",
         "version": version,
         "protocol": protocol,
-        "capabilities": {"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true, "transcript_origin_updates": true, "transcript_images": true},
+        "capabilities": {"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true, "transcript_origin_updates": true, "transcript_images": true, "transcript_compacting": true},
     }))
 }
 
@@ -829,6 +829,7 @@ fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
         after,
         pending_ask,
         working,
+        compacting,
         model,
         plan,
         recap: _,
@@ -940,6 +941,9 @@ fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
         // A recap can summarize owner-only notes or step details; do not expose it to guests.
         "recap": serde_json::Value::Null,
     });
+    if let Some(compacting) = compacting {
+        projected["compacting"] = serde_json::to_value(compacting).ok()?;
+    }
     if let Some(subagents) = subagents {
         projected["subagents"] = serde_json::to_value(subagents).ok()?;
     }
@@ -5467,6 +5471,7 @@ pub(super) mod tests {
             after: "cursor".into(),
             pending_ask: None,
             working: None,
+            compacting: None,
             model: None,
             plan: None,
             recap: None,
@@ -5507,6 +5512,7 @@ pub(super) mod tests {
             after: "cursor".into(),
             pending_ask: None,
             working: None,
+            compacting: None,
             model: None,
             plan: None,
             recap: None,
@@ -5552,6 +5558,7 @@ pub(super) mod tests {
             after: "cursor".into(),
             pending_ask: None,
             working: None,
+            compacting: None,
             model: None,
             plan: None,
             recap: None,
@@ -5616,6 +5623,7 @@ pub(super) mod tests {
             after: "cursor".into(),
             pending_ask: None,
             working: None,
+            compacting: None,
             model: None,
             plan: None,
             recap: None,
@@ -6248,6 +6256,7 @@ pub(super) mod tests {
             after: "cursor".into(),
             pending_ask: None,
             working: None,
+            compacting: None,
             model: None,
             plan: None,
             recap: None,
@@ -6272,6 +6281,45 @@ pub(super) mod tests {
         let projected = project_transcript(page(None)).unwrap();
         assert!(projected.get("resent").is_none());
         assert!(projected.get("origin_updates").is_none());
+        assert!(projected.get("compacting").is_none());
+    }
+
+    #[test]
+    fn a_guest_transcript_passes_compacting_when_present() {
+        use crate::api::schema::TranscriptCompacting;
+        let projected = project_transcript(ResponseResult::AgentTranscript {
+            agent: "a".into(),
+            pane_id: "p".into(),
+            session_id: "s".into(),
+            entries: Vec::new(),
+            before: None,
+            after: "cursor".into(),
+            pending_ask: None,
+            working: None,
+            compacting: Some(TranscriptCompacting {
+                since_ms: 1_700_000_000_000,
+                reason: Some("threshold".into()),
+                manual: false,
+            }),
+            model: None,
+            plan: None,
+            recap: None,
+            subagents: None,
+            reviews: None,
+            ci_checks: Vec::new(),
+            resent: None,
+            origin_updates: Vec::new(),
+            relay_entries: false,
+        })
+        .unwrap();
+        assert_eq!(
+            projected["compacting"],
+            json!({
+                "since_ms": 1_700_000_000_000u64,
+                "reason": "threshold",
+                "manual": false,
+            })
+        );
     }
 
     #[test]
@@ -6299,6 +6347,7 @@ pub(super) mod tests {
             after: "cursor".into(),
             pending_ask: None,
             working: None,
+            compacting: None,
             model: None,
             plan: None,
             recap: None,
@@ -7140,7 +7189,7 @@ pub(super) mod tests {
         );
         assert_eq!(
             pong[0]["result"]["capabilities"],
-            json!({"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true, "transcript_origin_updates": true, "transcript_images": true}),
+            json!({"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true, "transcript_origin_updates": true, "transcript_images": true, "transcript_compacting": true}),
             "only what the gate serves"
         );
 

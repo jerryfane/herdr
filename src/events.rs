@@ -530,6 +530,8 @@ pub enum AppEvent {
         /// In-process background jobs the agent counted with this report;
         /// `None` when the report carried no count.
         background_jobs: Option<u32>,
+        /// Active context compaction state reported by the agent hook.
+        compacting: Option<crate::api::schema::PaneAgentCompacting>,
     },
     /// Agent session identity was reported without state authority.
     AgentSessionReported {

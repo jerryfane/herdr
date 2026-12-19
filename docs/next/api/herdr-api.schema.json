@@ -5099,6 +5099,28 @@
           ],
           "type": "object"
         },
+        "PaneAgentCompacting": {
+          "description": "Context compaction state reported by an agent integration hook.",
+          "properties": {
+            "active": {
+              "type": "boolean"
+            },
+            "manual": {
+              "default": false,
+              "type": "boolean"
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "active"
+          ],
+          "type": "object"
+        },
         "PaneAgentState": {
           "enum": [
             "idle",
@@ -5670,6 +5692,17 @@
                 "integer",
                 "null"
               ]
+            },
+            "compacting": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/PaneAgentCompacting"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Active context compaction state reported by the agent hook."
             },
             "message": {
               "type": [
@@ -20747,6 +20780,16 @@
                   },
                   "type": "array"
                 },
+                "compacting": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/TranscriptCompacting"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "entries": {
                   "items": {
                     "$ref": "#/schemas/success_response/$defs/TranscriptEntry"
@@ -23046,6 +23089,11 @@
               "description": "`agent.transcript` also serves Antigravity CLI (`agy`) agents by reading\ntheir SQLite conversation database. Clients offer Chat for `agy` only\nwhen this is true.",
               "type": "boolean"
             },
+            "transcript_compacting": {
+              "default": false,
+              "description": "`agent.transcript` may carry `compacting` while context compaction is in\nprogress, and `Summary` entries may carry `tokens_before`/`tokens_after`.",
+              "type": "boolean"
+            },
             "transcript_images": {
               "default": false,
               "description": "Serves `agent.transcript.image` to fetch thumbnails and bounded chunks\nof local raster images explicitly referenced in an assistant `reply`\n(Markdown `![alt](/path)` or HTML `<img src=\"/path\">`).",
@@ -23492,6 +23540,30 @@
           ],
           "type": "object"
         },
+        "TranscriptCompacting": {
+          "description": "Active context compaction state reported for the transcript.",
+          "properties": {
+            "manual": {
+              "type": "boolean"
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "since_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "since_ms",
+            "manual"
+          ],
+          "type": "object"
+        },
         "TranscriptEntry": {
           "description": "One chat entry. Every entry has a stable, unique `id` and a `ts_ms`\n(milliseconds since the Unix epoch); clients ignore kinds they do not know.",
           "oneOf": [
@@ -23864,6 +23936,22 @@
                 },
                 "text": {
                   "type": "string"
+                },
+                "tokens_after": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "tokens_before": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
                 },
                 "ts_ms": {
                   "format": "uint64",

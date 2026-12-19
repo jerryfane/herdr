@@ -20,12 +20,12 @@ use sha2::{Digest as _, Sha256};
 
 use crate::api::schema::{
     AskForm, AskFormAnswer, AskFormField, AskFormFieldKind, AskFormOption, AskFormStatus,
-    AskQuestion, PendingAsk, TranscriptEntry, TranscriptModel, TranscriptNoteSource,
-    TranscriptPlanItem, TranscriptStepStatus, TranscriptSubagent, TranscriptSubagentStatus,
-    TranscriptTaskStatus, TranscriptTurnStatus, TranscriptWorking,
+    AskQuestion, PendingAsk, TranscriptCompacting, TranscriptEntry, TranscriptModel,
+    TranscriptNoteSource, TranscriptPlanItem, TranscriptStepStatus, TranscriptSubagent,
+    TranscriptSubagentStatus, TranscriptTaskStatus, TranscriptTurnStatus, TranscriptWorking,
 };
 
-use super::normalize::{self, DETAIL_MAX_CHARS, NOTE_BODY_MAX_CHARS};
+use super::normalize::{self, DETAIL_MAX_CHARS, NOTE_BODY_MAX_CHARS, SUMMARY_TEXT};
 use super::origin::{self, BrokeredPrompt};
 use super::origin_updates::{HeldOrigins, HeldUsers, OwedUpdates};
 use super::sqlite_cache::{CacheCheck, SqliteReadCache};
@@ -36,6 +36,7 @@ use super::{
 
 const STEP_TYPE_USER_INPUT: i64 = 14;
 const STEP_TYPE_PLANNER_RESPONSE: i64 = 15;
+const STEP_TYPE_CHECKPOINT: i64 = 23;
 const STEP_TYPE_EPHEMERAL: i64 = 101;
 const STEP_TYPE_GENERIC: i64 = 132;
 
@@ -730,6 +731,10 @@ enum StepPayload {
         tag: String,
         body: String,
     },
+    Checkpoint {
+        tokens_before: Option<u64>,
+        tokens_after: Option<u64>,
+    },
     Ignored,
 }
 
@@ -748,6 +753,9 @@ impl DecodedStep {
             StepPayload::Ephemeral { tag, body } => {
                 tag != "work_efficiently_reminder" && !body.trim().is_empty()
             }
+            StepPayload::Checkpoint { .. } => {
+                !self.is_running() && !matches!(self.status, STATUS_CANCELED | STATUS_ERROR)
+            }
             StepPayload::Ignored => false,
         }
     }
@@ -758,7 +766,7 @@ impl DecodedStep {
             STATUS_PENDING | STATUS_RUNNING | STATUS_GENERATING | STATUS_WAITING
         ) && matches!(
             self.payload,
-            StepPayload::Tool { .. } | StepPayload::Planner { .. }
+            StepPayload::Tool { .. } | StepPayload::Planner { .. } | StepPayload::Checkpoint { .. }
         )
     }
 
@@ -779,6 +787,7 @@ struct ParsedMeta {
     tool_call_id: Option<String>,
     tool_name: Option<String>,
     tool_args_json: Option<Value>,
+    tokens_before: Option<u64>,
 }
 
 fn parse_metadata(buf: &[u8]) -> ParsedMeta {
@@ -789,6 +798,7 @@ fn parse_metadata(buf: &[u8]) -> ParsedMeta {
         tool_call_id: None,
         tool_name: None,
         tool_args_json: None,
+        tokens_before: None,
     };
     let Some(fields) = decode_pb(buf) else {
         return meta;
@@ -813,6 +823,25 @@ fn parse_metadata(buf: &[u8]) -> ParsedMeta {
                 }
                 8 => {
                     meta.completed_ms = pb_timestamp_ms(bytes);
+                }
+                9 => {
+                    if let Some(usage) = decode_pb(bytes) {
+                        let mut uncached: u64 = 0;
+                        let mut cached: u64 = 0;
+                        for u in usage {
+                            if let PbVal::Varint(v) = u.val {
+                                match u.num {
+                                    2 => uncached = v,
+                                    5 => cached = v,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        let total = uncached.saturating_add(cached);
+                        if total > 0 {
+                            meta.tokens_before = Some(total);
+                        }
+                    }
                 }
                 35 => {
                     if let Ok(id) = std::str::from_utf8(bytes) {
@@ -880,6 +909,7 @@ fn decode_step_row_with_ci(
             tool_call_id: None,
             tool_name: None,
             tool_args_json: None,
+            tokens_before: None,
         });
     let step_id = meta.step_id.unwrap_or_else(|| format!("agy-{idx}"));
     let mut ci_output_mentions = Vec::new();
@@ -1003,6 +1033,10 @@ fn decode_step_row_with_ci(
                 spawned_subagent_id,
             }
         }
+        STEP_TYPE_CHECKPOINT => StepPayload::Checkpoint {
+            tokens_before: meta.tokens_before,
+            tokens_after: None,
+        },
         STEP_TYPE_EPHEMERAL => {
             let (tag, body) = pb_bytes(&payload_fields, 114)
                 .and_then(decode_pb)
@@ -1416,6 +1450,7 @@ fn empty_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptErro
         after,
         pending_ask: None,
         working: None,
+        compacting: request.compacting.clone(),
         model: None,
         plan: None,
         recap: None,
@@ -2465,6 +2500,7 @@ fn page_steps_with_db(
         after: String::new(),
         pending_ask: current_pending_ask(steps),
         working: current_working(steps),
+        compacting: current_compacting(steps).or_else(|| request.compacting.clone()),
         model,
         plan: current_plan(steps),
         recap: None,
@@ -2818,10 +2854,10 @@ fn is_reply_final(steps: &[Arc<CachedDecodedStep>], pos: usize) -> bool {
     }
     let (_, turn_end) = turn_bounds(steps, pos);
     let tail = &steps[(pos + 1)..turn_end];
-    if tail
-        .iter()
-        .any(|s| matches!(s.payload, StepPayload::Planner { .. }) || s.is_running())
-    {
+    if tail.iter().any(|s| {
+        matches!(s.payload, StepPayload::Planner { .. })
+            || (s.is_running() && !matches!(s.payload, StepPayload::Checkpoint { .. }))
+    }) {
         return false;
     }
     if *has_tool_calls
@@ -2838,6 +2874,7 @@ fn turn_completed_ms(steps: &[Arc<CachedDecodedStep>], pos: usize) -> u64 {
     let (_, turn_end) = turn_bounds(steps, pos);
     steps[pos..turn_end]
         .iter()
+        .filter(|s| !matches!(s.payload, StepPayload::Checkpoint { .. }))
         .filter_map(|s| s.completed_ms.or(Some(s.created_ms)))
         .max()
         .unwrap_or(steps[pos].created_ms)
@@ -3053,6 +3090,20 @@ fn render_step(
                 from: None,
                 body: truncate_chars(body.trim(), NOTE_BODY_MAX_CHARS),
             });
+        }
+        StepPayload::Checkpoint {
+            tokens_before,
+            tokens_after,
+        } => {
+            if !step.is_running() && !matches!(step.status, STATUS_CANCELED | STATUS_ERROR) {
+                out.push(TranscriptEntry::Summary {
+                    id: step.step_id.clone(),
+                    ts_ms: step.completed_ms.unwrap_or(step.created_ms),
+                    text: SUMMARY_TEXT.to_owned(),
+                    tokens_before: *tokens_before,
+                    tokens_after: *tokens_after,
+                });
+            }
         }
         StepPayload::Ignored => {}
     }
@@ -3918,6 +3969,18 @@ fn current_subagents(
     spawns.truncate(MAX_SUBAGENTS);
     let subagents = (!spawns.is_empty()).then(|| spawns.into_iter().map(|s| s.subagent).collect());
     (subagents, tally)
+}
+
+fn current_compacting(steps: &[Arc<CachedDecodedStep>]) -> Option<TranscriptCompacting> {
+    steps
+        .iter()
+        .rev()
+        .find(|s| s.is_running() && matches!(s.payload, StepPayload::Checkpoint { .. }))
+        .map(|s| TranscriptCompacting {
+            since_ms: s.created_ms,
+            reason: None,
+            manual: false,
+        })
 }
 
 fn current_working(steps: &[Arc<CachedDecodedStep>]) -> Option<TranscriptWorking> {
@@ -10184,5 +10247,116 @@ wait
                 p_warm.entries.len()
             );
         }
+    }
+
+    #[test]
+    fn agy_checkpoint_step_reports_compacting_and_decodes_to_summary() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-agy-checkpoint-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("checkpoint-conv.db");
+
+        let conn = init_agy_db(&db_path, "checkpoint-conv");
+        insert_user_step(&conn, 0, "u0", 1_000, "hello");
+        insert_planner_step(
+            &conn,
+            1,
+            "p1",
+            STATUS_DONE,
+            1_500,
+            Some(2_000),
+            "world",
+            false,
+        );
+
+        // Insert a running checkpoint step (step_type = 23, status = STATUS_RUNNING).
+        let running_meta = encode_meta("cp1", 3_000, None, None);
+        let running_payload = pb_len_delim(5, &running_meta);
+        conn.execute(
+            "INSERT INTO steps (idx, step_format, step_type, status, metadata, step_payload) \
+             VALUES (?1, 0, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                2,
+                STEP_TYPE_CHECKPOINT,
+                STATUS_RUNNING,
+                running_meta,
+                running_payload
+            ],
+        )
+        .unwrap();
+
+        let initial = read_page(&db_path, &PageRequest::default()).unwrap();
+        assert_eq!(
+            initial.compacting,
+            Some(TranscriptCompacting {
+                since_ms: 3_000,
+                reason: None,
+                manual: false,
+            })
+        );
+        assert!(
+            !initial
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, TranscriptEntry::Summary { .. })),
+            "in-progress checkpoint must not emit Summary before finishing"
+        );
+
+        // Complete the checkpoint with ModelUsage (field 9: field 2 uncached + field 5 cached).
+        let mut done_meta = encode_meta("cp1", 3_000, Some(4_500), None);
+        let mut usage = Vec::new();
+        usage.extend(pb_varint(2 << 3));
+        usage.extend(pb_varint(32_955));
+        usage.extend(pb_varint(5 << 3));
+        usage.extend(pb_varint(506_910));
+        done_meta.extend(pb_len_delim(9, &usage));
+        let done_payload = pb_len_delim(5, &done_meta);
+        conn.execute(
+            "UPDATE steps SET status = ?1, metadata = ?2, step_payload = ?3 WHERE idx = 2",
+            rusqlite::params![STATUS_DONE, done_meta, done_payload],
+        )
+        .unwrap();
+
+        // Also insert a canceled checkpoint step to verify it emits neither compacting nor Summary.
+        let canceled_meta = encode_meta("cp_canceled", 5_000, Some(5_100), None);
+        let canceled_payload = pb_len_delim(5, &canceled_meta);
+        conn.execute(
+            "INSERT INTO steps (idx, step_format, step_type, status, metadata, step_payload) \
+             VALUES (?1, 0, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                3,
+                STEP_TYPE_CHECKPOINT,
+                STATUS_CANCELED,
+                canceled_meta,
+                canceled_payload
+            ],
+        )
+        .unwrap();
+
+        let after_req = PageRequest {
+            after: Some(initial.after.clone()),
+            ..PageRequest::default()
+        };
+        let polled = read_page(&db_path, &after_req).unwrap();
+        assert_eq!(polled.compacting, None);
+        assert_eq!(
+            polled.entries,
+            vec![TranscriptEntry::Summary {
+                id: "cp1".into(),
+                ts_ms: 4_500,
+                text: SUMMARY_TEXT.to_owned(),
+                tokens_before: Some(539_865),
+                tokens_after: None,
+            }]
+        );
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

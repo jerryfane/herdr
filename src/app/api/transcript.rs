@@ -92,6 +92,8 @@ pub(crate) struct TranscriptSource {
     pub(crate) cwd: Option<PathBuf>,
     /// The pane's remembered brokered prompts, to mark their user turns.
     pub(crate) brokered_prompts: Vec<agent_transcript::BrokeredPrompt>,
+    /// Active context compaction state reported by the agent hook, if any.
+    pub(crate) compacting: Option<crate::api::schema::TranscriptCompacting>,
 }
 
 /// Why [`TranscriptSource::read_page`] returned no page.
@@ -244,6 +246,7 @@ impl App {
             pane_id: info.pane_id,
             cwd,
             brokered_prompts: terminal.brokered_prompts.delivered(),
+            compacting: terminal.reported_compacting.clone(),
         })
     }
 
@@ -506,6 +509,8 @@ fn transcript_response(
             }),
         }
     });
+    let is_root_scope =
+        params.subagent.is_none() && params.review.is_none() && params.topic.is_none();
     let request = PageRequest {
         brokered_prompts: source.brokered_prompts.clone(),
         before: params.before,
@@ -519,6 +524,7 @@ fn transcript_response(
         relay_entries: params.relay_entries,
         reply,
         guest: params.guest,
+        compacting: is_root_scope.then(|| source.compacting.clone()).flatten(),
     };
     match source.read_page(&request) {
         Ok(page) => encode_success(
@@ -544,6 +550,7 @@ fn transcript_result(agent: String, pane_id: String, page: Page) -> ResponseResu
         after: page.after,
         pending_ask: page.pending_ask,
         working: page.working,
+        compacting: page.compacting,
         model: page.model,
         plan: page.plan,
         recap: page.recap,
@@ -578,6 +585,8 @@ struct MeasuredResult<'a> {
     pending_ask: Option<&'a crate::api::schema::PendingAsk>,
     working: Option<&'a crate::api::schema::TranscriptWorking>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    compacting: Option<&'a crate::api::schema::TranscriptCompacting>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<&'a crate::api::schema::TranscriptModel>,
     #[serde(skip_serializing_if = "Option::is_none")]
     plan: Option<&'a [crate::api::schema::TranscriptPlanItem]>,
@@ -611,6 +620,7 @@ impl<'a> MeasuredReply<'a> {
                 after: &page.after,
                 pending_ask: page.pending_ask.as_ref(),
                 working: page.working.as_ref(),
+                compacting: page.compacting.as_ref(),
                 model: page.model.as_ref(),
                 plan: page.plan.as_deref(),
                 recap: page.recap.as_ref(),
@@ -655,6 +665,7 @@ mod tests {
             pane_id: "w1:p1".into(),
             cwd: None,
             brokered_prompts: Vec::new(),
+            compacting: None,
         };
         let request = PageRequest {
             brokered_prompts: Vec::new(),
@@ -669,10 +680,16 @@ mod tests {
             relay_entries: false,
             reply: None,
             guest: false,
+            compacting: None,
         };
         let bare = source.read_page(&request).unwrap();
         let mut full = bare.clone();
         full.before = Some("b".into());
+        full.compacting = Some(crate::api::schema::TranscriptCompacting {
+            since_ms: 42,
+            reason: Some("threshold".into()),
+            manual: false,
+        });
         full.model = Some(serde_json::from_value(json!({"provider": "p", "id": "m"})).unwrap());
         full.plan = Some(vec![serde_json::from_value(
             json!({"text": "t", "done": false}),
@@ -747,6 +764,7 @@ mod tests {
             pane_id: "w1:p1".into(),
             cwd: None,
             brokered_prompts: Vec::new(),
+            compacting: None,
         };
         // A client holding the whole session: every entry before the newest
         // page owes its (unknown) origin.
@@ -829,6 +847,7 @@ mod tests {
             pane_id: "w1:p1".into(),
             cwd: None,
             brokered_prompts: Vec::new(),
+            compacting: None,
         };
         // The newest turn only: the client holds the three turns before it
         // too (`held_from`), whose origins are unknown to it.
@@ -878,6 +897,7 @@ mod tests {
             pane_id: "w1:p1".into(),
             cwd: None,
             brokered_prompts: Vec::new(),
+            compacting: None,
         };
 
         let fresh = respond(&source, None);
@@ -907,6 +927,7 @@ mod tests {
             pane_id: "w1:p2".into(),
             cwd: None,
             brokered_prompts: Vec::new(),
+            compacting: None,
         };
         let reply = respond(&source, None);
         assert_eq!(reply["error"]["code"], "transcript_unsupported", "{reply}");
@@ -936,6 +957,7 @@ mod tests {
             pane_id: "w1:p2".into(),
             cwd: None,
             brokered_prompts: Vec::new(),
+            compacting: None,
         };
         let reply = respond(&source, None);
         assert_eq!(reply["result"]["type"], "agent_transcript", "{reply}");
@@ -1052,6 +1074,7 @@ mod tests {
             pane_id: "w1:p1".into(),
             cwd: None,
             brokered_prompts: Vec::new(),
+            compacting: None,
         };
 
         // 1. Thumbnail for Markdown PNG
@@ -1177,6 +1200,7 @@ mod tests {
             pane_id: "w1:p2".into(),
             cwd: None,
             brokered_prompts: Vec::new(),
+            compacting: None,
         };
 
         let ok = image_call(&source, ok_png.to_str().unwrap(), None, Some(0));
@@ -1246,6 +1270,7 @@ mod tests {
                 pane_id: "w1:p1".into(),
                 cwd,
                 brokered_prompts: Vec::new(),
+                compacting: None,
             };
             let normalized =
                 agent_transcript::inline_images::normalize_local_image_path(path.to_str().unwrap())
@@ -1301,5 +1326,43 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn transcript_response_carries_compacting_when_active() {
+        let mut session = Fixture::new("api-compacting");
+        session.user("hello");
+        session.assistant(vec![text("ok")], "stop");
+        let compacting = crate::api::schema::TranscriptCompacting {
+            since_ms: 1_700_000_000_000,
+            reason: Some("threshold".into()),
+            manual: false,
+        };
+        let source = TranscriptSource {
+            kind: TranscriptKind::Omp {
+                path: session.path.clone(),
+            },
+            agent: "omp".into(),
+            pane_id: "w1:p1".into(),
+            cwd: None,
+            brokered_prompts: Vec::new(),
+            compacting: Some(compacting),
+        };
+        let root = respond(&source, None);
+        assert_eq!(
+            root["result"]["compacting"],
+            json!({
+                "since_ms": 1_700_000_000_000u64,
+                "reason": "threshold",
+                "manual": false,
+            })
+        );
+
+        let cleared = TranscriptSource {
+            compacting: None,
+            ..source
+        };
+        let root_cleared = respond(&cleared, None);
+        assert!(root_cleared["result"].get("compacting").is_none());
     }
 }

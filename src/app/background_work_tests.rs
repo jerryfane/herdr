@@ -255,6 +255,7 @@ fn an_agent_running_background_jobs_refuses_to_hibernate() {
                 agent_process_pid: None,
                 resume_argv: None,
                 background_jobs,
+                compacting: None,
             }),
         }))
         .expect("pane.report_agent response");

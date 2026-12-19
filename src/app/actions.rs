@@ -189,6 +189,7 @@ pub struct PaneStateUpdate {
     pub input_pending: bool,
     pub input_prompt_kind: Option<crate::detect::InputPromptKind>,
     pub agent_name_changed: bool,
+    pub compacting_changed: bool,
     pub agent_released: bool,
     pub agent_release_status: Option<crate::api::schema::AgentStatus>,
     pub completed_turn: Option<crate::terminal::TurnRecord>,
@@ -349,6 +350,7 @@ impl AppState {
                     input_pending,
                     input_prompt_kind,
                     agent_name_changed: false,
+                    compacting_changed: false,
                     agent_released: false,
                     agent_release_status: None,
                     completed_turn: None,
@@ -1544,6 +1546,7 @@ impl AppState {
                 session_cursor,
                 process_pid,
                 background_jobs,
+                compacting,
             } => {
                 let native_state_only =
                     crate::agent_resume::is_reserved_native_state_source(&source, &agent_label);
@@ -1568,6 +1571,25 @@ impl AppState {
                         // Every accepted report carries the current count or
                         // none, so a report without it never keeps an old one.
                         terminal.reported_background_jobs = background_jobs;
+                        terminal.reported_compacting = match compacting {
+                            Some(report) if report.active => {
+                                let since_ms = terminal
+                                    .reported_compacting
+                                    .as_ref()
+                                    .filter(|existing| {
+                                        existing.reason == report.reason
+                                            && existing.manual == report.manual
+                                    })
+                                    .map(|existing| existing.since_ms)
+                                    .unwrap_or_else(current_unix_ms);
+                                Some(crate::api::schema::TranscriptCompacting {
+                                    since_ms,
+                                    reason: report.reason,
+                                    manual: report.manual,
+                                })
+                            }
+                            _ => None,
+                        };
                     }
                     if mutation.is_some() && reports_omp_runtime {
                         if let Some(session_ref) = runtime_session_ref.as_ref() {
@@ -1625,6 +1647,7 @@ impl AppState {
                     let source_for_path = source.clone();
                     let agent_for_path = agent_label.clone();
                     let session_ref_for_path = session_ref.clone();
+                    let is_compact_report = session_start_source.as_deref() == Some("compact");
                     let mutation = terminal.set_agent_session_ref_for_session_start(
                         source,
                         agent_label,
@@ -1632,7 +1655,10 @@ impl AppState {
                         seq,
                         session_start_source,
                     );
-                    if mutation.is_some() {
+                    if let Some(m) = mutation.as_ref() {
+                        if m.session_ref_changed || is_compact_report {
+                            terminal.reported_compacting = None;
+                        }
                         if let Some(session_ref) = session_ref_for_path.as_ref() {
                             terminal.set_reported_agent_session_path(
                                 &source_for_path,
@@ -1813,6 +1839,7 @@ impl AppState {
             mutation,
             managed_changed,
             agent_name_changed,
+            compacting_changed,
             unchanged_change,
             previous_turn_context,
             previous_input_pending,
@@ -1823,6 +1850,7 @@ impl AppState {
             let terminal = self.terminals.get_mut(&terminal_id)?;
             let previous_turn_context = terminal.turn_completion_context();
             let previous_agent_name = terminal.agent_name.clone();
+            let previous_compacting = terminal.reported_compacting.clone();
             let previous_input_pending = terminal.input_pending;
             let previous_input_prompt_kind = terminal.input_prompt_kind;
             let had_completion = terminal.last_agent_completion_seq.is_some() || !previous_seen;
@@ -1847,14 +1875,17 @@ impl AppState {
             self.settle_released_agent_name(&terminal_id);
             let terminal = self.terminals.get_mut(&terminal_id)?;
             let agent_name_changed = terminal.agent_name != previous_agent_name;
+            let compacting_changed = terminal.reported_compacting != previous_compacting;
             let unchanged_change = (mutation.agent_released
                 || agent_name_changed
+                || compacting_changed
                 || (completion_reset && had_completion))
                 .then(|| terminal.unchanged_effective_state_change_at(now));
             (
                 mutation,
                 managed_changed,
                 agent_name_changed,
+                compacting_changed,
                 unchanged_change,
                 previous_turn_context,
                 previous_input_pending,
@@ -1988,6 +2019,7 @@ impl AppState {
             input_pending: self.terminals[&terminal_id].input_pending,
             input_prompt_kind: self.terminals[&terminal_id].input_prompt_kind,
             agent_name_changed,
+            compacting_changed,
             agent_released,
             agent_release_status: agent_released.then(|| pane_agent_status(change.state, seen)),
             completed_turn,
@@ -2058,6 +2090,7 @@ impl AppState {
             input_pending,
             input_prompt_kind,
             agent_name_changed: false,
+            compacting_changed: false,
             agent_released: false,
             agent_release_status: None,
             completed_turn: None,
@@ -3666,6 +3699,7 @@ mod tests {
                 session_cursor: None,
                 process_pid: None,
                 background_jobs: None,
+                compacting: None,
             });
             if seq == 2 {
                 assert!(!app.workspaces[1].panes[&pane_id].seen);
@@ -4055,6 +4089,7 @@ mod tests {
             session_cursor: None,
             process_pid: None,
             background_jobs: None,
+            compacting: None,
         });
         state.handle_app_event(AppEvent::AgentResumeReported {
             pane_id,
@@ -4176,6 +4211,7 @@ mod tests {
                 session_cursor: None,
                 process_pid: None,
                 background_jobs: jobs,
+                compacting: None,
             });
             assert_eq!(state.terminals[&terminal_id].reported_background_jobs, jobs);
 
@@ -4223,6 +4259,7 @@ mod tests {
             session_cursor: None,
             process_pid: None,
             background_jobs: None,
+            compacting: None,
         });
 
         assert!(state.terminals[&terminal_id].reported_resume().is_none());
@@ -4332,6 +4369,7 @@ mod tests {
             session_cursor: None,
             process_pid: None,
             background_jobs: None,
+            compacting: None,
         });
         assert!(!state.terminals[&terminal_id].self_reported_agent_active());
 
@@ -4364,6 +4402,7 @@ mod tests {
             session_cursor: None,
             process_pid: None,
             background_jobs: None,
+            compacting: None,
         });
 
         let toast = state.toast.as_ref().unwrap();
@@ -4406,6 +4445,7 @@ mod tests {
             session_cursor: None,
             process_pid: None,
             background_jobs: None,
+            compacting: None,
         });
         state.handle_app_event(AppEvent::StateChanged {
             runtime_epoch: None,
@@ -4459,6 +4499,7 @@ mod tests {
             session_cursor: None,
             process_pid: None,
             background_jobs: None,
+            compacting: None,
         });
         let terminal = state.terminals.get(&terminal_id).unwrap();
         assert_eq!(terminal.state, AgentState::Working);
@@ -4574,6 +4615,7 @@ mod tests {
             session_cursor: None,
             process_pid: None,
             background_jobs: None,
+            compacting: None,
         });
 
         let terminal = state.terminals.get(&terminal_id).unwrap();
@@ -4601,6 +4643,7 @@ mod tests {
             session_cursor: None,
             process_pid: None,
             background_jobs: None,
+            compacting: None,
         });
         assert_eq!(first_updates.len(), 1);
         state.session_dirty = false;
@@ -4616,6 +4659,7 @@ mod tests {
             session_cursor: None,
             process_pid: None,
             background_jobs: None,
+            compacting: None,
         });
 
         assert!(second_updates.is_empty());

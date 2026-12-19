@@ -599,6 +599,16 @@ crate::cli::projection::cli_params! {
     }
 }
 
+/// Context compaction state reported by an agent integration hook.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneAgentCompacting {
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub manual: bool,
+}
+
 crate::cli::projection::cli_params! {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
     pub struct PaneReportAgentParams => PaneReportAgentProjection {
@@ -628,6 +638,9 @@ crate::cli::projection::cli_params! {
         /// that needs the count awake.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub background_jobs: Option<u32> => Field::new(None::<u32>),
+        /// Active context compaction state reported by the agent hook.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub compacting: Option<PaneAgentCompacting> => Field::new(None::<PaneAgentCompacting>),
     }
 }
 

@@ -1104,7 +1104,7 @@ fn a_compaction_is_a_summary_and_older_turns_stay_pageable() {
     let mut session = Fixture::new("compaction");
     session.user("old question");
     session.assistant(vec![text("old answer")], "stop");
-    let compaction = session.push(json!({"type": "compaction", "summary": "private summary text", "shortSummary": "s", "firstKeptEntryId": "00000001", "tokensBefore": 1, "tokensAfter": 1}));
+    let compaction = session.push(json!({"type": "compaction", "summary": "private summary text", "shortSummary": "s", "firstKeptEntryId": "00000001", "tokensBefore": 120000, "tokensAfter": 8500}));
     session.user("new question");
     session.assistant(vec![text("new answer")], "stop");
     let page = session.newest();
@@ -1118,6 +1118,8 @@ fn a_compaction_is_a_summary_and_older_turns_stay_pageable() {
             id: compaction,
             ts_ms: session.ms(3),
             text: "Earlier messages were summarised".into(),
+            tokens_before: Some(120_000),
+            tokens_after: Some(8_500),
         }
     );
     let newest = session.page(None, None, Some(1));
