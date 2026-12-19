@@ -63,6 +63,11 @@ const TABLE: &[(&str, &str)] = &[
     ("owner_access.add", "-"),
     ("owner_access.renew", "-"),
     ("owner_access.remove", "-"),
+    // AI-app grants mint keys with agent access; like owner_access.*, no browser scope.
+    ("mcp.grant.create", "-"),
+    ("mcp.grant.update", "-"),
+    ("mcp.grant.list", "-"),
+    ("mcp.grant.revoke", "-"),
     ("pair.add_key", "-"),
     ("pair.keys.list", "-"),
     ("pair.keys.remove", "-"),

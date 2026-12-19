@@ -1692,14 +1692,18 @@ pub(crate) fn link_wanted_in(dir: &Path, now: u64) -> bool {
     if legacy_wants {
         return true;
     }
-    with_lock(dir, || load_folder_store_unlocked(dir)).is_ok_and(|folder| {
+    let folder_wants = with_lock(dir, || load_folder_store_unlocked(dir)).is_ok_and(|folder| {
         folder.guests.iter().any(|guest| {
             !guest.revoked
                 || guest
                     .revoked_ms
                     .is_some_and(|at| now < at.saturating_add(REVOKED_LINK_GRACE_MS))
         }) || folder.invites.iter().any(|invite| invite.pending(now))
-    })
+    });
+    if folder_wants {
+        return true;
+    }
+    super::mcp::wants_link_in(dir, now)
 }
 
 /// Record a resumed agent's new harness session on an active guest's grant.

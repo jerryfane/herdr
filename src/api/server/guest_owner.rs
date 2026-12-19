@@ -33,6 +33,10 @@ pub(super) fn maybe_handle(
         Method::GuestUpdate(params) => params.machine.take(),
         Method::GuestRemoveDevice(params) => params.machine.take(),
         Method::GuestAudit(params) => params.machine.take(),
+        Method::McpGrantCreate(params) => params.machine.take(),
+        Method::McpGrantUpdate(params) => params.machine.take(),
+        Method::McpGrantList(params) => params.machine.take(),
+        Method::McpGrantRevoke(params) => params.machine.take(),
         Method::PromptLogList(params) => Some(params.machine.take()?),
         Method::PromptLogMarkRead(params) => Some(params.machine.take()?),
         _ => return None,
@@ -256,7 +260,51 @@ pub(super) fn handle_local(request: &Request, api_tx: &ApiRequestSender) -> Stri
             crate::guest::read_audit(params.guest_id.as_deref(), params.before_ms, params.limit)
                 .map(|entries| ResponseResult::GuestAudit { entries })
         }
-        _ => unreachable!("maybe_handle only passes guest.* methods"),
+        Method::McpGrantCreate(params) => {
+            let dir = crate::guest::store::guest_dir();
+            let relay_url = crate::config::Config::load().config.guest.relay_url;
+            let now = crate::guest::store::now_ms();
+            crate::guest::mcp::create_in(&dir, params, relay_url, now).map(|created| {
+                ResponseResult::McpGrantCreated {
+                    grant_id: created.grant_id,
+                    fingerprint: created.fingerprint,
+                    host_id: created.host_id,
+                    node_pub: created.node_pub,
+                    relay_url: created.relay_url,
+                    agents: created.agents,
+                }
+            })
+        }
+        Method::McpGrantUpdate(params) => {
+            let dir = crate::guest::store::guest_dir();
+            let now = crate::guest::store::now_ms();
+            crate::guest::mcp::update_in(&dir, params, now)
+                .map(|grant| ResponseResult::McpGrantUpdated { grant })
+        }
+        Method::McpGrantList(_) => {
+            let dir = crate::guest::store::guest_dir();
+            let relay_url = crate::config::Config::load().config.guest.relay_url;
+            let now = crate::guest::store::now_ms();
+            crate::guest::mcp::list_in(&dir, relay_url, now).map(|listed| {
+                ResponseResult::McpGrantList {
+                    grants: listed.grants,
+                    relay_url: listed.relay_url,
+                    link: listed.link,
+                }
+            })
+        }
+        Method::McpGrantRevoke(params) => {
+            let dir = crate::guest::store::guest_dir();
+            let now = crate::guest::store::now_ms();
+            crate::guest::mcp::revoke_in(&dir, &params.grant_id, now).map(
+                |(grant_id, closed_streams)| ResponseResult::McpGrantRevoked {
+                    grant_id,
+                    revoked: true,
+                    closed_streams,
+                },
+            )
+        }
+        _ => unreachable!("maybe_handle only passes guest.* and mcp.grant.* methods"),
     };
     match result {
         Ok(result) => serde_json::to_string(&SuccessResponse { id, result }).unwrap_or_default(),
@@ -458,6 +506,11 @@ mod tests {
             caps["guest_folder_share"],
             serde_json::json!(true),
             "default capabilities must advertise guest_folder_share"
+        );
+        assert_eq!(
+            caps["mcp_grants"],
+            serde_json::json!(true),
+            "default capabilities must advertise mcp_grants"
         );
 
         // `guest.invite.create` accepts `folder_id` without `target`.

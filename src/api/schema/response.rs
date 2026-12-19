@@ -839,6 +839,34 @@ pub enum ResponseResult {
         pane_id: String,
     },
     Ok {},
+    /// `mcp.grant.create`: a newly created scoped MCP grant plus this
+    /// machine's relay identity.
+    McpGrantCreated {
+        grant_id: String,
+        fingerprint: String,
+        host_id: String,
+        /// This machine's X25519 Noise key, unpadded base64url of 32 bytes.
+        node_pub: String,
+        relay_url: String,
+        agents: Vec<super::mcp::McpAgentTarget>,
+    },
+    /// `mcp.grant.update`: the MCP grant after updating its label or agents.
+    McpGrantUpdated {
+        grant: super::mcp::McpGrantInfo,
+    },
+    /// `mcp.grant.list`: MCP grants on this machine and its relay link state.
+    McpGrantList {
+        grants: Vec<super::mcp::McpGrantInfo>,
+        relay_url: String,
+        link: super::guest::GuestLinkInfo,
+    },
+    /// `mcp.grant.revoke`: whether the grant was revoked and how many live
+    /// sessions were closed.
+    McpGrantRevoked {
+        grant_id: String,
+        revoked: bool,
+        closed_streams: usize,
+    },
 }
 
 /// A staged (built, not-yet-running) daemon build, as returned to a client.
