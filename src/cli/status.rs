@@ -478,6 +478,7 @@ mod tests {
                 pane_show_tool: false,
                 fs_read_file: false,
                 guest_tools: false,
+                mcp_grants: false,
             }),
         }
     }

@@ -311,4 +311,9 @@ pub struct ServerCapabilities {
     /// without `share_gram`), strictly scoped to the granted agent/pane.
     #[serde(default)]
     pub guest_tools: bool,
+    /// Serves `mcp.grant.{create,update,list,revoke}` and accepts `"mode": "mcp"`
+    /// relay connections scoped to an explicit allowlist of agents. Served on
+    /// Unix default sessions only.
+    #[serde(default)]
+    pub mcp_grants: bool,
 }

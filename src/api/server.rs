@@ -62,7 +62,7 @@ mod pair_keys;
 #[cfg(unix)]
 mod remote_gate;
 #[cfg(unix)]
-pub(crate) use guest_gate::serve_guest_stream;
+pub(crate) use guest_gate::{serve_guest_stream, serve_mcp_stream};
 #[cfg(unix)]
 pub(crate) use owner_gate::{serve_owner_stream, serves_gram};
 mod pane_input_stream;
@@ -502,6 +502,10 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         pane_show_tool: true,
         fs_read_file: true,
         guest_tools: false,
+        #[cfg(unix)]
+        mcp_grants: crate::guest::session_serves_guests(crate::session::active_name().as_deref()),
+        #[cfg(not(unix))]
+        mcp_grants: false,
     })
 }
 
@@ -1815,6 +1819,10 @@ pub(crate) enum ConnectionPrincipal {
     /// to its grant's scope.
     #[cfg(unix)]
     OwnerBrowser(crate::guest::owner::OwnerPrincipal),
+    /// A scoped MCP client on an MCP grant, through the guest relay, gated to
+    /// an explicit allowlist of agents (`GrantScope::AgentSet`).
+    #[cfg(unix)]
+    Mcp(crate::guest::mcp::McpPrincipal),
 }
 
 /// Stamp `pane.report_agent_control` with the connection's peer pid, the
@@ -1977,6 +1985,12 @@ fn handle_principal_connection_with_input(
             running,
             direct_input,
         );
+    }
+    // Nor does a scoped MCP client: its gate is an explicit chat-only
+    // allowlist over its grant's `agents` set (`mcp_grants.json`).
+    #[cfg(unix)]
+    if let ConnectionPrincipal::Mcp(mcp) = &principal {
+        return guest_gate::serve_mcp_session(stream, request, mcp, api_tx, event_hub, running);
     }
     let federation = match &principal {
         ConnectionPrincipal::Federation(peer) => Some(peer),
@@ -4916,6 +4930,7 @@ mod tests {
                 pane_show_tool: false,
                 fs_read_file: false,
                 guest_tools: false,
+                mcp_grants: false,
             }),
             None,
             None,

@@ -1341,6 +1341,7 @@ fn success_response_round_trips() {
                 pane_show_tool: false,
                 fs_read_file: false,
                 guest_tools: false,
+                mcp_grants: false,
             }),
         },
     };

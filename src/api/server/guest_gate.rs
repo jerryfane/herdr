@@ -42,6 +42,7 @@ use crate::api::schema::{
     ReadIntent, ReadSource, Request, ResponseResult, SuccessResponse, TranscriptEntry,
 };
 use crate::api::transport::ApiStream;
+use crate::guest::mcp::{McpGrantSnapshot, McpPrincipal};
 use crate::guest::mirror::RelaySendCutoffLookup;
 use crate::guest::GuestPrincipal;
 use crate::persist::agent_groups::AgentGroupsSnapshot;
@@ -225,6 +226,46 @@ fn note_scoped_gate_rejection(
             _ => {}
         }
     }
+}
+
+/// Run one scoped MCP API connection. The stream closes when this returns.
+pub(crate) fn serve_mcp_stream(principal: McpPrincipal, stream: std::os::unix::net::UnixStream) {
+    let Some(context) = super::remote_gate::context() else {
+        tracing::warn!("mcp connection before the API server started; closing");
+        return;
+    };
+    if let Err(err) = serve_mcp_with(
+        &context.api_tx,
+        &context.event_hub,
+        &context.running,
+        principal,
+        stream,
+    ) {
+        tracing::debug!(err = %err, "mcp connection ended with an error");
+    }
+}
+
+fn serve_mcp_with(
+    api_tx: &ApiRequestSender,
+    event_hub: &EventHub,
+    running: &Arc<AtomicBool>,
+    principal: McpPrincipal,
+    stream: std::os::unix::net::UnixStream,
+) -> std::io::Result<()> {
+    let stream = ApiStream::Local(crate::ipc::LocalStream::from(
+        interprocess::os::unix::uds_local_socket::Stream::from(stream),
+    ));
+    super::handle_principal_connection(
+        stream,
+        api_tx,
+        event_hub,
+        running,
+        None,
+        None,
+        ConnectionPrincipal::Mcp(principal),
+        &HashMap::new(),
+        None,
+    )
 }
 
 /// Run one guest API connection. The stream closes when this returns.
@@ -1250,6 +1291,440 @@ fn project_gram_sent(result: ResponseResult) -> Option<serde_json::Value> {
 /// `guest_paused` or `guest_revoked`, on a line that is not a request, when
 /// the guest is revoked while idle, or after [`SESSION_IDLE_TIMEOUT`] without
 /// a request.
+/// Resolve `target` (agent name, pane id, or terminal id) strictly against an
+/// MCP grant's live `AgentSet` allowlist.
+fn resolve_mcp_target(
+    current: &McpGrantSnapshot,
+    target: &str,
+    api_tx: &ApiRequestSender,
+) -> TargetState {
+    if target.is_empty() || target.contains('/') {
+        return TargetState::Forbidden;
+    }
+    let Ok(probe) = probe_target(api_tx, None, Some(target)) else {
+        return TargetState::Forbidden;
+    };
+    let Some(agent) = probe.agent else {
+        return TargetState::Forbidden;
+    };
+    if !current.allows_agent(&agent) {
+        return TargetState::Forbidden;
+    }
+    if probe.running {
+        TargetState::Live(Box::new(agent))
+    } else {
+        TargetState::Paused {
+            terminal_id: agent.terminal_id,
+            pane_id: probe.pane_id,
+            agent_name: agent.name,
+            agent_kind: agent.agent,
+            avatar: probe.avatar,
+        }
+    }
+}
+
+/// List only the agents currently allowed by `current`'s `AgentSet` allowlist.
+fn mcp_live_agents(
+    current: &McpGrantSnapshot,
+    api_tx: &ApiRequestSender,
+) -> Vec<serde_json::Value> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(current.agents.len());
+    for target in &current.agents {
+        if !seen.insert(target.terminal_id.as_str()) {
+            continue;
+        }
+        let Ok(probe) = probe_target(api_tx, Some(&target.terminal_id), None) else {
+            continue;
+        };
+        let Some(agent) = probe.agent else {
+            continue;
+        };
+        if !current.allows_agent(&agent) {
+            continue;
+        }
+        if probe.running {
+            out.push(guest_view(&agent, true));
+        } else {
+            out.push(paused_agent_fields_view(
+                &agent.terminal_id,
+                &agent.pane_id,
+                agent.name.as_deref(),
+                agent.agent.as_deref(),
+                agent.avatar.as_ref(),
+            ));
+        }
+    }
+    out
+}
+
+fn project_mcp_pong(result: ResponseResult) -> Option<serde_json::Value> {
+    let ResponseResult::Pong {
+        version, protocol, ..
+    } = result
+    else {
+        return None;
+    };
+    Some(serde_json::json!({
+        "type": "pong",
+        "version": version,
+        "protocol": protocol,
+        "capabilities": {
+            "agent_transcript": true,
+            "ask_form": true,
+            "ask_dismiss": true,
+            "transcript_agy": true,
+            "transcript_compacting": true,
+        },
+    }))
+}
+
+/// Serve one scoped MCP session (`GrantScope::AgentSet`). Re-reads the grant
+/// from `mcp_grants.json` before every request so `mcp.grant.update` removes
+/// agents live and `mcp.grant.revoke` closes active sessions with
+/// `guest_revoked`.
+pub(super) fn serve_mcp_session(
+    mut stream: ApiStream,
+    mut request: Request,
+    mcp: &McpPrincipal,
+    api_tx: &ApiRequestSender,
+    event_hub: &EventHub,
+    running: &Arc<AtomicBool>,
+) -> std::io::Result<()> {
+    let live = mcp.live();
+    loop {
+        let Some(current) = mcp.current(crate::guest::store::now_ms()) else {
+            return write_text_line_allow_disconnect(
+                &mut stream,
+                &guest_error(&request.id, "guest_revoked"),
+            );
+        };
+        let ends = Cell::new(false);
+        serve_mcp_request(
+            &mut stream,
+            request,
+            mcp,
+            &current,
+            live,
+            api_tx,
+            event_hub,
+            running,
+            &ends,
+        )?;
+        if ends.get() {
+            return Ok(());
+        }
+        let Some(next) = next_request(&mut stream, live, running, SESSION_IDLE_TIMEOUT)? else {
+            return Ok(());
+        };
+        request = next;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_mcp_request(
+    stream: &mut ApiStream,
+    mut request: Request,
+    mcp: &McpPrincipal,
+    current: &McpGrantSnapshot,
+    live: &crate::guest::LiveSession,
+    api_tx: &ApiRequestSender,
+    event_hub: &EventHub,
+    running: &Arc<AtomicBool>,
+    ends: &Cell<bool>,
+) -> std::io::Result<()> {
+    request.method.clear_input_source();
+    let id = request.id.clone();
+    let method = crate::api::api_method_name(&request.method);
+    let forbidden = |stream: &mut ApiStream| {
+        mcp.audit(
+            &current.label,
+            GuestAuditEvent::Denied,
+            Some(method),
+            None,
+            "",
+            None,
+        );
+        write_text_line_allow_disconnect(stream, &guest_error(&id, "guest_forbidden"))
+    };
+    let paused = |stream: &mut ApiStream, terminal_id: &str, agent_name: Option<&str>| {
+        mcp.audit(
+            &current.label,
+            GuestAuditEvent::Paused,
+            Some(method),
+            None,
+            terminal_id,
+            agent_name,
+        );
+        write_text_line_allow_disconnect(stream, &guest_error(&id, "guest_paused"))
+    };
+    let revoked = |stream: &mut ApiStream| {
+        ends.set(true);
+        write_text_line_allow_disconnect(stream, &guest_error(&id, "guest_revoked"))
+    };
+    if live.revoked()
+        || crate::guest::mcp::is_revoked_in_store(
+            &mcp.dir,
+            &mcp.grant_id,
+            &mcp.fingerprint,
+            crate::guest::store::now_ms(),
+        )
+    {
+        return revoked(stream);
+    }
+    match request.method {
+        Method::Ping(params) => {
+            let response = handle_request(
+                Request {
+                    id: id.clone(),
+                    method: Method::Ping(params),
+                },
+                api_tx,
+                None,
+                None,
+                None,
+                None,
+            );
+            write_text_line_allow_disconnect(stream, &guest_reply(&id, &response, project_mcp_pong))
+        }
+        Method::AgentList(_) => {
+            let agents = mcp_live_agents(current, api_tx);
+            let result = serde_json::json!({"type": "agent_list", "agents": agents});
+            write_text_line_allow_disconnect(stream, &success_value(&id, result))
+        }
+        Method::AgentGet(target) => match resolve_mcp_target(current, &target.target, api_tx) {
+            TargetState::Forbidden => forbidden(stream),
+            TargetState::Gone => paused(stream, "", None),
+            state => {
+                let Some(agent) = state.view() else {
+                    return paused(stream, "", None);
+                };
+                let result = serde_json::json!({"type": "agent_info", "agent": agent});
+                write_text_line_allow_disconnect(stream, &success_value(&id, result))
+            }
+        },
+        Method::AgentRead(params) => {
+            if !matches!(params.source, ReadSource::Recent | ReadSource::Visible) {
+                return forbidden(stream);
+            }
+            let agent = match resolve_mcp_target(current, &params.target, api_tx) {
+                TargetState::Forbidden => return forbidden(stream),
+                TargetState::Paused {
+                    terminal_id,
+                    agent_name,
+                    ..
+                } => return paused(stream, &terminal_id, agent_name.as_deref()),
+                TargetState::Gone => return paused(stream, "", None),
+                TargetState::Live(agent) => agent,
+            };
+            let request = Request {
+                id: id.clone(),
+                method: Method::PaneRead(PaneReadParams {
+                    pane_id: agent.pane_id,
+                    source: params.source,
+                    lines: params.lines.map(|lines| lines.min(READ_MAX_LINES)),
+                    format: params.format,
+                    strip_ansi: params.strip_ansi,
+                    intent: ReadIntent::Passive,
+                }),
+            };
+            let response = dispatch_scoped_to_app_with_timeout(request, None, api_tx, None);
+            write_text_line_allow_disconnect(stream, &guest_reply(&id, &response, project_read))
+        }
+        Method::AgentTranscript(params) => {
+            let agent = match resolve_mcp_target(current, &params.target, api_tx) {
+                TargetState::Forbidden => return forbidden(stream),
+                TargetState::Paused {
+                    terminal_id,
+                    agent_name,
+                    ..
+                } => return paused(stream, &terminal_id, agent_name.as_deref()),
+                TargetState::Gone => return paused(stream, "", None),
+                TargetState::Live(agent) => agent,
+            };
+            let request = Request {
+                id: id.clone(),
+                method: Method::AgentTranscript(AgentTranscriptParams {
+                    target: agent.pane_id,
+                    guest: true,
+                    ..params
+                }),
+            };
+            let response = dispatch_scoped_to_app_with_timeout(request, None, api_tx, None);
+            write_text_line_allow_disconnect(
+                stream,
+                &guest_reply(&id, &response, project_transcript),
+            )
+        }
+        Method::AgentPrompt(mut params) => {
+            if params.expected_occupant.is_some() {
+                return forbidden(stream);
+            }
+            if params.text.len() > PROMPT_MAX_BYTES {
+                return write_text_line_allow_disconnect(
+                    stream,
+                    &error_response_json(
+                        id,
+                        "invalid_params",
+                        "guest prompts are limited to 32 KiB".into(),
+                    ),
+                );
+            }
+            let agent = match resolve_mcp_target(current, &params.target, api_tx) {
+                TargetState::Forbidden => return forbidden(stream),
+                TargetState::Paused {
+                    terminal_id,
+                    agent_name,
+                    ..
+                } => return paused(stream, &terminal_id, agent_name.as_deref()),
+                TargetState::Gone => return paused(stream, "", None),
+                TargetState::Live(agent) => agent,
+            };
+            let raw_text = params.text.clone();
+            mcp.audit(
+                &current.label,
+                GuestAuditEvent::Prompt,
+                Some(method),
+                Some(raw_text.clone()),
+                &agent.terminal_id,
+                agent.name.as_deref(),
+            );
+            params.target = agent.pane_id;
+            params.text = format!("{}{}", current.label_prefix(), raw_text);
+            let live_watch = live.watch();
+            let (store_dir, grant_id, fingerprint, target_terminal_id) = (
+                mcp.dir.clone(),
+                mcp.grant_id.clone(),
+                mcp.fingerprint.clone(),
+                agent.terminal_id.clone(),
+            );
+            params.guest_prompt = Some(crate::api::schema::GuestPromptContext {
+                id: mcp.grant_id.clone(),
+                name: current.label.clone(),
+                raw_text,
+                revoked: crate::api::schema::GuestRevocationCheck::new(move || {
+                    live_watch.tripped()
+                        || !crate::guest::mcp::allows_terminal_in_store(
+                            &store_dir,
+                            &grant_id,
+                            &fingerprint,
+                            &target_terminal_id,
+                            crate::guest::store::now_ms(),
+                        )
+                }),
+            });
+            let last_store_check = Cell::new(Instant::now());
+            let check_mcp_revoked = |strict: bool| -> bool {
+                if live.revoked() {
+                    return true;
+                }
+                if strict || last_store_check.get().elapsed() >= WATCH_INTERVAL {
+                    last_store_check.set(Instant::now());
+                    return crate::guest::mcp::is_revoked_in_store(
+                        &mcp.dir,
+                        &mcp.grant_id,
+                        &mcp.fingerprint,
+                        crate::guest::store::now_ms(),
+                    );
+                }
+                false
+            };
+            let response = prompt_agent_scoped(
+                id.clone(),
+                params,
+                None,
+                Some(&check_mcp_revoked),
+                stream,
+                api_tx,
+                event_hub,
+                running,
+            )?
+            .map(|response| {
+                if let Ok(error) = serde_json::from_str::<ErrorResponse>(&response) {
+                    if error.error.code == "guest_revoked" {
+                        ends.set(true);
+                    }
+                }
+                guest_reply(&id, &response, project_prompted)
+            });
+            finish_wait_response(stream, response, &id, method, false)
+        }
+        Method::AgentAnswer(mut params) => {
+            let agent = match resolve_mcp_target(current, &params.target, api_tx) {
+                TargetState::Forbidden => return forbidden(stream),
+                TargetState::Paused {
+                    terminal_id,
+                    agent_name,
+                    ..
+                } => return paused(stream, &terminal_id, agent_name.as_deref()),
+                TargetState::Gone => return paused(stream, "", None),
+                TargetState::Live(agent) => agent,
+            };
+            mcp.audit(
+                &current.label,
+                GuestAuditEvent::Prompt,
+                Some(method),
+                Some(params.option.clone()),
+                &agent.terminal_id,
+                agent.name.as_deref(),
+            );
+            params.target = agent.pane_id;
+            let response = answer_agent_scoped(id.clone(), params, None, api_tx);
+            let reply = guest_reply(&id, &response, project_answer);
+            finish_wait_response(stream, Some(reply), &id, method, false)
+        }
+        Method::AgentAnswerForm(mut params) => {
+            let agent = match resolve_mcp_target(current, &params.target, api_tx) {
+                TargetState::Forbidden => return forbidden(stream),
+                TargetState::Paused {
+                    terminal_id,
+                    agent_name,
+                    ..
+                } => return paused(stream, &terminal_id, agent_name.as_deref()),
+                TargetState::Gone => return paused(stream, "", None),
+                TargetState::Live(agent) => agent,
+            };
+            mcp.audit(
+                &current.label,
+                GuestAuditEvent::Prompt,
+                Some(method),
+                serde_json::to_string(&params.values).ok(),
+                &agent.terminal_id,
+                agent.name.as_deref(),
+            );
+            params.target = agent.pane_id;
+            let response = answer_agent_form_scoped(id.clone(), params, None, api_tx);
+            let reply = guest_reply(&id, &response, project_answer_form);
+            finish_wait_response(stream, Some(reply), &id, method, false)
+        }
+        Method::AgentDismissAsk(mut params) => {
+            let agent = match resolve_mcp_target(current, &params.target, api_tx) {
+                TargetState::Forbidden => return forbidden(stream),
+                TargetState::Paused {
+                    terminal_id,
+                    agent_name,
+                    ..
+                } => return paused(stream, &terminal_id, agent_name.as_deref()),
+                TargetState::Gone => return paused(stream, "", None),
+                TargetState::Live(agent) => agent,
+            };
+            mcp.audit(
+                &current.label,
+                GuestAuditEvent::Prompt,
+                Some(method),
+                Some(format!("dismiss {}", params.ask_id)),
+                &agent.terminal_id,
+                agent.name.as_deref(),
+            );
+            params.target = agent.pane_id;
+            let response = dismiss_agent_ask_scoped(id.clone(), params, None, api_tx);
+            let reply = guest_reply(&id, &response, project_dismissed);
+            finish_wait_response(stream, Some(reply), &id, method, false)
+        }
+        _ => forbidden(stream),
+    }
+}
+
 pub(super) fn serve_session(
     mut stream: ApiStream,
     mut request: Request,
@@ -10606,6 +11081,7 @@ pub(super) mod tests {
 
     mod background_work;
     mod folder_share;
+    mod mcp_grants;
     mod menu_keys;
     mod recreate;
 }

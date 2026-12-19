@@ -320,6 +320,29 @@ mod tests {
     }
 
     #[test]
+    fn mcp_grant_methods_are_denied_to_every_peer() {
+        let names: Vec<&str> = crate::api::schema::Method::OPERATIONS
+            .iter()
+            .map(|operation| operation.name)
+            .filter(|name| name.starts_with("mcp.grant."))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "mcp.grant.create",
+                "mcp.grant.update",
+                "mcp.grant.list",
+                "mcp.grant.revoke",
+            ]
+        );
+        for method in names {
+            let policy = federation_method_policy(method);
+            assert_eq!(policy.access, FederationAccess::Denied, "{method}");
+            assert!(!policy.outbound_routable, "{method}");
+        }
+    }
+
+    #[test]
     fn hello_round_trips_to_the_exact_wire_shape() {
         let line = FederationHello::new("s3cret").to_line().unwrap();
         assert_eq!(
