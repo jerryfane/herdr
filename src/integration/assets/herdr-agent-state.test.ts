@@ -1087,7 +1087,7 @@ test("Oh My Pi forgets the last reply when a new run starts", async () => {
   });
 });
 
-test("Oh My Pi reports compaction start, end, abort, manual, and safety-net clears without subscribing to session_before_compact", async () => {
+test("Oh My Pi reports compaction start, end, abort and safety-net clears without subscribing to session_before_compact or session.compacting", async () => {
   const requests = await startRecordingServer("omp-compacting");
   const { handlers, pi } = createExtensionHarness();
   const { default: install } = await importFresh("./omp/herdr-agent-state.ts");
@@ -1095,7 +1095,8 @@ test("Oh My Pi reports compaction start, end, abort, manual, and safety-net clea
 
   expect(handlers.has("session_before_compact")).toBe(false);
   expect(handlers.has("auto_compaction_start")).toBe(true);
-  expect(handlers.has("session.compacting")).toBe(true);
+  // Speculative compaction and context rollover fire it with no end: never a start signal.
+  expect(handlers.has("session.compacting")).toBe(false);
   expect(handlers.has("auto_compaction_end")).toBe(true);
 
   const context = {
@@ -1117,9 +1118,6 @@ test("Oh My Pi reports compaction start, end, abort, manual, and safety-net clea
 
   // Auto compaction start + end (aborted).
   handlers.get("auto_compaction_start")?.({ reason: "threshold", action: "context-full" }, context);
-  // session.compacting fired during auto compaction must not overwrite manual: false
-  const compactResult = handlers.get("session.compacting")?.({}, context);
-  expect(compactResult).toBeUndefined();
   await waitFor(() => agentReports().length === 2);
   expect(agentReports()[1]?.compacting).toEqual({
     active: true,
@@ -1131,10 +1129,10 @@ test("Oh My Pi reports compaction start, end, abort, manual, and safety-net clea
   await waitFor(() => agentReports().length === 3);
   expect(agentReports()[2]?.compacting).toEqual({ active: false });
 
-  // Manual /compact via session.compacting + session_compact end.
-  handlers.get("session.compacting")?.({}, context);
+  // session_compact (the end of any compaction) clears it.
+  handlers.get("auto_compaction_start")?.({ action: "remote" }, context);
   await waitFor(() => agentReports().length === 4);
-  expect(agentReports()[3]?.compacting).toEqual({ active: true, manual: true });
+  expect(agentReports()[3]?.compacting).toEqual({ active: true, reason: "remote", manual: false });
 
   handlers.get("session_compact")?.({}, context);
   await waitFor(() => agentReports().length === 5);
@@ -1154,9 +1152,9 @@ test("Oh My Pi reports compaction start, end, abort, manual, and safety-net clea
   expect(agentReports()[6]?.compacting).toEqual({ active: false });
 
   // Safety net: session_switch clears compacting state.
-  handlers.get("session.compacting")?.({}, context);
+  handlers.get("auto_compaction_start")?.({ reason: "overflow" }, context);
   await waitFor(() => agentReports().length === 8);
-  expect(agentReports()[7]?.compacting).toEqual({ active: true, manual: true });
+  expect(agentReports()[7]?.compacting).toEqual({ active: true, reason: "overflow", manual: false });
 
   handlers.get("session_switch")?.({ reason: "resume" }, context);
   await waitFor(() => agentReports().length === 9);
