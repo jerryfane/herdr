@@ -1237,7 +1237,8 @@ impl PromptLog {
     /// entries whose encoded size stays within `max_bytes` (one entry is
     /// always returned, so a page never stalls). `needs_you_terminals`
     /// contains the `terminal_id`s whose live pane is currently blocked or has
-    /// `input_pending`.
+    /// `input_pending`. Production callers use [`Self::list_filtered`].
+    #[cfg(test)]
     pub(crate) fn list(
         &self,
         include_guests: bool,
@@ -1256,7 +1257,7 @@ impl PromptLog {
         )
     }
 
-    /// Like [`Self::list`], optionally restricted to entries belonging to one
+    /// A `prompt_log.list` page, optionally restricted to entries belonging to one
     /// `terminal_id` (used for guest-scoped and target-filtered queries so
     /// counts, cursors, and entries never leak other panes).
     pub(crate) fn list_filtered(
