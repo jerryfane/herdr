@@ -579,6 +579,7 @@ mod tests {
                 after: String::new(),
                 pending_ask: None,
                 working: None,
+                compacting: None,
                 model: None,
                 plan: None,
                 recap: None,

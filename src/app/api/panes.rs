@@ -2231,6 +2231,7 @@ impl App {
             message: params.message,
             seq: params.seq,
             background_jobs: params.background_jobs,
+            compacting: params.compacting,
         });
         #[cfg(unix)]
         self.reconcile_agent_control(ws_idx, pane_id);
@@ -3280,6 +3281,7 @@ mod tests {
                 agent_process_pid: process_pid,
                 resume_argv: None,
                 background_jobs: None,
+                compacting: None,
             };
 
         let response = app
@@ -3360,6 +3362,7 @@ mod tests {
             agent_process_pid: None,
             resume_argv: None,
             background_jobs,
+            compacting: None,
         };
         let jobs = |app: &App| app.state.terminals[&terminal_id].reported_background_jobs;
 
@@ -3376,6 +3379,129 @@ mod tests {
         let response = app.handle_pane_report_agent("uncounted".into(), report(11, None));
         let _: SuccessResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(jobs(&app), None);
+    }
+
+    #[test]
+    fn pane_report_agent_compacting_updates_state_and_emits_status_event() {
+        use crate::api::schema::{EventKind, PaneAgentCompacting};
+
+        let (mut app, public_pane_id) = app_with_test_workspace();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0]
+            .pane_state(pane_id)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        let session_path = "/tmp/herdr-compacting-test.jsonl".to_string();
+        if let Some(terminal) = app.state.terminals.get_mut(&terminal_id) {
+            terminal.set_detected_state(Some(Agent::Omp), AgentState::Idle);
+            terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                source: "herdr:omp".into(),
+                agent: "omp".into(),
+                session_ref: crate::agent_resume::AgentSessionRef::path(session_path.clone())
+                    .unwrap(),
+            });
+        }
+        let report =
+            |seq: u64,
+             state: crate::api::schema::PaneAgentState,
+             compacting: Option<PaneAgentCompacting>| PaneReportAgentParams {
+                pane_id: public_pane_id.clone(),
+                source: "herdr:omp".into(),
+                agent: "omp".into(),
+                state,
+                message: None,
+                seq: Some(seq),
+                agent_session_id: None,
+                agent_session_path: Some(session_path.clone()),
+                agent_session_cursor: None,
+                agent_process_pid: None,
+                resume_argv: None,
+                background_jobs: None,
+                compacting,
+            };
+        let status_events = |app: &App| {
+            app.event_hub
+                .events_after(0)
+                .into_iter()
+                .filter(|(_, e)| e.event == EventKind::PaneAgentStatusChanged)
+                .count()
+        };
+
+        // Initial Idle report.
+        let _: SuccessResponse = serde_json::from_str(&app.handle_pane_report_agent(
+            "init".into(),
+            report(1, crate::api::schema::PaneAgentState::Idle, None),
+        ))
+        .unwrap();
+        assert_eq!(app.state.terminals[&terminal_id].reported_compacting, None);
+        let before_start = status_events(&app);
+
+        // Start compaction while still Idle: state stays Idle, but status event still fires.
+        let _: SuccessResponse = serde_json::from_str(&app.handle_pane_report_agent(
+            "start".into(),
+            report(
+                2,
+                crate::api::schema::PaneAgentState::Idle,
+                Some(PaneAgentCompacting {
+                    active: true,
+                    reason: Some("threshold".into()),
+                    manual: false,
+                }),
+            ),
+        ))
+        .unwrap();
+        let started = app.state.terminals[&terminal_id]
+            .reported_compacting
+            .clone()
+            .expect("compacting should be active");
+        assert_eq!(started.reason.as_deref(), Some("threshold"));
+        assert!(!started.manual);
+        assert!(started.since_ms > 0);
+        assert!(
+            status_events(&app) > before_start,
+            "compaction start should emit pane.agent_status_changed"
+        );
+
+        // Repeat active report with same reason/manual preserves since_ms.
+        let _: SuccessResponse = serde_json::from_str(&app.handle_pane_report_agent(
+            "repeat".into(),
+            report(
+                3,
+                crate::api::schema::PaneAgentState::Idle,
+                Some(PaneAgentCompacting {
+                    active: true,
+                    reason: Some("threshold".into()),
+                    manual: false,
+                }),
+            ),
+        ))
+        .unwrap();
+        assert_eq!(
+            app.state.terminals[&terminal_id].reported_compacting,
+            Some(started)
+        );
+
+        // End compaction while still Idle: clears state and emits status event.
+        let before_end = status_events(&app);
+        let _: SuccessResponse = serde_json::from_str(&app.handle_pane_report_agent(
+            "end".into(),
+            report(
+                4,
+                crate::api::schema::PaneAgentState::Idle,
+                Some(PaneAgentCompacting {
+                    active: false,
+                    reason: None,
+                    manual: false,
+                }),
+            ),
+        ))
+        .unwrap();
+        assert_eq!(app.state.terminals[&terminal_id].reported_compacting, None);
+        assert!(
+            status_events(&app) > before_end,
+            "compaction end should emit pane.agent_status_changed"
+        );
     }
 
     #[test]

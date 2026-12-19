@@ -498,6 +498,7 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         guest_folder_share: false,
         transcript_images: true,
         pane_hibernation: true,
+        transcript_compacting: true,
     })
 }
 
@@ -4873,6 +4874,7 @@ mod tests {
                 guest_folder_share: false,
                 transcript_images: false,
                 pane_hibernation: false,
+                transcript_compacting: false,
             }),
             None,
             None,

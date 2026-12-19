@@ -175,6 +175,7 @@ const CHAT_CAPABILITIES: &[&str] = &[
     "agent_background_work",
     "gram_reply",
     "transcript_images",
+    "transcript_compacting",
 ];
 const TERMINAL_CAPABILITIES: &[&str] = &[
     "pane_input_stream",

@@ -503,6 +503,15 @@ pub struct TranscriptWorking {
     pub since_ms: u64,
 }
 
+/// Active context compaction state reported for the transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TranscriptCompacting {
+    pub since_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub manual: bool,
+}
+
 /// The origin an entry an earlier page delivered has now (see
 /// `origin_updates` on the `agent.transcript` reply).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -621,6 +630,10 @@ pub enum TranscriptEntry {
         id: String,
         ts_ms: u64,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens_before: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens_after: Option<u64>,
     },
     /// A topic the agent suggests starting from some of its messages (omp
     /// with topics). `id` is the suggestion id `agent.topics.accept_suggestion`

@@ -33,14 +33,14 @@ use base64::Engine as _;
 
 use crate::api::schema::{AskFormAnswer, PendingAsk};
 use crate::api::schema::{
-    TopicSuggestionState, TranscriptCiCheck, TranscriptEntry, TranscriptModel,
-    TranscriptOriginUpdate, TranscriptPlanItem, TranscriptRecap, TranscriptRelayDirection,
-    TranscriptReview, TranscriptStepStatus, TranscriptSubagent, TranscriptTurnStatus,
-    TranscriptWorking,
+    TopicSuggestionState, TranscriptCiCheck, TranscriptCompacting, TranscriptEntry,
+    TranscriptModel, TranscriptOriginUpdate, TranscriptPlanItem, TranscriptRecap,
+    TranscriptRelayDirection, TranscriptReview, TranscriptStepStatus, TranscriptSubagent,
+    TranscriptTurnStatus, TranscriptWorking,
 };
 use index::{read_line, Kind, SessionIndex};
 use normalize::{
-    AssistantLine, NoteLine, RefusalLine, ResultLine, StampLine, SuggestionLine,
+    AssistantLine, CompactionLine, NoteLine, RefusalLine, ResultLine, StampLine, SuggestionLine,
     SuggestionStateLine, UserLine, SUMMARY_TEXT,
 };
 pub(crate) use origin::{
@@ -112,6 +112,8 @@ pub(crate) struct PageRequest {
     /// A guest reads the page: only `other` origins are theirs (see
     /// [`PageRequest::visible`]).
     pub(crate) guest: bool,
+    /// Active compaction state reported by the agent hook for root pages.
+    pub(crate) compacting: Option<TranscriptCompacting>,
 }
 
 impl PageRequest {
@@ -169,6 +171,7 @@ pub(crate) struct Page {
     pub(crate) after: String,
     pub(crate) pending_ask: Option<PendingAsk>,
     pub(crate) working: Option<TranscriptWorking>,
+    pub(crate) compacting: Option<TranscriptCompacting>,
     pub(crate) model: Option<TranscriptModel>,
     pub(crate) plan: Option<Vec<TranscriptPlanItem>>,
     pub(crate) recap: Option<TranscriptRecap>,
@@ -604,6 +607,7 @@ fn unwritten_page(path: &Path, request: &PageRequest) -> Result<Page, Transcript
         after,
         pending_ask: None,
         working: None,
+        compacting: request.compacting.clone(),
         model: None,
         plan: None,
         recap: None,
@@ -1235,6 +1239,7 @@ impl View<'_> {
             after: String::new(),
             pending_ask,
             working,
+            compacting: request.compacting.clone(),
             model: self.current_model()?,
             plan: self.current_plan()?,
             recap: self.current_recap()?,
@@ -1821,14 +1826,17 @@ impl View<'_> {
                     }
                 }
                 Kind::Compaction => {
-                    let ts_ms = self
-                        .parse::<StampLine>(record)?
+                    let line = self.parse::<CompactionLine>(record)?;
+                    let ts_ms = line
+                        .as_ref()
                         .map(|line| normalize::ts_ms(None, line.timestamp.as_deref()))
                         .unwrap_or(0);
                     entries.push(TranscriptEntry::Summary {
                         id: id.to_owned(),
                         ts_ms,
                         text: SUMMARY_TEXT.to_owned(),
+                        tokens_before: line.as_ref().and_then(|line| line.tokens_before),
+                        tokens_after: line.as_ref().and_then(|line| line.tokens_after),
                     });
                 }
                 Kind::Suggestion => entries.extend(self.suggestion_entry(record)?),

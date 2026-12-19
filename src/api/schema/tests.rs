@@ -1335,6 +1335,7 @@ fn success_response_round_trips() {
                 guest_folder_share: false,
                 transcript_images: false,
                 pane_hibernation: false,
+                transcript_compacting: false,
             }),
         },
     };
@@ -2250,4 +2251,61 @@ fn capabilities_from_a_server_without_hibernation_do_not_offer_it() {
     let parsed: ServerCapabilities = serde_json::from_value(older).unwrap();
 
     assert!(!parsed.pane_hibernation);
+}
+
+#[test]
+fn capabilities_and_transcript_compacting_fields_are_additive() {
+    let mut caps =
+        serde_json::to_value(crate::api::server::default_capabilities().unwrap()).unwrap();
+    assert_eq!(caps["transcript_compacting"], true);
+    caps.as_object_mut()
+        .unwrap()
+        .remove("transcript_compacting");
+    let parsed: ServerCapabilities = serde_json::from_value(caps).unwrap();
+    assert!(!parsed.transcript_compacting);
+
+    let summary_with_tokens = TranscriptEntry::Summary {
+        id: "s1".into(),
+        ts_ms: 100,
+        text: "Earlier messages were summarised".into(),
+        tokens_before: Some(120_000),
+        tokens_after: Some(8_500),
+    };
+    let json = serde_json::to_value(&summary_with_tokens).unwrap();
+    assert_eq!(json["tokens_before"], 120_000);
+    assert_eq!(json["tokens_after"], 8_500);
+    assert_eq!(
+        serde_json::from_value::<TranscriptEntry>(json).unwrap(),
+        summary_with_tokens
+    );
+
+    let summary_without_tokens = TranscriptEntry::Summary {
+        id: "s2".into(),
+        ts_ms: 200,
+        text: "Earlier messages were summarised".into(),
+        tokens_before: None,
+        tokens_after: None,
+    };
+    let json = serde_json::to_value(&summary_without_tokens).unwrap();
+    assert!(json.get("tokens_before").is_none());
+    assert!(json.get("tokens_after").is_none());
+    assert_eq!(
+        serde_json::from_value::<TranscriptEntry>(json).unwrap(),
+        summary_without_tokens
+    );
+
+    let compacting = TranscriptCompacting {
+        since_ms: 1234,
+        reason: Some("threshold".into()),
+        manual: false,
+    };
+    let compacting_json = serde_json::to_value(&compacting).unwrap();
+    assert_eq!(
+        compacting_json,
+        serde_json::json!({"since_ms": 1234, "reason": "threshold", "manual": false})
+    );
+    assert_eq!(
+        serde_json::from_value::<TranscriptCompacting>(compacting_json).unwrap(),
+        compacting
+    );
 }

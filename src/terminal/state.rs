@@ -177,6 +177,9 @@ pub(crate) struct HandoffAgentState {
     /// written before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     background_jobs: Option<u32>,
+    /// Active context compaction state reported by the agent hook.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compacting: Option<crate::api::schema::TranscriptCompacting>,
 }
 
 /// Verified runtime incarnation carried across a live daemon handoff when the
@@ -394,6 +397,7 @@ pub struct TerminalState {
     /// state report. `None` until this agent incarnation reports a count
     /// (an integration that cannot count them never does).
     pub(crate) reported_background_jobs: Option<u32>,
+    pub(crate) reported_compacting: Option<crate::api::schema::TranscriptCompacting>,
     reported_resume: Option<crate::agent_resume::ReportedAgentResume>,
     /// The session the pane held when the resume command was stored.
     reported_resume_session: Option<crate::agent_resume::AgentSessionRef>,
@@ -570,6 +574,7 @@ impl TerminalState {
             reported_agent_session_path: None,
             reported_agent_session_runtime: None,
             reported_background_jobs: None,
+            reported_compacting: None,
             reported_resume: None,
             reported_resume_session: None,
             reported_resume_revision: 0,
@@ -641,6 +646,7 @@ impl TerminalState {
         self.handoff_incarnation_token = None;
         self.handoff_reattach_agent = None;
         self.reported_background_jobs = None;
+        self.reported_compacting = None;
         self.agent_incarnation = self.agent_incarnation.wrapping_add(1);
     }
 
@@ -684,6 +690,7 @@ impl TerminalState {
             sequence: self.hook_report_sequences.get(&authority.source).copied(),
             acquisition_pending: self.agent_process_acquisition_pending,
             background_jobs: self.reported_background_jobs,
+            compacting: self.reported_compacting.clone(),
         })
     }
 
@@ -698,6 +705,7 @@ impl TerminalState {
         self.hook_authority = Some(snapshot.authority);
         self.agent_process_acquisition_pending = snapshot.acquisition_pending;
         self.reported_background_jobs = snapshot.background_jobs;
+        self.reported_compacting = snapshot.compacting;
     }
 
     #[cfg(unix)]
@@ -1354,6 +1362,7 @@ impl TerminalState {
                 self.hook_report_sequences.remove(&source);
                 self.hook_authority = None;
                 self.reported_background_jobs = None;
+                self.reported_compacting = None;
             }
             if !newer_custom_authority
                 && self
@@ -1437,6 +1446,7 @@ impl TerminalState {
             );
             self.hook_authority = None;
             self.reported_background_jobs = None;
+            self.reported_compacting = None;
             self.persisted_agent_session = durable_session;
         }
         if agent_released {
@@ -2575,12 +2585,14 @@ impl TerminalState {
             // The same agent process moved to another session; the jobs it
             // counted still run in it, so its count stays.
             self.hook_authority = None;
+            self.reported_compacting = None;
         } else if foreground_takeover_allowed {
             self.suppress_current_full_lifecycle_hook_authority(
                 FullLifecycleHookSuppressionReason::HookClear,
             );
             self.hook_authority = None;
             self.reported_background_jobs = None;
+            self.reported_compacting = None;
         }
         self.reconcile_agent_name_owner(&agent_label, Some(&session_ref));
         let persisted_session = crate::agent_resume::PersistedAgentSession {
@@ -2789,6 +2801,7 @@ impl TerminalState {
         }
         self.hook_authority = None;
         self.reported_background_jobs = None;
+        self.reported_compacting = None;
         self.composer_write = None;
         self.forget_reported_resume_of(source, agent_label);
         if !preserve_foreign_persisted_session {
@@ -3619,6 +3632,7 @@ impl TerminalState {
         self.reported_agent_session_path = None;
         self.reported_agent_session_runtime = None;
         self.reported_background_jobs = None;
+        self.reported_compacting = None;
         self.agent_account = None;
         self.agent_topics_enabled = false;
         self.topics_switch_pending = None;

@@ -5723,6 +5723,7 @@ mod tests {
                         agent_process_pid: None,
                         resume_argv: None,
                         background_jobs: None,
+                        compacting: None,
                     },
                 ),
             });

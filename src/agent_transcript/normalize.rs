@@ -169,6 +169,16 @@ pub(super) struct StampLine {
     pub(super) timestamp: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub(super) struct CompactionLine {
+    #[serde(default)]
+    pub(super) timestamp: Option<String>,
+    #[serde(rename = "tokensBefore", default)]
+    pub(super) tokens_before: Option<u64>,
+    #[serde(rename = "tokensAfter", default)]
+    pub(super) tokens_after: Option<u64>,
+}
+
 /// A `provider_refusal` record: the provider refused the request.
 #[derive(Deserialize)]
 pub(super) struct RefusalLine {

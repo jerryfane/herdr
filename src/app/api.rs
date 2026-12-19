@@ -1167,6 +1167,7 @@ impl App {
             || update.previous_presentation != update.presentation
             || update.previous_input_pending != update.input_pending
             || update.previous_input_prompt_kind != update.input_prompt_kind
+            || update.compacting_changed
         {
             let presentation = update.presentation.clone();
             self.emit_event(crate::api::schema::EventEnvelope {
