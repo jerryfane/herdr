@@ -2708,6 +2708,7 @@ mod tests {
                 pane_show_tool: false,
                 fs_read_file: false,
                 guest_tools: false,
+                mcp_grants: false,
             }),
         };
         let missing_baseline = crate::api::RuntimeStatus {
@@ -2834,6 +2835,7 @@ mod tests {
                     pane_show_tool: false,
                     fs_read_file: false,
                     guest_tools: false,
+                    mcp_grants: false,
                 }),
             },
         };
@@ -3147,6 +3149,7 @@ mod tests {
                     pane_show_tool: false,
                     fs_read_file: false,
                     guest_tools: false,
+                    mcp_grants: false,
                 }),
             },
         };

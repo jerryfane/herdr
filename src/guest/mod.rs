@@ -16,6 +16,7 @@ mod account_tests;
 pub(crate) mod audit;
 pub(crate) mod gram;
 pub(crate) mod link;
+pub(crate) mod mcp;
 pub(crate) mod mirror;
 pub(crate) mod owner;
 #[cfg(test)]
@@ -484,6 +485,7 @@ impl AccountSession {
 pub enum Principal {
     Guest(GuestPrincipal),
     Owner(owner::OwnerPrincipal),
+    Mcp(mcp::McpPrincipal),
 }
 
 /// Message-1 payload in, message-2 payload out. A hello with
@@ -508,15 +510,28 @@ pub(crate) fn admit_principal_in(
     hello: &serde_json::Value,
 ) -> link::host::Admission<Principal> {
     use link::host::Admission as Link;
-    if hello.get("mode").and_then(serde_json::Value::as_str) == Some("owner") {
-        return match owner::admit_in(&dir, env, device_pub, hello, store::now_ms()) {
-            Ok(admitted) => Link::Admitted {
-                principal: Principal::Owner(admitted.principal),
-                reply: admitted.reply,
-                account: Some(admitted.account),
-            },
-            Err(code) => Link::Refused(code),
-        };
+    match hello.get("mode").and_then(serde_json::Value::as_str) {
+        Some("owner") => {
+            return match owner::admit_in(&dir, env, device_pub, hello, store::now_ms()) {
+                Ok(admitted) => Link::Admitted {
+                    principal: Principal::Owner(admitted.principal),
+                    reply: admitted.reply,
+                    account: Some(admitted.account),
+                },
+                Err(code) => Link::Refused(code),
+            };
+        }
+        Some("mcp") => {
+            return match mcp::admit_in(&dir, device_pub, store::now_ms()) {
+                Ok(admitted) => Link::Admitted {
+                    principal: Principal::Mcp(admitted.principal),
+                    reply: admitted.reply,
+                    account: None,
+                },
+                Err(code) => Link::Refused(code),
+            };
+        }
+        _ => {}
     }
     match admit_with(dir, env, device_pub, hello) {
         Admission::Admitted {
@@ -803,6 +818,7 @@ pub(crate) fn serve(principal: Principal, stream: std::os::unix::net::UnixStream
     match principal {
         Principal::Guest(guest) => crate::api::serve_guest_stream(guest, stream),
         Principal::Owner(owner) => crate::api::serve_owner_stream(owner, stream),
+        Principal::Mcp(mcp) => crate::api::serve_mcp_stream(mcp, stream),
     }
 }
 

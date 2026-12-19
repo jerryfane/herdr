@@ -11,6 +11,7 @@ pub mod gram;
 pub mod guest;
 pub mod integrations;
 pub mod machines;
+pub mod mcp;
 pub mod occupant;
 pub(crate) mod operations;
 pub mod owner_access;
@@ -39,6 +40,7 @@ pub use gram::*;
 pub use guest::*;
 pub use integrations::*;
 pub use machines::*;
+pub use mcp::*;
 pub use occupant::*;
 pub use owner_access::*;
 pub use pair::*;
@@ -338,6 +340,13 @@ operations::define_operations! {
     AgentTopicsDismissSuggestion(AgentTopicSuggestionTarget) => "agent.topics.dismiss_suggestion", false, false;
     /// Ask an omp agent to review its main conversation and suggest topics.
     AgentTopicsOrganise(AgentTopicsOrganiseParams) => "agent.topics.organise", false, false;
+    /// Owner only: scoped MCP grants for AI app connections (`mcp.grant.*`).
+    /// Never reachable by guests, MCP principals, owner browsers, federation
+    /// peers, or fenced callers.
+    McpGrantCreate(McpGrantCreateParams) => "mcp.grant.create", false, false;
+    McpGrantUpdate(McpGrantUpdateParams) => "mcp.grant.update", false, false;
+    McpGrantList(McpGrantListParams) => "mcp.grant.list", false, false;
+    McpGrantRevoke(McpGrantRevokeParams) => "mcp.grant.revoke", false, false;
 }
 
 impl Method {

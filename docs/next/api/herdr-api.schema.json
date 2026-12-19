@@ -4837,6 +4837,141 @@
           ],
           "type": "object"
         },
+        "McpAgentTarget": {
+          "description": "One agent allowed by an MCP grant.",
+          "properties": {
+            "agent_session": {
+              "description": "Optional harness session id to pin the grant to a specific session.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "terminal_id": {
+              "description": "Stable terminal id of the granted agent pane.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "terminal_id"
+          ],
+          "type": "object"
+        },
+        "McpGrantCreateParams": {
+          "description": "`mcp.grant.create`: create a named MCP grant bound to an X25519 `device_pub`\nand an explicit allowlist of agents.",
+          "properties": {
+            "agents": {
+              "description": "Explicit allowlist of agents this connection may list, read, and send to.",
+              "items": {
+                "$ref": "#/schemas/request/$defs/McpAgentTarget"
+              },
+              "type": "array"
+            },
+            "device_pub": {
+              "description": "The client's X25519 Noise public key, unpadded base64url of 32 bytes.",
+              "type": "string"
+            },
+            "label": {
+              "description": "Human-readable app/connection label (e.g. `\"Claude\"`, `\"omp\"`), 1 to 64\nprintable characters. Prompts arrive labeled `<label> (via MCP): `.",
+              "type": "string"
+            },
+            "machine": {
+              "description": "Saved SSH machine alias to route this call to.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "machine_label": {
+              "description": "Display label for this machine, 1 to 64 printable characters.",
+              "type": "string"
+            },
+            "ttl_secs": {
+              "description": "Optional grant lifetime in seconds (minimum 60). Absent means no expiry\nuntil revoked.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "label",
+            "device_pub",
+            "agents",
+            "machine_label"
+          ],
+          "type": "object"
+        },
+        "McpGrantListParams": {
+          "description": "`mcp.grant.list`: list MCP grants on this machine and its relay link state.",
+          "properties": {
+            "machine": {
+              "description": "Saved SSH machine alias to route this call to.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "McpGrantRevokeParams": {
+          "description": "`mcp.grant.revoke`: revoke one MCP grant and immediately close its live\nsessions with `guest_revoked`.",
+          "properties": {
+            "grant_id": {
+              "type": "string"
+            },
+            "machine": {
+              "description": "Saved SSH machine alias to route this call to.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "grant_id"
+          ],
+          "type": "object"
+        },
+        "McpGrantUpdateParams": {
+          "description": "`mcp.grant.update`: update an existing MCP grant's label and/or agent\nallowlist in place. Live sessions immediately reflect removed or added\nagents without re-handshaking.",
+          "properties": {
+            "agents": {
+              "description": "Replacement agent allowlist; unchanged when absent.",
+              "items": {
+                "$ref": "#/schemas/request/$defs/McpAgentTarget"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "grant_id": {
+              "type": "string"
+            },
+            "label": {
+              "description": "New connection label; unchanged when absent.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "machine": {
+              "description": "Saved SSH machine alias to route this call to.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "grant_id"
+          ],
+          "type": "object"
+        },
         "NotificationShowParams": {
           "properties": {
             "body": {
@@ -10975,6 +11110,71 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/AgentTopicsOrganiseParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Owner only: scoped MCP grants for AI app connections (`mcp.grant.*`).\nNever reachable by guests, MCP principals, owner browsers, federation\npeers, or fenced callers.",
+          "properties": {
+            "method": {
+              "const": "mcp.grant.create",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/McpGrantCreateParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "mcp.grant.update",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/McpGrantUpdateParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "mcp.grant.list",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/McpGrantListParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "mcp.grant.revoke",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/McpGrantRevokeParams"
             }
           },
           "required": [
@@ -18182,6 +18382,97 @@
           ],
           "type": "string"
         },
+        "McpAgentTarget": {
+          "description": "One agent allowed by an MCP grant.",
+          "properties": {
+            "agent_session": {
+              "description": "Optional harness session id to pin the grant to a specific session.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "terminal_id": {
+              "description": "Stable terminal id of the granted agent pane.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "terminal_id"
+          ],
+          "type": "object"
+        },
+        "McpGrantInfo": {
+          "description": "One MCP grant as returned by `mcp.grant.list` and `mcp.grant.update`.",
+          "properties": {
+            "agents": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/McpAgentTarget"
+              },
+              "type": "array"
+            },
+            "created_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "device_pub": {
+              "description": "The client's X25519 Noise public key, unpadded base64url.",
+              "type": "string"
+            },
+            "expires_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "fingerprint": {
+              "description": "`SHA256:` plus the first 8 bytes of SHA-256(device key), as for guests.",
+              "type": "string"
+            },
+            "grant_id": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            },
+            "last_seen_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "machine_label": {
+              "type": "string"
+            },
+            "revoked": {
+              "type": "boolean"
+            },
+            "updated_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "grant_id",
+            "label",
+            "device_pub",
+            "fingerprint",
+            "machine_label",
+            "agents",
+            "created_ms",
+            "revoked"
+          ],
+          "type": "object"
+        },
         "NotificationShowReason": {
           "enum": [
             "shown",
@@ -23188,6 +23479,119 @@
                 "type"
               ],
               "type": "object"
+            },
+            {
+              "description": "`mcp.grant.create`: a newly created scoped MCP grant plus this\nmachine's relay identity.",
+              "properties": {
+                "agents": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/McpAgentTarget"
+                  },
+                  "type": "array"
+                },
+                "fingerprint": {
+                  "type": "string"
+                },
+                "grant_id": {
+                  "type": "string"
+                },
+                "host_id": {
+                  "type": "string"
+                },
+                "node_pub": {
+                  "description": "This machine's X25519 Noise key, unpadded base64url of 32 bytes.",
+                  "type": "string"
+                },
+                "relay_url": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "mcp_grant_created",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "grant_id",
+                "fingerprint",
+                "host_id",
+                "node_pub",
+                "relay_url",
+                "agents"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`mcp.grant.update`: the MCP grant after updating its label or agents.",
+              "properties": {
+                "grant": {
+                  "$ref": "#/schemas/success_response/$defs/McpGrantInfo"
+                },
+                "type": {
+                  "const": "mcp_grant_updated",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "grant"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`mcp.grant.list`: MCP grants on this machine and its relay link state.",
+              "properties": {
+                "grants": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/McpGrantInfo"
+                  },
+                  "type": "array"
+                },
+                "link": {
+                  "$ref": "#/schemas/success_response/$defs/GuestLinkInfo"
+                },
+                "relay_url": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "mcp_grant_list",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "grants",
+                "relay_url",
+                "link"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`mcp.grant.revoke`: whether the grant was revoked and how many live\nsessions were closed.",
+              "properties": {
+                "closed_streams": {
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "grant_id": {
+                  "type": "string"
+                },
+                "revoked": {
+                  "type": "boolean"
+                },
+                "type": {
+                  "const": "mcp_grant_revoked",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "grant_id",
+                "revoked",
+                "closed_streams"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -23378,6 +23782,11 @@
               "type": "boolean"
             },
             "live_handoff": {
+              "type": "boolean"
+            },
+            "mcp_grants": {
+              "default": false,
+              "description": "Serves `mcp.grant.{create,update,list,revoke}` and accepts `\"mode\": \"mcp\"`\nrelay connections scoped to an explicit allowlist of agents. Served on\nUnix default sessions only.",
               "type": "boolean"
             },
             "owner_browser_origin": {

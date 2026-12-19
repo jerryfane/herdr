@@ -30,11 +30,11 @@ mod wait;
 pub use event_hub::EventHub;
 #[cfg(all(test, unix))]
 pub(crate) use server::prefix_remote_agent;
-#[cfg(unix)]
-pub(crate) use server::serve_guest_stream;
 pub use server::ServerHandle;
 pub(crate) use server::FEDERATION_MAX_RESPONSE_BYTES;
 pub(crate) use server::{api_method_name, start_server_with_stop_control};
+#[cfg(unix)]
+pub(crate) use server::{serve_guest_stream, serve_mcp_stream};
 #[cfg(unix)]
 pub(crate) use server::{serve_owner_stream, serves_gram};
 pub use status::{read_runtime_status_at, RuntimeStatus};
