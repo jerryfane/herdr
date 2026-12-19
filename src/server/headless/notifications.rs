@@ -658,20 +658,25 @@ impl HeadlessServer {
                             .map(|pane| pane.attached_terminal_id.to_string())
                     })
                 });
-                if matches!(&ev, AppEvent::PaneDied { .. })
-                    && !self
+                if let AppEvent::PaneDied { runtime_epoch, .. } = &ev {
+                    if !self
                         .app
                         .pending_worktree_remove_runtime_exits
                         .contains_key(&pane_id_val)
-                {
-                    if let Some(update) = self
-                        .app
-                        .state
-                        .publish_pane_process_exit_if_agent(pane_id_val, false)
+                        && !self.app.pane_is_hibernated(pane_id_val)
+                        && self
+                            .app
+                            .pane_runtime_epoch_matches(pane_id_val, *runtime_epoch)
                     {
-                        self.app.emit_pane_state_update(&update);
-                        self.forward_semantic_agent_notification(&update);
-                        self.forward_pane_state_update_notifications_to_clients(&update);
+                        if let Some(update) = self
+                            .app
+                            .state
+                            .publish_pane_process_exit_if_agent(pane_id_val, false)
+                        {
+                            self.app.emit_pane_state_update(&update);
+                            self.forward_semantic_agent_notification(&update);
+                            self.forward_pane_state_update_notifications_to_clients(&update);
+                        }
                     }
                 }
 

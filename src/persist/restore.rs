@@ -662,6 +662,16 @@ fn restore_tab(
             terminal.brokered_prompts = saved_brokered_prompts.clone();
             if let Some(session) = restored_agent_session {
                 terminal.set_persisted_agent_session(session);
+            } else if let Some((source, agent, session_ref)) = terminal
+                .hibernation
+                .as_ref()
+                .and_then(|hibernation| hibernation.plan.session())
+            {
+                terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                    source: source.to_string(),
+                    agent: agent.to_string(),
+                    session_ref,
+                });
             }
             if let Some(resume) = restored_agent_resume {
                 terminal.restore_reported_resume(resume);

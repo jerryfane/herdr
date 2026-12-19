@@ -504,6 +504,8 @@ mod tests {
                 text: String::new(),
                 revision: 0,
                 truncated: false,
+                hibernated: false,
+                hibernated_since_unix_ms: None,
             },
             lines,
             false,

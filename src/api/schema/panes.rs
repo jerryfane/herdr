@@ -1266,6 +1266,13 @@ pub struct PaneReadResult {
     pub text: String,
     pub revision: u64,
     pub truncated: bool,
+    /// The pane's idle agent is hibernated; `text` comes from its saved
+    /// scrollback history rather than a live terminal.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub hibernated: bool,
+    /// When the agent was hibernated, in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hibernated_since_unix_ms: Option<u64>,
 }
 
 /// Inclusive display-cell columns on a pane's current viewport.

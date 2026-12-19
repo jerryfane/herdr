@@ -736,6 +736,8 @@ impl AppEvent {
             | Self::HookMetadataReported { pane_id, .. }
             | Self::HookAuthorityCleared { pane_id, .. }
             | Self::HookAgentReleased { pane_id, .. }
+            | Self::AgentSessionReported { pane_id, .. }
+            | Self::AgentResumeReported { pane_id, .. }
             | Self::ReportedAgentShellReturned { pane_id, .. } => Some(*pane_id),
             _ => None,
         }
