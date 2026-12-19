@@ -500,6 +500,8 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         pane_hibernation: true,
         transcript_compacting: true,
         pane_show_tool: true,
+        fs_read_file: true,
+        guest_tools: false,
     })
 }
 
@@ -4912,6 +4914,8 @@ mod tests {
                 pane_hibernation: false,
                 transcript_compacting: false,
                 pane_show_tool: false,
+                fs_read_file: false,
+                guest_tools: false,
             }),
             None,
             None,
@@ -6565,6 +6569,7 @@ mod federation_tests {
             ("accounts.remove", Denied),
             ("agent.kinds", AllowedAt(Observe)),
             ("fs.list_dir", Denied),
+            ("fs.read_file", Denied),
             ("agent.prompt", AllowedAt(Interact)),
             ("agent.prompt_pinned", AllowedAt(Interact)),
             ("agent.wait", AllowedAt(Observe)),

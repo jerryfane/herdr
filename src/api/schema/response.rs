@@ -180,6 +180,12 @@ pub enum ResponseResult {
         path: String,
         entries: Vec<DirEntryInfo>,
     },
+    FileRead {
+        path: String,
+        name: String,
+        size: u64,
+        data_base64: String,
+    },
     AgentView {
         active: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -110,6 +110,7 @@ const TERMINAL: &[&str] = &[
     "agent.kinds",
     "agent.start",
     "fs.list_dir",
+    "fs.read_file",
     "pane.split",
     "pane.rename",
     "pane.close",
@@ -191,6 +192,7 @@ const TERMINAL_CAPABILITIES: &[&str] = &[
     "guest_relabel_rev",
     "guest_folder_share",
     "pane_hibernation",
+    "fs_read_file",
 ];
 
 /// The `agent.read` sources an owner browser may read: never the whole

@@ -1145,8 +1145,17 @@ impl AgyCursor {
 // Public entry point
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_SUPPRESS_CI_CHECKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn ci_checks_eligible(request: &PageRequest) -> bool {
-    !request.guest && request.subagent.is_none() && request.review.is_none()
+    #[cfg(test)]
+    if TEST_SUPPRESS_CI_CHECKS.with(|flag| flag.get()) {
+        return false;
+    }
+    request.subagent.is_none() && request.review.is_none()
 }
 
 fn reviews_eligible(request: &PageRequest) -> bool {
@@ -7941,19 +7950,27 @@ mod tests {
         );
         assert_eq!(owner_uncached.ci_checks[0].id, PR_ID);
 
-        // Guest path omits CI cards (catches bypassed guest guard).
+        // Guest path also receives CI cards for the granted agent (owner decision 2026-12-19).
         let guest_req = PageRequest {
             guest: true,
             ..PageRequest::default()
         };
-        assert!(read_page(&parent_path, &guest_req)
-            .unwrap()
-            .ci_checks
-            .is_empty());
-        assert!(read_page_uncached(&parent_path, &guest_req)
-            .unwrap()
-            .ci_checks
-            .is_empty());
+        let guest_cached = read_page(&parent_path, &guest_req).unwrap();
+        assert_eq!(
+            guest_cached.ci_checks.len(),
+            1,
+            "{:?}",
+            guest_cached.ci_checks
+        );
+        assert_eq!(guest_cached.ci_checks[0].id, PR_ID);
+        let guest_uncached = read_page_uncached(&parent_path, &guest_req).unwrap();
+        assert_eq!(
+            guest_uncached.ci_checks.len(),
+            1,
+            "{:?}",
+            guest_uncached.ci_checks
+        );
+        assert_eq!(guest_uncached.ci_checks[0].id, PR_ID);
 
         // Subagent path omits CI cards (catches bypassed subagent guard).
         let sub_req = PageRequest {
@@ -9109,13 +9126,18 @@ mod tests {
                 model_idx += 1;
             }
 
-            // Use `guest: true` on `read_page` so the 250-iteration fuzz test
-            // never spawns live GitHub API requests, and compare `collect_ci_mentions`
-            // directly against an uncached full load.
-            let req = PageRequest {
-                guest: true,
-                ..PageRequest::default()
-            };
+            // Suppress live GitHub API requests during the 250-iteration fuzz
+            // test, and compare `collect_ci_mentions` directly against an
+            // uncached full load.
+            struct SuppressCiGuard;
+            impl Drop for SuppressCiGuard {
+                fn drop(&mut self) {
+                    TEST_SUPPRESS_CI_CHECKS.with(|flag| flag.set(false));
+                }
+            }
+            TEST_SUPPRESS_CI_CHECKS.with(|flag| flag.set(true));
+            let _suppress_ci = SuppressCiGuard;
+            let req = PageRequest::default();
             let cached_page = read_page(&db_path, &req).unwrap();
             let fresh_page = read_page_uncached(&db_path, &req).unwrap();
             assert_eq!(

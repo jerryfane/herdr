@@ -2073,6 +2073,7 @@ impl App {
             }
             Method::AgentKinds(_) => return self.handle_agent_kinds(request.id),
             Method::FsListDir(params) => return self.handle_fs_list_dir(request.id, params),
+            Method::FsReadFile(params) => return self.handle_fs_read_file(request.id, params),
             Method::AgentPrompt(_) | Method::AgentPromptPinned(_) => {
                 return responses::encode_error(
                     request.id,
@@ -2407,6 +2408,162 @@ impl App {
             .into_owned();
 
         responses::encode_success(id, ResponseResult::DirList { path, entries })
+    }
+
+    /// `fs.read_file` — read one bounded regular file (read-only), for
+    /// previewing files mentioned in chat or browsed in the Files tab.
+    fn handle_fs_read_file(
+        &self,
+        id: String,
+        params: crate::api::schema::FsReadFileParams,
+    ) -> String {
+        use std::io::Read as _;
+
+        use base64::Engine as _;
+
+        use crate::api::schema::ResponseResult;
+
+        const DEFAULT_MAX_BYTES: u64 = 2 * 1024 * 1024;
+        const HARD_MAX_BYTES: u64 = 10 * 1024 * 1024;
+
+        let raw = params.path.trim();
+        if raw.is_empty() || raw.contains('\0') {
+            return responses::encode_error(id, "invalid_params", "path must be non-empty");
+        }
+
+        let resolved = if !std::path::Path::new(raw).is_absolute()
+            && !raw.starts_with('~')
+            && params.target.is_some()
+        {
+            let target = params.target.as_deref().unwrap_or_default();
+            let resolved_target = match self.resolve_agent_target(target) {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    let body = self.agent_target_error_body(err);
+                    return responses::encode_error(id, &body.code, body.message);
+                }
+            };
+            let cwd = self
+                .lookup_runtime(resolved_target.ws_idx, resolved_target.pane_id)
+                .and_then(|(rt, _)| rt.cwd())
+                .or_else(|| {
+                    self.state
+                        .workspaces
+                        .get(resolved_target.ws_idx)
+                        .and_then(|ws| ws.terminal_id(resolved_target.pane_id))
+                        .and_then(|tid| self.state.terminals.get(tid))
+                        .filter(|t| !t.cwd.as_os_str().is_empty())
+                        .map(|t| t.cwd.clone())
+                });
+            let Some(cwd) = cwd else {
+                return responses::encode_error(
+                    id,
+                    "invalid_params",
+                    "target agent has no working directory",
+                );
+            };
+            cwd.join(raw)
+        } else {
+            resolve_list_dir_path(Some(raw))
+        };
+
+        let canonical = match std::fs::canonicalize(&resolved) {
+            Ok(path) => path,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return responses::encode_error(
+                    id,
+                    "not_found",
+                    format!("{} not found", resolved.display()),
+                );
+            }
+            Err(err) => {
+                return responses::encode_error(
+                    id,
+                    "read_failed",
+                    format!("failed to resolve {}: {err}", resolved.display()),
+                );
+            }
+        };
+
+        let file = match std::fs::File::open(&canonical) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return responses::encode_error(
+                    id,
+                    "not_found",
+                    format!("{} not found", canonical.display()),
+                );
+            }
+            Err(err) => {
+                return responses::encode_error(
+                    id,
+                    "read_failed",
+                    format!("failed to open {}: {err}", canonical.display()),
+                );
+            }
+        };
+
+        let metadata = match file.metadata() {
+            Ok(metadata) => metadata,
+            Err(err) => {
+                return responses::encode_error(
+                    id,
+                    "read_failed",
+                    format!("failed to stat {}: {err}", canonical.display()),
+                );
+            }
+        };
+        if !metadata.is_file() {
+            return responses::encode_error(
+                id,
+                "not_a_file",
+                format!("{} is not a regular file", canonical.display()),
+            );
+        }
+
+        let limit = params
+            .max_bytes
+            .unwrap_or(DEFAULT_MAX_BYTES)
+            .clamp(1, HARD_MAX_BYTES);
+        if metadata.len() > limit {
+            return responses::encode_error(
+                id,
+                "file_too_large",
+                format!("file exceeds {limit} byte limit"),
+            );
+        }
+
+        let mut bytes = Vec::with_capacity(metadata.len().min(limit) as usize);
+        if let Err(err) = file.take(limit + 1).read_to_end(&mut bytes) {
+            return responses::encode_error(
+                id,
+                "read_failed",
+                format!("failed to read {}: {err}", canonical.display()),
+            );
+        }
+        if bytes.len() as u64 > limit {
+            return responses::encode_error(
+                id,
+                "file_too_large",
+                format!("file exceeds {limit} byte limit"),
+            );
+        }
+
+        let name = canonical
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let size = bytes.len() as u64;
+        let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        responses::encode_success(
+            id,
+            ResponseResult::FileRead {
+                path: canonical.to_string_lossy().into_owned(),
+                name,
+                size,
+                data_base64,
+            },
+        )
     }
 
     fn handle_notification_show(
@@ -4042,6 +4199,7 @@ mod tests {
             id: "req".into(),
             method: crate::api::schema::Method::FsListDir(crate::api::schema::FsListDirParams {
                 path: Some(dir.display().to_string()),
+                target: None,
             }),
         };
         let value: serde_json::Value =
@@ -4083,6 +4241,7 @@ mod tests {
             id: "req".into(),
             method: crate::api::schema::Method::FsListDir(crate::api::schema::FsListDirParams {
                 path: Some(file.display().to_string()),
+                target: None,
             }),
         };
         let value: serde_json::Value =

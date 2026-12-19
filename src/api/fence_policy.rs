@@ -117,6 +117,7 @@ const READ: &[&str] = &[
     "tab.get",
     "worktree.list",
     "fs.list_dir",
+    "fs.read_file",
     "machine.status",
     "plugin.list",
     "plugin.action.list",
