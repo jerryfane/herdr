@@ -475,6 +475,7 @@ mod tests {
                 transcript_images: false,
                 pane_hibernation: false,
                 transcript_compacting: false,
+                pane_show_tool: false,
             }),
         }
     }

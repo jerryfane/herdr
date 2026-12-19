@@ -47,6 +47,7 @@ pub(super) fn command() -> Command {
         .subcommand(agent_command())
         .subcommand(super::fence::command())
         .subcommand(pane_command())
+        .subcommand(super::show::command())
         .subcommand(pair_command())
         .subcommand(terminal_command())
         .subcommand(session_command())

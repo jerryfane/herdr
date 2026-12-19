@@ -127,6 +127,10 @@ pub enum Subscription {
     /// (servers advertising `pane_hibernation`).
     #[serde(rename = "pane.wake_failed")]
     PaneWakeFailed {},
+    /// An agent asked connected clients to open the tools panel on its pane
+    /// (servers advertising `pane_show_tool`).
+    #[serde(rename = "pane.tool_requested")]
+    PaneToolRequested {},
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -270,6 +274,7 @@ pub enum EventKind {
     PaneHibernated,
     PaneWoke,
     PaneWakeFailed,
+    PaneToolRequested,
 }
 
 impl EventKind {
@@ -308,6 +313,7 @@ impl EventKind {
             EventKind::PaneHibernated => "pane.hibernated",
             EventKind::PaneWoke => "pane.woke",
             EventKind::PaneWakeFailed => "pane.wake_failed",
+            EventKind::PaneToolRequested => "pane.tool_requested",
         }
     }
 }
@@ -347,6 +353,7 @@ pub const KNOWN_EVENT_KINDS: &[EventKind] = &[
     EventKind::PaneHibernated,
     EventKind::PaneWoke,
     EventKind::PaneWakeFailed,
+    EventKind::PaneToolRequested,
 ];
 
 pub const PLUGIN_HOOK_EVENT_KINDS: &[EventKind] = &[
@@ -790,5 +797,17 @@ pub enum EventData {
         agent: Option<String>,
         error: String,
         attempts: u32,
+    },
+    /// An agent in `pane_id` asked connected clients to open the tools panel
+    /// (`pane.tool_requested`).
+    PaneToolRequested {
+        pane_id: String,
+        tool: super::panes::PaneToolKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal_id: Option<String>,
+        /// Unix timestamp in milliseconds when the request was emitted.
+        requested_at_ms: u64,
     },
 }

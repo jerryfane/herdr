@@ -772,6 +772,16 @@ pub(crate) fn qualify_remote_event(
             qualify_id(alias, pane_id)?;
             qualify_id(alias, workspace_id)?;
         }
+        EventData::PaneToolRequested {
+            pane_id,
+            terminal_id,
+            ..
+        } => {
+            qualify_id(alias, pane_id)?;
+            if let Some(terminal_id) = terminal_id {
+                qualify_id(alias, terminal_id)?;
+            }
+        }
         EventData::PaneMoved {
             previous_pane_id,
             previous_workspace_id,
@@ -953,6 +963,10 @@ mod tests {
             EventKind::PaneWakeFailed => json!({
                 "type": "pane_wake_failed", "pane_id": "w1:p1", "workspace_id": "w1",
                 "agent": "omp", "error": "agent did not start", "attempts": 3,
+            }),
+            EventKind::PaneToolRequested => json!({
+                "type": "pane_tool_requested", "pane_id": "w1:p1", "tool": "terminal",
+                "terminal_id": "w1:p2", "requested_at_ms": 1,
             }),
         };
         EventEnvelope {

@@ -164,6 +164,7 @@ const TABLE: &[(&str, &str)] = &[
     ("pane.hibernate", "terminal"),
     ("pane.wake", "terminal"),
     ("pane.set_hibernate_pin", "terminal"),
+    ("pane.show_tool", "-"),
     ("pane.read", "terminal"),
     ("pane.history", "chat"),
     ("pane.stream", "chat"),

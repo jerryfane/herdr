@@ -2705,6 +2705,7 @@ mod tests {
                 transcript_images: false,
                 pane_hibernation: false,
                 transcript_compacting: false,
+                pane_show_tool: false,
             }),
         };
         let missing_baseline = crate::api::RuntimeStatus {
@@ -2828,6 +2829,7 @@ mod tests {
                     transcript_images: false,
                     pane_hibernation: false,
                     transcript_compacting: false,
+                    pane_show_tool: false,
                 }),
             },
         };
@@ -3138,6 +3140,7 @@ mod tests {
                     transcript_images: false,
                     pane_hibernation: false,
                     transcript_compacting: false,
+                    pane_show_tool: false,
                 }),
             },
         };

@@ -2282,6 +2282,9 @@ impl App {
             Method::PaneSetHibernatePin(params) => {
                 return self.handle_pane_set_hibernate_pin(request.id, params);
             }
+            Method::PaneShowTool(params) => {
+                return self.handle_pane_show_tool(request.id, params);
+            }
             Method::IntegrationList(_) => {
                 return self.handle_integration_list(request.id);
             }

@@ -371,6 +371,9 @@ impl ActiveSubscription {
             Subscription::PaneHibernated {} => Ok(event_subscription(EventKind::PaneHibernated)),
             Subscription::PaneWoke {} => Ok(event_subscription(EventKind::PaneWoke)),
             Subscription::PaneWakeFailed {} => Ok(event_subscription(EventKind::PaneWakeFailed)),
+            Subscription::PaneToolRequested {} => {
+                Ok(event_subscription(EventKind::PaneToolRequested))
+            }
             Subscription::PaneOutputMatched {
                 pane_id,
                 source,

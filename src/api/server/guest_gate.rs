@@ -676,8 +676,39 @@ fn project_pong(result: ResponseResult) -> Option<serde_json::Value> {
         "type": "pong",
         "version": version,
         "protocol": protocol,
-        "capabilities": {"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true, "transcript_origin_updates": true, "transcript_images": true, "transcript_compacting": true},
+        "capabilities": {"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true, "transcript_origin_updates": true, "transcript_images": true, "transcript_compacting": true, "pane_show_tool": true},
     }))
+}
+
+/// Only forward `pane.tool_requested` events for a pane currently granted to
+/// `guest`. For `tool: terminal`, `terminal_id` must also name a pane currently
+/// granted to `guest`; otherwise the event is dropped.
+fn guest_allows_tool_requested_payload(
+    guest: &GuestPrincipal,
+    api_tx: &ApiRequestSender,
+    payload: &crate::api::schema::SubscriptionStreamPayload,
+) -> bool {
+    let crate::api::schema::SubscriptionStreamPayload::Event(envelope) = payload else {
+        return false;
+    };
+    let crate::api::schema::EventData::PaneToolRequested {
+        pane_id,
+        tool,
+        terminal_id,
+        ..
+    } = &envelope.data
+    else {
+        return false;
+    };
+    if !matches!(resolve_target(guest, pane_id, api_tx), TargetState::Live(_)) {
+        return false;
+    }
+    if *tool == crate::api::schema::PaneToolKind::Terminal {
+        return terminal_id
+            .as_deref()
+            .is_some_and(|tid| matches!(resolve_target(guest, tid, api_tx), TargetState::Live(_)));
+    }
+    true
 }
 
 /// A guest's `agent.topics.*` reply: the agent's topics or the outcome of
@@ -1607,6 +1638,46 @@ fn serve_request(
                 api_tx,
                 running,
                 Some(&mut watch),
+            )
+        }
+        Method::EventsSubscribe(mut params) => {
+            if params.subscriptions.is_empty()
+                || !params.subscriptions.iter().all(|subscription| {
+                    matches!(
+                        subscription,
+                        crate::api::schema::Subscription::PaneToolRequested {}
+                    )
+                })
+            {
+                return forbidden(stream);
+            }
+            ends.set(true);
+            params.local_only = true;
+            let mut last_store_check = Instant::now();
+            let mut watch = || -> Option<String> {
+                let store_due = last_store_check.elapsed() >= WATCH_INTERVAL;
+                if store_due {
+                    last_store_check = Instant::now();
+                }
+                if live.revoked() || (store_due && is_revoked(guest, live)) {
+                    return Some(guest_error(&id, "guest_revoked"));
+                }
+                None
+            };
+            let mut event_filter =
+                |payload: &crate::api::schema::SubscriptionStreamPayload| -> bool {
+                    guest_allows_tool_requested_payload(guest, api_tx, payload)
+                };
+            super::stream_subscriptions_watched_filtered(
+                stream,
+                id.clone(),
+                params,
+                api_tx,
+                event_hub,
+                running,
+                super::SUBSCRIPTION_HEARTBEAT_INTERVAL,
+                Some(&mut watch),
+                Some(&mut event_filter),
             )
         }
         Method::AgentPrompt(mut params) => {
@@ -4404,6 +4475,8 @@ pub(super) mod tests {
             json!({"id": "d", "method": "pane.send_input", "params": {"pane_id": pane, "text": "x"}}),
             json!({"id": "d", "method": "pane.resize", "params": {"pane_id": pane, "direction": "right"}}),
             json!({"id": "d", "method": "pane.input.stream", "params": {"pane_id": pane}}),
+            json!({"id": "d", "method": "pane.show_tool", "params": {"pane_id": pane, "tool": "files"}}),
+            json!({"id": "d", "method": "events.subscribe", "params": {"subscriptions": [{"type": "pane.focused"}]}}),
             json!({"id": "d", "method": "gram.list", "params": {}}),
             json!({"id": "d", "method": "gram.get_file", "params": {"id": "gram-1"}}),
             json!({"id": "d", "method": "guest.list", "params": {}}),
@@ -5695,6 +5768,98 @@ pub(super) mod tests {
         handle.join().unwrap();
         let audit = crate::guest::audit::read(&guest.dir, Some(&guest.guest_id), None, 5).unwrap();
         assert_eq!(audit[0].event, GuestAuditEvent::Paused);
+    }
+
+    #[test]
+    fn guest_receives_pane_tool_requested_only_for_granted_pane_and_granted_terminal() {
+        let harness = start("tool-requested");
+        let guest = harness.admit();
+        let granted_pane = harness.pane_ids[0].clone();
+        let other_pane = harness.pane_ids[1].clone();
+
+        let (mut reader, handle) = harness.open(
+            &guest,
+            json!({
+                "id": "sub_tool",
+                "method": "events.subscribe",
+                "params": {
+                    "subscriptions": [{"type": "pane.tool_requested"}]
+                }
+            }),
+        );
+        let mut ack_line = String::new();
+        reader.read_line(&mut ack_line).unwrap();
+        let ack: Value = serde_json::from_str(&ack_line).unwrap();
+        assert_eq!(ack["result"]["type"], "subscription_started", "{ack}");
+
+        // 1) Another pane's event -> must be dropped.
+        harness.event_hub.push(crate::api::schema::EventEnvelope {
+            event: crate::api::schema::EventKind::PaneToolRequested,
+            data: crate::api::schema::EventData::PaneToolRequested {
+                pane_id: other_pane.clone(),
+                tool: crate::api::schema::PaneToolKind::Prompts,
+                path: None,
+                terminal_id: None,
+                requested_at_ms: 1001,
+            },
+        });
+
+        // 2) Granted pane asking to show an ungranted terminal -> must be dropped.
+        harness.event_hub.push(crate::api::schema::EventEnvelope {
+            event: crate::api::schema::EventKind::PaneToolRequested,
+            data: crate::api::schema::EventData::PaneToolRequested {
+                pane_id: granted_pane.clone(),
+                tool: crate::api::schema::PaneToolKind::Terminal,
+                path: None,
+                terminal_id: Some(other_pane),
+                requested_at_ms: 1002,
+            },
+        });
+
+        // 3) Granted pane asking to show its own granted terminal -> must be delivered.
+        harness.event_hub.push(crate::api::schema::EventEnvelope {
+            event: crate::api::schema::EventKind::PaneToolRequested,
+            data: crate::api::schema::EventData::PaneToolRequested {
+                pane_id: granted_pane.clone(),
+                tool: crate::api::schema::PaneToolKind::Terminal,
+                path: None,
+                terminal_id: Some(granted_pane.clone()),
+                requested_at_ms: 1003,
+            },
+        });
+
+        // 4) Granted pane asking to open Files -> must be delivered.
+        harness.event_hub.push(crate::api::schema::EventEnvelope {
+            event: crate::api::schema::EventKind::PaneToolRequested,
+            data: crate::api::schema::EventData::PaneToolRequested {
+                pane_id: granted_pane.clone(),
+                tool: crate::api::schema::PaneToolKind::Files,
+                path: None,
+                terminal_id: None,
+                requested_at_ms: 1004,
+            },
+        });
+
+        let mut line1 = String::new();
+        reader.read_line(&mut line1).unwrap();
+        let ev1: Value = serde_json::from_str(&line1).unwrap();
+        assert_eq!(ev1["event"], "pane_tool_requested", "{ev1}");
+        assert_eq!(ev1["data"]["pane_id"], granted_pane, "{ev1}");
+        assert_eq!(ev1["data"]["tool"], "terminal", "{ev1}");
+        assert_eq!(ev1["data"]["terminal_id"], granted_pane, "{ev1}");
+        assert_eq!(ev1["data"]["requested_at_ms"], 1003, "{ev1}");
+
+        let mut line2 = String::new();
+        reader.read_line(&mut line2).unwrap();
+        let ev2: Value = serde_json::from_str(&line2).unwrap();
+        assert_eq!(ev2["event"], "pane_tool_requested", "{ev2}");
+        assert_eq!(ev2["data"]["pane_id"], granted_pane, "{ev2}");
+        assert_eq!(ev2["data"]["tool"], "files", "{ev2}");
+        assert!(ev2["data"].get("terminal_id").is_none(), "{ev2}");
+        assert_eq!(ev2["data"]["requested_at_ms"], 1004, "{ev2}");
+
+        drop(reader);
+        handle.join().unwrap();
     }
 
     #[test]
@@ -7189,7 +7354,7 @@ pub(super) mod tests {
         );
         assert_eq!(
             pong[0]["result"]["capabilities"],
-            json!({"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true, "transcript_origin_updates": true, "transcript_images": true, "transcript_compacting": true}),
+            json!({"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true, "transcript_origin_updates": true, "transcript_images": true, "transcript_compacting": true, "pane_show_tool": true}),
             "only what the gate serves"
         );
 
