@@ -506,6 +506,7 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         mcp_grants: crate::guest::session_serves_guests(crate::session::active_name().as_deref()),
         #[cfg(not(unix))]
         mcp_grants: false,
+        gitmoot_message_show: true,
     })
 }
 
@@ -3344,6 +3345,30 @@ fn handle_request_with_input_guarded(
         .unwrap_or_else(|_| "{}".to_string());
     }
 
+    // Subprocess-bound (`gitmoot message show`), so it is answered on this
+    // connection's thread and never reaches the app loop. Guests, MCP
+    // principals, and federation peers are refused before this point; owner
+    // browsers are allowed because they are the owner reading gitmoot notes.
+    if let Method::GitmootMessageShow(params) = &request.method {
+        return match crate::agent_transcript::show_gitmoot_message(&params.id) {
+            Ok(msg) => serde_json::to_string(&SuccessResponse {
+                id: request.id,
+                result: ResponseResult::GitmootMessage {
+                    id: msg.id,
+                    thread_id: msg.thread_id,
+                    reply_to: msg.reply_to,
+                    from: msg.from,
+                    to: msg.to,
+                    message: msg.message,
+                    created_at: msg.created_at,
+                    kind: msg.kind,
+                },
+            })
+            .unwrap_or_else(|_| "{}".to_string()),
+            Err(err) => error_response_json(request.id, err.code(), err.to_string()),
+        };
+    }
+
     if matches!(&request.method, Method::ClientShellSurfaceSet(_)) {
         return error_response_json(
             request.id,
@@ -4931,6 +4956,7 @@ mod tests {
                 fs_read_file: false,
                 guest_tools: false,
                 mcp_grants: false,
+                gitmoot_message_show: false,
             }),
             None,
             None,
@@ -6521,6 +6547,7 @@ mod federation_tests {
             ("mcp.grant.update", Denied),
             ("mcp.grant.list", Denied),
             ("mcp.grant.revoke", Denied),
+            ("gitmoot.message.show", Denied),
             ("pair.add_key", Denied),
             ("pair.keys.list", Denied),
             ("pair.keys.remove", Denied),

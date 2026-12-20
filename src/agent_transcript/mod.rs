@@ -12,6 +12,7 @@ pub(crate) mod background_work;
 mod ci_checks;
 mod file_identity;
 mod gitmoot_reviews;
+pub(crate) use gitmoot_reviews::show_message as show_gitmoot_message;
 mod history;
 mod index;
 pub(crate) mod inline_images;
@@ -1820,6 +1821,7 @@ impl View<'_> {
                                 title: note.title,
                                 from: note.from,
                                 body: note.body,
+                                message_ids: note.message_ids,
                             });
                         }
                     }

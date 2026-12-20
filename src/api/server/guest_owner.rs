@@ -512,6 +512,11 @@ mod tests {
             serde_json::json!(true),
             "default capabilities must advertise mcp_grants"
         );
+        assert_eq!(
+            caps["gitmoot_message_show"],
+            serde_json::json!(true),
+            "default capabilities must advertise gitmoot_message_show"
+        );
 
         // `guest.invite.create` accepts `folder_id` without `target`.
         let req: Request = serde_json::from_value(serde_json::json!({

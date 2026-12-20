@@ -1342,6 +1342,7 @@ fn success_response_round_trips() {
                 fs_read_file: false,
                 guest_tools: false,
                 mcp_grants: false,
+                gitmoot_message_show: false,
             }),
         },
     };

@@ -173,8 +173,12 @@ impl Runner for Cli {
                 .ok()
                 .and_then(Result::ok)
                 .unwrap_or_default();
-            if String::from_utf8_lossy(&stderr).contains(NO_TRANSCRIPT) {
+            let stderr_text = String::from_utf8_lossy(&stderr);
+            if stderr_text.contains(NO_TRANSCRIPT) {
                 return Err(io::Error::other(NoTranscript));
+            }
+            if stderr_text.to_ascii_lowercase().contains(MESSAGE_NOT_FOUND) {
+                return Err(io::Error::other(MessageNotFound));
             }
             return Err(io::Error::other(format!("gitmoot exited with {status}")));
         }
@@ -204,6 +208,152 @@ impl std::fmt::Display for NoTranscript {
 }
 
 impl std::error::Error for NoTranscript {}
+
+/// What `gitmoot message show` says on stderr when the message does not exist
+/// or is not visible.
+const MESSAGE_NOT_FOUND: &str = "message not found";
+
+/// gitmoot confirmed the requested message was not found.
+#[derive(Debug)]
+struct MessageNotFound;
+
+impl std::fmt::Display for MessageNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("gitmoot message not found")
+    }
+}
+
+impl std::error::Error for MessageNotFound {}
+
+/// Maximum message body size returned by `gitmoot.message.show` (256 KiB).
+const MAX_MESSAGE_BYTES: usize = 256 * 1024;
+
+/// A single gitmoot message returned by `gitmoot message show <id> --json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GitmootMessage {
+    pub(crate) id: String,
+    pub(crate) thread_id: Option<String>,
+    pub(crate) reply_to: Option<String>,
+    pub(crate) from: String,
+    pub(crate) to: String,
+    pub(crate) message: String,
+    pub(crate) created_at: String,
+    pub(crate) kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GitmootMessageError {
+    InvalidId(String),
+    Missing(String),
+    NotFound(String),
+    Failed(String),
+}
+
+impl GitmootMessageError {
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidId(_) => "invalid_params",
+            Self::Missing(_) => "gitmoot_missing",
+            Self::NotFound(_) => "gitmoot_message_not_found",
+            Self::Failed(_) => "gitmoot_failed",
+        }
+    }
+}
+
+impl std::fmt::Display for GitmootMessageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidId(msg) | Self::Missing(msg) | Self::NotFound(msg) | Self::Failed(msg) => {
+                f.write_str(msg)
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RawGitmootMessage {
+    #[serde(default)]
+    id: Option<Value>,
+    #[serde(default)]
+    thread_id: Option<Value>,
+    #[serde(default)]
+    reply_to: Option<Value>,
+    #[serde(default)]
+    from: String,
+    #[serde(default)]
+    to: String,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    kind: String,
+}
+
+fn json_message_id(value: Option<Value>) -> Option<String> {
+    match value? {
+        Value::Number(n) => n.as_u64().filter(|&v| v > 0).map(|v| v.to_string()),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty() && trimmed != "0").then(|| trimmed.to_owned())
+        }
+        _ => None,
+    }
+}
+
+fn truncate_utf8_bytes(mut s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    s
+}
+
+pub(crate) fn show_message(id: &str) -> Result<GitmootMessage, GitmootMessageError> {
+    show_message_with(default_gitmoot().runner.as_ref(), id)
+}
+
+fn show_message_with(runner: &dyn Runner, id: &str) -> Result<GitmootMessage, GitmootMessageError> {
+    if !normalize::is_message_id(id) {
+        return Err(GitmootMessageError::InvalidId(
+            "message id must be 1 to 20 digits".into(),
+        ));
+    }
+    let stdout = runner
+        .run(&["message", "show", id, "--json"], SHOW_TIMEOUT)
+        .map_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                GitmootMessageError::Missing("gitmoot is not installed or not on PATH".into())
+            } else if err
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<MessageNotFound>())
+                .is_some()
+            {
+                GitmootMessageError::NotFound(format!("gitmoot message {id} not found"))
+            } else {
+                GitmootMessageError::Failed(err.to_string())
+            }
+        })?;
+    let raw: RawGitmootMessage = serde_json::from_slice(&stdout).map_err(|err| {
+        GitmootMessageError::Failed(format!("failed to parse gitmoot message JSON: {err}"))
+    })?;
+    let msg_id = json_message_id(raw.id)
+        .ok_or_else(|| GitmootMessageError::Failed("gitmoot message JSON missing id".into()))?;
+    Ok(GitmootMessage {
+        id: msg_id,
+        thread_id: json_message_id(raw.thread_id),
+        reply_to: json_message_id(raw.reply_to),
+        from: raw.from,
+        to: raw.to,
+        message: truncate_utf8_bytes(raw.message, MAX_MESSAGE_BYTES),
+        created_at: raw.created_at,
+        kind: raw.kind,
+    })
+}
 
 /// Reads `pipe` to its end on its own thread, so a full pipe never stalls
 /// the child while the caller waits for its exit.
@@ -5636,5 +5786,138 @@ mod tests {
         assert_eq!(ids(&listed), vec!["local-review-json-esc-92"]);
         assert_eq!(listed[0].pull_request, Some(92));
         let _ = std::fs::remove_dir_all(&gm.dir);
+    }
+
+    type MessageRunnerFn = Box<dyn Fn(&[&str], Duration) -> io::Result<Vec<u8>> + Send + Sync>;
+
+    struct MessageRunner {
+        result: MessageRunnerFn,
+    }
+
+    impl Runner for MessageRunner {
+        fn run(&self, args: &[&str], timeout: Duration) -> io::Result<Vec<u8>> {
+            (self.result)(args, timeout)
+        }
+    }
+
+    #[test]
+    fn show_message_validates_id() {
+        let runner = MessageRunner {
+            result: Box::new(|_, _| panic!("runner must not be called for invalid id")),
+        };
+        for bad in [
+            "",
+            "abc",
+            "-1",
+            "42 ",
+            " 42",
+            "42/foo",
+            "42;rm",
+            "123456789012345678901", // 21 digits
+        ] {
+            let err = show_message_with(&runner, bad).unwrap_err();
+            assert_eq!(err.code(), "invalid_params", "id={bad:?}");
+        }
+    }
+
+    #[test]
+    fn show_message_success_and_size_cap() {
+        let big = "a".repeat(MAX_MESSAGE_BYTES + 1024);
+        let payload = json!({
+            "id": 702409,
+            "thread_id": 702400,
+            "reply_to": 702401,
+            "from": "jarvis",
+            "to": "herdr-app",
+            "message": big,
+            "created_at": "2026-12-20T12:00:00Z",
+            "kind": "message",
+        });
+        let runner = MessageRunner {
+            result: Box::new(move |args, _timeout| {
+                assert_eq!(args, &["message", "show", "702409", "--json"]);
+                Ok(payload.to_string().into_bytes())
+            }),
+        };
+        let msg = show_message_with(&runner, "702409").unwrap();
+        assert_eq!(msg.id, "702409");
+        assert_eq!(msg.thread_id.as_deref(), Some("702400"));
+        assert_eq!(msg.reply_to.as_deref(), Some("702401"));
+        assert_eq!(msg.from, "jarvis");
+        assert_eq!(msg.to, "herdr-app");
+        assert_eq!(msg.created_at, "2026-12-20T12:00:00Z");
+        assert_eq!(msg.kind, "message");
+        assert_eq!(msg.message.len(), MAX_MESSAGE_BYTES);
+    }
+
+    #[test]
+    fn show_message_omits_zero_thread_and_reply_to() {
+        let payload = json!({
+            "id": 42,
+            "thread_id": 0,
+            "from": "owner",
+            "to": "jarvis",
+            "message": "hello",
+            "created_at": "2026-12-20T12:00:00Z",
+            "kind": "message",
+        });
+        let runner = MessageRunner {
+            result: Box::new(move |_, _| Ok(payload.to_string().into_bytes())),
+        };
+        let msg = show_message_with(&runner, "42").unwrap();
+        assert_eq!(msg.id, "42");
+        assert_eq!(msg.thread_id, None);
+        assert_eq!(msg.reply_to, None);
+        assert_eq!(msg.message, "hello");
+    }
+
+    #[test]
+    fn show_message_maps_missing_not_found_and_timeout() {
+        let missing = Missing;
+        let err = show_message_with(&missing, "42").unwrap_err();
+        assert_eq!(err.code(), "gitmoot_missing");
+
+        let not_found = MessageRunner {
+            result: Box::new(|_, _| Err(io::Error::other(MessageNotFound))),
+        };
+        let err = show_message_with(&not_found, "42").unwrap_err();
+        assert_eq!(err.code(), "gitmoot_message_not_found");
+
+        let timed_out = MessageRunner {
+            result: Box::new(|_, _| Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"))),
+        };
+        let err = show_message_with(&timed_out, "42").unwrap_err();
+        assert_eq!(err.code(), "gitmoot_failed");
+
+        let failed = MessageRunner {
+            result: Box::new(|_, _| Err(io::Error::other("gitmoot exited with exit status: 1"))),
+        };
+        let err = show_message_with(&failed, "42").unwrap_err();
+        assert_eq!(err.code(), "gitmoot_failed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_runner_maps_not_found_stderr_for_show_message() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("herdr-gitmoot-msg-cli-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-gitmoot");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho 'message: message not found or not visible to this role' >&2\nexit 1\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let cli = Cli(script);
+        let err = show_message_with(&cli, "999999").unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(err.code(), "gitmoot_message_not_found");
     }
 }

@@ -598,6 +598,153 @@ pub(super) struct Note {
     pub(super) title: String,
     pub(super) from: Option<String>,
     pub(super) body: String,
+    pub(super) message_ids: Vec<String>,
+}
+
+/// Maximum number of gitmoot message IDs attached to a single note entry.
+const NOTE_MAX_MESSAGE_IDS: usize = 16;
+
+/// Valid gitmoot message ID: 1 to 20 ASCII digits.
+pub(super) fn is_message_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn push_message_id(out: &mut Vec<String>, candidate: &str) {
+    let candidate = candidate.trim();
+    if out.len() < NOTE_MAX_MESSAGE_IDS
+        && is_message_id(candidate)
+        && !out.iter().any(|existing| existing == candidate)
+    {
+        out.push(candidate.to_owned());
+    }
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn read_digits(bytes: &[u8], start: usize) -> (usize, usize) {
+    let mut end = start;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    (start, end)
+}
+
+fn skip_hspace(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    i
+}
+
+/// Extract gitmoot message IDs from note text when `details.messageIds` is
+/// absent: `"Message ID: 42"`, `"Message IDs: 1, 2"`,
+/// `"gitmoot message show 702409"`, and `"message 702409 ["`.
+fn parse_gitmoot_message_ids_from_text(text: &str, out: &mut Vec<String>) {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && out.len() < NOTE_MAX_MESSAGE_IDS {
+        if !bytes[i].is_ascii() {
+            i += 1;
+            continue;
+        }
+        let word_start = i == 0 || !is_word_byte(bytes[i - 1]);
+        if !word_start {
+            i += 1;
+            continue;
+        }
+        let rest = &lower[i..];
+        if let Some(after) = rest.strip_prefix("message ids:") {
+            let mut pos = lower.len() - after.len();
+            loop {
+                pos = skip_hspace(bytes, pos);
+                let (dstart, dend) = read_digits(bytes, pos);
+                if dstart == dend {
+                    break;
+                }
+                if dend < bytes.len() && is_word_byte(bytes[dend]) {
+                    break;
+                }
+                push_message_id(out, &text[dstart..dend]);
+                pos = skip_hspace(bytes, dend);
+                if pos < bytes.len() && bytes[pos] == b',' {
+                    pos += 1;
+                } else {
+                    break;
+                }
+            }
+            i = pos.max(i + 1);
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("message id:") {
+            let pos = skip_hspace(bytes, lower.len() - after.len());
+            let (dstart, dend) = read_digits(bytes, pos);
+            if dstart < dend && (dend == bytes.len() || !is_word_byte(bytes[dend])) {
+                push_message_id(out, &text[dstart..dend]);
+                i = dend;
+                continue;
+            }
+        }
+        if let Some(after) = rest.strip_prefix("gitmoot message show ") {
+            let pos = skip_hspace(bytes, lower.len() - after.len());
+            let (dstart, dend) = read_digits(bytes, pos);
+            if dstart < dend && (dend == bytes.len() || !is_word_byte(bytes[dend])) {
+                push_message_id(out, &text[dstart..dend]);
+                i = dend;
+                continue;
+            }
+        }
+        if let Some(after) = rest.strip_prefix("message ") {
+            let pos = skip_hspace(bytes, lower.len() - after.len());
+            let (dstart, dend) = read_digits(bytes, pos);
+            if dstart < dend {
+                let after_digits = skip_hspace(bytes, dend);
+                if after_digits < bytes.len() && bytes[after_digits] == b'[' {
+                    push_message_id(out, &text[dstart..dend]);
+                    i = after_digits + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn note_message_ids(
+    source: TranscriptNoteSource,
+    details: Option<&Value>,
+    text: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let is_gitmoot = source == TranscriptNoteSource::Gitmoot
+        || details
+            .and_then(|details| details.get("source"))
+            .and_then(Value::as_str)
+            == Some("gitmoot");
+    if is_gitmoot {
+        if let Some(ids) = details
+            .and_then(|details| details.get("messageIds"))
+            .and_then(Value::as_array)
+        {
+            for item in ids {
+                match item {
+                    Value::String(s) => push_message_id(&mut out, s),
+                    Value::Number(n) => {
+                        if let Some(v) = n.as_u64() {
+                            push_message_id(&mut out, &v.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if out.is_empty() && source == TranscriptNoteSource::Gitmoot {
+            parse_gitmoot_message_ids_from_text(text, &mut out);
+        }
+    }
+    out
 }
 
 /// A `custom_message` as a note card: the title is the first meaningful line
@@ -612,6 +759,7 @@ pub(super) fn note(line: &NoteLine) -> Option<Note> {
         _ => TranscriptNoteSource::Other,
     };
     let text = content_text(&line.content);
+    let message_ids = note_message_ids(source, line.details.as_ref(), &text);
     let mut lines = text.lines().map(str::trim_end).filter(|line| {
         let trimmed = line.trim();
         !is_wrapper_tag(trimmed) && !trimmed.contains("This is information for you")
@@ -638,6 +786,7 @@ pub(super) fn note(line: &NoteLine) -> Option<Note> {
         title: truncate_chars(title, NOTE_TITLE_MAX_CHARS),
         from,
         body: truncate_chars(body.trim(), NOTE_BODY_MAX_CHARS),
+        message_ids,
     })
 }
 

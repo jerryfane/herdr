@@ -316,4 +316,8 @@ pub struct ServerCapabilities {
     /// Unix default sessions only.
     #[serde(default)]
     pub mcp_grants: bool,
+    /// Serves `gitmoot.message.show` for owner callers (direct owners and owner
+    /// browsers) to read a single gitmoot message by numeric ID.
+    #[serde(default)]
+    pub gitmoot_message_show: bool,
 }

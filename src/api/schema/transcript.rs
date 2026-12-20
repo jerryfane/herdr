@@ -594,6 +594,10 @@ pub enum TranscriptEntry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
         body: String,
+        /// Gitmoot message IDs referenced by a gitmoot note (digit strings
+        /// only, at most 16). Omitted when empty.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        message_ids: Vec<String>,
     },
     /// The turn's todo list; one per turn, re-sent with the same id when it changes.
     Plan {
@@ -674,4 +678,11 @@ impl TranscriptEntry {
             | Self::TopicSuggestion { id, .. } => id,
         }
     }
+}
+
+/// Parameters for `gitmoot.message.show`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GitmootMessageShowParams {
+    /// Numeric gitmoot message ID (1 to 20 ASCII digits).
+    pub id: String,
 }

@@ -75,6 +75,8 @@ const CHAT: &[&str] = &[
     "gram.delete",
     "prompt_log.list",
     "prompt_log.mark_read",
+    // Allowed because the owner browser is the owner reading gitmoot notes in chat.
+    "gitmoot.message.show",
     "events.subscribe",
 ];
 
@@ -179,6 +181,7 @@ const CHAT_CAPABILITIES: &[&str] = &[
     "transcript_images",
     "transcript_compacting",
     "pane_show_tool",
+    "gitmoot_message_show",
 ];
 const TERMINAL_CAPABILITIES: &[&str] = &[
     "pane_input_stream",

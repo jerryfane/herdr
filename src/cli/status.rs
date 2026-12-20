@@ -479,6 +479,7 @@ mod tests {
                 fs_read_file: false,
                 guest_tools: false,
                 mcp_grants: false,
+                gitmoot_message_show: false,
             }),
         }
     }
