@@ -14,6 +14,7 @@ const FAST: Timing = Timing {
     confirm_poll: Duration::from_millis(5),
     confirm_timeout: Duration::from_millis(150),
     dismiss_timeout: Duration::from_millis(2_000),
+    escape_retry: Duration::from_millis(20),
 };
 
 fn tall_lease_noop_json(pane_id: &str) -> Value {
@@ -38,6 +39,9 @@ struct FakeOmp {
     arrows_land: bool,
     records_answer: bool,
     keys: Vec<String>,
+    /// Esc presses until the ask closes: more than one while a nested step
+    /// (the "Other" text input) is open.
+    escapes_to_close: usize,
 }
 
 impl FakeOmp {
@@ -82,8 +86,14 @@ impl FakeOmp {
                     .unwrap();
                 writeln!(file, "{line}").unwrap();
             }
-            // omp's Esc: the ask throws, recorded as an error result.
-            "escape" if self.records_answer => self.write_cancelled(),
+            // omp's Esc: a nested step goes back first; the ask itself
+            // throws, recorded as an error result.
+            "escape" if self.escapes_to_close > 0 => {
+                self.escapes_to_close -= 1;
+                if self.escapes_to_close == 0 && self.records_answer {
+                    self.write_cancelled();
+                }
+            }
             _ => {}
         }
     }
@@ -182,6 +192,7 @@ fn harness(questions: Value) -> Harness {
         arrows_land: true,
         records_answer: true,
         keys: Vec::new(),
+        escapes_to_close: 1,
     };
     let agent = AgentInfo {
         account: None,
@@ -289,7 +300,14 @@ impl Harness {
             while let Some(message) = api_rx.blocking_recv() {
                 let id = message.request.id;
                 let result = match message.request.method {
-                    Method::AgentGet(_) => json!({"type": "agent_info", "agent": agent}),
+                    Method::AgentGet(_) => {
+                        // omp reports blocked while its ask is open.
+                        let mut agent = agent.clone();
+                        if omp.lock().unwrap().escapes_to_close == 0 {
+                            agent.agent_status = crate::api::schema::AgentStatus::Working;
+                        }
+                        json!({"type": "agent_info", "agent": agent})
+                    }
                     Method::PaneAskLeaseAcquire(params) => tall_lease_noop_json(&params.pane_id),
                     Method::PaneRead(read) => {
                         let text = omp.lock().unwrap().screen();
@@ -359,6 +377,30 @@ fn dismiss_sends_esc_once_and_confirms_cancelled() {
     // A repeat tap is refused without a second Esc.
     assert_eq!(error_code(&harness.dismiss(&ask_id)), "ask_not_pending");
     assert_eq!(harness.keys(), ["escape"]);
+}
+
+/// omp's "Other" text input goes back to the option list on Esc; the ask
+/// closes only on a later Esc, as when the owner presses it again.
+#[test]
+fn dismiss_presses_esc_again_while_the_ask_stays_open() {
+    let harness = harness(deploy_question());
+    harness.omp.lock().unwrap().escapes_to_close = 3;
+    let ask_id = harness.ask_id();
+    let response = harness.dismiss(&ask_id);
+    assert_eq!(
+        response["result"],
+        json!({"type": "ask_dismissed", "dismissed": true})
+    );
+    assert_eq!(harness.keys(), ["escape", "escape", "escape"]);
+}
+
+#[test]
+fn dismiss_stops_pressing_esc_at_its_cap() {
+    let harness = harness(deploy_question());
+    harness.omp.lock().unwrap().escapes_to_close = usize::MAX;
+    let response = harness.dismiss(&harness.ask_id());
+    assert_eq!(error_code(&response), "timeout");
+    assert_eq!(harness.keys(), vec!["escape"; MAX_DISMISS_ESCAPES]);
 }
 
 #[test]

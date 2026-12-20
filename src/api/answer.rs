@@ -20,10 +20,10 @@ use std::time::{Duration, Instant};
 use crate::agent_resume::AgentSessionRefKind;
 use crate::api::schema::{
     AgentAnswerFormParams, AgentAnswerParams, AgentAnswerStatus, AgentDismissAskParams, AgentInfo,
-    AskFormAnswer, AskQuestion, ErrorBody, ErrorResponse, Method, PaneAskLeaseAcquireParams,
-    PaneAskLeaseReleaseParams, PaneReadParams, PaneReadResult, PaneSendInputParams,
-    PaneSendKeysParams, PendingAsk, ReadFormat, ReadIntent, ReadSource, Request, ResponseResult,
-    SuccessResponse,
+    AgentStatus, AskFormAnswer, AskQuestion, ErrorBody, ErrorResponse, Method,
+    PaneAskLeaseAcquireParams, PaneAskLeaseReleaseParams, PaneReadParams, PaneReadResult,
+    PaneSendInputParams, PaneSendKeysParams, PendingAsk, ReadFormat, ReadIntent, ReadSource,
+    Request, ResponseResult, SuccessResponse,
 };
 use crate::api::server::{
     dispatch_scoped_to_app_outcome, dispatch_scoped_to_app_with_timeout, dispatch_to_app_outcome,
@@ -55,9 +55,18 @@ struct Timing {
     /// How long to look for the cancelled result after Esc. omp's Esc
     /// aborts the whole turn and writes "Ask input was cancelled" only once
     /// that abort settles: 7.5–11.6 s on dev2306 (2026-12-05), past
-    /// `confirm_timeout`. Under the desktop's 30 s and the app's 60 s.
+    /// `confirm_timeout`, and up to 19.6 s on 2026-12-20. Under the
+    /// desktop's 30 s and the app's 60 s.
     dismiss_timeout: Duration,
+    /// Between Esc presses while the ask is still open. Longer than omp's
+    /// 500 ms double-Esc gesture, so two presses never read as one.
+    escape_retry: Duration,
 }
+
+/// Most Esc presses one dismiss sends. omp needs more than one when its
+/// ask has a nested step open: the "Other" text input goes back to the
+/// option list on Esc, and only the next Esc cancels the ask.
+const MAX_DISMISS_ESCAPES: usize = 5;
 
 const LIVE: Timing = Timing {
     selector_pause: Duration::from_millis(50),
@@ -65,7 +74,8 @@ const LIVE: Timing = Timing {
     lease_timeout: APP_RESPONSE_TIMEOUT,
     confirm_poll: Duration::from_millis(100),
     confirm_timeout: Duration::from_secs(5),
-    dismiss_timeout: Duration::from_secs(20),
+    dismiss_timeout: Duration::from_secs(25),
+    escape_retry: Duration::from_secs(1),
 };
 
 pub(super) fn answer_agent(
@@ -229,13 +239,35 @@ fn dismiss_omp(
         scope,
         pause: timing.selector_pause,
     };
-    // `dismiss_omp` only sends Esc and polls the session file; it never reads
-    // the screen, so no temporary viewport lease is needed.
+    // `dismiss_omp` only sends Esc, reads the agent's status and polls the
+    // session file; it never reads the screen, so no temporary viewport
+    // lease is needed.
     selector::SelectorPane::send_keys(&mut pane, &["escape"])?;
     // Esc is out: a retry must not press it again into whatever comes next.
     claim.keep();
     let deadline = Instant::now() + timing.dismiss_timeout;
+    // Press Esc again, as the owner would, while omp still reports the ask
+    // open (blocked). omp's status leaves blocked as soon as the ask closes,
+    // long before the turn's abort settles and the cancelled result is
+    // written, so no Esc reaches the composer or a later dialog.
+    let mut escapes = 1;
+    let mut next_escape = Instant::now() + timing.escape_retry;
     loop {
+        if escapes < MAX_DISMISS_ESCAPES && Instant::now() >= next_escape {
+            let still_open =
+                crate::api::wait::agent_get_scoped(request_id, &params.target, scope, api_tx)
+                    .is_ok_and(|agent| agent.agent_status == AgentStatus::Blocked);
+            if still_open
+                && crate::agent_transcript::ask_cancelled(session_path, &params.ask_id)
+                    .is_ok_and(|settled| settled.is_none())
+            {
+                selector::SelectorPane::send_keys(&mut pane, &["escape"])?;
+                escapes += 1;
+                next_escape = Instant::now() + timing.escape_retry;
+            } else {
+                escapes = MAX_DISMISS_ESCAPES;
+            }
+        }
         match crate::agent_transcript::ask_cancelled(session_path, &params.ask_id) {
             Ok(Some(true)) => return Ok(()),
             Ok(Some(false)) => {
