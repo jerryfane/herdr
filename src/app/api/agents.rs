@@ -349,14 +349,8 @@ impl App {
                 }
             }
         }
-        // A hibernated agent counts as running: a prompt to it wakes it.
-        let running = agent.is_some()
-            && (self.agent_pane_runs_agent(resolved.ws_idx, resolved.pane_id)
-                || self
-                    .state
-                    .terminals
-                    .get_key_value(resolved.terminal_id.as_str())
-                    .is_some_and(|(terminal_id, _)| self.terminal_is_hibernated(terminal_id)));
+        let running =
+            agent.is_some() && self.guest_agent_available(resolved.ws_idx, resolved.pane_id);
         let avatar = self.agent_avatars.get(&resolved.terminal_id).cloned();
         encode_success(
             id,
@@ -561,7 +555,7 @@ impl App {
             if !self.is_folder_agent_eligible(&folder, &agent) {
                 continue;
             }
-            let running = self.agent_pane_runs_agent(ws_idx, pane_id);
+            let running = self.guest_agent_available(ws_idx, pane_id);
             visible.push((agent, running));
         }
         encode_success(
@@ -623,7 +617,7 @@ impl App {
                     return Err(forbidden());
                 }
                 if *require_running
-                    && !self.agent_pane_runs_agent(resolved.ws_idx, resolved.pane_id)
+                    && !self.guest_agent_available(resolved.ws_idx, resolved.pane_id)
                 {
                     return Err(paused());
                 }
@@ -648,7 +642,7 @@ impl App {
                     if !self.terminal_matches_folder(ws_idx, pane_id, &folder) {
                         continue;
                     }
-                    if self.agent_pane_runs_agent(ws_idx, pane_id) {
+                    if self.guest_agent_available(ws_idx, pane_id) {
                         return Ok(());
                     }
                 }
@@ -734,6 +728,20 @@ impl App {
                 .agent_name
                 .as_deref()
                 .is_some_and(|name| folder.members.iter().any(|member| member == name))
+    }
+
+    /// The live-agent check every guest path applies, single-agent and folder
+    /// grants alike: the agent is the pane's foreground program, or the pane
+    /// is hibernated, since a prompt or wake brings the agent back.
+    #[cfg(unix)]
+    fn guest_agent_available(&self, ws_idx: usize, pane_id: crate::layout::PaneId) -> bool {
+        self.agent_pane_runs_agent(ws_idx, pane_id)
+            || self
+                .state
+                .workspaces
+                .get(ws_idx)
+                .and_then(|workspace| workspace.terminal_id(pane_id))
+                .is_some_and(|terminal_id| self.terminal_is_hibernated(terminal_id))
     }
 
     #[cfg(unix)]

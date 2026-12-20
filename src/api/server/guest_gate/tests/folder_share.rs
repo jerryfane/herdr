@@ -5432,3 +5432,65 @@ fn reconcile_retains_pre_rename_outbound_folder_history_on_rolled_back_coordinat
         "rolled-back coordinator omitting pre-rename outbound row MUST NOT delete folder witness"
     );
 }
+
+/// A sleeping (hibernated) folder member is available to a folder guest, as
+/// the same agent is through a single-agent share: listed as running, its
+/// saved history readable, and wakeable. Before, the folder paths applied a
+/// foreground-only check, so the member read "Agent unavailable" and every
+/// request to it was refused as paused.
+#[test]
+fn hibernated_folder_member_is_available_to_folder_guest() {
+    let harness = start("folder-hibernated");
+    set_groups(
+        &harness,
+        0,
+        json!([{"id": "f1", "name": "Ops", "order": 0, "members": ["llm-opt"]}]),
+        json!([]),
+    );
+    let guest = admit_folder_guest(&harness, "f1", "Ops", false, 31);
+    let (done_tx, done_rx) = std_mpsc::channel();
+    harness
+        .control
+        .send(Box::new(move |app: &mut App| {
+            let pane = app.state.workspaces[0].tabs[0].root_pane;
+            let terminal_id = app.state.workspaces[0]
+                .pane_state(pane)
+                .unwrap()
+                .attached_terminal_id
+                .clone();
+            let session_ref = crate::agent_resume::AgentSessionRef::id("session-0").unwrap();
+            let plan = crate::agent_resume::plan("herdr:pi", "pi", &session_ref).unwrap();
+            let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+            terminal.hibernation = Some(crate::terminal::Hibernation::new(
+                1_797_660_686_821,
+                Some("sleeping screen line\r\n".into()),
+                plan,
+                crate::terminal::HibernationPhase::Hibernated,
+            ));
+            app.state.workspaces[0].test_runtimes.remove(&pane);
+            app.terminal_runtimes.remove(&terminal_id);
+            done_tx.send(()).unwrap();
+        }))
+        .unwrap();
+    done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let list = harness.call(
+        &guest,
+        json!({"id": "l", "method": "agent.list", "params": {}}),
+    );
+    let agents = list[0]["result"]["agents"].as_array().unwrap();
+    assert_eq!(agents.len(), 1, "{list:?}");
+    assert_eq!(agents[0]["name"], "llm-opt");
+    assert_eq!(agents[0]["hibernated"], true, "{list:?}");
+    assert_eq!(agents[0]["guest_running"], true, "{list:?}");
+
+    let read = harness.call(
+        &guest,
+        json!({"id": "r", "method": "agent.read", "params": {"target": "llm-opt", "source": "recent"}}),
+    );
+    assert_eq!(code(&read), "<success>", "{read:?}");
+    assert_eq!(
+        read[0]["result"]["read"]["text"], "sleeping screen line\n",
+        "{read:?}"
+    );
+}
