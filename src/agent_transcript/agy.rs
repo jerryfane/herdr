@@ -3098,6 +3098,7 @@ fn render_step(
                 title: title.to_owned(),
                 from: None,
                 body: truncate_chars(body.trim(), NOTE_BODY_MAX_CHARS),
+                message_ids: Vec::new(),
             });
         }
         StepPayload::Checkpoint {

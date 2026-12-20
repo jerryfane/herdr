@@ -3804,6 +3804,19 @@
           ],
           "type": "object"
         },
+        "GitmootMessageShowParams": {
+          "description": "Parameters for `gitmoot.message.show`.",
+          "properties": {
+            "id": {
+              "description": "Numeric gitmoot message ID (1 to 20 ASCII digits).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
+        },
         "GramDeleteParams": {
           "description": "`gram.delete` — remove a message from the store for good.\n\nDeletion is deliberately destructive: the record (and any attached file bytes)\nare gone, which is what makes gram safe for a short-lived secret like a\ntemporary API key — send it, use it, delete it. Authority follows the caller:\nthe owner's app sends no `caller_pane_id` and may delete any message; an agent\nsupplies its `caller_pane_id` and may delete only a message it is involved in\n(one it sent, one addressed to it, or one it grabbed), else the call is\nrejected. A `caller_pane_id` that names no live pane is an error, not a\nfall-through to owner authority.",
           "properties": {
@@ -11175,6 +11188,23 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/McpGrantRevokeParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Owner only: read a single gitmoot message by numeric ID. Allowed for\ndirect owners and owner browsers; denied to guests, MCP principals, and\nfederation peers.",
+          "properties": {
+            "method": {
+              "const": "gitmoot.message.show",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/GitmootMessageShowParams"
             }
           },
           "required": [
@@ -23592,6 +23622,55 @@
                 "closed_streams"
               ],
               "type": "object"
+            },
+            {
+              "description": "`gitmoot.message.show`: one gitmoot message read by numeric ID.",
+              "properties": {
+                "created_at": {
+                  "type": "string"
+                },
+                "from": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "reply_to": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "thread_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "to": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "gitmoot_message",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "id",
+                "from",
+                "to",
+                "message",
+                "created_at",
+                "kind"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -23734,6 +23813,11 @@
             "fs_read_file": {
               "default": false,
               "description": "Serves `fs.read_file` to read one bounded regular file (for chat file\npreview and project-folder browsing).",
+              "type": "boolean"
+            },
+            "gitmoot_message_show": {
+              "default": false,
+              "description": "Serves `gitmoot.message.show` for owner callers (direct owners and owner\nbrowsers) to read a single gitmoot message by numeric ID.",
               "type": "boolean"
             },
             "gram_reachable": {
@@ -24546,6 +24630,13 @@
                 "kind": {
                   "const": "note",
                   "type": "string"
+                },
+                "message_ids": {
+                  "description": "Gitmoot message IDs referenced by a gitmoot note (digit strings\nonly, at most 16). Omitted when empty.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
                 },
                 "source": {
                   "$ref": "#/schemas/success_response/$defs/TranscriptNoteSource"

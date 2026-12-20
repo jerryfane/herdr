@@ -154,6 +154,9 @@ fn mcp_ticked_agent_read_transcript_prompt_and_audit_succeed() {
     assert_eq!(pong["result"]["type"], "pong");
     assert!(pong["result"]["capabilities"].get("fs_read_file").is_none());
     assert!(pong["result"]["capabilities"].get("guest_tools").is_none());
+    assert!(pong["result"]["capabilities"]
+        .get("gitmoot_message_show")
+        .is_none());
 
     // agent.get & agent.read on ticked agent 0 succeed.
     let got = send_mcp(
@@ -396,6 +399,7 @@ fn mcp_forbidden_rpc_classes_are_denied_and_audited() {
         json!({"id": "f20", "method": "events.subscribe", "params": {"subscriptions": [{"type": "pane.tool_requested"}]}}),
         json!({"id": "f21", "method": "gram.list", "params": {}}),
         json!({"id": "f22", "method": "prompt_log.list", "params": {}}),
+        json!({"id": "f23", "method": "gitmoot.message.show", "params": {"id": "42"}}),
     ];
 
     for req in forbidden_requests {
@@ -420,4 +424,5 @@ fn mcp_forbidden_rpc_classes_are_denied_and_audited() {
     assert!(denied_methods.contains(&"fs.read_file"));
     assert!(denied_methods.contains(&"mcp.grant.create"));
     assert!(denied_methods.contains(&"guest.list"));
+    assert!(denied_methods.contains(&"gitmoot.message.show"));
 }

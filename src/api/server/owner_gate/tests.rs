@@ -68,6 +68,8 @@ const TABLE: &[(&str, &str)] = &[
     ("mcp.grant.update", "-"),
     ("mcp.grant.list", "-"),
     ("mcp.grant.revoke", "-"),
+    // Owner browser is the owner reading gitmoot notes in chat.
+    ("gitmoot.message.show", "chat"),
     ("pair.add_key", "-"),
     ("pair.keys.list", "-"),
     ("pair.keys.remove", "-"),

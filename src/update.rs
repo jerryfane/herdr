@@ -2709,6 +2709,7 @@ mod tests {
                 fs_read_file: false,
                 guest_tools: false,
                 mcp_grants: false,
+                gitmoot_message_show: false,
             }),
         };
         let missing_baseline = crate::api::RuntimeStatus {
@@ -2836,6 +2837,7 @@ mod tests {
                     fs_read_file: false,
                     guest_tools: false,
                     mcp_grants: false,
+                    gitmoot_message_show: false,
                 }),
             },
         };
@@ -3150,6 +3152,7 @@ mod tests {
                     fs_read_file: false,
                     guest_tools: false,
                     mcp_grants: false,
+                    gitmoot_message_show: false,
                 }),
             },
         };

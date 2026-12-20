@@ -347,6 +347,10 @@ operations::define_operations! {
     McpGrantUpdate(McpGrantUpdateParams) => "mcp.grant.update", false, false;
     McpGrantList(McpGrantListParams) => "mcp.grant.list", false, false;
     McpGrantRevoke(McpGrantRevokeParams) => "mcp.grant.revoke", false, false;
+    /// Owner only: read a single gitmoot message by numeric ID. Allowed for
+    /// direct owners and owner browsers; denied to guests, MCP principals, and
+    /// federation peers.
+    GitmootMessageShow(GitmootMessageShowParams) => "gitmoot.message.show", false, false;
 }
 
 impl Method {

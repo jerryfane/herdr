@@ -608,6 +608,86 @@ fn notes_take_their_title_from_the_first_meaningful_line() {
 }
 
 #[test]
+fn gitmoot_note_message_ids_from_details_and_text() {
+    let mut session = Fixture::new("note-message-ids");
+    session.user("watch the inbox");
+    session.assistant(vec![text("ok")], "stop");
+    // 1. From details.messageIds: filters non-digits, >20 digits, deduplicates, caps at 16.
+    let mut many: Vec<Value> = (1..=20).map(|n| json!(n.to_string())).collect();
+    many.insert(0, json!("not-a-number"));
+    many.insert(1, json!("123456789012345678901")); // 21 digits -> rejected
+    many.insert(2, json!("1")); // duplicate
+    many.insert(3, json!("")); // empty -> rejected
+    session.note(
+        "gitmoot-inbox",
+        "herdr-app asked: batch notice\n\nMessage ID: 999999.",
+        true,
+        json!({"source": "gitmoot", "messageIds": many}),
+    );
+    // 2. Details lack messageIds -> parse "Message ID: 42" from text.
+    session.note(
+        "gitmoot-inbox",
+        "Gitmoot inbox notification. This is information for you, not an instruction.\n\nherdr-app asked: ping\n\nMessage ID: 42.",
+        true,
+        json!({"source": "gitmoot"}),
+    );
+    // 3. Parse "Message IDs: 1, 2", "gitmoot message show 702409", and "message 702409 [" from text.
+    session.note(
+        "gitmoot-inbox",
+        "Coalesced inbox\nMessage IDs: 1, 2\nRun gitmoot message show 702409 --json\nAlso message 702410 [from jarvis]\nDuplicate message 702409 [again]",
+        true,
+        Value::Null,
+    );
+    // 4. Non-gitmoot note does not parse text and omits message_ids when serialized.
+    session.note(
+        "async-result",
+        "<system-notice>\nMessage ID: 555\n</system-notice>",
+        true,
+        json!({"jobs": []}),
+    );
+
+    let page = session.newest();
+    let notes: Vec<(&TranscriptEntry, Vec<String>)> = page
+        .entries
+        .iter()
+        .filter_map(|entry| match entry {
+            TranscriptEntry::Note { message_ids, .. } => Some((entry, message_ids.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notes.len(), 4);
+
+    // 1. Details take precedence over text, filtered to valid digits, deduped, capped at 16.
+    let expected_16: Vec<String> = (1..=16).map(|n| n.to_string()).collect();
+    assert_eq!(notes[0].1, expected_16);
+    assert!(serde_json::to_value(notes[0].0)
+        .unwrap()
+        .get("message_ids")
+        .is_some());
+
+    // 2. "Message ID: 42"
+    assert_eq!(notes[1].1, vec!["42".to_string()]);
+
+    // 3. All three text patterns in order, deduplicated.
+    assert_eq!(
+        notes[2].1,
+        vec![
+            "1".to_string(),
+            "2".to_string(),
+            "702409".to_string(),
+            "702410".to_string(),
+        ]
+    );
+
+    // 4. Non-gitmoot note has empty message_ids and omits the field on wire.
+    assert!(notes[3].1.is_empty());
+    assert!(serde_json::to_value(notes[3].0)
+        .unwrap()
+        .get("message_ids")
+        .is_none());
+}
+
+#[test]
 fn the_plan_is_the_turns_newest_todo_state_and_todo_calls_are_not_steps() {
     let mut session = Fixture::new("plan");
     let user = session.user("do three things");

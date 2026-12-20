@@ -343,6 +343,13 @@ mod tests {
     }
 
     #[test]
+    fn gitmoot_message_show_is_denied_to_every_peer() {
+        let policy = federation_method_policy("gitmoot.message.show");
+        assert_eq!(policy.access, FederationAccess::Denied);
+        assert!(!policy.outbound_routable);
+    }
+
+    #[test]
     fn hello_round_trips_to_the_exact_wire_shape() {
         let line = FederationHello::new("s3cret").to_line().unwrap();
         assert_eq!(

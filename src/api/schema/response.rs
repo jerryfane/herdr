@@ -867,6 +867,19 @@ pub enum ResponseResult {
         revoked: bool,
         closed_streams: usize,
     },
+    /// `gitmoot.message.show`: one gitmoot message read by numeric ID.
+    GitmootMessage {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<String>,
+        from: String,
+        to: String,
+        message: String,
+        created_at: String,
+        kind: String,
+    },
 }
 
 /// A staged (built, not-yet-running) daemon build, as returned to a client.
