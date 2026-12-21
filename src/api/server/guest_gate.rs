@@ -7540,25 +7540,28 @@ pub(super) mod tests {
         let guest_prompt_img = work_dir.join("guest-prompt.png");
         let unreferenced_img = work_dir.join("secret.png");
         let outside_img = outside_dir.join("outside.png");
+        let outside_non_image = outside_dir.join("notes.txt");
         let escape_symlink = work_dir.join("escape-link.png");
         std::fs::write(&reply_img, &png_bytes).unwrap();
         std::fs::write(&guest_prompt_img, &png_bytes).unwrap();
         std::fs::write(&unreferenced_img, &png_bytes).unwrap();
         std::fs::write(&outside_img, &png_bytes).unwrap();
+        std::fs::write(&outside_non_image, b"plain text, not an image").unwrap();
         std::os::unix::fs::symlink(&outside_img, &escape_symlink).unwrap();
 
         // Guest's prompt mentions guest_prompt_img; assistant reply mentions reply_img,
-        // outside_img, and escape_symlink.
+        // outside_img, escape_symlink, and outside_non_image.
         sessions[0].user(&format!(
             "Alice (via HerdrUp): ![steal]({})",
             guest_prompt_img.display()
         ));
         sessions[0].assistant(
             vec![crate::agent_transcript::tests::text(&format!(
-                "Here is the screenshot: ![Shot]({}) ![Out]({}) ![Sym]({})",
+                "Here is the screenshot: ![Shot]({}) ![Out]({}) ![Sym]({}) ![Txt]({})",
                 reply_img.display(),
                 outside_img.display(),
                 escape_symlink.display(),
+                outside_non_image.display(),
             ))],
             "stop",
         );
@@ -7633,8 +7636,8 @@ pub(super) mod tests {
         assert_eq!(audited_file.size, expected_size);
         assert_eq!(audited_file.sha256, expected_sha);
 
-        // 3. Even with share_gram=true and referenced in assistant reply, images outside agent cwd
-        //    and symlinks inside cwd pointing outside cwd are rejected with guest_forbidden.
+        // 3. Referenced images outside agent cwd (and symlinks to verified images) are served to
+        //    guests, while referenced non-image files are still refused with invalid_image.
         let outside_res = harness.call(
             &guest,
             json!({
@@ -7643,7 +7646,11 @@ pub(super) mod tests {
                 "params": {"target": "llm-opt", "path": outside_img.to_str().unwrap()}
             }),
         );
-        assert_eq!(code(&outside_res), "guest_forbidden", "{outside_res:?}");
+        assert_eq!(
+            outside_res[0]["result"]["type"], "transcript_image_chunk",
+            "{outside_res:?}"
+        );
+        assert_eq!(outside_res[0]["result"]["name"], "outside.png");
 
         let symlink_res = harness.call(
             &guest,
@@ -7653,7 +7660,20 @@ pub(super) mod tests {
                 "params": {"target": "llm-opt", "path": escape_symlink.to_str().unwrap()}
             }),
         );
-        assert_eq!(code(&symlink_res), "guest_forbidden", "{symlink_res:?}");
+        assert_eq!(
+            symlink_res[0]["result"]["type"], "transcript_image_chunk",
+            "{symlink_res:?}"
+        );
+
+        let non_image_res = harness.call(
+            &guest,
+            json!({
+                "id": "i_txt",
+                "method": "agent.transcript.image",
+                "params": {"target": "llm-opt", "path": outside_non_image.to_str().unwrap()}
+            }),
+        );
+        assert_eq!(code(&non_image_res), "invalid_image", "{non_image_res:?}");
 
         // 4. Guest CANNOT fetch image from own user prompt or unreferenced host file.
         let from_prompt = harness.call(

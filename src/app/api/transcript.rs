@@ -87,9 +87,6 @@ pub(crate) struct TranscriptSource {
     pub(crate) kind: TranscriptKind,
     pub(crate) agent: String,
     pub(crate) pane_id: String,
-    /// The agent's active working directory (live runtime cwd, else terminal cwd),
-    /// used to enforce the guest `agent.transcript.image` path boundary.
-    pub(crate) cwd: Option<PathBuf>,
     /// The pane's remembered brokered prompts, to mark their user turns.
     pub(crate) brokered_prompts: Vec<agent_transcript::BrokeredPrompt>,
     /// Active context compaction state reported by the agent hook, if any.
@@ -236,15 +233,10 @@ impl App {
                 .or_else(|| info.agent.clone())
                 .unwrap_or_else(|| "agy".into()),
         };
-        let cwd = self
-            .lookup_runtime(resolved.ws_idx, resolved.pane_id)
-            .and_then(|(rt, _)| rt.cwd())
-            .or_else(|| (!terminal.cwd.as_os_str().is_empty()).then(|| terminal.cwd.clone()));
         Ok(TranscriptSource {
             kind,
             agent,
             pane_id: info.pane_id,
-            cwd,
             brokered_prompts: terminal.brokered_prompts.delivered(),
             compacting: terminal.reported_compacting.clone(),
         })
@@ -426,39 +418,25 @@ fn transcript_image_response(
         );
     }
     let read_path: PathBuf = if params.guest {
-        let Some(canonical_cwd) = source
-            .cwd
-            .as_deref()
-            .and_then(|cwd| std::fs::canonicalize(cwd).ok())
-            .filter(|cwd| cwd.parent().is_some())
-        else {
-            return encode_error(
-                id,
-                "guest_forbidden",
-                "guest image access requires an active agent working directory",
-            );
-        };
-        let canonical_target = match std::fs::canonicalize(normalized_path) {
+        // Guests may fetch any image explicitly referenced in an assistant reply
+        // regardless of the agent's working directory. Canonicalize first so the
+        // verified target is the exact path read; symlink targets cannot widen
+        // access beyond a real image file referenced in a reply because
+        // `read_verified_image` / `read_verified_image_chunk` enforces a regular
+        // file, size cap, and raster magic bytes.
+        match std::fs::canonicalize(normalized_path) {
             Ok(path) => path,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return encode_error(id, "not_found", "referenced image file was not found");
             }
-            Err(_) => {
+            Err(err) => {
                 return encode_error(
                     id,
-                    "guest_forbidden",
-                    "guest image access is restricted to files inside the agent's working directory",
+                    "image_read_error",
+                    format!("failed to resolve referenced image path: {err}"),
                 );
             }
-        };
-        if !canonical_target.starts_with(&canonical_cwd) {
-            return encode_error(
-                id,
-                "guest_forbidden",
-                "guest image access is restricted to files inside the agent's working directory",
-            );
         }
-        canonical_target
     } else {
         normalized_path.to_path_buf()
     };
@@ -664,7 +642,6 @@ mod tests {
             },
             agent: "omp".into(),
             pane_id: "w1:p1".into(),
-            cwd: None,
             brokered_prompts: Vec::new(),
             compacting: None,
         };
@@ -763,7 +740,6 @@ mod tests {
             },
             agent: "omp".into(),
             pane_id: "w1:p1".into(),
-            cwd: None,
             brokered_prompts: Vec::new(),
             compacting: None,
         };
@@ -846,7 +822,6 @@ mod tests {
             },
             agent: "omp".into(),
             pane_id: "w1:p1".into(),
-            cwd: None,
             brokered_prompts: Vec::new(),
             compacting: None,
         };
@@ -896,7 +871,6 @@ mod tests {
             },
             agent: "omp".into(),
             pane_id: "w1:p1".into(),
-            cwd: None,
             brokered_prompts: Vec::new(),
             compacting: None,
         };
@@ -926,7 +900,6 @@ mod tests {
             },
             agent: "agy".into(),
             pane_id: "w1:p2".into(),
-            cwd: None,
             brokered_prompts: Vec::new(),
             compacting: None,
         };
@@ -956,7 +929,6 @@ mod tests {
             },
             agent: "agy".into(),
             pane_id: "w1:p2".into(),
-            cwd: None,
             brokered_prompts: Vec::new(),
             compacting: None,
         };
@@ -1073,7 +1045,6 @@ mod tests {
             },
             agent: "omp".into(),
             pane_id: "w1:p1".into(),
-            cwd: None,
             brokered_prompts: Vec::new(),
             compacting: None,
         };
@@ -1199,7 +1170,6 @@ mod tests {
             },
             agent: "agy".into(),
             pane_id: "w1:p2".into(),
-            cwd: None,
             brokered_prompts: Vec::new(),
             compacting: None,
         };
@@ -1215,7 +1185,8 @@ mod tests {
     }
 
     #[test]
-    fn guest_transcript_image_enforces_agent_cwd_and_rejects_root_or_symlink_escape() {
+    fn guest_transcript_image_serves_referenced_images_outside_cwd_and_rejects_unreferenced_or_non_images(
+    ) {
         let base = std::env::temp_dir().join(format!(
             "herdr-guest-cwd-image-{}",
             std::time::SystemTime::now()
@@ -1231,45 +1202,56 @@ mod tests {
         let png_bytes = test_png_bytes(8, 8);
         let inside_png = work_dir.join("inside.png");
         let outside_png = outside_dir.join("outside.png");
+        let unreferenced_png = outside_dir.join("unreferenced.png");
+        let non_image_txt = outside_dir.join("secret.txt");
+        let missing_png = outside_dir.join("missing.png");
         std::fs::write(&inside_png, &png_bytes).unwrap();
         std::fs::write(&outside_png, &png_bytes).unwrap();
+        std::fs::write(&unreferenced_png, &png_bytes).unwrap();
+        std::fs::write(&non_image_txt, b"not a raster image").unwrap();
 
         #[cfg(unix)]
-        let escape_link = {
-            let link = work_dir.join("escape.png");
-            std::os::unix::fs::symlink(&outside_png, &link).unwrap();
-            link
+        let (image_link, non_image_link) = {
+            let img_link = work_dir.join("outside-link.png");
+            std::os::unix::fs::symlink(&outside_png, &img_link).unwrap();
+            let txt_link = work_dir.join("secret-link.png");
+            std::os::unix::fs::symlink(&non_image_txt, &txt_link).unwrap();
+            (img_link, txt_link)
         };
 
         let mut session = Fixture::new("api-guest-cwd");
         #[cfg(unix)]
         session.assistant(
             vec![text(&format!(
-                "![in]({}) ![out]({}) ![sym]({})",
+                "![in]({}) ![out]({}) ![sym]({}) ![txt]({}) ![txtsym]({}) ![gone]({})",
                 inside_png.display(),
                 outside_png.display(),
-                escape_link.display(),
+                image_link.display(),
+                non_image_txt.display(),
+                non_image_link.display(),
+                missing_png.display(),
             ))],
             "stop",
         );
         #[cfg(not(unix))]
         session.assistant(
             vec![text(&format!(
-                "![in]({}) ![out]({})",
+                "![in]({}) ![out]({}) ![txt]({}) ![gone]({})",
                 inside_png.display(),
                 outside_png.display(),
+                non_image_txt.display(),
+                missing_png.display(),
             ))],
             "stop",
         );
 
-        let call = |cwd: Option<PathBuf>, path: &Path, guest: bool| -> Value {
+        let call = |path: &Path, guest: bool| -> Value {
             let source = TranscriptSource {
                 kind: TranscriptKind::Omp {
                     path: session.path.clone(),
                 },
                 agent: "omp".into(),
                 pane_id: "w1:p1".into(),
-                cwd,
                 brokered_prompts: Vec::new(),
                 compacting: None,
             };
@@ -1295,34 +1277,38 @@ mod tests {
             .unwrap()
         };
 
-        // Missing cwd or root `/` cwd -> fail closed with guest_forbidden.
+        // Referenced images inside cwd, outside cwd, and via symlink to a real image succeed for
+        // guests without requiring an active agent working directory.
         assert_eq!(
-            call(None, &inside_png, true)["error"]["code"],
-            "guest_forbidden"
-        );
-        assert_eq!(
-            call(Some(PathBuf::from("/")), &inside_png, true)["error"]["code"],
-            "guest_forbidden"
-        );
-
-        // Inside cwd succeeds for guest; outside cwd and symlink escape fail closed.
-        assert_eq!(
-            call(Some(work_dir.clone()), &inside_png, true)["result"]["type"],
+            call(&inside_png, true)["result"]["type"],
             "transcript_image_chunk"
         );
         assert_eq!(
-            call(Some(work_dir.clone()), &outside_png, true)["error"]["code"],
-            "guest_forbidden"
+            call(&outside_png, true)["result"]["type"],
+            "transcript_image_chunk"
         );
         #[cfg(unix)]
         assert_eq!(
-            call(Some(work_dir.clone()), &escape_link, true)["error"]["code"],
-            "guest_forbidden"
+            call(&image_link, true)["result"]["type"],
+            "transcript_image_chunk"
         );
+
+        // Unreferenced image, non-image files (direct or symlinked), and missing files are refused.
+        assert_eq!(
+            call(&unreferenced_png, true)["error"]["code"],
+            "image_not_referenced"
+        );
+        assert_eq!(call(&non_image_txt, true)["error"]["code"], "invalid_image");
+        #[cfg(unix)]
+        assert_eq!(
+            call(&non_image_link, true)["error"]["code"],
+            "invalid_image"
+        );
+        assert_eq!(call(&missing_png, true)["error"]["code"], "not_found");
 
         // Owner (`guest: false`) remains unrestricted by cwd.
         assert_eq!(
-            call(Some(work_dir), &outside_png, false)["result"]["type"],
+            call(&outside_png, false)["result"]["type"],
             "transcript_image_chunk"
         );
 
@@ -1345,7 +1331,6 @@ mod tests {
             },
             agent: "omp".into(),
             pane_id: "w1:p1".into(),
-            cwd: None,
             brokered_prompts: Vec::new(),
             compacting: Some(compacting),
         };
@@ -1384,7 +1369,6 @@ mod tests {
             },
             agent: "omp".into(),
             pane_id: "w6536a4e5b44342:p9Z".into(),
-            cwd: None,
             brokered_prompts: Vec::new(),
             compacting: None,
         };
