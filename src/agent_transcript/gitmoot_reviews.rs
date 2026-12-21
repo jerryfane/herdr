@@ -26,7 +26,9 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::api::schema::{TranscriptReview, TranscriptReviewLocation, TranscriptReviewStatus};
+use crate::api::schema::{
+    TranscriptEntry, TranscriptReview, TranscriptReviewLocation, TranscriptReviewStatus,
+};
 
 use super::background_work::Tally;
 use super::index::Kind;
@@ -98,11 +100,134 @@ pub(super) fn default_gitmoot() -> &'static Arc<Gitmoot> {
     &GITMOOT
 }
 
+/// Process-wide `message_id -> pane_id` cache for `gitmoot.message.show`.
+const MESSAGE_PANE_CAPACITY: usize = 4096;
+/// Environment variable that overrides `HERDR_PANE_ID` role resolution in gitmoot.
+const GITMOOT_ORG_ROLE_ENV_VAR: &str = "GITMOOT_ORG_ROLE";
+
+static MESSAGE_PANES: LazyLock<Mutex<MessagePanes>> =
+    LazyLock::new(|| Mutex::new(MessagePanes::default()));
+
+/// Bounded LRU map from gitmoot message ID to the Herdr pane ID whose
+/// transcript emitted a note referencing that message.
+struct MessagePanes {
+    capacity: usize,
+    seq: u64,
+    entries: HashMap<String, (String, u64)>,
+    order: std::collections::VecDeque<(String, u64)>,
+}
+
+impl Default for MessagePanes {
+    fn default() -> Self {
+        Self::with_capacity(MESSAGE_PANE_CAPACITY)
+    }
+}
+
+impl MessagePanes {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity,
+            seq: 0,
+            entries: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn insert(&mut self, message_id: &str, pane_id: &str) {
+        if self.capacity == 0 || message_id.is_empty() || pane_id.is_empty() {
+            return;
+        }
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        self.entries
+            .insert(message_id.to_owned(), (pane_id.to_owned(), seq));
+        self.order.push_back((message_id.to_owned(), seq));
+        while self.entries.len() > self.capacity {
+            let Some((old_id, old_seq)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .entries
+                .get(&old_id)
+                .is_some_and(|(_, current_seq)| *current_seq == old_seq)
+            {
+                self.entries.remove(&old_id);
+            }
+        }
+        if self.order.len() > self.capacity.saturating_mul(2) {
+            self.order.retain(|(id, seq)| {
+                self.entries
+                    .get(id)
+                    .is_some_and(|(_, current_seq)| *current_seq == *seq)
+            });
+        }
+    }
+
+    fn get(&self, message_id: &str) -> Option<String> {
+        self.entries
+            .get(message_id)
+            .map(|(pane_id, _)| pane_id.clone())
+    }
+
+    fn remember_entries(&mut self, pane_id: &str, entries: &[TranscriptEntry]) {
+        if pane_id.is_empty() {
+            return;
+        }
+        for entry in entries {
+            if let TranscriptEntry::Note { message_ids, .. } = entry {
+                for id in message_ids {
+                    if normalize::is_message_id(id) {
+                        self.insert(id, pane_id);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Records `message_id -> pane_id` for any gitmoot notes emitted in a pane's
+/// transcript page so `gitmoot.message.show` can resolve that pane's role.
+pub(crate) fn remember_message_panes(pane_id: &str, entries: &[TranscriptEntry]) {
+    if pane_id.is_empty()
+        || !entries.iter().any(|entry| {
+            matches!(
+                entry,
+                TranscriptEntry::Note { message_ids, .. } if !message_ids.is_empty()
+            )
+        })
+    {
+        return;
+    }
+    lock(&MESSAGE_PANES).remember_entries(pane_id, entries);
+}
+
+#[cfg(test)]
+pub(crate) fn message_pane_for_test(id: &str) -> Option<String> {
+    lock(&MESSAGE_PANES).get(id)
+}
+
+/// Environment overrides and removals for a single `gitmoot` invocation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct RunEnv<'a> {
+    pub(super) set: &'a [(&'a str, &'a str)],
+    pub(super) remove: &'a [&'a str],
+}
+
 /// Runs gitmoot.
 pub(super) trait Runner: Send + Sync {
     /// The stdout of `gitmoot <args>`; `NotFound` when gitmoot is not
     /// installed.
     fn run(&self, args: &[&str], timeout: Duration) -> io::Result<Vec<u8>>;
+
+    /// Like [`Self::run`], applying environment overrides and removals.
+    fn run_with_env(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+        _env: RunEnv<'_>,
+    ) -> io::Result<Vec<u8>> {
+        self.run(args, timeout)
+    }
 }
 
 /// The `gitmoot` it names (on `PATH` unless a path).
@@ -110,12 +235,27 @@ struct Cli(PathBuf);
 
 impl Runner for Cli {
     fn run(&self, args: &[&str], timeout: Duration) -> io::Result<Vec<u8>> {
+        self.run_with_env(args, timeout, RunEnv::default())
+    }
+
+    fn run_with_env(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+        env: RunEnv<'_>,
+    ) -> io::Result<Vec<u8>> {
         let mut command = Command::new(&self.0);
         command
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        for key in env.remove {
+            command.env_remove(key);
+        }
+        for (key, value) in env.set {
+            command.env(key, value);
+        }
         // Its own process group (a kill-on-close job on Windows), ended when
         // this call returns: a helper gitmoot started that still holds a pipe
         // open is killed with it, so no reader thread stays blocked behind it.
@@ -177,18 +317,33 @@ impl Runner for Cli {
             if stderr_text.contains(NO_TRANSCRIPT) {
                 return Err(io::Error::other(NoTranscript));
             }
-            if stderr_text.to_ascii_lowercase().contains(MESSAGE_NOT_FOUND) {
+            if is_message_not_found_text(&stderr_text) {
                 return Err(io::Error::other(MessageNotFound));
+            }
+            if let Some(first_line) = first_non_empty_line(&stderr_text) {
+                return Err(io::Error::other(first_line));
             }
             return Err(io::Error::other(format!("gitmoot exited with {status}")));
         }
-        match drained.recv_timeout(left()) {
-            Ok(out) => out,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(timed_out()),
+        let out = match drained.recv_timeout(left()) {
+            Ok(out) => out?,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Err(timed_out()),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                Err(io::Error::other("the gitmoot output reader panicked"))
+                return Err(io::Error::other("the gitmoot output reader panicked"));
+            }
+        };
+        if out.iter().all(|b| b.is_ascii_whitespace()) {
+            let stderr = errors
+                .recv_timeout(left())
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            let stderr_text = String::from_utf8_lossy(&stderr);
+            if is_message_not_found_text(&stderr_text) {
+                return Err(io::Error::other(MessageNotFound));
             }
         }
+        Ok(out)
     }
 }
 
@@ -209,9 +364,22 @@ impl std::fmt::Display for NoTranscript {
 
 impl std::error::Error for NoTranscript {}
 
-/// What `gitmoot message show` says on stderr when the message does not exist
-/// or is not visible.
+/// What `gitmoot message show` says when the message does not exist or is not
+/// visible to the resolved role.
 const MESSAGE_NOT_FOUND: &str = "message not found";
+const MESSAGE_NOT_VISIBLE: &str = "not visible";
+
+fn is_message_not_found_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains(MESSAGE_NOT_FOUND) || lower.contains(MESSAGE_NOT_VISIBLE)
+}
+
+fn first_non_empty_line(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| truncate_utf8_bytes(line.to_owned(), 512))
+}
 
 /// gitmoot confirmed the requested message was not found.
 #[derive(Debug)]
@@ -244,6 +412,7 @@ pub(crate) struct GitmootMessage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum GitmootMessageError {
     InvalidId(String),
+    Unavailable(String),
     Missing(String),
     NotFound(String),
     Failed(String),
@@ -253,6 +422,7 @@ impl GitmootMessageError {
     pub(crate) fn code(&self) -> &'static str {
         match self {
             Self::InvalidId(_) => "invalid_params",
+            Self::Unavailable(_) => "gitmoot_message_unavailable",
             Self::Missing(_) => "gitmoot_missing",
             Self::NotFound(_) => "gitmoot_message_not_found",
             Self::Failed(_) => "gitmoot_failed",
@@ -263,9 +433,11 @@ impl GitmootMessageError {
 impl std::fmt::Display for GitmootMessageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::InvalidId(msg) | Self::Missing(msg) | Self::NotFound(msg) | Self::Failed(msg) => {
-                f.write_str(msg)
-            }
+            Self::InvalidId(msg)
+            | Self::Unavailable(msg)
+            | Self::Missing(msg)
+            | Self::NotFound(msg)
+            | Self::Failed(msg) => f.write_str(msg),
         }
     }
 }
@@ -314,17 +486,31 @@ fn truncate_utf8_bytes(mut s: String, max_bytes: usize) -> String {
 }
 
 pub(crate) fn show_message(id: &str) -> Result<GitmootMessage, GitmootMessageError> {
-    show_message_with(default_gitmoot().runner.as_ref(), id)
+    let pane_id = lock(&MESSAGE_PANES).get(id);
+    show_message_with(default_gitmoot().runner.as_ref(), pane_id.as_deref(), id)
 }
 
-fn show_message_with(runner: &dyn Runner, id: &str) -> Result<GitmootMessage, GitmootMessageError> {
+fn show_message_with(
+    runner: &dyn Runner,
+    pane_id: Option<&str>,
+    id: &str,
+) -> Result<GitmootMessage, GitmootMessageError> {
     if !normalize::is_message_id(id) {
         return Err(GitmootMessageError::InvalidId(
             "message id must be 1 to 20 digits".into(),
         ));
     }
+    let Some(pane_id) = pane_id.filter(|pane_id| !pane_id.is_empty()) else {
+        return Err(GitmootMessageError::Unavailable(format!(
+            "gitmoot message {id} is not associated with an open chat; open the agent's chat again"
+        )));
+    };
+    let env = RunEnv {
+        set: &[(crate::integration::HERDR_PANE_ID_ENV_VAR, pane_id)],
+        remove: &[GITMOOT_ORG_ROLE_ENV_VAR],
+    };
     let stdout = runner
-        .run(&["message", "show", id, "--json"], SHOW_TIMEOUT)
+        .run_with_env(&["message", "show", id, "--json"], SHOW_TIMEOUT, env)
         .map_err(|err| {
             if err.kind() == io::ErrorKind::NotFound {
                 GitmootMessageError::Missing("gitmoot is not installed or not on PATH".into())
@@ -339,7 +525,12 @@ fn show_message_with(runner: &dyn Runner, id: &str) -> Result<GitmootMessage, Gi
             }
         })?;
     let raw: RawGitmootMessage = serde_json::from_slice(&stdout).map_err(|err| {
-        GitmootMessageError::Failed(format!("failed to parse gitmoot message JSON: {err}"))
+        let text = String::from_utf8_lossy(&stdout);
+        if is_message_not_found_text(&text) {
+            GitmootMessageError::NotFound(format!("gitmoot message {id} not found"))
+        } else {
+            GitmootMessageError::Failed(format!("failed to parse gitmoot message JSON: {err}"))
+        }
     })?;
     let msg_id = json_message_id(raw.id)
         .ok_or_else(|| GitmootMessageError::Failed("gitmoot message JSON missing id".into()))?;
@@ -5788,7 +5979,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&gm.dir);
     }
 
-    type MessageRunnerFn = Box<dyn Fn(&[&str], Duration) -> io::Result<Vec<u8>> + Send + Sync>;
+    type MessageRunnerFn =
+        Box<dyn Fn(&[&str], Duration, RunEnv<'_>) -> io::Result<Vec<u8>> + Send + Sync>;
 
     struct MessageRunner {
         result: MessageRunnerFn,
@@ -5796,14 +5988,23 @@ mod tests {
 
     impl Runner for MessageRunner {
         fn run(&self, args: &[&str], timeout: Duration) -> io::Result<Vec<u8>> {
-            (self.result)(args, timeout)
+            (self.result)(args, timeout, RunEnv::default())
+        }
+
+        fn run_with_env(
+            &self,
+            args: &[&str],
+            timeout: Duration,
+            env: RunEnv<'_>,
+        ) -> io::Result<Vec<u8>> {
+            (self.result)(args, timeout, env)
         }
     }
 
     #[test]
     fn show_message_validates_id() {
         let runner = MessageRunner {
-            result: Box::new(|_, _| panic!("runner must not be called for invalid id")),
+            result: Box::new(|_, _, _| panic!("runner must not be called for invalid id")),
         };
         for bad in [
             "",
@@ -5815,8 +6016,22 @@ mod tests {
             "42;rm",
             "123456789012345678901", // 21 digits
         ] {
-            let err = show_message_with(&runner, bad).unwrap_err();
+            let err = show_message_with(&runner, Some("w1:p1"), bad).unwrap_err();
             assert_eq!(err.code(), "invalid_params", "id={bad:?}");
+            let err = show_message_with(&runner, None, bad).unwrap_err();
+            assert_eq!(err.code(), "invalid_params", "unknown pane id={bad:?}");
+        }
+    }
+
+    #[test]
+    fn show_message_returns_unavailable_for_unknown_id() {
+        let runner = MessageRunner {
+            result: Box::new(|_, _, _| panic!("runner must not be called without a known pane")),
+        };
+        for pane in [None, Some("")] {
+            let err = show_message_with(&runner, pane, "704919").unwrap_err();
+            assert_eq!(err.code(), "gitmoot_message_unavailable");
+            assert!(err.to_string().contains("open the agent's chat again"));
         }
     }
 
@@ -5834,12 +6049,20 @@ mod tests {
             "kind": "message",
         });
         let runner = MessageRunner {
-            result: Box::new(move |args, _timeout| {
+            result: Box::new(move |args, _timeout, env| {
                 assert_eq!(args, &["message", "show", "702409", "--json"]);
+                assert_eq!(
+                    env.set,
+                    &[(
+                        crate::integration::HERDR_PANE_ID_ENV_VAR,
+                        "w6536a4e5b44342:p9Z"
+                    )]
+                );
+                assert_eq!(env.remove, &[GITMOOT_ORG_ROLE_ENV_VAR]);
                 Ok(payload.to_string().into_bytes())
             }),
         };
-        let msg = show_message_with(&runner, "702409").unwrap();
+        let msg = show_message_with(&runner, Some("w6536a4e5b44342:p9Z"), "702409").unwrap();
         assert_eq!(msg.id, "702409");
         assert_eq!(msg.thread_id.as_deref(), Some("702400"));
         assert_eq!(msg.reply_to.as_deref(), Some("702401"));
@@ -5862,9 +6085,9 @@ mod tests {
             "kind": "message",
         });
         let runner = MessageRunner {
-            result: Box::new(move |_, _| Ok(payload.to_string().into_bytes())),
+            result: Box::new(move |_, _, _| Ok(payload.to_string().into_bytes())),
         };
-        let msg = show_message_with(&runner, "42").unwrap();
+        let msg = show_message_with(&runner, Some("w1:p1"), "42").unwrap();
         assert_eq!(msg.id, "42");
         assert_eq!(msg.thread_id, None);
         assert_eq!(msg.reply_to, None);
@@ -5874,25 +6097,25 @@ mod tests {
     #[test]
     fn show_message_maps_missing_not_found_and_timeout() {
         let missing = Missing;
-        let err = show_message_with(&missing, "42").unwrap_err();
+        let err = show_message_with(&missing, Some("w1:p1"), "42").unwrap_err();
         assert_eq!(err.code(), "gitmoot_missing");
 
         let not_found = MessageRunner {
-            result: Box::new(|_, _| Err(io::Error::other(MessageNotFound))),
+            result: Box::new(|_, _, _| Err(io::Error::other(MessageNotFound))),
         };
-        let err = show_message_with(&not_found, "42").unwrap_err();
+        let err = show_message_with(&not_found, Some("w1:p1"), "42").unwrap_err();
         assert_eq!(err.code(), "gitmoot_message_not_found");
 
         let timed_out = MessageRunner {
-            result: Box::new(|_, _| Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"))),
+            result: Box::new(|_, _, _| Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"))),
         };
-        let err = show_message_with(&timed_out, "42").unwrap_err();
+        let err = show_message_with(&timed_out, Some("w1:p1"), "42").unwrap_err();
         assert_eq!(err.code(), "gitmoot_failed");
 
         let failed = MessageRunner {
-            result: Box::new(|_, _| Err(io::Error::other("gitmoot exited with exit status: 1"))),
+            result: Box::new(|_, _, _| Err(io::Error::other("gitmoot exited with exit status: 1"))),
         };
-        let err = show_message_with(&failed, "42").unwrap_err();
+        let err = show_message_with(&failed, Some("w1:p1"), "42").unwrap_err();
         assert_eq!(err.code(), "gitmoot_failed");
     }
 
@@ -5916,8 +6139,100 @@ mod tests {
         std::fs::set_permissions(&script, perms).unwrap();
 
         let cli = Cli(script);
-        let err = show_message_with(&cli, "999999").unwrap_err();
+        let err = show_message_with(&cli, Some("w1:p1"), "999999").unwrap_err();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(err.code(), "gitmoot_message_not_found");
+    }
+
+    #[test]
+    fn show_message_maps_exit_zero_not_visible_text_to_not_found() {
+        let not_visible = MessageRunner {
+            result: Box::new(|_, _, _| {
+                Ok(b"message: message not found or not visible to this role\n".to_vec())
+            }),
+        };
+        let err = show_message_with(&not_visible, Some("w1:p1"), "704919").unwrap_err();
+        assert_eq!(err.code(), "gitmoot_message_not_found");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_runner_surfaces_first_stderr_line_on_failure() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-gitmoot-msg-stderr-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-gitmoot");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'message: sender role unavailable; set GITMOOT_ORG_ROLE or use --role\\nsecond line\\n' >&2\nexit 1\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let cli = Cli(script);
+        let err = show_message_with(&cli, Some("w1:p1"), "704919").unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(err.code(), "gitmoot_failed");
+        assert_eq!(
+            err.to_string(),
+            "message: sender role unavailable; set GITMOOT_ORG_ROLE or use --role"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_runner_sets_pane_id_and_unsets_org_role() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("herdr-gitmoot-msg-env-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-gitmoot");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nif [ \"${GITMOOT_ORG_ROLE+set}\" = \"set\" ]; then echo \"unexpected GITMOOT_ORG_ROLE=$GITMOOT_ORG_ROLE\" >&2; exit 1; fi\nprintf '{\"id\":704919,\"from\":\"jarvis\",\"to\":\"herdr-app\",\"message\":\"pane=%s\",\"created_at\":\"2026-12-20T12:00:00Z\",\"kind\":\"message\"}\\n' \"$HERDR_PANE_ID\"\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let cli = Cli(script);
+        let msg = show_message_with(&cli, Some("w6536a4e5b44342:p9Z"), "704919").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(msg.message, "pane=w6536a4e5b44342:p9Z");
+    }
+
+    #[test]
+    fn message_panes_records_notes_and_evicts_oldest() {
+        let mut panes = MessagePanes::with_capacity(2);
+        let note = |ids: &[&str]| TranscriptEntry::Note {
+            id: "n1".into(),
+            ts_ms: 1,
+            source: crate::api::schema::TranscriptNoteSource::Gitmoot,
+            title: "note".into(),
+            from: None,
+            body: "note".into(),
+            message_ids: ids.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        panes.remember_entries("w1:p1", &[note(&["100", "bad-id", "101"])]);
+        assert_eq!(panes.get("100").as_deref(), Some("w1:p1"));
+        assert_eq!(panes.get("101").as_deref(), Some("w1:p1"));
+        assert_eq!(panes.get("bad-id"), None);
+
+        // Refresh 100 so 101 becomes oldest, then insert 102 -> 101 is evicted.
+        panes.remember_entries("w1:p2", &[note(&["100"])]);
+        panes.remember_entries("w1:p3", &[note(&["102"])]);
+        assert_eq!(panes.get("100").as_deref(), Some("w1:p2"));
+        assert_eq!(panes.get("101"), None);
+        assert_eq!(panes.get("102").as_deref(), Some("w1:p3"));
     }
 }

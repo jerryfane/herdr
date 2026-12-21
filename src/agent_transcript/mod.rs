@@ -12,7 +12,11 @@ pub(crate) mod background_work;
 mod ci_checks;
 mod file_identity;
 mod gitmoot_reviews;
-pub(crate) use gitmoot_reviews::show_message as show_gitmoot_message;
+#[cfg(test)]
+pub(crate) use gitmoot_reviews::message_pane_for_test as gitmoot_message_pane_for_test;
+pub(crate) use gitmoot_reviews::{
+    remember_message_panes as remember_gitmoot_message_panes, show_message as show_gitmoot_message,
+};
 mod history;
 mod index;
 pub(crate) mod inline_images;
