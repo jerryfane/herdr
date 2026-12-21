@@ -541,6 +541,7 @@ fn transcript_response(
 }
 
 fn transcript_result(agent: String, pane_id: String, page: Page) -> ResponseResult {
+    agent_transcript::remember_gitmoot_message_panes(&pane_id, &page.entries);
     ResponseResult::AgentTranscript {
         agent,
         pane_id,
@@ -1364,5 +1365,38 @@ mod tests {
         };
         let root_cleared = respond(&cleared, None);
         assert!(root_cleared["result"].get("compacting").is_none());
+    }
+
+    #[test]
+    fn transcript_response_records_gitmoot_note_message_panes() {
+        let mut session = Fixture::new("api-gitmoot-note-pane");
+        session.user("watch the inbox");
+        session.assistant(vec![text("ok")], "stop");
+        session.note(
+            "gitmoot-inbox",
+            "jarvis asked: ping\n\nMessage ID: 987654321012.",
+            true,
+            json!({"source": "gitmoot", "messageIds": ["987654321012", "987654321013"]}),
+        );
+        let source = TranscriptSource {
+            kind: TranscriptKind::Omp {
+                path: session.path.clone(),
+            },
+            agent: "omp".into(),
+            pane_id: "w6536a4e5b44342:p9Z".into(),
+            cwd: None,
+            brokered_prompts: Vec::new(),
+            compacting: None,
+        };
+        let root = respond(&source, None);
+        assert_eq!(root["result"]["pane_id"], "w6536a4e5b44342:p9Z");
+        assert_eq!(
+            agent_transcript::gitmoot_message_pane_for_test("987654321012").as_deref(),
+            Some("w6536a4e5b44342:p9Z")
+        );
+        assert_eq!(
+            agent_transcript::gitmoot_message_pane_for_test("987654321013").as_deref(),
+            Some("w6536a4e5b44342:p9Z")
+        );
     }
 }
