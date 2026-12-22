@@ -700,25 +700,9 @@ fn with_registry_lock_in<T>(
     operation()
 }
 
+/// Owner-only like the device registry: these files hold message text and guest identities.
 fn save_json_to_path<T: serde::Serialize + ?Sized>(path: &Path, value: &T) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let json = serde_json::to_string_pretty(value)?;
-    let tmp_path = path.with_extension("json.tmp");
-    std::fs::write(&tmp_path, json)?;
-    #[cfg(windows)]
-    if path.exists() {
-        if let Err(err) = std::fs::remove_file(path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-    }
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    Ok(())
+    super::devices::save_owner_only_json(path, value)
 }
 
 fn load_meta_map_lenient(dir: &Path) -> HashMap<String, GramItemMeta> {
@@ -726,6 +710,7 @@ fn load_meta_map_lenient(dir: &Path) -> HashMap<String, GramItemMeta> {
     if !path.exists() {
         return HashMap::new();
     }
+    super::devices::restrict_to_owner(&path);
     match std::fs::read_to_string(&path)
         .ok()
         .and_then(|content| serde_json::from_str::<HashMap<String, GramItemMeta>>(&content).ok())
@@ -750,6 +735,7 @@ enum AuthSidecarLoad {
 
 fn load_auth_map_checked(dir: &Path) -> AuthSidecarLoad {
     let path = auth_path_in(dir);
+    super::devices::restrict_to_owner(&path);
     match std::fs::read_to_string(&path) {
         Ok(content) => match serde_json::from_str::<HashMap<String, GramAuthMeta>>(&content) {
             Ok(map) => AuthSidecarLoad::Loaded(map),
@@ -1469,6 +1455,7 @@ fn load_from_path_strict(path: &Path) -> std::io::Result<Vec<GramItem>> {
     if !path.exists() {
         return Ok(Vec::new());
     }
+    super::devices::restrict_to_owner(path);
     let content = std::fs::read_to_string(path)?;
     serde_json::from_str::<Vec<GramItem>>(&content)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
@@ -2254,6 +2241,40 @@ mod tests {
         assert_eq!(after_shared.len(), 2);
         assert_eq!(after_shared[1].id, "gram-shared-with-file");
         assert_eq!(after_shared[0], existing_reply);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gram_files_are_owner_only_after_save_and_repaired_on_load() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = unique_temp_dir("gram-modes");
+        let mut post = item("gram-guest-1", 20);
+        post.direction = GramDirection::OwnerToAgent;
+        post.posted_by_guest_id = Some("guest-1".into());
+        append_in(&dir, post).unwrap();
+
+        let paths = [
+            registry_path_in(&dir),
+            auth_path_in(&dir),
+            meta_path_in(&dir),
+        ];
+        let mode = |path: &PathBuf| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        for path in &paths[..2] {
+            assert_eq!(mode(path), 0o600, "{}", path.display());
+        }
+
+        // Files left world-readable by an older daemon are narrowed by a read alone.
+        std::fs::write(&paths[2], "{}").unwrap();
+        for path in &paths {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        load_from_path_strict(&paths[0]).unwrap();
+        load_auth_map_checked(&dir);
+        load_meta_map_lenient(&dir);
+        for path in &paths {
+            assert_eq!(mode(path), 0o600, "{}", path.display());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
