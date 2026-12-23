@@ -286,13 +286,15 @@ fn listings_leave_the_main_loop_while_a_session_file_is_being_read() {
     .map(|method| {
         let (respond_to, answer) = std::sync::mpsc::channel();
         // Returns although the file cannot be read yet.
-        assert!(app.handle_deferred_agent_listing(
-            Request {
-                id: "listing".into(),
-                method,
-            },
-            respond_to,
-        ));
+        assert!(app
+            .handle_deferred_agent_listing(
+                Request {
+                    id: "listing".into(),
+                    method,
+                },
+                &respond_to,
+            )
+            .is_none());
         assert!(answer.recv_timeout(Duration::from_millis(100)).is_err());
         answer
     })

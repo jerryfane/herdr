@@ -1715,12 +1715,16 @@ impl App {
         self.drain_direct_input_meta_up_to(cutoff);
     }
 
+    pub(crate) fn sync_api_boundary(&mut self) {
+        self.drain_direct_input_meta_at_api_boundary();
+        self.sync_pending_terminal_titles();
+    }
+
     pub(crate) fn handle_api_request_after_internal_events_drained(
         &mut self,
         request: crate::api::schema::Request,
     ) -> String {
-        self.drain_direct_input_meta_at_api_boundary();
-        self.sync_pending_terminal_titles();
+        self.sync_api_boundary();
         use crate::api::schema::{
             ErrorBody, ErrorResponse, Method, ResponseResult, SuccessResponse,
         };

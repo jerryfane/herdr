@@ -3569,73 +3569,75 @@ impl HeadlessServer {
         // Listings read session files, so a worker thread answers them. The
         // main loop only collects the agents, which may change panes: what
         // follows still forwards those changes.
-        let is_listing = matches!(
-            &msg.request.method,
-            api::schema::Method::AgentList(_) | api::schema::Method::AgentGet(_)
-        );
-        let mut response = if is_listing {
-            self.app
-                .handle_deferred_agent_listing(msg.request, msg.respond_to.clone());
-            String::new()
-        } else if matches!(
-            &msg.request.method,
-            api::schema::Method::ServerReloadConfig(_)
-        ) {
-            let report = self.reload_server_config(true);
-            serde_json::to_string(&api::schema::SuccessResponse {
-                id: msg.request.id.clone(),
-                result: api::schema::ResponseResult::ConfigReload {
-                    status: report.status,
-                    diagnostics: report.diagnostics,
-                },
-            })
-            .unwrap_or_else(|err| {
-                serde_json::to_string(&api::schema::ErrorResponse {
-                    id: String::new(),
-                    error: api::schema::ErrorBody {
-                        code: "serialization_error".into(),
-                        message: err.to_string(),
-                    },
-                })
-                .unwrap_or_else(|_| "{}".to_string())
-            })
-        } else {
-            self.app
-                .handle_api_request_after_internal_events_drained(msg.request)
-        };
-        if let Some(snapshot) = frozen_alt_screen_read {
-            if let Ok(mut success) = serde_json::from_str::<api::schema::SuccessResponse>(&response)
+        let response = match self
+            .app
+            .handle_deferred_agent_listing(msg.request, &msg.respond_to)
+        {
+            None => None,
+            Some(request)
+                if matches!(&request.method, api::schema::Method::ServerReloadConfig(_)) =>
             {
-                if let api::schema::ResponseResult::PaneRead { read } = &mut success.result {
-                    read.text = snapshot.text;
-                    read.truncated = snapshot.truncated;
-                    if let Ok(serialized) = serde_json::to_string(&success) {
-                        response = serialized;
+                let report = self.reload_server_config(true);
+                Some(
+                    serde_json::to_string(&api::schema::SuccessResponse {
+                        id: request.id.clone(),
+                        result: api::schema::ResponseResult::ConfigReload {
+                            status: report.status,
+                            diagnostics: report.diagnostics,
+                        },
+                    })
+                    .unwrap_or_else(|err| {
+                        serde_json::to_string(&api::schema::ErrorResponse {
+                            id: String::new(),
+                            error: api::schema::ErrorBody {
+                                code: "serialization_error".into(),
+                                message: err.to_string(),
+                            },
+                        })
+                        .unwrap_or_else(|_| "{}".to_string())
+                    }),
+                )
+            }
+            Some(request) => Some(
+                self.app
+                    .handle_api_request_after_internal_events_drained(request),
+            ),
+        };
+        if let Some(mut response) = response {
+            if let Some(snapshot) = frozen_alt_screen_read {
+                if let Ok(mut success) =
+                    serde_json::from_str::<api::schema::SuccessResponse>(&response)
+                {
+                    if let api::schema::ResponseResult::PaneRead { read } = &mut success.result {
+                        read.text = snapshot.text;
+                        read.truncated = snapshot.truncated;
+                        if let Ok(serialized) = serde_json::to_string(&success) {
+                            response = serialized;
+                        }
                     }
                 }
             }
-        }
-        if let Some(spec) = alt_screen_read_spec {
-            if let Ok(success) = serde_json::from_str::<api::schema::SuccessResponse>(&response) {
-                if let api::schema::ResponseResult::PaneRead { read } = success.result {
-                    let pending = crate::server::alt_screen_read::PendingAltScreenRead::start(
-                        spec.terminal_id,
-                        success.id,
-                        msg.respond_to,
-                        response,
-                        read,
-                        spec.lines,
-                        spec.unwrap,
-                        spec.initial,
-                        spec.content_seq,
-                        Instant::now(),
-                    );
-                    self.pending_alt_screen_reads.push(pending);
-                    return changed;
+            if let Some(spec) = alt_screen_read_spec {
+                if let Ok(success) = serde_json::from_str::<api::schema::SuccessResponse>(&response)
+                {
+                    if let api::schema::ResponseResult::PaneRead { read } = success.result {
+                        let pending = crate::server::alt_screen_read::PendingAltScreenRead::start(
+                            spec.terminal_id,
+                            success.id,
+                            msg.respond_to,
+                            response,
+                            read,
+                            spec.lines,
+                            spec.unwrap,
+                            spec.initial,
+                            spec.content_seq,
+                            Instant::now(),
+                        );
+                        self.pending_alt_screen_reads.push(pending);
+                        return changed;
+                    }
                 }
             }
-        }
-        if !is_listing {
             let _ = msg.respond_to.send(response);
         }
 
