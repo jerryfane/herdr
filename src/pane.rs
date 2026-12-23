@@ -8510,6 +8510,7 @@ mod tests {
         assert_eq!(cache.lock().unwrap().entry.as_ref().unwrap().cwd, old());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn publish_reported_cwd_invalidates_foreground_cwd_cache() {
         let stamp = std::time::SystemTime::now()
