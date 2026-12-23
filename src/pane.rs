@@ -560,16 +560,27 @@ fn refresh_foreground_cwd_cache(
     foreground_pgid: Option<u32>,
     now: std::time::Instant,
 ) {
+    refresh_foreground_cwd_cache_with(cache, now, || compute_foreground_cwd(pid, foreground_pgid));
+}
+
+/// Stores `lookup`'s answer unless the entry was invalidated meanwhile.
+#[cfg(unix)]
+fn refresh_foreground_cwd_cache_with(
+    cache: &Mutex<ForegroundCwdCache>,
+    now: std::time::Instant,
+    lookup: impl FnOnce() -> Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
     let start_generation = cache.lock().ok().map(|guard| guard.generation);
-    let cwd = compute_foreground_cwd(pid, foreground_pgid);
+    let cwd = lookup();
     if let (Some(start_generation), Ok(mut guard)) = (start_generation, cache.lock()) {
         if guard.generation == start_generation {
             guard.entry = Some(CachedForegroundCwd {
-                cwd,
+                cwd: cwd.clone(),
                 sampled_at: now,
             });
         }
     }
+    cwd
 }
 
 #[cfg(unix)]
@@ -4970,28 +4981,16 @@ impl PaneRuntime {
         #[cfg(unix)]
         {
             let now = std::time::Instant::now();
-            let start_generation = if let Ok(cache) = self.foreground_cwd_cache.lock() {
+            if let Ok(cache) = self.foreground_cwd_cache.lock() {
                 if let Some(entry) = cache.entry.as_ref() {
                     if now.saturating_duration_since(entry.sampled_at) < FOREGROUND_CWD_CACHE_TTL {
                         return entry.cwd.clone();
                     }
                 }
-                Some(cache.generation)
-            } else {
-                None
-            };
-            let cwd = self.foreground_cwd();
-            if let (Some(start_generation), Ok(mut cache)) =
-                (start_generation, self.foreground_cwd_cache.lock())
-            {
-                if cache.generation == start_generation {
-                    cache.entry = Some(CachedForegroundCwd {
-                        cwd: cwd.clone(),
-                        sampled_at: now,
-                    });
-                }
             }
-            cwd
+            refresh_foreground_cwd_cache_with(&self.foreground_cwd_cache, now, || {
+                self.foreground_cwd()
+            })
         }
 
         #[cfg(not(unix))]
@@ -8492,6 +8491,23 @@ mod tests {
                 - std::time::Duration::from_secs(1);
         }
         assert_eq!(runtime.foreground_cwd_cached(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_foreground_cwd_lookup_overtaken_by_an_invalidation_is_dropped() {
+        let cache = Mutex::new(ForegroundCwdCache::default());
+        let old = || Some(std::path::PathBuf::from("/old"));
+        let now = std::time::Instant::now();
+        refresh_foreground_cwd_cache_with(&cache, now, || {
+            // The shell reports a new directory while the old one is read.
+            cache.lock().unwrap().invalidate();
+            old()
+        });
+        assert!(cache.lock().unwrap().entry.is_none());
+
+        refresh_foreground_cwd_cache_with(&cache, now, old);
+        assert_eq!(cache.lock().unwrap().entry.as_ref().unwrap().cwd, old());
     }
 
     #[cfg(unix)]
