@@ -174,3 +174,40 @@ cp -r vendor/portable-pty "$TMP/portable-pty"
 printf '\n[workspace]\n' >> "$TMP/portable-pty/Cargo.toml"
 cargo test --manifest-path "$TMP/portable-pty/Cargo.toml" windows_search_path_skips_directories
 ```
+
+## 0005 reset child nice value in Unix pre_exec
+
+status: active
+
+patch: `vendor/patches/portable-pty/0005-reset-child-nice-in-unix-pre-exec.patch`
+
+herdr issue: none
+
+upstream discussion: none
+
+upstream pr: none
+
+vendored base: `portable-pty 0.9.0`
+
+local files:
+
+- `vendor/portable-pty/src/cmdbuilder.rs`
+- `vendor/portable-pty/src/unix.rs`
+
+reason: On Linux, Herdr raises the server's own CPU priority (nice `-10`) so
+control-plane requests stay responsive under heavy pane load, while pane
+children must start at the original niceness instead of inheriting `-10`.
+`portable-pty` owns the `pre_exec` hook for Unix PTY children and does not
+expose a niceness setter on `CommandBuilder`. Adding `CommandBuilder::set_nice`
+and calling `libc::setpriority(PRIO_PROCESS, 0, nice)` in `PtyFd::spawn_command`'s
+`pre_exec` lets Herdr reset pane niceness before exec without altering the
+server thread's priority.
+
+remove when: upstream `portable-pty` exposes a Unix `pre_exec` hook or
+niceness option on `CommandBuilder`, or Herdr replaces the Unix PTY backend.
+
+verification:
+
+```sh
+python3 -m unittest scripts.test_vendor_portable_pty
+```

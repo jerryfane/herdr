@@ -700,7 +700,7 @@ fn authentication_command_with_config(
     target: &str,
     config: ManagedSshConfig,
 ) -> SshAuthenticationCommand {
-    let mut command = Command::new("ssh");
+    let mut command = crate::noninteractive_process::command("ssh");
     apply_managed_ssh_options(&mut command, Some(&config.options));
     command
         .env("SSH_ASKPASS_REQUIRE", "never")
@@ -895,7 +895,7 @@ impl RemoteSsh {
 
     #[cfg(unix)]
     fn shared_control_command(&self, options: &ManagedSshOptions, control: &Path) -> Command {
-        let mut command = Command::new("ssh");
+        let mut command = crate::noninteractive_process::command("ssh");
         command
             .arg("-C")
             .arg("-F")
@@ -941,13 +941,13 @@ impl RemoteSsh {
     }
 
     fn base_command(&self) -> Command {
-        let mut command = Command::new("ssh");
+        let mut command = crate::noninteractive_process::command("ssh");
         apply_managed_ssh_options(&mut command, self.options());
         command
     }
 
     fn scp_command(&self) -> Command {
-        let mut command = Command::new("scp");
+        let mut command = crate::noninteractive_process::command("scp");
         apply_managed_scp_options(&mut command, self.options());
         command
     }
@@ -3240,7 +3240,7 @@ pub(super) fn ssh_exec_command(
     ssh_options: Option<&ManagedSshOptions>,
     noninteractive: bool,
 ) -> Command {
-    let mut command = Command::new("ssh");
+    let mut command = crate::noninteractive_process::command("ssh");
     apply_managed_ssh_options(&mut command, ssh_options);
     if noninteractive {
         apply_noninteractive_ssh_options(&mut command);
@@ -3569,7 +3569,7 @@ fn run_client_process(
     session: &str,
 ) -> io::Result<()> {
     let exe = std::env::current_exe()?;
-    let mut command = Command::new(exe);
+    let mut command = crate::noninteractive_process::command(exe);
     command.arg("client");
     configure_remote_client_environment(
         &mut command,

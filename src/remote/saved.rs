@@ -276,7 +276,7 @@ pub(crate) fn reverse_forward_command(
             ),
         ));
     }
-    let mut command = std::process::Command::new("ssh");
+    let mut command = crate::noninteractive_process::command("ssh");
     // A persistent multiplexing master exits successfully after forking, which
     // makes the gateway treat a live -R forward as a failed startup and remove
     // its local listener. Keep this dedicated forward in the foreground.
@@ -353,7 +353,7 @@ pub(crate) fn spawn_saved_reverse_forward(
     gateway_socket: &std::path::Path,
 ) -> io::Result<std::process::Child> {
     use std::io::{BufRead, BufReader};
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::sync::mpsc;
 
     validate_profile_path_id(profile_id)?;
@@ -383,7 +383,7 @@ pub(crate) fn spawn_saved_reverse_forward(
             ),
         ));
     }
-    let mut command = Command::new("ssh");
+    let mut command = crate::noninteractive_process::command("ssh");
     // A managed multiplexing master may return before the dedicated forward
     // closes. Keep this transport owned by the gateway for its entire lifetime.
     command

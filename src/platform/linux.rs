@@ -36,6 +36,9 @@ pub(crate) use fence::{
     fence_exec, fence_peer, fenced_path_read_only, process_mount_namespace, FENCE_HELPER_PROGRAM,
     FENCE_SUPPORTED,
 };
+mod priority;
+pub use priority::raise_server_priority;
+pub(crate) use priority::{configure_pty_command, reset_child_priority};
 mod systemd;
 pub(crate) use systemd::{show_own_systemd_unit, systemd_notify, systemd_notify_barrier};
 
@@ -359,6 +362,7 @@ pub(crate) fn detached_custom_command_process_platform(command: &str) -> std::pr
     let argv = raw_command_argv(command, "-lc");
     let mut command = std::process::Command::new(&argv[0]);
     command.args(&argv[1..]);
+    reset_child_priority(&mut command);
     command
 }
 
@@ -994,7 +998,9 @@ pub fn clipboard_text_matches(_bytes: &[u8]) -> Option<bool> {
 }
 
 pub fn open_url(url: &str) -> std::io::Result<Option<std::process::Child>> {
-    Command::new("xdg-open")
+    let mut command = Command::new("xdg-open");
+    reset_child_priority(&mut command);
+    command
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1004,7 +1010,9 @@ pub fn open_url(url: &str) -> std::io::Result<Option<std::process::Child>> {
 }
 
 pub(crate) fn open_path(path: &std::path::Path) -> std::io::Result<Option<std::process::Child>> {
-    Command::new("xdg-open")
+    let mut command = Command::new("xdg-open");
+    reset_child_priority(&mut command);
+    command
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1018,7 +1026,9 @@ pub(crate) fn tailscale_cli_candidates() -> Vec<super::TailscaleCliCandidate> {
 }
 
 pub(crate) fn private_lan_ipv4() -> std::io::Result<Option<std::net::Ipv4Addr>> {
-    let out = Command::new("hostname").arg("-I").output()?;
+    let mut command = Command::new("hostname");
+    reset_child_priority(&mut command);
+    let out = command.arg("-I").output()?;
     if !out.status.success() {
         return Ok(None);
     }
@@ -1039,9 +1049,14 @@ pub(crate) fn ssh_pairing_setup_hint() -> &'static str {
 pub fn read_clipboard_image() -> Option<ClipboardImage> {
     let deadline = std::time::Instant::now() + clipboard::TIMEOUT;
     if running_inside_wsl() {
-        if let Some(image) =
-            read_wsl_clipboard_image_with_command_until(|program| Command::new(program), deadline)
-        {
+        if let Some(image) = read_wsl_clipboard_image_with_command_until(
+            |program| {
+                let mut command = Command::new(program);
+                reset_child_priority(&mut command);
+                command
+            },
+            deadline,
+        ) {
             return Some(image);
         }
     }
@@ -1110,6 +1125,7 @@ fn read_validated_clipboard_image_until(
     deadline: std::time::Instant,
 ) -> Option<ClipboardImage> {
     let mut command = Command::new(program);
+    reset_child_priority(&mut command);
     command.args(args);
     let bytes = read_clipboard_image_until(
         command,
@@ -1141,7 +1157,11 @@ fn bytes_match_image_signature(extension: &str, bytes: &[u8]) -> bool {
 
 /// Show a native desktop notification through libnotify's command-line helper.
 pub fn show_desktop_notification(title: &str, body: Option<&str>) -> std::io::Result<bool> {
-    show_desktop_notification_with_command(title, body, |program| Command::new(program))
+    show_desktop_notification_with_command(title, body, |program| {
+        let mut command = Command::new(program);
+        reset_child_priority(&mut command);
+        command
+    })
 }
 
 fn show_desktop_notification_with_command(
@@ -1255,6 +1275,7 @@ fn read_clipboard_text_with_command_until(
 ) -> Option<String> {
     const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
     let mut process = Command::new(command.program);
+    reset_child_priority(&mut process);
     process.args(command.args);
     let bytes = clipboard::run(process, None, MAX_CLIPBOARD_TEXT_BYTES, deadline).ok()?;
     if bytes.is_empty() {
@@ -1269,6 +1290,7 @@ fn run_clipboard_command_until(
     deadline: std::time::Instant,
 ) -> bool {
     let mut process = Command::new(command.program);
+    reset_child_priority(&mut process);
     process.args(command.args);
     clipboard::run(process, Some(bytes), 0, deadline).is_ok()
 }

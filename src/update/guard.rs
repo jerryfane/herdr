@@ -336,7 +336,7 @@ fn install_verified(source: &Path, install: &Path) -> io::Result<()> {
 
 /// Run `<exe> --version` and return the version it reports.
 fn smoke_test(exe: &Path, manifest_commit: &str) -> Result<String, String> {
-    let mut child = std::process::Command::new(exe)
+    let mut child = crate::noninteractive_process::command(exe)
         .arg("--version")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -916,7 +916,7 @@ fn healthy_routes(client: &ApiClient) -> Result<BTreeSet<String>, String> {
 /// route uses it, pointed at `socket` whatever session the server was
 /// started with.
 fn bridge_round_trip(exe: &Path, socket: &Path) -> Result<(), String> {
-    let mut child = std::process::Command::new(exe)
+    let mut child = crate::noninteractive_process::command(exe)
         .args(["api-bridge", "--multi"])
         .env(crate::api::SOCKET_PATH_ENV_VAR, socket)
         .stdin(std::process::Stdio::piped())

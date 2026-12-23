@@ -227,6 +227,7 @@ impl PtyFd {
 
     fn spawn_command(&self, builder: CommandBuilder) -> anyhow::Result<std::process::Child> {
         let configured_umask = builder.umask;
+        let configured_nice = builder.nice;
 
         let mut cmd = builder.as_command()?;
         let controlling_tty = builder.get_controlling_tty();
@@ -277,6 +278,10 @@ impl PtyFd {
 
                     if let Some(mask) = configured_umask {
                         libc::umask(mask);
+                    }
+
+                    if let Some(nice) = configured_nice {
+                        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, nice);
                     }
 
                     Ok(())

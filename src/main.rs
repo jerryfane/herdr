@@ -245,6 +245,10 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # Linux only: keep the server's memory out of swap. Needs an unlimited memlock limit
 # (LimitMEMLOCK=infinity for a systemd service). Applies at server start and update handoff.
 # lock_memory = false
+# Linux only: raise the server's CPU priority (nice -10) when permitted (root or CAP_SYS_NICE)
+# so control-plane requests stay responsive under heavy pane load. Spawned panes and helpers
+# reset to the original niceness. Applies at server start and update handoff.
+# raise_priority = true
 
 # [worktrees]
 # directory = "~/.herdr/worktrees"

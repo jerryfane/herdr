@@ -199,7 +199,7 @@ pub fn detect_tailscale_address() -> Result<Ipv4Addr, TailscaleDetectionError> {
 }
 
 fn tailscale_command(candidate: &crate::platform::TailscaleCliCandidate) -> std::process::Command {
-    let mut command = std::process::Command::new(&candidate.program);
+    let mut command = crate::noninteractive_process::command(&candidate.program);
     command.args(["ip", "-4"]);
     if candidate.force_cli_mode {
         command.env("TAILSCALE_BE_CLI", "1");
@@ -512,7 +512,7 @@ fn read_host_key_fingerprint(path: &Path) -> Result<(usize, String), String> {
     if !path.exists() {
         return Err("not found".into());
     }
-    let out = std::process::Command::new("ssh-keygen")
+    let out = crate::noninteractive_process::command("ssh-keygen")
         .arg("-lf")
         .arg(path)
         .output()
