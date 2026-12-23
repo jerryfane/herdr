@@ -57,8 +57,9 @@ pub(crate) struct SubmissionGuard {
     /// completes with `text_written: false` and [`SUBMISSION_TEXT_UNWRITTEN`].
     pub(crate) before_text: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Invoked synchronously inside the serialized PTY writer the instant byte 0
-    /// of `text` is written, receiving the assigned monotonic `write_seq`.
-    pub(crate) on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+    /// of `text` is written, receiving `(write_seq, order_seq)` where `order_seq`
+    /// was stamped before the byte-0 write became visible to the PTY consumer.
+    pub(crate) on_first_byte_written: Option<Box<dyn FnOnce(u64, u64) + Send>>,
     /// Checked at the serialized PTY actor write boundary before writing `enter`
     /// after the paste delay.
     pub(crate) occupant_unchanged: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
@@ -104,13 +105,13 @@ mod sync_writer {
         Write {
             bytes: Bytes,
             is_user_input: bool,
-            on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+            on_first_byte_written: Option<Box<dyn FnOnce(u64, u64) + Send>>,
         },
         SubmissionPart {
             bytes: Bytes,
             deadline: Option<Instant>,
             before_write: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
-            on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+            on_first_byte_written: Option<Box<dyn FnOnce(u64, u64) + Send>>,
             is_text: bool,
             reply: oneshot::Sender<SubmissionPartAck>,
             enter_completion: Option<std_mpsc::Sender<()>>,
@@ -121,7 +122,7 @@ mod sync_writer {
         writer: &mut impl Write,
         bytes: &[u8],
         is_user_input: bool,
-        on_first_byte_written: &mut Option<Box<dyn FnOnce(u64) + Send>>,
+        on_first_byte_written: &mut Option<Box<dyn FnOnce(u64, u64) + Send>>,
         latest_write_seq: Option<&super::AtomicU64>,
     ) -> std::io::Result<()> {
         if bytes.is_empty() {
@@ -130,6 +131,9 @@ mod sync_writer {
         let mut offset = 0usize;
         let mut written = false;
         while offset < bytes.len() {
+            let pre_write_order_seq =
+                (!written && is_user_input && on_first_byte_written.is_some())
+                    .then(crate::events::next_app_event_order_seq);
             match writer.write(&bytes[offset..]) {
                 Ok(0) => {
                     return Err(std::io::Error::new(
@@ -146,7 +150,9 @@ mod sync_writer {
                                 latest.store(seq, super::AtomicOrdering::Release);
                             }
                             if let Some(hook) = on_first_byte_written.take() {
-                                hook(seq);
+                                let order_seq = pre_write_order_seq
+                                    .unwrap_or_else(crate::events::next_app_event_order_seq);
+                                hook(seq, order_seq);
                             }
                         }
                     }
@@ -232,6 +238,9 @@ mod sync_writer {
                         let mut write_seq = None;
                         let mut io_result = Ok(());
                         while offset < bytes.len() {
+                            let pre_write_order_seq =
+                                (!written && is_text && on_first_byte_written.is_some())
+                                    .then(crate::events::next_app_event_order_seq);
                             match writer.write(&bytes[offset..]) {
                                 Ok(0) => {
                                     io_result = Err(std::io::Error::new(
@@ -250,7 +259,10 @@ mod sync_writer {
                                             }
                                             write_seq = Some(seq);
                                             if let Some(hook) = on_first_byte_written.take() {
-                                                hook(seq);
+                                                let order_seq = pre_write_order_seq.unwrap_or_else(
+                                                    crate::events::next_app_event_order_seq,
+                                                );
+                                                hook(seq, order_seq);
                                             }
                                         }
                                     }
@@ -372,7 +384,7 @@ mod sync_writer {
                         std::thread::sleep(Duration::from_millis(70));
                         true
                     })),
-                    on_first_byte_written: Some(Box::new(move |_| {
+                    on_first_byte_written: Some(Box::new(move |_, _| {
                         hook_flag.store(true, Ordering::SeqCst);
                     })),
                     is_text: true,
@@ -472,7 +484,7 @@ mod sync_writer {
                     bytes: Bytes::from_static(b"must-not-write"),
                     deadline: None,
                     before_write: Some(Arc::new(move || guard_check.load(Ordering::SeqCst))),
-                    on_first_byte_written: Some(Box::new(move |_| {
+                    on_first_byte_written: Some(Box::new(move |_, _| {
                         hook_flag.store(true, Ordering::SeqCst);
                     })),
                     is_text: true,
@@ -515,7 +527,7 @@ mod sync_writer {
                     bytes: Bytes::from_static(b"PROMPT_A"),
                     deadline: None,
                     before_write: Some(Arc::new(|| true)),
-                    on_first_byte_written: Some(Box::new(move |seq| {
+                    on_first_byte_written: Some(Box::new(move |seq, _| {
                         let _ = sub_seq_tx.send(seq);
                     })),
                     is_text: true,
@@ -527,7 +539,7 @@ mod sync_writer {
                 .send(PtyIoWriteCommand::Write {
                     bytes: Bytes::from_static(b"USER_B"),
                     is_user_input: true,
-                    on_first_byte_written: Some(Box::new(move |seq| {
+                    on_first_byte_written: Some(Box::new(move |seq, _| {
                         let _ = ord_seq_tx.send(seq);
                     })),
                 })
@@ -598,7 +610,7 @@ mod windows {
     enum PtyIoDataCommand {
         WriteUserInput {
             bytes: Bytes,
-            on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+            on_first_byte_written: Option<Box<dyn FnOnce(u64, u64) + Send>>,
         },
         WriteTerminalEvent(Bytes),
         SubmitUserInput {
@@ -639,7 +651,7 @@ mod windows {
         pub(crate) fn try_write_user_input_with_hook(
             &self,
             bytes: Bytes,
-            on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+            on_first_byte_written: Option<Box<dyn FnOnce(u64, u64) + Send>>,
         ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
             if !self
                 .accepting
@@ -1111,7 +1123,7 @@ mod windows {
         bytes: Bytes,
         deadline: Option<Instant>,
         before_write: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
-        on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+        on_first_byte_written: Option<Box<dyn FnOnce(u64, u64) + Send>>,
         is_text: bool,
         accepting: Option<&Arc<Mutex<InputAcceptance>>>,
     ) -> SubmissionPartAck {

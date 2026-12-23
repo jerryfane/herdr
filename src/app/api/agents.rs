@@ -2951,7 +2951,7 @@ impl PromptAttributionState {
     /// writer: durably retains the stamped completion in `attribution_queue`
     /// with causal `order_seq` BEFORE any subsequent lifecycle observation can
     /// be stamped, and wakes `event_tx` without ever dropping on channel pressure.
-    fn first_byte_hook(&self) -> Box<dyn FnOnce(u64) + Send> {
+    fn first_byte_hook(&self) -> Box<dyn FnOnce(u64, u64) + Send> {
         let terminal_id = crate::terminal::TerminalId::from_persisted(self.terminal_id.clone());
         let runtime_epoch = self.runtime_epoch;
         let attempt_id = self.attempt_id.clone();
@@ -2960,9 +2960,10 @@ impl PromptAttributionState {
         let submit_watch = std::sync::Arc::clone(&self.submit_watch);
         let attribution_queue = std::sync::Arc::clone(&self.attribution_queue);
         let event_tx = self.event_tx.clone();
-        Box::new(move |write_seq| {
+        Box::new(move |write_seq, order_seq| {
             let baseline = baseline_content_seq.load(std::sync::atomic::Ordering::SeqCst);
-            attribution_queue.push(
+            attribution_queue.push_with_seq(
+                order_seq,
                 write_seq,
                 crate::app::creation::ByteZeroAttributionPayload::Prompt {
                     terminal_id,
@@ -3302,7 +3303,7 @@ fn wait_for_agy_survey_clear_and_submit(deferred: DeferredAgySurveySubmit) -> Pr
                         &dismiss_sample().0.screen,
                     )
             })),
-            on_first_byte_written: Some(Box::new(move |_write_seq| {
+            on_first_byte_written: Some(Box::new(move |_write_seq, _order_seq| {
                 first_byte_permit.mark_delivered();
             })),
             occupant_unchanged: std::sync::Arc::new(move || {

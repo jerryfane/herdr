@@ -584,7 +584,7 @@ impl TerminalRuntime {
     pub(crate) fn try_send_bytes_with_hook(
         &self,
         bytes: Bytes,
-        on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+        on_first_byte_written: Option<Box<dyn FnOnce(u64, u64) + Send>>,
     ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
         self.0
             .try_send_bytes_with_hook(bytes, on_first_byte_written)
@@ -620,7 +620,7 @@ impl TerminalRuntime {
     pub(crate) fn try_send_paste_with_hook(
         &self,
         text: String,
-        on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+        on_first_byte_written: Option<Box<dyn FnOnce(u64, u64) + Send>>,
     ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
         self.0.try_send_paste_with_hook(text, on_first_byte_written)
     }

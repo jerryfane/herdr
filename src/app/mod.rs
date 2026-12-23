@@ -5167,7 +5167,10 @@ mod tests {
             },
         );
         pending_ord.finish(&mut app);
-        ord_hook(crate::pty::actor::next_pty_write_seq());
+        ord_hook(
+            crate::pty::actor::next_pty_write_seq(),
+            crate::events::next_app_event_order_seq(),
+        );
 
         // 2. Prompt byte-0 attribution fires right after (guest = Other) while channel is STILL FULL.
         let prompt_seq = crate::pty::actor::next_pty_write_seq();
@@ -5412,7 +5415,10 @@ mod tests {
         app.insert_terminal_runtime(terminal_id.clone(), runtime_new);
 
         // Old PTY's late byte-0 hook fires and drains.
-        hook(crate::pty::actor::next_pty_write_seq());
+        hook(
+            crate::pty::actor::next_pty_write_seq(),
+            crate::events::next_app_event_order_seq(),
+        );
         app.drain_all_internal_events();
 
         let terminal = app.state.terminals.get(&terminal_id).unwrap();
@@ -5481,8 +5487,9 @@ mod tests {
                     .recv_timeout(Duration::from_secs(2))
                     .is_ok()
             })),
-            on_first_byte_written: Some(Box::new(move |write_seq| {
-                attribution_queue.push(
+            on_first_byte_written: Some(Box::new(move |write_seq, order_seq| {
+                attribution_queue.push_with_seq(
+                    order_seq,
                     write_seq,
                     crate::app::creation::ByteZeroAttributionPayload::Prompt {
                         terminal_id: tid_for_a,
@@ -5612,7 +5619,7 @@ mod tests {
                 )),
             },
         );
-        hook_b(seq_b);
+        hook_b(seq_b, crate::events::next_app_event_order_seq());
         pending_b.finish(&mut app);
 
         // 3. Drain all internal events.
@@ -5804,7 +5811,7 @@ mod tests {
                 )),
             },
         );
-        hook_a(seq_a);
+        hook_a(seq_a, crate::events::next_app_event_order_seq());
 
         // 2. Later guest direct write B (seq_b > seq_a) publishes and App drains
         // BEFORE `pending_a.finish(&mut app)` runs.
