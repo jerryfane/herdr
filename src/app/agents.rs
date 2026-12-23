@@ -128,7 +128,7 @@ impl App {
                     tab.layout
                         .pane_ids()
                         .into_iter()
-                        .filter_map(move |pane_id| self.agent_info(ws_idx, pane_id))
+                        .filter_map(move |pane_id| self.listed_agent_info(ws_idx, pane_id))
                 })
             })
             .chain(self.archived_agent_infos())
@@ -1511,18 +1511,36 @@ impl App {
         }
     }
 
+    /// One agent, read now.
     pub(super) fn agent_info(
         &self,
         ws_idx: usize,
         pane_id: crate::layout::PaneId,
     ) -> Option<crate::api::schema::AgentInfo> {
-        let ws = self.state.workspaces.get(ws_idx)?;
-        let pane_state = ws.pane_state(pane_id)?;
-        let terminal = self.state.terminals.get(&pane_state.attached_terminal_id)?;
-        if !terminal.is_agent_terminal() {
+        if !self.hosts_agent(ws_idx, pane_id)? {
             return None;
         }
         self.pane_agent_info(ws_idx, pane_id)
+    }
+
+    /// One agent as part of a listing of every agent, see
+    /// [`PaneRead::Listed`](super::creation::PaneRead::Listed).
+    fn listed_agent_info(
+        &self,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+    ) -> Option<crate::api::schema::AgentInfo> {
+        if !self.hosts_agent(ws_idx, pane_id)? {
+            return None;
+        }
+        let pane = self.listed_pane_metadata(ws_idx, pane_id)?;
+        self.pane_agent_info_from_pane(ws_idx, pane_id, &pane)
+    }
+
+    fn hosts_agent(&self, ws_idx: usize, pane_id: crate::layout::PaneId) -> Option<bool> {
+        let pane_state = self.state.workspaces.get(ws_idx)?.pane_state(pane_id)?;
+        let terminal = self.state.terminals.get(&pane_state.attached_terminal_id)?;
+        Some(terminal.is_agent_terminal())
     }
 
     pub(super) fn agent_info_from_pane(
@@ -1531,10 +1549,7 @@ impl App {
         pane_id: crate::layout::PaneId,
         pane: &crate::api::schema::PaneInfo,
     ) -> Option<crate::api::schema::AgentInfo> {
-        let ws = self.state.workspaces.get(ws_idx)?;
-        let pane_state = ws.pane_state(pane_id)?;
-        let terminal = self.state.terminals.get(&pane_state.attached_terminal_id)?;
-        if !terminal.is_agent_terminal() {
+        if !self.hosts_agent(ws_idx, pane_id)? {
             return None;
         }
         self.pane_agent_info_from_pane(ws_idx, pane_id, pane)
@@ -1547,7 +1562,7 @@ impl App {
         ws_idx: usize,
         pane_id: crate::layout::PaneId,
     ) -> Option<crate::api::schema::AgentInfo> {
-        let pane = self.pane_metadata(ws_idx, pane_id)?;
+        let pane = self.pane_metadata(ws_idx, pane_id, super::creation::PaneRead::Exact)?;
         self.pane_agent_info_from_pane(ws_idx, pane_id, &pane)
     }
 

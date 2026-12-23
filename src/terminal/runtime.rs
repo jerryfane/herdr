@@ -426,6 +426,13 @@ impl TerminalRuntime {
         self.0.composer_frame()
     }
 
+    pub(crate) fn composer_visual_observation(
+        &self,
+        agent: crate::detect::Agent,
+    ) -> crate::terminal::ComposerVisualObservation {
+        self.0.composer_visual_observation(agent)
+    }
+
     pub(crate) fn cached_composer_visual_observation(
         &self,
         agent: crate::detect::Agent,
@@ -707,8 +714,6 @@ impl TerminalRuntime {
         self.0.follow_cwd()
     }
 
-    // Retained for callers that require an uncached direct foreground cwd read.
-    #[allow(dead_code)]
     pub fn foreground_cwd(&self) -> Option<std::path::PathBuf> {
         self.0.foreground_cwd()
     }

@@ -603,6 +603,22 @@ fn print_surface_reuse_profiles() {
     }
 }
 
+fn root_pane_runtimes(
+    app: &crate::app::App,
+) -> impl Iterator<Item = &crate::terminal::TerminalRuntime> {
+    app.state
+        .workspaces
+        .iter()
+        .enumerate()
+        .filter_map(|(ws_idx, ws)| {
+            app.state.runtime_for_pane_in_workspace(
+                &app.terminal_runtimes,
+                ws_idx,
+                ws.tabs[0].root_pane,
+            )
+        })
+}
+
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "manual agent list and snapshot cost profile"]
 async fn snapshot_cost_profile() {
@@ -626,7 +642,11 @@ async fn snapshot_cost_profile() {
             terminal.agent_name = Some(format!("agent-{index}"));
             terminal.last_agent_state_change_seq = Some(1);
             terminal.last_agent_completion_seq = Some(1);
-            if let Some(rt) = pipeline.app.terminal_runtimes.get(&terminal_id) {
+            if let Some(rt) = pipeline.app.state.runtime_for_pane_in_workspace(
+                &pipeline.app.terminal_runtimes,
+                index,
+                pane_id,
+            ) {
                 rt.test_process_pty_bytes(prompt_screen);
             }
         }
@@ -639,7 +659,7 @@ async fn snapshot_cost_profile() {
             let mut list_samples = Vec::with_capacity(SAMPLE_COUNT);
             let mut meta_samples = Vec::with_capacity(SAMPLE_COUNT);
             let mut full_samples = Vec::with_capacity(SAMPLE_COUNT);
-            for rt in pipeline.app.terminal_runtimes.values() {
+            for rt in root_pane_runtimes(&pipeline.app) {
                 rt.test_reset_composer_frame_reads();
             }
             for _ in 0..SAMPLE_COUNT {
@@ -664,10 +684,7 @@ async fn snapshot_cost_profile() {
                 let _ = black_box(pipeline.app.session_snapshot());
                 full_samples.push(t2.elapsed());
             }
-            let total_reads: usize = pipeline
-                .app
-                .terminal_runtimes
-                .values()
+            let total_reads: usize = root_pane_runtimes(&pipeline.app)
                 .map(|rt| rt.test_composer_frame_reads())
                 .sum();
             let workload = if dirty_one { "1-pane-dirty" } else { "idle" };

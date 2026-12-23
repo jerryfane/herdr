@@ -7,6 +7,16 @@ use super::{
 use crate::api::schema::{EventData, EventEnvelope, EventKind};
 use crate::{config::NewTerminalCwdConfig, workspace::Workspace};
 
+/// How current the facts of a pane must be that cost a screen read or a `/proc` lookup.
+#[derive(Clone, Copy)]
+pub(super) enum PaneRead {
+    /// Read now. For one pane, and for every decision about writing into it.
+    Exact,
+    /// For listings of every pane, which clients repeat several times a second: the composer
+    /// is read again only when the screen changed, the foreground directory is up to 2 s old.
+    Listed,
+}
+
 pub(crate) fn resolve_new_terminal_cwd(
     policy: &NewTerminalCwdConfig,
     follow_cwd: Option<PathBuf>,
@@ -826,7 +836,7 @@ impl App {
                 .tabs
                 .iter()
                 .flat_map(|tab| tab.layout.pane_ids().into_iter())
-                .filter_map(|pane_id| self.pane_info(ws_idx, pane_id))
+                .filter_map(|pane_id| self.listed_pane_info(ws_idx, pane_id))
                 .collect())
         } else {
             Ok(self
@@ -838,7 +848,7 @@ impl App {
                     ws.tabs
                         .iter()
                         .flat_map(|tab| tab.layout.pane_ids().into_iter())
-                        .filter_map(move |pane_id| self.pane_info(ws_idx, pane_id))
+                        .filter_map(move |pane_id| self.listed_pane_info(ws_idx, pane_id))
                 })
                 .collect())
         }
@@ -976,12 +986,40 @@ impl App {
         self.pane_info(ws_idx, tab.root_pane)
     }
 
+    /// One pane, read now.
     pub(super) fn pane_info(
         &self,
         ws_idx: usize,
         pane_id: crate::layout::PaneId,
     ) -> Option<crate::api::schema::PaneInfo> {
-        let mut pane = self.pane_metadata(ws_idx, pane_id)?;
+        self.pane_info_read(ws_idx, pane_id, PaneRead::Exact)
+    }
+
+    /// One pane as part of a listing of every pane, see [`PaneRead::Listed`].
+    pub(super) fn listed_pane_info(
+        &self,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+    ) -> Option<crate::api::schema::PaneInfo> {
+        self.pane_info_read(ws_idx, pane_id, PaneRead::Listed)
+    }
+
+    /// [`Self::listed_pane_info`] without the scroll position.
+    pub(super) fn listed_pane_metadata(
+        &self,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+    ) -> Option<crate::api::schema::PaneInfo> {
+        self.pane_metadata(ws_idx, pane_id, PaneRead::Listed)
+    }
+
+    fn pane_info_read(
+        &self,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+        read: PaneRead,
+    ) -> Option<crate::api::schema::PaneInfo> {
+        let mut pane = self.pane_metadata(ws_idx, pane_id, read)?;
         pane.scroll = self
             .state
             .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
@@ -1004,6 +1042,7 @@ impl App {
         &self,
         ws_idx: usize,
         pane_id: crate::layout::PaneId,
+        read: PaneRead,
     ) -> Option<crate::api::schema::PaneInfo> {
         let ws = self.state.workspaces.get(ws_idx)?;
         let pane = ws.pane_state(pane_id)?;
@@ -1022,7 +1061,10 @@ impl App {
                 terminal.effective_known_agent().map(|agent| {
                     crate::terminal::assess_composer(
                         terminal.composer_write.as_ref(),
-                        runtime.cached_composer_visual_observation(agent),
+                        match read {
+                            PaneRead::Exact => runtime.composer_visual_observation(agent),
+                            PaneRead::Listed => runtime.cached_composer_visual_observation(agent),
+                        },
                     )
                 })
             })
@@ -1102,9 +1144,14 @@ impl App {
             cwd: ws.tabs[tab_idx]
                 .cwd_for_pane(pane_id, &self.state.terminals, &self.terminal_runtimes)
                 .map(|cwd| cwd.display().to_string()),
-            foreground_cwd: ws.tabs[tab_idx]
-                .foreground_cwd_for_pane(pane_id, &self.terminal_runtimes)
-                .map(|cwd| cwd.display().to_string()),
+            foreground_cwd: match read {
+                PaneRead::Exact => {
+                    ws.tabs[tab_idx].foreground_cwd_for_pane(pane_id, &self.terminal_runtimes)
+                }
+                PaneRead::Listed => ws.tabs[tab_idx]
+                    .listed_foreground_cwd_for_pane(pane_id, &self.terminal_runtimes),
+            }
+            .map(|cwd| cwd.display().to_string()),
             restore_error: terminal.restore_error.clone(),
             hibernated: terminal.hibernation.is_some(),
             hibernated_since_unix_ms: terminal

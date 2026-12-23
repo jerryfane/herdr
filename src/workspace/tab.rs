@@ -553,6 +553,18 @@ impl Tab {
         let terminal_id = self.terminal_id(pane_id)?;
         terminal_runtimes
             .get(terminal_id)
+            .and_then(|rt| rt.foreground_cwd())
+    }
+
+    /// [`Self::foreground_cwd_for_pane`] for a listing of every pane, up to 2 s old.
+    pub(crate) fn listed_foreground_cwd_for_pane(
+        &self,
+        pane_id: PaneId,
+        terminal_runtimes: &TerminalRuntimeRegistry,
+    ) -> Option<PathBuf> {
+        let terminal_id = self.terminal_id(pane_id)?;
+        terminal_runtimes
+            .get(terminal_id)
             .and_then(|rt| rt.foreground_cwd_cached())
     }
 }

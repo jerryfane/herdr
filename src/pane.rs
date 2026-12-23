@@ -4433,6 +4433,20 @@ impl PaneRuntime {
         Self::sample_composer_frame(&self.terminal, &self.detection_content_seq)
     }
 
+    pub(crate) fn composer_visual_observation(
+        &self,
+        agent: Agent,
+    ) -> crate::terminal::ComposerVisualObservation {
+        let (frame, content_seq) = self.composer_frame();
+        crate::detect::manifest::composer_visual_observation(
+            agent,
+            &frame.screen,
+            frame.cursor,
+            frame.frame_stable,
+            content_seq,
+        )
+    }
+
     pub(crate) fn cached_composer_visual_observation(
         &self,
         agent: Agent,
@@ -4449,14 +4463,7 @@ impl PaneRuntime {
                 {
                     return obs;
                 }
-                let (frame, content_seq) = self.composer_frame();
-                crate::detect::manifest::composer_visual_observation(
-                    agent,
-                    &frame.screen,
-                    frame.cursor,
-                    frame.frame_stable,
-                    content_seq,
-                )
+                self.composer_visual_observation(agent)
             }
             terminal::CachedOrFreshComposer::Fresh {
                 mut frame,
