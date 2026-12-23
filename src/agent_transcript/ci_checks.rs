@@ -8268,14 +8268,16 @@ mod tests {
                     card.status,
                     TranscriptCiCheckStatus::Queued | TranscriptCiCheckStatus::Running
                 ) {
-                    // Must be positively confirmed within STALE_ANSWER!
+                    // Must be positively confirmed within the window of the
+                    // slowest interval the slot may be polled at.
+                    let scaled =
+                        scaled_refresh_interval(state.active_wanted_summary(now).active_wanted);
                     let matching_slot = state.slots.iter().find(|(k, _)| k.id() == card.id);
                     if let Some((_, slot)) = matching_slot {
                         assert!(
                             slot.finished
-                                || slot
-                                    .confirmed
-                                    .is_some_and(|at| now.duration_since(at) < STALE_ANSWER),
+                                || slot.confirmed.is_some_and(|at| now.duration_since(at)
+                                    < stale_after_for_interval(slot.poll_interval.max(scaled))),
                             "step {step}: card {} claimed {:?} without fresh confirmation",
                             card.id,
                             card.status
