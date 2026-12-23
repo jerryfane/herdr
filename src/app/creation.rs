@@ -249,6 +249,7 @@ pub(crate) enum ByteZeroAttributionPayload {
 #[derive(Debug)]
 pub(crate) struct SequencedByteZeroAttribution {
     pub(crate) order_seq: u64,
+    pub(crate) last_order_seq: u64,
     pub(crate) write_seq: u64,
     pub(crate) payload: ByteZeroAttributionPayload,
 }
@@ -294,10 +295,32 @@ impl ByteZeroAttributionQueue {
         self.state.load(std::sync::atomic::Ordering::Acquire) != 0
     }
 
-    /// Durably record a byte-0 completion with a monotonic causal `order_seq`
-    /// without emitting a channel wake (used when the caller is about to drain
-    /// synchronously on an otherwise idle event channel).
-    pub(crate) fn push_retained(&self, write_seq: u64, payload: ByteZeroAttributionPayload) -> u64 {
+    fn insert_ordered(
+        entries: &mut std::collections::VecDeque<SequencedByteZeroAttribution>,
+        entry: SequencedByteZeroAttribution,
+    ) {
+        if entries
+            .back()
+            .is_none_or(|back| back.order_seq <= entry.order_seq)
+        {
+            entries.push_back(entry);
+        } else {
+            let pos = entries
+                .iter()
+                .rposition(|existing| existing.order_seq <= entry.order_seq)
+                .map_or(0, |idx| idx + 1);
+            entries.insert(pos, entry);
+        }
+    }
+
+    /// Durably record a byte-0 completion with a pre-stamped causal `order_seq`
+    /// without emitting a channel wake.
+    pub(crate) fn push_retained_with_seq(
+        &self,
+        order_seq: u64,
+        write_seq: u64,
+        payload: ByteZeroAttributionPayload,
+    ) -> u64 {
         let mut entries = self
             .entries
             .lock()
@@ -311,12 +334,15 @@ impl ByteZeroAttributionQueue {
             ATTRIBUTION_STATE_IN_FLIGHT,
             std::sync::atomic::Ordering::Release,
         );
-        let order_seq = crate::events::next_app_event_order_seq();
-        entries.push_back(SequencedByteZeroAttribution {
-            order_seq,
-            write_seq,
-            payload,
-        });
+        Self::insert_ordered(
+            &mut entries,
+            SequencedByteZeroAttribution {
+                order_seq,
+                last_order_seq: order_seq,
+                write_seq,
+                payload,
+            },
+        );
         in_flight_guard.armed = false;
         self.state.store(
             ATTRIBUTION_STATE_HAS_ENTRIES,
@@ -325,15 +351,16 @@ impl ByteZeroAttributionQueue {
         order_seq
     }
 
-    /// Durably record a byte-0 completion with a monotonic causal `order_seq`
+    /// Durably record a byte-0 completion with a pre-stamped causal `order_seq`
     /// and wake the app loop. Never drops the completion on a full channel.
-    pub(crate) fn push(
+    pub(crate) fn push_with_seq(
         &self,
+        order_seq: u64,
         write_seq: u64,
         payload: ByteZeroAttributionPayload,
         event_tx: &crate::events::AppEventSender,
     ) -> u64 {
-        let order_seq = self.push_retained(write_seq, payload);
+        let order_seq = self.push_retained_with_seq(order_seq, write_seq, payload);
         if event_tx
             .try_send_with_seq(
                 order_seq,
@@ -348,13 +375,27 @@ impl ByteZeroAttributionQueue {
         order_seq
     }
 
-    /// Record a direct-input byte-0 completion, coalescing in-place into the
-    /// back entry when zero intervening events/prompts occurred on this runtime
-    /// (dropping the redundant `receipt_permit` immediately so retained memory
-    /// stays O(1)).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn push_direct(
+    /// Durably record a byte-0 completion with a fresh monotonic causal
+    /// `order_seq` and wake the app loop.
+    #[cfg(test)]
+    pub(crate) fn push(
         &self,
+        write_seq: u64,
+        payload: ByteZeroAttributionPayload,
+        event_tx: &crate::events::AppEventSender,
+    ) -> u64 {
+        let order_seq = crate::events::next_app_event_order_seq();
+        self.push_with_seq(order_seq, write_seq, payload, event_tx)
+    }
+
+    /// Record a direct-input byte-0 completion with its pre-stamped causal
+    /// `order_seq`, coalescing in-place into the back entry when zero
+    /// intervening events/prompts occurred on this runtime (dropping the
+    /// redundant `receipt_permit` immediately so retained memory stays O(1)).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_direct_with_seq(
+        &self,
+        order_seq: u64,
         write_seq: u64,
         terminal_id: crate::terminal::TerminalId,
         handle: crate::pane::DirectInputHandle,
@@ -377,9 +418,8 @@ impl ByteZeroAttributionQueue {
                 ATTRIBUTION_STATE_IN_FLIGHT,
                 std::sync::atomic::Ordering::Release,
             );
-            let current_seq = crate::events::current_app_event_order_seq();
             let coalesced = entries.back_mut().is_some_and(|back| {
-                if back.order_seq != current_seq || write_seq < back.write_seq {
+                if back.last_order_seq + 1 != order_seq || write_seq < back.write_seq {
                     return false;
                 }
                 let ByteZeroAttributionPayload::Ordinary {
@@ -396,6 +436,7 @@ impl ByteZeroAttributionQueue {
                 if back_tid != &terminal_id || !back_handle.same_runtime(&handle) {
                     return false;
                 }
+                back.last_order_seq = order_seq;
                 back.write_seq = write_seq;
                 *back_composer_write = Some((
                     crate::terminal::ComposerInputSource::Api,
@@ -417,24 +458,27 @@ impl ByteZeroAttributionQueue {
                 );
                 None
             } else {
-                let order_seq = crate::events::next_app_event_order_seq();
-                entries.push_back(SequencedByteZeroAttribution {
-                    order_seq,
-                    write_seq,
-                    payload: ByteZeroAttributionPayload::Ordinary {
-                        terminal_id,
-                        runtime_epoch: None,
-                        direct_handle: Some(handle),
-                        composer_write: Some((
-                            crate::terminal::ComposerInputSource::Api,
-                            composer_baseline,
-                            true,
-                            false,
-                        )),
-                        origins,
-                        _receipt_permit: Some(receipt_permit),
+                Self::insert_ordered(
+                    &mut entries,
+                    SequencedByteZeroAttribution {
+                        order_seq,
+                        last_order_seq: order_seq,
+                        write_seq,
+                        payload: ByteZeroAttributionPayload::Ordinary {
+                            terminal_id,
+                            runtime_epoch: None,
+                            direct_handle: Some(handle),
+                            composer_write: Some((
+                                crate::terminal::ComposerInputSource::Api,
+                                composer_baseline,
+                                true,
+                                false,
+                            )),
+                            origins,
+                            _receipt_permit: Some(receipt_permit),
+                        },
                     },
-                });
+                );
                 in_flight_guard.armed = false;
                 self.state.store(
                     ATTRIBUTION_STATE_HAS_ENTRIES,
@@ -530,11 +574,12 @@ impl PendingByteZeroAttribution {
         attribution_queue: std::sync::Arc<ByteZeroAttributionQueue>,
         event_tx: crate::events::AppEventSender,
         attribution: OrdinaryInputAttribution,
-    ) -> (Self, Box<dyn FnOnce(u64) + Send>) {
+    ) -> (Self, Box<dyn FnOnce(u64, u64) + Send>) {
         let published_order_seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let hook_published = std::sync::Arc::clone(&published_order_seq);
-        let hook: Box<dyn FnOnce(u64) + Send> = Box::new(move |write_seq| {
-            let order_seq = attribution_queue.push(
+        let hook: Box<dyn FnOnce(u64, u64) + Send> = Box::new(move |write_seq, order_seq| {
+            let order_seq = attribution_queue.push_with_seq(
+                order_seq,
                 write_seq,
                 ByteZeroAttributionPayload::Ordinary {
                     terminal_id: attribution.terminal_id,

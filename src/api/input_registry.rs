@@ -300,7 +300,7 @@ impl DirectInputMetaQueue {
         // enqueue attempt so backpressure retries do not record a stale
         // baseline from before earlier screen output arrived.
         let composer_baseline = handle.detection_content_seq();
-        let first_byte_hook: Option<Box<dyn FnOnce(u64) + Send>> = if bytes.is_empty() {
+        let first_byte_hook: Option<Box<dyn FnOnce(u64, u64) + Send>> = if bytes.is_empty() {
             None
         } else {
             let permit = DirectReceiptPermit::acquire(&self.retained_receipts);
@@ -309,8 +309,9 @@ impl DirectInputMetaQueue {
             let hook_handle = handle.clone();
             let hook_event_tx = event_tx.clone();
             let origins = TurnOriginSummary::from_origin(wrote_input.then_some(origin).flatten());
-            Some(Box::new(move |write_seq| {
-                attribution_queue.push_direct(
+            Some(Box::new(move |write_seq, order_seq| {
+                attribution_queue.push_direct_with_seq(
+                    order_seq,
                     write_seq,
                     hook_terminal_id,
                     hook_handle,

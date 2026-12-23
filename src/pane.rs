@@ -1794,7 +1794,7 @@ struct TestChannelSubmission {
 enum TestChannelCommand {
     Write {
         bytes: Bytes,
-        on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+        on_first_byte_written: Option<Box<dyn FnOnce(u64, u64) + Send>>,
     },
     WriteTerminalEvent(Bytes),
     Submission(TestChannelSubmission),
@@ -1873,11 +1873,18 @@ impl TestChannelIo {
                     bytes,
                     on_first_byte_written,
                 } => {
-                    if !bytes.is_empty() && worker_shared.sender.blocking_send(bytes).is_ok() {
-                        let seq = crate::pty::actor::next_pty_write_seq();
-                        worker_shared.latest_write_seq.store(seq, Ordering::Release);
-                        if let Some(hook) = on_first_byte_written {
-                            hook(seq);
+                    if !bytes.is_empty() {
+                        let pre_write_order_seq = on_first_byte_written
+                            .is_some()
+                            .then(crate::events::next_app_event_order_seq);
+                        if worker_shared.sender.blocking_send(bytes).is_ok() {
+                            let seq = crate::pty::actor::next_pty_write_seq();
+                            worker_shared.latest_write_seq.store(seq, Ordering::Release);
+                            if let Some(hook) = on_first_byte_written {
+                                let order_seq = pre_write_order_seq
+                                    .unwrap_or_else(crate::events::next_app_event_order_seq);
+                                hook(seq, order_seq);
+                            }
                         }
                     }
                 }
@@ -1903,7 +1910,7 @@ impl TestChannelIo {
     fn try_send_bytes_with_hook(
         &self,
         bytes: Bytes,
-        on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+        on_first_byte_written: Option<Box<dyn FnOnce(u64, u64) + Send>>,
     ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
         let shared = &self.lifecycle.0;
         let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -1914,11 +1921,16 @@ impl TestChannelIo {
                 }
                 return Ok(());
             }
+            let pre_write_order_seq = on_first_byte_written
+                .is_some()
+                .then(crate::events::next_app_event_order_seq);
             shared.sender.try_send(bytes)?;
             let seq = crate::pty::actor::next_pty_write_seq();
             shared.latest_write_seq.store(seq, Ordering::Release);
             if let Some(hook) = on_first_byte_written {
-                hook(seq);
+                let order_seq =
+                    pre_write_order_seq.unwrap_or_else(crate::events::next_app_event_order_seq);
+                hook(seq, order_seq);
             }
             return Ok(());
         }
@@ -2048,7 +2060,7 @@ impl DirectInputHandle {
     pub(crate) fn try_send_bytes_with_hook(
         &self,
         bytes: Bytes,
-        on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+        on_first_byte_written: Option<Box<dyn FnOnce(u64, u64) + Send>>,
     ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
         if !self.is_alive() {
             return Err(mpsc::error::TrySendError::Closed(bytes));
@@ -2228,7 +2240,7 @@ impl PaneRuntimeIo {
     fn try_send_bytes_with_hook(
         &self,
         bytes: Bytes,
-        on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+        on_first_byte_written: Option<Box<dyn FnOnce(u64, u64) + Send>>,
     ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
         match self {
             PaneRuntimeIo::Actor(actor) => {
@@ -2362,23 +2374,31 @@ fn run_test_channel_submission(
     }
     let (text_written, write_seq) = if text.is_empty() {
         (false, None)
-    } else if let Err(err) = sender.try_send(text) {
-        if let Some(watch) = guard.as_ref().and_then(|g| g.watch.as_ref()) {
-            watch
-                .abandoned
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-        let _ = reply.send(crate::pty::SubmissionAck::unwritten(std::io::Error::other(
-            err,
-        )));
-        return;
     } else {
-        let seq = crate::pty::actor::next_pty_write_seq();
-        latest_write_seq.store(seq, Ordering::Release);
-        if let Some(hook) = guard.as_mut().and_then(|g| g.on_first_byte_written.take()) {
-            hook(seq);
+        let pre_write_order_seq = guard
+            .as_ref()
+            .is_some_and(|g| g.on_first_byte_written.is_some())
+            .then(crate::events::next_app_event_order_seq);
+        if let Err(err) = sender.try_send(text) {
+            if let Some(watch) = guard.as_ref().and_then(|g| g.watch.as_ref()) {
+                watch
+                    .abandoned
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let _ = reply.send(crate::pty::SubmissionAck::unwritten(std::io::Error::other(
+                err,
+            )));
+            return;
+        } else {
+            let seq = crate::pty::actor::next_pty_write_seq();
+            latest_write_seq.store(seq, Ordering::Release);
+            if let Some(hook) = guard.as_mut().and_then(|g| g.on_first_byte_written.take()) {
+                let order_seq =
+                    pre_write_order_seq.unwrap_or_else(crate::events::next_app_event_order_seq);
+                hook(seq, order_seq);
+            }
+            (true, Some(seq))
         }
-        (true, Some(seq))
     };
 
     let result = if enter.is_empty() && delay.is_zero() {
@@ -4727,7 +4747,7 @@ impl PaneRuntime {
     pub(crate) fn try_send_bytes_with_hook(
         &self,
         bytes: Bytes,
-        on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+        on_first_byte_written: Option<Box<dyn FnOnce(u64, u64) + Send>>,
     ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
         self.user_input_seq.fetch_add(1, Ordering::AcqRel);
         self.io
@@ -4800,7 +4820,7 @@ impl PaneRuntime {
     pub(crate) fn try_send_paste_with_hook(
         &self,
         text: String,
-        on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+        on_first_byte_written: Option<Box<dyn FnOnce(u64, u64) + Send>>,
     ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
         self.try_send_bytes_with_hook(self.paste_payload(text), on_first_byte_written)
     }
@@ -8177,7 +8197,7 @@ mod tests {
                         std::thread::sleep(std::time::Duration::from_millis(70));
                         true
                     })),
-                    on_first_byte_written: Some(Box::new(move |_| {
+                    on_first_byte_written: Some(Box::new(move |_, _| {
                         hook_flag.store(true, Ordering::SeqCst);
                     })),
                     occupant_unchanged: Arc::new(|| true),
@@ -8214,7 +8234,7 @@ mod tests {
                 None,
                 Some(crate::pty::SubmissionGuard {
                     before_text: Some(Arc::new(|| true)),
-                    on_first_byte_written: Some(Box::new(move |seq| {
+                    on_first_byte_written: Some(Box::new(move |seq, _| {
                         let _ = sub_seq_tx.send(seq);
                     })),
                     occupant_unchanged: Arc::new(|| true),
@@ -8226,7 +8246,7 @@ mod tests {
         // Enqueue ordinary input while submission is still in its delay window.
         io.try_send_bytes_with_hook(
             Bytes::from_static(b"USER_B"),
-            Some(Box::new(move |seq| {
+            Some(Box::new(move |seq, _| {
                 let _ = ord_seq_tx.send(seq);
             })),
         )
@@ -8302,7 +8322,7 @@ mod tests {
         io.write_terminal_response(|| Some(Bytes::from_static(b"\x1b[1;1R")));
         io.try_send_bytes_with_hook(
             Bytes::from_static(b"USER"),
-            Some(Box::new(move |_| {
+            Some(Box::new(move |_, _| {
                 let _ = user_written_tx.send(());
             })),
         )

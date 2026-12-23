@@ -194,7 +194,7 @@ pub(super) fn apply_terminal_attach_input(
 pub(super) fn apply_terminal_attach_input_with_hook(
     runtime: &crate::terminal::TerminalRuntime,
     data: Vec<u8>,
-    on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+    on_first_byte_written: Option<Box<dyn FnOnce(u64, u64) + Send>>,
 ) -> Result<(), String> {
     runtime.scroll_reset();
     if let Some(text) = crate::raw_input::complete_text_bracketed_paste(&data) {

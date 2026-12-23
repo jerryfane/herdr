@@ -5477,8 +5477,9 @@ mod tests {
                     .recv_timeout(Duration::from_secs(2))
                     .is_ok()
             })),
-            on_first_byte_written: Some(Box::new(move |write_seq| {
-                attribution_queue.push(
+            on_first_byte_written: Some(Box::new(move |write_seq, order_seq| {
+                attribution_queue.push_with_seq(
+                    order_seq,
                     write_seq,
                     crate::app::creation::ByteZeroAttributionPayload::Prompt {
                         terminal_id: tid_for_a,

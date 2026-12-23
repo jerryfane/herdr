@@ -80,7 +80,7 @@ pub(crate) struct PtyIoActorConfig {
 enum PtyIoDataCommand {
     WriteUserInput {
         bytes: Bytes,
-        on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+        on_first_byte_written: Option<Box<dyn FnOnce(u64, u64) + Send>>,
     },
     /// Non-composer terminal event (e.g., DECSET 1004 focus report or mouse report).
     /// Sequenced FIFO with user input on the data queue, but does NOT advance
@@ -195,7 +195,7 @@ impl PtyIoActorHandle {
     pub(crate) fn try_write_user_input_with_hook(
         &self,
         bytes: Bytes,
-        on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+        on_first_byte_written: Option<Box<dyn FnOnce(u64, u64) + Send>>,
     ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
         let mut queue = self
             .data_queue
@@ -599,7 +599,7 @@ struct PendingWrite {
     bytes: Bytes,
     boundary: Option<SubmissionBoundary>,
     is_user_input: bool,
-    on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+    on_first_byte_written: Option<Box<dyn FnOnce(u64, u64) + Send>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -619,7 +619,7 @@ impl PtyIoActorRunner {
         &mut self,
         bytes: Bytes,
         is_user_input: bool,
-        on_first_byte_written: Option<Box<dyn FnOnce(u64) + Send>>,
+        on_first_byte_written: Option<Box<dyn FnOnce(u64, u64) + Send>>,
     ) {
         if !bytes.is_empty() {
             self.pending_writes.push_back(PendingWrite {
@@ -1442,6 +1442,22 @@ impl PtyIoActorRunner {
                     return Ok(FlushOutcome::SubmissionAborted);
                 }
             }
+            let pre_write_order_seq = if is_text_byte_zero {
+                self.active_submission
+                    .as_ref()
+                    .and_then(|submission| submission.guard.as_ref())
+                    .is_some_and(|guard| guard.on_first_byte_written.is_some())
+                    .then(crate::events::next_app_event_order_seq)
+            } else if is_byte_zero
+                && front_boundary.is_none()
+                && self.pending_writes.front().is_some_and(|write| {
+                    write.is_user_input && write.on_first_byte_written.is_some()
+                })
+            {
+                Some(crate::events::next_app_event_order_seq())
+            } else {
+                None
+            };
             let write_result = {
                 let write = self.pending_writes.front().unwrap();
                 let chunk = &write.bytes[self.current_write_offset..];
@@ -1466,7 +1482,9 @@ impl PtyIoActorRunner {
                                 .as_mut()
                                 .and_then(|guard| guard.on_first_byte_written.take())
                             {
-                                hook(seq);
+                                let order_seq = pre_write_order_seq
+                                    .unwrap_or_else(crate::events::next_app_event_order_seq);
+                                hook(seq, order_seq);
                             }
                         }
                     } else if is_byte_zero
@@ -1483,7 +1501,9 @@ impl PtyIoActorRunner {
                             .front_mut()
                             .and_then(|write| write.on_first_byte_written.take())
                         {
-                            hook(seq);
+                            let order_seq = pre_write_order_seq
+                                .unwrap_or_else(crate::events::next_app_event_order_seq);
+                            hook(seq, order_seq);
                         }
                     }
                     self.current_write_offset += written;
@@ -2488,7 +2508,7 @@ mod tests {
                 None,
                 Some(super::super::SubmissionGuard {
                     before_text: Some(Arc::new(move || guard_flag.load(Ordering::SeqCst))),
-                    on_first_byte_written: Some(Box::new(move |_| {
+                    on_first_byte_written: Some(Box::new(move |_, _| {
                         hook_flag.store(true, Ordering::SeqCst);
                     })),
                     occupant_unchanged: Arc::new(|| true),
@@ -2580,7 +2600,7 @@ mod tests {
                 Some(started + Duration::from_millis(80)),
                 Some(super::super::SubmissionGuard {
                     before_text: Some(Arc::new(|| true)),
-                    on_first_byte_written: Some(Box::new(move |_| {
+                    on_first_byte_written: Some(Box::new(move |_, _| {
                         hook_flag.store(true, Ordering::SeqCst);
                     })),
                     occupant_unchanged: Arc::new(|| true),
@@ -2649,7 +2669,7 @@ mod tests {
                 None,
                 Some(super::super::SubmissionGuard {
                     before_text: Some(Arc::new(|| true)),
-                    on_first_byte_written: Some(Box::new(move |_| {
+                    on_first_byte_written: Some(Box::new(move |_, _| {
                         hook_flag.store(true, Ordering::SeqCst);
                     })),
                     occupant_unchanged: Arc::new(|| true),
@@ -2693,7 +2713,7 @@ mod tests {
                         std::thread::sleep(Duration::from_millis(75));
                         true
                     })),
-                    on_first_byte_written: Some(Box::new(move |_| {
+                    on_first_byte_written: Some(Box::new(move |_, _| {
                         hook_flag.store(true, Ordering::SeqCst);
                     })),
                     occupant_unchanged: Arc::new(|| true),
@@ -2755,7 +2775,7 @@ mod tests {
                 Some(started + Duration::from_millis(50)),
                 Some(super::super::SubmissionGuard {
                     before_text: Some(Arc::new(|| true)),
-                    on_first_byte_written: Some(Box::new(move |_| {
+                    on_first_byte_written: Some(Box::new(move |_, _| {
                         hook_flag.store(true, Ordering::SeqCst);
                     })),
                     occupant_unchanged: Arc::new(|| true),
@@ -2887,7 +2907,7 @@ mod tests {
                             .recv_timeout(Duration::from_secs(2))
                             .is_ok()
                     })),
-                    on_first_byte_written: Some(Box::new(move |_| {
+                    on_first_byte_written: Some(Box::new(move |_, _| {
                         *write_observed_hook.lock().unwrap() = Some(Instant::now());
                     })),
                     occupant_unchanged: Arc::new(|| true),
@@ -3006,7 +3026,7 @@ mod tests {
                 None,
                 Some(crate::pty::actor::SubmissionGuard {
                     before_text: None,
-                    on_first_byte_written: Some(Box::new(move |_| {
+                    on_first_byte_written: Some(Box::new(move |_, _| {
                         let _ = text1_written_tx.send(());
                     })),
                     occupant_unchanged: Arc::new(|| false),
