@@ -93,9 +93,9 @@ pub(crate) struct Counted {
     /// The agy conversation the count was taken from.
     pub(super) conversation: Option<String>,
     pub(super) work: Option<AgentBackgroundWork>,
-    /// True when at least one review or CI check in the count is still
-    /// `Unknown`, so the count may rise once its poller answers.
-    pub(super) unresolved: bool,
+    /// Reviews and CI checks in the count that are still `Unknown`: it may
+    /// rise once their poller answers.
+    pub(super) unresolved: u32,
 }
 
 /// One agent's count, the session it was asked for and the conversation it
@@ -172,9 +172,69 @@ struct StoredBackgroundWork {
     session: BackgroundWorkSession,
     conversation: Option<String>,
     work: AgentBackgroundWork,
-    /// Since when every count of this session had a review or CI check of
-    /// unknown status; `None` when the newest count has none.
-    unresolved_since: Option<Instant>,
+    /// The reviews and CI checks of unknown status in this count, if any.
+    unknown: Option<UnknownWork>,
+}
+
+/// How long a review or CI check that was never answered holds hibernation
+/// back. Long enough for a first answer; some never get one (`gh` logged out,
+/// a pull request without CI), and those must not keep the agent awake for good.
+const UNANSWERED_WORK_HOLD: Duration = Duration::from_secs(5 * 60);
+/// The same for work last seen running, whose status cannot be asked right
+/// now. GitHub gives a used-up quota back within an hour.
+const LOST_WORK_HOLD: Duration = Duration::from_secs(90 * 60);
+
+/// Reviews and CI checks of unknown status, from count to count of one session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnknownWork {
+    count: u32,
+    /// Since when nothing ran and something was unknown.
+    since: Instant,
+    /// Work that ran became unknown: more than this many are unknown until it
+    /// is answered.
+    lost_above: Option<u32>,
+}
+
+impl UnknownWork {
+    /// What `count` unknown items beside `work` mean after `previous`, the
+    /// last count of the same session.
+    pub(super) fn after(
+        previous: Option<(AgentBackgroundWork, Option<Self>)>,
+        work: AgentBackgroundWork,
+        count: u32,
+        now: Instant,
+    ) -> Option<Self> {
+        if count == 0 {
+            return None;
+        }
+        let (ran, unknown) = previous.map_or((0, None), |(work, unknown)| (work.total(), unknown));
+        let count_before = unknown.map_or(0, |unknown| unknown.count);
+        let still_lost = unknown
+            .and_then(|unknown| unknown.lost_above)
+            .filter(|above| count > *above);
+        let lost_above = if work.total() < ran && count > count_before {
+            Some(still_lost.unwrap_or(count_before))
+        } else {
+            still_lost
+        };
+        let since = unknown
+            .filter(|unknown| ran == 0 && unknown.lost_above.is_some() == lost_above.is_some())
+            .map_or(now, |unknown| unknown.since);
+        Some(Self {
+            count,
+            since,
+            lost_above,
+        })
+    }
+
+    pub(crate) fn holds(&self, now: Instant) -> bool {
+        let hold = if self.lost_above.is_some() {
+            LOST_WORK_HOLD
+        } else {
+            UNANSWERED_WORK_HOLD
+        };
+        now.saturating_duration_since(self.since) < hold
+    }
 }
 
 impl StoredBackgroundWork {
@@ -222,21 +282,20 @@ impl BackgroundWorkRefresher {
         terminal_id: &TerminalId,
         current: &BackgroundWorkSession,
     ) -> Option<AgentBackgroundWork> {
-        self.count_and_unresolved_since(terminal_id, current)
+        self.count_and_unknown(terminal_id, current)
             .map(|(work, _)| work)
     }
 
-    /// [`Self::count_for`], and since when the counts have had a check of
-    /// unknown status.
-    pub(crate) fn count_and_unresolved_since(
+    /// [`Self::count_for`], and the checks of unknown status in it.
+    pub(crate) fn count_and_unknown(
         &self,
         terminal_id: &TerminalId,
         current: &BackgroundWorkSession,
-    ) -> Option<(AgentBackgroundWork, Option<Instant>)> {
+    ) -> Option<(AgentBackgroundWork, Option<UnknownWork>)> {
         self.counts
             .get(terminal_id)
             .filter(|stored| stored.counts_for(current))
-            .map(|stored| (stored.work, stored.unresolved_since))
+            .map(|stored| (stored.work, stored.unknown))
     }
 
     /// Whether the worker answered a probe of `terminal_id` under `current`
@@ -513,17 +572,25 @@ impl App {
                             ) =>
                         {
                             let conversation = result.counted.conversation;
-                            let unresolved_since = result.counted.unresolved.then(|| {
-                                self.background_work
-                                    .count_and_unresolved_since(terminal_id, &session)
-                                    .and_then(|(_, since)| since)
-                                    .unwrap_or_else(Instant::now)
-                            });
+                            let previous = self
+                                .background_work
+                                .counts
+                                .get(terminal_id)
+                                .filter(|stored| {
+                                    stored.conversation == conversation
+                                        && stored.counts_for(&session)
+                                })
+                                .map(|stored| (stored.work, stored.unknown));
                             let stored = result.counted.work.map(|work| StoredBackgroundWork {
                                 session,
                                 conversation,
                                 work,
-                                unresolved_since,
+                                unknown: UnknownWork::after(
+                                    previous,
+                                    work,
+                                    result.counted.unresolved,
+                                    Instant::now(),
+                                ),
                             });
                             accepted.push((result.terminal_id, ws_idx, *pane_id, stored));
                         }
@@ -663,7 +730,7 @@ pub(super) fn count_item(probe: &mut BackgroundWorkProbe, item: &ProbeItem) -> C
     Counted {
         conversation,
         work: counted.map(|count| count.work),
-        unresolved: counted.is_some_and(|count| count.unresolved),
+        unresolved: counted.map_or(0, |count| count.unresolved),
     }
 }
 
