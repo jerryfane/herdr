@@ -558,6 +558,7 @@ impl HeadlessServer {
         }
 
         let mut broken_clients: Vec<u64> = Vec::new();
+        let mut shared_shell_metadata: Option<crate::api::schema::SessionSnapshot> = None;
         for (client_id, (cols, rows), cell_size, _is_foreground, mode) in render_targets {
             #[cfg(unix)]
             if matches!(mode, ClientConnectionMode::TerminalObserve { .. })
@@ -632,13 +633,17 @@ impl HeadlessServer {
                 let Some(client) = self.clients.get_mut(&client_id) else {
                     continue;
                 };
-                let (mut candidate, mut completions) = client_shell_snapshot(
-                    &self.app,
-                    &self.client_shell_boot_id,
-                    client.shell_projection_revision,
-                    None,
-                    location.as_ref(),
-                );
+                let shared_metadata = shared_shell_metadata
+                    .get_or_insert_with(|| self.app.session_metadata_snapshot());
+                let (mut candidate, mut completions) =
+                    crate::server::client_shell::snapshot_with_completions_from_metadata(
+                        &self.app,
+                        shared_metadata,
+                        &self.client_shell_boot_id,
+                        client.shell_projection_revision,
+                        None,
+                        location.as_ref(),
+                    );
                 candidate.config_diagnostic = if client.shell_uses_endpoint_keybindings {
                     self.server_config_diagnostic.clone()
                 } else {

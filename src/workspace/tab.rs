@@ -553,6 +553,6 @@ impl Tab {
         let terminal_id = self.terminal_id(pane_id)?;
         terminal_runtimes
             .get(terminal_id)
-            .and_then(|rt| rt.foreground_cwd())
+            .and_then(|rt| rt.foreground_cwd_cached())
     }
 }

@@ -1020,16 +1020,9 @@ impl App {
             .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
             .and_then(|runtime| {
                 terminal.effective_known_agent().map(|agent| {
-                    let (frame, content_seq) = runtime.composer_frame();
                     crate::terminal::assess_composer(
                         terminal.composer_write.as_ref(),
-                        crate::detect::manifest::composer_visual_observation(
-                            agent,
-                            &frame.screen,
-                            frame.cursor,
-                            frame.frame_stable,
-                            content_seq,
-                        ),
+                        runtime.cached_composer_visual_observation(agent),
                     )
                 })
             })

@@ -509,6 +509,52 @@ struct AgentDetectionPresence {
 }
 
 #[cfg(unix)]
+const FOREGROUND_CWD_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+struct CachedForegroundCwd {
+    cwd: Option<std::path::PathBuf>,
+    sampled_at: std::time::Instant,
+}
+
+#[cfg(unix)]
+fn compute_foreground_cwd(
+    pid: u32,
+    foreground_pgid_override: Option<u32>,
+) -> Option<std::path::PathBuf> {
+    if pid == 0 {
+        return None;
+    }
+    let shell_cwd = absolute_process_cwd(pid);
+    let foreground_pgid =
+        foreground_pgid_override.or_else(|| crate::platform::foreground_process_group_id(pid));
+    let leader_cwd = foreground_pgid.and_then(absolute_process_cwd);
+
+    // The group leader's cwd is authoritative (issue #3270): a helper
+    // process that chdirs elsewhere inside the same foreground group
+    // must not override it. Scan other members only when the leader's
+    // cwd cannot be read at all.
+    leader_cwd.or_else(|| foreground_member_cwd_different_from_shell(pid, shell_cwd.as_ref()))
+}
+
+#[cfg(unix)]
+fn refresh_foreground_cwd_cache(
+    cache: &Mutex<Option<CachedForegroundCwd>>,
+    pid: u32,
+    foreground_pgid: Option<u32>,
+    now: std::time::Instant,
+) {
+    let cwd = compute_foreground_cwd(pid, foreground_pgid);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(CachedForegroundCwd {
+            cwd,
+            sampled_at: now,
+        });
+    }
+}
+
+#[cfg(unix)]
 fn absolute_process_cwd(pid: u32) -> Option<std::path::PathBuf> {
     crate::platform::process_cwd(pid).filter(|cwd| cwd.is_absolute())
 }
@@ -1030,6 +1076,7 @@ fn spawn_basic_detection_task(
     detection_content_seq: Arc<AtomicU64>,
     full_lifecycle_authority_active: Arc<AtomicBool>,
     self_reported_agent_active: Arc<AtomicBool>,
+    foreground_cwd_cache: Arc<Mutex<Option<CachedForegroundCwd>>>,
     state_events: crate::events::AppEventSender,
 ) -> (
     tokio::task::AbortHandle,
@@ -1050,6 +1097,7 @@ fn spawn_basic_detection_task(
         let mut last_visible_signal_refresh = None;
         let mut last_process_check = std::time::Instant::now();
         let mut last_foreground_pgid = None;
+        let mut last_foreground_cwd_refresh: Option<std::time::Instant> = None;
         let mut has_process_probe = false;
         let mut acquisition_started_at = None;
         let mut last_content_change_at = None;
@@ -1137,6 +1185,14 @@ fn spawn_basic_detection_task(
                 .flatten();
             let process_group_changed =
                 foreground_group_changed(foreground_pgid, last_foreground_pgid);
+            if pid > 0
+                && (process_group_changed
+                    || last_foreground_cwd_refresh
+                        .is_none_or(|last| now.duration_since(last) >= FOREGROUND_CWD_CACHE_TTL))
+            {
+                refresh_foreground_cwd_cache(&foreground_cwd_cache, pid, foreground_pgid, now);
+                last_foreground_cwd_refresh = Some(now);
+            }
             let should_check_process = pid > 0 && {
                 let process_probe_input = ProcessProbeInput {
                     current_agent: agent,
@@ -1654,6 +1710,8 @@ pub struct PaneRuntime {
     current_size: Cell<(u16, u16, u32, u32)>,
     child_pid: Arc<AtomicU32>,
     reported_cwd: Arc<Mutex<Option<std::path::PathBuf>>>,
+    #[cfg(unix)]
+    foreground_cwd_cache: Arc<Mutex<Option<CachedForegroundCwd>>>,
     persistence_cwd: Mutex<Option<std::path::PathBuf>>,
     cwd_process_exited: Arc<AtomicBool>,
     child_wait_completed: Option<Arc<AtomicBool>>,
@@ -3349,6 +3407,7 @@ impl PaneRuntime {
 
         let full_lifecycle_authority_active = Arc::new(AtomicBool::new(false));
         let self_reported_agent_active = Arc::new(AtomicBool::new(false));
+        let foreground_cwd_cache = Arc::new(Mutex::new(None));
         let (detect_handle, detect_reset_notify, pending_release) = spawn_basic_detection_task(
             pane_id,
             epoch,
@@ -3358,6 +3417,7 @@ impl PaneRuntime {
             detection_content_seq.clone(),
             full_lifecycle_authority_active.clone(),
             self_reported_agent_active.clone(),
+            foreground_cwd_cache.clone(),
             events,
         );
 
@@ -3368,6 +3428,7 @@ impl PaneRuntime {
             current_size: Cell::new((rows, cols, cell_width_px, cell_height_px)),
             child_pid,
             reported_cwd,
+            foreground_cwd_cache,
             persistence_cwd: Mutex::new(None),
             cwd_process_exited,
             child_wait_completed: None,
@@ -3560,6 +3621,9 @@ impl PaneRuntime {
             })?)
         };
 
+        #[cfg(unix)]
+        let foreground_cwd_cache = Arc::new(Mutex::new(None));
+
         // --- Detection task ---
         let (detect_handle, detect_reset_notify, pending_release) = if agent_detection
             == AgentDetection::Enabled
@@ -3578,6 +3642,8 @@ impl PaneRuntime {
             let detection_content_seq = detection_content_seq.clone();
             let full_lifecycle_authority_active_for_task = full_lifecycle_authority_active.clone();
             let self_reported_agent_active_for_task = self_reported_agent_active.clone();
+            #[cfg(unix)]
+            let foreground_cwd_cache_for_task = foreground_cwd_cache.clone();
             let render_notify = render_notify.clone();
             let render_dirty = render_dirty.clone();
             let detect_reset_notify = Arc::new(Notify::new());
@@ -3594,6 +3660,8 @@ impl PaneRuntime {
                 #[cfg(windows)]
                 let mut last_observation = (Instant::now(), Some(0));
                 let mut last_foreground_pgid = None;
+                #[cfg(unix)]
+                let mut last_foreground_cwd_refresh: Option<Instant> = None;
                 let mut has_process_probe = false;
                 let mut acquisition_started_at = None;
                 let mut last_content_change_at = None;
@@ -3729,6 +3797,21 @@ impl PaneRuntime {
                     }
                     let process_group_changed =
                         foreground_group_changed(foreground_pgid, last_foreground_pgid);
+                    #[cfg(unix)]
+                    if pid > 0
+                        && (process_group_changed
+                            || last_foreground_cwd_refresh.is_none_or(|last| {
+                                now.duration_since(last) >= FOREGROUND_CWD_CACHE_TTL
+                            }))
+                    {
+                        refresh_foreground_cwd_cache(
+                            &foreground_cwd_cache_for_task,
+                            pid,
+                            foreground_pgid,
+                            now,
+                        );
+                        last_foreground_cwd_refresh = Some(now);
+                    }
                     let should_check_process = pid > 0 && {
                         let process_probe_input = ProcessProbeInput {
                             foreground_pgid,
@@ -4052,6 +4135,8 @@ impl PaneRuntime {
             current_size: Cell::new((rows, cols, 0, 0)),
             child_pid,
             reported_cwd,
+            #[cfg(unix)]
+            foreground_cwd_cache,
             persistence_cwd: Mutex::new(None),
             cwd_process_exited: child_wait_completed.clone(),
             child_wait_completed: Some(child_wait_completed),
@@ -4346,6 +4431,62 @@ impl PaneRuntime {
 
     pub(crate) fn composer_frame(&self) -> (TerminalComposerFrame, u64) {
         Self::sample_composer_frame(&self.terminal, &self.detection_content_seq)
+    }
+
+    pub(crate) fn cached_composer_visual_observation(
+        &self,
+        agent: Agent,
+    ) -> crate::terminal::ComposerVisualObservation {
+        let manifest_gen = crate::detect::manifest::manifest_generation();
+        let before = self.detection_content_seq.load(Ordering::Acquire);
+        match self
+            .terminal
+            .cached_composer_observation_or_frame(agent, manifest_gen, before)
+        {
+            terminal::CachedOrFreshComposer::Cached(obs) => {
+                let after = self.detection_content_seq.load(Ordering::Acquire);
+                if after == before && manifest_gen == crate::detect::manifest::manifest_generation()
+                {
+                    return obs;
+                }
+                let (frame, content_seq) = self.composer_frame();
+                crate::detect::manifest::composer_visual_observation(
+                    agent,
+                    &frame.screen,
+                    frame.cursor,
+                    frame.frame_stable,
+                    content_seq,
+                )
+            }
+            terminal::CachedOrFreshComposer::Fresh {
+                mut frame,
+                terminal_rev,
+                cacheable,
+            } => {
+                let after = self.detection_content_seq.load(Ordering::Acquire);
+                frame.frame_stable &= before == after;
+                let obs = crate::detect::manifest::composer_visual_observation(
+                    agent,
+                    &frame.screen,
+                    frame.cursor,
+                    frame.frame_stable,
+                    after,
+                );
+                if cacheable
+                    && before == after
+                    && manifest_gen == crate::detect::manifest::manifest_generation()
+                {
+                    self.terminal.store_composer_observation_cache(
+                        terminal_rev,
+                        after,
+                        agent,
+                        manifest_gen,
+                        obs,
+                    );
+                }
+                obs
+            }
+        }
     }
 
     pub(crate) fn composer_frame_sampler(
@@ -4769,19 +4910,36 @@ impl PaneRuntime {
         #[cfg(unix)]
         {
             let pid = self.child_pid.load(Ordering::Acquire);
-            let shell_cwd = absolute_process_cwd(pid);
-            let foreground_pgid = self
-                .io
-                .foreground_process_group_id()
-                .or_else(|| crate::platform::foreground_process_group_id(pid));
-            let leader_cwd = foreground_pgid.and_then(absolute_process_cwd);
+            compute_foreground_cwd(pid, self.io.foreground_process_group_id())
+        }
 
-            // The group leader's cwd is authoritative (issue #3270): a helper
-            // process that chdirs elsewhere inside the same foreground group
-            // must not override it. Scan other members only when the leader's
-            // cwd cannot be read at all.
-            leader_cwd
-                .or_else(|| foreground_member_cwd_different_from_shell(pid, shell_cwd.as_ref()))
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
+    /// Cached foreground cwd for listing and snapshot paths (bounded by 2s and
+    /// refreshed off the main loop by the per-pane detection task).
+    pub fn foreground_cwd_cached(&self) -> Option<std::path::PathBuf> {
+        #[cfg(unix)]
+        {
+            let now = std::time::Instant::now();
+            if let Ok(cache) = self.foreground_cwd_cache.lock() {
+                if let Some(entry) = cache.as_ref() {
+                    if now.saturating_duration_since(entry.sampled_at) < FOREGROUND_CWD_CACHE_TTL {
+                        return entry.cwd.clone();
+                    }
+                }
+            }
+            let cwd = self.foreground_cwd();
+            if let Ok(mut cache) = self.foreground_cwd_cache.lock() {
+                *cache = Some(CachedForegroundCwd {
+                    cwd: cwd.clone(),
+                    sampled_at: now,
+                });
+            }
+            cwd
         }
 
         #[cfg(not(unix))]
@@ -4838,6 +4996,7 @@ impl PaneRuntime {
             self.detection_content_seq.clone(),
             self.full_lifecycle_authority_active.clone(),
             self.self_reported_agent_active.clone(),
+            self.foreground_cwd_cache.clone(),
             events,
         );
         self.detect_handle = Some(handle);
@@ -4868,6 +5027,20 @@ impl PaneRuntime {
             .ghostty
             .scroll_metrics_reads
             .load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn test_composer_frame_reads(&self) -> usize {
+        self.terminal
+            .ghostty
+            .composer_frame_reads
+            .load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn test_reset_composer_frame_reads(&self) {
+        self.terminal
+            .ghostty
+            .composer_frame_reads
+            .store(0, Ordering::Relaxed);
     }
 
     pub(crate) fn test_contend_during_dirty_collection(
@@ -4978,6 +5151,8 @@ impl PaneRuntime {
                 current_size: Cell::new((rows, cols, 0, 0)),
                 child_pid: Arc::new(AtomicU32::new(0)),
                 reported_cwd: Arc::new(Mutex::new(None)),
+                #[cfg(unix)]
+                foreground_cwd_cache: Arc::new(Mutex::new(None)),
                 persistence_cwd: Mutex::new(None),
                 cwd_process_exited: Arc::new(AtomicBool::new(false)),
                 child_wait_completed: None,
@@ -6498,6 +6673,8 @@ mod tests {
             current_size: Cell::new((80, 24, 0, 0)),
             child_pid: Arc::new(AtomicU32::new(0)),
             reported_cwd: Arc::new(Mutex::new(None)),
+            #[cfg(unix)]
+            foreground_cwd_cache: Arc::new(Mutex::new(None)),
             child_wait_completed: None,
             kitty_keyboard_flags: Arc::new(AtomicU16::new(0)),
             content_seq: Arc::new(AtomicU64::new(0)),
@@ -6541,6 +6718,8 @@ mod tests {
             current_size: Cell::new((80, 24, 0, 0)),
             child_pid: Arc::new(AtomicU32::new(0)),
             reported_cwd: Arc::new(Mutex::new(None)),
+            #[cfg(unix)]
+            foreground_cwd_cache: Arc::new(Mutex::new(None)),
             child_wait_completed: None,
             kitty_keyboard_flags: Arc::new(AtomicU16::new(0)),
             content_seq: Arc::new(AtomicU64::new(0)),
@@ -8094,5 +8273,165 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("USER written after Enter");
         assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"USER"));
+    }
+
+    #[tokio::test]
+    async fn composer_observation_cache_matches_fresh_across_300_seeded_mutations() {
+        let (runtime, _rx) =
+            PaneRuntime::test_with_channel_and_scrollback_bytes(80, 24, 4096, b"", 8);
+        let agents = [Agent::Claude, Agent::Codex, Agent::Antigravity, Agent::Pi];
+        let mut rng: u64 = 0x5eed_a11c_0de1_2345;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let mut agent = Agent::Claude;
+        for step in 0..300usize {
+            let op = next_u64() % 11;
+            match op {
+                0 => {
+                    // Prompt box empty
+                    runtime.test_process_pty_bytes(
+                        "\x1b[2J\x1b[H──────────\r\n❯ \r\n──────────\r\n".as_bytes(),
+                    );
+                }
+                1 => {
+                    // Prompt box with draft text
+                    let msg =
+                        format!("\x1b[2J\x1b[H──────────\r\n❯ draft-{step}\r\n──────────\r\n");
+                    runtime.test_process_pty_bytes(msg.as_bytes());
+                }
+                2 => {
+                    // Antigravity prompt box (placeholder vs draft)
+                    let payload = if next_u64() % 2 == 0 {
+                        "\x1b[2J\x1b[H╭──────────╮\r\n│ Plan mode: research & plan only (shift+tab to cycle) │\r\n╰──────────╯\r\n"
+                    } else {
+                        "\x1b[2J\x1b[H╭──────────╮\r\n│ user typed draft │\r\n╰──────────╯\r\n"
+                    };
+                    runtime.test_process_pty_bytes(payload.as_bytes());
+                }
+                3 => {
+                    // Cursor move + visibility + DECSCUSR style without changing visible text
+                    let row = (next_u64() % 10) + 1;
+                    let col = (next_u64() % 30) + 1;
+                    let vis = if next_u64() % 2 == 0 { "h" } else { "l" };
+                    let shape = next_u64() % 7;
+                    let seq = format!("\x1b[{row};{col}H\x1b[?25{vis}\x1b[{shape} q");
+                    runtime.test_process_pty_bytes(seq.as_bytes());
+                }
+                4 => {
+                    // Resize terminal
+                    let cols = (40 + (next_u64() % 60)) as u16;
+                    let rows = (12 + (next_u64() % 20)) as u16;
+                    let _ = runtime.terminal.resize(rows, cols, 0, 0);
+                }
+                5 => {
+                    // Terminal reset (RIS)
+                    runtime.test_process_pty_bytes(b"\x1bc");
+                }
+                6 => {
+                    // Alternate screen enter/leave
+                    let seq: &[u8] = if next_u64() % 2 == 0 {
+                        b"\x1b[?1049h"
+                    } else {
+                        b"\x1b[?1049l"
+                    };
+                    runtime.test_process_pty_bytes(seq);
+                }
+                7 => {
+                    // Synchronized-output mode enter/leave (changes frame_stable!)
+                    let seq: &[u8] = if next_u64() % 2 == 0 {
+                        b"\x1b[?2026h"
+                    } else {
+                        b"\x1b[?2026l"
+                    };
+                    runtime.test_process_pty_bytes(seq);
+                }
+                8 => {
+                    // Direct terminal write without bumping detection_content_seq:
+                    // proves TrackedTerminal revision catches mutations even when
+                    // observe_detection_content_change did not fire.
+                    let payload: &[u8] = if next_u64() % 2 == 0 {
+                        b"\x1b[?2026h"
+                    } else {
+                        b"direct-write\r\n"
+                    };
+                    runtime
+                        .terminal
+                        .ghostty
+                        .core
+                        .lock()
+                        .unwrap()
+                        .terminal
+                        .write(payload);
+                }
+                9 => {
+                    // Manifest reload must invalidate cached observations
+                    let _ = crate::detect::manifest::reload_manifests();
+                }
+                _ => {
+                    // Switch agent kind or scroll viewport
+                    if next_u64() % 2 == 0 {
+                        agent = agents[(next_u64() as usize) % agents.len()];
+                    } else {
+                        runtime.scroll_up(2);
+                        runtime.set_scroll_offset_from_bottom(0);
+                    }
+                }
+            }
+
+            let cached = runtime.cached_composer_visual_observation(agent);
+            let reads_after_first = runtime.test_composer_frame_reads();
+            let cached_second = runtime.cached_composer_visual_observation(agent);
+            assert_eq!(
+                runtime.test_composer_frame_reads(),
+                reads_after_first,
+                "step {step} (op {op}): second cached read while idle must do 0 cell reads"
+            );
+            let (fresh_frame, fresh_seq) = runtime.composer_frame();
+            let fresh = crate::detect::manifest::composer_visual_observation(
+                agent,
+                &fresh_frame.screen,
+                fresh_frame.cursor,
+                fresh_frame.frame_stable,
+                fresh_seq,
+            );
+            assert_eq!(
+                cached, fresh,
+                "step {step} (op {op}, agent {agent:?}): cached observation diverged from fresh"
+            );
+            assert_eq!(
+                cached_second, fresh,
+                "step {step} (op {op}, agent {agent:?}): second cached observation diverged from fresh"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn foreground_cwd_cached_reuses_within_ttl_and_refreshes_after_expiry() {
+        let (runtime, _rx) = PaneRuntime::test_with_channel(80, 24);
+        let sentinel = std::path::PathBuf::from("/tmp/herdr-cached-fg-cwd-sentinel");
+        {
+            let mut guard = runtime.foreground_cwd_cache.lock().unwrap();
+            *guard = Some(CachedForegroundCwd {
+                cwd: Some(sentinel.clone()),
+                sampled_at: std::time::Instant::now(),
+            });
+        }
+        // Within TTL, cached value is returned without probing /proc.
+        assert_eq!(runtime.foreground_cwd_cached(), Some(sentinel));
+
+        // Once expired past FOREGROUND_CWD_CACHE_TTL, it refreshes via direct read (None for pid 0).
+        {
+            let mut guard = runtime.foreground_cwd_cache.lock().unwrap();
+            guard.as_mut().unwrap().sampled_at = std::time::Instant::now()
+                - FOREGROUND_CWD_CACHE_TTL
+                - std::time::Duration::from_secs(1);
+        }
+        assert_eq!(runtime.foreground_cwd_cached(), None);
     }
 }

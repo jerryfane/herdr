@@ -105,7 +105,16 @@ impl App {
         }
     }
 
-    pub(super) fn collect_agent_infos(&self) -> Vec<crate::api::schema::AgentInfo> {
+    pub(super) fn archived_agent_infos(
+        &self,
+    ) -> impl Iterator<Item = crate::api::schema::AgentInfo> + '_ {
+        self.state
+            .archived_agents
+            .iter()
+            .map(|record| archived_agent_info(record, &self.agent_avatars))
+    }
+
+    pub(crate) fn collect_agent_infos(&self) -> Vec<crate::api::schema::AgentInfo> {
         // Live agents derived from panes, then the paneless archived store. The
         // archived entries bypass the `is_agent_terminal` pane gate (they have no
         // pane) and carry the `archived` block that marks them; older clients that
@@ -122,12 +131,7 @@ impl App {
                         .filter_map(move |pane_id| self.agent_info(ws_idx, pane_id))
                 })
             })
-            .chain(
-                self.state
-                    .archived_agents
-                    .iter()
-                    .map(|record| archived_agent_info(record, &self.agent_avatars)),
-            )
+            .chain(self.archived_agent_infos())
             .collect()
     }
 
@@ -1521,6 +1525,21 @@ impl App {
         self.pane_agent_info(ws_idx, pane_id)
     }
 
+    pub(super) fn agent_info_from_pane(
+        &self,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+        pane: &crate::api::schema::PaneInfo,
+    ) -> Option<crate::api::schema::AgentInfo> {
+        let ws = self.state.workspaces.get(ws_idx)?;
+        let pane_state = ws.pane_state(pane_id)?;
+        let terminal = self.state.terminals.get(&pane_state.attached_terminal_id)?;
+        if !terminal.is_agent_terminal() {
+            return None;
+        }
+        self.pane_agent_info_from_pane(ws_idx, pane_id, pane)
+    }
+
     /// [`Self::agent_info`] for whatever the pane hosts, agent or not. A clear
     /// that forgot an inactive agent's claim answers with the shell it left.
     fn pane_agent_info(
@@ -1528,10 +1547,19 @@ impl App {
         ws_idx: usize,
         pane_id: crate::layout::PaneId,
     ) -> Option<crate::api::schema::AgentInfo> {
+        let pane = self.pane_metadata(ws_idx, pane_id)?;
+        self.pane_agent_info_from_pane(ws_idx, pane_id, &pane)
+    }
+
+    fn pane_agent_info_from_pane(
+        &self,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+        pane: &crate::api::schema::PaneInfo,
+    ) -> Option<crate::api::schema::AgentInfo> {
         let ws = self.state.workspaces.get(ws_idx)?;
         let pane_state = ws.pane_state(pane_id)?;
         let terminal = self.state.terminals.get(&pane_state.attached_terminal_id)?;
-        let pane = self.pane_metadata(ws_idx, pane_id)?;
         // Account routing, read from the RECORDED account and resolved against the live
         // registry. `account_config_dir` is None either because no account is recorded or
         // because the recorded one is gone; `account_unresolved` separates those.
@@ -1546,36 +1574,36 @@ impl App {
         let avatar = self.agent_avatars.get(&pane.terminal_id).cloned();
         let topics_enabled = self.agent_topics_enabled(terminal);
         Some(crate::api::schema::AgentInfo {
-            terminal_id: pane.terminal_id,
+            terminal_id: pane.terminal_id.clone(),
             name: terminal.agent_name.clone(),
-            agent: pane.agent,
-            title: pane.title,
-            terminal_title: pane.terminal_title,
-            terminal_title_stripped: pane.terminal_title_stripped,
-            display_agent: pane.display_agent,
+            agent: pane.agent.clone(),
+            title: pane.title.clone(),
+            terminal_title: pane.terminal_title.clone(),
+            terminal_title_stripped: pane.terminal_title_stripped.clone(),
+            display_agent: pane.display_agent.clone(),
             agent_status: pane.agent_status,
             input_pending: pane.input_pending,
             input_prompt_kind: pane.input_prompt_kind,
-            composer: pane.composer,
+            composer: pane.composer.clone(),
             screen_detection_skipped: terminal.full_lifecycle_hook_authority_active(),
-            state_labels: pane.state_labels,
-            tokens: pane.tokens,
-            agent_session: pane.agent_session,
+            state_labels: pane.state_labels.clone(),
+            tokens: pane.tokens.clone(),
+            agent_session: pane.agent_session.clone(),
             agent_incarnation: terminal.agent_incarnation_token(),
-            last_completed_turn: pane.last_completed_turn,
+            last_completed_turn: pane.last_completed_turn.clone(),
             turn: pane.turn,
             turn_epoch: pane.turn_epoch,
-            workspace_id: pane.workspace_id,
-            tab_id: pane.tab_id,
-            pane_id: pane.pane_id,
+            workspace_id: pane.workspace_id.clone(),
+            tab_id: pane.tab_id.clone(),
+            pane_id: pane.pane_id.clone(),
             focused: pane.focused,
             launch_pending: terminal.managed_agent_launch_pending(),
             interactive_ready: terminal.managed_agent_interactive_ready(),
             state_change_seq: terminal.last_agent_state_change_seq.unwrap_or(0),
             status_since_unix_ms: terminal.agent_status_since_unix_ms,
             completion_seq: terminal.last_agent_completion_seq,
-            cwd: pane.cwd,
-            foreground_cwd: pane.foreground_cwd,
+            cwd: pane.cwd.clone(),
+            foreground_cwd: pane.foreground_cwd.clone(),
             revision: pane.revision,
             // Local agents carry no federation stamping; these serialize away.
             machine_id: None,
@@ -1594,6 +1622,7 @@ impl App {
             account_unresolved,
             restore_error: pane
                 .restore_error
+                .clone()
                 .filter(|_| self.terminal_restore_failed(terminal)),
             hibernated: pane.hibernated,
             hibernated_since_unix_ms: pane.hibernated_since_unix_ms,
