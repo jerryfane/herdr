@@ -281,7 +281,8 @@ impl PeerRoute {
             capabilities.is_some_and(|capabilities| capabilities.transcript_images),
             Ordering::Release,
         );
-        let prompt_log_support = if capabilities.is_some_and(|capabilities| capabilities.prompt_log) {
+        let prompt_log_support = if capabilities.is_some_and(|capabilities| capabilities.prompt_log)
+        {
             PROMPT_LOG_SUPPORTED
         } else {
             PROMPT_LOG_UNSUPPORTED
