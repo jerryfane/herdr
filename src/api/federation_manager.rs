@@ -303,7 +303,7 @@ impl PeerRoute {
     /// misses, without disturbing an already-open channel.
     pub(crate) fn clear_peer_channel_backoff(&self) {
         if let Some(channel) = &self.peer_channel {
-            channel.clear_retry_backoff();
+            channel.clear_backoff_after_outage();
         }
     }
 

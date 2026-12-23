@@ -951,6 +951,31 @@ fn recovery_from_an_outage_clears_peer_channel_backoff_but_missed_polls_keep_it(
         "recovery from an outage must clear peer-channel backoff immediately"
     );
 
+    // The retry failed too, and its load can be what made a slow peer miss its polls: the
+    // next outage does not start it again.
+    channel.seed_max_backoff_for_test();
+    while tracker.record_miss() != Reachability::Unreachable {}
+    assert_eq!(
+        poll_once_into_cache(
+            &client,
+            "peer",
+            None,
+            Some(&route),
+            &presentation,
+            &cache,
+            &mut tracker,
+            &running,
+            &peer_stop,
+        ),
+        Reachability::Reachable
+    );
+    assert!(channel.lease(&ping, None).is_none());
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "a channel that keeps failing must keep its backoff through the next outage"
+    );
+
     route.retire();
     drop(server);
     let _ = std::fs::remove_dir_all(&base);
