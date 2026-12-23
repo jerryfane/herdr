@@ -9,8 +9,42 @@
 
 use std::path::PathBuf;
 
-use crate::api::schema::{AgentInfo, AgentTopicSession};
+use crate::api::schema::{Method, Request, ResponseResult};
 use crate::app::App;
+
+use super::responses::{encode_error, encode_success};
+
+/// An `agent.list` or `agent.get` answer that still lacks its
+/// `topic_sessions`: they are read from the agents' session files, up to
+/// gigabytes after a restart, so [`AgentListing::finish`] belongs on a worker
+/// thread.
+pub(super) struct AgentListing {
+    pub(super) id: String,
+    pub(super) result: ResponseResult,
+    /// The session file of each of the listing's first agents, in order.
+    pub(super) session_files: Vec<Option<PathBuf>>,
+}
+
+impl AgentListing {
+    pub(super) fn finish(mut self) -> String {
+        let agents = match &mut self.result {
+            ResponseResult::AgentList { agents, .. } => agents.as_mut_slice(),
+            ResponseResult::AgentInfo { agent } => std::slice::from_mut(agent),
+            _ => &mut [],
+        };
+        for (agent, session) in agents.iter_mut().zip(&self.session_files) {
+            let Some(session) = session else { continue };
+            match crate::agent_transcript::topics::topic_sessions(session) {
+                Ok(topics) => agent.topic_sessions = Some(topics),
+                Err(error) => {
+                    tracing::debug!(%error, "omp session file unreadable for topic sessions");
+                }
+            }
+            crate::agent_transcript::topics::save_scans();
+        }
+        encode_success(self.id, self.result)
+    }
+}
 
 impl App {
     /// An omp terminal's current session file, as its reports named it.
@@ -28,20 +62,44 @@ impl App {
             })
     }
 
-    /// The topic transcripts of an omp terminal's session, from disk.
-    pub(crate) fn topic_sessions_for(&self, terminal_id: &str) -> Option<Vec<AgentTopicSession>> {
-        let path = Self::omp_session_path(self.state.terminals.get(terminal_id)?)?;
-        match crate::agent_transcript::topics::topic_sessions(&path) {
-            Ok(topics) => Some(topics),
-            Err(error) => {
-                tracing::debug!(%error, "omp session file unreadable for topic sessions");
-                None
-            }
-        }
+    /// The session file `topic_sessions` of `terminal_id`'s agent come from.
+    pub(super) fn topic_session_file(&self, terminal_id: &str) -> Option<PathBuf> {
+        Self::omp_session_path(self.state.terminals.get(terminal_id)?)
     }
 
-    pub(super) fn fill_topic_sessions(&self, agent: &mut AgentInfo) {
-        agent.topic_sessions = self.topic_sessions_for(&agent.terminal_id);
+    /// Answers `agent.list` and `agent.get`: agents are collected here, their
+    /// session files are read and the answer is encoded on a worker thread.
+    /// Returns false for any other method.
+    pub(crate) fn handle_deferred_agent_listing(
+        &mut self,
+        request: Request,
+        respond_to: std::sync::mpsc::Sender<String>,
+    ) -> bool {
+        let listing = match request.method {
+            Method::AgentList(params) => Ok(self.agent_list(request.id, params)),
+            Method::AgentGet(target) => self.agent_get(request.id, target),
+            _ => return false,
+        };
+        let listing = match listing {
+            Ok(listing) => listing,
+            Err(error) => {
+                let _ = respond_to.send(error);
+                return true;
+            }
+        };
+        let id = listing.id.clone();
+        let reply = respond_to.clone();
+        if let Err(err) = crate::thread_spawn::spawn_named("herdr-agent-list", move || {
+            let _ = reply.send(listing.finish());
+        }) {
+            tracing::warn!(err = %err, "failed to spawn agent listing worker");
+            let _ = respond_to.send(encode_error(
+                id,
+                "agents_unavailable",
+                format!("could not start the agent listing worker: {err}"),
+            ));
+        }
+        true
     }
 }
 
@@ -63,8 +121,8 @@ mod control {
         ControlEndpoint, ControlHandle, ListFailure, TopicList, CONTROL_PROTOCOL,
     };
     use crate::api::schema::{
-        AgentTopicChangeReason, ErrorBody, EventData, EventEnvelope, EventKind, Method,
-        PaneReportAgentControlParams, Request, ResponseResult,
+        AgentTopicChangeReason, AgentTopicSession, ErrorBody, EventData, EventEnvelope, EventKind,
+        Method, PaneReportAgentControlParams, Request, ResponseResult,
     };
     use crate::app::App;
     use crate::events::AppEvent;
@@ -82,7 +140,31 @@ mod control {
         control: ControlHandle,
     }
 
+    enum KnownTopics {
+        Some(Vec<AgentTopicSession>),
+        None,
+        /// The session file holds too much unread text to look now.
+        Unread,
+    }
+
     impl App {
+        /// The topic transcripts of an omp terminal's session, as far as they are
+        /// known without a long read.
+        fn known_topics(&self, terminal_id: &str) -> KnownTopics {
+            let Some(path) = self.topic_session_file(terminal_id) else {
+                return KnownTopics::None;
+            };
+            match crate::agent_transcript::topics::known_topic_sessions(&path) {
+                Ok(Some(topics)) if topics.is_empty() => KnownTopics::None,
+                Ok(Some(topics)) => KnownTopics::Some(topics),
+                Ok(None) => KnownTopics::Unread,
+                Err(error) => {
+                    tracing::debug!(%error, "omp session file unreadable for topic sessions");
+                    KnownTopics::None
+                }
+            }
+        }
+
         /// The omp process herdr's own foreground probe identifies in front of
         /// the pane, while the pane's agent is omp. This is the only anchor for
         /// a control socket: an agent's reports name pids in its own words
@@ -249,9 +331,8 @@ mod control {
                 // child process in front): an agent known to have topics is
                 // then unreachable, which clients retry, not unsupported.
                 let has_topics = self.agent_controls.contains(&resolved.terminal_id)
-                    || self
-                        .topic_sessions_for(&resolved.terminal_id)
-                        .is_some_and(|sessions| !sessions.is_empty());
+                    // Not read yet: retrying is right for either answer.
+                    || !matches!(self.known_topics(&resolved.terminal_id), KnownTopics::None);
                 return Err(if has_topics {
                     if self.topics_disabled_for(&resolved.terminal_id) {
                         ErrorBody {
@@ -478,9 +559,9 @@ mod control {
         /// it records any.
         fn kept_topic_list(&self, target: &TopicsTarget) -> Option<TopicList> {
             target.control.list.get().or_else(|| {
-                let sessions = self
-                    .topic_sessions_for(&target.terminal_id)
-                    .filter(|sessions| !sessions.is_empty())?;
+                let KnownTopics::Some(sessions) = self.known_topics(&target.terminal_id) else {
+                    return None;
+                };
                 Some(target.control.list.seed(TopicList::from_sessions(
                     sessions,
                     crate::app::actions::current_unix_ms(),

@@ -10,16 +10,21 @@
 //! so each file's scan is remembered with the offset it reached and continued
 //! from there; a file that shrank or whose session header changed is scanned
 //! again from the start.
+//!
+//! A first scan reads the whole file, and a host's session files add up to
+//! gigabytes. So the main loop only asks [`known_topic_sessions`], which reads
+//! a bounded amount, and what the scans learned is saved beside the session
+//! ([`save_scans`]), so a restarted or updated server continues from there.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
-use std::time::SystemTime;
+use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::api::schema::AgentTopicSession;
 
@@ -28,6 +33,14 @@ const LIFECYCLE_TYPE: &str = "vibe-session-lifecycle";
 const HEADER_BYTES: u64 = 16 * 1024;
 /// Session files whose scan is remembered (evicted one-by-one LRU).
 const CACHED_SCANS: usize = 256;
+/// What the main loop may read of one session file.
+#[cfg(unix)]
+const MAIN_LOOP_READ_BYTES: u64 = 256 * 1024;
+/// Saving again is worth it once this much was read since the last save.
+const SAVE_AFTER_BYTES: u64 = 8 * 1024 * 1024;
+const SAVE_INTERVAL: Duration = Duration::from_secs(10);
+/// Raised when scans saved by an older build must not be continued.
+const SAVED_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
@@ -76,7 +89,7 @@ struct Scan {
     topics: Vec<Topic>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Topic {
     id: String,
     title: Option<String>,
@@ -86,6 +99,48 @@ struct Topic {
 static SCANS: LazyLock<Mutex<HashMap<PathBuf, Scan>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static SCAN_USE_TICK: AtomicU64 = AtomicU64::new(1);
+
+/// Session files being read right now, so concurrent requests for one file
+/// share a read instead of each reading it.
+static READING: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static READ_DONE: Condvar = Condvar::new();
+
+struct ReadGuard<'a>(&'a Path);
+
+impl<'a> ReadGuard<'a> {
+    fn wait(session: &'a Path) -> Self {
+        let mut reading = READING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while reading.contains(session) {
+            reading = READ_DONE
+                .wait(reading)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        reading.insert(session.to_path_buf());
+        Self(session)
+    }
+
+    fn try_now(session: &'a Path) -> Option<Self> {
+        let free = READING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(session.to_path_buf());
+        // Never build the guard when the file is taken: dropping it would
+        // release the other reader's claim.
+        free.then(|| Self(session))
+    }
+}
+
+impl Drop for ReadGuard<'_> {
+    fn drop(&mut self) {
+        READING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(self.0);
+        READ_DONE.notify_all();
+    }
+}
 
 fn next_use_tick() -> u64 {
     SCAN_USE_TICK.fetch_add(1, Ordering::Relaxed)
@@ -105,9 +160,25 @@ fn evict_lru_if_full(scans: &mut HashMap<PathBuf, Scan>, cap: usize, incoming: &
 }
 
 /// The topic transcripts of the session in `session`, in spawn order: every
-/// topic the session file records whose own session file exists.
+/// topic the session file records whose own session file exists. May read the
+/// whole session file, so never call it from the main loop.
 pub(crate) fn topic_sessions(session: &Path) -> std::io::Result<Vec<AgentTopicSession>> {
-    Ok(scan(session)?
+    Ok(with_files(session, scan(session)?))
+}
+
+/// [`topic_sessions`] for the main loop: `None` when answering would take
+/// reading more than a little of the session file. Only topic control asks,
+/// which exists on Unix only.
+#[cfg(unix)]
+pub(crate) fn known_topic_sessions(
+    session: &Path,
+) -> std::io::Result<Option<Vec<AgentTopicSession>>> {
+    let topics = scan_within(session, &SCANS, CACHED_SCANS, Some(MAIN_LOOP_READ_BYTES))?;
+    Ok(topics.map(|topics| with_files(session, topics)))
+}
+
+fn with_files(session: &Path, topics: Vec<Topic>) -> Vec<AgentTopicSession> {
+    topics
         .into_iter()
         .filter_map(|topic| {
             let path = super::subagents::child_path(session, &topic.id)?;
@@ -118,7 +189,7 @@ pub(crate) fn topic_sessions(session: &Path) -> std::io::Result<Vec<AgentTopicSe
                 created_unix_ms: topic.created_unix_ms,
             })
         })
-        .collect())
+        .collect()
 }
 
 /// The session file of `session`'s topic `id`, when the session file records
@@ -141,6 +212,17 @@ fn scan_with_capacity(
     cache: &Mutex<HashMap<PathBuf, Scan>>,
     capacity: usize,
 ) -> std::io::Result<Vec<Topic>> {
+    scan_within(session, cache, capacity, None).map(Option::unwrap_or_default)
+}
+
+/// `None` when more than `limit` bytes are unread, or another thread is
+/// reading them; never without a limit.
+fn scan_within(
+    session: &Path,
+    cache: &Mutex<HashMap<PathBuf, Scan>>,
+    capacity: usize,
+    limit: Option<u64>,
+) -> std::io::Result<Option<Vec<Topic>>> {
     let meta = match fs::metadata(session) {
         Ok(meta) => meta,
         // omp names a new session's file before its first turn writes it.
@@ -148,7 +230,7 @@ fn scan_with_capacity(
             if error.kind() == std::io::ErrorKind::NotFound
                 && session.parent().is_some_and(Path::is_dir) =>
         {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         Err(error) => return Err(error),
     };
@@ -160,11 +242,18 @@ fn scan_with_capacity(
         if let Some(cached) = scans.get_mut(session) {
             if cached.stamp == Some(stamp) && cached.scanned == stamp.len {
                 cached.last_used = next_use_tick();
-                return Ok(cached.topics.clone());
+                return Ok(Some(cached.topics.clone()));
             }
         }
     }
 
+    let _reading = match limit {
+        None => ReadGuard::wait(session),
+        Some(_) => match ReadGuard::try_now(session) {
+            Some(guard) => guard,
+            None => return Ok(None),
+        },
+    };
     let mut file = match File::open(session) {
         Ok(file) => file,
         // omp names a new session's file before its first turn writes it.
@@ -172,7 +261,7 @@ fn scan_with_capacity(
             if error.kind() == std::io::ErrorKind::NotFound
                 && session.parent().is_some_and(Path::is_dir) =>
         {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         Err(error) => return Err(error),
     };
@@ -191,8 +280,13 @@ fn scan_with_capacity(
             header,
             ..Scan::default()
         });
+    let started_at = scan.scanned;
+    if limit.is_some_and(|limit| len - started_at > limit) {
+        return Ok(None);
+    }
     file.seek(SeekFrom::Start(scan.scanned))?;
     let mut reader = BufReader::new(file);
+    let lifecycle = memchr::memmem::Finder::new(LIFECYCLE_TYPE);
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -203,10 +297,11 @@ fn scan_with_capacity(
             break;
         }
         scan.scanned += read as u64;
-        if contains(&line, LIFECYCLE_TYPE.as_bytes()) {
+        if lifecycle.find(&line).is_some() {
             apply(&mut scan.topics, &line);
         }
     }
+    UNSAVED_BYTES.fetch_add(scan.scanned - started_at, Ordering::Relaxed);
     scan.stamp = (scan.scanned == len).then_some(post_stamp);
     scan.last_used = next_use_tick();
     let topics = scan.topics.clone();
@@ -215,7 +310,123 @@ fn scan_with_capacity(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     evict_lru_if_full(&mut scans, capacity, session);
     scans.insert(session.to_path_buf(), scan);
-    Ok(topics)
+    Ok(Some(topics))
+}
+
+/// One remembered scan as saved. Without its stamp, the file's tail is always
+/// looked at again.
+#[derive(Debug, Serialize, Deserialize)]
+struct SavedScan {
+    header: String,
+    scanned: u64,
+    topics: Vec<Topic>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SavedScans {
+    version: u32,
+    files: HashMap<PathBuf, SavedScan>,
+}
+
+/// Where the server keeps its scans; unset outside a server, which then saves
+/// nothing.
+static SAVED_PATH: OnceLock<PathBuf> = OnceLock::new();
+static UNSAVED_BYTES: AtomicU64 = AtomicU64::new(0);
+static LAST_SAVE: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Continue from the scans an earlier server saved, and save to the same file.
+pub(crate) fn restore_scans(path: PathBuf) {
+    if let Some(saved) = load_scans(&path) {
+        SCANS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extend(saved);
+    }
+    let _ = SAVED_PATH.set(path);
+}
+
+fn load_scans(path: &Path) -> Option<HashMap<PathBuf, Scan>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            tracing::warn!(%error, "saved topic scans are unreadable");
+            return None;
+        }
+    };
+    // Only a shortcut: whatever cannot be used is read again.
+    let saved = serde_json::from_slice::<SavedScans>(&bytes)
+        .inspect_err(|error| tracing::warn!(%error, "saved topic scans are damaged"))
+        .ok()
+        .filter(|saved| saved.version == SAVED_VERSION)?;
+    Some(
+        saved
+            .files
+            .into_iter()
+            .take(CACHED_SCANS)
+            .map(|(session, saved)| {
+                let scan = Scan {
+                    header: saved.header.into_bytes(),
+                    scanned: saved.scanned,
+                    topics: saved.topics,
+                    ..Scan::default()
+                };
+                (session, scan)
+            })
+            .collect(),
+    )
+}
+
+/// Save the scans once enough was read since the last time. Writes a file, so
+/// never call it from the main loop.
+pub(crate) fn save_scans() {
+    let Some(path) = SAVED_PATH.get() else {
+        return;
+    };
+    if UNSAVED_BYTES.load(Ordering::Relaxed) < SAVE_AFTER_BYTES {
+        return;
+    }
+    // Held through the write, so saves never overlap.
+    let Ok(mut last_save) = LAST_SAVE.try_lock() else {
+        return;
+    };
+    if last_save.is_some_and(|at| at.elapsed() < SAVE_INTERVAL) {
+        return;
+    }
+    *last_save = Some(Instant::now());
+    UNSAVED_BYTES.store(0, Ordering::Relaxed);
+    if let Err(error) = write_scans(path, &SCANS) {
+        tracing::warn!(%error, "topic scans were not saved");
+    }
+}
+
+fn write_scans(path: &Path, cache: &Mutex<HashMap<PathBuf, Scan>>) -> std::io::Result<()> {
+    let files = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        // Without a header nothing tells a later server it is the same session.
+        .filter(|(_, scan)| !scan.header.is_empty())
+        .filter_map(|(session, scan)| {
+            let saved = SavedScan {
+                header: String::from_utf8(scan.header.clone()).ok()?,
+                scanned: scan.scanned,
+                topics: scan.topics.clone(),
+            };
+            Some((session.clone(), saved))
+        })
+        .collect();
+    let json = serde_json::to_vec(&SavedScans {
+        version: SAVED_VERSION,
+        files,
+    })?;
+    crate::persist::write_private(path, &json)
+}
+
+/// Holds `session` as another thread reading it would.
+#[cfg(all(test, unix))]
+pub(crate) fn hold_reading(session: &Path) -> impl Drop + '_ {
+    ReadGuard::wait(session)
 }
 
 /// The `"type":"session"` header line in the file's first bytes; empty when
@@ -236,12 +447,6 @@ fn session_header(file: &mut File) -> std::io::Result<Vec<u8>> {
         })
         .map(<[u8]>::to_vec)
         .unwrap_or_default())
-}
-
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
 }
 
 /// Apply one session line that may be a topic lifecycle entry.
@@ -403,6 +608,78 @@ mod tests {
         let session = Fixture::new("topics-fresh");
         std::fs::remove_file(&session.path).unwrap();
         assert_eq!(topic_sessions(&session.path).unwrap(), Vec::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_main_loop_never_reads_a_long_unread_session() {
+        let mut session = Fixture::new("topics-known");
+        session.push(spawn("One", "One", 1));
+        child_file(&session, "One");
+        let filler = json!({"type": "message", "text": "x".repeat(1024)});
+        for _ in 0..=MAIN_LOOP_READ_BYTES / 1024 {
+            session.push(filler.clone());
+        }
+        assert_eq!(known_topic_sessions(&session.path).unwrap(), None);
+
+        // Once a worker read it, a little more is no reason to refuse.
+        assert_eq!(topic_sessions(&session.path).unwrap().len(), 1);
+        session.push(spawn("Two", "Two", 2));
+        child_file(&session, "Two");
+        let known = known_topic_sessions(&session.path).unwrap().unwrap();
+        assert_eq!(known.len(), 2);
+
+        // While a worker reads the file, the main loop does not wait for it.
+        session.push(filler);
+        let reading = ReadGuard::wait(&session.path);
+        assert_eq!(known_topic_sessions(&session.path).unwrap(), None);
+        drop(reading);
+        assert!(known_topic_sessions(&session.path).unwrap().is_some());
+    }
+
+    #[test]
+    fn saved_scans_continue_where_the_last_server_stopped() {
+        let mut session = Fixture::new("topics-saved");
+        let mut replaced = Fixture::new("topics-saved-replaced");
+        for file in [&mut session, &mut replaced] {
+            file.push(json!({"type": "session", "id": "first"}));
+            file.push(spawn("One", "One", 1));
+        }
+        let cache = Mutex::new(HashMap::new());
+        scan_with_capacity(&session.path, &cache, 8).unwrap();
+        scan_with_capacity(&replaced.path, &cache, 8).unwrap();
+        let scanned = cache.lock().unwrap()[&session.path].scanned;
+        let saved = session.path.with_extension("scans.json");
+        write_scans(&saved, &cache).unwrap();
+
+        // What was read before the save is not read again: a spawn line
+        // overwritten in place goes unnoticed.
+        let text = std::fs::read_to_string(&session.path).unwrap();
+        std::fs::write(&session.path, text.replace("\"One\"", "\"Uno\"")).unwrap();
+        session.push(spawn("Two", "Two", 2));
+        std::fs::write(
+            &replaced.path,
+            format!(
+                "{}\n{}\n{}\n",
+                json!({"type": "session", "id": "second"}),
+                spawn("Other", "Other", 3),
+                spawn("More", "More", 4)
+            ),
+        )
+        .unwrap();
+
+        let restored = Mutex::new(load_scans(&saved).unwrap());
+        assert_eq!(restored.lock().unwrap()[&session.path].scanned, scanned);
+        let ids = |path: &Path| -> Vec<String> {
+            let topics = scan_with_capacity(path, &restored, 8).unwrap();
+            topics.into_iter().map(|topic| topic.id).collect()
+        };
+        assert_eq!(ids(&session.path), ["One", "Two"]);
+        assert_eq!(ids(&replaced.path), ["Other", "More"]);
+
+        std::fs::write(&saved, b"{\"version\":1,").unwrap();
+        assert!(load_scans(&saved).is_none());
+        let _ = std::fs::remove_file(&saved);
     }
 
     #[test]

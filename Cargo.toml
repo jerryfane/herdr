@@ -53,6 +53,8 @@ png = "0.17"
 zune-jpeg = "0.5"
 jpeg-encoder = "0.7"
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
+# Finds one marker in gigabytes of session files; `regex` already brings it.
+memchr = "2"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_ignored = "0.1.14"
@@ -95,6 +97,11 @@ portable-pty = { path = "vendor/portable-pty" }
 # logind's delay inhibitor lets the server save before host shutdown kills panes.
 zbus = { version = "5.19", default-features = false, features = ["tokio"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+
+[target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
+# musl's malloc has one lock for the whole process, and the server's threads queued on it
+# (src/platform/linux/allocator.rs). Unprefixed, so SQLite and libghostty-vt use it too.
+tikv-jemallocator = { version = "0.8", default-features = false, features = ["unprefixed_malloc_on_supported_platforms"] }
 
 [target.'cfg(windows)'.dependencies]
 # UTF-16 SDDL input for interprocess security descriptors.

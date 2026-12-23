@@ -10,6 +10,7 @@ use crate::api::schema::{
 use crate::app::App;
 
 use super::responses::{encode_error, encode_error_body, encode_success};
+use super::topics::AgentListing;
 
 const AGENT_PROMPT_SUBMIT_DELAY: Duration = Duration::from_millis(300);
 const AGENT_PROMPT_SUBMIT_DELAY_MAX: Duration = Duration::from_millis(800);
@@ -163,6 +164,10 @@ fn encode_prompt_completion_response(
 
 impl App {
     pub(super) fn handle_agent_list(&mut self, id: String, params: AgentListParams) -> String {
+        self.agent_list(id, params).finish()
+    }
+
+    pub(super) fn agent_list(&mut self, id: String, params: AgentListParams) -> AgentListing {
         // Its client follows background work now; the counts listed are the
         // stored ones (`sync_background_work`), never read from disk here.
         self.note_background_work_listed(std::time::Instant::now());
@@ -171,9 +176,10 @@ impl App {
         // local-only state so peers cannot recursively re-export aggregates.
         self.refresh_missing_agy_agent_sessions();
         let mut agents = self.collect_agent_infos();
-        for agent in &mut agents {
-            self.fill_topic_sessions(agent);
-        }
+        let session_files = agents
+            .iter()
+            .map(|agent| self.topic_session_file(&agent.terminal_id))
+            .collect();
         if !params.local_only {
             let store = self
                 .federation
@@ -191,9 +197,10 @@ impl App {
                 agent
             }));
         }
-        encode_success(
+        AgentListing {
             id,
-            ResponseResult::AgentList {
+            session_files,
+            result: ResponseResult::AgentList {
                 agents,
                 origin_machine_id: Some(crate::persist::machine::get_or_create()),
                 origin_boot_id: Some(crate::api::server_boot_id().to_owned()),
@@ -204,7 +211,7 @@ impl App {
                     self.topics_config.usable_omp_binary().is_some(),
                 ),
             },
-        )
+        }
     }
 
     /// Whether `agent` is an eligible live local member of `folder`: local
@@ -768,18 +775,31 @@ impl App {
     }
 
     pub(super) fn handle_agent_get(&mut self, id: String, target: AgentTarget) -> String {
+        match self.agent_get(id, target) {
+            Ok(listing) => listing.finish(),
+            Err(error) => error,
+        }
+    }
+
+    pub(super) fn agent_get(
+        &mut self,
+        id: String,
+        target: AgentTarget,
+    ) -> Result<AgentListing, String> {
         self.reconcile_managed_agent_target(&target.target);
         if let Ok(resolved) = self.resolve_agent_target(&target.target) {
             self.refresh_agy_agent_session(resolved.ws_idx, resolved.pane_id, false);
         }
         let agent = match self.agent_info_for_target(&target.target) {
             Ok(agent) => agent,
-            Err(err) => return encode_error_body(id, self.agent_target_error_body(err)),
+            Err(err) => return Err(encode_error_body(id, self.agent_target_error_body(err))),
         };
 
-        let mut agent = agent;
-        self.fill_topic_sessions(&mut agent);
-        encode_success(id, ResponseResult::AgentInfo { agent })
+        Ok(AgentListing {
+            id,
+            session_files: vec![self.topic_session_file(&agent.terminal_id)],
+            result: ResponseResult::AgentInfo { agent },
+        })
     }
 
     pub(super) fn handle_agent_focus(&mut self, id: String, target: AgentTarget) -> String {
