@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use super::background_work::{
     count_item, BackgroundWorkResult, BackgroundWorkSession, BackgroundWorkTarget,
-    BackgroundWorker, Counted, ProbeItem,
+    BackgroundWorker, Counted, ProbeItem, UnknownWork,
 };
 use crate::agent_transcript::background_work::BackgroundWorkProbe;
 use crate::agent_transcript::tests::{call, spawn_details, text, Fixture};
@@ -39,7 +39,7 @@ fn refreshed(
             counted: Counted {
                 conversation: None,
                 work,
-                unresolved: false,
+                unresolved: 0,
             },
         }],
     }
@@ -637,7 +637,7 @@ fn agy_refreshed(
             counted: Counted {
                 conversation: Some(conversation.into()),
                 work: Some(work),
-                unresolved: false,
+                unresolved: 0,
             },
         }],
     }
@@ -1038,7 +1038,7 @@ async fn unresolved_background_work_holds_hibernation_back_for_a_while() {
         .hibernate_sweep_candidates(start, now_unix_ms)
         .is_empty());
 
-    // A count of 0 running with `unresolved = true` (e.g. a CI check whose
+    // A count of 0 running with one unresolved item (e.g. a CI check whose
     // status is Unknown) does not read as Clear at first.
     let unresolved = || AppEvent::AgentBackgroundWorkRefreshed {
         results: vec![BackgroundWorkResult {
@@ -1052,7 +1052,7 @@ async fn unresolved_background_work_holds_hibernation_back_for_a_while() {
             counted: Counted {
                 conversation: None,
                 work: Some(AgentBackgroundWork::default()),
-                unresolved: true,
+                unresolved: 1,
             },
         }],
     };
@@ -1080,7 +1080,7 @@ async fn unresolved_background_work_holds_hibernation_back_for_a_while() {
         "expected counting/unknown message, got: {response}"
     );
 
-    // Once the check resolves with 0 running (`unresolved = false`), idle
+    // Once the check resolves with 0 running (none unresolved), idle
     // hibernation may proceed.
     app.handle_internal_event(refreshed(
         &terminal_id,
@@ -1108,4 +1108,48 @@ async fn unresolved_background_work_holds_hibernation_back_for_a_while() {
         "an unresolvable check holds hibernation back only for a while"
     );
     crate::app::api::test_support::shutdown_test_runtimes(&mut app);
+}
+
+#[test]
+fn unknown_work_holds_hibernation_back_by_what_was_seen_of_it() {
+    let start = Instant::now();
+    let after = |minutes: u64| start + Duration::from_secs(60 * minutes);
+    // Counts of one session: (minute, running checks, unknown checks).
+    let holds = |counts: &[(u64, u32, u32)], at: u64| {
+        let mut last = None;
+        for &(minute, ci_checks, unknown) in counts {
+            let work = AgentBackgroundWork {
+                ci_checks,
+                ..Default::default()
+            };
+            last = Some((work, UnknownWork::after(last, work, unknown, after(minute))));
+        }
+        last.unwrap()
+            .1
+            .is_some_and(|unknown| unknown.holds(after(at)))
+    };
+
+    // Never answered: five minutes from the first count, however often counted.
+    assert!(holds(&[(0, 0, 1), (4, 0, 1)], 4));
+    assert!(!holds(&[(0, 0, 1), (4, 0, 1)], 5));
+    // The check beside it only finished: the five minutes start when nothing runs any more.
+    assert!(holds(&[(0, 1, 1), (10, 0, 1)], 14));
+    assert!(!holds(&[(0, 1, 1), (10, 0, 1)], 15));
+    // A running check became unknown, alone or beside one that was never answered.
+    for never_answered in [0, 1] {
+        let lost = [
+            (0, 1, never_answered),
+            (10, 0, never_answered + 1),
+            (20, 0, never_answered + 1),
+        ];
+        assert!(holds(&lost, 99));
+        assert!(!holds(&lost, 100));
+    }
+    // Another check still runs when one is lost, and finishes later.
+    assert!(holds(&[(0, 2, 0), (10, 1, 1), (20, 0, 1)], 100));
+    // The lost one is answered; the other one never was.
+    let answered = [(0, 1, 1), (10, 0, 2), (30, 0, 1)];
+    assert!(holds(&answered, 34));
+    assert!(!holds(&answered, 35));
+    assert!(!holds(&[(0, 0, 1), (1, 0, 0)], 1));
 }

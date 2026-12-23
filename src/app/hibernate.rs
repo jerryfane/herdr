@@ -38,10 +38,6 @@ fn hibernation_pane_not_found(id: String, pane_id: &str) -> String {
 
 /// How often idle panes are looked for.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
-/// How long a review or CI check of unknown status holds hibernation back.
-/// Long enough for a first answer; some never get one (`gh` logged out, a pull
-/// request without CI), and those must not keep the agent awake for good.
-const UNRESOLVED_WORK_HOLD: Duration = Duration::from_secs(5 * 60);
 /// How long one relaunch may take until the relaunched agent reports any
 /// status.
 const WAKE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -366,7 +362,8 @@ impl App {
     /// current while hibernation or a client follows it). An omp/agy agent
     /// whose count is not known yet is [`BackgroundWorkCheck::Unknown`], so
     /// nothing hibernates it before its work is counted. A check of unknown
-    /// status reads the same, but only for [`UNRESOLVED_WORK_HOLD`].
+    /// status reads the same, but only as long as
+    /// [`UnknownWork::holds`](super::background_work::UnknownWork::holds).
     fn background_work_check(
         &self,
         now: Instant,
@@ -380,14 +377,10 @@ impl App {
         };
         match self
             .background_work
-            .count_and_unresolved_since(terminal_id, &session)
+            .count_and_unknown(terminal_id, &session)
         {
             Some((work, _)) if work.total() > 0 => BackgroundWorkCheck::Running(work),
-            Some((_, Some(since)))
-                if now.saturating_duration_since(since) < UNRESOLVED_WORK_HOLD =>
-            {
-                BackgroundWorkCheck::Unknown
-            }
+            Some((_, Some(unknown))) if unknown.holds(now) => BackgroundWorkCheck::Unknown,
             Some(_) => BackgroundWorkCheck::Clear,
             None if self
                 .background_work

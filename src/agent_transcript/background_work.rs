@@ -92,12 +92,12 @@ impl Tally {
     }
 }
 
-/// An agent's background work, and whether some of it is still of unknown
-/// status (then the count may rise once a poller answers).
+/// An agent's background work, and how many reviews and checks are still of
+/// unknown status (then the count may rise once a poller answers).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct BackgroundCount {
     pub(crate) work: AgentBackgroundWork,
-    pub(crate) unresolved: bool,
+    pub(crate) unresolved: u32,
 }
 
 impl BackgroundCount {
@@ -108,15 +108,16 @@ impl BackgroundCount {
                 reviews: reviews.running,
                 ci_checks: ci_checks.running,
             },
-            unresolved: subagents.unresolved > 0
-                || reviews.unresolved > 0
-                || ci_checks.unresolved > 0,
+            unresolved: subagents
+                .unresolved
+                .saturating_add(reviews.unresolved)
+                .saturating_add(ci_checks.unresolved),
         }
     }
 
     /// Keep recounting: work runs, or may once its status is known.
     fn watch(&self) -> bool {
-        self.unresolved || self.work.total() > 0
+        self.unresolved > 0 || self.work.total() > 0
     }
 }
 
