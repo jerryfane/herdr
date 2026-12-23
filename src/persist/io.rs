@@ -68,6 +68,12 @@ fn save_json_to_path<T: serde::Serialize>(path: &Path, snapshot: &T) -> std::io:
 
 /// Replace `path` with `bytes` in one step, readable by the owner only.
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
     let tmp_path = path.with_extension("json.tmp");
     match std::fs::remove_file(&tmp_path) {
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),

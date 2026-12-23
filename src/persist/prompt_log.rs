@@ -10,7 +10,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1567,32 +1566,6 @@ fn with_lock_in<T>(
     operation()
 }
 
-fn write_atomic_owner_only(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp_path = path.with_extension("json.tmp");
-    let mut options = OpenOptions::new();
-    options.create(true).write(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&tmp_path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-
-    // Replaces the old file in one step on every platform; a failure leaves
-    // the previous log intact.
-    if let Err(err) = crate::platform::replace_file(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    Ok(())
-}
-
 /// Keep the request id of a consumption report whose entry on `terminal_id`
 /// left the log, so a retry of it names no later prompt: the current agent's
 /// (`occupant` `None`) joins the terminal's unmatched ids by its arrival; a
@@ -1816,7 +1789,7 @@ pub(crate) fn save_snapshot_in(dir: &Path, snapshot: &PromptLogSnapshot) -> std:
     with_lock_in(dir, || {
         let path = store_path_in(dir);
         let json = serde_json::to_vec_pretty(&snapshot.file)?;
-        write_atomic_owner_only(&path, &json)
+        super::write_private(&path, &json)
     })
 }
 
