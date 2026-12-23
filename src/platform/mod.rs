@@ -346,6 +346,16 @@ pub(crate) fn terminal_title_for_presentation(title: &str) -> &str {
 #[cfg(not(windows))]
 fn apply_pane_runtime_marker_platform(_command: &mut portable_pty::CommandBuilder) {}
 
+/// A subprocess that keeps this process' console: `ssh` and `scp` ask for passwords and host
+/// keys there, and `herdr --remote` runs the interactive client in it. Subprocesses nobody
+/// interacts with use [`crate::noninteractive_process::command`], which hides the console on
+/// Windows.
+pub(crate) fn child_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    reset_child_priority(&mut command);
+    command
+}
+
 pub(crate) fn configure_background_command(command: &mut std::process::Command) {
     configure_background_command_platform(command);
     reset_child_priority(command);
