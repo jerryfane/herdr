@@ -556,7 +556,8 @@ impl Tab {
             .and_then(|rt| rt.foreground_cwd())
     }
 
-    /// [`Self::foreground_cwd_for_pane`] for a listing of every pane, up to 2 s old.
+    /// [`Self::foreground_cwd_for_pane`] for a listing of every pane, at most
+    /// `FOREGROUND_CWD_LISTED_MAX_AGE` (`pane.rs`) old.
     pub(crate) fn listed_foreground_cwd_for_pane(
         &self,
         pane_id: PaneId,

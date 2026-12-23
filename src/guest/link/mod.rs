@@ -241,14 +241,14 @@ impl GuestLink {
         let changes = host.subscribe_changes();
         let listener = Arc::clone(&link.signals);
         link.threads.push(
-            thread::Builder::new()
+            crate::thread_spawn::Builder::new()
                 .name("herdr-guest-link-changes".into())
                 .spawn(move || listen(&changes, &listener))?,
         );
 
         let signals = Arc::clone(&link.signals);
         link.threads.push(
-            thread::Builder::new()
+            crate::thread_spawn::Builder::new()
                 .name("herdr-guest-link".into())
                 .spawn(move || supervise(&host, &signals, &wake, timing))?,
         );

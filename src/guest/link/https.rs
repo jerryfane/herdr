@@ -6,7 +6,6 @@
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::mpsc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use tungstenite::http::Uri;
@@ -114,7 +113,7 @@ pub(crate) fn exchange(
 ) -> Result<Response, String> {
     let deadline = Instant::now() + timeout;
     let (sender, receiver) = mpsc::channel();
-    thread::Builder::new()
+    crate::thread_spawn::Builder::new()
         .name("herdr-guest-https".into())
         .spawn(move || {
             let _ = sender.send(exchange_blocking(peer, &endpoint, &request, body, deadline));
@@ -333,7 +332,7 @@ pub(crate) mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
             let (sender, paths) = mpsc::channel();
-            thread::spawn(move || {
+            std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(mut stream) = stream else { return };
                     let mut reader = BufReader::new(&stream);

@@ -1,5 +1,8 @@
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, SystemTime};
 
 use crate::api::schema::{
     AccountInfo, AccountReadiness, AccountUsage, ResponseResult, UsageWindow,
@@ -16,6 +19,258 @@ const CODEX_SESSIONS_TO_ENUMERATE: usize = 512;
 /// Tail bytes read from a session file when hunting for the newest rate-limit
 /// line — bounds work for large append-only logs.
 const CODEX_SESSION_TAIL_BYTES: u64 = 256 * 1024;
+/// Bounded LRU capacity for parsed account config / credential / auth files.
+const ACCOUNT_FILE_CACHE_CAP: usize = 64;
+/// Bounded LRU capacity for parsed Codex session rate-limit tails.
+const CODEX_SESSION_CACHE_CAP: usize = 128;
+/// How long a file must have been left alone before its content is cached. A second write within
+/// one tick of the file system's clock leaves the same stamp behind.
+const CACHED_FILE_SETTLE: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            ctime: meta.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: meta.ctime_nsec(),
+        })
+    }
+
+    /// Whether the last change is at least `settle` old. A time in the future does not count.
+    fn is_settled(&self, settle: Duration) -> bool {
+        let now = SystemTime::now();
+        let settled = |changed: SystemTime| now.duration_since(changed).is_ok_and(|d| d >= settle);
+        #[cfg(unix)]
+        if !u64::try_from(self.ctime).is_ok_and(|secs| {
+            settled(SystemTime::UNIX_EPOCH + Duration::new(secs, self.ctime_nsec as u32))
+        }) {
+            return false;
+        }
+        settled(self.modified)
+    }
+}
+
+struct CachedFileEntry<T> {
+    stamp: FileStamp,
+    value: T,
+    last_used: u64,
+}
+
+struct PathFileCache<T> {
+    cap: usize,
+    settle: Duration,
+    tick: u64,
+    entries: HashMap<PathBuf, CachedFileEntry<T>>,
+}
+
+impl<T: Clone> PathFileCache<T> {
+    fn new(cap: usize) -> Self {
+        Self::settling(cap, CACHED_FILE_SETTLE)
+    }
+
+    fn settling(cap: usize, settle: Duration) -> Self {
+        Self {
+            cap: cap.max(1),
+            settle,
+            tick: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn get_if_fresh(&mut self, path: &Path, stamp: FileStamp) -> Option<T> {
+        let is_fresh = self
+            .entries
+            .get(path)
+            .is_some_and(|entry| entry.stamp == stamp);
+        if !is_fresh {
+            return None;
+        }
+        let tick = self.next_tick();
+        let entry = self.entries.get_mut(path)?;
+        entry.last_used = tick;
+        Some(entry.value.clone())
+    }
+
+    fn remove(&mut self, path: &Path) {
+        self.entries.remove(path);
+    }
+
+    fn insert(&mut self, path: PathBuf, stamp: FileStamp, value: T) {
+        if !stamp.is_settled(self.settle) {
+            self.entries.remove(&path);
+            return;
+        }
+        if !self.entries.contains_key(&path) && self.entries.len() >= self.cap {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        let tick = self.next_tick();
+        self.entries.insert(
+            path,
+            CachedFileEntry {
+                stamp,
+                value,
+                last_used: tick,
+            },
+        );
+    }
+}
+
+/// Read and parse `path` through `cache`, skipping file open/read/parse when
+/// its [`FileStamp`] matches the cached entry. A file changed less than
+/// [`CACHED_FILE_SETTLE`] ago is read every time.
+///
+/// Returns `None` if the file cannot be stat'd, opened, or read (evicting any
+/// cached entry so removals are seen immediately), or `Some(parsed)` otherwise.
+fn read_cached_file<T, F>(cache: &Mutex<PathFileCache<T>>, path: &Path, parse: F) -> Option<T>
+where
+    T: Clone,
+    F: FnOnce(&mut std::fs::File) -> std::io::Result<T>,
+{
+    let Ok(meta) = std::fs::metadata(path) else {
+        cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(path);
+        return None;
+    };
+    if let Some(stamp) = FileStamp::from_metadata(&meta) {
+        let hit = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_if_fresh(path, stamp);
+        if let Some(value) = hit {
+            return Some(value);
+        }
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(path);
+        return None;
+    };
+    let open_stamp = file
+        .metadata()
+        .ok()
+        .as_ref()
+        .and_then(FileStamp::from_metadata);
+    let Ok(value) = parse(&mut file) else {
+        cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(path);
+        return None;
+    };
+    if let Some(store_stamp) = open_stamp {
+        cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.to_path_buf(), store_stamp, value.clone());
+    }
+    Some(value)
+}
+
+/// Non-secret fields extracted from `.claude.json` for `accounts.list` and
+/// `claude_account_launch_blocker`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ClaudeConfigSummary {
+    pub(super) email: Option<String>,
+    pub(super) has_completed_onboarding: bool,
+    pub(super) trusted_projects: HashSet<String>,
+}
+
+static CLAUDE_CONFIG_CACHE: LazyLock<Mutex<PathFileCache<Option<ClaudeConfigSummary>>>> =
+    LazyLock::new(|| Mutex::new(PathFileCache::new(ACCOUNT_FILE_CACHE_CAP)));
+static CLAUDE_PLAN_TIER_CACHE: LazyLock<Mutex<PathFileCache<Option<AccountUsage>>>> =
+    LazyLock::new(|| Mutex::new(PathFileCache::new(ACCOUNT_FILE_CACHE_CAP)));
+static CODEX_EMAIL_CACHE: LazyLock<Mutex<PathFileCache<Option<String>>>> =
+    LazyLock::new(|| Mutex::new(PathFileCache::new(ACCOUNT_FILE_CACHE_CAP)));
+static CODEX_SESSION_RATE_LIMITS_CACHE: LazyLock<Mutex<PathFileCache<NewestRateLimits>>> =
+    LazyLock::new(|| Mutex::new(PathFileCache::new(CODEX_SESSION_CACHE_CAP)));
+
+/// The timestamp and value of the newest rate limits in a Codex session file.
+type NewestRateLimits = Option<(String, serde_json::Value)>;
+
+fn parse_claude_config_summary(raw: &str) -> Option<ClaudeConfigSummary> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let email = value
+        .get("oauthAccount")
+        .and_then(|oauth| oauth.get("emailAddress"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let has_completed_onboarding = value
+        .get("hasCompletedOnboarding")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
+    let trusted_projects = value
+        .get("projects")
+        .and_then(serde_json::Value::as_object)
+        .map(|projects| {
+            projects
+                .iter()
+                .filter_map(|(project_path, project)| {
+                    let trusted = project
+                        .get("hasTrustDialogAccepted")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true);
+                    trusted.then(|| project_path.clone())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(ClaudeConfigSummary {
+        email,
+        has_completed_onboarding,
+        trusted_projects,
+    })
+}
+
+/// Read and cache the non-secret summary of a `.claude.json` file.
+///
+/// Returns `None` when the file is missing/unreadable, `Some(None)` when the
+/// file is readable but not valid JSON, and `Some(Some(summary))` on success.
+pub(super) fn read_claude_config_summary(path: &Path) -> Option<Option<ClaudeConfigSummary>> {
+    read_cached_file(&CLAUDE_CONFIG_CACHE, path, |file| {
+        let mut raw = String::new();
+        file.read_to_string(&mut raw)?;
+        Ok(parse_claude_config_summary(&raw))
+    })
+}
 
 /// Why an account id could not be resolved to a launch env.
 #[derive(Debug)]
@@ -359,7 +614,7 @@ fn spawn_usage_fetch(
     kind: String,
     config_dir: String,
 ) {
-    std::thread::spawn(move || {
+    crate::thread_spawn::spawn(move || {
         let usage = super::usage_fetch::fetch_live_usage(&kind, &config_dir);
         let _ =
             event_tx.blocking_send(crate::events::AppEvent::UsageRefreshed { account_id, usage });
@@ -388,7 +643,7 @@ fn read_codex_usage(config_dir: &str) -> (Option<AccountUsage>, bool) {
     // Newest mtime first, then scan a bounded head of that list.
     files.sort_by_key(|(_, mtime)| std::cmp::Reverse(*mtime));
 
-    let mut best: Option<(String, serde_json::Value)> = None;
+    let mut best: NewestRateLimits = None;
     for (path, _) in files.iter().take(CODEX_SESSIONS_TO_SCAN) {
         if let Some((timestamp, rate_limits)) = newest_rate_limits_in_file(path) {
             let newer = best
@@ -494,8 +749,15 @@ fn json_scalar_to_string(value: &serde_json::Value) -> Option<String> {
 
 /// The newest `(timestamp, rate_limits)` in one session log, scanning the tail
 /// from the end. Tolerant of partial/garbage lines.
-fn newest_rate_limits_in_file(path: &Path) -> Option<(String, serde_json::Value)> {
-    let tail = read_tail(path, CODEX_SESSION_TAIL_BYTES)?;
+fn newest_rate_limits_in_file(path: &Path) -> NewestRateLimits {
+    read_cached_file(&CODEX_SESSION_RATE_LIMITS_CACHE, path, |file| {
+        let tail = read_tail_from_file(file, CODEX_SESSION_TAIL_BYTES)?;
+        Ok(parse_newest_rate_limits(&tail))
+    })
+    .flatten()
+}
+
+fn parse_newest_rate_limits(tail: &[u8]) -> NewestRateLimits {
     for raw_line in tail.split(|&byte| byte == b'\n').rev() {
         let Ok(line) = std::str::from_utf8(raw_line) else {
             continue;
@@ -526,14 +788,13 @@ fn newest_rate_limits_in_file(path: &Path) -> Option<(String, serde_json::Value)
     None
 }
 
-fn read_tail(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
-    let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
+fn read_tail_from_file(file: &mut std::fs::File, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    let len = file.metadata()?.len();
     let start = len.saturating_sub(max_bytes);
-    file.seek(SeekFrom::Start(start)).ok()?;
+    file.seek(SeekFrom::Start(start))?;
     let mut buffer = Vec::new();
-    file.take(max_bytes).read_to_end(&mut buffer).ok()?;
-    Some(buffer)
+    file.by_ref().take(max_bytes).read_to_end(&mut buffer)?;
+    Ok(buffer)
 }
 
 /// Recursively enumerate `*.jsonl` files under `dir` with their mtimes, bounded
@@ -600,19 +861,25 @@ fn collect_jsonl_files_into(
 /// or otherwise surfaces the token or any other field.
 fn read_claude_plan_tier(config_dir: &str) -> Option<AccountUsage> {
     let path = Path::new(config_dir).join(".credentials.json");
-    let content = std::fs::read_to_string(&path).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&content).ok()?;
-    let plan = find_string_field(&value, "subscriptionType");
-    let tier = find_string_field(&value, "rateLimitTier");
-    if plan.is_none() && tier.is_none() {
-        return None;
-    }
-    Some(AccountUsage {
-        plan,
-        tier,
-        source: Some("local".to_string()),
-        ..Default::default()
+    read_cached_file(&CLAUDE_PLAN_TIER_CACHE, &path, |file| {
+        let mut content = String::new();
+        file.read_to_string(&mut content)?;
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&content) else {
+            return Ok(None);
+        };
+        let plan = find_string_field(&value, "subscriptionType");
+        let tier = find_string_field(&value, "rateLimitTier");
+        if plan.is_none() && tier.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(AccountUsage {
+            plan,
+            tier,
+            source: Some("local".to_string()),
+            ..Default::default()
+        }))
     })
+    .flatten()
 }
 
 /// The first string value stored under `key` anywhere in a JSON tree. Matches
@@ -675,32 +942,25 @@ fn account_readiness(account: &AccountConfig) -> Option<AccountReadiness> {
 
 /// Claude email: `<config_dir>/.claude.json` -> `oauthAccount.emailAddress`
 /// (a scoped lookup — `.claude.json` is large, so avoid a tree-wide search).
+///
+/// Normally `<config_dir>/.claude.json`, but a DEFAULT install keeps that file
+/// as a SIBLING of `~/.claude` (i.e. `~/.claude.json`), not inside it. So when
+/// `config_dir` is the default config-home and has no inner `.claude.json`,
+/// fall back to `$HOME/.claude.json` — otherwise the primary account's email
+/// always reads as null. See issue #94.
 fn read_claude_email(config_dir: &str) -> Option<String> {
-    read_claude_config_json(config_dir)?
-        .get("oauthAccount")
-        .and_then(|oauth| oauth.get("emailAddress"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string)
-}
-
-/// Load Claude's `.claude.json`. Normally `<config_dir>/.claude.json`, but a
-/// DEFAULT install keeps that file as a SIBLING of `~/.claude`
-/// (i.e. `~/.claude.json`), not inside it. So when `config_dir` is the default
-/// config-home and has no inner `.claude.json`, fall back to `$HOME/.claude.json`
-/// — otherwise the primary account's email always reads as null. See issue #94.
-fn read_claude_config_json(config_dir: &str) -> Option<serde_json::Value> {
     let inner = Path::new(config_dir).join(".claude.json");
-    let raw = match std::fs::read_to_string(&inner) {
-        Ok(text) => text,
-        Err(_) if crate::config::is_default_config_dir("claude", config_dir) => {
+    let summary = match read_claude_config_summary(&inner) {
+        Some(parsed) => parsed?,
+        None if crate::config::is_default_config_dir("claude", config_dir) => {
             let fallback = crate::config::default_config_dir("claude")?
                 .parent()?
                 .join(".claude.json");
-            std::fs::read_to_string(fallback).ok()?
+            read_claude_config_summary(&fallback)??
         }
-        Err(_) => return None,
+        None => return None,
     };
-    serde_json::from_str(&raw).ok()
+    summary.email
 }
 
 /// Codex email: the `email` claim inside `<config_dir>/auth.json` ->
@@ -708,13 +968,20 @@ fn read_claude_config_json(config_dir: &str) -> Option<serde_json::Value> {
 /// itself is never returned or logged.
 fn read_codex_email(config_dir: &str) -> Option<String> {
     let path = Path::new(config_dir).join("auth.json");
-    let value: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
-    let id_token = value
-        .get("tokens")
-        .and_then(|tokens| tokens.get("id_token"))
-        .and_then(serde_json::Value::as_str)?;
-    decode_jwt_email(id_token)
+    read_cached_file(&CODEX_EMAIL_CACHE, &path, |file| {
+        let mut raw = String::new();
+        file.read_to_string(&mut raw)?;
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return Ok(None);
+        };
+        let email = value
+            .get("tokens")
+            .and_then(|tokens| tokens.get("id_token"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(decode_jwt_email);
+        Ok(email)
+    })
+    .flatten()
 }
 
 /// Read ONLY the `email` claim from a JWT's payload (the middle segment),
@@ -1469,5 +1736,155 @@ mod tests {
         };
         assert!(account_email(&mk("kimi")).is_none());
         assert!(account_email(&mk("codex")).is_none()); // missing dir → None
+    }
+
+    #[test]
+    fn path_file_cache_skips_re_reading_unchanged_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-account-cache-unchanged-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, "first-value").unwrap();
+
+        let cache = Mutex::new(PathFileCache::settling(8, Duration::ZERO));
+        let mut reads = 0usize;
+        let read_once = |reads: &mut usize| {
+            read_cached_file(&cache, &path, |file| {
+                *reads += 1;
+                let mut raw = String::new();
+                file.read_to_string(&mut raw)?;
+                Ok(raw)
+            })
+        };
+
+        assert_eq!(read_once(&mut reads).as_deref(), Some("first-value"));
+        assert_eq!(reads, 1);
+        assert_eq!(read_once(&mut reads).as_deref(), Some("first-value"));
+        assert_eq!(reads, 1, "unchanged file must be served without re-reading");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn path_file_cache_sees_changed_removed_and_recreated_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-account-cache-lifecycle-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, "v1").unwrap();
+
+        let cache = Mutex::new(PathFileCache::settling(8, Duration::ZERO));
+        let mut reads = 0usize;
+        let read_once = |reads: &mut usize| {
+            read_cached_file(&cache, &path, |file| {
+                *reads += 1;
+                let mut raw = String::new();
+                file.read_to_string(&mut raw)?;
+                Ok(raw)
+            })
+        };
+
+        assert_eq!(read_once(&mut reads).as_deref(), Some("v1"));
+        assert_eq!(reads, 1);
+
+        // Changed content (different length) is seen on the next request.
+        std::fs::write(&path, "v2-updated").unwrap();
+        assert_eq!(read_once(&mut reads).as_deref(), Some("v2-updated"));
+        assert_eq!(reads, 2);
+
+        // Same-length atomic replacement changes inode on Unix and must be seen.
+        #[cfg(unix)]
+        {
+            let replacement = dir.join("config.json.tmp");
+            std::fs::write(&replacement, "v3-updated").unwrap();
+            std::fs::rename(&replacement, &path).unwrap();
+            assert_eq!(read_once(&mut reads).as_deref(), Some("v3-updated"));
+            assert_eq!(reads, 3);
+        }
+
+        // Removed file is seen immediately and evicts the cache entry.
+        let reads_before_remove = reads;
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(read_once(&mut reads), None);
+        assert_eq!(reads, reads_before_remove);
+        assert!(cache.lock().unwrap().entries.is_empty());
+
+        // Newly created file at the same path is read again.
+        std::fs::write(&path, "v4-recreated").unwrap();
+        assert_eq!(read_once(&mut reads).as_deref(), Some("v4-recreated"));
+        assert_eq!(reads, reads_before_remove + 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn path_file_cache_does_not_keep_a_file_that_was_just_written() {
+        let dir =
+            std::env::temp_dir().join(format!("herdr-account-cache-fresh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, "first-value").unwrap();
+
+        // Long enough that a slow test machine cannot let the file settle.
+        let cache = Mutex::new(PathFileCache::settling(8, Duration::from_secs(3600)));
+        let mut reads = 0usize;
+        for expected_reads in 1..=2 {
+            let value = read_cached_file(&cache, &path, |file| {
+                reads += 1;
+                let mut raw = String::new();
+                file.read_to_string(&mut raw)?;
+                Ok(raw)
+            });
+            assert_eq!(value.as_deref(), Some("first-value"));
+            assert_eq!(reads, expected_reads);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn path_file_cache_evicts_lru_when_full() {
+        let dir =
+            std::env::temp_dir().join(format!("herdr-account-cache-bound-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("a.json");
+        let p2 = dir.join("b.json");
+        let p3 = dir.join("c.json");
+        std::fs::write(&p1, "a").unwrap();
+        std::fs::write(&p2, "b").unwrap();
+        std::fs::write(&p3, "c").unwrap();
+
+        let cache = Mutex::new(PathFileCache::settling(2, Duration::ZERO));
+        let mut reads = 0usize;
+        let load = |path: &Path, reads: &mut usize| {
+            read_cached_file(&cache, path, |file| {
+                *reads += 1;
+                let mut raw = String::new();
+                file.read_to_string(&mut raw)?;
+                Ok(raw)
+            })
+        };
+
+        assert_eq!(load(&p1, &mut reads).as_deref(), Some("a"));
+        assert_eq!(load(&p2, &mut reads).as_deref(), Some("b"));
+        // Touch p1 so p2 becomes least-recently-used.
+        assert_eq!(load(&p1, &mut reads).as_deref(), Some("a"));
+        assert_eq!(reads, 2);
+
+        // Inserting p3 evicts p2, keeping the cache bounded at 2.
+        assert_eq!(load(&p3, &mut reads).as_deref(), Some("c"));
+        assert_eq!(reads, 3);
+        assert_eq!(cache.lock().unwrap().entries.len(), 2);
+        // p1 is still cached; p2 must be re-read.
+        assert_eq!(load(&p1, &mut reads).as_deref(), Some("a"));
+        assert_eq!(reads, 3);
+        assert_eq!(load(&p2, &mut reads).as_deref(), Some("b"));
+        assert_eq!(reads, 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -385,7 +385,7 @@ impl ReverseGateway {
         let alias = spec.alias.clone();
         let active = Arc::new(AtomicUsize::new(0));
         let mut last_sweep = std::time::Instant::now() - Duration::from_secs(60 * 60);
-        let listener_thread = std::thread::spawn(move || {
+        let listener_thread = crate::thread_spawn::spawn(move || {
             while !listener_stop.load(Ordering::Relaxed) && listener_running.load(Ordering::Relaxed)
             {
                 if last_sweep.elapsed() >= Duration::from_secs(60 * 60) {
@@ -402,7 +402,7 @@ impl ReverseGateway {
                         let alias = alias.clone();
                         let tx = tx.clone();
                         let route = route.clone();
-                        std::thread::spawn(move || {
+                        crate::thread_spawn::spawn(move || {
                             let _ = serve_one(conn, &alias, &tx, &route);
                             active.fetch_sub(1, Ordering::AcqRel);
                         });
@@ -422,7 +422,7 @@ impl ReverseGateway {
         });
         let ssh_stop = Arc::clone(&stop);
         let ssh_exited = Arc::clone(&exited);
-        let ssh_thread = std::thread::spawn(move || {
+        let ssh_thread = crate::thread_spawn::spawn(move || {
             while !ssh_stop.load(Ordering::Relaxed) && running.load(Ordering::Relaxed) {
                 match child.try_wait() {
                     Ok(Some(status)) => {
@@ -480,10 +480,10 @@ pub(crate) fn serve_test_gateway(
     let listener = crate::ipc::bind_private_local_listener(socket).unwrap();
     let route = PeerRoute::for_test(ConnectionTarget::SocketPath(socket.to_path_buf()));
     let alias = alias.to_string();
-    std::thread::spawn(move || {
+    crate::thread_spawn::spawn(move || {
         while let Ok(conn) = listener.accept() {
             let (alias, tx, route) = (alias.clone(), tx.clone(), route.clone());
-            std::thread::spawn(move || {
+            crate::thread_spawn::spawn(move || {
                 let _ = serve_one(conn, &alias, &tx, &route);
             });
         }

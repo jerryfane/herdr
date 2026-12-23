@@ -70,7 +70,8 @@ impl App {
         }
 
         for (ws_idx, pane_id) in publish {
-            self.emit_pane_updated(ws_idx, pane_id);
+            // Titles change often and on many panes at once: no fresh screen read for each.
+            self.emit_pane_title_updated(ws_idx, pane_id);
         }
 
         changes
@@ -161,6 +162,49 @@ mod tests {
         assert_eq!(pane.terminal_title_stripped, None);
         assert_eq!(pane.revision, 3);
         assert_eq!(pane_updated_events(&event_hub), 3);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_title_event_does_not_carry_the_cached_foreground_directory() {
+        let event_hub = crate::api::EventHub::default();
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &Config::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            api_rx,
+            event_hub.clone(),
+        );
+        app.state.workspaces = vec![Workspace::test_new("one")];
+        app.state.active = Some(0);
+        app.state.ensure_test_terminals();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let runtime = crate::terminal::TerminalRuntime::test_with_screen_bytes(80, 24, b"");
+        // The directory the pane was in before a `cd`, still in the cache of listings.
+        runtime.test_cache_foreground_cwd("/tmp/herdr-before-cd".into());
+        runtime.test_process_pty_bytes(b"\x1b]0;after cd\x07");
+        app.terminal_runtimes.insert(terminal_id, runtime);
+
+        let listed = app.listed_pane_info(0, pane_id).unwrap();
+        assert_eq!(
+            listed.foreground_cwd.as_deref(),
+            Some("/tmp/herdr-before-cd")
+        );
+        app.sync_terminal_titles(&HashSet::from([pane_id]));
+
+        let events = event_hub.events_after(0);
+        let sent = events
+            .iter()
+            .find_map(|(_, event)| match &event.data {
+                crate::api::schema::EventData::PaneUpdated { pane } => Some(pane),
+                _ => None,
+            })
+            .expect("the title change is announced");
+        assert_eq!(sent.foreground_cwd, None);
     }
 
     #[tokio::test]

@@ -32,7 +32,7 @@ impl Registration {
         };
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
-        let thread = std::thread::spawn(move || {
+        let thread = crate::thread_spawn::spawn(move || {
             let mut byte = [0];
             while !worker_stop.load(Ordering::Relaxed) {
                 if let Some(connection) = stream.as_mut() {

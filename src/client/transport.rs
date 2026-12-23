@@ -15,7 +15,7 @@ pub(super) fn start_endpoint_transport(
         .map_err(ClientError::ConnectionFailed)?;
     let stopped = transport.stop_handle();
     let event_tx = event_tx.clone();
-    std::thread::Builder::new()
+    crate::thread_spawn::Builder::new()
         .name("endpoint-reader".into())
         .spawn(move || {
             server_reader_thread(

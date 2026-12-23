@@ -1,3 +1,6 @@
+// See clippy.toml: threads of the program start through `thread_spawn`.
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 use std::io;
 
 pub(crate) const HERDR_ENV_VAR: &str = "HERDR_ENV";

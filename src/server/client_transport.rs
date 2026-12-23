@@ -174,7 +174,7 @@ impl ClientWriter {
             control: control_writer,
             render: render_writer,
         };
-        std::thread::spawn(move || {
+        crate::thread_spawn::spawn(move || {
             while let Some(item) = drain.recv() {
                 let sent = match item {
                     ClientWriteItem::Control(data) => control.send(data).is_ok(),

@@ -1,1 +1,7 @@
 too-many-arguments-threshold = 11
+disallowed-methods = [
+    { path = "std::thread::spawn", reason = "use crate::thread_spawn::spawn: server threads set their own CPU priority" },
+    { path = "std::thread::Builder::spawn", reason = "use crate::thread_spawn::Builder: server threads set their own CPU priority" },
+    { path = "std::thread::Builder::spawn_scoped", reason = "use crate::thread_spawn::spawn_scoped: server threads set their own CPU priority" },
+    { path = "std::thread::Scope::spawn", reason = "use crate::thread_spawn::spawn_scoped: server threads set their own CPU priority" },
+]

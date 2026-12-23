@@ -51,7 +51,7 @@ impl NativeEndpointTransport {
         let worker_bytes = queued_bytes.clone();
         let worker_stop = stopped.clone();
         let worker_error = error.clone();
-        std::thread::Builder::new()
+        crate::thread_spawn::Builder::new()
             .name("endpoint-writer".into())
             .spawn(move || {
                 let _lifetime = lifetime;

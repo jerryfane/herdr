@@ -13,8 +13,12 @@ pub(super) enum PaneRead {
     /// Read now. For one pane, and for every decision about writing into it.
     Exact,
     /// For listings of every pane, which clients repeat several times a second: the composer
-    /// is read again only when the screen changed, the foreground directory is up to 2 s old.
+    /// is read again only when the screen changed, the foreground directory is a few
+    /// seconds old at most. Never for an event: clients keep that value until the next one.
     Listed,
+    /// For an event sent on every title change: the composer as in a listing, the foreground
+    /// directory read now.
+    TitleEvent,
 }
 
 pub(crate) fn resolve_new_terminal_cwd(
@@ -1004,6 +1008,15 @@ impl App {
         self.pane_info_read(ws_idx, pane_id, PaneRead::Listed)
     }
 
+    /// One pane for the event of a changed title, see [`PaneRead::TitleEvent`].
+    pub(super) fn title_event_pane_info(
+        &self,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+    ) -> Option<crate::api::schema::PaneInfo> {
+        self.pane_info_read(ws_idx, pane_id, PaneRead::TitleEvent)
+    }
+
     /// [`Self::listed_pane_info`] without the scroll position.
     pub(super) fn listed_pane_metadata(
         &self,
@@ -1063,7 +1076,9 @@ impl App {
                         terminal.composer_write.as_ref(),
                         match read {
                             PaneRead::Exact => runtime.composer_visual_observation(agent),
-                            PaneRead::Listed => runtime.cached_composer_visual_observation(agent),
+                            PaneRead::Listed | PaneRead::TitleEvent => {
+                                runtime.cached_composer_visual_observation(agent)
+                            }
                         },
                     )
                 })
@@ -1145,7 +1160,7 @@ impl App {
                 .cwd_for_pane(pane_id, &self.state.terminals, &self.terminal_runtimes)
                 .map(|cwd| cwd.display().to_string()),
             foreground_cwd: match read {
-                PaneRead::Exact => {
+                PaneRead::Exact | PaneRead::TitleEvent => {
                     ws.tabs[tab_idx].foreground_cwd_for_pane(pane_id, &self.terminal_runtimes)
                 }
                 PaneRead::Listed => ws.tabs[tab_idx]

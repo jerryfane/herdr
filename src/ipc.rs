@@ -480,7 +480,7 @@ pub(crate) fn write_local_stream_all_with_deadline(
         let watchdog_timeout = Arc::clone(&cancelled_by_timeout);
         let watchdog_shutdown = Arc::clone(&cancelled_by_shutdown);
         let watchdog_running = running.cloned();
-        let watchdog = std::thread::spawn(move || {
+        let watchdog = crate::thread_spawn::spawn(move || {
             let (lock, cvar) = &*watchdog_done;
             let mut finished = lock.lock().unwrap_or_else(PoisonError::into_inner);
             while !*finished {

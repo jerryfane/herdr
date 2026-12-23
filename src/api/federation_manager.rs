@@ -732,7 +732,7 @@ impl FederationPeerManager {
             catalog_watcher: Mutex::new(None),
         });
         let weak = Arc::downgrade(&manager);
-        let watcher = std::thread::spawn(move || watch_saved_profiles(weak, catalog_stop));
+        let watcher = crate::thread_spawn::spawn(move || watch_saved_profiles(weak, catalog_stop));
         *manager
             .catalog_watcher
             .lock()
@@ -1388,8 +1388,8 @@ impl FederationPeerManager {
         };
         // One join covers both threads: the poll returns on the same stop and
         // shutdown flags the relay watches, then waits for the relay.
-        let join = std::thread::spawn(move || {
-            let relay = std::thread::spawn(move || relay.run());
+        let join = crate::thread_spawn::spawn(move || {
+            let relay = crate::thread_spawn::spawn(move || relay.run());
             run_federation_peer_poll(
                 peer,
                 poll_route,
@@ -1704,7 +1704,7 @@ fn start_saved_peer_bridge(
     let target = target.to_owned();
     let session = session.to_owned();
     let thread_cancellation = Arc::clone(&cancellation);
-    let join = std::thread::spawn(move || {
+    let join = crate::thread_spawn::spawn(move || {
         supervise_saved_peer_bridge(
             bridge,
             &profile_id,
@@ -1798,7 +1798,7 @@ fn supervise_saved_peer_bridge(
         let target = target.to_owned();
         let session = session.to_owned();
         let restart_cancellation = Arc::clone(cancellation);
-        let mut restart = Some(std::thread::spawn(move || {
+        let mut restart = Some(crate::thread_spawn::spawn(move || {
             let result = crate::remote::SavedSshApiBridge::start_cancellable(
                 &profile_id,
                 &target,
@@ -1863,7 +1863,7 @@ fn bridge_stopping(running: &AtomicBool, stop: &AtomicBool, cancellation: &Atomi
 
 /// Join one stopped poll thread away from the reconcile caller.
 fn retire_poll(join: JoinHandle<()>) -> JoinHandle<()> {
-    std::thread::spawn(move || {
+    crate::thread_spawn::spawn(move || {
         let _ = join.join();
     })
 }

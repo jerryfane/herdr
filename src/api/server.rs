@@ -793,7 +793,7 @@ fn spawn_federation_listener(
     let peers = Arc::new(peers);
     let in_flight = Arc::new(AtomicUsize::new(0));
 
-    let thread = std::thread::spawn(move || {
+    let thread = crate::thread_spawn::spawn(move || {
         while running.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((stream, peer)) => {
@@ -829,7 +829,7 @@ fn spawn_federation_listener(
                     let capabilities = capabilities.clone();
                     let server_stop = server_stop.clone();
                     let connection_running = Arc::clone(&running);
-                    std::thread::spawn(move || {
+                    crate::thread_spawn::spawn(move || {
                         let _slot = slot;
                         if let Err(err) = handle_federation_connection(
                             ApiStream::Tcp(stream),

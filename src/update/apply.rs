@@ -320,7 +320,7 @@ fn spawn_guard(exe: &Path, attempt_id: &str, lock: &AttemptLock) -> io::Result<(
     let mut child = command.spawn()?;
     // Reap it if it ends while this server still runs; after a switch the
     // guard is reparented and this thread ends with the process.
-    std::thread::Builder::new()
+    crate::thread_spawn::Builder::new()
         .name("herdr-update-guard-reaper".into())
         .spawn(move || {
             let _ = child.wait();

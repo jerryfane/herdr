@@ -50,6 +50,7 @@ pub fn run_server() -> io::Result<()> {
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .on_thread_start(crate::platform::prepare_server_thread)
         .build()
         .map_err(io::Error::other)?;
     // Handle stop signals before the API socket makes the server reachable, so
@@ -206,6 +207,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .on_thread_start(crate::platform::prepare_server_thread)
         .build()
         .map_err(io::Error::other)?;
 

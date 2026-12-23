@@ -224,7 +224,7 @@ pub(crate) fn dispatch(cfg: PushConfig, notifications: Vec<PushNotification>) {
     }
     // A named Builder means a thread-creation failure (EAGAIN) is handled
     // instead of panicking the app-loop thread.
-    if let Err(err) = std::thread::Builder::new()
+    if let Err(err) = crate::thread_spawn::Builder::new()
         .name("herdr-push".to_string())
         .spawn(move || deliver(cfg, notifications))
     {
@@ -243,7 +243,7 @@ pub(crate) fn dispatch_guests(cfg: PushConfig, notifications: Vec<PushNotificati
     if test_sink::capture(|sink| sink.guest_alerts.extend(notifications.iter().cloned())) {
         return;
     }
-    if let Err(err) = std::thread::Builder::new()
+    if let Err(err) = crate::thread_spawn::Builder::new()
         .name("herdr-guest-push".to_string())
         .spawn(move || crate::guest::push::deliver(&cfg, &notifications))
     {
@@ -268,7 +268,7 @@ pub(crate) fn dispatch_live_activity(
     if test_sink::capture(|sink| sink.live_activities.push(content_state.clone())) {
         return;
     }
-    if let Err(err) = std::thread::Builder::new()
+    if let Err(err) = crate::thread_spawn::Builder::new()
         .name("herdr-liveactivity".to_string())
         .spawn(move || deliver_live_activity(cfg, content_state, timestamp))
     {

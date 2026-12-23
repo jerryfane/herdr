@@ -42,7 +42,7 @@ pub fn run_terminal_session_control(
     )?;
 
     let mut write_stream = stream.try_clone()?;
-    let _input_thread = std::thread::spawn(move || {
+    let _input_thread = crate::thread_spawn::spawn(move || {
         let stdin = io::stdin();
         for line in stdin.lock().lines() {
             let Ok(line) = line else {

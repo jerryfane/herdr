@@ -1150,7 +1150,7 @@ fn output_with_forwarded_stderr(mut child: Child, stdin: Option<&[u8]>) -> io::R
         .stderr
         .take()
         .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "ssh command stderr missing"))?;
-    let stderr_relay = thread::spawn(move || -> io::Result<Vec<u8>> {
+    let stderr_relay = crate::thread_spawn::spawn(move || -> io::Result<Vec<u8>> {
         let mut captured = Vec::new();
         let mut buffer = [0_u8; 8 * 1024];
         let mut destination = io::stderr();
@@ -2922,7 +2922,7 @@ impl SshStdioBridge {
         let thread_stop = Arc::clone(&should_stop);
         let thread_ssh_options = ssh_options.cloned();
         let (failure_tx, failure_rx) = mpsc::sync_channel(1);
-        let thread = thread::spawn(move || {
+        let thread = crate::thread_spawn::spawn(move || {
             let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
             while !thread_stop.load(Ordering::Acquire) {
                 let mut index = 0;
@@ -2942,7 +2942,7 @@ impl SshStdioBridge {
                         let worker_options = thread_ssh_options.clone();
                         let worker_stop = Arc::clone(&thread_stop);
                         let worker_failure = failure_tx.clone();
-                        workers.push(thread::spawn(move || {
+                        workers.push(crate::thread_spawn::spawn(move || {
                             if let Err(err) = bridge_connection(
                                 stream,
                                 &worker_target,
@@ -3210,7 +3210,7 @@ pub(crate) fn bridge_upload_cancellation_for_test(
     let stop = Arc::new(BridgeUploadStop::new().unwrap());
     let worker_stop = Arc::clone(&stop);
     let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let worker = thread::spawn(move || {
+    let worker = crate::thread_spawn::spawn(move || {
         let closed = AtomicBool::new(false);
         let result = copy_local_stream_to_writer(
             stream,
@@ -3310,7 +3310,8 @@ fn bridge_child(
     let stream_to_child = stream.try_clone()?;
     // Both directions poll their own reads; writes must also remain cancellable on Windows.
     stream.set_nonblocking(true)?;
-    let stderr_reader = stderr.map(|stderr| thread::spawn(move || capture_ssh_stderr(stderr)));
+    let stderr_reader =
+        stderr.map(|stderr| crate::thread_spawn::spawn(move || capture_ssh_stderr(stderr)));
     let mut child_to_stream = stream;
 
     let connection_stop = Arc::new(AtomicBool::new(false));
@@ -3318,7 +3319,7 @@ fn bridge_child(
     let upload_cancel = Arc::clone(&upload_stop);
     let upload_bridge_stop = Arc::clone(bridge_stop);
     let upload_client_closed = Arc::clone(&client_closed);
-    let upload = thread::spawn(move || {
+    let upload = crate::thread_spawn::spawn(move || {
         copy_local_stream_to_writer(
             stream_to_child,
             &mut child_stdin,
@@ -3330,7 +3331,7 @@ fn bridge_child(
     let download_stop = Arc::clone(&connection_stop);
     let download_bridge_stop = Arc::clone(bridge_stop);
     let download_upload_stop = Arc::clone(&upload_stop);
-    let download = thread::spawn(move || {
+    let download = crate::thread_spawn::spawn(move || {
         let mut child_stdout = io::BufReader::new(child_stdout);
         let result = discard_remote_output_preamble(&mut child_stdout).and_then(|()| {
             copy_reader_to_local_stream(

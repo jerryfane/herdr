@@ -183,7 +183,7 @@ impl App {
         let event_tx = self.event_tx.clone();
         let spawn_error_response = respond_to.clone();
         let request_id = request.id.clone();
-        let spawned = std::thread::Builder::new()
+        let spawned = crate::thread_spawn::Builder::new()
             .name("worktree-read".into())
             .spawn(move || {
                 let source_cwd = input.cwd.clone();

@@ -356,7 +356,7 @@ pub(crate) fn forward_remote_bridge_stdio(
     let mut stdin_to_socket = stream;
     let upload_done = Arc::new(AtomicBool::new(false));
     let upload_done_worker = Arc::clone(&upload_done);
-    let _upload = std::thread::spawn(move || {
+    let _upload = crate::thread_spawn::spawn(move || {
         let mut stdin = std::io::stdin();
         let _ = copy_flush(&mut stdin, &mut stdin_to_socket);
         upload_done_worker.store(true, Ordering::Release);

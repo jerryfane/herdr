@@ -6,7 +6,6 @@ use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use tracing::debug;
@@ -194,7 +193,7 @@ fn connect(host: &str, port: u16, dial: &Dial) -> Result<TcpStream, Ended> {
             .to_owned(),
         dial.deadline,
     );
-    thread::Builder::new()
+    crate::thread_spawn::Builder::new()
         .name("herdr-guest-link-dial".into())
         .spawn(move || {
             let _ = sender.send(connect_blocking(&host, port, deadline));

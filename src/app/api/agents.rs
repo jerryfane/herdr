@@ -313,7 +313,7 @@ impl App {
             return agent_not_found(id, &label);
         };
         self.refresh_agy_agent_session(resolved.ws_idx, resolved.pane_id, true);
-        let agent = self.agent_info(resolved.ws_idx, resolved.pane_id);
+        let agent = self.listed_agent_info(resolved.ws_idx, resolved.pane_id);
         if let Some(folder) = &folder {
             match &agent {
                 Some(agent) if self.is_folder_agent_eligible(folder, agent) => {}
@@ -556,7 +556,7 @@ impl App {
                 continue;
             }
             self.refresh_agy_agent_session(ws_idx, pane_id, true);
-            let Some(agent) = self.agent_info(ws_idx, pane_id) else {
+            let Some(agent) = self.listed_agent_info(ws_idx, pane_id) else {
                 continue;
             };
             if !self.is_folder_agent_eligible(&folder, &agent) {
@@ -616,11 +616,7 @@ impl App {
                 let Some(resolved) = self.terminal_target_for_terminal_id(terminal_id) else {
                     return Err(forbidden());
                 };
-                self.refresh_agy_agent_session(resolved.ws_idx, resolved.pane_id, true);
-                let Some(agent) = self.agent_info(resolved.ws_idx, resolved.pane_id) else {
-                    return Err(forbidden());
-                };
-                if !self.is_folder_agent_eligible(&folder, &agent) {
+                if !self.terminal_matches_folder(resolved.ws_idx, resolved.pane_id, &folder) {
                     return Err(forbidden());
                 }
                 if *require_running
@@ -742,13 +738,16 @@ impl App {
     /// is hibernated, since a prompt or wake brings the agent back.
     #[cfg(unix)]
     fn guest_agent_available(&self, ws_idx: usize, pane_id: crate::layout::PaneId) -> bool {
+        if self
+            .state
+            .workspaces
+            .get(ws_idx)
+            .and_then(|workspace| workspace.terminal_id(pane_id))
+            .is_some_and(|terminal_id| self.terminal_is_hibernated(terminal_id))
+        {
+            return true;
+        }
         self.agent_pane_runs_agent(ws_idx, pane_id)
-            || self
-                .state
-                .workspaces
-                .get(ws_idx)
-                .and_then(|workspace| workspace.terminal_id(pane_id))
-                .is_some_and(|terminal_id| self.terminal_is_hibernated(terminal_id))
     }
 
     #[cfg(unix)]
@@ -3665,31 +3664,20 @@ pub(super) fn claude_account_launch_blocker(
     if !claude_account_has_credentials(config_dir) {
         return Some(ClaudeLaunchBlocker::LoggedOut);
     }
-    let config = std::fs::read_to_string(claude_config_file(config_dir))
-        .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+    let config =
+        super::accounts::read_claude_config_summary(&claude_config_file(config_dir)).flatten();
     // No parsable config at all is the un-onboarded case: a fresh config-home has no
     // `.claude.json` until the harness writes one on first run.
     let Some(config) = config else {
         return Some(ClaudeLaunchBlocker::OnboardingIncomplete);
     };
-    if config
-        .get("hasCompletedOnboarding")
-        .and_then(serde_json::Value::as_bool)
-        != Some(true)
-    {
+    if !config.has_completed_onboarding {
         return Some(ClaudeLaunchBlocker::OnboardingIncomplete);
     }
     // Trust is per working directory, so it can only be judged against the cwd the agent
     // will actually resume in. With no cwd to check, do not invent a failure.
     if let Some(cwd) = cwd {
-        let trusted = config
-            .get("projects")
-            .and_then(|projects| projects.get(cwd))
-            .and_then(|project| project.get("hasTrustDialogAccepted"))
-            .and_then(serde_json::Value::as_bool)
-            == Some(true);
-        if !trusted {
+        if !config.trusted_projects.contains(cwd) {
             return Some(ClaudeLaunchBlocker::DirectoryNotTrusted {
                 cwd: cwd.to_string(),
             });

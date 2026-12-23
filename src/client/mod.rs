@@ -629,7 +629,7 @@ async fn run_client_loop(
         .lock()
         .map(|matcher| matcher.active_handle())
         .unwrap_or_default();
-    std::thread::spawn(move || {
+    crate::thread_spawn::spawn(move || {
         input::stdin_reader_loop(
             stdin_tx,
             &stdin_quit,
@@ -665,7 +665,7 @@ async fn run_client_loop(
     let resize_cell_size = reported_cell_size.clone();
     let pixel_geometry_enabled = state.pixel_geometry_enabled;
     let pixel_geometry_fallback = config.pixel_geometry_fallback;
-    std::thread::spawn(move || {
+    crate::thread_spawn::spawn(move || {
         resize_poll_loop(
             resize_tx,
             cols,
@@ -1499,7 +1499,7 @@ async fn run_client_loop(
                         state.present_frame(frame);
                     }
                     let reader_tx = event_tx.clone();
-                    std::thread::spawn(move || {
+                    crate::thread_spawn::spawn(move || {
                         server_reader_thread(
                             reader,
                             reader_tx,

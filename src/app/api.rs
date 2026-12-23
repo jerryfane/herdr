@@ -1436,7 +1436,20 @@ impl App {
     }
 
     pub(crate) fn emit_pane_updated(&mut self, ws_idx: usize, pane_id: crate::layout::PaneId) {
-        if let Some(pane) = self.pane_info(ws_idx, pane_id) {
+        self.emit_pane_updated_event(self.pane_info(ws_idx, pane_id));
+    }
+
+    /// [`Self::emit_pane_updated`] after a title change, which busy agents make often.
+    pub(crate) fn emit_pane_title_updated(
+        &mut self,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+    ) {
+        self.emit_pane_updated_event(self.title_event_pane_info(ws_idx, pane_id));
+    }
+
+    fn emit_pane_updated_event(&mut self, pane: Option<crate::api::schema::PaneInfo>) {
+        if let Some(pane) = pane {
             self.emit_event(crate::api::schema::EventEnvelope {
                 event: crate::api::schema::EventKind::PaneUpdated,
                 data: crate::api::schema::EventData::PaneUpdated { pane },

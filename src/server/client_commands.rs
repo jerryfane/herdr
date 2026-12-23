@@ -97,7 +97,7 @@ pub(crate) fn spawn_response_waiter(
     response_rx: mpsc::Receiver<String>,
     server_event_tx: tokio_mpsc::Sender<ServerEvent>,
 ) -> io::Result<()> {
-    std::thread::Builder::new()
+    crate::thread_spawn::Builder::new()
         .name("herdr-client-endpoint-response".into())
         .spawn(move || {
             let response = response_rx.recv().unwrap_or_else(|_| {

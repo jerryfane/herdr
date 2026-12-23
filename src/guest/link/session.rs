@@ -10,7 +10,6 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -174,7 +173,7 @@ impl<H: GuestHost> Sessions<H> {
             shared: Arc::clone(&shared),
             handshake_timeout: self.handshake_timeout,
         };
-        let spawned = thread::Builder::new()
+        let spawned = crate::thread_spawn::Builder::new()
             .name(format!("herdr-guest-session-{id}"))
             .spawn(move || session.run());
         if spawned.is_err() {
@@ -356,7 +355,7 @@ impl<H: GuestHost> Session<H> {
         let reader = ours.try_clone().map_err(|_| "internal")?;
 
         let host = Arc::clone(&self.host);
-        thread::Builder::new()
+        crate::thread_spawn::Builder::new()
             .name(format!("herdr-guest-serve-{}", self.id))
             .spawn(move || host.serve(principal, theirs))
             .map_err(|_| "internal")?;
@@ -368,7 +367,7 @@ impl<H: GuestHost> Session<H> {
             waker: self.waker.clone(),
         };
         let encrypt = Arc::clone(&transport);
-        let spawned = thread::Builder::new()
+        let spawned = crate::thread_spawn::Builder::new()
             .name(format!("herdr-guest-pump-{}", self.id))
             .spawn(move || pump.run(reader, &encrypt));
         if spawned.is_err() {
