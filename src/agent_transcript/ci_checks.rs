@@ -2579,6 +2579,11 @@ impl CheckSlot {
         (self.has_recent_open(now), self.opened_seq, self.wanted_seq)
     }
 
+    fn remaining_validity(&self, now: Instant, stale_after: Duration) -> Option<Duration> {
+        self.confirmed
+            .map(|at| stale_after.saturating_sub(now.saturating_duration_since(at)))
+    }
+
     fn is_active_wanted(&self, now: Instant) -> bool {
         !self.finished && self.visible_wanted && now.duration_since(self.wanted) < WANTED_FOR
     }
@@ -3266,6 +3271,17 @@ struct ActiveWantedSummary {
     /// open. Every displayed check on the most recently opened page shares this
     /// sequence and stays hot.
     hottest_open_seq: Option<u64>,
+    /// Number of active wanted slots currently sharing `hottest_open_seq`.
+    hot_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct SlotPickKey {
+    rank: u8,
+    remaining: Duration,
+    not_hot: bool,
+    attempted: Option<Instant>,
+    priority: std::cmp::Reverse<(bool, u64, u64)>,
 }
 
 impl ActiveWantedSummary {
@@ -3287,6 +3303,57 @@ impl ActiveWantedSummary {
             .effective_min_interval(now, slot)
             .max(slot.poll_interval);
         stale_after_for_interval(interval)
+    }
+
+    /// Estimated time for one round of hot checks under steady-state paid
+    /// pacing, used to promote a background slot that would otherwise pass its
+    /// validity window before the next hot round finishes.
+    fn bg_urgent_window(self) -> Duration {
+        if self.hot_count == 0 {
+            return Duration::ZERO;
+        }
+        Duration::from_secs((self.hot_count as u64).saturating_mul(9))
+            .clamp(STATUS_REFRESH, STALE_ANSWER_MARGIN)
+    }
+
+    /// Remaining-validity threshold below which a hot slot enters the urgent
+    /// tier so waves of background slots cannot starve hot checks.
+    fn hot_urgent_window(self) -> Duration {
+        Duration::from_secs(30).max(self.bg_urgent_window())
+    }
+
+    fn pick_key(self, now: Instant, slot: &CheckSlot) -> SlotPickKey {
+        let is_hot = self.is_hot(now, slot);
+        let remaining = slot.remaining_validity(now, self.stale_after(now, slot));
+        let (rank, urgent_remaining) = if (slot.attempted.is_none() || slot.needs_open_jobs(now))
+            && slot.has_recent_open(now)
+        {
+            (0, Duration::ZERO)
+        } else if let Some(rem) = remaining.filter(|&rem| is_hot && rem <= self.hot_urgent_window())
+        {
+            (1, rem)
+        } else if let Some(rem) = remaining.filter(|&rem| {
+            !is_hot
+                && slot.is_active_wanted(now)
+                && !rem.is_zero()
+                && rem <= self.bg_urgent_window()
+        }) {
+            (1, rem)
+        } else if !is_hot && slot.is_active_wanted(now) && remaining.is_none_or(|rem| rem.is_zero())
+        {
+            (2, Duration::ZERO)
+        } else if is_hot {
+            (3, Duration::ZERO)
+        } else {
+            (4, Duration::ZERO)
+        };
+        SlotPickKey {
+            rank,
+            remaining: urgent_remaining,
+            not_hot: rank == 1 && !is_hot,
+            attempted: slot.attempted,
+            priority: std::cmp::Reverse(slot.priority_key(now)),
+        }
     }
 }
 
@@ -3365,19 +3432,32 @@ impl CiState {
     fn active_wanted_summary(&self, now: Instant) -> ActiveWantedSummary {
         let mut active_wanted = 0usize;
         let mut hottest_open_seq: Option<u64> = None;
+        let mut hot_count = 0usize;
         for slot in self.slots.values() {
             if slot.is_active_wanted(now) {
                 active_wanted += 1;
                 if slot.has_recent_open(now) && slot.opened_seq > 0 {
-                    hottest_open_seq = Some(
-                        hottest_open_seq.map_or(slot.opened_seq, |best| best.max(slot.opened_seq)),
-                    );
+                    match hottest_open_seq {
+                        Some(best) if slot.opened_seq > best => {
+                            hottest_open_seq = Some(slot.opened_seq);
+                            hot_count = 1;
+                        }
+                        Some(best) if slot.opened_seq == best => {
+                            hot_count += 1;
+                        }
+                        None => {
+                            hottest_open_seq = Some(slot.opened_seq);
+                            hot_count = 1;
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
         ActiveWantedSummary {
             active_wanted,
             hottest_open_seq,
+            hot_count,
         }
     }
 
@@ -3936,8 +4016,12 @@ impl CiPoller {
                 let summary = state.active_wanted_summary(now);
                 // A check an open chat lists that has not been asked yet (or
                 // only ran background polling and still needs `/jobs`) comes
-                // first, then the hot checks of the most recently opened page,
-                // then the longest unasked.
+                // first, then expiring still-valid checks (earliest deadline
+                // first, hot winning ties) so hot checks cannot starve
+                // background validity windows and background waves cannot
+                // starve hot checks, then expired or never answered active
+                // background checks,
+                // then non-urgent hot checks, then remaining background checks.
                 let picked_key = state
                     .slots
                     .iter()
@@ -3945,19 +4029,7 @@ impl CiPoller {
                         let min_interval = summary.effective_min_interval(now, slot);
                         slot.due_with_interval(now, min_interval)
                     })
-                    .min_by_key(|(_, slot)| {
-                        let rank = if (slot.attempted.is_none() || slot.needs_open_jobs(now))
-                            && slot.has_recent_open(now)
-                        {
-                            0
-                        } else if summary.is_hot(now, slot) {
-                            1
-                        } else {
-                            2
-                        };
-                        let priority = std::cmp::Reverse(slot.priority_key(now));
-                        (rank, slot.attempted, priority)
-                    })
+                    .min_by_key(|(_, slot)| summary.pick_key(now, slot))
                     .map(|(key, _)| key.clone());
                 let picked = picked_key.and_then(|key| {
                     state.slots.get_mut(&key).map(|slot| {
@@ -19017,5 +19089,176 @@ mod tests {
         assert!(lock(&paths)
             .iter()
             .any(|(p, _)| p.starts_with("/repos/o/r/actions/runs/88/jobs")));
+    }
+
+    #[test]
+    fn five_hot_changing_workflows_do_not_starve_background_checks() {
+        let t0 = 1_765_000_000_000u64;
+        let clock = FakeClock::new(t0);
+        let hot_refreshes: Arc<Mutex<HashMap<u64, Vec<u64>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let hot_refreshes_c = Arc::clone(&hot_refreshes);
+        let clock_c = Arc::clone(&clock);
+
+        let (client, _, _, _) = MockGitHub::build(move |path, inm, n| {
+            let elapsed_secs = (clock_c.unix_ms() - t0) / 1000;
+            if let Some(rest) = path.strip_prefix("/repos/o/r/actions/runs/") {
+                if let Some(id_str) = rest.strip_suffix("/jobs?per_page=100") {
+                    if let Ok(run_id) = id_str.parse::<u64>() {
+                        lock(&hot_refreshes_c)
+                            .entry(run_id)
+                            .or_default()
+                            .push(elapsed_secs);
+                    }
+                    let etag = format!("\"jobs-{n}\"");
+                    return ok_json(
+                        &etag,
+                        4900,
+                        json!({
+                            "total_count": 1,
+                            "jobs": [{
+                                "id": 1,
+                                "name": "build",
+                                "status": "in_progress",
+                                "run_attempt": 1
+                            }]
+                        }),
+                    );
+                }
+                if let Ok(run_id) = rest.parse::<u64>() {
+                    // Hot runs (1..=5) return 304 on run meta + 200 on /jobs
+                    // (2 calls/poll, 1 paid). Background runs (101..=105)
+                    // return 200 paid on run meta (worst-case paid bg).
+                    if run_id <= 5 && inm.is_some() {
+                        return not_modified("\"hot-meta\"", 4900);
+                    }
+                    let etag = if run_id <= 5 {
+                        "\"hot-meta\"".to_owned()
+                    } else {
+                        format!("\"bg-{run_id}-{n}\"")
+                    };
+                    return ok_json(
+                        &etag,
+                        4900,
+                        json!({
+                            "name": "CI",
+                            "head_branch": "main",
+                            "head_sha": "aaaa1111",
+                            "run_attempt": 1,
+                            "status": "in_progress",
+                            "conclusion": null,
+                            "event": "push",
+                            "pull_requests": [],
+                            "html_url": format!("https://github.com/o/r/actions/runs/{run_id}"),
+                            "updated_at": "2026-01-01T00:00:00Z"
+                        }),
+                    );
+                }
+            }
+            panic!("unexpected GitHub path: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+
+        let hot_mentions: Vec<Mention> = (1..=5u64)
+            .map(|run_id| Mention {
+                key: CheckKey::WorkflowRun {
+                    repo: "o/r".to_owned(),
+                    run_id,
+                },
+                head_sha: None,
+                updated_ms: t0 + run_id * 1000,
+                position: run_id as usize,
+            })
+            .collect();
+        let bg_mentions: Vec<Mention> = (101..=105u64)
+            .map(|run_id| Mention {
+                key: CheckKey::WorkflowRun {
+                    repo: "o/r".to_owned(),
+                    run_id,
+                },
+                head_sha: None,
+                updated_ms: t0,
+                position: 1,
+            })
+            .collect();
+
+        // The last background run is first listed when the burst is long used up, and must
+        // have an answer a minute later.
+        let late_from = |idx: usize| if idx == 4 { 120u64 } else { 0 };
+
+        // Simulate 35 minutes (2100s) in 5s steps with the real metered budget.
+        for step in 0..=420u64 {
+            if step > 0 {
+                clock.advance(Duration::from_secs(5));
+            }
+            let now_ms = clock.unix_ms();
+            let (hot_cards, hot_tally) =
+                poller.select_tallied(hot_mentions.clone(), Some(0), now_ms);
+            assert_eq!(hot_cards.len(), MAX_CI_CHECKS);
+            assert_eq!(
+                hot_tally.running,
+                5,
+                "step {step} ({}s): hot checks must stay running",
+                step * 5
+            );
+            assert_eq!(
+                hot_tally.unresolved,
+                0,
+                "step {step} ({}s): hot checks must not degrade to unknown",
+                step * 5
+            );
+            for (idx, m) in bg_mentions.iter().enumerate() {
+                if step < late_from(idx) {
+                    continue;
+                }
+                let (bg_cards, bg_tally) =
+                    poller.select_tallied_background(vec![m.clone()], Some(0), now_ms);
+                if idx == 4 && step < late_from(idx) + 12 {
+                    continue;
+                }
+                assert_eq!(
+                    bg_cards[0].status,
+                    TranscriptCiCheckStatus::Running,
+                    "step {step} ({}s): background run {} passed its validity window",
+                    step * 5,
+                    101 + idx
+                );
+                assert_eq!(
+                    bg_tally.running,
+                    1,
+                    "step {step} ({}s): background run {} must report 1 running check",
+                    step * 5,
+                    101 + idx
+                );
+                assert_eq!(
+                    bg_tally.unresolved,
+                    0,
+                    "step {step} ({}s): background run {} must not be unresolved",
+                    step * 5,
+                    101 + idx
+                );
+            }
+        }
+
+        let recorded = lock(&hot_refreshes);
+        for run_id in 1..=5u64 {
+            let times = recorded
+                .get(&run_id)
+                .expect("hot run must have been refreshed");
+            assert!(
+                times.len() >= 30,
+                "hot run {run_id} should refresh regularly over 35m, got {}",
+                times.len()
+            );
+            let max_gap = times
+                .windows(2)
+                .map(|w| w[1].saturating_sub(w[0]))
+                .max()
+                .unwrap_or(u64::MAX);
+            assert!(
+                max_gap <= 75,
+                "hot run {run_id} max refresh gap {max_gap}s exceeded 75s bound (STALE_ANSWER = 90s)"
+            );
+        }
     }
 }
