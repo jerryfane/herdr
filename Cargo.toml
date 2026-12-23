@@ -101,7 +101,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 [target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
 # musl's malloc has one lock for the whole process, and the server's threads queued on it
 # (src/platform/linux/allocator.rs). Unprefixed, so SQLite and libghostty-vt use it too.
-tikv-jemallocator = { version = "0.8", default-features = false, features = ["unprefixed_malloc_on_supported_platforms"] }
+tikv-jemallocator = { version = "0.8", default-features = false, features = ["unprefixed_malloc_on_supported_platforms", "background_threads_runtime_support"] }
 
 [target.'cfg(windows)'.dependencies]
 # UTF-16 SDDL input for interprocess security descriptors.

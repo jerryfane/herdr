@@ -17,6 +17,9 @@ static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 /// - `narenas:8`: the default, four per CPU, spreads the same memory over many more
 ///   half-empty arenas than the server's busy threads need.
 /// - `muzzy_decay_ms:0`: no second, `madvise`d stage before memory goes back.
+/// - `background_thread:true`: decays idle arenas' dirty pages on a background thread so memory
+///   freed by exited or quiet threads is returned even without further allocation activity in
+///   those arenas.
 #[repr(transparent)]
 pub struct Options(*const std::ffi::c_char);
 
@@ -25,5 +28,6 @@ unsafe impl Sync for Options {}
 
 #[allow(non_upper_case_globals)] // jemalloc looks this symbol up by name.
 #[export_name = "malloc_conf"]
-pub static malloc_conf: Options =
-    Options(c"retain:false,narenas:8,dirty_decay_ms:5000,muzzy_decay_ms:0".as_ptr());
+pub static malloc_conf: Options = Options(
+    c"retain:false,narenas:8,dirty_decay_ms:5000,muzzy_decay_ms:0,background_thread:true".as_ptr(),
+);
