@@ -361,7 +361,7 @@ pub(crate) fn show_actionable_desktop_notification(
         if service.is_none() {
             let (requests, receiver) = mpsc::channel();
             let (ready, response) = mpsc::sync_channel(1);
-            std::thread::Builder::new()
+            crate::thread_spawn::Builder::new()
                 .name("herdr-windows-notification".into())
                 .spawn(move || run(receiver, ready))?;
             let window = response

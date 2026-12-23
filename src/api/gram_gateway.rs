@@ -151,7 +151,7 @@ impl GramRelaySupervisor {
             stop: Arc::clone(&stop),
             phase: Arc::clone(&phase),
         };
-        let join = std::thread::spawn(move || worker.run());
+        let join = crate::thread_spawn::spawn(move || worker.run());
         Self {
             stop,
             phase,

@@ -688,7 +688,7 @@ impl Connection {
             child: Mutex::new(child),
         });
         let reader_shared = Arc::clone(&shared);
-        if let Err(error) = std::thread::Builder::new()
+        if let Err(error) = crate::thread_spawn::Builder::new()
             .name("herdr-peer-channel".into())
             .spawn(move || read_replies(stdout, &reader_shared))
         {

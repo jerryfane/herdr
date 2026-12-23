@@ -21,12 +21,60 @@ where
             "injected thread spawn failure",
         ));
     }
-    std::thread::Builder::new()
-        .name(name.to_owned())
-        .spawn(move || {
+    Builder::new().name(name.to_owned()).spawn(f)
+}
+
+/// `std::thread::Builder` whose threads start as server threads. The CPU priority of a server
+/// thread is not inherited for certain (`platform::prepare_server_thread`), so Clippy keeps the
+/// standard library's own spawn functions out of the program (`clippy.toml`).
+pub(crate) struct Builder(std::thread::Builder);
+
+impl Builder {
+    pub(crate) fn new() -> Self {
+        Self(std::thread::Builder::new())
+    }
+
+    pub(crate) fn name(self, name: String) -> Self {
+        Self(self.0.name(name))
+    }
+
+    #[allow(clippy::disallowed_methods)] // This is the replacement.
+    pub(crate) fn spawn<F, T>(self, f: F) -> io::Result<JoinHandle<T>>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        self.0.spawn(move || {
             crate::platform::prepare_server_thread();
             f()
         })
+    }
+}
+
+/// `std::thread::spawn` for a server thread, see [`Builder`]. Panics like it when the OS refuses.
+#[track_caller]
+pub(crate) fn spawn<F, T>(f: F) -> JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    Builder::new().spawn(f).expect("failed to spawn thread")
+}
+
+/// `Scope::spawn` for a server thread, see [`Builder`].
+#[allow(clippy::disallowed_methods)] // This is the replacement.
+pub(crate) fn spawn_scoped<'scope, F, T>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    f: F,
+) -> std::thread::ScopedJoinHandle<'scope, T>
+where
+    F: FnOnce() -> T + Send + 'scope,
+    T: Send + 'scope,
+{
+    scope.spawn(move || {
+        crate::platform::prepare_server_thread();
+        f()
+    })
 }
 
 /// Runs `work(payload)` on a new thread. If the thread cannot start, the

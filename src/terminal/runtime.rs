@@ -38,7 +38,7 @@ impl TerminalRuntime {
         agent_pids: Vec<u32>,
         grace: std::time::Duration,
     ) {
-        let spawned = std::thread::Builder::new()
+        let spawned = crate::thread_spawn::Builder::new()
             .name("herdr-pane-stop".into())
             .spawn(move || self.0.shutdown_after_grace(&agent_pids, grace));
         // A thread that never started drops the runtime, and dropping a runtime
@@ -753,6 +753,11 @@ impl TerminalRuntime {
 
     pub(crate) fn test_scroll_metrics_reads(&self) -> usize {
         self.0.test_scroll_metrics_reads()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn test_cache_foreground_cwd(&self, cwd: std::path::PathBuf) {
+        self.0.test_cache_foreground_cwd(cwd);
     }
 
     #[cfg(unix)]

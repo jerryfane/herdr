@@ -160,7 +160,7 @@ impl App {
         }
         self.session_save_deadline = None;
         let writer = self.session_writer.clone();
-        match std::thread::Builder::new()
+        match crate::thread_spawn::Builder::new()
             .name("herdr-session-save".into())
             .spawn(move || run_save_batch(batch, &writer))
         {

@@ -1427,13 +1427,13 @@ impl App {
         self.emit_pane_updated_event(self.pane_info(ws_idx, pane_id));
     }
 
-    /// [`Self::emit_pane_updated`] with the pane as a listing shows it.
-    pub(crate) fn emit_listed_pane_updated(
+    /// [`Self::emit_pane_updated`] after a title change, which busy agents make often.
+    pub(crate) fn emit_pane_title_updated(
         &mut self,
         ws_idx: usize,
         pane_id: crate::layout::PaneId,
     ) {
-        self.emit_pane_updated_event(self.listed_pane_info(ws_idx, pane_id));
+        self.emit_pane_updated_event(self.title_event_pane_info(ws_idx, pane_id));
     }
 
     fn emit_pane_updated_event(&mut self, pane: Option<crate::api::schema::PaneInfo>) {

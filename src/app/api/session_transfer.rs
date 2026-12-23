@@ -297,7 +297,7 @@ impl App {
         let event_tx = self.event_tx.clone();
         let worker_terminal_id = terminal_id.clone();
         let worker_transfer_id = transfer_id.clone();
-        let worker = std::thread::Builder::new()
+        let worker = crate::thread_spawn::Builder::new()
             .name(format!("herdr-session-transfer-{transfer_id}"))
             .spawn(move || {
                 let result = tokio::runtime::Builder::new_current_thread()
@@ -493,7 +493,7 @@ impl App {
         let worker_transfer_id = transfer.id.clone();
         let source_sessions_root = transfer.source_sessions_root.clone();
         let target_sessions_root = transfer.target_sessions_root.clone();
-        let worker = std::thread::Builder::new()
+        let worker = crate::thread_spawn::Builder::new()
             .name(format!("herdr-session-cutover-{}", transfer.id))
             .spawn(move || {
                 let result = crate::session_transfer::verify_unchanged_transcripts(
@@ -1680,7 +1680,7 @@ impl App {
         let event_tx = self.event_tx.clone();
         let worker_terminal_id = terminal_id.clone();
         let worker_transfer_id = snapshot.id.clone();
-        let worker = std::thread::Builder::new()
+        let worker = crate::thread_spawn::Builder::new()
             .name(format!("herdr-session-verify-{}", snapshot.id))
             .spawn(move || {
                 let result = snapshot.verified_visible_destination();

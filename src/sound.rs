@@ -46,7 +46,7 @@ pub fn play(sound: Sound, config: &crate::config::SoundConfig) {
     }
 
     let custom_path = config.path_for(sound);
-    std::thread::spawn(move || {
+    crate::thread_spawn::spawn(move || {
         if let Some(path) = custom_path {
             match play_file(&path) {
                 Ok(()) => return,
@@ -276,7 +276,7 @@ fn read_output<R>(mut reader: R) -> std::thread::JoinHandle<IoResult<Vec<u8>>>
 where
     R: Read + Send + 'static,
 {
-    std::thread::spawn(move || {
+    crate::thread_spawn::spawn(move || {
         let mut output = Vec::new();
         reader.read_to_end(&mut output)?;
         Ok(output)

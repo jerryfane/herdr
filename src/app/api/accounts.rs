@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::api::schema::{
     AccountInfo, AccountReadiness, AccountUsage, ResponseResult, UsageWindow,
@@ -23,6 +23,9 @@ const CODEX_SESSION_TAIL_BYTES: u64 = 256 * 1024;
 const ACCOUNT_FILE_CACHE_CAP: usize = 64;
 /// Bounded LRU capacity for parsed Codex session rate-limit tails.
 const CODEX_SESSION_CACHE_CAP: usize = 128;
+/// How long a file must have been left alone before its content is cached. A second write within
+/// one tick of the file system's clock leaves the same stamp behind.
+const CACHED_FILE_SETTLE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
@@ -55,6 +58,19 @@ impl FileStamp {
             ctime_nsec: meta.ctime_nsec(),
         })
     }
+
+    /// Whether the last change is at least `settle` old. A time in the future does not count.
+    fn is_settled(&self, settle: Duration) -> bool {
+        let now = SystemTime::now();
+        let settled = |changed: SystemTime| now.duration_since(changed).is_ok_and(|d| d >= settle);
+        #[cfg(unix)]
+        if !u64::try_from(self.ctime).is_ok_and(|secs| {
+            settled(SystemTime::UNIX_EPOCH + Duration::new(secs, self.ctime_nsec as u32))
+        }) {
+            return false;
+        }
+        settled(self.modified)
+    }
 }
 
 struct CachedFileEntry<T> {
@@ -65,14 +81,20 @@ struct CachedFileEntry<T> {
 
 struct PathFileCache<T> {
     cap: usize,
+    settle: Duration,
     tick: u64,
     entries: HashMap<PathBuf, CachedFileEntry<T>>,
 }
 
 impl<T: Clone> PathFileCache<T> {
     fn new(cap: usize) -> Self {
+        Self::settling(cap, CACHED_FILE_SETTLE)
+    }
+
+    fn settling(cap: usize, settle: Duration) -> Self {
         Self {
             cap: cap.max(1),
+            settle,
             tick: 0,
             entries: HashMap::new(),
         }
@@ -102,6 +124,10 @@ impl<T: Clone> PathFileCache<T> {
     }
 
     fn insert(&mut self, path: PathBuf, stamp: FileStamp, value: T) {
+        if !stamp.is_settled(self.settle) {
+            self.entries.remove(&path);
+            return;
+        }
         if !self.entries.contains_key(&path) && self.entries.len() >= self.cap {
             if let Some(oldest) = self
                 .entries
@@ -125,7 +151,8 @@ impl<T: Clone> PathFileCache<T> {
 }
 
 /// Read and parse `path` through `cache`, skipping file open/read/parse when
-/// `(mtime, len, inode)` matches the cached entry.
+/// its [`FileStamp`] matches the cached entry. A file changed less than
+/// [`CACHED_FILE_SETTLE`] ago is read every time.
 ///
 /// Returns `None` if the file cannot be stat'd, opened, or read (evicting any
 /// cached entry so removals are seen immediately), or `Some(parsed)` otherwise.
@@ -583,7 +610,7 @@ fn spawn_usage_fetch(
     kind: String,
     config_dir: String,
 ) {
-    std::thread::spawn(move || {
+    crate::thread_spawn::spawn(move || {
         let usage = super::usage_fetch::fetch_live_usage(&kind, &config_dir);
         let _ =
             event_tx.blocking_send(crate::events::AppEvent::UsageRefreshed { account_id, usage });
@@ -1688,7 +1715,7 @@ mod tests {
         let path = dir.join("config.json");
         std::fs::write(&path, "first-value").unwrap();
 
-        let cache = Mutex::new(PathFileCache::new(8));
+        let cache = Mutex::new(PathFileCache::settling(8, Duration::ZERO));
         let mut reads = 0usize;
         let read_once = |reads: &mut usize| {
             read_cached_file(&cache, &path, |file| {
@@ -1717,7 +1744,7 @@ mod tests {
         let path = dir.join("config.json");
         std::fs::write(&path, "v1").unwrap();
 
-        let cache = Mutex::new(PathFileCache::new(8));
+        let cache = Mutex::new(PathFileCache::settling(8, Duration::ZERO));
         let mut reads = 0usize;
         let read_once = |reads: &mut usize| {
             read_cached_file(&cache, &path, |file| {
@@ -1762,6 +1789,31 @@ mod tests {
     }
 
     #[test]
+    fn path_file_cache_does_not_keep_a_file_that_was_just_written() {
+        let dir =
+            std::env::temp_dir().join(format!("herdr-account-cache-fresh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, "first-value").unwrap();
+
+        // Long enough that a slow test machine cannot let the file settle.
+        let cache = Mutex::new(PathFileCache::settling(8, Duration::from_secs(3600)));
+        let mut reads = 0usize;
+        for expected_reads in 1..=2 {
+            let value = read_cached_file(&cache, &path, |file| {
+                reads += 1;
+                let mut raw = String::new();
+                file.read_to_string(&mut raw)?;
+                Ok(raw)
+            });
+            assert_eq!(value.as_deref(), Some("first-value"));
+            assert_eq!(reads, expected_reads);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn path_file_cache_evicts_lru_when_full() {
         let dir =
             std::env::temp_dir().join(format!("herdr-account-cache-bound-{}", std::process::id()));
@@ -1773,7 +1825,7 @@ mod tests {
         std::fs::write(&p2, "b").unwrap();
         std::fs::write(&p3, "c").unwrap();
 
-        let cache = Mutex::new(PathFileCache::new(2));
+        let cache = Mutex::new(PathFileCache::settling(2, Duration::ZERO));
         let mut reads = 0usize;
         let load = |path: &Path, reads: &mut usize| {
             read_cached_file(&cache, path, |file| {

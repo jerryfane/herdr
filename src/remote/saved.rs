@@ -419,7 +419,7 @@ pub(crate) fn spawn_saved_reverse_forward(
     let mut child = command.spawn()?;
     let stdout = child.stdout.take().expect("piped SSH stdout");
     let (tx, rx) = mpsc::sync_channel(1);
-    let reader = std::thread::spawn(move || {
+    let reader = crate::thread_spawn::spawn(move || {
         let mut output = BufReader::new(stdout);
         let mut line = Vec::new();
         let mut total = 0usize;

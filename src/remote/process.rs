@@ -175,9 +175,9 @@ fn wait_with_output(
     let stderr = CancellablePipe::new(stderr, &control);
     let stdin = stdin.map(|pipe| CancellablePipe::new(pipe, &control));
     thread::scope(|scope| {
-        let stdout = scope.spawn(move || read_output(stdout, limit));
-        let stderr = scope.spawn(move || read_output(stderr, limit));
-        let stdin = scope.spawn(move || match (stdin, input) {
+        let stdout = crate::thread_spawn::spawn_scoped(scope, move || read_output(stdout, limit));
+        let stderr = crate::thread_spawn::spawn_scoped(scope, move || read_output(stderr, limit));
+        let stdin = crate::thread_spawn::spawn_scoped(scope, move || match (stdin, input) {
             (Some(mut stdin), Some(input)) => stdin.write_all(&input),
             (None, Some(_)) => Err(io::Error::other("ssh bootstrap stdin missing")),
             _ => Ok(()),
@@ -320,7 +320,7 @@ pub(in crate::remote) mod tests {
         };
         let root = std::path::PathBuf::from(std::env::var_os("HERDR_PIPE_FIXTURE_ROOT").unwrap());
         let release = root.join("release");
-        thread::spawn(move || {
+        crate::thread_spawn::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(30);
             while !release.exists() && Instant::now() < deadline {
                 thread::sleep(POLL_INTERVAL);
@@ -427,7 +427,7 @@ pub(in crate::remote) mod tests {
             let stopped = Arc::new(AtomicBool::new(false));
             let pid = child.id();
             let cancel_stop = Arc::clone(&stopped);
-            let cancel_thread = thread::spawn(move || {
+            let cancel_thread = crate::thread_spawn::spawn(move || {
                 if cancel {
                     thread::sleep(Duration::from_millis(100));
                     cancel_stop.store(true, Ordering::Release);

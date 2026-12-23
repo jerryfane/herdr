@@ -106,6 +106,7 @@ fn arm_child_reset_nice(nice: i32) {
 
 /// Whether a thread that starts at nice 0 may raise itself to `nice`; tried on a thread of its
 /// own, which cannot fail to get back.
+#[allow(clippy::disallowed_methods)] // Decides whether server threads can prepare themselves.
 fn threads_can_raise_to(nice: i32) -> bool {
     std::thread::Builder::new()
         .name("herdr-nice-probe".to_owned())
@@ -368,6 +369,34 @@ mod tests {
             .expect("parse detached child nice")
     }
 
+    /// The niceness of the thread that reads and writes one pane's terminal.
+    fn nice_of_a_pty_actor_thread() -> i32 {
+        use std::io::Write;
+
+        let (actor_socket, mut peer) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        actor_socket
+            .set_nonblocking(true)
+            .expect("nonblocking actor socket");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let _actor = crate::pty::actor::PtyIoActor::spawn(crate::pty::actor::PtyIoActorConfig {
+            pane_id: 1,
+            master_fd: actor_socket.into(),
+            initially_quiesced: false,
+            on_read: Box::new(move |_| {
+                let _ = sender.send(get_current_nice().expect("actor nice"));
+                crate::pty::actor::PtyReadResult {
+                    terminal_responses: Vec::new(),
+                }
+            }),
+            on_reader_exit: None,
+        })
+        .expect("spawn pty actor");
+        peer.write_all(b"x").expect("write to the actor");
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the actor reads")
+    }
+
     #[test]
     fn original_nice_for_children_preserves_non_negative_and_repairs_negative() {
         assert_eq!(original_nice_for_children(0), 0);
@@ -525,6 +554,7 @@ mod tests {
                     .expect("join server thread");
                 assert_eq!(thread_nice, SERVER_PRIORITY_NICE);
                 assert_eq!(helper_nice, expected_original);
+                assert_eq!(nice_of_a_pty_actor_thread(), SERVER_PRIORITY_NICE);
 
                 // 3. Repeated handoff from a non-zero baseline (+3) does not drift.
                 CHILD_RESET_NICE.store(CHILD_NICE_UNSET, Ordering::Relaxed);

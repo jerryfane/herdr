@@ -159,3 +159,7 @@ ring = "0.17"
 # Tests sign throwaway update manifests in the minisign format: Ed25519 from ring
 # (a unix dependency above) over a BLAKE2b-512 prehash.
 blake2 = "0.10"
+
+[lints.clippy]
+# Switched on for the program itself in src/main.rs; tests may start plain threads.
+disallowed_methods = "allow"

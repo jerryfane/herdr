@@ -388,7 +388,7 @@ impl HeadlessServer {
                     );
                     // It hands the main pid back to this process and exits on its own
                     // (no signal from here); reap it when it does.
-                    std::thread::spawn(move || {
+                    crate::thread_spawn::spawn(move || {
                         let _ = import_child.wait();
                     });
                 }

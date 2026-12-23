@@ -1268,7 +1268,7 @@ fn delete_short_invite(dir: &std::path::Path, short: ShortInvite) {
             return;
         }
     };
-    let spawned = std::thread::Builder::new()
+    let spawned = crate::thread_spawn::Builder::new()
         .name("herdr-guest-invite-delete".into())
         .spawn(move || {
             if let Err(error) = link::invite::delete(&short.relay, &host, &short.id) {

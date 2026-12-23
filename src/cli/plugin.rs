@@ -1090,10 +1090,14 @@ fn run_plugin_build_command(
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let stdout_reader = stdout.map(|stdout| {
-        std::thread::spawn(move || read_tail_capped_output(stdout, PLUGIN_BUILD_OUTPUT_MAX_BYTES))
+        crate::thread_spawn::spawn(move || {
+            read_tail_capped_output(stdout, PLUGIN_BUILD_OUTPUT_MAX_BYTES)
+        })
     });
     let stderr_reader = stderr.map(|stderr| {
-        std::thread::spawn(move || read_tail_capped_output(stderr, PLUGIN_BUILD_OUTPUT_MAX_BYTES))
+        crate::thread_spawn::spawn(move || {
+            read_tail_capped_output(stderr, PLUGIN_BUILD_OUTPUT_MAX_BYTES)
+        })
     });
     let status = child.wait().map_err(|error| {
         Box::new(PluginBuildFailure {

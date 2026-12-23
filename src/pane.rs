@@ -1842,7 +1842,7 @@ impl TestChannelIo {
             latest_write_seq: AtomicU64::new(0),
         });
         let worker_shared = Arc::clone(&shared);
-        std::thread::spawn(move || loop {
+        crate::thread_spawn::spawn(move || loop {
             let command = {
                 let mut state = worker_shared
                     .state
@@ -5029,6 +5029,14 @@ impl PaneRuntime {
         core.terminal.set_kitty_source_forwarding(true).unwrap();
     }
 
+    #[cfg(unix)]
+    pub(crate) fn test_cache_foreground_cwd(&self, cwd: std::path::PathBuf) {
+        self.foreground_cwd_cache.lock().unwrap().entry = Some(CachedForegroundCwd {
+            cwd: Some(cwd),
+            sampled_at: std::time::Instant::now(),
+        });
+    }
+
     pub(crate) fn test_with_channel(cols: u16, rows: u16) -> (Self, mpsc::Receiver<Bytes>) {
         Self::test_with_channel_and_scrollback_bytes(cols, rows, 0, &[], 4)
     }
@@ -5136,7 +5144,7 @@ impl PaneRuntime {
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .unwrap();
         }));
-        let writer = std::thread::spawn(move || {
+        let writer = crate::thread_spawn::spawn(move || {
             start_rx
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .unwrap();

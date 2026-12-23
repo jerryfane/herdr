@@ -105,7 +105,7 @@ fn forward_single_request<W: Write>(
     // its peer without treating stdin's normal half-close as cancellation.
     if watch_output {
         if let Ok(shutdown) = ConnectionShutdown::new(&conn) {
-            std::thread::spawn(move || {
+            crate::thread_spawn::spawn(move || {
                 transport::wait_for_output_hangup();
                 shutdown.shut_down();
             });
@@ -212,7 +212,7 @@ pub(crate) fn run_multi_bridge(socket_path: &Path) -> io::Result<()> {
     // the process open long after nobody is listening). The watcher stays
     // detached because the hangup may never come.
     let watcher = std::sync::Arc::clone(&teardown);
-    std::thread::Builder::new()
+    crate::thread_spawn::Builder::new()
         .name("api-bridge-hangup".into())
         .spawn(move || {
             transport::wait_for_output_hangup();
@@ -503,7 +503,7 @@ fn run_multi<R: BufRead, W: Write + Send>(
     let output_error = Mutex::new(None::<io::Error>);
 
     let (read_result, write_result) = std::thread::scope(|scope| {
-        let writer = scope.spawn(|| {
+        let writer = crate::thread_spawn::spawn_scoped(scope, || {
             let result = outbox.run_writer(output);
             if result.is_err() {
                 // Nobody can read further responses: stop in-flight work and
@@ -566,7 +566,7 @@ fn spawn_multi_workers<'scope, 'env>(
     output_error: &'env Mutex<Option<io::Error>>,
 ) {
     for _ in 0..count {
-        workers.spawn(move || {
+        crate::thread_spawn::spawn_scoped(workers, move || {
             let _exit_guard = BridgeWorkerExitGuard {
                 queue,
                 interactive: interactive_only,

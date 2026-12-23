@@ -35,7 +35,7 @@ pub(crate) fn forward_remote_bridge_stdio(
     let mut stdout = std::io::stdout().lock();
     let mut socket_to_stdout = stream.try_clone()?;
     let mut stdin_to_socket = stream;
-    let _upload = std::thread::spawn(move || {
+    let _upload = crate::thread_spawn::spawn(move || {
         let mut stdin = std::io::stdin();
         let _ = std::io::copy(&mut stdin, &mut stdin_to_socket);
     });

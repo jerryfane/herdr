@@ -5,7 +5,7 @@ pub(super) fn watch_profiles(
     should_quit: Arc<AtomicBool>,
 ) {
     // One bounded read per second per client, independent of rendering and pane count.
-    std::thread::spawn(move || {
+    crate::thread_spawn::spawn(move || {
         let mut previous = None;
         while !should_quit.load(Ordering::Acquire) {
             let current = endpoint::EndpointCatalog::load_profiles();

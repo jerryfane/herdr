@@ -30,7 +30,7 @@ impl Activity {
         let last = Arc::new(AtomicU64::new(now()?));
         let watched = Arc::clone(&last);
         let (stop, stopped) = mpsc::channel();
-        std::thread::Builder::new()
+        crate::thread_spawn::Builder::new()
             .name("ssh-bridge-liveness".into())
             .spawn(move || {
                 loop {

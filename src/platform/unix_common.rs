@@ -231,7 +231,7 @@ pub(super) fn forward_remote_bridge_stdio_with_timeout(
     let mut stdout = TrackedIo::new(std::io::stdout().lock(), activity.clone());
     let mut socket_to_stdout = TrackedIo::new(stream.try_clone()?, activity.clone());
     let mut stdin_to_socket = stream;
-    let _upload = std::thread::spawn(move || {
+    let _upload = crate::thread_spawn::spawn(move || {
         let mut stdin = TrackedIo::new(std::io::stdin(), activity.clone());
         let _ = copy_flush(
             &mut stdin,

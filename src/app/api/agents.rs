@@ -619,13 +619,6 @@ impl App {
                 if !self.terminal_matches_folder(resolved.ws_idx, resolved.pane_id, &folder) {
                     return Err(forbidden());
                 }
-                self.refresh_agy_agent_session(resolved.ws_idx, resolved.pane_id, true);
-                let Some(agent) = self.listed_agent_info(resolved.ws_idx, resolved.pane_id) else {
-                    return Err(forbidden());
-                };
-                if !self.is_folder_agent_eligible(&folder, &agent) {
-                    return Err(forbidden());
-                }
                 if *require_running
                     && !self.guest_agent_available(resolved.ws_idx, resolved.pane_id)
                 {

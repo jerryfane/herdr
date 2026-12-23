@@ -234,7 +234,7 @@ impl ReverseGateway {
         let listener_stop = stop.clone();
         let expected = expected_machine_id.to_owned();
         let alias = profile_id.to_owned();
-        let listener_join = thread::Builder::new()
+        let listener_join = crate::thread_spawn::Builder::new()
             .name("reverse-gateway".into())
             .spawn(move || {
                 while !listener_stop.load(Ordering::Acquire) {
@@ -283,7 +283,7 @@ impl ReverseGateway {
         let target = target.to_owned();
         let profile = profile_id.to_owned();
         let gateway_path = path.clone();
-        let forward_join = match thread::Builder::new()
+        let forward_join = match crate::thread_spawn::Builder::new()
             .name("reverse-ssh-forward".into())
             .spawn(move || {
                 while !forward_stop.load(Ordering::Acquire) {
