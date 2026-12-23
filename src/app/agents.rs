@@ -1590,7 +1590,7 @@ impl App {
             tokens: pane.tokens.clone(),
             agent_session: pane.agent_session.clone(),
             agent_incarnation: terminal.agent_incarnation_token(),
-            last_completed_turn: pane.last_completed_turn.clone(),
+            last_completed_turn: pane.last_completed_turn,
             turn: pane.turn,
             turn_epoch: pane.turn_epoch,
             workspace_id: pane.workspace_id.clone(),
