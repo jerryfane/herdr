@@ -732,9 +732,9 @@ mod tests {
     #[test]
     fn rewritten_session_file_rescans_from_start_in_memory_and_after_restore() {
         let mut session = Fixture::new("topics-rewrite");
-        let header = json!({"type": "session", "id": "same-header"});
-        session.push(header.clone());
         session.push(spawn("Early", "Early", 1));
+        // The rewrite below keeps these lines, the session header among them.
+        let kept = std::fs::read_to_string(&session.path).unwrap();
         for i in 0..8 {
             session
                 .push(json!({"type": "message", "text": format!("old-{i}-{}", "a".repeat(1024))}));
@@ -753,11 +753,7 @@ mod tests {
         // Simulate omp rewriting the session file (e.g. /shake or compaction)
         // under the same header, placing topic "Late" before the old offset,
         // and regrowing past old_scanned.
-        let mut rewritten = String::new();
-        rewritten.push_str(&header.to_string());
-        rewritten.push('\n');
-        rewritten.push_str(&spawn("Early", "Early", 1).to_string());
-        rewritten.push('\n');
+        let mut rewritten = kept;
         rewritten.push_str(&spawn("Late", "Late", 2).to_string());
         rewritten.push('\n');
         for i in 0..10 {
@@ -772,6 +768,11 @@ mod tests {
             "rewritten file must exceed old_scanned to exercise offset survival"
         );
         std::fs::write(&session.path, &rewritten).unwrap();
+        assert_eq!(
+            session_header(&mut File::open(&session.path).unwrap()).unwrap(),
+            cache.lock().unwrap()[&session.path].header,
+            "only the hash can tell this file was rewritten"
+        );
 
         // In-memory cache must detect the rewrite and rescan from byte 0.
         let in_memory = scan_with_capacity(&session.path, &cache, 8).unwrap();
