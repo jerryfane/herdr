@@ -61,8 +61,9 @@ const STATUS_REFRESH: Duration = Duration::from_secs(15);
 const TRANSCRIPT_REFRESH: Duration = Duration::from_secs(5);
 const SHOW_TIMEOUT: Duration = Duration::from_secs(30);
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(120);
-/// Runs whose answer is remembered.
-const CACHED_RUNS: usize = 256;
+/// Runs whose answer is remembered. More than the open chats list together (`MAX_REVIEWS` each):
+/// past it, chats push each other's finished runs out and every page asks about them again.
+const CACHED_RUNS: usize = 1024;
 /// `gitmoot run show` calls in flight at most; the other due runs wait for
 /// a worker, so one page gets every run it lists answered.
 const MAX_FETCHES: usize = 4;

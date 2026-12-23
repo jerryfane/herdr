@@ -265,7 +265,11 @@ impl App {
             if !fresh {
                 // Missing or stale: kick a background refresh if one isn't already
                 // running for this account. `insert` returns false when present.
-                if self.usage_refresh_inflight.insert(account.id.clone()) {
+                let may_try = self
+                    .usage_failures
+                    .get(&account.id)
+                    .is_none_or(|failure| failure.may_retry(&account.kind, &account.config_dir));
+                if may_try && self.usage_refresh_inflight.insert(account.id.clone()) {
                     spawn_usage_fetch(
                         self.event_tx.clone(),
                         account.id.clone(),
@@ -910,6 +914,35 @@ mod tests {
         );
         // Absent, not `ready: true` — a client must not read silence as a pass.
         assert!(value["result"]["accounts"][1].get("readiness").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_usage_fetch_waits_until_someone_logs_in_again() {
+        let dir =
+            std::env::temp_dir().join(format!("herdr-usage-failure-wait-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app =
+            test_app_with_accounts(vec![account("work", "codex", &dir.to_string_lossy())]);
+        let fail = |app: &mut App| {
+            app.handle_internal_event(crate::events::AppEvent::UsageRefreshed {
+                account_id: "work".to_string(),
+                usage: None,
+            });
+        };
+
+        let _ = app.handle_accounts_list("req".into());
+        assert!(app.usage_refresh_inflight.contains("work"));
+        fail(&mut app);
+        let _ = app.handle_accounts_list("req2".into());
+        assert!(app.usage_refresh_inflight.is_empty());
+
+        // A login writes the credentials file: the next list tries at once. (No tokens in it,
+        // so the fetch stays offline.)
+        std::fs::write(dir.join("auth.json"), "{}").unwrap();
+        let _ = app.handle_accounts_list("req3".into());
+        assert!(app.usage_refresh_inflight.contains("work"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

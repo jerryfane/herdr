@@ -257,8 +257,8 @@ impl App {
     }
 
     /// Apply a finished background live-usage fetch: clear the in-flight marker
-    /// (so a later `accounts.list` can retry) and, on success, cache the result.
-    /// A `None` result (failure/timeout) leaves any existing cache untouched.
+    /// and, on success, cache the result. A `None` result (failure/timeout) leaves any
+    /// existing cache untouched and makes the next try wait (`UsageFailure`).
     fn handle_usage_refreshed(
         &mut self,
         account_id: String,
@@ -266,6 +266,7 @@ impl App {
     ) {
         self.usage_refresh_inflight.remove(&account_id);
         if let Some((usage, active)) = usage {
+            self.usage_failures.remove(&account_id);
             self.usage_cache.insert(
                 account_id,
                 usage_fetch::CachedUsage {
@@ -274,6 +275,17 @@ impl App {
                     active,
                 },
             );
+        } else if let Some(account) = self
+            .loaded_accounts
+            .iter()
+            .find(|account| account.id == account_id)
+        {
+            let failure = usage_fetch::UsageFailure::after(
+                self.usage_failures.get(&account_id),
+                &account.kind,
+                &account.config_dir,
+            );
+            self.usage_failures.insert(account_id, failure);
         }
     }
 

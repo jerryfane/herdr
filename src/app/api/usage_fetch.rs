@@ -15,7 +15,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::api::schema::{AccountUsage, UsageWindow};
 
@@ -59,6 +59,53 @@ pub(crate) fn usage_ttl(kind: &str) -> Duration {
         "claude" => USAGE_CLAUDE_TTL,
         _ => USAGE_CODEX_TTL,
     }
+}
+
+/// The longest pause between two tries for an account whose fetch keeps failing.
+const USAGE_RETRY_MAX: Duration = Duration::from_secs(60 * 60);
+
+/// An account whose last live fetch failed. Each try may ask the provider to renew the login, so
+/// a login that no longer works must not be tried on every `accounts.list`.
+pub(crate) struct UsageFailure {
+    in_a_row: u32,
+    at: Instant,
+    credentials: Option<SystemTime>,
+}
+
+impl UsageFailure {
+    /// The failure after `previous`, with the credentials as they are now.
+    pub(crate) fn after(previous: Option<&Self>, kind: &str, config_dir: &str) -> Self {
+        Self {
+            in_a_row: previous.map_or(1, |failure| failure.in_a_row.saturating_add(1)),
+            at: Instant::now(),
+            credentials: credentials_changed_at(kind, config_dir),
+        }
+    }
+
+    /// Whether to try again: the pause is over, or someone logged in since.
+    pub(crate) fn may_retry(&self, kind: &str, config_dir: &str) -> bool {
+        self.at.elapsed() >= retry_pause(kind, self.in_a_row)
+            || self.credentials != credentials_changed_at(kind, config_dir)
+    }
+}
+
+/// The per-kind TTL, doubled with every further failure in a row.
+fn retry_pause(kind: &str, failures_in_a_row: u32) -> Duration {
+    let doublings = failures_in_a_row.saturating_sub(1).min(16);
+    usage_ttl(kind)
+        .saturating_mul(1 << doublings)
+        .min(USAGE_RETRY_MAX)
+}
+
+fn credentials_changed_at(kind: &str, config_dir: &str) -> Option<SystemTime> {
+    let file = match kind {
+        "codex" => "auth.json",
+        "claude" => ".credentials.json",
+        _ => return None,
+    };
+    std::fs::metadata(Path::new(config_dir).join(file))
+        .and_then(|meta| meta.modified())
+        .ok()
 }
 
 /// Whether a kind has a live-usage provider fetch at all (Codex / Claude only).
@@ -823,6 +870,15 @@ fn unique_suffix() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pause_after_failures_doubles_up_to_an_hour() {
+        let minutes = |kind: &str, failures| retry_pause(kind, failures).as_secs() / 60;
+        assert_eq!([1, 2, 3].map(|n| minutes("claude", n)), [5, 10, 20]);
+        assert_eq!([1, 2, 3].map(|n| minutes("codex", n)), [1, 2, 4]);
+        assert_eq!(minutes("codex", 7), 60);
+        assert_eq!(minutes("claude", u32::MAX), 60);
+    }
 
     #[test]
     fn codex_usage_fixture_parses_windows_plan_and_active() {
