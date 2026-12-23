@@ -98,7 +98,7 @@ pub fn run_server() -> io::Result<()> {
         seed_startup_workspace_if_empty(&mut app);
 
         // Create the headless server.
-        let mut server = match HeadlessServer::new(
+        let server = match HeadlessServer::new(
             app,
             &loaded_config.diagnostics,
             Some(api_tx.clone()),
@@ -132,7 +132,11 @@ pub fn run_server() -> io::Result<()> {
         #[cfg(unix)]
         crate::server::supervision::notify_ready();
         #[cfg(unix)]
-        server.start_guest_link();
+        let server = {
+            let mut server = server;
+            server.start_guest_link();
+            server
+        };
 
         finish_server_startup(server).await
     });
