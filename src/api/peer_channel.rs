@@ -99,6 +99,22 @@ struct ChannelState {
     /// any request.
     failures: u32,
     retry_at: Option<Instant>,
+    /// Until then, another outage does not clear the backoff: the last one did, and no
+    /// connection has answered a request since.
+    outage_cleared_until: Option<Instant>,
+}
+
+impl ChannelState {
+    /// Clear the backoff once per outage of the peer, but not again and again for a channel
+    /// that keeps failing: its opens can be what makes a slow peer miss its polls.
+    fn clear_backoff_after_outage(&mut self, now: Instant) {
+        if self.retry_at.is_none() || self.outage_cleared_until.is_some_and(|until| now < until) {
+            return;
+        }
+        self.failures = 0;
+        self.retry_at = None;
+        self.outage_cleared_until = Some(now + CHANNEL_RETRY_MAX);
+    }
 }
 
 impl std::fmt::Debug for PeerChannel {
@@ -153,12 +169,20 @@ impl PeerChannel {
         }
     }
 
-    /// Clear any retry backoff after the peer recovers from a reachability
-    /// outage, without disturbing an already-open connection.
-    pub(crate) fn clear_retry_backoff(&self) {
+    fn clear_retry_backoff(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.failures = 0;
         state.retry_at = None;
+        state.outage_cleared_until = None;
+    }
+
+    /// The peer answers again after a reachability outage: retry at once, unless the retry
+    /// after the previous outage has failed as well. An open connection is not disturbed.
+    pub(crate) fn clear_backoff_after_outage(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear_backoff_after_outage(Instant::now());
     }
 
     /// Stop the channel for good: the open connection's SSH process is killed
@@ -178,6 +202,7 @@ impl PeerChannel {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.failures = 0;
             state.retry_at = None;
+            state.outage_cleared_until = None;
             state.connection.take()
         };
         // Outside the lock: with no lease holding it, dropping it stops the
@@ -285,6 +310,9 @@ impl PeerChannel {
                 }
                 let proved = connection.shared.proved.load(Ordering::Acquire);
                 state.connection = None;
+                if proved {
+                    state.outage_cleared_until = None;
+                }
                 // A connection that answered requests before dying is replaced at
                 // once; one that keeps dying unproven backs off like a failed open.
                 state.failures = if proved { 1 } else { state.failures + 1 };
@@ -1392,13 +1420,70 @@ mod tests {
         assert!(channel.lease(&ping, None).is_none());
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
 
-        // Explicit backoff clear (used on poll recovery after misses) also
-        // allows an immediate retry without requiring a boot or capability flip.
+        // Recovery from an outage also allows an immediate retry, without a boot or
+        // capability flip.
         assert!(channel.lease(&ping, None).is_none());
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
-        channel.clear_retry_backoff();
+        channel.clear_backoff_after_outage();
         assert!(channel.lease(&ping, None).is_none());
         assert_eq!(attempts.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn an_outage_clears_the_backoff_again_only_after_its_longest_wait() {
+        let start = Instant::now();
+        let failed = |state: &mut ChannelState, now: Instant| {
+            state.failures += 1;
+            state.retry_at = Some(now + CHANNEL_RETRY_MAX);
+        };
+        let mut state = ChannelState::default();
+
+        // Nothing to clear: the next outage still may.
+        state.clear_backoff_after_outage(start);
+        failed(&mut state, start);
+        state.clear_backoff_after_outage(start);
+        assert_eq!((state.failures, state.retry_at), (0, None));
+
+        failed(&mut state, start);
+        let soon = start + CHANNEL_RETRY_MAX - Duration::from_secs(1);
+        state.clear_backoff_after_outage(soon);
+        assert_eq!(state.failures, 1, "the retry after the last outage failed");
+
+        state.clear_backoff_after_outage(start + CHANNEL_RETRY_MAX);
+        assert_eq!((state.failures, state.retry_at), (0, None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_connection_that_answered_lets_the_next_outage_clear_the_backoff() {
+        for proved in [false, true] {
+            let channel = PeerChannel::new(Arc::new(|| {
+                let mut command = Command::new("sh");
+                command.args(["-c", "exit 1"]);
+                Ok(command)
+            }));
+            channel.set_advertised(true);
+            let ping = Method::Ping(PingParams::default());
+            assert!(channel.lease(&ping, None).is_none());
+            channel.clear_backoff_after_outage();
+
+            // The retry connects and dies, after it answered or before. The next open fails.
+            channel.state.lock().unwrap().connection = Some(Arc::new(Connection {
+                shared: Arc::new(ConnectionShared {
+                    pending: Mutex::new(None),
+                    proved: AtomicBool::new(proved),
+                    framed: AtomicBool::new(false),
+                    hello_id: String::new(),
+                    child: Mutex::new(Command::new("true").spawn().expect("spawn child")),
+                }),
+                stdin: Mutex::new(None),
+            }));
+            assert!(channel.lease(&ping, None).is_none());
+            channel.seed_max_backoff_for_test();
+            channel.clear_backoff_after_outage();
+            let cleared = channel.state.lock().unwrap().retry_at.is_none();
+            assert_eq!(cleared, proved);
+        }
     }
 
     #[test]
