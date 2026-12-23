@@ -69,22 +69,28 @@ impl App {
 
     /// Answers `agent.list` and `agent.get`: agents are collected here, their
     /// session files are read and the answer is encoded on a worker thread.
-    /// Returns false for any other method.
+    /// Returns `None` when handled, or `Some(request)` for any other method.
     pub(crate) fn handle_deferred_agent_listing(
         &mut self,
         request: Request,
-        respond_to: std::sync::mpsc::Sender<String>,
-    ) -> bool {
+        respond_to: &std::sync::mpsc::Sender<String>,
+    ) -> Option<Request> {
         let listing = match request.method {
-            Method::AgentList(params) => Ok(self.agent_list(request.id, params)),
-            Method::AgentGet(target) => self.agent_get(request.id, target),
-            _ => return false,
+            Method::AgentList(params) => {
+                self.sync_api_boundary();
+                Ok(self.agent_list(request.id, params))
+            }
+            Method::AgentGet(target) => {
+                self.sync_api_boundary();
+                self.agent_get(request.id, target)
+            }
+            _ => return Some(request),
         };
         let listing = match listing {
             Ok(listing) => listing,
             Err(error) => {
                 let _ = respond_to.send(error);
-                return true;
+                return None;
             }
         };
         let id = listing.id.clone();
@@ -99,7 +105,7 @@ impl App {
                 format!("could not start the agent listing worker: {err}"),
             ));
         }
-        true
+        None
     }
 }
 

@@ -419,6 +419,95 @@ async fn headless_api_reads_latest_title_without_spinner_event_flooding() {
     assert_eq!(pane_updated_events(&event_hub), 1);
 }
 
+#[tokio::test]
+async fn headless_agent_list_and_get_sync_pending_terminal_title() {
+    let event_hub = api::EventHub::default();
+    let mut server = test_headless_server_with_event_hub(event_hub);
+    server.app.state.workspaces = vec![crate::workspace::Workspace::test_new("one")];
+    server.app.state.ensure_test_terminals();
+    server.app.state.active = Some(0);
+    server.app.state.selected = 0;
+    server.app.state.mode = crate::app::Mode::Terminal;
+    let pane_id = server.app.state.workspaces[0].tabs[0].root_pane;
+    let terminal_id = server.app.state.workspaces[0].tabs[0].panes[&pane_id]
+        .attached_terminal_id
+        .clone();
+    server
+        .app
+        .state
+        .terminals
+        .get_mut(&terminal_id)
+        .unwrap()
+        .detected_agent = Some(crate::detect::Agent::Claude);
+    let runtime = crate::terminal::TerminalRuntime::test_with_screen_bytes(80, 24, b"");
+    runtime.test_process_pty_bytes(b"\x1b]0;title-0\x07");
+    server
+        .app
+        .terminal_runtimes
+        .insert(terminal_id.clone(), runtime);
+    server.app.render_dirty.request_terminal_title(pane_id);
+
+    let agents = headless_agent_list(&mut server);
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].terminal_title.as_deref(), Some("title-0"));
+    let target = agents[0].pane_id.clone();
+
+    server
+        .app
+        .terminal_runtimes
+        .get(&terminal_id)
+        .unwrap()
+        .test_process_pty_bytes(b"\x1b]2;title-1\x1b\\");
+    server.app.render_dirty.request_terminal_title(pane_id);
+
+    let agent = headless_agent_get(&mut server, target);
+    assert_eq!(agent.terminal_title.as_deref(), Some("title-1"));
+}
+
+fn headless_agent_list(server: &mut HeadlessServer) -> Vec<api::schema::AgentInfo> {
+    let (respond_to, response_rx) = std::sync::mpsc::channel();
+    server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
+        request: api::schema::Request {
+            id: "agent-list-titles".into(),
+            method: api::schema::Method::AgentList(api::schema::AgentListParams::default()),
+        },
+        respond_to,
+        response_write_complete: None,
+    });
+    let response: api::schema::SuccessResponse = serde_json::from_str(
+        &response_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap(),
+    )
+    .unwrap();
+    let api::schema::ResponseResult::AgentList { agents, .. } = response.result else {
+        panic!("expected agent list");
+    };
+    agents
+}
+
+fn headless_agent_get(server: &mut HeadlessServer, target: String) -> api::schema::AgentInfo {
+    let (respond_to, response_rx) = std::sync::mpsc::channel();
+    server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
+        request: api::schema::Request {
+            id: "agent-get-titles".into(),
+            method: api::schema::Method::AgentGet(api::schema::AgentTarget { target }),
+        },
+        respond_to,
+        response_write_complete: None,
+    });
+    let response: api::schema::SuccessResponse = serde_json::from_str(
+        &response_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap(),
+    )
+    .unwrap();
+    let api::schema::ResponseResult::AgentInfo { agent } = response.result else {
+        panic!("expected agent info");
+    };
+    agent
+}
+
 fn headless_pane_list(server: &mut HeadlessServer) -> Vec<api::schema::PaneInfo> {
     let (respond_to, response_rx) = std::sync::mpsc::channel();
     server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
