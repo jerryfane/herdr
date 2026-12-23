@@ -45,7 +45,7 @@ const SAVE_INTERVAL: Duration = Duration::from_secs(10);
 /// same session header.
 const TAIL_ANCHOR_BYTES: u64 = 4096;
 /// Raised when scans saved by an older build must not be continued.
-const SAVED_VERSION: u32 = 2;
+const SAVED_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
@@ -285,10 +285,11 @@ fn scan_within(
         .filter(|scan| {
             scan.header == header
                 && scan.scanned <= len
-                && (scan.scanned == 0
-                    || scan.tail_hash.is_some_and(|expected| {
-                        tail_hash(&mut file, scan.scanned).ok() == Some(expected)
-                    }))
+                // Scans saved before the hash existed are continued once and
+                // get it below: distrusting them all would read every chat again.
+                && scan.tail_hash.is_none_or(|expected| {
+                    tail_hash(&mut file, scan.scanned).ok() == Some(expected)
+                })
         })
         .unwrap_or_else(|| Scan {
             header,
@@ -723,7 +724,7 @@ mod tests {
         assert_eq!(ids(&session.path), ["One", "Two"]);
         assert_eq!(ids(&replaced.path), ["Other", "More"]);
 
-        std::fs::write(&saved, b"{\"version\":2,").unwrap();
+        std::fs::write(&saved, b"{\"version\":1,").unwrap();
         assert!(load_scans(&saved).is_none());
         let _ = std::fs::remove_file(&saved);
     }
@@ -793,57 +794,34 @@ mod tests {
     }
 
     #[test]
-    fn untrusted_saved_scan_without_tail_hash_stays_off_the_main_loop() {
-        let mut session = Fixture::new("topics-untrusted");
+    fn a_saved_scan_without_a_tail_hash_is_continued_once_and_gets_one() {
+        let mut session = Fixture::new("topics-no-hash");
         let header = json!({"type": "session", "id": "sess-old"});
         session.push(header.clone());
-        session.push(spawn("Hidden", "Hidden", 1));
-        for _ in 0..4 {
-            session.push(json!({"type": "message", "text": "x".repeat(1024)}));
-        }
-        let len = std::fs::metadata(&session.path).unwrap().len();
+        session.push(spawn("Read", "Read", 1));
+        let scanned = std::fs::metadata(&session.path).unwrap().len();
         let saved = session.path.with_extension("old-scans.json");
-
-        // An older version 1 saved file is rejected on load.
-        let v1 = json!({
-            "version": 1,
-            "files": {
-                session.path.to_string_lossy().to_string(): {
-                    "header": header.to_string(),
-                    "scanned": len,
-                    "topics": [],
-                }
-            }
-        });
-        std::fs::write(&saved, serde_json::to_vec(&v1).unwrap()).unwrap();
-        assert!(load_scans(&saved).is_none());
-
-        // Even a current-version entry missing `tail_hash` is untrusted:
-        // a bounded main-loop check returns None instead of rescanning,
-        // while an unbounded worker scan rescans from byte 0.
-        let missing_hash = json!({
+        // The saved topics differ from the file, which shows whether it was read again.
+        let old = json!({
             "version": SAVED_VERSION,
             "files": {
                 session.path.to_string_lossy().to_string(): {
                     "header": header.to_string(),
-                    "scanned": len,
+                    "scanned": scanned,
                     "topics": [],
                 }
             }
         });
-        std::fs::write(&saved, serde_json::to_vec(&missing_hash).unwrap()).unwrap();
+        std::fs::write(&saved, serde_json::to_vec(&old).unwrap()).unwrap();
+        session.push(spawn("New", "New", 2));
+
         let restored = Mutex::new(load_scans(&saved).unwrap());
+        let found = scan_with_capacity(&session.path, &restored, 8).unwrap();
         assert_eq!(
-            scan_within(&session.path, &restored, 8, Some(1024)).unwrap(),
-            None
+            found.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            ["New"]
         );
-        let rescanned = scan_within(&session.path, &restored, 8, None)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            rescanned.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
-            ["Hidden"]
-        );
+        assert!(restored.lock().unwrap()[&session.path].tail_hash.is_some());
         let _ = std::fs::remove_file(&saved);
     }
 
