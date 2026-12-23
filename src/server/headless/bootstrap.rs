@@ -36,6 +36,7 @@ pub fn run_server() -> io::Result<()> {
 
     let loaded_config = config::Config::load();
     crate::platform::lock_server_memory(loaded_config.config.server.lock_memory);
+    crate::platform::raise_server_priority(loaded_config.config.server.raise_priority);
     #[cfg(windows)]
     if loaded_config.config.server.allow_unelevated_clients {
         crate::platform::allow_unelevated_clients();
@@ -176,6 +177,7 @@ fn take_startup_cwd() -> Option<PathBuf> {
 fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> {
     let loaded_config = config::Config::load();
     crate::platform::lock_server_memory(loaded_config.config.server.lock_memory);
+    crate::platform::raise_server_priority(loaded_config.config.server.raise_priority);
     let mut received = crate::server::handoff::receive(socket_path, token)?;
     crate::server::handoff::log_import_result(received.manifest.panes.len());
     // The server that handed off, should this process have to give the unit's main

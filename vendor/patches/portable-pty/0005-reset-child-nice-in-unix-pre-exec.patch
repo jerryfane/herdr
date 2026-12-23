@@ -1,0 +1,74 @@
+diff --git a/vendor/portable-pty/src/cmdbuilder.rs b/vendor/portable-pty/src/cmdbuilder.rs
+index 81ebd723..14351bef 100644
+--- a/vendor/portable-pty/src/cmdbuilder.rs
++++ b/vendor/portable-pty/src/cmdbuilder.rs
+@@ -243,6 +243,8 @@ pub struct CommandBuilder {
+     cwd: Option<OsString>,
+     #[cfg(unix)]
+     pub(crate) umask: Option<libc::mode_t>,
++    #[cfg(unix)]
++    pub(crate) nice: Option<libc::c_int>,
+     controlling_tty: bool,
+ }
+ 
+@@ -258,6 +260,8 @@ impl CommandBuilder {
+             cwd: None,
+             #[cfg(unix)]
+             umask: None,
++            #[cfg(unix)]
++            nice: None,
+             controlling_tty: true,
+         }
+     }
+@@ -272,6 +276,8 @@ impl CommandBuilder {
+             cwd: None,
+             #[cfg(unix)]
+             umask: None,
++            #[cfg(unix)]
++            nice: None,
+             controlling_tty: true,
+         }
+     }
+@@ -301,6 +307,8 @@ impl CommandBuilder {
+             cwd: None,
+             #[cfg(unix)]
+             umask: None,
++            #[cfg(unix)]
++            nice: None,
+             controlling_tty: true,
+         }
+     }
+@@ -461,6 +469,10 @@ impl CommandBuilder {
+         self.umask = mask;
+     }
+ 
++    pub fn set_nice(&mut self, nice: Option<libc::c_int>) {
++        self.nice = nice;
++    }
++
+     fn resolve_path(&self) -> Option<&OsStr> {
+         self.get_env("PATH")
+     }
+diff --git a/vendor/portable-pty/src/unix.rs b/vendor/portable-pty/src/unix.rs
+index cc458ce9..0ae06384 100644
+--- a/vendor/portable-pty/src/unix.rs
++++ b/vendor/portable-pty/src/unix.rs
+@@ -227,6 +227,7 @@ impl PtyFd {
+ 
+     fn spawn_command(&self, builder: CommandBuilder) -> anyhow::Result<std::process::Child> {
+         let configured_umask = builder.umask;
++        let configured_nice = builder.nice;
+ 
+         let mut cmd = builder.as_command()?;
+         let controlling_tty = builder.get_controlling_tty();
+@@ -279,6 +280,10 @@ impl PtyFd {
+                         libc::umask(mask);
+                     }
+ 
++                    if let Some(nice) = configured_nice {
++                        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, nice);
++                    }
++
+                     Ok(())
+                 })
+         };

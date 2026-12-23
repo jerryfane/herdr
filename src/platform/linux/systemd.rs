@@ -72,6 +72,7 @@ fn cgroup_unescape(component: &str) -> &str {
 /// name starts with `-` from reading as an option.
 fn show_command(unit: &CgroupUnit, properties: &[&str]) -> std::process::Command {
     let mut command = std::process::Command::new("systemctl");
+    super::reset_child_priority(&mut command);
     if let Some(uid) = unit.user_manager {
         // The user manager's private socket lives in its own runtime dir, which a
         // server started with a different XDG_RUNTIME_DIR would otherwise miss.

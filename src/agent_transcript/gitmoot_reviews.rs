@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash as _, Hasher as _};
 use std::io::{self, Read, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
@@ -244,7 +244,7 @@ impl Runner for Cli {
         timeout: Duration,
         env: RunEnv<'_>,
     ) -> io::Result<Vec<u8>> {
-        let mut command = Command::new(&self.0);
+        let mut command = crate::noninteractive_process::command(&self.0);
         command
             .args(args)
             .stdin(Stdio::null())

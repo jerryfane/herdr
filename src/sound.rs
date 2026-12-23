@@ -8,7 +8,9 @@ use std::io::Write;
 #[cfg(not(any(windows, target_os = "macos")))]
 use std::io::{Read, Result as IoResult};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+#[cfg(any(windows, target_os = "macos", test))]
+use std::process::Command;
+use std::process::Output;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(any(windows, target_os = "macos")))]
 use std::time::{Duration, Instant};
@@ -215,7 +217,7 @@ impl AudioPlayer {
     }
 
     fn output_with_timeout(self, path: &Path, timeout: Duration) -> std::io::Result<Output> {
-        let mut child = Command::new(self.program)
+        let mut child = crate::noninteractive_process::command(self.program)
             .args(self.args)
             .arg(path)
             .stdin(std::process::Stdio::null())

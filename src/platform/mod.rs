@@ -348,6 +348,7 @@ fn apply_pane_runtime_marker_platform(_command: &mut portable_pty::CommandBuilde
 
 pub(crate) fn configure_background_command(command: &mut std::process::Command) {
     configure_background_command_platform(command);
+    reset_child_priority(command);
 }
 
 #[cfg(not(windows))]
@@ -494,6 +495,8 @@ pub fn detach_server_daemon_command(command: &mut std::process::Command) {
 
     #[cfg(target_os = "macos")]
     macos::configure_server_daemon_context(command);
+
+    reset_child_priority(command);
 
     unsafe {
         command.pre_exec(|| {
@@ -809,6 +812,17 @@ pub use fallback::*;
 /// Memory locking (`[server] lock_memory`, `HERDR_LOCK_MEMORY`) is a Linux server option.
 #[cfg(not(target_os = "linux"))]
 pub fn lock_server_memory(_configured: bool) {}
+
+/// CPU priority raising (`[server] raise_priority`) is a Linux server option; macOS user
+/// launchd agents cannot raise nice without root, and Windows ConPTY inherits priority class.
+#[cfg(not(target_os = "linux"))]
+pub fn raise_server_priority(_configured: bool) {}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn reset_child_priority(_command: &mut std::process::Command) {}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(crate) fn configure_pty_command(_command: &mut portable_pty::CommandBuilder) {}
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn available_pane_shell_from_job(child_pid: u32, job: ForegroundJob) -> Option<String> {

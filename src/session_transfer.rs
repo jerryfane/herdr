@@ -3473,7 +3473,8 @@ async fn import_claude_session_to_codex_inner(
 ) -> Result<String, TransferError> {
     fs::create_dir_all(codex_home)
         .map_err(|err| TransferError::io("create Codex account home", err))?;
-    let mut command = tokio::process::Command::new("codex");
+    let mut command =
+        tokio::process::Command::from(crate::noninteractive_process::command("codex"));
     // The outer timeout drops this future. Ensure that also terminates the
     // app-server instead of orphaning a writer after the transfer has failed.
     command.kill_on_drop(true);
