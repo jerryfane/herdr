@@ -34,6 +34,7 @@ const HEADER_BYTES: u64 = 16 * 1024;
 /// Session files whose scan is remembered (evicted one-by-one LRU).
 const CACHED_SCANS: usize = 256;
 /// What the main loop may read of one session file.
+#[cfg(unix)]
 const MAIN_LOOP_READ_BYTES: u64 = 256 * 1024;
 /// Saving again is worth it once this much was read since the last save.
 const SAVE_AFTER_BYTES: u64 = 8 * 1024 * 1024;
@@ -164,7 +165,9 @@ pub(crate) fn topic_sessions(session: &Path) -> std::io::Result<Vec<AgentTopicSe
 }
 
 /// [`topic_sessions`] for the main loop: `None` when answering would take
-/// reading more than a little of the session file.
+/// reading more than a little of the session file. Only topic control asks,
+/// which exists on Unix only.
+#[cfg(unix)]
 pub(crate) fn known_topic_sessions(
     session: &Path,
 ) -> std::io::Result<Option<Vec<AgentTopicSession>>> {
@@ -605,6 +608,7 @@ mod tests {
         assert_eq!(topic_sessions(&session.path).unwrap(), Vec::new());
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_main_loop_never_reads_a_long_unread_session() {
         let mut session = Fixture::new("topics-known");

@@ -46,13 +46,6 @@ impl AgentListing {
     }
 }
 
-enum KnownTopics {
-    Some(Vec<AgentTopicSession>),
-    None,
-    /// The session file holds too much unread text to look now.
-    Unread,
-}
-
 impl App {
     /// An omp terminal's current session file, as its reports named it.
     fn omp_session_path(terminal: &crate::terminal::TerminalState) -> Option<PathBuf> {
@@ -72,23 +65,6 @@ impl App {
     /// The session file `topic_sessions` of `terminal_id`'s agent come from.
     pub(super) fn topic_session_file(&self, terminal_id: &str) -> Option<PathBuf> {
         Self::omp_session_path(self.state.terminals.get(terminal_id)?)
-    }
-
-    /// The topic transcripts of an omp terminal's session, as far as they are
-    /// known without a long read.
-    fn known_topics(&self, terminal_id: &str) -> KnownTopics {
-        let Some(path) = self.topic_session_file(terminal_id) else {
-            return KnownTopics::None;
-        };
-        match crate::agent_transcript::topics::known_topic_sessions(&path) {
-            Ok(Some(topics)) if topics.is_empty() => KnownTopics::None,
-            Ok(Some(topics)) => KnownTopics::Some(topics),
-            Ok(None) => KnownTopics::Unread,
-            Err(error) => {
-                tracing::debug!(%error, "omp session file unreadable for topic sessions");
-                KnownTopics::None
-            }
-        }
     }
 
     /// Answers `agent.list` and `agent.get`: agents are collected here, their
@@ -145,8 +121,8 @@ mod control {
         ControlEndpoint, ControlHandle, ListFailure, TopicList, CONTROL_PROTOCOL,
     };
     use crate::api::schema::{
-        AgentTopicChangeReason, ErrorBody, EventData, EventEnvelope, EventKind, Method,
-        PaneReportAgentControlParams, Request, ResponseResult,
+        AgentTopicChangeReason, AgentTopicSession, ErrorBody, EventData, EventEnvelope, EventKind,
+        Method, PaneReportAgentControlParams, Request, ResponseResult,
     };
     use crate::app::App;
     use crate::events::AppEvent;
@@ -164,7 +140,31 @@ mod control {
         control: ControlHandle,
     }
 
+    enum KnownTopics {
+        Some(Vec<AgentTopicSession>),
+        None,
+        /// The session file holds too much unread text to look now.
+        Unread,
+    }
+
     impl App {
+        /// The topic transcripts of an omp terminal's session, as far as they are
+        /// known without a long read.
+        fn known_topics(&self, terminal_id: &str) -> KnownTopics {
+            let Some(path) = self.topic_session_file(terminal_id) else {
+                return KnownTopics::None;
+            };
+            match crate::agent_transcript::topics::known_topic_sessions(&path) {
+                Ok(Some(topics)) if topics.is_empty() => KnownTopics::None,
+                Ok(Some(topics)) => KnownTopics::Some(topics),
+                Ok(None) => KnownTopics::Unread,
+                Err(error) => {
+                    tracing::debug!(%error, "omp session file unreadable for topic sessions");
+                    KnownTopics::None
+                }
+            }
+        }
+
         /// The omp process herdr's own foreground probe identifies in front of
         /// the pane, while the pane's agent is omp. This is the only anchor for
         /// a control socket: an agent's reports name pids in its own words
