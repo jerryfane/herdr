@@ -193,9 +193,11 @@ static CLAUDE_PLAN_TIER_CACHE: LazyLock<Mutex<PathFileCache<Option<AccountUsage>
     LazyLock::new(|| Mutex::new(PathFileCache::new(ACCOUNT_FILE_CACHE_CAP)));
 static CODEX_EMAIL_CACHE: LazyLock<Mutex<PathFileCache<Option<String>>>> =
     LazyLock::new(|| Mutex::new(PathFileCache::new(ACCOUNT_FILE_CACHE_CAP)));
-static CODEX_SESSION_RATE_LIMITS_CACHE: LazyLock<
-    Mutex<PathFileCache<Option<(String, serde_json::Value)>>>,
-> = LazyLock::new(|| Mutex::new(PathFileCache::new(CODEX_SESSION_CACHE_CAP)));
+static CODEX_SESSION_RATE_LIMITS_CACHE: LazyLock<Mutex<PathFileCache<NewestRateLimits>>> =
+    LazyLock::new(|| Mutex::new(PathFileCache::new(CODEX_SESSION_CACHE_CAP)));
+
+/// The timestamp and value of the newest rate limits in a Codex session file.
+type NewestRateLimits = Option<(String, serde_json::Value)>;
 
 fn parse_claude_config_summary(raw: &str) -> Option<ClaudeConfigSummary> {
     let value: serde_json::Value = serde_json::from_str(raw).ok()?;
@@ -610,7 +612,7 @@ fn read_codex_usage(config_dir: &str) -> (Option<AccountUsage>, bool) {
     // Newest mtime first, then scan a bounded head of that list.
     files.sort_by_key(|(_, mtime)| std::cmp::Reverse(*mtime));
 
-    let mut best: Option<(String, serde_json::Value)> = None;
+    let mut best: NewestRateLimits = None;
     for (path, _) in files.iter().take(CODEX_SESSIONS_TO_SCAN) {
         if let Some((timestamp, rate_limits)) = newest_rate_limits_in_file(path) {
             let newer = best
@@ -716,7 +718,7 @@ fn json_scalar_to_string(value: &serde_json::Value) -> Option<String> {
 
 /// The newest `(timestamp, rate_limits)` in one session log, scanning the tail
 /// from the end. Tolerant of partial/garbage lines.
-fn newest_rate_limits_in_file(path: &Path) -> Option<(String, serde_json::Value)> {
+fn newest_rate_limits_in_file(path: &Path) -> NewestRateLimits {
     read_cached_file(&CODEX_SESSION_RATE_LIMITS_CACHE, path, |file| {
         let tail = read_tail_from_file(file, CODEX_SESSION_TAIL_BYTES)?;
         Ok(parse_newest_rate_limits(&tail))
@@ -724,7 +726,7 @@ fn newest_rate_limits_in_file(path: &Path) -> Option<(String, serde_json::Value)
     .flatten()
 }
 
-fn parse_newest_rate_limits(tail: &[u8]) -> Option<(String, serde_json::Value)> {
+fn parse_newest_rate_limits(tail: &[u8]) -> NewestRateLimits {
     for raw_line in tail.split(|&byte| byte == b'\n').rev() {
         let Ok(line) = std::str::from_utf8(raw_line) else {
             continue;
