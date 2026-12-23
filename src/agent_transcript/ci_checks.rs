@@ -8,15 +8,24 @@
 //! Efficiency & quota safety invariants:
 //! - Every GitHub GET sends `If-None-Match` when an `ETag` is cached (`304 Not
 //!   Modified` costs 0 API quota and positively refreshes `confirmed`).
+//! - Process-wide call budget: at most `MAX_PAID_PER_HOUR` (600) paid
+//!   (non-304) calls per rolling hour, paced via a token bucket (`PAID_BURST`
+//!   = 40) so quota is spent evenly, plus a total-call cap of
+//!   `MAX_TOTAL_PER_MINUTE` (30/min, `MAX_TOTAL_PER_HOUR` = 1800/hr) including
+//!   free `304`s so curl process spawns stay bounded on loaded hosts.
 //! - Every response updates a process-wide rate-limit guard: if
-//!   `X-RateLimit-Remaining < 500` or status is `403`/`429` with a rate-limit
-//!   header, all polling pauses until `X-RateLimit-Reset` (or bounded backoff,
-//!   starting at 60s up to 15 min for secondary limits) while serving cached
-//!   snapshots.
+//!   `X-RateLimit-Remaining` falls below half of `X-RateLimit-Limit` (2500 of
+//!   5000) or status is `403`/`429` with a rate-limit header, all polling
+//!   pauses until `X-RateLimit-Reset` (or bounded backoff, starting at 60s up
+//!   to 15 min for secondary limits) while serving cached snapshots with their
+//!   honest age (`STALE_ANSWER`).
 //! - Polling is demand-only (`WANTED_FOR = 60s`), deduplicated process-wide by
 //!   canonical key (`pr:owner/repo#N` / `run:owner/repo/ID`), bounded to
-//!   `MAX_FETCHES = 2` concurrent workers, and stops permanently once a PR is
-//!   merged/closed, all commit check-runs complete, or a workflow run completes.
+//!   `MAX_FETCHES = 2` concurrent workers, scales refresh intervals with the
+//!   number of wanted checks while keeping the most recently opened session
+//!   hot, skips `/jobs` on background-only running workflows, and stops
+//!   permanently once a PR is merged/closed, all commit check-runs complete,
+//!   or a workflow run completes.
 //! - Cache slots are classified into `Held::{Finished, Inactive, Current, Unknown}` using
 //!   the transcript record clock (not wall clock) so evicted ancient PRs never
 //!   resurrect as pending, confirmed non-active checks unpin on earlier turns,
@@ -24,7 +33,7 @@
 //!   stale answers degrade to `Unknown`.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read as _, Write as _};
 use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -59,8 +68,30 @@ const CACHED_CHECKS: usize = 512;
 /// so a busy 24h session never thrashes evicted finished PRs/runs back into
 /// GitHub polling.
 const KNOWN_FINISHED: usize = 2048;
-/// Minimum remaining GitHub core quota before pausing all polling.
-const RATE_LIMIT_RESERVE: u32 = 500;
+/// Default GitHub REST core limit assumed when `X-RateLimit-Limit` is omitted.
+const DEFAULT_RATE_LIMIT_LIMIT: u32 = 5000;
+/// Rolling window for the process-wide paid GitHub API call budget.
+const PAID_BUDGET_WINDOW: Duration = Duration::from_secs(3600);
+/// Maximum paid (non-304) GitHub API calls per rolling hour across the process.
+const MAX_PAID_PER_HOUR: usize = 600;
+/// Small burst capacity for the paid-call token bucket so paid calls are
+/// spread evenly across the hour instead of spent in the first minutes.
+const PAID_BURST: f64 = 40.0;
+/// Steady-state paid token refill rate (`MAX_PAID_PER_HOUR / 3600s` = 1 / 6s).
+const PAID_REFILL_PER_SEC: f64 = (MAX_PAID_PER_HOUR as f64) / 3600.0;
+/// Rolling 1-minute window for total GitHub API calls (paid + free 304s).
+const TOTAL_MINUTE_WINDOW: Duration = Duration::from_secs(60);
+/// Maximum total GitHub API calls (paid + 304) per rolling minute.
+const MAX_TOTAL_PER_MINUTE: usize = 30;
+/// Maximum total GitHub API calls (paid + 304) per rolling hour.
+const MAX_TOTAL_PER_HOUR: usize = 1800;
+/// Burst capacity for the total-call token bucket (refills at 30/min = 0.5/s).
+const TOTAL_BURST: f64 = 20.0;
+/// Steady-state total token refill rate (`MAX_TOTAL_PER_MINUTE / 60s`).
+const TOTAL_REFILL_PER_SEC: f64 = (MAX_TOTAL_PER_MINUTE as f64) / 60.0;
+/// Per-wanted-slot refresh spacing derived from the 600 paid/hr budget
+/// (~2 calls per poll => 12s per wanted slot, floored at `STATUS_REFRESH`).
+const SCALED_REFRESH_PER_SLOT_SECS: u64 = 12;
 /// How long after a page lists an entry its status is kept fresh.
 const WANTED_FOR: Duration = Duration::from_secs(60);
 /// Minimum interval between polls for an unfinished check.
@@ -189,10 +220,25 @@ impl Clock for SystemClock {
 struct HttpResponse {
     status: u16,
     etag: Option<String>,
+    rate_limit_limit: Option<u32>,
     rate_limit_remaining: Option<u32>,
     rate_limit_reset_secs: Option<u64>,
     retry_after_secs: Option<u64>,
     body: Vec<u8>,
+}
+
+/// Reserve threshold: pause polling while `X-RateLimit-Remaining` is strictly
+/// below half of `X-RateLimit-Limit` (2500 of 5000).
+fn rate_limit_reserve(limit: Option<u32>) -> u32 {
+    limit.filter(|&l| l > 0).unwrap_or(DEFAULT_RATE_LIMIT_LIMIT) / 2
+}
+
+/// Minimum refresh interval for non-hot wanted slots, scaling with the number
+/// of active wanted checks so polling stays within the hourly paid budget.
+fn scaled_refresh_interval(active_wanted: usize) -> Duration {
+    STATUS_REFRESH.max(Duration::from_secs(
+        (active_wanted as u64).saturating_mul(SCALED_REFRESH_PER_SLOT_SECS),
+    ))
 }
 
 #[derive(Debug)]
@@ -510,6 +556,7 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, HttpError> {
             continue;
         }
         let mut etag = None;
+        let mut rate_limit_limit = None;
         let mut rate_limit_remaining = None;
         let mut rate_limit_reset_secs = None;
         let mut retry_after_secs = None;
@@ -520,6 +567,8 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, HttpError> {
             let value = value.trim();
             if name.eq_ignore_ascii_case("etag") && etag_safe(value) {
                 etag = Some(value.to_owned());
+            } else if name.eq_ignore_ascii_case("x-ratelimit-limit") {
+                rate_limit_limit = value.parse::<u32>().ok();
             } else if name.eq_ignore_ascii_case("x-ratelimit-remaining") {
                 rate_limit_remaining = value.parse::<u32>().ok();
             } else if name.eq_ignore_ascii_case("x-ratelimit-reset") {
@@ -531,6 +580,7 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, HttpError> {
         return Ok(HttpResponse {
             status,
             etag,
+            rate_limit_limit,
             rate_limit_remaining,
             rate_limit_reset_secs,
             retry_after_secs,
@@ -2222,6 +2272,17 @@ enum Held {
     Unknown,
 }
 
+/// Caller demand class for CI check refreshes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Demand {
+    /// Interactive `agent.transcript` page opened by a client (shows check
+    /// cards and job details; prioritized ahead of background-only probes).
+    Opened,
+    /// Background count probe (`AgentInfo.background_work`); only needs the
+    /// running count, not job details while a workflow is still running.
+    Background,
+}
+
 #[derive(Debug, Clone)]
 struct CheckSlot {
     kind: SlotKind,
@@ -2237,6 +2298,13 @@ struct CheckSlot {
     fetching: bool,
     used: Instant,
     wanted: Instant,
+    /// Monotonic sequence bumped each time this slot is marked wanted so ties
+    /// at the same clock instant still order most-recently-requested first.
+    wanted_seq: u64,
+    /// When an interactive `agent.transcript` page last listed this slot.
+    opened_at: Option<Instant>,
+    /// Monotonic sequence bumped when an interactive page lists this slot.
+    opened_seq: u64,
     /// True while the most recent transcript listing kept this slot visible or
     /// tallied; cleared when a listing observes the slot is hidden so an
     /// unexpired prior visible `wanted` lease cannot bypass
@@ -2275,6 +2343,9 @@ impl CheckSlot {
             fetching: false,
             used: now,
             wanted: now,
+            wanted_seq: 0,
+            opened_at: None,
+            opened_seq: 0,
             visible_wanted: true,
             hidden_revalidation_due: false,
             consecutive_errors: 0,
@@ -2439,6 +2510,19 @@ impl CheckSlot {
         }
     }
 
+    fn has_recent_open(&self, now: Instant) -> bool {
+        self.opened_at
+            .is_some_and(|at| now.saturating_duration_since(at) < WANTED_FOR)
+    }
+
+    fn priority_key(&self, now: Instant) -> (bool, u64, u64) {
+        (self.has_recent_open(now), self.opened_seq, self.wanted_seq)
+    }
+
+    fn is_active_wanted(&self, now: Instant) -> bool {
+        !self.finished && self.visible_wanted && now.duration_since(self.wanted) < WANTED_FOR
+    }
+
     fn refresh_interval(&self) -> Duration {
         if self.consecutive_errors == 0 {
             STATUS_REFRESH
@@ -2448,14 +2532,14 @@ impl CheckSlot {
         }
     }
 
-    fn due(&self, now: Instant) -> bool {
+    fn due_with_interval(&self, now: Instant, min_interval: Duration) -> bool {
         !self.fetching
             && !self.finished
             && self.attempted.is_none_or(|at| {
                 let visible_due =
                     self.visible_wanted && now.duration_since(self.wanted) < WANTED_FOR;
                 (visible_due || self.hidden_revalidation_due)
-                    && now.duration_since(at) >= self.refresh_interval()
+                    && now.duration_since(at) >= self.refresh_interval().max(min_interval)
             })
     }
 
@@ -2951,16 +3035,126 @@ impl SecondaryRateLimitState {
 /// Orthogonal rate-limit observation produced by inspecting an HTTP response.
 /// A response can BOTH deliver a valid semantic outcome (`200`, `304`, or an
 /// explicit permission `403`) AND trigger a proactive primary-quota pause
-/// (`remaining < RATE_LIMIT_RESERVE`) for subsequent requests.
+/// (`remaining < rate_limit_reserve`) for subsequent requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RateLimitObservation {
     /// True iff the HTTP response itself was a rate-limit rejection (`429`,
     /// primary-exhausted `403`, `403` with `Retry-After`, or secondary-limit
     /// `403`). False for `200`/`304`/`404` and ordinary permission `403`s even
-    /// when `X-RateLimit-Remaining < RATE_LIMIT_RESERVE`.
+    /// when `X-RateLimit-Remaining < rate_limit_reserve`.
     response_throttled: bool,
     /// True iff the poller is globally paused after recording this response.
     global_paused: bool,
+}
+
+/// Process-wide GitHub API call budget: caps paid (non-304) calls at
+/// `MAX_PAID_PER_HOUR` per rolling hour (paced via a token bucket with burst
+/// `PAID_BURST`) and caps total calls (paid + free `304`s) at
+/// `MAX_TOTAL_PER_MINUTE` per rolling minute and `MAX_TOTAL_PER_HOUR` per
+/// rolling hour.
+struct CallBudget {
+    paid_hour: VecDeque<Instant>,
+    total_minute: VecDeque<Instant>,
+    total_hour: VecDeque<Instant>,
+    paid_tokens: f64,
+    total_tokens: f64,
+    last_refill: Option<Instant>,
+    in_flight: usize,
+    /// Tests of the cache itself load hundreds of checks at one instant.
+    #[cfg(test)]
+    unmetered: bool,
+}
+
+impl Default for CallBudget {
+    fn default() -> Self {
+        Self {
+            paid_hour: VecDeque::new(),
+            total_minute: VecDeque::new(),
+            total_hour: VecDeque::new(),
+            paid_tokens: PAID_BURST,
+            total_tokens: TOTAL_BURST,
+            last_refill: None,
+            in_flight: 0,
+            #[cfg(test)]
+            unmetered: false,
+        }
+    }
+}
+
+impl CallBudget {
+    fn prune_and_refill(&mut self, now: Instant) {
+        while self
+            .paid_hour
+            .front()
+            .is_some_and(|&at| now.saturating_duration_since(at) >= PAID_BUDGET_WINDOW)
+        {
+            self.paid_hour.pop_front();
+        }
+        while self
+            .total_minute
+            .front()
+            .is_some_and(|&at| now.saturating_duration_since(at) >= TOTAL_MINUTE_WINDOW)
+        {
+            self.total_minute.pop_front();
+        }
+        while self
+            .total_hour
+            .front()
+            .is_some_and(|&at| now.saturating_duration_since(at) >= PAID_BUDGET_WINDOW)
+        {
+            self.total_hour.pop_front();
+        }
+        match self.last_refill {
+            None => self.last_refill = Some(now),
+            Some(prev) => {
+                let elapsed = now.saturating_duration_since(prev).as_secs_f64();
+                if elapsed > 0.0 {
+                    self.paid_tokens =
+                        (self.paid_tokens + elapsed * PAID_REFILL_PER_SEC).min(PAID_BURST);
+                    self.total_tokens =
+                        (self.total_tokens + elapsed * TOTAL_REFILL_PER_SEC).min(TOTAL_BURST);
+                    self.last_refill = Some(now);
+                }
+            }
+        }
+    }
+
+    fn can_start_request(&mut self, now: Instant) -> bool {
+        #[cfg(test)]
+        if self.unmetered {
+            return true;
+        }
+        self.prune_and_refill(now);
+        let inflight = self.in_flight;
+        let inflight_f = inflight as f64;
+        self.paid_hour.len() + inflight < MAX_PAID_PER_HOUR
+            && self.total_minute.len() + inflight < MAX_TOTAL_PER_MINUTE
+            && self.total_hour.len() + inflight < MAX_TOTAL_PER_HOUR
+            && (self.paid_tokens - inflight_f) >= 1.0
+            && (self.total_tokens - inflight_f) >= 1.0
+    }
+
+    fn try_reserve(&mut self, now: Instant) -> bool {
+        if !self.can_start_request(now) {
+            return false;
+        }
+        self.in_flight += 1;
+        true
+    }
+
+    fn complete_reservation(&mut self, now: Instant, count_total: bool, paid: bool) {
+        self.prune_and_refill(now);
+        self.in_flight = self.in_flight.saturating_sub(1);
+        if count_total {
+            self.total_minute.push_back(now);
+            self.total_hour.push_back(now);
+            self.total_tokens = (self.total_tokens - 1.0).max(0.0);
+        }
+        if paid {
+            self.paid_hour.push_back(now);
+            self.paid_tokens = (self.paid_tokens - 1.0).max(0.0);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -2975,6 +3169,8 @@ struct CiState {
     /// never suppresses a visible newest-turn card's detail refresh.
     settled_outcome_history: KnownFinished,
     workers: usize,
+    wanted_seq: u64,
+    budget: CallBudget,
     rate_limited_until: Option<Instant>,
     rate_limit_streak: u32,
     primary_rate_limit_generation: u64,
@@ -3050,6 +3246,38 @@ impl CiState {
         }
     }
 
+    fn next_wanted_seq(&mut self) -> u64 {
+        self.wanted_seq = self.wanted_seq.wrapping_add(1);
+        self.wanted_seq
+    }
+
+    fn active_wanted_summary(&self, now: Instant) -> (usize, Option<CheckKey>) {
+        let mut count = 0usize;
+        let mut hottest: Option<((bool, u64, u64), &CheckKey)> = None;
+        for (key, slot) in &self.slots {
+            if slot.is_active_wanted(now) {
+                count += 1;
+                let prio = slot.priority_key(now);
+                if hottest.is_none_or(|(best, _)| prio > best) {
+                    hottest = Some((prio, key));
+                }
+            }
+        }
+        (count, hottest.map(|(_, key)| key.clone()))
+    }
+
+    fn effective_min_interval(
+        active_wanted: usize,
+        hottest_key: Option<&CheckKey>,
+        key: &CheckKey,
+    ) -> Duration {
+        if hottest_key == Some(key) {
+            STATUS_REFRESH
+        } else {
+            scaled_refresh_interval(active_wanted)
+        }
+    }
+
     fn is_rate_limited(&self, now: Instant) -> bool {
         self.rate_limited_until.is_some_and(|until| now < until)
     }
@@ -3066,9 +3294,10 @@ impl CiState {
         now: Instant,
         now_unix_ms: u64,
     ) -> RateLimitObservation {
+        let reserve = rate_limit_reserve(response.rate_limit_limit);
         let low_remaining = response
             .rate_limit_remaining
-            .is_some_and(|rem| rem < RATE_LIMIT_RESERVE);
+            .is_some_and(|rem| rem < reserve);
         let primary_exhausted = response.status == 403 && response.rate_limit_remaining == Some(0);
         let secondary_limit = is_secondary_rate_limit_403(response);
         let response_throttled = response.status == 429
@@ -3201,6 +3430,7 @@ enum CommitEndpointOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FetchStop {
     None,
+    BudgetExhausted,
     RateLimited,
     NoAuth,
 }
@@ -3214,9 +3444,15 @@ impl FetchStop {
         match (self, other) {
             (Self::NoAuth, _) | (_, Self::NoAuth) => Self::NoAuth,
             (Self::RateLimited, _) | (_, Self::RateLimited) => Self::RateLimited,
+            (Self::BudgetExhausted, _) | (_, Self::BudgetExhausted) => Self::BudgetExhausted,
             (Self::None, Self::None) => Self::None,
         }
     }
+}
+
+enum BudgetedGet {
+    Response(Result<HttpResponse, HttpError>),
+    BudgetExhausted,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3278,12 +3514,38 @@ impl CiPoller {
     }
 
     /// The page's checks, at most `MAX_CI_CHECKS`, and the tally of every
-    /// check kept by the same rules, before that cap.
+    /// check kept by the same rules, before that cap (interactive page read).
     fn select_tallied(
         self: &Arc<Self>,
         mentions: Vec<Mention>,
         newest_prompt: Option<usize>,
         newest_record_ms: u64,
+    ) -> (Vec<TranscriptCiCheck>, Tally) {
+        self.select_tallied_with_demand(mentions, newest_prompt, newest_record_ms, Demand::Opened)
+    }
+
+    /// Background-work tally (`AgentInfo.background_work`): lower priority than
+    /// opened `agent.transcript` pages and skips `/jobs` while workflows run.
+    fn select_tallied_background(
+        self: &Arc<Self>,
+        mentions: Vec<Mention>,
+        newest_prompt: Option<usize>,
+        newest_record_ms: u64,
+    ) -> (Vec<TranscriptCiCheck>, Tally) {
+        self.select_tallied_with_demand(
+            mentions,
+            newest_prompt,
+            newest_record_ms,
+            Demand::Background,
+        )
+    }
+
+    fn select_tallied_with_demand(
+        self: &Arc<Self>,
+        mentions: Vec<Mention>,
+        newest_prompt: Option<usize>,
+        newest_record_ms: u64,
+        demand: Demand,
     ) -> (Vec<TranscriptCiCheck>, Tally) {
         if mentions.is_empty() {
             return Default::default();
@@ -3311,9 +3573,9 @@ impl CiPoller {
         };
         let revalidate = |m: &Mention, held: Held| held == Held::Inactive && unknown_recent(m);
 
-        self.list(&candidates, &keep, &revalidate, false);
+        self.list(&candidates, &keep, &revalidate, false, demand);
         self.refresh();
-        let (listed, mut tally) = self.list(&candidates, &keep, &revalidate, true);
+        let (listed, mut tally) = self.list(&candidates, &keep, &revalidate, true, demand);
         self.refresh();
 
         let mut selected: Vec<(&Mention, ListedCheck)> = Vec::with_capacity(listed.len());
@@ -3365,10 +3627,12 @@ impl CiPoller {
         keep: &impl Fn(&Mention, Held) -> bool,
         revalidate: &impl Fn(&Mention, Held) -> bool,
         snapshot: bool,
+        demand: Demand,
     ) -> (Vec<ListedCheck>, Tally) {
         let now = self.clock.now();
         let mut state = lock(&self.state);
         let rate_limited = state.is_rate_limited(now);
+        let (active_wanted, hottest_key) = state.active_wanted_summary(now);
 
         // First collect PRs that will be kept so any known-duplicate workflow
         // runs can be skipped without consuming a `MAX_CI_CHECKS` slot.
@@ -3418,9 +3682,14 @@ impl CiPoller {
                             && revalidate(mention, held)
                             && !slot.has_settled_outcome()
                         {
-                            let ready = slot
-                                .attempted
-                                .is_none_or(|at| now.duration_since(at) >= slot.refresh_interval());
+                            let min_interval = CiState::effective_min_interval(
+                                active_wanted,
+                                hottest_key.as_ref(),
+                                &mention.key,
+                            );
+                            let ready = slot.attempted.is_none_or(|at| {
+                                now.duration_since(at) >= slot.refresh_interval().max(min_interval)
+                            });
                             if ready {
                                 hidden_candidates.push((
                                     slot.attempted,
@@ -3433,12 +3702,18 @@ impl CiPoller {
                 }
                 continue;
             }
+            let seq = state.next_wanted_seq();
             let slot = state
                 .slots
                 .entry(mention.key.clone())
                 .or_insert_with(|| CheckSlot::new(&mention.key, mention, now));
             slot.used = now;
             slot.wanted = now;
+            slot.wanted_seq = seq;
+            if demand == Demand::Opened {
+                slot.opened_at = Some(now);
+                slot.opened_seq = seq;
+            }
             slot.visible_wanted = true;
             slot.hidden_revalidation_due = false;
             if kept == MAX_CI_CHECKS {
@@ -3474,6 +3749,32 @@ impl CiPoller {
         (listed, beyond)
     }
 
+    fn budgeted_get(&self, path: &str, if_none_match: Option<&str>) -> BudgetedGet {
+        {
+            let now = self.clock.now();
+            let mut state = lock(&self.state);
+            if state.is_rate_limited(now)
+                || state.is_auth_disabled(now)
+                || !state.budget.try_reserve(now)
+            {
+                return BudgetedGet::BudgetExhausted;
+            }
+        }
+        let res = self.client.get(path, if_none_match);
+        {
+            let resp_now = self.clock.now();
+            let (count_total, paid) = match &res {
+                Ok(resp) => (true, resp.status != 304),
+                Err(HttpError::NoAuth) => (false, false),
+                Err(HttpError::Transient(_)) => (true, false),
+            };
+            lock(&self.state)
+                .budget
+                .complete_reservation(resp_now, count_total, paid);
+        }
+        BudgetedGet::Response(res)
+    }
+
     fn refresh(self: &Arc<Self>) {
         if !self.background {
             self.drain(false);
@@ -3482,10 +3783,22 @@ impl CiPoller {
         let start = {
             let now = self.clock.now();
             let mut state = lock(&self.state);
-            if state.is_rate_limited(now) || state.is_auth_disabled(now) {
+            if state.is_rate_limited(now)
+                || state.is_auth_disabled(now)
+                || !state.budget.can_start_request(now)
+            {
                 return;
             }
-            let due = state.slots.values().filter(|slot| slot.due(now)).count();
+            let (active_wanted, hottest_key) = state.active_wanted_summary(now);
+            let due = state
+                .slots
+                .iter()
+                .filter(|(key, slot)| {
+                    let min_interval =
+                        CiState::effective_min_interval(active_wanted, hottest_key.as_ref(), key);
+                    slot.due_with_interval(now, min_interval)
+                })
+                .count();
             let start = due.min(MAX_FETCHES.saturating_sub(state.workers));
             state.workers += start;
             start
@@ -3506,22 +3819,48 @@ impl CiPoller {
             let next = {
                 let now = self.clock.now();
                 let mut state = lock(&self.state);
-                if state.is_rate_limited(now) || state.is_auth_disabled(now) {
+                if state.is_rate_limited(now)
+                    || state.is_auth_disabled(now)
+                    || !state.budget.can_start_request(now)
+                {
                     if worker {
                         state.workers -= 1;
                     }
                     return;
                 }
-                let picked = state
+                let (active_wanted, hottest_key) = state.active_wanted_summary(now);
+                // A check an open chat lists but nobody has asked about yet
+                // comes first, then the hottest one, then the longest unasked.
+                let picked_key = state
                     .slots
-                    .iter_mut()
-                    .filter(|(_, slot)| slot.due(now))
-                    .min_by_key(|(_, slot)| slot.attempted)
-                    .map(|(key, slot)| {
+                    .iter()
+                    .filter(|(key, slot)| {
+                        let min_interval = CiState::effective_min_interval(
+                            active_wanted,
+                            hottest_key.as_ref(),
+                            key,
+                        );
+                        slot.due_with_interval(now, min_interval)
+                    })
+                    .min_by_key(|(key, slot)| {
+                        let rank = if slot.attempted.is_none() && slot.has_recent_open(now) {
+                            0
+                        } else if hottest_key.as_ref() == Some(*key) {
+                            1
+                        } else {
+                            2
+                        };
+                        let priority = std::cmp::Reverse(slot.priority_key(now));
+                        (rank, slot.attempted, priority)
+                    })
+                    .map(|(key, _)| key.clone());
+                let picked = picked_key.and_then(|key| {
+                    state.slots.get_mut(&key).map(|slot| {
                         slot.fetching = true;
                         slot.hidden_revalidation_due = false;
-                        (key.clone(), slot.clone())
-                    });
+                        (key, slot.clone())
+                    })
+                });
                 if picked.is_none() && worker {
                     state.workers -= 1;
                 }
@@ -3641,7 +3980,19 @@ impl CiPoller {
         parse: fn(&[u8]) -> Option<P>,
     ) -> FirstPageResponse<P> {
         let etag = cache.etag_for(sha);
-        match self.client.get(path, etag) {
+        let response = match self.budgeted_get(path, etag) {
+            BudgetedGet::Response(res) => res,
+            BudgetedGet::BudgetExhausted => {
+                return FirstPageResponse::Finished(EndpointFetchResult {
+                    outcome: None,
+                    stop: FetchStop::BudgetExhausted,
+                    partial_error: false,
+                    confirmed_at: None,
+                    confirmed_unix_ms: None,
+                });
+            }
+        };
+        match response {
             Ok(resp) => {
                 let resp_now = self.clock.now();
                 let resp_unix_ms = self.clock.unix_ms();
@@ -3829,7 +4180,14 @@ impl CiPoller {
         } else {
             format!("/repos/{repo}/commits/{sha}/check-runs?per_page=100&page={page}")
         };
-        match self.client.get(&path, etag) {
+        let response = match self.budgeted_get(&path, etag) {
+            BudgetedGet::Response(res) => res,
+            BudgetedGet::BudgetExhausted => {
+                *stop = stop.merge(FetchStop::BudgetExhausted);
+                return PageRevalidation::Unavailable;
+            }
+        };
+        match response {
             Ok(resp) => {
                 let at = self.clock.now();
                 let unix_ms = self.clock.unix_ms();
@@ -3979,7 +4337,15 @@ impl CiPoller {
             }
             let page_path =
                 format!("/repos/{repo}/commits/{sha}/check-runs?per_page=100&page={page}");
-            match self.client.get(&page_path, None) {
+            let page_response = match self.budgeted_get(&page_path, None) {
+                BudgetedGet::Response(res) => res,
+                BudgetedGet::BudgetExhausted => {
+                    stop = stop.merge(FetchStop::BudgetExhausted);
+                    stopped_early = true;
+                    break;
+                }
+            };
+            match page_response {
                 Ok(page_resp) => {
                     let p_now = self.clock.now();
                     let p_unix_ms = self.clock.unix_ms();
@@ -4178,7 +4544,13 @@ impl CiPoller {
 
         if need_pr_meta {
             let path = format!("/repos/{repo}/pulls/{number}");
-            match self.client.get(&path, pr.pr_meta.etag.as_deref()) {
+            let meta_response = match self.budgeted_get(&path, pr.pr_meta.etag.as_deref()) {
+                BudgetedGet::Response(res) => res,
+                BudgetedGet::BudgetExhausted => {
+                    return PollOutcome::default();
+                }
+            };
+            match meta_response {
                 Ok(resp) => {
                     let resp_now = self.clock.now();
                     let resp_unix_ms = self.clock.unix_ms();
@@ -4542,6 +4914,7 @@ impl CiPoller {
         run_id: u64,
         slot: &mut CheckSlot,
     ) -> PollOutcome {
+        let has_recent_open = slot.has_recent_open(self.clock.now());
         let SlotKind::WorkflowRun {
             run_meta,
             run_jobs,
@@ -4564,7 +4937,13 @@ impl CiPoller {
         let meta_etag = (!slot.force_meta_refresh)
             .then_some(run_meta.etag.as_deref())
             .flatten();
-        match self.client.get(&meta_path, meta_etag) {
+        let meta_response = match self.budgeted_get(&meta_path, meta_etag) {
+            BudgetedGet::Response(res) => res,
+            BudgetedGet::BudgetExhausted => {
+                return PollOutcome::default();
+            }
+        };
+        match meta_response {
             Ok(resp) => {
                 let resp_now = self.clock.now();
                 let resp_unix_ms = self.clock.unix_ms();
@@ -4682,14 +5061,41 @@ impl CiPoller {
         let pre_meta_attempt = run_meta.data.as_ref().and_then(|meta| meta.run_attempt);
         let pre_meta_status = run_meta.data.as_ref().map(|meta| meta.status);
         let pre_meta_terminal = run_meta.data.as_ref().is_some_and(is_terminal_run_meta);
+        let pre_meta_completed = run_meta.data.as_ref().is_some_and(|meta| meta.completed);
         let pre_meta_superseded = run_meta
             .data
             .as_ref()
             .is_some_and(|meta| workflow_meta_superseded(meta, *max_seen_attempt));
 
+        // While nobody has the session's transcript open (background count only)
+        // and the workflow is still running, `/actions/runs/{id}` already gives
+        // the live status: skip `/jobs`, which mutates on every step and costs
+        // a paid call each poll.
+        if !has_recent_open
+            && meta_confirmed_at.is_some()
+            && !pre_meta_terminal
+            && !pre_meta_completed
+            && !pre_meta_superseded
+        {
+            if let Some((at, unix_ms)) = meta_confirmed_at {
+                slot.confirmed = Some(at);
+                slot.fetched_ms = Some(unix_ms);
+            }
+            slot.consecutive_errors = 0;
+            let wf_status = slot.workflow_wire_status(self.clock.now());
+            slot.note_fresh_status(wf_status);
+            return PollOutcome {
+                clean: !paused_during_run,
+                confirmed_endpoints,
+            };
+        }
+
         let jobs_path = format!("/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100");
-        match self.client.get(&jobs_path, run_jobs.etag.as_deref()) {
-            Ok(resp) => {
+        match self.budgeted_get(&jobs_path, run_jobs.etag.as_deref()) {
+            BudgetedGet::BudgetExhausted => {
+                paused_during_run = true;
+            }
+            BudgetedGet::Response(Ok(resp)) => {
                 let resp_now = self.clock.now();
                 let resp_unix_ms = self.clock.unix_ms();
                 let obs = {
@@ -4747,11 +5153,11 @@ impl CiPoller {
                     }
                 }
             }
-            Err(HttpError::NoAuth) => {
+            BudgetedGet::Response(Err(HttpError::NoAuth)) => {
                 lock(&self.state).auth_disabled_until = Some(self.clock.now() + TOKEN_TTL);
                 jobs_no_auth = true;
             }
-            Err(HttpError::Transient(_)) => {
+            BudgetedGet::Response(Err(HttpError::Transient(_))) => {
                 jobs_error = true;
             }
         }
@@ -4791,8 +5197,11 @@ impl CiPoller {
             };
 
         if can_confirm_unattributed {
-            match self.client.get(&meta_path, None) {
-                Ok(resp) => {
+            match self.budgeted_get(&meta_path, None) {
+                BudgetedGet::BudgetExhausted => {
+                    paused_during_run = true;
+                }
+                BudgetedGet::Response(Ok(resp)) => {
                     let resp_now = self.clock.now();
                     let resp_unix_ms = self.clock.unix_ms();
                     let obs = {
@@ -4841,11 +5250,11 @@ impl CiPoller {
                         }
                     }
                 }
-                Err(HttpError::NoAuth) => {
+                BudgetedGet::Response(Err(HttpError::NoAuth)) => {
                     lock(&self.state).auth_disabled_until = Some(self.clock.now() + TOKEN_TTL);
                     post_meta_no_auth = true;
                 }
-                Err(HttpError::Transient(_)) => {
+                BudgetedGet::Response(Err(HttpError::Transient(_))) => {
                     meta_error = true;
                 }
             }
@@ -5596,6 +6005,18 @@ impl View<'_> {
         self.ci_checks_with(&CI_POLLER)
     }
 
+    /// Background-work CI check tally (`AgentInfo.background_work`): lower
+    /// priority than opened pages and skips `/jobs` on running workflows.
+    pub(super) fn background_ci_checks(
+        &self,
+    ) -> Result<(Vec<TranscriptCiCheck>, Tally), TranscriptError> {
+        let (mentions, newest_prompt, newest_record_ms) = self.ci_mentions()?;
+        if mentions.is_empty() {
+            return Ok(Default::default());
+        }
+        Ok(CI_POLLER.select_tallied_background(mentions, newest_prompt, newest_record_ms))
+    }
+
     fn ci_checks_with(
         &self,
         poller: &Arc<CiPoller>,
@@ -5823,6 +6244,18 @@ pub(super) fn current_agy_checks(
     CI_POLLER.select_tallied(dedup_mentions(mentions), newest_prompt, newest_record_ms)
 }
 
+/// Background-work CI check tally for an `agy` conversation.
+pub(super) fn current_agy_checks_background(
+    mentions: Vec<Mention>,
+    newest_prompt: Option<usize>,
+    newest_record_ms: u64,
+) -> (Vec<TranscriptCiCheck>, Tally) {
+    if mentions.is_empty() {
+        return Default::default();
+    }
+    CI_POLLER.select_tallied_background(dedup_mentions(mentions), newest_prompt, newest_record_ms)
+}
+
 #[cfg(test)]
 pub(super) struct SeededFinishedCheckGuard {
     key: CheckKey,
@@ -5838,7 +6271,7 @@ impl Drop for SeededFinishedCheckGuard {
 
 /// Seeds a permanently finished `PullRequest` slot into `CI_POLLER` for
 /// deterministic offline tests: `select_and_build` renders the cached card
-/// immediately while `slot.due(now)` stays `false` (zero background threads,
+/// immediately while the slot is not due (zero background threads,
 /// zero GitHub API calls). Removed automatically when the guard drops.
 #[cfg(test)]
 pub(super) fn seed_finished_pr_for_test(
@@ -5915,6 +6348,9 @@ pub(super) fn seed_finished_pr_for_test(
         fetching: false,
         used: now,
         wanted: now,
+        wanted_seq: 0,
+        opened_at: None,
+        opened_seq: 0,
         visible_wanted: false,
         hidden_revalidation_due: false,
         consecutive_errors: 0,
@@ -6023,6 +6459,7 @@ mod tests {
         Ok(HttpResponse {
             status: 200,
             etag: Some(etag.to_owned()),
+            rate_limit_limit: None,
             rate_limit_remaining: Some(remaining),
             rate_limit_reset_secs: Some(2_000_000_000),
             retry_after_secs: None,
@@ -6034,6 +6471,7 @@ mod tests {
         Ok(HttpResponse {
             status: 304,
             etag: Some(etag.to_owned()),
+            rate_limit_limit: None,
             rate_limit_remaining: Some(remaining),
             rate_limit_reset_secs: Some(2_000_000_000),
             retry_after_secs: None,
@@ -6256,7 +6694,8 @@ mod tests {
                 return Ok(HttpResponse {
                     status: 200,
                     etag: Some("\"e1\"".into()),
-                    // Below RATE_LIMIT_RESERVE (500): triggers immediate pause!
+                    // Below half of the limit (2500): triggers immediate pause!
+                    rate_limit_limit: None,
                     rate_limit_remaining: Some(420),
                     rate_limit_reset_secs: Some(reset_secs),
                     retry_after_secs: None,
@@ -6269,6 +6708,7 @@ mod tests {
                 return Ok(HttpResponse {
                     status: 429,
                     etag: None,
+                    rate_limit_limit: None,
                     rate_limit_remaining: Some(0),
                     rate_limit_reset_secs: Some(reset_secs + 60),
                     retry_after_secs: Some(60),
@@ -6520,6 +6960,7 @@ mod tests {
             panic!("unexpected path: {path}");
         });
         let poller = Arc::new(CiPoller::new(client, clock, false));
+        lock(&poller.state).budget.unmetered = true;
         let mentions = pr_mentions(CACHED_CHECKS as u64 + 1);
         let read = || poller.select_tallied(mentions.clone(), Some(0), 1_765_000_001_000);
         let (_, mut tally) = read();
@@ -6564,6 +7005,7 @@ mod tests {
         });
         let poller = Arc::new(CiPoller::new(client, clock, false));
         // The newest turn names the completed PR; every older one still runs.
+        lock(&poller.state).budget.unmetered = true;
         let mentions = pr_mentions(completed);
         let read = || poller.select_tallied(mentions.clone(), Some(0), 1_765_000_001_000);
         let completed_id = format!("pr:o/r#{completed}");
@@ -6591,6 +7033,7 @@ mod tests {
             Ok(HttpResponse {
                 status: 429,
                 etag: None,
+                rate_limit_limit: None,
                 rate_limit_remaining: Some(0),
                 rate_limit_reset_secs: Some(1_765_000_000 + 180),
                 retry_after_secs: Some(60),
@@ -6753,6 +7196,7 @@ mod tests {
             panic!("unexpected path: {path}");
         });
         let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        lock(&poller.state).budget.unmetered = true;
 
         // Fill cache beyond CACHED_CHECKS with finished PRs spread over earlier
         // turns, plus 1 brand-new turn later.
@@ -7175,6 +7619,7 @@ mod tests {
             panic!("unexpected path: {path}");
         });
         let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        lock(&poller.state).budget.unmetered = true;
 
         let t0 = 1_765_000_000_000u64;
         let mut mentions = Vec::new();
@@ -7566,6 +8011,7 @@ mod tests {
                 2 => Ok(HttpResponse {
                     status: 404,
                     etag: None,
+                    rate_limit_limit: None,
                     rate_limit_remaining: Some(4500),
                     rate_limit_reset_secs: Some(now_secs + 60),
                     retry_after_secs: None,
@@ -7574,6 +8020,7 @@ mod tests {
                 3 => Ok(HttpResponse {
                     status: 429,
                     etag: None,
+                    rate_limit_limit: None,
                     rate_limit_remaining: Some(0),
                     rate_limit_reset_secs: Some(now_secs + 30),
                     retry_after_secs: Some(30),
@@ -7582,6 +8029,7 @@ mod tests {
                 4 => Ok(HttpResponse {
                     status: 200,
                     etag: Some("\"low\"".into()),
+                    rate_limit_limit: None,
                     rate_limit_remaining: Some(300),
                     rate_limit_reset_secs: Some(now_secs + 40),
                     retry_after_secs: None,
@@ -7593,6 +8041,7 @@ mod tests {
                 _ => Ok(HttpResponse {
                     status: 500,
                     etag: None,
+                    rate_limit_limit: None,
                     rate_limit_remaining: Some(4500),
                     rate_limit_reset_secs: Some(now_secs + 60),
                     retry_after_secs: None,
@@ -8110,6 +8559,7 @@ mod tests {
             panic!("unexpected path: {path}");
         });
         let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        lock(&poller.state).budget.unmetered = true;
 
         // 100 distinct PRs across active agents (> old 64-entry LRU cap).
         let mentions = pr_mentions(100);
@@ -8250,6 +8700,7 @@ mod tests {
                 return Ok(HttpResponse {
                     status: 404,
                     etag: None,
+                    rate_limit_limit: None,
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: None,
@@ -8507,6 +8958,7 @@ mod tests {
                 return Ok(HttpResponse {
                     status: 403,
                     etag: None,
+                    rate_limit_limit: None,
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: None,
@@ -8826,7 +9278,7 @@ mod tests {
                 }
                 return ok_json(
                     "\"p2\"",
-                    499,
+                    2499,
                     pr_body("Head move pause", "open", false, "bbbb2222"),
                 );
             }
@@ -8866,7 +9318,7 @@ mod tests {
         assert_eq!(first[0].total, 1);
         assert_eq!(first[0].fetched_ms, Some(1_765_000_000_000));
 
-        // Advance past PR_META_REFRESH: PR metadata announces bbbb2222 with remaining=499 (rate-limit pause).
+        // Advance past PR_META_REFRESH: PR metadata announces bbbb2222 with remaining=2499 (rate-limit pause).
         clock.advance(Duration::from_secs(65));
         let second = poller.select_and_build(vec![mention], Some(0), 1_765_000_000_000);
         assert_eq!(second[0].head_sha.as_deref(), Some("bbbb2222"));
@@ -8926,6 +9378,7 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 429,
                         etag: None,
+                        rate_limit_limit: None,
                         rate_limit_remaining: Some(0),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: Some(60),
@@ -8980,6 +9433,7 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 403,
                         etag: None,
+                        rate_limit_limit: None,
                         rate_limit_remaining: Some(4900),
                         rate_limit_reset_secs: Some(1_765_003_500),
                         retry_after_secs: None,
@@ -9028,6 +9482,7 @@ mod tests {
                 return Ok(HttpResponse {
                     status: 404,
                     etag: None,
+                    rate_limit_limit: None,
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: None,
@@ -9309,6 +9764,7 @@ mod tests {
                     1 => Ok(HttpResponse {
                         status: 403,
                         etag: None,
+                        rate_limit_limit: None,
                         rate_limit_remaining: Some(4900),
                         rate_limit_reset_secs: Some(2_000_000_000),
                         retry_after_secs: None,
@@ -9419,6 +9875,7 @@ mod tests {
                     return Ok(HttpResponse {
                         status: deny_status,
                         etag: None,
+                        rate_limit_limit: None,
                         rate_limit_remaining: Some(4900),
                         rate_limit_reset_secs: Some(2_000_000_000),
                         retry_after_secs: None,
@@ -9508,6 +9965,7 @@ mod tests {
                         return Ok(HttpResponse {
                             status,
                             etag: None,
+                            rate_limit_limit: None,
                             rate_limit_remaining: Some(4900),
                             rate_limit_reset_secs: Some(1_765_003_500),
                             retry_after_secs: None,
@@ -10340,6 +10798,7 @@ mod tests {
             panic!("unexpected path: {path}");
         });
         let poller = Arc::new(CiPoller::new(client, clock, false));
+        lock(&poller.state).budget.unmetered = true;
         let mentions = pr_mentions(MAX_CI_CHECKS as u64 + 3);
         let (cards, tally) = poller.select_tallied(mentions, Some(0), 1_765_000_001_000);
         assert_eq!(cards.len(), MAX_CI_CHECKS);
@@ -10360,14 +10819,14 @@ mod tests {
 
     #[test]
     fn p1_1_completed_workflow_jobs_crossing_quota_reserve_still_finishes() {
-        // Part A: Completed standalone workflow whose final /jobs HTTP 200 crosses quota reserve (499).
+        // Part A: Completed standalone workflow whose final /jobs HTTP 200 crosses quota reserve (2499).
         {
             let clock = FakeClock::new(1_765_000_000_000);
             let (client, calls, _, _) = MockGitHub::build(|path, _, _| {
                 if path == "/repos/o/r/actions/runs/501" {
                     return ok_json(
                         "\"r501\"",
-                        500,
+                        2500,
                         json!({
                             "name": "Release",
                             "display_title": "Release",
@@ -10383,7 +10842,8 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 200,
                         etag: Some("\"j501\"".into()),
-                        rate_limit_remaining: Some(499),
+                        rate_limit_limit: None,
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_300),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&json!({
@@ -10434,21 +10894,21 @@ mod tests {
             assert_eq!(calls.load(Ordering::SeqCst), 2);
         }
 
-        // Part B: Open PR whose final /status HTTP 200 completes all checks AND crosses quota reserve (499).
+        // Part B: Open PR whose final /status HTTP 200 completes all checks AND crosses quota reserve (2499).
         {
             let clock = FakeClock::new(1_765_000_000_000);
             let (client, calls, _, _) = MockGitHub::build(|path, _, _| {
                 if path == "/repos/o/r/pulls/1" {
                     return ok_json(
                         "\"p1\"",
-                        501,
+                        2501,
                         pr_body("PR Final", "open", false, "bbbb2222"),
                     );
                 }
                 if path.starts_with("/repos/o/r/commits/bbbb2222/check-runs") {
                     return ok_json(
                         "\"cr1\"",
-                        500,
+                        2500,
                         json!({"total_count": 1, "check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}]}),
                     );
                 }
@@ -10456,7 +10916,8 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 200,
                         etag: Some("\"cs1\"".into()),
-                        rate_limit_remaining: Some(499),
+                        rate_limit_limit: None,
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_300),
                         retry_after_secs: None,
                         body: serde_json::to_vec(
@@ -10782,7 +11243,8 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 200,
                         etag: Some("\"p1-merged\"".into()),
-                        rate_limit_remaining: Some(499),
+                        rate_limit_limit: None,
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_125),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&pr_body("Matrix PR", "closed", true, "aaaa1111"))
@@ -10814,6 +11276,7 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 500,
                         etag: None,
+                        rate_limit_limit: None,
                         rate_limit_remaining: Some(4900),
                         rate_limit_reset_secs: Some(2_000_000_000),
                         retry_after_secs: None,
@@ -10852,7 +11315,7 @@ mod tests {
         assert!(!lock(&poller.state).slots[&mention.key].finished);
         assert_eq!(calls.load(Ordering::SeqCst), 4);
 
-        // Phase 1 (t=65s): PR merges and metadata crosses primary quota reserve (remaining=499).
+        // Phase 1 (t=65s): PR merges and metadata crosses primary quota reserve (remaining=2499).
         phase.store(1, Ordering::SeqCst);
         clock.advance(Duration::from_secs(65));
         let p1 = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_010);
@@ -10912,6 +11375,7 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 429,
                         etag: None,
+                        rate_limit_limit: None,
                         rate_limit_remaining: Some(4900),
                         rate_limit_reset_secs: Some(1_765_003_500),
                         retry_after_secs: None,
@@ -11023,7 +11487,7 @@ mod tests {
 
     #[test]
     fn p1_6_permission_denial_403_below_quota_reserve_clears_stale_source_and_pauses() {
-        // Part A: Commit Statuses returns permission 403 with remaining=499 after prior failure.
+        // Part A: Commit Statuses returns permission 403 with remaining=2499 after prior failure.
         {
             let clock = FakeClock::new(1_765_000_000_000);
             let denied = Arc::new(AtomicUsize::new(0));
@@ -11041,11 +11505,11 @@ mod tests {
                 }
                 if path.starts_with("/repos/o/r/commits/aaaa1111/check-runs") {
                     if inm == Some("\"cr1\"") {
-                        return not_modified("\"cr1\"", 500);
+                        return not_modified("\"cr1\"", 2500);
                     }
                     return ok_json(
                         "\"cr1\"",
-                        500,
+                        2500,
                         json!({"check_runs": [{"id": 1, "name": "ci", "status": "in_progress"}]}),
                     );
                 }
@@ -11053,7 +11517,7 @@ mod tests {
                     if denied_c.load(Ordering::SeqCst) == 0 {
                         return ok_json(
                             "\"cs-fail\"",
-                            500,
+                            2500,
                             json!({
                                 "state": "failure",
                                 "total_count": 1,
@@ -11064,7 +11528,8 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 403,
                         etag: None,
-                        rate_limit_remaining: Some(499),
+                        rate_limit_limit: None,
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_300),
                         retry_after_secs: None,
                         body: b"{\"message\":\"Resource not accessible by integration\"}".to_vec(),
@@ -11099,7 +11564,7 @@ mod tests {
             assert!(!lock(&poller.state).slots[&mention.key].finished);
         }
 
-        // Part B: Check Runs returns permission 403 with remaining=499 after prior failure.
+        // Part B: Check Runs returns permission 403 with remaining=2499 after prior failure.
         {
             let clock = FakeClock::new(1_765_000_000_000);
             let denied = Arc::new(AtomicUsize::new(0));
@@ -11119,14 +11584,15 @@ mod tests {
                     if denied_c.load(Ordering::SeqCst) == 0 {
                         return ok_json(
                             "\"cr-fail\"",
-                            500,
+                            2500,
                             json!({"check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "failure"}]}),
                         );
                     }
                     return Ok(HttpResponse {
                         status: 403,
                         etag: None,
-                        rate_limit_remaining: Some(499),
+                        rate_limit_limit: None,
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_300),
                         retry_after_secs: None,
                         body: b"{\"message\":\"Resource not accessible by integration\"}".to_vec(),
@@ -11135,7 +11601,7 @@ mod tests {
                 if path.starts_with("/repos/o/r/commits/bbbb2222/status") {
                     return ok_json(
                         "\"cs-pend\"",
-                        500,
+                        2500,
                         json!({
                             "state": "pending",
                             "total_count": 1,
@@ -11384,6 +11850,7 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 500,
                         etag: None,
+                        rate_limit_limit: None,
                         rate_limit_remaining: Some(4900),
                         rate_limit_reset_secs: Some(2_000_000_000),
                         retry_after_secs: None,
@@ -11695,8 +12162,8 @@ mod tests {
                 // Advance clock by 0..=14s per request to exercise slow polls too.
                 clock_c.advance(Duration::from_secs(r_quota % 15));
                 let rem: u32 = match r_quota % 7 {
-                    0 => 499, // proactive primary quota reserve
-                    1 => 500,
+                    0 => 2499, // proactive primary quota reserve
+                    1 => 2500,
                     _ => 4900,
                 };
                 let reset_secs = clock_c.unix_ms() / 1000 + 45;
@@ -11719,6 +12186,7 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 200,
                         etag: Some(format!("\"pm-{idx}\"")),
+                        rate_limit_limit: None,
                         rate_limit_remaining: Some(rem),
                         rate_limit_reset_secs: Some(reset_secs),
                         retry_after_secs: None,
@@ -11735,6 +12203,7 @@ mod tests {
                             return Ok(HttpResponse {
                                 status: 403,
                                 etag: None,
+                                rate_limit_limit: None,
                                 rate_limit_remaining: Some(rem),
                                 rate_limit_reset_secs: Some(reset_secs),
                                 retry_after_secs: None,
@@ -11783,6 +12252,7 @@ mod tests {
                             return Ok(HttpResponse {
                                 status: 500,
                                 etag: None,
+                                rate_limit_limit: None,
                                 rate_limit_remaining: Some(rem),
                                 rate_limit_reset_secs: Some(reset_secs),
                                 retry_after_secs: None,
@@ -11794,6 +12264,7 @@ mod tests {
                             return Ok(HttpResponse {
                                 status: 200,
                                 etag: Some(format!("\"cr-ok-{idx}\"")),
+                                rate_limit_limit: None,
                                 rate_limit_remaining: Some(rem),
                                 rate_limit_reset_secs: Some(reset_secs),
                                 retry_after_secs: None,
@@ -11841,6 +12312,7 @@ mod tests {
                             return Ok(HttpResponse {
                                 status: 200,
                                 etag: Some(format!("\"cr-run-{idx}\"")),
+                                rate_limit_limit: None,
                                 rate_limit_remaining: Some(rem),
                                 rate_limit_reset_secs: Some(reset_secs),
                                 retry_after_secs: None,
@@ -11862,6 +12334,7 @@ mod tests {
                             return Ok(HttpResponse {
                                 status: 403,
                                 etag: None,
+                                rate_limit_limit: None,
                                 rate_limit_remaining: Some(rem),
                                 rate_limit_reset_secs: Some(reset_secs),
                                 retry_after_secs: None,
@@ -11873,6 +12346,7 @@ mod tests {
                             return Ok(HttpResponse {
                                 status: 429,
                                 etag: None,
+                                rate_limit_limit: None,
                                 rate_limit_remaining: Some(4900),
                                 rate_limit_reset_secs: Some(reset_secs + 3000),
                                 retry_after_secs: None,
@@ -11884,6 +12358,7 @@ mod tests {
                             return Ok(HttpResponse {
                                 status: 200,
                                 etag: Some(format!("\"cs-f-{idx}\"")),
+                                rate_limit_limit: None,
                                 rate_limit_remaining: Some(rem),
                                 rate_limit_reset_secs: Some(reset_secs),
                                 retry_after_secs: None,
@@ -11899,6 +12374,7 @@ mod tests {
                             return Ok(HttpResponse {
                                 status: 200,
                                 etag: Some(format!("\"cs-p-{idx}\"")),
+                                rate_limit_limit: None,
                                 rate_limit_remaining: Some(rem),
                                 rate_limit_reset_secs: Some(reset_secs),
                                 retry_after_secs: None,
@@ -11914,6 +12390,7 @@ mod tests {
                             return Ok(HttpResponse {
                                 status: 200,
                                 etag: Some(format!("\"cs-ok-{idx}\"")),
+                                rate_limit_limit: None,
                                 rate_limit_remaining: Some(rem),
                                 rate_limit_reset_secs: Some(reset_secs),
                                 retry_after_secs: None,
@@ -11941,6 +12418,7 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 200,
                         etag: Some(format!("\"rm-{idx}\"")),
+                        rate_limit_limit: None,
                         rate_limit_remaining: Some(rem),
                         rate_limit_reset_secs: Some(reset_secs),
                         retry_after_secs: None,
@@ -11968,6 +12446,7 @@ mod tests {
                             return Ok(HttpResponse {
                                 status: 403,
                                 etag: None,
+                                rate_limit_limit: None,
                                 rate_limit_remaining: Some(rem),
                                 rate_limit_reset_secs: Some(reset_secs),
                                 retry_after_secs: None,
@@ -11994,6 +12473,7 @@ mod tests {
                             return Ok(HttpResponse {
                                 status: 200,
                                 etag: Some(format!("\"rj-{idx}\"")),
+                                rate_limit_limit: None,
                                 rate_limit_remaining: Some(rem),
                                 rate_limit_reset_secs: Some(reset_secs),
                                 retry_after_secs: None,
@@ -12180,7 +12660,7 @@ mod tests {
     fn r2_p1_1_stale_dropped_source_never_finishes_merged_pr_under_quota_pause() {
         // Review [1] P1: At t=0 open PR has failed Check Run + pending external status.
         // At t=30 Check Runs returns HTTP 500, external status succeeds.
-        // At t=95 PR metadata reports merged with remaining=499 (pausing further requests)
+        // At t=95 PR metadata reports merged with remaining=2499 (pausing further requests)
         // after the failed Check Runs snapshot has expired. Must NOT mark finished=true
         // from the partial green rollup; after quota pause lifts it must recover Failed.
         let clock = FakeClock::new(1_765_000_000_000);
@@ -12203,7 +12683,8 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 200,
                         etag: Some("\"p1-merged\"".into()),
-                        rate_limit_remaining: Some(499),
+                        rate_limit_limit: None,
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_140),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&pr_body(
@@ -12222,6 +12703,7 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 500,
                         etag: None,
+                        rate_limit_limit: None,
                         rate_limit_remaining: Some(4900),
                         rate_limit_reset_secs: Some(2_000_000_000),
                         retry_after_secs: None,
@@ -12285,7 +12767,7 @@ mod tests {
         let p1 = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_010);
         assert_eq!(p1[0].status, TranscriptCiCheckStatus::Failed);
 
-        // t=95: Check Runs from t=0 has expired (>=90s); PR metadata reports merged with remaining=499.
+        // t=95: Check Runs from t=0 has expired (>=90s); PR metadata reports merged with remaining=2499.
         phase.store(2, Ordering::SeqCst);
         clock.advance(Duration::from_secs(65));
         let p2 = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_010);
@@ -12310,14 +12792,14 @@ mod tests {
     fn r2_p1_2_completed_101_job_workflow_uses_authoritative_run_meta_conclusion() {
         // Review [2] P1: Completed 101-job matrix workflow reports conclusion=failure;
         // page 1 of /jobs returns 100 passing jobs with total_count=101 and crosses
-        // primary reserve (500 -> 499). Authoritative run_meta conclusion (Failed) must
+        // primary reserve (2500 -> 2499). Authoritative run_meta conclusion (Failed) must
         // win over partial page-1 jobs both immediately and at t=91s.
         let clock = FakeClock::new(1_765_000_000_000);
         let (client, calls, _, _) = MockGitHub::build(|path, _, _| {
             if path == "/repos/o/r/actions/runs/601" {
                 return ok_json(
                     "\"r601\"",
-                    500,
+                    2500,
                     json!({
                         "name": "Matrix CI",
                         "display_title": "Matrix CI",
@@ -12342,7 +12824,8 @@ mod tests {
                 return Ok(HttpResponse {
                     status: 200,
                     etag: Some("\"j601\"".into()),
-                    rate_limit_remaining: Some(499),
+                    rate_limit_limit: None,
+                    rate_limit_remaining: Some(2499),
                     rate_limit_reset_secs: Some(1_765_000_300),
                     retry_after_secs: None,
                     body: serde_json::to_vec(&json!({
@@ -12437,6 +12920,7 @@ mod tests {
                 return Ok(HttpResponse {
                     status: 503,
                     etag: None,
+                    rate_limit_limit: None,
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: None,
@@ -12515,6 +12999,7 @@ mod tests {
                 return Ok(HttpResponse {
                     status: 403,
                     etag: None,
+                    rate_limit_limit: None,
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: None,
@@ -12525,6 +13010,7 @@ mod tests {
                 return Ok(HttpResponse {
                     status: 429,
                     etag: None,
+                    rate_limit_limit: None,
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: Some(120),
@@ -12638,6 +13124,7 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 500,
                         etag: None,
+                        rate_limit_limit: None,
                         rate_limit_remaining: Some(4900),
                         rate_limit_reset_secs: Some(2_000_000_000),
                         retry_after_secs: None,
@@ -12708,6 +13195,7 @@ mod tests {
             &|_, _| true,
             &|_, _| false,
             false,
+            Demand::Opened,
         );
         release_tx.send(()).expect("release worker");
         let _ = handle.join().expect("worker joined");
@@ -13056,6 +13544,7 @@ mod tests {
                 return Ok(HttpResponse {
                     status: 429,
                     etag: None,
+                    rate_limit_limit: None,
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: None,
@@ -13152,6 +13641,7 @@ mod tests {
                 return Ok(HttpResponse {
                     status: 429,
                     etag: None,
+                    rate_limit_limit: None,
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: Some(120),
@@ -13217,7 +13707,7 @@ mod tests {
     fn r3_p1_1_workflow_rerun_attempt_mismatch_projects_running_and_refreshes_meta() {
         // Review [1] P1: Rerun a failed GitHub Actions workflow between metadata GET
         // (run_attempt=1, status=completed, conclusion=failure) and jobs GET
-        // (run_attempt=2, status=in_progress, crossing primary reserve 500 -> 499).
+        // (run_attempt=2, status=in_progress, crossing primary reserve 2500 -> 2499).
         // Must project Running (not stale Failed), stay finished=false, and refresh
         // metadata once cooldown lifts to report Passed when attempt 2 succeeds.
         let clock = FakeClock::new(1_765_000_000_000);
@@ -13229,7 +13719,7 @@ mod tests {
                 if p == 0 {
                     return ok_json(
                         "\"rm-a1\"",
-                        500,
+                        2500,
                         json!({
                             "name": "CI",
                             "display_title": "CI",
@@ -13265,7 +13755,8 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 200,
                         etag: Some("\"rj-a2-run\"".into()),
-                        rate_limit_remaining: Some(499),
+                        rate_limit_limit: None,
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&json!({
@@ -13344,7 +13835,7 @@ mod tests {
             position: 2,
         };
 
-        // Poll 1: meta is attempt 1 completed/failure, jobs is attempt 2 in_progress (499 remaining).
+        // Poll 1: meta is attempt 1 completed/failure, jobs is attempt 2 in_progress (2499 remaining).
         let p0 = poller.select_and_build(vec![wf1.clone()], Some(0), 1_765_000_000_010);
         assert_eq!(
             p0[0].status,
@@ -13539,6 +14030,7 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 403,
                         etag: None,
+                        rate_limit_limit: None,
                         rate_limit_remaining: Some(4900),
                         rate_limit_reset_secs: Some(2_000_000_000),
                         retry_after_secs: None,
@@ -13564,6 +14056,7 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 403,
                         etag: None,
+                        rate_limit_limit: None,
                         rate_limit_remaining: Some(4900),
                         rate_limit_reset_secs: Some(2_000_000_000),
                         retry_after_secs: None,
@@ -13698,6 +14191,7 @@ mod tests {
                 return Ok(HttpResponse {
                     status: 429,
                     etag: None,
+                    rate_limit_limit: None,
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: Some(120),
@@ -13776,7 +14270,7 @@ mod tests {
     fn r4_p1_1_empty_workflow_jobs_does_not_settle_rerun_and_reconfirms_genuinely_empty() {
         // Round 3 [1] P1: Rerun a failed workflow between metadata GET (attempt 1,
         // completed/failure) and /jobs GET (queued rerun with no materialized jobs yet:
-        // total_count=0, jobs=[], crossing quota reserve 500 -> 499). Must NOT settle on
+        // total_count=0, jobs=[], crossing quota reserve 2500 -> 2499). Must NOT settle on
         // the first empty /jobs response, must force_meta_refresh, and must surface Running
         // -> Passed after cooldown lifts. Also verify a genuinely 0-job terminal workflow
         // settles on a subsequent reconfirming poll.
@@ -13792,7 +14286,7 @@ mod tests {
                 if p == 0 {
                     return ok_json(
                         "\"rm-6001-a1\"",
-                        500,
+                        2500,
                         json!({
                             "name": "CI",
                             "display_title": "CI",
@@ -13844,7 +14338,8 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 200,
                         etag: Some("\"rj-6001-empty\"".into()),
-                        rate_limit_remaining: Some(499),
+                        rate_limit_limit: None,
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&json!({
@@ -13931,7 +14426,7 @@ mod tests {
             position: 2,
         };
 
-        // Part A: Poll 1 sees completed/failure attempt 1 + empty /jobs crossing reserve (499).
+        // Part A: Poll 1 sees completed/failure attempt 1 + empty /jobs crossing reserve (2499).
         let _ = poller.select_and_build(vec![wf1.clone()], Some(0), 1_765_000_000_010);
         assert!(
             !lock(&poller.state).slots[&wf1.key].finished,
@@ -13986,7 +14481,7 @@ mod tests {
     fn r4_p1_2_stale_workflow_meta_refresh_cannot_revive_superseded_attempt() {
         // Round 3 [2] P1: Poll 1 sees failed attempt-1 meta + running attempt-2 jobs.
         // Poll 2 retries: GitHub still serves stale attempt-1 meta, and that response
-        // crosses quota reserve (500 -> 499) so no /jobs GET follows. Must keep
+        // crosses quota reserve (2500 -> 2499) so no /jobs GET follows. Must keep
         // projecting attempt-2 Running while jobs are fresh, degrade to Unknown (NEVER
         // stale attempt-1 Failed) if jobs age out, keep finished=false, and settle Passed
         // once attempt-2 meta+jobs arrive after cooldown.
@@ -14017,7 +14512,8 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 200,
                         etag: Some("\"rm-6003-a1-stale\"".into()),
-                        rate_limit_remaining: Some(499),
+                        rate_limit_limit: None,
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_150),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&json!({
@@ -14100,7 +14596,7 @@ mod tests {
         assert_eq!(p0[0].running, 1);
         assert!(!lock(&poller.state).slots[&wf.key].finished);
 
-        // Poll 2 (t=30s): stale meta=attempt 1 failed crosses reserve (499), no /jobs GET.
+        // Poll 2 (t=30s): stale meta=attempt 1 failed crosses reserve (2499), no /jobs GET.
         phase.store(1, Ordering::SeqCst);
         clock.advance(Duration::from_secs(30));
         let p1 = poller.select_and_build(vec![wf.clone()], Some(0), 1_765_000_000_010);
@@ -14343,6 +14839,7 @@ mod tests {
                 return Ok(HttpResponse {
                     status: 503,
                     etag: None,
+                    rate_limit_limit: None,
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: None,
@@ -14535,6 +15032,7 @@ mod tests {
                 return Ok(HttpResponse {
                     status: 429,
                     etag: None,
+                    rate_limit_limit: None,
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: Some(120),
@@ -14631,7 +15129,7 @@ mod tests {
                 if p == 0 {
                     return ok_json(
                         "\"rm-6010-a1\"",
-                        500,
+                        2500,
                         json!({
                             "name": "CI",
                             "display_title": "CI",
@@ -14650,7 +15148,7 @@ mod tests {
                     }
                     return ok_json(
                         "\"rm-6010-a1\"",
-                        500,
+                        2500,
                         json!({
                             "name": "CI",
                             "display_title": "CI",
@@ -14699,7 +15197,8 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 200,
                         etag: Some("\"rj-6010-empty-1\"".into()),
-                        rate_limit_remaining: Some(499),
+                        rate_limit_limit: None,
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&json!({
@@ -14713,7 +15212,8 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 200,
                         etag: Some("\"rj-6010-empty-2\"".into()),
-                        rate_limit_remaining: Some(499),
+                        rate_limit_limit: None,
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_125),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&json!({
@@ -14811,7 +15311,7 @@ mod tests {
     #[test]
     fn r5_p1_2_quota_stopped_unmerged_closed_pr_stays_unfinished_and_discovers_reopen() {
         // Round 4 [2] P1: Unmerged Closed PR gets 1 failed Check Run that crosses the
-        // quota reserve (499), so Commit Statuses is not requested. New prompt hides
+        // quota reserve (2499), so Commit Statuses is not requested. New prompt hides
         // the PR; collaborator reopens it and pushes a running SHA before next view.
         // Must NOT permanently settle on the quota-stopped poll and must discover reopen.
         let t0 = 1_765_000_000_000u64;
@@ -14825,7 +15325,7 @@ mod tests {
                 if p == 0 {
                     return ok_json(
                         "\"p1-closed\"",
-                        500,
+                        2500,
                         pr_body("Closed PR", "closed", false, "aaaa1111"),
                     );
                 }
@@ -14839,7 +15339,8 @@ mod tests {
                 return Ok(HttpResponse {
                     status: 200,
                     etag: Some("\"cr-a-fail\"".into()),
-                    rate_limit_remaining: Some(499),
+                    rate_limit_limit: None,
+                    rate_limit_remaining: Some(2499),
                     rate_limit_reset_secs: Some(1_765_000_060),
                     retry_after_secs: None,
                     body: serde_json::to_vec(&json!({
@@ -15039,6 +15540,7 @@ mod tests {
                 return Ok(HttpResponse {
                     status: 429,
                     etag: None,
+                    rate_limit_limit: None,
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: Some(120),
@@ -15276,7 +15778,7 @@ mod tests {
         // Round 5 [1] P1: Open PR viewed at t=0 caches same-SHA Commit Statuses
         // (success) while Check Runs is running. At t=65s (still within
         // STALE_ANSWER=90s), PR is Closed (unmerged); Check Runs returns Failed
-        // and crosses quota reserve (499), so Commit Statuses is NOT requested
+        // and crosses quota reserve (2499), so Commit Statuses is NOT requested
         // in the closure poll. Must NOT finish using the cached t=0 Commit
         // Statuses, and must discover reopen + new running SHA at t=125s after
         // being hidden by a new prompt.
@@ -15296,7 +15798,7 @@ mod tests {
                     ),
                     1 => ok_json(
                         "\"p1-closed\"",
-                        500,
+                        2500,
                         pr_body("Closed PR", "closed", false, "aaaa1111"),
                     ),
                     _ => ok_json(
@@ -15324,7 +15826,8 @@ mod tests {
                 return Ok(HttpResponse {
                     status: 200,
                     etag: Some("\"cr-a-fail\"".into()),
-                    rate_limit_remaining: Some(499),
+                    rate_limit_limit: None,
+                    rate_limit_remaining: Some(2499),
                     rate_limit_reset_secs: Some(1_765_000_120),
                     retry_after_secs: None,
                     body: serde_json::to_vec(&json!({
@@ -15480,6 +15983,7 @@ mod tests {
                 return Ok(HttpResponse {
                     status: 429,
                     etag: None,
+                    rate_limit_limit: None,
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: Some(120),
@@ -15666,7 +16170,7 @@ mod tests {
         // Round 5 [3] P1: Merged PR has 501 latest Check Runs. Page 1 initially
         // includes a failed check (id=1); between page 1 and page 2, a successful
         // rerun replaces it on page 1 (id=1001, success) without changing total_count
-        // (501) or pages 2..=5. Commit Statuses crosses quota reserve (499).
+        // (501) or pages 2..=5. Commit Statuses crosses quota reserve (2499).
         // Must NOT mark FreshCapped or permanently settle stale Failed, and must
         // re-poll after quota reset.
         let t0 = 1_765_000_000_000u64;
@@ -15767,7 +16271,8 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 200,
                         etag: Some("\"cs1\"".into()),
-                        rate_limit_remaining: Some(499),
+                        rate_limit_limit: None,
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&json!({
@@ -15795,7 +16300,7 @@ mod tests {
         let pr1 = pr_mentions(1).pop().unwrap();
 
         // t=0: Page-1 failure was replaced between page 1 and page 2; Commit Statuses
-        // crosses quota reserve (499). Confirmation re-fetch of page 1 must detect
+        // crosses quota reserve (2499). Confirmation re-fetch of page 1 must detect
         // the replacement and refuse to mark FreshCapped / finished=true!
         let _ = poller.select_and_build(vec![pr1.clone()], Some(0), t0 + 10);
         assert!(
@@ -15955,7 +16460,7 @@ mod tests {
         // B=id 2) on page 1. While fetching pages 2..=5, a successful rerun replaces A
         // on page 1 (id=1001, success) while B (id=2) remains failed. Post-walk
         // revalidation GET of page 1 returns 200 with A passed and B failed, and Commit
-        // Statuses crosses the quota reserve (499). Must NOT accept the mutated page 1
+        // Statuses crosses the quota reserve (2499). Must NOT accept the mutated page 1
         // as FreshCapped or permanently settle stale failed=2; must stay provisional
         // and repoll cleanly after quota reset to settle failed=1.
         let t0 = 1_765_000_000_000u64;
@@ -16067,7 +16572,8 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 200,
                         etag: Some("\"cs1\"".into()),
-                        rate_limit_remaining: Some(499),
+                        rate_limit_limit: None,
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&json!({
@@ -16096,7 +16602,7 @@ mod tests {
 
         // t=0: Page-1 had A+B failed; A was replaced with passing id=1001 before
         // post-walk revalidation while B stayed failed. Commit Statuses crosses quota
-        // reserve (499). Must NOT confirm FreshCapped, durable merged failure, or finished!
+        // reserve (2499). Must NOT confirm FreshCapped, durable merged failure, or finished!
         let _ = poller.select_and_build(vec![pr1.clone()], Some(0), t0 + 10);
         {
             let state = lock(&poller.state);
@@ -16181,6 +16687,7 @@ mod tests {
                 return Ok(HttpResponse {
                     status: 429,
                     etag: None,
+                    rate_limit_limit: None,
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: Some(120),
@@ -16198,6 +16705,7 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 503,
                         etag: None,
+                        rate_limit_limit: None,
                         rate_limit_remaining: Some(4900),
                         rate_limit_reset_secs: Some(2_000_000_000),
                         retry_after_secs: None,
@@ -16247,6 +16755,7 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 503,
                         etag: None,
+                        rate_limit_limit: None,
                         rate_limit_remaining: Some(4900),
                         rate_limit_reset_secs: Some(2_000_000_000),
                         retry_after_secs: None,
@@ -16363,7 +16872,7 @@ mod tests {
         // failure B (id=1); page 2 initially returns queued check A (id=101), which
         // turns Failed during the walk. Post-walk page-1 revalidation returns 304
         // (unchanged), and Commit Statuses passes while crossing the quota reserve
-        // (499). The confirmed capped page-1 failure must NOT freeze slot.finished=true:
+        // (2499). The confirmed capped page-1 failure must NOT freeze slot.finished=true:
         // once quota resets at t=65s, a visible poll must repoll and report BOTH A and B
         // failed (failed=2, skipped=0).
         let t0 = 1_765_000_000_000u64;
@@ -16491,7 +17000,8 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 200,
                         etag: Some("\"cs1\"".into()),
-                        rate_limit_remaining: Some(499),
+                        rate_limit_limit: None,
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&json!({
@@ -16522,7 +17032,7 @@ mod tests {
         let pr1 = pr_mentions(1).pop().unwrap();
 
         // t=0: Page-1 revalidation returns 304 (unchanged), Commit Statuses passes and
-        // crosses quota reserve (499). Reports Failed (failed=1, skipped=1), unresolved=0.
+        // crosses quota reserve (2499). Reports Failed (failed=1, skipped=1), unresolved=0.
         let (p0, t0_tally) = poller.select_tallied(vec![pr1.clone()], Some(0), t0 + 10);
         assert_eq!(p0[0].status, TranscriptCiCheckStatus::Failed);
         assert_eq!(p0[0].failed, 1);
@@ -16571,7 +17081,7 @@ mod tests {
         // Round 7 [2] P1: Merged PR has 501 latest Check Runs where page-1 failure A
         // (id=1) is superseded during the walk by a passing rerun (id=1001). Post-walk
         // page-1 revalidation returns 503 (so Check Runs is Incomplete), while complete
-        // Commit Statuses reports an external failure and crosses the quota reserve (499).
+        // Commit Statuses reports an external failure and crosses the quota reserve (2499).
         // The independent Commit Statuses failure must NOT freeze slot.finished=true and
         // pin the 503-rejected Check Runs detail: at t=65s after reset, a visible poll
         // must repoll and report ONLY the external failure (failed=1).
@@ -16638,6 +17148,7 @@ mod tests {
                         return Ok(HttpResponse {
                             status: 503,
                             etag: None,
+                            rate_limit_limit: None,
                             rate_limit_remaining: Some(4900),
                             rate_limit_reset_secs: Some(2_000_000_000),
                             retry_after_secs: None,
@@ -16699,7 +17210,8 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 200,
                         etag: Some("\"cs1\"".into()),
-                        rate_limit_remaining: Some(499),
+                        rate_limit_limit: None,
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&json!({
@@ -16730,7 +17242,7 @@ mod tests {
         let pr1 = pr_mentions(1).pop().unwrap();
 
         // t=0: Check Runs reval returns 503; Commit Statuses reports external failure and
-        // crosses quota reserve (499). Aggregate outcome is durably Failed (unresolved=0).
+        // crosses quota reserve (2499). Aggregate outcome is durably Failed (unresolved=0).
         let (p0, t0_tally) = poller.select_tallied(vec![pr1.clone()], Some(0), t0 + 10);
         assert_eq!(p0[0].status, TranscriptCiCheckStatus::Failed);
         assert_eq!(t0_tally.unresolved, 0);
@@ -16887,6 +17399,7 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 503,
                         etag: None,
+                        rate_limit_limit: None,
                         rate_limit_remaining: Some(4900),
                         rate_limit_reset_secs: Some(2_000_000_000),
                         retry_after_secs: None,
@@ -16912,7 +17425,8 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 200,
                         etag: Some("\"cs1-fail\"".into()),
-                        rate_limit_remaining: Some(499),
+                        rate_limit_limit: None,
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&json!({
@@ -16976,7 +17490,7 @@ mod tests {
     fn r9_p1_2_fresh_aggregate_only_failed_commit_statuses_does_not_freeze_truncated_detail() {
         // Round 8 [2] P1: Merged PR has 1 successful Check Run and 101 Commit Status contexts:
         // GitHub returns aggregate state="failure" + first 100 contexts (99 success, 1 pending),
-        // crossing quota reserve (499). Pending context posts failure before reset. Must NOT set
+        // crossing quota reserve (2499). Pending context posts failure before reset. Must NOT set
         // slot.finished=true via FreshAggregateOnly; must keep confirmed_merged_failure (Failed,
         // unresolved=0) and repoll after reset to update failed=0,skipped=1 -> failed=1,skipped=0.
         let t0 = 1_765_000_000_000u64;
@@ -17037,7 +17551,8 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 200,
                         etag: Some("\"cs1-pending\"".into()),
-                        rate_limit_remaining: Some(499),
+                        rate_limit_limit: None,
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&json!({
@@ -17064,7 +17579,7 @@ mod tests {
         let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
         let pr1 = pr_mentions(1).pop().unwrap();
 
-        // t=0: failed aggregate + 1 pending in first 100 statuses, crosses reserve (499).
+        // t=0: failed aggregate + 1 pending in first 100 statuses, crosses reserve (2499).
         let (p0, t0_tally) = poller.select_tallied(vec![pr1.clone()], Some(0), t0 + 10);
         assert_eq!(p0[0].status, TranscriptCiCheckStatus::Failed);
         assert_eq!(p0[0].failed, 0);
@@ -17109,7 +17624,7 @@ mod tests {
     fn r9_p1_3_unchanged_page1_does_not_freeze_false_passed_from_queued_page2_check_run() {
         // Round 8 [3] P1: Merged PR has 101 Check Runs: 100 passed on page 1 and 1 queued on
         // page 2. Page-1 revalidation returns 304 and passing Commit Statuses crosses quota
-        // reserve (499). Page-2 check completes with failure before t=65s without changing
+        // reserve (2499). Page-2 check completes with failure before t=65s without changing
         // page 1 or total_count. Must NOT freeze slot.finished=true as Passed while page 2
         // had an active/queued Check Run; next visible poll at t=65s must discover Failed!
         let t0 = 1_765_000_000_000u64;
@@ -17193,7 +17708,8 @@ mod tests {
                     return Ok(HttpResponse {
                         status: 200,
                         etag: Some("\"cs1\"".into()),
-                        rate_limit_remaining: Some(499),
+                        rate_limit_limit: None,
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&json!({
@@ -17323,10 +17839,15 @@ mod tests {
             if let Some(rest) = path.strip_prefix("/repos/o/r/actions/runs/") {
                 if let Some(id_str) = rest.strip_suffix("/jobs?per_page=100") {
                     let run_id: u64 = id_str.parse().unwrap();
-                    let remaining = if run_id == last_filler_run { 499 } else { 4900 };
+                    let remaining = if run_id == last_filler_run {
+                        2499
+                    } else {
+                        4900
+                    };
                     return Ok(HttpResponse {
                         status: 200,
                         etag: Some(format!("\"j-{run_id}\"")),
+                        rate_limit_limit: None,
                         rate_limit_remaining: Some(remaining),
                         rate_limit_reset_secs: Some(1_765_001_000),
                         retry_after_secs: None,
@@ -17362,6 +17883,7 @@ mod tests {
         });
 
         let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        lock(&poller.state).budget.unmetered = true;
         let pr1 = Mention {
             key: CheckKey::PullRequest {
                 repo: "o/r".into(),
@@ -17383,7 +17905,7 @@ mod tests {
         clock.advance(WANTED_FOR + Duration::from_secs(5));
 
         // Fill cache with 513 distinct completed WorkflowRun keys; last poll crosses quota
-        // reserve (499) and starts a quota pause, evicting PR #1 from `slots`.
+        // reserve (2499) and starts a quota pause, evicting PR #1 from `slots`.
         for i in 1..=total_fillers {
             let wf = Mention {
                 key: CheckKey::WorkflowRun {
@@ -17486,6 +18008,7 @@ mod tests {
                 return Ok(HttpResponse {
                     status: 403,
                     etag: None,
+                    rate_limit_limit: None,
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: None,
@@ -17496,6 +18019,7 @@ mod tests {
                 return Ok(HttpResponse {
                     status: 503,
                     etag: None,
+                    rate_limit_limit: None,
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: None,
@@ -17580,5 +18104,431 @@ mod tests {
     #[test]
     fn denied_check_runs_never_clear_merged_failure_they_proved() {
         assert_denied_proving_source_keeps_merged_failure(true);
+    }
+
+    #[test]
+    fn budget_100_wanted_running_workflows_one_hour_caps_paid_total_and_keeps_recent_fresh() {
+        let t0 = 1_765_000_000_000u64;
+        let clock = FakeClock::new(t0);
+        let paid_calls = Arc::new(AtomicUsize::new(0));
+        let paid_c = Arc::clone(&paid_calls);
+        let hot_refresh_secs = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let hot_c = Arc::clone(&hot_refresh_secs);
+        let clock_c = Arc::clone(&clock);
+        let (client, total_calls, _, _) = MockGitHub::build(move |path, _, n| {
+            paid_c.fetch_add(1, Ordering::SeqCst);
+            let elapsed_secs = (clock_c.unix_ms() - t0) / 1000;
+            if path == "/repos/o/r/actions/runs/100" {
+                lock(&hot_c).push(elapsed_secs);
+            }
+            let etag = format!("\"v{n}\"");
+            if path.ends_with("/jobs?per_page=100") {
+                return ok_json(
+                    &etag,
+                    4900,
+                    json!({
+                        "total_count": 1,
+                        "jobs": [{
+                            "id": 1,
+                            "name": "build",
+                            "status": "in_progress",
+                            "run_attempt": 1
+                        }]
+                    }),
+                );
+            }
+            ok_json(
+                &etag,
+                4900,
+                json!({
+                    "name": "CI",
+                    "head_branch": "main",
+                    "head_sha": "aaaa1111",
+                    "run_attempt": 1,
+                    "status": "in_progress",
+                    "conclusion": null,
+                    "event": "push",
+                    "pull_requests": [],
+                    "html_url": "https://github.com/o/r/actions/runs/100",
+                    "updated_at": "2026-01-01T00:00:00Z"
+                }),
+            )
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+
+        let mentions: Vec<Mention> = (1..=100u64)
+            .map(|run_id| Mention {
+                key: CheckKey::WorkflowRun {
+                    repo: "o/r".to_owned(),
+                    run_id,
+                },
+                head_sha: None,
+                updated_ms: t0,
+                position: 1,
+            })
+            .collect();
+
+        let mut paid_after_first_min = 0usize;
+        for step in 0..=240u64 {
+            if step > 0 {
+                clock.advance(Duration::from_secs(15));
+            }
+            let now_ms = clock.unix_ms();
+            for m in &mentions[..99] {
+                let _ = poller.select_tallied_background(vec![m.clone()], Some(0), now_ms);
+            }
+            // Most recently opened session (run 100).
+            let hot_cards = poller.select_and_build(vec![mentions[99].clone()], Some(0), now_ms);
+            assert_eq!(hot_cards.len(), 1);
+            if step == 4 {
+                paid_after_first_min = paid_calls.load(Ordering::SeqCst);
+            }
+        }
+
+        let paid = paid_calls.load(Ordering::SeqCst);
+        let total = total_calls.load(Ordering::SeqCst);
+        assert!(
+            paid <= MAX_PAID_PER_HOUR,
+            "paid calls over 1h must be <= {MAX_PAID_PER_HOUR}, got {paid}"
+        );
+        assert!(
+            total <= MAX_TOTAL_PER_HOUR,
+            "total calls over 1h must be <= {MAX_TOTAL_PER_HOUR}, got {total}"
+        );
+        let first_minute = (PAID_BURST + 60.0 * PAID_REFILL_PER_SEC) as usize;
+        assert!(
+            paid_after_first_min <= first_minute,
+            "paid calls in first minute should be paced (<= {first_minute}), got {paid_after_first_min}"
+        );
+
+        let hot_times = lock(&hot_refresh_secs).clone();
+        assert!(
+            hot_times.len() >= 50,
+            "most recently opened session should stay fresh across the hour, got {} refreshes",
+            hot_times.len()
+        );
+        let max_gap = hot_times
+            .windows(2)
+            .map(|w| w[1].saturating_sub(w[0]))
+            .max()
+            .unwrap_or(u64::MAX);
+        assert!(
+            max_gap <= 60,
+            "most recently opened session must be refreshed within 60s, max gap was {max_gap}s"
+        );
+    }
+
+    #[test]
+    fn budget_free_304_calls_do_not_spend_paid_quota_but_cap_total_rate() {
+        let t0 = 1_765_000_000_000u64;
+        let clock = FakeClock::new(t0);
+        let paid_calls = Arc::new(AtomicUsize::new(0));
+        let paid_c = Arc::clone(&paid_calls);
+        let free_calls = Arc::new(AtomicUsize::new(0));
+        let free_c = Arc::clone(&free_calls);
+        let (client, total_calls, _, _) = MockGitHub::build(move |path, inm, _| {
+            if inm.is_some() {
+                free_c.fetch_add(1, Ordering::SeqCst);
+                return not_modified("\"same\"", 4900);
+            }
+            paid_c.fetch_add(1, Ordering::SeqCst);
+            if path.ends_with("/jobs?per_page=100") {
+                return ok_json(
+                    "\"same\"",
+                    4900,
+                    json!({
+                        "total_count": 1,
+                        "jobs": [{
+                            "id": 1,
+                            "name": "build",
+                            "status": "in_progress",
+                            "run_attempt": 1
+                        }]
+                    }),
+                );
+            }
+            ok_json(
+                "\"same\"",
+                4900,
+                json!({
+                    "name": "CI",
+                    "head_branch": "main",
+                    "head_sha": "aaaa1111",
+                    "run_attempt": 1,
+                    "status": "in_progress",
+                    "conclusion": null,
+                    "event": "push",
+                    "pull_requests": [],
+                    "html_url": "https://github.com/o/r/actions/runs/1",
+                    "updated_at": "2026-01-01T00:00:00Z"
+                }),
+            )
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        let mentions: Vec<Mention> = (1..=40u64)
+            .map(|run_id| Mention {
+                key: CheckKey::WorkflowRun {
+                    repo: "o/r".to_owned(),
+                    run_id,
+                },
+                head_sha: None,
+                updated_ms: t0,
+                position: 1,
+            })
+            .collect();
+
+        // Simulate 10 minutes in 10s steps.
+        for step in 0..=60u64 {
+            if step > 0 {
+                clock.advance(Duration::from_secs(10));
+            }
+            let now_ms = clock.unix_ms();
+            for m in &mentions {
+                let _ = poller.select_tallied_background(vec![m.clone()], Some(0), now_ms);
+            }
+        }
+
+        let paid = paid_calls.load(Ordering::SeqCst);
+        let free = free_calls.load(Ordering::SeqCst);
+        let total = total_calls.load(Ordering::SeqCst);
+        assert!(free > 0, "expected 304 conditional refreshes, got 0");
+        assert!(
+            paid <= 40,
+            "initial 200s only (304s must not spend paid quota), got {paid} paid"
+        );
+        assert!(
+            total <= MAX_TOTAL_PER_MINUTE * 11,
+            "total calls over 10m must stay within 30/min cap, got {total}"
+        );
+        let recorded_paid = lock(&poller.state).budget.paid_hour.len();
+        assert_eq!(recorded_paid, paid, "304s must not be counted in paid_hour");
+    }
+
+    #[test]
+    fn rate_limit_pauses_below_half_of_limit_and_resumes_after_reset() {
+        let raw = b"HTTP/1.1 200 OK\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 2499\r\nX-RateLimit-Reset: 1765000600\r\n\r\n{}";
+        let parsed = parse_http_response(raw).expect("parse headers");
+        assert_eq!(parsed.rate_limit_limit, Some(5000));
+        assert_eq!(parsed.rate_limit_remaining, Some(2499));
+
+        let t0 = 1_765_000_000_000u64;
+        let reset_secs = t0 / 1000 + 300;
+        let clock = FakeClock::new(t0);
+        let remaining_now = Arc::new(AtomicU64::new(2500));
+        let rem_c = Arc::clone(&remaining_now);
+        let (client, calls, _, _) = MockGitHub::build(move |path, _, n| {
+            let rem = rem_c.load(Ordering::SeqCst) as u32;
+            let body = if path.ends_with("/jobs?per_page=100") {
+                json!({
+                    "total_count": 1,
+                    "jobs": [{"id": 1, "name": "test", "status": "in_progress", "run_attempt": 1}]
+                })
+            } else {
+                json!({
+                    "name": "CI",
+                    "head_branch": "main",
+                    "head_sha": "aaaa1111",
+                    "run_attempt": 1,
+                    "status": "in_progress",
+                    "conclusion": null,
+                    "event": "push",
+                    "pull_requests": [],
+                    "html_url": "https://github.com/o/r/actions/runs/7",
+                    "updated_at": "2026-01-01T00:00:00Z"
+                })
+            };
+            Ok(HttpResponse {
+                status: 200,
+                etag: Some(format!("\"e{n}\"")),
+                rate_limit_limit: Some(5000),
+                rate_limit_remaining: Some(rem),
+                rate_limit_reset_secs: Some(reset_secs),
+                retry_after_secs: None,
+                body: body.to_string().into_bytes(),
+            })
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        let mention = Mention {
+            key: CheckKey::WorkflowRun {
+                repo: "o/r".to_owned(),
+                run_id: 7,
+            },
+            head_sha: None,
+            updated_ms: t0,
+            position: 1,
+        };
+
+        // At exactly half (2500 / 5000): allowed, not paused.
+        let c1 = poller.select_and_build(vec![mention.clone()], Some(0), clock.unix_ms());
+        assert_eq!(c1[0].status, TranscriptCiCheckStatus::Running);
+        assert!(!c1[0].rate_limited);
+        let calls_at_half = calls.load(Ordering::SeqCst);
+        assert_eq!(calls_at_half, 2);
+
+        // Drop below half (2499 / 5000): pauses until reset.
+        remaining_now.store(2499, Ordering::SeqCst);
+        clock.advance(Duration::from_secs(30));
+        let c2 = poller.select_and_build(vec![mention.clone()], Some(0), clock.unix_ms());
+        assert_eq!(c2[0].status, TranscriptCiCheckStatus::Running);
+        assert!(c2[0].rate_limited);
+        let calls_when_paused = calls.load(Ordering::SeqCst);
+        let fetched_before_pause = c2[0].fetched_ms;
+
+        // Still before reset (+60s): 0 calls, honest age kept.
+        clock.advance(Duration::from_secs(60));
+        let c3 = poller.select_and_build(vec![mention.clone()], Some(0), clock.unix_ms());
+        assert_eq!(calls.load(Ordering::SeqCst), calls_when_paused);
+        assert!(c3[0].rate_limited);
+        assert_eq!(c3[0].fetched_ms, fetched_before_pause);
+
+        // Past STALE_ANSWER while still paused (+40s => 100s since last confirm):
+        // degrades to Unknown instead of pretending it's still running or finished.
+        clock.advance(Duration::from_secs(40));
+        let c4 = poller.select_and_build(vec![mention.clone()], Some(0), clock.unix_ms());
+        assert_eq!(calls.load(Ordering::SeqCst), calls_when_paused);
+        assert_eq!(c4[0].status, TranscriptCiCheckStatus::Unknown);
+        assert!(c4[0].rate_limited);
+
+        // After reset (+200s => t0 + 330s > reset_secs): resumes polling!
+        remaining_now.store(5000, Ordering::SeqCst);
+        clock.advance(Duration::from_secs(200));
+        let c5 = poller.select_and_build(vec![mention.clone()], Some(0), clock.unix_ms());
+        assert!(calls.load(Ordering::SeqCst) > calls_when_paused);
+        assert_eq!(c5[0].status, TranscriptCiCheckStatus::Running);
+        assert!(!c5[0].rate_limited);
+    }
+
+    #[test]
+    fn finished_workflow_is_never_fetched_again() {
+        let t0 = 1_765_000_000_000u64;
+        let clock = FakeClock::new(t0);
+        let (client, calls, _, _) = MockGitHub::build(move |path, _, _| {
+            if path.ends_with("/jobs?per_page=100") {
+                return ok_json(
+                    "\"j-done\"",
+                    4900,
+                    json!({
+                        "total_count": 1,
+                        "jobs": [{
+                            "id": 1,
+                            "name": "test",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "run_attempt": 1
+                        }]
+                    }),
+                );
+            }
+            ok_json(
+                "\"r-done\"",
+                4900,
+                json!({
+                    "name": "CI",
+                    "head_branch": "main",
+                    "head_sha": "aaaa1111",
+                    "run_attempt": 1,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "event": "push",
+                    "pull_requests": [],
+                    "html_url": "https://github.com/o/r/actions/runs/55",
+                    "updated_at": "2026-01-01T00:00:00Z"
+                }),
+            )
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        let mention = Mention {
+            key: CheckKey::WorkflowRun {
+                repo: "o/r".to_owned(),
+                run_id: 55,
+            },
+            head_sha: None,
+            updated_ms: t0,
+            position: 1,
+        };
+
+        let c1 = poller.select_and_build(vec![mention.clone()], Some(0), clock.unix_ms());
+        assert_eq!(c1[0].status, TranscriptCiCheckStatus::Passed);
+        let calls_after_finish = calls.load(Ordering::SeqCst);
+        assert_eq!(calls_after_finish, 2);
+
+        for _ in 0..20 {
+            clock.advance(Duration::from_secs(180));
+            let c = poller.select_and_build(vec![mention.clone()], Some(0), clock.unix_ms());
+            assert_eq!(c[0].status, TranscriptCiCheckStatus::Passed);
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                calls_after_finish,
+                "finished workflow must never be fetched again"
+            );
+        }
+    }
+
+    #[test]
+    fn background_only_running_workflow_skips_jobs_until_opened() {
+        let t0 = 1_765_000_000_000u64;
+        let clock = FakeClock::new(t0);
+        let (client, calls, _, paths) = MockGitHub::build(move |path, _, n| {
+            let etag = format!("\"e{n}\"");
+            if path.ends_with("/jobs?per_page=100") {
+                return ok_json(
+                    &etag,
+                    4900,
+                    json!({
+                        "total_count": 1,
+                        "jobs": [{
+                            "id": 1,
+                            "name": "build",
+                            "status": "in_progress",
+                            "run_attempt": 1
+                        }]
+                    }),
+                );
+            }
+            ok_json(
+                &etag,
+                4900,
+                json!({
+                    "name": "CI",
+                    "head_branch": "main",
+                    "head_sha": "aaaa1111",
+                    "run_attempt": 1,
+                    "status": "in_progress",
+                    "conclusion": null,
+                    "event": "push",
+                    "pull_requests": [],
+                    "html_url": "https://github.com/o/r/actions/runs/88",
+                    "updated_at": "2026-01-01T00:00:00Z"
+                }),
+            )
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        let mention = Mention {
+            key: CheckKey::WorkflowRun {
+                repo: "o/r".to_owned(),
+                run_id: 88,
+            },
+            head_sha: None,
+            updated_ms: t0,
+            position: 1,
+        };
+
+        // Background-only probe: 1 call (/runs/88), skips /jobs while running.
+        let (_, tally) =
+            poller.select_tallied_background(vec![mention.clone()], Some(0), clock.unix_ms());
+        assert_eq!(tally.running, 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !lock(&paths).iter().any(|(p, _)| p.contains("/jobs")),
+            "background-only running workflow must skip /jobs: {:?}",
+            lock(&paths)
+        );
+
+        // Once opened interactively: fetches /jobs as well.
+        clock.advance(Duration::from_secs(30));
+        let cards = poller.select_and_build(vec![mention.clone()], Some(0), clock.unix_ms());
+        assert_eq!(cards[0].status, TranscriptCiCheckStatus::Running);
+        assert_eq!(cards[0].jobs.len(), 1);
+        assert!(lock(&paths).iter().any(|(p, _)| p.contains("/jobs")));
     }
 }

@@ -126,7 +126,7 @@ pub(crate) fn omp_background_work(path: &Path) -> Result<BackgroundCount, Transc
     let counted = super::with_index(path, |view| {
         let (_, subagents) = view.current_subagents_tallied()?;
         let (_, reviews) = view.current_reviews()?;
-        let (_, ci_checks) = view.current_ci_checks()?;
+        let (_, ci_checks) = view.background_ci_checks()?;
         Ok(BackgroundCount::of(subagents, reviews, ci_checks))
     });
     match counted {
@@ -150,6 +150,7 @@ fn summaries() -> &'static Summaries {
 /// Guest, topic, subagent and review pages list other work, or none.
 pub(super) fn record_page(path: &Path, request: &PageRequest, page: &Page) {
     if request.guest
+        || request.skip_ci_checks
         || request.topic.is_some()
         || request.subagent.is_some()
         || request.review.is_some()

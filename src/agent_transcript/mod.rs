@@ -119,6 +119,9 @@ pub(crate) struct PageRequest {
     pub(crate) guest: bool,
     /// Active compaction state reported by the agent hook for root pages.
     pub(crate) compacting: Option<TranscriptCompacting>,
+    /// Internal-only: skip CI check evaluation (e.g. background prompt-log
+    /// lookups that only read user prompts and never show CI checks).
+    pub(crate) skip_ci_checks: bool,
 }
 
 impl PageRequest {
@@ -1230,12 +1233,14 @@ impl View<'_> {
         } else {
             Default::default()
         };
-        // Omitted on subagent and review pages; guests see the granted agent's CI checks.
-        let (ci_checks, ci_tally) = if request.subagent.is_none() && request.review.is_none() {
-            self.current_ci_checks()?
-        } else {
-            Default::default()
-        };
+        // Omitted on subagent, review, and internal prompt-only pages; guests
+        // see the granted agent's CI checks.
+        let (ci_checks, ci_tally) =
+            if !request.skip_ci_checks && request.subagent.is_none() && request.review.is_none() {
+                self.current_ci_checks()?
+            } else {
+                Default::default()
+            };
         let mut page = Page {
             session_id: session_id.clone(),
             entries,
