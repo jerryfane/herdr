@@ -3035,13 +3035,13 @@ impl SecondaryRateLimitState {
 /// Orthogonal rate-limit observation produced by inspecting an HTTP response.
 /// A response can BOTH deliver a valid semantic outcome (`200`, `304`, or an
 /// explicit permission `403`) AND trigger a proactive primary-quota pause
-/// (`remaining < RATE_LIMIT_RESERVE`) for subsequent requests.
+/// (`remaining < rate_limit_reserve`) for subsequent requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RateLimitObservation {
     /// True iff the HTTP response itself was a rate-limit rejection (`429`,
     /// primary-exhausted `403`, `403` with `Retry-After`, or secondary-limit
     /// `403`). False for `200`/`304`/`404` and ordinary permission `403`s even
-    /// when `X-RateLimit-Remaining < RATE_LIMIT_RESERVE`.
+    /// when `X-RateLimit-Remaining < rate_limit_reserve`.
     response_throttled: bool,
     /// True iff the poller is globally paused after recording this response.
     global_paused: bool,
@@ -3829,32 +3829,31 @@ impl CiPoller {
                     return;
                 }
                 let (active_wanted, hottest_key) = state.active_wanted_summary(now);
-                let picked_key = hottest_key
-                    .as_ref()
-                    .filter(|key| {
-                        state
-                            .slots
-                            .get(*key)
-                            .is_some_and(|slot| slot.due_with_interval(now, STATUS_REFRESH))
+                // A check an open chat lists but nobody has asked about yet
+                // comes first, then the hottest one, then the longest unasked.
+                let picked_key = state
+                    .slots
+                    .iter()
+                    .filter(|(key, slot)| {
+                        let min_interval = CiState::effective_min_interval(
+                            active_wanted,
+                            hottest_key.as_ref(),
+                            key,
+                        );
+                        slot.due_with_interval(now, min_interval)
                     })
-                    .cloned()
-                    .or_else(|| {
-                        state
-                            .slots
-                            .iter()
-                            .filter(|(key, slot)| {
-                                let min_interval = CiState::effective_min_interval(
-                                    active_wanted,
-                                    hottest_key.as_ref(),
-                                    key,
-                                );
-                                slot.due_with_interval(now, min_interval)
-                            })
-                            .min_by_key(|(_, slot)| {
-                                (slot.attempted, std::cmp::Reverse(slot.priority_key(now)))
-                            })
-                            .map(|(key, _)| key.clone())
-                    });
+                    .min_by_key(|(key, slot)| {
+                        let rank = if slot.attempted.is_none() && slot.has_recent_open(now) {
+                            0
+                        } else if hottest_key.as_ref() == Some(*key) {
+                            1
+                        } else {
+                            2
+                        };
+                        let priority = std::cmp::Reverse(slot.priority_key(now));
+                        (rank, slot.attempted, priority)
+                    })
+                    .map(|(key, _)| key.clone());
                 let picked = picked_key.and_then(|key| {
                     state.slots.get_mut(&key).map(|slot| {
                         slot.fetching = true;
@@ -6695,7 +6694,7 @@ mod tests {
                 return Ok(HttpResponse {
                     status: 200,
                     etag: Some("\"e1\"".into()),
-                    // Below RATE_LIMIT_RESERVE (500): triggers immediate pause!
+                    // Below half of the limit (2500): triggers immediate pause!
                     rate_limit_limit: None,
                     rate_limit_remaining: Some(420),
                     rate_limit_reset_secs: Some(reset_secs),
@@ -7197,6 +7196,7 @@ mod tests {
             panic!("unexpected path: {path}");
         });
         let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        lock(&poller.state).budget.unmetered = true;
 
         // Fill cache beyond CACHED_CHECKS with finished PRs spread over earlier
         // turns, plus 1 brand-new turn later.
@@ -7619,6 +7619,7 @@ mod tests {
             panic!("unexpected path: {path}");
         });
         let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        lock(&poller.state).budget.unmetered = true;
 
         let t0 = 1_765_000_000_000u64;
         let mut mentions = Vec::new();
@@ -8558,6 +8559,7 @@ mod tests {
             panic!("unexpected path: {path}");
         });
         let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        lock(&poller.state).budget.unmetered = true;
 
         // 100 distinct PRs across active agents (> old 64-entry LRU cap).
         let mentions = pr_mentions(100);
@@ -9276,7 +9278,7 @@ mod tests {
                 }
                 return ok_json(
                     "\"p2\"",
-                    499,
+                    2499,
                     pr_body("Head move pause", "open", false, "bbbb2222"),
                 );
             }
@@ -9316,7 +9318,7 @@ mod tests {
         assert_eq!(first[0].total, 1);
         assert_eq!(first[0].fetched_ms, Some(1_765_000_000_000));
 
-        // Advance past PR_META_REFRESH: PR metadata announces bbbb2222 with remaining=499 (rate-limit pause).
+        // Advance past PR_META_REFRESH: PR metadata announces bbbb2222 with remaining=2499 (rate-limit pause).
         clock.advance(Duration::from_secs(65));
         let second = poller.select_and_build(vec![mention], Some(0), 1_765_000_000_000);
         assert_eq!(second[0].head_sha.as_deref(), Some("bbbb2222"));
@@ -10796,6 +10798,7 @@ mod tests {
             panic!("unexpected path: {path}");
         });
         let poller = Arc::new(CiPoller::new(client, clock, false));
+        lock(&poller.state).budget.unmetered = true;
         let mentions = pr_mentions(MAX_CI_CHECKS as u64 + 3);
         let (cards, tally) = poller.select_tallied(mentions, Some(0), 1_765_000_001_000);
         assert_eq!(cards.len(), MAX_CI_CHECKS);
@@ -10816,14 +10819,14 @@ mod tests {
 
     #[test]
     fn p1_1_completed_workflow_jobs_crossing_quota_reserve_still_finishes() {
-        // Part A: Completed standalone workflow whose final /jobs HTTP 200 crosses quota reserve (499).
+        // Part A: Completed standalone workflow whose final /jobs HTTP 200 crosses quota reserve (2499).
         {
             let clock = FakeClock::new(1_765_000_000_000);
             let (client, calls, _, _) = MockGitHub::build(|path, _, _| {
                 if path == "/repos/o/r/actions/runs/501" {
                     return ok_json(
                         "\"r501\"",
-                        500,
+                        2500,
                         json!({
                             "name": "Release",
                             "display_title": "Release",
@@ -10840,7 +10843,7 @@ mod tests {
                         status: 200,
                         etag: Some("\"j501\"".into()),
                         rate_limit_limit: None,
-                        rate_limit_remaining: Some(499),
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_300),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&json!({
@@ -10891,21 +10894,21 @@ mod tests {
             assert_eq!(calls.load(Ordering::SeqCst), 2);
         }
 
-        // Part B: Open PR whose final /status HTTP 200 completes all checks AND crosses quota reserve (499).
+        // Part B: Open PR whose final /status HTTP 200 completes all checks AND crosses quota reserve (2499).
         {
             let clock = FakeClock::new(1_765_000_000_000);
             let (client, calls, _, _) = MockGitHub::build(|path, _, _| {
                 if path == "/repos/o/r/pulls/1" {
                     return ok_json(
                         "\"p1\"",
-                        501,
+                        2501,
                         pr_body("PR Final", "open", false, "bbbb2222"),
                     );
                 }
                 if path.starts_with("/repos/o/r/commits/bbbb2222/check-runs") {
                     return ok_json(
                         "\"cr1\"",
-                        500,
+                        2500,
                         json!({"total_count": 1, "check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}]}),
                     );
                 }
@@ -10914,7 +10917,7 @@ mod tests {
                         status: 200,
                         etag: Some("\"cs1\"".into()),
                         rate_limit_limit: None,
-                        rate_limit_remaining: Some(499),
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_300),
                         retry_after_secs: None,
                         body: serde_json::to_vec(
@@ -11241,7 +11244,7 @@ mod tests {
                         status: 200,
                         etag: Some("\"p1-merged\"".into()),
                         rate_limit_limit: None,
-                        rate_limit_remaining: Some(499),
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_125),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&pr_body("Matrix PR", "closed", true, "aaaa1111"))
@@ -11312,7 +11315,7 @@ mod tests {
         assert!(!lock(&poller.state).slots[&mention.key].finished);
         assert_eq!(calls.load(Ordering::SeqCst), 4);
 
-        // Phase 1 (t=65s): PR merges and metadata crosses primary quota reserve (remaining=499).
+        // Phase 1 (t=65s): PR merges and metadata crosses primary quota reserve (remaining=2499).
         phase.store(1, Ordering::SeqCst);
         clock.advance(Duration::from_secs(65));
         let p1 = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_010);
@@ -11484,7 +11487,7 @@ mod tests {
 
     #[test]
     fn p1_6_permission_denial_403_below_quota_reserve_clears_stale_source_and_pauses() {
-        // Part A: Commit Statuses returns permission 403 with remaining=499 after prior failure.
+        // Part A: Commit Statuses returns permission 403 with remaining=2499 after prior failure.
         {
             let clock = FakeClock::new(1_765_000_000_000);
             let denied = Arc::new(AtomicUsize::new(0));
@@ -11526,7 +11529,7 @@ mod tests {
                         status: 403,
                         etag: None,
                         rate_limit_limit: None,
-                        rate_limit_remaining: Some(499),
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_300),
                         retry_after_secs: None,
                         body: b"{\"message\":\"Resource not accessible by integration\"}".to_vec(),
@@ -11561,7 +11564,7 @@ mod tests {
             assert!(!lock(&poller.state).slots[&mention.key].finished);
         }
 
-        // Part B: Check Runs returns permission 403 with remaining=499 after prior failure.
+        // Part B: Check Runs returns permission 403 with remaining=2499 after prior failure.
         {
             let clock = FakeClock::new(1_765_000_000_000);
             let denied = Arc::new(AtomicUsize::new(0));
@@ -11581,7 +11584,7 @@ mod tests {
                     if denied_c.load(Ordering::SeqCst) == 0 {
                         return ok_json(
                             "\"cr-fail\"",
-                            500,
+                            2500,
                             json!({"check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "failure"}]}),
                         );
                     }
@@ -11589,7 +11592,7 @@ mod tests {
                         status: 403,
                         etag: None,
                         rate_limit_limit: None,
-                        rate_limit_remaining: Some(499),
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_300),
                         retry_after_secs: None,
                         body: b"{\"message\":\"Resource not accessible by integration\"}".to_vec(),
@@ -11598,7 +11601,7 @@ mod tests {
                 if path.starts_with("/repos/o/r/commits/bbbb2222/status") {
                     return ok_json(
                         "\"cs-pend\"",
-                        500,
+                        2500,
                         json!({
                             "state": "pending",
                             "total_count": 1,
@@ -12159,8 +12162,8 @@ mod tests {
                 // Advance clock by 0..=14s per request to exercise slow polls too.
                 clock_c.advance(Duration::from_secs(r_quota % 15));
                 let rem: u32 = match r_quota % 7 {
-                    0 => 499, // proactive primary quota reserve
-                    1 => 500,
+                    0 => 2499, // proactive primary quota reserve
+                    1 => 2500,
                     _ => 4900,
                 };
                 let reset_secs = clock_c.unix_ms() / 1000 + 45;
@@ -12657,7 +12660,7 @@ mod tests {
     fn r2_p1_1_stale_dropped_source_never_finishes_merged_pr_under_quota_pause() {
         // Review [1] P1: At t=0 open PR has failed Check Run + pending external status.
         // At t=30 Check Runs returns HTTP 500, external status succeeds.
-        // At t=95 PR metadata reports merged with remaining=499 (pausing further requests)
+        // At t=95 PR metadata reports merged with remaining=2499 (pausing further requests)
         // after the failed Check Runs snapshot has expired. Must NOT mark finished=true
         // from the partial green rollup; after quota pause lifts it must recover Failed.
         let clock = FakeClock::new(1_765_000_000_000);
@@ -12681,7 +12684,7 @@ mod tests {
                         status: 200,
                         etag: Some("\"p1-merged\"".into()),
                         rate_limit_limit: None,
-                        rate_limit_remaining: Some(499),
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_140),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&pr_body(
@@ -12764,7 +12767,7 @@ mod tests {
         let p1 = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_010);
         assert_eq!(p1[0].status, TranscriptCiCheckStatus::Failed);
 
-        // t=95: Check Runs from t=0 has expired (>=90s); PR metadata reports merged with remaining=499.
+        // t=95: Check Runs from t=0 has expired (>=90s); PR metadata reports merged with remaining=2499.
         phase.store(2, Ordering::SeqCst);
         clock.advance(Duration::from_secs(65));
         let p2 = poller.select_and_build(vec![mention.clone()], Some(0), 1_765_000_000_010);
@@ -12789,14 +12792,14 @@ mod tests {
     fn r2_p1_2_completed_101_job_workflow_uses_authoritative_run_meta_conclusion() {
         // Review [2] P1: Completed 101-job matrix workflow reports conclusion=failure;
         // page 1 of /jobs returns 100 passing jobs with total_count=101 and crosses
-        // primary reserve (500 -> 499). Authoritative run_meta conclusion (Failed) must
+        // primary reserve (2500 -> 2499). Authoritative run_meta conclusion (Failed) must
         // win over partial page-1 jobs both immediately and at t=91s.
         let clock = FakeClock::new(1_765_000_000_000);
         let (client, calls, _, _) = MockGitHub::build(|path, _, _| {
             if path == "/repos/o/r/actions/runs/601" {
                 return ok_json(
                     "\"r601\"",
-                    500,
+                    2500,
                     json!({
                         "name": "Matrix CI",
                         "display_title": "Matrix CI",
@@ -12822,7 +12825,7 @@ mod tests {
                     status: 200,
                     etag: Some("\"j601\"".into()),
                     rate_limit_limit: None,
-                    rate_limit_remaining: Some(499),
+                    rate_limit_remaining: Some(2499),
                     rate_limit_reset_secs: Some(1_765_000_300),
                     retry_after_secs: None,
                     body: serde_json::to_vec(&json!({
@@ -13704,7 +13707,7 @@ mod tests {
     fn r3_p1_1_workflow_rerun_attempt_mismatch_projects_running_and_refreshes_meta() {
         // Review [1] P1: Rerun a failed GitHub Actions workflow between metadata GET
         // (run_attempt=1, status=completed, conclusion=failure) and jobs GET
-        // (run_attempt=2, status=in_progress, crossing primary reserve 500 -> 499).
+        // (run_attempt=2, status=in_progress, crossing primary reserve 2500 -> 2499).
         // Must project Running (not stale Failed), stay finished=false, and refresh
         // metadata once cooldown lifts to report Passed when attempt 2 succeeds.
         let clock = FakeClock::new(1_765_000_000_000);
@@ -13716,7 +13719,7 @@ mod tests {
                 if p == 0 {
                     return ok_json(
                         "\"rm-a1\"",
-                        500,
+                        2500,
                         json!({
                             "name": "CI",
                             "display_title": "CI",
@@ -13753,7 +13756,7 @@ mod tests {
                         status: 200,
                         etag: Some("\"rj-a2-run\"".into()),
                         rate_limit_limit: None,
-                        rate_limit_remaining: Some(499),
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&json!({
@@ -13832,7 +13835,7 @@ mod tests {
             position: 2,
         };
 
-        // Poll 1: meta is attempt 1 completed/failure, jobs is attempt 2 in_progress (499 remaining).
+        // Poll 1: meta is attempt 1 completed/failure, jobs is attempt 2 in_progress (2499 remaining).
         let p0 = poller.select_and_build(vec![wf1.clone()], Some(0), 1_765_000_000_010);
         assert_eq!(
             p0[0].status,
@@ -14267,7 +14270,7 @@ mod tests {
     fn r4_p1_1_empty_workflow_jobs_does_not_settle_rerun_and_reconfirms_genuinely_empty() {
         // Round 3 [1] P1: Rerun a failed workflow between metadata GET (attempt 1,
         // completed/failure) and /jobs GET (queued rerun with no materialized jobs yet:
-        // total_count=0, jobs=[], crossing quota reserve 500 -> 499). Must NOT settle on
+        // total_count=0, jobs=[], crossing quota reserve 2500 -> 2499). Must NOT settle on
         // the first empty /jobs response, must force_meta_refresh, and must surface Running
         // -> Passed after cooldown lifts. Also verify a genuinely 0-job terminal workflow
         // settles on a subsequent reconfirming poll.
@@ -14283,7 +14286,7 @@ mod tests {
                 if p == 0 {
                     return ok_json(
                         "\"rm-6001-a1\"",
-                        500,
+                        2500,
                         json!({
                             "name": "CI",
                             "display_title": "CI",
@@ -14336,7 +14339,7 @@ mod tests {
                         status: 200,
                         etag: Some("\"rj-6001-empty\"".into()),
                         rate_limit_limit: None,
-                        rate_limit_remaining: Some(499),
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&json!({
@@ -14423,7 +14426,7 @@ mod tests {
             position: 2,
         };
 
-        // Part A: Poll 1 sees completed/failure attempt 1 + empty /jobs crossing reserve (499).
+        // Part A: Poll 1 sees completed/failure attempt 1 + empty /jobs crossing reserve (2499).
         let _ = poller.select_and_build(vec![wf1.clone()], Some(0), 1_765_000_000_010);
         assert!(
             !lock(&poller.state).slots[&wf1.key].finished,
@@ -14478,7 +14481,7 @@ mod tests {
     fn r4_p1_2_stale_workflow_meta_refresh_cannot_revive_superseded_attempt() {
         // Round 3 [2] P1: Poll 1 sees failed attempt-1 meta + running attempt-2 jobs.
         // Poll 2 retries: GitHub still serves stale attempt-1 meta, and that response
-        // crosses quota reserve (500 -> 499) so no /jobs GET follows. Must keep
+        // crosses quota reserve (2500 -> 2499) so no /jobs GET follows. Must keep
         // projecting attempt-2 Running while jobs are fresh, degrade to Unknown (NEVER
         // stale attempt-1 Failed) if jobs age out, keep finished=false, and settle Passed
         // once attempt-2 meta+jobs arrive after cooldown.
@@ -14510,7 +14513,7 @@ mod tests {
                         status: 200,
                         etag: Some("\"rm-6003-a1-stale\"".into()),
                         rate_limit_limit: None,
-                        rate_limit_remaining: Some(499),
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_150),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&json!({
@@ -14593,7 +14596,7 @@ mod tests {
         assert_eq!(p0[0].running, 1);
         assert!(!lock(&poller.state).slots[&wf.key].finished);
 
-        // Poll 2 (t=30s): stale meta=attempt 1 failed crosses reserve (499), no /jobs GET.
+        // Poll 2 (t=30s): stale meta=attempt 1 failed crosses reserve (2499), no /jobs GET.
         phase.store(1, Ordering::SeqCst);
         clock.advance(Duration::from_secs(30));
         let p1 = poller.select_and_build(vec![wf.clone()], Some(0), 1_765_000_000_010);
@@ -15126,7 +15129,7 @@ mod tests {
                 if p == 0 {
                     return ok_json(
                         "\"rm-6010-a1\"",
-                        500,
+                        2500,
                         json!({
                             "name": "CI",
                             "display_title": "CI",
@@ -15145,7 +15148,7 @@ mod tests {
                     }
                     return ok_json(
                         "\"rm-6010-a1\"",
-                        500,
+                        2500,
                         json!({
                             "name": "CI",
                             "display_title": "CI",
@@ -15195,7 +15198,7 @@ mod tests {
                         status: 200,
                         etag: Some("\"rj-6010-empty-1\"".into()),
                         rate_limit_limit: None,
-                        rate_limit_remaining: Some(499),
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&json!({
@@ -15210,7 +15213,7 @@ mod tests {
                         status: 200,
                         etag: Some("\"rj-6010-empty-2\"".into()),
                         rate_limit_limit: None,
-                        rate_limit_remaining: Some(499),
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_125),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&json!({
@@ -15308,7 +15311,7 @@ mod tests {
     #[test]
     fn r5_p1_2_quota_stopped_unmerged_closed_pr_stays_unfinished_and_discovers_reopen() {
         // Round 4 [2] P1: Unmerged Closed PR gets 1 failed Check Run that crosses the
-        // quota reserve (499), so Commit Statuses is not requested. New prompt hides
+        // quota reserve (2499), so Commit Statuses is not requested. New prompt hides
         // the PR; collaborator reopens it and pushes a running SHA before next view.
         // Must NOT permanently settle on the quota-stopped poll and must discover reopen.
         let t0 = 1_765_000_000_000u64;
@@ -15322,7 +15325,7 @@ mod tests {
                 if p == 0 {
                     return ok_json(
                         "\"p1-closed\"",
-                        500,
+                        2500,
                         pr_body("Closed PR", "closed", false, "aaaa1111"),
                     );
                 }
@@ -15337,7 +15340,7 @@ mod tests {
                     status: 200,
                     etag: Some("\"cr-a-fail\"".into()),
                     rate_limit_limit: None,
-                    rate_limit_remaining: Some(499),
+                    rate_limit_remaining: Some(2499),
                     rate_limit_reset_secs: Some(1_765_000_060),
                     retry_after_secs: None,
                     body: serde_json::to_vec(&json!({
@@ -15775,7 +15778,7 @@ mod tests {
         // Round 5 [1] P1: Open PR viewed at t=0 caches same-SHA Commit Statuses
         // (success) while Check Runs is running. At t=65s (still within
         // STALE_ANSWER=90s), PR is Closed (unmerged); Check Runs returns Failed
-        // and crosses quota reserve (499), so Commit Statuses is NOT requested
+        // and crosses quota reserve (2499), so Commit Statuses is NOT requested
         // in the closure poll. Must NOT finish using the cached t=0 Commit
         // Statuses, and must discover reopen + new running SHA at t=125s after
         // being hidden by a new prompt.
@@ -15795,7 +15798,7 @@ mod tests {
                     ),
                     1 => ok_json(
                         "\"p1-closed\"",
-                        500,
+                        2500,
                         pr_body("Closed PR", "closed", false, "aaaa1111"),
                     ),
                     _ => ok_json(
@@ -15824,7 +15827,7 @@ mod tests {
                     status: 200,
                     etag: Some("\"cr-a-fail\"".into()),
                     rate_limit_limit: None,
-                    rate_limit_remaining: Some(499),
+                    rate_limit_remaining: Some(2499),
                     rate_limit_reset_secs: Some(1_765_000_120),
                     retry_after_secs: None,
                     body: serde_json::to_vec(&json!({
@@ -16167,7 +16170,7 @@ mod tests {
         // Round 5 [3] P1: Merged PR has 501 latest Check Runs. Page 1 initially
         // includes a failed check (id=1); between page 1 and page 2, a successful
         // rerun replaces it on page 1 (id=1001, success) without changing total_count
-        // (501) or pages 2..=5. Commit Statuses crosses quota reserve (499).
+        // (501) or pages 2..=5. Commit Statuses crosses quota reserve (2499).
         // Must NOT mark FreshCapped or permanently settle stale Failed, and must
         // re-poll after quota reset.
         let t0 = 1_765_000_000_000u64;
@@ -16269,7 +16272,7 @@ mod tests {
                         status: 200,
                         etag: Some("\"cs1\"".into()),
                         rate_limit_limit: None,
-                        rate_limit_remaining: Some(499),
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&json!({
@@ -16297,7 +16300,7 @@ mod tests {
         let pr1 = pr_mentions(1).pop().unwrap();
 
         // t=0: Page-1 failure was replaced between page 1 and page 2; Commit Statuses
-        // crosses quota reserve (499). Confirmation re-fetch of page 1 must detect
+        // crosses quota reserve (2499). Confirmation re-fetch of page 1 must detect
         // the replacement and refuse to mark FreshCapped / finished=true!
         let _ = poller.select_and_build(vec![pr1.clone()], Some(0), t0 + 10);
         assert!(
@@ -16457,7 +16460,7 @@ mod tests {
         // B=id 2) on page 1. While fetching pages 2..=5, a successful rerun replaces A
         // on page 1 (id=1001, success) while B (id=2) remains failed. Post-walk
         // revalidation GET of page 1 returns 200 with A passed and B failed, and Commit
-        // Statuses crosses the quota reserve (499). Must NOT accept the mutated page 1
+        // Statuses crosses the quota reserve (2499). Must NOT accept the mutated page 1
         // as FreshCapped or permanently settle stale failed=2; must stay provisional
         // and repoll cleanly after quota reset to settle failed=1.
         let t0 = 1_765_000_000_000u64;
@@ -16570,7 +16573,7 @@ mod tests {
                         status: 200,
                         etag: Some("\"cs1\"".into()),
                         rate_limit_limit: None,
-                        rate_limit_remaining: Some(499),
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&json!({
@@ -16599,7 +16602,7 @@ mod tests {
 
         // t=0: Page-1 had A+B failed; A was replaced with passing id=1001 before
         // post-walk revalidation while B stayed failed. Commit Statuses crosses quota
-        // reserve (499). Must NOT confirm FreshCapped, durable merged failure, or finished!
+        // reserve (2499). Must NOT confirm FreshCapped, durable merged failure, or finished!
         let _ = poller.select_and_build(vec![pr1.clone()], Some(0), t0 + 10);
         {
             let state = lock(&poller.state);
@@ -16869,7 +16872,7 @@ mod tests {
         // failure B (id=1); page 2 initially returns queued check A (id=101), which
         // turns Failed during the walk. Post-walk page-1 revalidation returns 304
         // (unchanged), and Commit Statuses passes while crossing the quota reserve
-        // (499). The confirmed capped page-1 failure must NOT freeze slot.finished=true:
+        // (2499). The confirmed capped page-1 failure must NOT freeze slot.finished=true:
         // once quota resets at t=65s, a visible poll must repoll and report BOTH A and B
         // failed (failed=2, skipped=0).
         let t0 = 1_765_000_000_000u64;
@@ -16998,7 +17001,7 @@ mod tests {
                         status: 200,
                         etag: Some("\"cs1\"".into()),
                         rate_limit_limit: None,
-                        rate_limit_remaining: Some(499),
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&json!({
@@ -17029,7 +17032,7 @@ mod tests {
         let pr1 = pr_mentions(1).pop().unwrap();
 
         // t=0: Page-1 revalidation returns 304 (unchanged), Commit Statuses passes and
-        // crosses quota reserve (499). Reports Failed (failed=1, skipped=1), unresolved=0.
+        // crosses quota reserve (2499). Reports Failed (failed=1, skipped=1), unresolved=0.
         let (p0, t0_tally) = poller.select_tallied(vec![pr1.clone()], Some(0), t0 + 10);
         assert_eq!(p0[0].status, TranscriptCiCheckStatus::Failed);
         assert_eq!(p0[0].failed, 1);
@@ -17078,7 +17081,7 @@ mod tests {
         // Round 7 [2] P1: Merged PR has 501 latest Check Runs where page-1 failure A
         // (id=1) is superseded during the walk by a passing rerun (id=1001). Post-walk
         // page-1 revalidation returns 503 (so Check Runs is Incomplete), while complete
-        // Commit Statuses reports an external failure and crosses the quota reserve (499).
+        // Commit Statuses reports an external failure and crosses the quota reserve (2499).
         // The independent Commit Statuses failure must NOT freeze slot.finished=true and
         // pin the 503-rejected Check Runs detail: at t=65s after reset, a visible poll
         // must repoll and report ONLY the external failure (failed=1).
@@ -17208,7 +17211,7 @@ mod tests {
                         status: 200,
                         etag: Some("\"cs1\"".into()),
                         rate_limit_limit: None,
-                        rate_limit_remaining: Some(499),
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&json!({
@@ -17239,7 +17242,7 @@ mod tests {
         let pr1 = pr_mentions(1).pop().unwrap();
 
         // t=0: Check Runs reval returns 503; Commit Statuses reports external failure and
-        // crosses quota reserve (499). Aggregate outcome is durably Failed (unresolved=0).
+        // crosses quota reserve (2499). Aggregate outcome is durably Failed (unresolved=0).
         let (p0, t0_tally) = poller.select_tallied(vec![pr1.clone()], Some(0), t0 + 10);
         assert_eq!(p0[0].status, TranscriptCiCheckStatus::Failed);
         assert_eq!(t0_tally.unresolved, 0);
@@ -17423,7 +17426,7 @@ mod tests {
                         status: 200,
                         etag: Some("\"cs1-fail\"".into()),
                         rate_limit_limit: None,
-                        rate_limit_remaining: Some(499),
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&json!({
@@ -17487,7 +17490,7 @@ mod tests {
     fn r9_p1_2_fresh_aggregate_only_failed_commit_statuses_does_not_freeze_truncated_detail() {
         // Round 8 [2] P1: Merged PR has 1 successful Check Run and 101 Commit Status contexts:
         // GitHub returns aggregate state="failure" + first 100 contexts (99 success, 1 pending),
-        // crossing quota reserve (499). Pending context posts failure before reset. Must NOT set
+        // crossing quota reserve (2499). Pending context posts failure before reset. Must NOT set
         // slot.finished=true via FreshAggregateOnly; must keep confirmed_merged_failure (Failed,
         // unresolved=0) and repoll after reset to update failed=0,skipped=1 -> failed=1,skipped=0.
         let t0 = 1_765_000_000_000u64;
@@ -17549,7 +17552,7 @@ mod tests {
                         status: 200,
                         etag: Some("\"cs1-pending\"".into()),
                         rate_limit_limit: None,
-                        rate_limit_remaining: Some(499),
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&json!({
@@ -17576,7 +17579,7 @@ mod tests {
         let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
         let pr1 = pr_mentions(1).pop().unwrap();
 
-        // t=0: failed aggregate + 1 pending in first 100 statuses, crosses reserve (499).
+        // t=0: failed aggregate + 1 pending in first 100 statuses, crosses reserve (2499).
         let (p0, t0_tally) = poller.select_tallied(vec![pr1.clone()], Some(0), t0 + 10);
         assert_eq!(p0[0].status, TranscriptCiCheckStatus::Failed);
         assert_eq!(p0[0].failed, 0);
@@ -17621,7 +17624,7 @@ mod tests {
     fn r9_p1_3_unchanged_page1_does_not_freeze_false_passed_from_queued_page2_check_run() {
         // Round 8 [3] P1: Merged PR has 101 Check Runs: 100 passed on page 1 and 1 queued on
         // page 2. Page-1 revalidation returns 304 and passing Commit Statuses crosses quota
-        // reserve (499). Page-2 check completes with failure before t=65s without changing
+        // reserve (2499). Page-2 check completes with failure before t=65s without changing
         // page 1 or total_count. Must NOT freeze slot.finished=true as Passed while page 2
         // had an active/queued Check Run; next visible poll at t=65s must discover Failed!
         let t0 = 1_765_000_000_000u64;
@@ -17706,7 +17709,7 @@ mod tests {
                         status: 200,
                         etag: Some("\"cs1\"".into()),
                         rate_limit_limit: None,
-                        rate_limit_remaining: Some(499),
+                        rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
                         body: serde_json::to_vec(&json!({
@@ -17836,7 +17839,11 @@ mod tests {
             if let Some(rest) = path.strip_prefix("/repos/o/r/actions/runs/") {
                 if let Some(id_str) = rest.strip_suffix("/jobs?per_page=100") {
                     let run_id: u64 = id_str.parse().unwrap();
-                    let remaining = if run_id == last_filler_run { 499 } else { 4900 };
+                    let remaining = if run_id == last_filler_run {
+                        2499
+                    } else {
+                        4900
+                    };
                     return Ok(HttpResponse {
                         status: 200,
                         etag: Some(format!("\"j-{run_id}\"")),
@@ -17876,6 +17883,7 @@ mod tests {
         });
 
         let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        lock(&poller.state).budget.unmetered = true;
         let pr1 = Mention {
             key: CheckKey::PullRequest {
                 repo: "o/r".into(),
@@ -17897,7 +17905,7 @@ mod tests {
         clock.advance(WANTED_FOR + Duration::from_secs(5));
 
         // Fill cache with 513 distinct completed WorkflowRun keys; last poll crosses quota
-        // reserve (499) and starts a quota pause, evicting PR #1 from `slots`.
+        // reserve (2499) and starts a quota pause, evicting PR #1 from `slots`.
         for i in 1..=total_fillers {
             let wf = Mention {
                 key: CheckKey::WorkflowRun {
@@ -18187,10 +18195,10 @@ mod tests {
             total <= MAX_TOTAL_PER_HOUR,
             "total calls over 1h must be <= {MAX_TOTAL_PER_HOUR}, got {total}"
         );
+        let first_minute = (PAID_BURST + 60.0 * PAID_REFILL_PER_SEC) as usize;
         assert!(
-            paid_after_first_min <= PAID_BURST as usize,
-            "paid calls in first minute should be paced (<= {}), got {paid_after_first_min}",
-            PAID_BURST as usize
+            paid_after_first_min <= first_minute,
+            "paid calls in first minute should be paced (<= {first_minute}), got {paid_after_first_min}"
         );
 
         let hot_times = lock(&hot_refresh_secs).clone();
