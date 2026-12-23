@@ -830,10 +830,8 @@ fn poll_recovery_after_misses_clears_peer_channel_backoff_but_healthy_polls_keep
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let base = std::env::temp_dir().join(format!(
-        "herdr-peer-chan-recovery-{}-{nonce}",
-        std::process::id()
-    ));
+    // Short: macOS limits socket paths to 104 bytes.
+    let base = std::env::temp_dir().join(format!("hpr-{}-{nonce}", std::process::id()));
     std::fs::create_dir_all(&base).unwrap();
     let server = ScratchServer::start(base.join("api.sock"), "boot-a");
 
