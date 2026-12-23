@@ -825,7 +825,7 @@ fn peer_channel_does_not_hold_state_lock_across_slow_open() {
 }
 
 #[test]
-fn poll_recovery_after_misses_clears_peer_channel_backoff_but_healthy_polls_keep_it() {
+fn recovery_from_an_outage_clears_peer_channel_backoff_but_missed_polls_keep_it() {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -903,8 +903,8 @@ fn poll_recovery_after_misses_clears_peer_channel_backoff_but_healthy_polls_keep
         "steady reachable polls must not reset backoff for a broken multi bridge"
     );
 
-    // Simulate a network outage (poll misses) followed by recovery with the same
-    // remote boot_id: the first successful poll after misses must clear backoff.
+    // A slow peer that missed a poll or two was never away.
+    assert_eq!(tracker.record_miss(), Reachability::Degraded);
     assert_eq!(tracker.record_miss(), Reachability::Degraded);
     assert_eq!(
         poll_once_into_cache(
@@ -923,8 +923,32 @@ fn poll_recovery_after_misses_clears_peer_channel_backoff_but_healthy_polls_keep
     assert!(channel.lease(&ping, None).is_none());
     assert_eq!(
         attempts.load(Ordering::SeqCst),
+        1,
+        "single missed polls must not reset the backoff"
+    );
+
+    // An outage followed by recovery with the same remote boot_id: the first
+    // successful poll must clear backoff.
+    while tracker.record_miss() != Reachability::Unreachable {}
+    assert_eq!(
+        poll_once_into_cache(
+            &client,
+            "peer",
+            None,
+            Some(&route),
+            &presentation,
+            &cache,
+            &mut tracker,
+            &running,
+            &peer_stop,
+        ),
+        Reachability::Reachable
+    );
+    assert!(channel.lease(&ping, None).is_none());
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
         2,
-        "poll recovery after misses must clear peer-channel backoff immediately"
+        "recovery from an outage must clear peer-channel backoff immediately"
     );
 
     route.retire();
