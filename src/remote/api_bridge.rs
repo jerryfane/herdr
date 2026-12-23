@@ -1162,8 +1162,7 @@ mod tests {
     #[test]
     fn a_bridge_without_a_server_says_that_herdr_is_not_running() {
         let error = crate::ipc::connect_local_stream(&unique_socket_path("nobody"))
-            .err()
-            .expect("nobody listens");
+            .expect_err("nobody listens");
         assert!(super::nobody_listens(&error), "{error}");
 
         let requests = io::Cursor::new(request("r1", "ping", 0) + "\n");
