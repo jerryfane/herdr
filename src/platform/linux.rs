@@ -40,7 +40,7 @@ pub(crate) use fence::{
 };
 mod priority;
 pub use priority::raise_server_priority;
-pub(crate) use priority::{configure_pty_command, reset_child_priority};
+pub(crate) use priority::{configure_pty_command, prepare_server_thread, reset_child_priority};
 mod systemd;
 pub(crate) use systemd::{show_own_systemd_unit, systemd_notify, systemd_notify_barrier};
 

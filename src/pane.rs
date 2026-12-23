@@ -511,6 +511,12 @@ struct AgentDetectionPresence {
 #[cfg(unix)]
 const FOREGROUND_CWD_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How old a cached foreground cwd a listing takes. The detection task refreshes it every
+/// [`FOREGROUND_CWD_CACHE_TTL`]; the slack keeps listings from racing that task under load and
+/// probing every pane on the main loop.
+#[cfg(unix)]
+const FOREGROUND_CWD_LISTED_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(10);
+
 #[cfg(unix)]
 #[derive(Debug, Clone)]
 struct CachedForegroundCwd {
@@ -4934,11 +4940,22 @@ impl PaneRuntime {
         (pid > 0).then_some(pid)
     }
 
+    /// The process group controlling the pane PTY, read from the shell process. Asking the PTY
+    /// actor instead costs two thread switches per pane, which the main loop spends waiting
+    /// when the host is busy; it answers only once the shell is gone.
+    #[cfg(unix)]
+    fn foreground_process_group_id(&self) -> Option<u32> {
+        (!self.cwd_process_exited.load(Ordering::Acquire))
+            .then(|| self.child_pid())
+            .flatten()
+            .and_then(crate::platform::foreground_process_group_id)
+            .or_else(|| self.io.foreground_process_group_id())
+    }
+
     pub fn follow_cwd(&self) -> Option<std::path::PathBuf> {
         #[cfg(unix)]
         {
             let leader_cwd = self
-                .io
                 .foreground_process_group_id()
                 .and_then(usable_process_cwd);
             leader_cwd.or_else(|| self.cwd())
@@ -4955,7 +4972,7 @@ impl PaneRuntime {
         #[cfg(unix)]
         {
             let pid = self.child_pid.load(Ordering::Acquire);
-            compute_foreground_cwd(pid, self.io.foreground_process_group_id())
+            compute_foreground_cwd(pid, self.foreground_process_group_id())
         }
 
         #[cfg(not(unix))]
@@ -4964,15 +4981,17 @@ impl PaneRuntime {
         }
     }
 
-    /// Cached foreground cwd for listing and snapshot paths (bounded by 2s and
-    /// refreshed off the main loop by the per-pane detection task).
+    /// Cached foreground cwd for listing and snapshot paths, refreshed every 2 s off the main
+    /// loop by the per-pane detection task and read here only when that task fell far behind.
     pub fn foreground_cwd_cached(&self) -> Option<std::path::PathBuf> {
         #[cfg(unix)]
         {
             let now = std::time::Instant::now();
             let start_generation = if let Ok(cache) = self.foreground_cwd_cache.lock() {
                 if let Some(entry) = cache.entry.as_ref() {
-                    if now.saturating_duration_since(entry.sampled_at) < FOREGROUND_CWD_CACHE_TTL {
+                    if now.saturating_duration_since(entry.sampled_at)
+                        < FOREGROUND_CWD_LISTED_MAX_AGE
+                    {
                         return entry.cwd.clone();
                     }
                 }
@@ -8471,24 +8490,24 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn foreground_cwd_cached_reuses_within_ttl_and_refreshes_after_expiry() {
+    async fn foreground_cwd_cached_reuses_within_its_max_age_and_refreshes_after_expiry() {
         let (runtime, _rx) = PaneRuntime::test_with_channel(80, 24);
         let sentinel = std::path::PathBuf::from("/tmp/herdr-cached-fg-cwd-sentinel");
         {
             let mut guard = runtime.foreground_cwd_cache.lock().unwrap();
             guard.entry = Some(CachedForegroundCwd {
                 cwd: Some(sentinel.clone()),
-                sampled_at: std::time::Instant::now(),
+                sampled_at: std::time::Instant::now() - 2 * FOREGROUND_CWD_CACHE_TTL,
             });
         }
-        // Within TTL, cached value is returned without probing /proc.
+        // A value the detection task has not replaced yet is returned without probing /proc.
         assert_eq!(runtime.foreground_cwd_cached(), Some(sentinel));
 
-        // Once expired past FOREGROUND_CWD_CACHE_TTL, it refreshes via direct read (None for pid 0).
+        // Once expired past FOREGROUND_CWD_LISTED_MAX_AGE, it refreshes via direct read (None for pid 0).
         {
             let mut guard = runtime.foreground_cwd_cache.lock().unwrap();
             guard.entry.as_mut().unwrap().sampled_at = std::time::Instant::now()
-                - FOREGROUND_CWD_CACHE_TTL
+                - FOREGROUND_CWD_LISTED_MAX_AGE
                 - std::time::Duration::from_secs(1);
         }
         assert_eq!(runtime.foreground_cwd_cached(), None);

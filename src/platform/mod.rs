@@ -829,6 +829,9 @@ pub fn lock_server_memory(_configured: bool) {}
 pub fn raise_server_priority(_configured: bool) {}
 
 #[cfg(not(target_os = "linux"))]
+pub(crate) fn prepare_server_thread() {}
+
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn reset_child_priority(_command: &mut std::process::Command) {}
 
 #[cfg(all(unix, not(target_os = "linux")))]

@@ -21,7 +21,12 @@ where
             "injected thread spawn failure",
         ));
     }
-    std::thread::Builder::new().name(name.to_owned()).spawn(f)
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            crate::platform::prepare_server_thread();
+            f()
+        })
 }
 
 /// Runs `work(payload)` on a new thread. If the thread cannot start, the

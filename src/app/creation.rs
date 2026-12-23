@@ -13,7 +13,8 @@ pub(super) enum PaneRead {
     /// Read now. For one pane, and for every decision about writing into it.
     Exact,
     /// For listings of every pane, which clients repeat several times a second: the composer
-    /// is read again only when the screen changed, the foreground directory is up to 2 s old.
+    /// is read again only when the screen changed, the foreground directory is a few
+    /// seconds old at most. Also for events that announce a fact these two do not carry.
     Listed,
 }
 

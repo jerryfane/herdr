@@ -70,7 +70,8 @@ impl App {
         }
 
         for (ws_idx, pane_id) in publish {
-            self.emit_pane_updated(ws_idx, pane_id);
+            // Titles change often and on many panes at once: no fresh screen read for each.
+            self.emit_listed_pane_updated(ws_idx, pane_id);
         }
 
         changes

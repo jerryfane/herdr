@@ -1525,7 +1525,7 @@ impl App {
 
     /// One agent as part of a listing of every agent, see
     /// [`PaneRead::Listed`](super::creation::PaneRead::Listed).
-    fn listed_agent_info(
+    pub(super) fn listed_agent_info(
         &self,
         ws_idx: usize,
         pane_id: crate::layout::PaneId,

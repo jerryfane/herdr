@@ -5,13 +5,20 @@
 //! every server thread inherits nice `-10`.
 //!
 //! Every child process spawned by the server (PTY panes, background helpers, detached
-//! commands, status commands, plugins, and live-handoff successors) resets its niceness
-//! back to the original value in `pre_exec` so panes and helpers do not inherit the
-//! server's elevated priority.
+//! commands, status commands, plugins, and live-handoff successors) starts at the original
+//! niceness, so panes and helpers do not inherit the server's elevated priority.
+//!
+//! A `pre_exec` hook could do that alone, but it makes the standard library `fork` instead of
+//! `posix_spawn`. A fork copies the page tables of the whole server while every allocation of
+//! every thread waits, and each page written afterwards faults: a few helpers per second held
+//! the main loop up for whole seconds on a busy host. So the threads that start helpers carry
+//! `SCHED_RESET_ON_FORK`, with which the kernel starts their children at nice 0. Their new
+//! threads start there too, and raise themselves in [`prepare_server_thread`]. The hook stays
+//! for an original niceness other than 0 and for a server that may not raise its threads.
 
 use std::io;
 use std::os::unix::process::CommandExt;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 /// Target niceness for server threads when `[server] raise_priority = true`.
 pub(crate) const SERVER_PRIORITY_NICE: i32 = -10;
@@ -20,6 +27,12 @@ pub(crate) const SERVER_PRIORITY_NICE: i32 = -10;
 const CHILD_NICE_UNSET: i32 = i32::MIN;
 
 static CHILD_RESET_NICE: AtomicI32 = AtomicI32::new(CHILD_NICE_UNSET);
+
+/// The niceness of the server's threads, once raised.
+static SERVER_NICE: AtomicI32 = AtomicI32::new(SERVER_PRIORITY_NICE);
+
+/// Whether the kernel resets children instead of a `pre_exec` hook.
+static KERNEL_RESETS_CHILDREN: AtomicBool = AtomicBool::new(false);
 
 /// Outcome of attempting to raise the server's CPU priority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +96,59 @@ pub(crate) fn child_reset_nice() -> Option<i32> {
 
 fn arm_child_reset_nice(nice: i32) {
     CHILD_RESET_NICE.store(nice, Ordering::Relaxed);
+    let server_nice = get_current_nice().unwrap_or(SERVER_PRIORITY_NICE);
+    SERVER_NICE.store(server_nice, Ordering::Relaxed);
+    KERNEL_RESETS_CHILDREN.store(
+        nice == 0 && threads_can_raise_to(server_nice),
+        Ordering::Relaxed,
+    );
+}
+
+/// Whether a thread that starts at nice 0 may raise itself to `nice`; tried on a thread of its
+/// own, which cannot fail to get back.
+fn threads_can_raise_to(nice: i32) -> bool {
+    std::thread::Builder::new()
+        .name("herdr-nice-probe".to_owned())
+        .spawn(move || set_current_nice(0).is_ok() && set_current_nice(nice).is_ok())
+        .is_ok_and(|probe| probe.join().unwrap_or(false))
+}
+
+/// Make the kernel start the calling thread's children at nice 0.
+fn reset_children_of_this_thread() -> io::Result<()> {
+    thread_local! {
+        static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if DONE.get() {
+        return Ok(());
+    }
+    // SAFETY: a plain C struct of integers; priority 0 is the one the default policy takes.
+    let param: libc::sched_param = unsafe { std::mem::zeroed() };
+    // musl's `sched_setscheduler` only returns ENOSYS, hence the direct system call.
+    // SAFETY: it reads `param` and changes the calling thread's (pid 0) policy flags only; the
+    // policy stays the default one and the niceness is kept.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_sched_setscheduler,
+            0,
+            libc::SCHED_OTHER | libc::SCHED_RESET_ON_FORK,
+            &param as *const libc::sched_param,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    DONE.set(true);
+    Ok(())
+}
+
+/// Called first on every new server thread: one started by a thread whose children the kernel
+/// resets begins at nice 0, and helpers it starts itself must do so too.
+pub(crate) fn prepare_server_thread() {
+    if !KERNEL_RESETS_CHILDREN.load(Ordering::Relaxed) {
+        return;
+    }
+    let _ = set_current_nice(SERVER_NICE.load(Ordering::Relaxed));
+    let _ = reset_children_of_this_thread();
 }
 
 fn raise_server_priority_with(
@@ -190,6 +256,9 @@ pub(crate) fn reset_child_priority(command: &mut std::process::Command) {
     let Some(nice) = child_reset_nice() else {
         return;
     };
+    if KERNEL_RESETS_CHILDREN.load(Ordering::Relaxed) && reset_children_of_this_thread().is_ok() {
+        return;
+    }
     // SAFETY: `setpriority(2)` is a direct syscall and async-signal-safe; no heap
     // allocation or lock acquisition occurs inside the `pre_exec` closure.
     unsafe {
@@ -219,23 +288,25 @@ mod tests {
         LOCK.get_or_init(|| Mutex::new(()))
     }
 
-    struct ChildResetGuard(i32);
+    struct ChildResetGuard(i32, bool);
 
     impl ChildResetGuard {
         fn clear() -> Self {
-            let prev = CHILD_RESET_NICE.swap(CHILD_NICE_UNSET, Ordering::Relaxed);
-            Self(prev)
+            Self::set(CHILD_NICE_UNSET)
         }
 
         fn set(nice: i32) -> Self {
-            let prev = CHILD_RESET_NICE.swap(nice, Ordering::Relaxed);
-            Self(prev)
+            Self(
+                CHILD_RESET_NICE.swap(nice, Ordering::Relaxed),
+                KERNEL_RESETS_CHILDREN.swap(false, Ordering::Relaxed),
+            )
         }
     }
 
     impl Drop for ChildResetGuard {
         fn drop(&mut self) {
             CHILD_RESET_NICE.store(self.0, Ordering::Relaxed);
+            KERNEL_RESETS_CHILDREN.store(self.1, Ordering::Relaxed);
         }
     }
 
@@ -437,6 +508,23 @@ mod tests {
                 assert_eq!(read_nice_from_pty_pane(), expected_original);
                 assert_eq!(read_nice_from_helper_command(), expected_original);
                 assert_eq!(read_nice_from_detached_child(), expected_original);
+
+                // A thread this one starts now begins at nice 0; server threads raise themselves,
+                // and their helpers start at the original niceness again.
+                assert_eq!(
+                    KERNEL_RESETS_CHILDREN.load(Ordering::Relaxed),
+                    expected_original == 0
+                );
+                let (thread_nice, helper_nice) =
+                    crate::thread_spawn::spawn_named("priority-test", || {
+                        let nice = get_current_nice().expect("server thread nice");
+                        (nice, read_nice_from_helper_command())
+                    })
+                    .expect("spawn server thread")
+                    .join()
+                    .expect("join server thread");
+                assert_eq!(thread_nice, SERVER_PRIORITY_NICE);
+                assert_eq!(helper_nice, expected_original);
 
                 // 3. Repeated handoff from a non-zero baseline (+3) does not drift.
                 CHILD_RESET_NICE.store(CHILD_NICE_UNSET, Ordering::Relaxed);
