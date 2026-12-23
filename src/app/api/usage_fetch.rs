@@ -962,10 +962,12 @@ mod tests {
         assert_eq!(fail(error(true, at(3), at(3))), 5);
     }
 
+    /// Whether a renewal is asked, and the status it is answered with (`None` is a timeout).
+    type Answer = (bool, Option<u16>);
+
     thread_local! {
-        /// What the provider answers this test, instead of `curl`: whether a renewal is
-        /// asked, and the status (`None` is a timeout).
-        static ANSWERS: std::cell::RefCell<std::collections::VecDeque<(bool, Option<u16>)>> =
+        /// What the provider answers this test, instead of `curl`.
+        static ANSWERS: std::cell::RefCell<std::collections::VecDeque<Answer>> =
             const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
     }
 
@@ -984,7 +986,7 @@ mod tests {
         const RENEWAL: bool = true;
         let expired = (USAGE, Some(401));
         let renewed = (RENEWAL, Some(200));
-        let cases: [(&[(bool, Option<u16>)], bool); 9] = [
+        let cases: [(&[Answer], bool); 9] = [
             (&[(USAGE, Some(429))], false),
             (&[(USAGE, None)], false),
             (&[expired, (RENEWAL, Some(429))], false),
