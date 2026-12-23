@@ -300,7 +300,7 @@ fn copy_running_image(dest: &Path) -> io::Result<()> {
 /// config directory.
 fn spawn_guard(exe: &Path, attempt_id: &str, lock: &AttemptLock) -> io::Result<()> {
     use std::os::unix::process::CommandExt as _;
-    let mut command = std::process::Command::new(exe);
+    let mut command = crate::noninteractive_process::command(exe);
     command
         .args(["server", "update-guard", "--attempt", attempt_id])
         .args(["--lock-fd", &lock.fd().to_string()])

@@ -623,6 +623,7 @@ pub(crate) fn status_commands_supported() -> bool {
 pub(crate) fn configure_status_command(process: &mut std::process::Command) {
     use std::os::unix::process::CommandExt;
 
+    super::reset_child_priority(process);
     process.process_group(0);
 }
 

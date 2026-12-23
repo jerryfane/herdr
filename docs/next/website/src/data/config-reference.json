@@ -39,6 +39,12 @@
           "type": "boolean",
           "default": "false",
           "description": "Linux only: lock the server's memory so it is never swapped out, keeping clients responsive on a host under memory pressure. Requires an unlimited memlock limit (for a systemd service, LimitMEMLOCK=infinity); otherwise the server logs a warning and runs unlocked. Applies at server startup and when an update hands off to the new server; config reload does not change it. The HERDR_LOCK_MEMORY=1 environment variable has the same effect."
+        },
+        {
+          "key": "server.raise_priority",
+          "type": "boolean",
+          "default": "true",
+          "description": "Linux only: raise the server's CPU priority to nice -10 at startup and on update handoff when permitted (root or CAP_SYS_NICE), so control-plane requests stay responsive under heavy pane load. Without permission, the server logs one info line and leaves its priority unchanged. Spawned panes, plugins, helpers, and handoff successors reset their niceness to the original value instead of inheriting -10. Applies at server startup and update handoff; config reload does not change it. Ignored on macOS and Windows."
         }
       ]
     },

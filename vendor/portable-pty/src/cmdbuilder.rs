@@ -243,6 +243,8 @@ pub struct CommandBuilder {
     cwd: Option<OsString>,
     #[cfg(unix)]
     pub(crate) umask: Option<libc::mode_t>,
+    #[cfg(unix)]
+    pub(crate) nice: Option<libc::c_int>,
     controlling_tty: bool,
 }
 
@@ -258,6 +260,8 @@ impl CommandBuilder {
             cwd: None,
             #[cfg(unix)]
             umask: None,
+            #[cfg(unix)]
+            nice: None,
             controlling_tty: true,
         }
     }
@@ -272,6 +276,8 @@ impl CommandBuilder {
             cwd: None,
             #[cfg(unix)]
             umask: None,
+            #[cfg(unix)]
+            nice: None,
             controlling_tty: true,
         }
     }
@@ -301,6 +307,8 @@ impl CommandBuilder {
             cwd: None,
             #[cfg(unix)]
             umask: None,
+            #[cfg(unix)]
+            nice: None,
             controlling_tty: true,
         }
     }
@@ -459,6 +467,10 @@ impl CommandBuilder {
 impl CommandBuilder {
     pub fn umask(&mut self, mask: Option<libc::mode_t>) {
         self.umask = mask;
+    }
+
+    pub fn set_nice(&mut self, nice: Option<libc::c_int>) {
+        self.nice = nice;
     }
 
     fn resolve_path(&self) -> Option<&OsStr> {

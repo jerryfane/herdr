@@ -1421,6 +1421,10 @@ pub struct ServerConfig {
     /// Linux: lock the server's memory against swap at startup and on update handoff; needs an
     /// unlimited RLIMIT_MEMLOCK. Ignored elsewhere. Default: false.
     pub lock_memory: bool,
+    /// Linux: raise the server's CPU priority (nice -10) at startup and on update handoff when
+    /// permitted (root or CAP_SYS_NICE), while resetting spawned children to the original
+    /// niceness. Ignored elsewhere. Default: true.
+    pub raise_priority: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2107,6 +2111,7 @@ impl Default for ServerConfig {
             headless_cols: crate::config::DEFAULT_HEADLESS_COLS,
             headless_rows: crate::config::DEFAULT_HEADLESS_ROWS,
             lock_memory: false,
+            raise_priority: true,
         }
     }
 }
