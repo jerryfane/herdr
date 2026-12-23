@@ -14,7 +14,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, Read as _, Write};
 use std::path::Path;
-#[cfg(test)]
 use std::sync::mpsc;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
@@ -175,17 +174,51 @@ fn emit_transport_error<W: Write>(
     request_line: &str,
     err: &io::Error,
 ) -> io::Result<()> {
-    let id = serde_json::from_str::<serde_json::Value>(request_line)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("id")
-                .and_then(|id| id.as_str())
-                .map(str::to_owned)
-        })
-        .unwrap_or_default();
+    let id = request_id(request_line);
     writeln!(out, "{}", transport_error_envelope(&id, err))?;
     out.flush()
+}
+
+/// How long a bridge without a server waits for the request it can only refuse.
+const REFUSED_REQUEST_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether connecting to the API socket failed because no server listens on it.
+pub(super) fn nobody_listens(connect_error: &io::Error) -> bool {
+    matches!(
+        connect_error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+    )
+}
+
+/// Answer the one request a caller sends to a bridge without a server, so that it learns why
+/// instead of only losing the connection. A caller that sends nothing or has left is ignored.
+pub(super) fn answer_not_running(requests: impl BufRead + Send + 'static, out: &mut impl Write) {
+    let (line_tx, line_rx) = mpsc::sync_channel(1);
+    crate::thread_spawn::spawn(move || {
+        let mut line = String::new();
+        let read = requests
+            .take(MULTI_MAX_REQUEST_LINE_BYTES as u64)
+            .read_line(&mut line);
+        if read.is_ok_and(|read| read > 0) {
+            let _ = line_tx.send(line);
+        }
+    });
+    if let Ok(line) = line_rx.recv_timeout(REFUSED_REQUEST_WAIT) {
+        let host = crate::platform::hostname().unwrap_or_else(|| "that machine".into());
+        let reply = error_envelope(
+            &request_id(&line),
+            super::API_BRIDGE_NOT_RUNNING,
+            &format!("Herdr is not running on {host}"),
+        );
+        let _ = writeln!(out, "{reply}").and_then(|()| out.flush());
+    }
+}
+
+fn request_id(request_line: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(request_line)
+        .ok()
+        .and_then(|value| Some(value.get("id")?.as_str()?.to_owned()))
+        .unwrap_or_default()
 }
 
 fn transport_error_envelope(id: &str, err: &io::Error) -> String {
@@ -1124,6 +1157,26 @@ mod tests {
             .iter()
             .find(|response| response["id"] == id)
             .unwrap_or_else(|| panic!("no response for {id}: {responses:?}"))
+    }
+
+    #[test]
+    fn a_bridge_without_a_server_says_that_herdr_is_not_running() {
+        let error = crate::ipc::connect_local_stream(&unique_socket_path("nobody"))
+            .expect_err("nobody listens");
+        assert!(super::nobody_listens(&error), "{error}");
+
+        let requests = io::Cursor::new(request("r1", "ping", 0) + "\n");
+        let mut out = Vec::new();
+        super::answer_not_running(requests, &mut out);
+        let reply: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(reply["id"], "r1");
+        assert_eq!(reply["error"]["code"], "server_not_running");
+        let message = reply["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with("Herdr is not running on "), "{message}");
+
+        let mut out = Vec::new();
+        super::answer_not_running(io::empty(), &mut out);
+        assert!(out.is_empty(), "a caller that asks nothing gets nothing");
     }
 
     #[test]

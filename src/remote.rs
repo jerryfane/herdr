@@ -29,6 +29,10 @@ pub(crate) use saved::*;
 /// channel keeps no more than this many requests outstanding on one channel.
 pub(crate) const API_BRIDGE_MULTI_MAX_IN_FLIGHT: usize = 16;
 
+/// The error code of a bridge on a machine where no Herdr server runs: the request was not
+/// delivered.
+pub(crate) const API_BRIDGE_NOT_RUNNING: &str = "server_not_running";
+
 /// Longest request line `api-bridge --multi` accepts, excluding its newline.
 /// It matches the server's own initial-request cap, which would refuse
 /// anything longer. Longer lines are drained and answered with
@@ -63,6 +67,12 @@ pub(crate) fn run_remote_api_bridge(args: &[String]) -> std::io::Result<()> {
         [] => {
             let path = crate::api::socket_path();
             let stream = crate::ipc::connect_local_stream(&path).map_err(|error| {
+                if api_bridge::nobody_listens(&error) {
+                    api_bridge::answer_not_running(
+                        std::io::BufReader::new(std::io::stdin()),
+                        &mut std::io::stdout(),
+                    );
+                }
                 std::io::Error::new(
                     error.kind(),
                     format!(

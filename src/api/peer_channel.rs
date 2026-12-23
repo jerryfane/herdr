@@ -534,7 +534,7 @@ impl PendingReply {
             )));
         }
         if let Some(message) = bridge_transport_error(&line) {
-            return Err(ProxyError::Read(io::Error::other(message)));
+            return Err(bridge_failure(message));
         }
         let original = serde_json::to_vec(original_id)
             .map_err(|error| ProxyError::Read(io::Error::new(io::ErrorKind::InvalidData, error)))?;
@@ -542,6 +542,21 @@ impl PendingReply {
         String::from_utf8(line)
             .map_err(|error| ProxyError::Read(io::Error::new(io::ErrorKind::InvalidData, error)))
     }
+}
+
+/// Older bridges name a missing server only by the OS error of their connect, which comes
+/// before any byte of the request is written: nobody received it.
+fn bridge_failure(message: String) -> ProxyError {
+    let nobody_listens = ["No such file or directory", "Connection refused"]
+        .iter()
+        .any(|error| message.contains(error));
+    if nobody_listens {
+        return ProxyError::Connect(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "Herdr is not running there",
+        ));
+    }
+    ProxyError::Read(io::Error::other(message))
 }
 
 #[derive(Deserialize)]
@@ -1484,6 +1499,21 @@ mod tests {
             let cleared = channel.state.lock().unwrap().retry_at.is_none();
             assert_eq!(cleared, proved);
         }
+    }
+
+    #[test]
+    fn a_bridge_without_a_server_did_not_deliver_the_request() {
+        for error in [
+            "api-bridge: No such file or directory (os error 2)",
+            "api-bridge: Connection refused (os error 111)",
+            "api-bridge: Connection refused (os error 61)",
+        ] {
+            let failure = bridge_failure(error.into());
+            assert!(matches!(failure, ProxyError::Connect(_)), "{error}");
+            assert_eq!(failure.to_string(), "Herdr is not running there");
+        }
+        let failure = bridge_failure("api-bridge: Connection reset by peer (os error 104)".into());
+        assert!(matches!(failure, ProxyError::Read(_)));
     }
 
     #[test]
