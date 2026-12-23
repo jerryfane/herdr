@@ -15,7 +15,7 @@ use super::{
 use super::{log_api_response_completed, ApiRequestSender};
 use crate::api::client::ConnectionTarget;
 use crate::api::federation_manager::PeerRoute;
-use crate::api::schema::{Method, Request};
+use crate::api::schema::{ErrorResponse, Method, Request};
 use crate::api::transport::ApiStream;
 
 pub(super) fn maybe_handle(
@@ -79,12 +79,50 @@ fn route_to_saved_machine(
         ))
         .unwrap_or_default();
     }
+    let is_prompt_log = matches!(
+        &request.method,
+        Method::PromptLogList(_) | Method::PromptLogMarkRead(_)
+    );
+    if is_prompt_log && route.prompt_log_known_unsupported() {
+        return error_response_json(
+            request.id.clone(),
+            "unsupported",
+            format!("machine {alias} does not serve prompt history"),
+        );
+    }
     let stamp = route.stamp();
     let response = proxy_federated_response(route, &stamp, request, running);
     if route.is_current(&stamp) {
-        response
+        if is_prompt_log {
+            unknown_prompt_log_as_unsupported(alias, route, &stamp, response)
+        } else {
+            response
+        }
     } else {
         stale_peer_generation_response(request.id.clone(), &stamp)
+    }
+}
+
+/// A peer older than `prompt_log.*` cannot parse the request and answers
+/// `invalid_request`. Translate that to `unsupported` (which clients recognize
+/// as a missing server feature) and remember it for the peer's current boot so
+/// subsequent polls skip the SSH round trip.
+fn unknown_prompt_log_as_unsupported(
+    alias: &str,
+    route: &PeerRoute,
+    stamp: &crate::api::federation_manager::PeerRouteStamp,
+    line: String,
+) -> String {
+    match serde_json::from_str::<ErrorResponse>(&line) {
+        Ok(error) if error.error.code == "invalid_request" => {
+            route.mark_prompt_log_unsupported(stamp);
+            error_response_json(
+                error.id,
+                "unsupported",
+                format!("machine {alias} does not serve prompt history"),
+            )
+        }
+        _ => line,
     }
 }
 
@@ -495,6 +533,147 @@ mod tests {
         assert_eq!(forwarded["params"]["include_guests"], true);
         assert!(forwarded["params"].get("machine").is_none(), "{forwarded}");
         assert!(api_rx.try_recv().is_err(), "nothing reached the local app");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn prompt_log_known_unsupported_peer_short_circuits_without_hitting_bridge() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let running = Arc::new(AtomicBool::new(true));
+        let path = std::env::temp_dir().join(format!(
+            "herdr-prompt-log-unsupported-{}-{}",
+            std::process::id(),
+            crate::guest::store::now_ms()
+        ));
+        let listener = crate::ipc::bind_local_listener(&path).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let remote = std::thread::spawn(move || {
+            use interprocess::local_socket::traits::Listener as _;
+            let mut stream = listener.accept().unwrap();
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let mut line = String::new();
+            BufReader::new(&mut stream).read_line(&mut line).unwrap();
+            writeln!(
+                stream,
+                r#"{{"id":"pl-up","result":{{"type":"prompt_log_list","entries":[],"open":0,"unread":0,"revision":9}}}}"#
+            )
+            .unwrap();
+        });
+
+        let saved = PeerRoute::for_test(ConnectionTarget::SocketPath(path.clone()));
+        let mut caps_without = crate::api::default_capabilities().unwrap();
+        caps_without.prompt_log = false;
+        saved.observe_capabilities(Some(&caps_without));
+        let peers = HashMap::from([("pi-burj".to_string(), saved.clone())]);
+
+        let list_req: Request = serde_json::from_str(
+            r#"{"id":"pl-list","method":"prompt_log.list","params":{"include_guests":true}}"#,
+        )
+        .unwrap();
+        let mark_req: Request = serde_json::from_str(
+            r#"{"id":"pl-mark","method":"prompt_log.mark_read","params":{"all":true}}"#,
+        )
+        .unwrap();
+
+        for req in [&list_req, &mark_req] {
+            let response = route_to_saved_machine("pi-burj", req, &peers, &running);
+            let value: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(value["id"], req.id);
+            assert_eq!(value["error"]["code"], "unsupported", "{response}");
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "known-unsupported peer must never open a bridge connection"
+        );
+
+        // Once a poll reports `prompt_log: true`, forwarding resumes immediately.
+        let mut caps_with = crate::api::default_capabilities().unwrap();
+        caps_with.prompt_log = true;
+        saved.observe_capabilities(Some(&caps_with));
+        let upgraded_req: Request =
+            serde_json::from_str(r#"{"id":"pl-up","method":"prompt_log.list","params":{}}"#)
+                .unwrap();
+        let response = route_to_saved_machine("pi-burj", &upgraded_req, &peers, &running);
+        assert!(response.contains(r#""revision":9"#), "{response}");
+        remote.join().unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn prompt_log_unknown_method_translates_to_unsupported_and_caches_until_reboot() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let running = Arc::new(AtomicBool::new(true));
+        let path = std::env::temp_dir().join(format!(
+            "herdr-prompt-log-fallback-{}-{}",
+            std::process::id(),
+            crate::guest::store::now_ms()
+        ));
+        let listener = crate::ipc::bind_local_listener(&path).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let remote = std::thread::spawn(move || {
+            use interprocess::local_socket::traits::Listener as _;
+            // Call 1 (old boot): peer does not know `prompt_log.list`.
+            let mut s1 = listener.accept().unwrap();
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let mut line = String::new();
+            BufReader::new(&mut s1).read_line(&mut line).unwrap();
+            writeln!(
+                s1,
+                r#"{{"id":"pl-1","error":{{"code":"invalid_request","message":"unknown variant `prompt_log.list`"}}}}"#
+            )
+            .unwrap();
+            // Call 2 (after remote boot change): upgraded peer answers cleanly.
+            let mut s2 = listener.accept().unwrap();
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            line.clear();
+            BufReader::new(&mut s2).read_line(&mut line).unwrap();
+            writeln!(
+                s2,
+                r#"{{"id":"pl-3","result":{{"type":"prompt_log_list","entries":[],"open":0,"unread":0,"revision":1}}}}"#
+            )
+            .unwrap();
+        });
+
+        let saved = PeerRoute::for_test(ConnectionTarget::SocketPath(path.clone()));
+        saved.observe_remote_boot(Some("boot-old"));
+        let peers = HashMap::from([("legacy".to_string(), saved.clone())]);
+
+        let req1: Request =
+            serde_json::from_str(r#"{"id":"pl-1","method":"prompt_log.list","params":{}}"#)
+                .unwrap();
+        let resp1 = route_to_saved_machine("legacy", &req1, &peers, &running);
+        let val1: serde_json::Value = serde_json::from_str(&resp1).unwrap();
+        assert_eq!(val1["error"]["code"], "unsupported", "{resp1}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Second call on the same boot short-circuits locally without touching the peer.
+        let req2: Request =
+            serde_json::from_str(r#"{"id":"pl-2","method":"prompt_log.list","params":{}}"#)
+                .unwrap();
+        let resp2 = route_to_saved_machine("legacy", &req2, &peers, &running);
+        let val2: serde_json::Value = serde_json::from_str(&resp2).unwrap();
+        assert_eq!(val2["error"]["code"], "unsupported", "{resp2}");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "cached unsupported peer must not be dialed again on the same boot"
+        );
+
+        // After the peer restarts on a new boot, the cached unsupported bit resets.
+        saved.observe_remote_boot(Some("boot-new"));
+        let req3: Request =
+            serde_json::from_str(r#"{"id":"pl-3","method":"prompt_log.list","params":{}}"#)
+                .unwrap();
+        let resp3 = route_to_saved_machine("legacy", &req3, &peers, &running);
+        assert!(resp3.contains(r#""revision":1"#), "{resp3}");
+        remote.join().unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
         let _ = std::fs::remove_file(path);
     }
 

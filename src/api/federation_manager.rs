@@ -34,7 +34,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -113,6 +113,10 @@ pub(crate) struct PeerRoute {
     peer_channel: Option<Arc<PeerChannel>>,
 }
 
+const PROMPT_LOG_UNKNOWN: u8 = 0;
+const PROMPT_LOG_SUPPORTED: u8 = 1;
+const PROMPT_LOG_UNSUPPORTED: u8 = 2;
+
 #[derive(Debug)]
 struct PeerRouteState {
     generation: AtomicU64,
@@ -150,6 +154,9 @@ struct PeerRouteState {
     agent_prompt_expected_occupant: AtomicBool,
     /// The peer's latest poll advertised `transcript_images`.
     transcript_images: AtomicBool,
+    /// Whether the peer serves `prompt_log.*`: unknown until first poll (or
+    /// after a remote boot change), then observed supported or unsupported.
+    prompt_log_support: AtomicU8,
 }
 impl PeerRoute {
     pub(crate) fn new(
@@ -182,6 +189,7 @@ impl PeerRoute {
                 agent_transcript_review: AtomicBool::new(false),
                 agent_prompt_expected_occupant: AtomicBool::new(false),
                 transcript_images: AtomicBool::new(false),
+                prompt_log_support: AtomicU8::new(PROMPT_LOG_UNKNOWN),
             }),
             presentation: None,
             peer_channel: None,
@@ -273,6 +281,14 @@ impl PeerRoute {
             capabilities.is_some_and(|capabilities| capabilities.transcript_images),
             Ordering::Release,
         );
+        let prompt_log_support = if capabilities.is_some_and(|capabilities| capabilities.prompt_log) {
+            PROMPT_LOG_SUPPORTED
+        } else {
+            PROMPT_LOG_UNSUPPORTED
+        };
+        self.state
+            .prompt_log_support
+            .store(prompt_log_support, Ordering::Release);
     }
 
     /// Record whether the peer's latest poll advertised `api_bridge_multi`.
@@ -348,6 +364,29 @@ impl PeerRoute {
     /// peer, or one whose boot changed since its last poll, is not.
     pub(crate) fn transcript_images(&self) -> bool {
         self.state.transcript_images.load(Ordering::Acquire)
+    }
+
+    /// Whether the peer is known NOT to serve `prompt_log.*` on its current
+    /// boot (from a poll advertising `prompt_log: false` or omitting
+    /// capabilities, or an earlier `invalid_request` reply on this boot).
+    /// Unpolled peers and peers whose boot just changed return `false` so the
+    /// request is forwarded until observed.
+    pub(crate) fn prompt_log_known_unsupported(&self) -> bool {
+        self.state.prompt_log_support.load(Ordering::Acquire) == PROMPT_LOG_UNSUPPORTED
+    }
+
+    /// Remember that an unpolled peer rejected `prompt_log.*` as an unknown
+    /// method on `stamp`'s boot. Does not override an already-observed
+    /// `prompt_log: true` capability or a newer boot.
+    pub(crate) fn mark_prompt_log_unsupported(&self, stamp: &PeerRouteStamp) {
+        self.with_current(stamp, || {
+            let _ = self.state.prompt_log_support.compare_exchange(
+                PROMPT_LOG_UNKNOWN,
+                PROMPT_LOG_UNSUPPORTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        });
     }
 
     /// Whether the peer is known to serve `agent.answer_form`. An unpolled
@@ -497,6 +536,9 @@ impl PeerRoute {
                     .agent_prompt_expected_occupant
                     .store(false, Ordering::Release);
                 self.state.transcript_images.store(false, Ordering::Release);
+                self.state
+                    .prompt_log_support
+                    .store(PROMPT_LOG_UNKNOWN, Ordering::Release);
             }
             *current = Some(remote_boot_id.to_owned());
             restarted

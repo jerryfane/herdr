@@ -61,7 +61,7 @@ const CHANNEL_OPEN_REQUEST_BUDGET_CAP: Duration = Duration::from_secs(5);
 /// First delay before reopening after a failed open; doubles per consecutive
 /// failure up to [`CHANNEL_RETRY_MAX`].
 const CHANNEL_RETRY_BASE: Duration = Duration::from_secs(1);
-const CHANNEL_RETRY_MAX: Duration = Duration::from_secs(30);
+const CHANNEL_RETRY_MAX: Duration = Duration::from_secs(300);
 /// How often a waiting caller re-checks shutdown, route changes and its
 /// deadline.
 const CHANNEL_WAIT_POLL: Duration = Duration::from_millis(20);
@@ -135,10 +135,16 @@ impl PeerChannel {
     }
 
     /// Record whether the peer's latest poll advertised `api_bridge_multi`.
-    /// A peer that stops advertising it loses its open channel.
+    /// A peer that stops advertising it loses its open channel; a peer that
+    /// starts advertising it again clears any prior retry backoff immediately.
     pub(crate) fn set_advertised(&self, advertised: bool) {
-        if self.advertised.swap(advertised, Ordering::AcqRel) && !advertised {
+        let was_advertised = self.advertised.swap(advertised, Ordering::AcqRel);
+        if was_advertised && !advertised {
             self.drop_connection();
+        } else if !was_advertised && advertised {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.failures = 0;
+            state.retry_at = None;
         }
     }
 
@@ -155,12 +161,12 @@ impl PeerChannel {
     /// request taken from it. The next lease opens a new bridge at once.
     pub(crate) fn recycle(&self) {
         self.open_generation.fetch_add(1, Ordering::AcqRel);
-        let retired = self
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .connection
-            .take();
+        let retired = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.failures = 0;
+            state.retry_at = None;
+            state.connection.take()
+        };
         // Outside the lock: with no lease holding it, dropping it stops the
         // bridge here.
         drop(retired);
@@ -331,8 +337,23 @@ impl PeerChannel {
                 Err(error) => {
                     if !abort() {
                         state.failures += 1;
-                        state.retry_at = Some(Instant::now() + retry_delay(state.failures));
-                        tracing::warn!(%error, "federation peer channel did not open; using per-request bridge");
+                        let delay = retry_delay(state.failures);
+                        state.retry_at = Some(Instant::now() + delay);
+                        if should_warn_open_failure(state.failures) {
+                            tracing::warn!(
+                                %error,
+                                failures = state.failures,
+                                retry_secs = delay.as_secs(),
+                                "federation peer channel did not open; using per-request bridge"
+                            );
+                        } else {
+                            tracing::debug!(
+                                %error,
+                                failures = state.failures,
+                                retry_secs = delay.as_secs(),
+                                "federation peer channel did not open; using per-request bridge"
+                            );
+                        }
                     }
                     (None, None)
                 }
@@ -360,6 +381,13 @@ fn retry_delay(failures: u32) -> Duration {
             .saturating_mul(1 << (failures - 1).min(16))
             .min(CHANNEL_RETRY_MAX),
     }
+}
+
+/// Log persistent cold-open failures at WARN on the first failure and then on
+/// power-of-two checkpoints (`1, 2, 4, 8, ...`) so a peer with an outdated
+/// remote CLI does not flood `herdr-server.log` while still surfacing retries.
+fn should_warn_open_failure(failures: u32) -> bool {
+    failures > 0 && failures.is_power_of_two()
 }
 
 /// A reserved request slot on an open connection.
@@ -1311,7 +1339,45 @@ mod tests {
         assert_eq!(retry_delay(0), Duration::ZERO);
         assert_eq!(retry_delay(1), CHANNEL_RETRY_BASE);
         assert_eq!(retry_delay(2), CHANNEL_RETRY_BASE * 2);
+        assert_eq!(retry_delay(9), Duration::from_secs(256));
+        assert_eq!(retry_delay(10), Duration::from_secs(300));
         assert_eq!(retry_delay(40), CHANNEL_RETRY_MAX);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recycle_and_re_advertise_reset_retry_backoff() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_bg = Arc::clone(&attempts);
+        let launcher: ChannelLauncher = Arc::new(move || {
+            attempts_bg.fetch_add(1, Ordering::SeqCst);
+            let mut command = Command::new("sh");
+            command.args(["-c", "exit 1"]);
+            Ok(command)
+        });
+        let channel = PeerChannel::new(launcher);
+        channel.set_advertised(true);
+        let ping = Method::Ping(PingParams::default());
+
+        // First failed open enters backoff: an immediate retry does not spawn again.
+        assert!(channel.lease(&ping, None).is_none());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(channel.lease(&ping, None).is_none());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        // Boot change (`recycle`) clears backoff immediately so an upgraded peer
+        // does not wait up to 5 minutes to establish a multi channel.
+        channel.recycle();
+        assert!(channel.lease(&ping, None).is_none());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(channel.lease(&ping, None).is_none());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        // Capability toggling off then back on also clears backoff immediately.
+        channel.set_advertised(false);
+        channel.set_advertised(true);
+        assert!(channel.lease(&ping, None).is_none());
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
     }
 
     #[test]
