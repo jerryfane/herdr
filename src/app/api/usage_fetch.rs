@@ -67,7 +67,8 @@ const USAGE_RETRY_MAX: Duration = Duration::from_secs(60 * 60);
 /// Why a live fetch brought nothing.
 #[derive(Debug)]
 pub(crate) struct UsageFetchError {
-    /// The provider refused the login, not just this request (a rate limit, an outage).
+    /// The provider refused to renew the login, or refused the renewed one. An expired access
+    /// token alone is routine, and a renewal can fail by a rate limit or an outage.
     login_rejected: bool,
     /// When the credentials the fetch began with were written ...
     credentials: Option<SystemTime>,
@@ -115,10 +116,13 @@ fn retry_pause(kind: &str, rejected_in_a_row: u32) -> Duration {
         .min(USAGE_RETRY_MAX)
 }
 
+const CODEX_CREDENTIALS_FILE: &str = "auth.json";
+const CLAUDE_CREDENTIALS_FILE: &str = ".credentials.json";
+
 fn credentials_changed_at(kind: &str, config_dir: &str) -> Option<SystemTime> {
     let file = match kind {
-        "codex" => "auth.json",
-        "claude" => ".credentials.json",
+        "codex" => CODEX_CREDENTIALS_FILE,
+        "claude" => CLAUDE_CREDENTIALS_FILE,
         _ => return None,
     };
     std::fs::metadata(Path::new(config_dir).join(file))
@@ -156,7 +160,7 @@ pub(crate) fn fetch_live_usage(
 // --- Codex --------------------------------------------------------------------
 
 fn fetch_codex_live(config_dir: &str, error: &mut UsageFetchError) -> Option<(AccountUsage, bool)> {
-    let auth_path = Path::new(config_dir).join("auth.json");
+    let auth_path = Path::new(config_dir).join(CODEX_CREDENTIALS_FILE);
     let auth: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&auth_path).ok()?).ok()?;
     let tokens = auth.get("tokens")?;
@@ -179,9 +183,8 @@ fn fetch_codex_live(config_dir: &str, error: &mut UsageFetchError) -> Option<(Ac
     if !is_login_rejected(code) {
         return None;
     }
-    error.login_rejected = true;
     let refresh_token = tokens.get("refresh_token").and_then(|v| v.as_str())?;
-    let refreshed = codex_refresh_token(refresh_token)?;
+    let refreshed = codex_refresh_token(refresh_token, error)?;
     let new_access = refreshed
         .get("access_token")
         .and_then(|v| v.as_str())?
@@ -216,7 +219,10 @@ fn codex_usage_request(
 /// `codex-usage-api` reference: form POST to the OAuth token endpoint). The
 /// refresh token goes in the `-K` config body (not argv); it is form-encoded so
 /// it can never break out of the config line.
-fn codex_refresh_token(refresh_token: &str) -> Option<serde_json::Value> {
+fn codex_refresh_token(
+    refresh_token: &str,
+    error: &mut UsageFetchError,
+) -> Option<serde_json::Value> {
     let body = format!(
         "grant_type=refresh_token&refresh_token={}&client_id={CODEX_CLIENT_ID}",
         form_encode(refresh_token)
@@ -227,6 +233,7 @@ fn codex_refresh_token(refresh_token: &str) -> Option<serde_json::Value> {
     ];
     let (code, response) = curl_request(CODEX_TOKEN_URL, &config_lines, None)?;
     if !is_success(code) {
+        error.login_rejected = is_renewal_refused(code);
         return None;
     }
     let response = response?;
@@ -354,7 +361,7 @@ fn fetch_claude_live(
     config_dir: &str,
     error: &mut UsageFetchError,
 ) -> Option<(AccountUsage, bool)> {
-    let creds_path = Path::new(config_dir).join(".credentials.json");
+    let creds_path = Path::new(config_dir).join(CLAUDE_CREDENTIALS_FILE);
     let creds: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&creds_path).ok()?).ok()?;
     let oauth = creds.get("claudeAiOauth")?;
@@ -371,9 +378,8 @@ fn fetch_claude_live(
     let headers = if is_success(code) {
         headers
     } else if is_login_rejected(code) {
-        error.login_rejected = true;
         let refresh_token = oauth.get("refreshToken").and_then(|v| v.as_str())?;
-        let refreshed = claude_refresh_token(refresh_token)?;
+        let refreshed = claude_refresh_token(refresh_token, error)?;
         let new_access = refreshed
             .get("access_token")
             .and_then(|v| v.as_str())?
@@ -432,7 +438,10 @@ fn claude_probe(access_token: &str) -> Option<(u16, std::collections::HashMap<St
 /// which carries the refresh token — is serde-built (proper escaping, no
 /// injection) and passed via `--data @<0600 file>` inside `curl_request`, never
 /// argv or a log line.
-fn claude_refresh_token(refresh_token: &str) -> Option<serde_json::Value> {
+fn claude_refresh_token(
+    refresh_token: &str,
+    error: &mut UsageFetchError,
+) -> Option<serde_json::Value> {
     let body = serde_json::json!({
         "grant_type": "refresh_token",
         "client_id": CLAUDE_OAUTH_CLIENT_ID,
@@ -446,6 +455,7 @@ fn claude_refresh_token(refresh_token: &str) -> Option<serde_json::Value> {
     ];
     let (code, response) = curl_request(CLAUDE_TOKEN_URL, &config_lines, Some(&body))?;
     if !is_success(code) {
+        error.login_rejected = is_renewal_refused(code);
         return None;
     }
     let response = response?;
@@ -664,6 +674,11 @@ fn is_login_rejected(code: u16) -> bool {
     matches!(code, 401 | 403)
 }
 
+/// A refresh token that no longer works (`invalid_grant` is a 400).
+fn is_renewal_refused(code: u16) -> bool {
+    code == 400 || is_login_rejected(code)
+}
+
 fn is_success(code: u16) -> bool {
     (200..300).contains(&code)
 }
@@ -689,6 +704,10 @@ fn curl_request(
     config_lines: &[String],
     request_body: Option<&str>,
 ) -> Option<(u16, Option<serde_json::Value>)> {
+    #[cfg(test)]
+    if let Some(answer) = tests::next_answer(url) {
+        return answer;
+    }
     let config = ScopedPath(unique_temp_path("cfg"));
     {
         // Written and closed (flushed) before curl reads the file below.
@@ -773,6 +792,10 @@ fn curl_request_headers(
     config_lines: &[String],
     body: Option<&str>,
 ) -> Option<(u16, std::collections::HashMap<String, String>)> {
+    #[cfg(test)]
+    if let Some(answer) = tests::next_answer(url) {
+        return answer.map(|(code, _)| (code, std::collections::HashMap::new()));
+    }
     let config = ScopedPath(unique_temp_path("cfg"));
     {
         let mut file = match create_private_file(&config.0) {
@@ -937,6 +960,60 @@ mod tests {
         assert_eq!(fail(error(true, at(2), at(2))), 20);
         // Someone logged in: the new login starts over.
         assert_eq!(fail(error(true, at(3), at(3))), 5);
+    }
+
+    thread_local! {
+        /// What the provider answers this test, instead of `curl`: whether a renewal is
+        /// asked, and the status (`None` is a timeout).
+        static ANSWERS: std::cell::RefCell<std::collections::VecDeque<(bool, Option<u16>)>> =
+            const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    }
+
+    pub(super) fn next_answer(url: &str) -> Option<Option<(u16, Option<serde_json::Value>)>> {
+        let (renewal, code) = ANSWERS.with_borrow_mut(|answers| answers.pop_front())?;
+        assert_eq!(url.ends_with("/oauth/token"), renewal, "{url}");
+        let body = serde_json::json!({ "access_token": "renewed" });
+        Some(code.map(|code| (code, Some(body))))
+    }
+
+    #[test]
+    fn a_login_counts_as_rejected_only_when_its_renewal_is() {
+        let dir = std::env::temp_dir().join(format!("herdr-usage-rejected-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        const USAGE: bool = false;
+        const RENEWAL: bool = true;
+        let expired = (USAGE, Some(401));
+        let renewed = (RENEWAL, Some(200));
+        let cases: [(&[(bool, Option<u16>)], bool); 9] = [
+            (&[(USAGE, Some(429))], false),
+            (&[(USAGE, None)], false),
+            (&[expired, (RENEWAL, Some(429))], false),
+            (&[expired, (RENEWAL, Some(503))], false),
+            (&[expired, (RENEWAL, None)], false),
+            (&[expired, (RENEWAL, Some(400))], true),
+            (&[expired, renewed, (USAGE, None)], false),
+            (&[expired, renewed, (USAGE, Some(429))], false),
+            (&[expired, renewed, (USAGE, Some(401))], true),
+        ];
+        for kind in ["codex", "claude"] {
+            for (answers, rejected) in cases {
+                std::fs::write(
+                    dir.join(CODEX_CREDENTIALS_FILE),
+                    r#"{"tokens":{"access_token":"a","account_id":"i","refresh_token":"r"}}"#,
+                )
+                .unwrap();
+                std::fs::write(
+                    dir.join(CLAUDE_CREDENTIALS_FILE),
+                    r#"{"claudeAiOauth":{"accessToken":"a","refreshToken":"r"}}"#,
+                )
+                .unwrap();
+                ANSWERS.set(answers.iter().copied().collect());
+                let error = fetch_live_usage(kind, &dir.to_string_lossy()).unwrap_err();
+                assert_eq!(error.login_rejected, rejected, "{kind} {answers:?}");
+                assert!(ANSWERS.with_borrow(|left| left.is_empty()), "{answers:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
