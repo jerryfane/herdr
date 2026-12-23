@@ -299,6 +299,14 @@ impl PeerRoute {
         }
     }
 
+    /// Clear any peer-channel retry backoff after a peer recovers from poll
+    /// misses, without disturbing an already-open channel.
+    pub(crate) fn clear_peer_channel_backoff(&self) {
+        if let Some(channel) = &self.peer_channel {
+            channel.clear_retry_backoff();
+        }
+    }
+
     /// Whether the peer is known to enforce `agent.rename` preconditions. An
     /// unpolled peer, or one whose boot changed since its last poll, is not.
     pub(crate) fn rename_preconditions(&self) -> bool {

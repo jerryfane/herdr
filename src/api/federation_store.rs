@@ -63,6 +63,12 @@ pub struct ReachabilityTracker {
 }
 
 impl ReachabilityTracker {
+    /// Whether the peer has recorded at least one consecutive poll miss since
+    /// its last successful poll.
+    pub fn had_misses(&self) -> bool {
+        self.consecutive_misses > 0
+    }
+
     /// Record a successful poll: resets the miss counter and reports
     /// [`Reachability::Reachable`].
     pub fn record_success(&mut self) -> Reachability {

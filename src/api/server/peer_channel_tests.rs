@@ -823,3 +823,113 @@ fn peer_channel_does_not_hold_state_lock_across_slow_open() {
     peer.channel.close();
     opener.join().unwrap();
 }
+
+#[test]
+fn poll_recovery_after_misses_clears_peer_channel_backoff_but_healthy_polls_keep_it() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "herdr-peer-chan-recovery-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&base).unwrap();
+    let server = ScratchServer::start(base.join("api.sock"), "boot-a");
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_bg = Arc::clone(&attempts);
+    let channel = PeerChannel::new(Arc::new(move || {
+        attempts_bg.fetch_add(1, Ordering::SeqCst);
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 1"]);
+        Ok(command)
+    }));
+    let route = PeerRoute::for_test(ConnectionTarget::SocketPath(server.path.clone()))
+        .with_peer_channel(Arc::clone(&channel));
+    let client = route.client();
+    let presentation = Arc::new(RwLock::new(PeerPresentation {
+        profile_id: None,
+        label: "peer".into(),
+    }));
+    let cache = Mutex::default();
+    let mut tracker = ReachabilityTracker::default();
+    let running = Arc::new(AtomicBool::new(true));
+    let peer_stop = Arc::new(AtomicBool::new(false));
+    let ping = Method::Ping(crate::api::schema::PingParams::default());
+
+    // First poll succeeds and advertises api_bridge_multi.
+    assert_eq!(
+        poll_once_into_cache(
+            &client,
+            "peer",
+            None,
+            Some(&route),
+            &presentation,
+            &cache,
+            &mut tracker,
+            &running,
+            &peer_stop,
+        ),
+        Reachability::Reachable
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 0);
+
+    // Failed channel open puts the broken multi channel into backoff; push it
+    // to the 300s cap so the test cannot flake on short timers and exercises
+    // the long-outage backoff path directly.
+    assert!(channel.lease(&ping, None).is_none());
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    channel.seed_max_backoff_for_test();
+
+    // Another successful poll while the peer is continuously reachable must NOT
+    // clear backoff: a reachable peer with a broken multi bridge keeps its cap.
+    assert_eq!(
+        poll_once_into_cache(
+            &client,
+            "peer",
+            None,
+            Some(&route),
+            &presentation,
+            &cache,
+            &mut tracker,
+            &running,
+            &peer_stop,
+        ),
+        Reachability::Reachable
+    );
+    assert!(channel.lease(&ping, None).is_none());
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "steady reachable polls must not reset backoff for a broken multi bridge"
+    );
+
+    // Simulate a network outage (poll misses) followed by recovery with the same
+    // remote boot_id: the first successful poll after misses must clear backoff.
+    assert_eq!(tracker.record_miss(), Reachability::Degraded);
+    assert_eq!(
+        poll_once_into_cache(
+            &client,
+            "peer",
+            None,
+            Some(&route),
+            &presentation,
+            &cache,
+            &mut tracker,
+            &running,
+            &peer_stop,
+        ),
+        Reachability::Reachable
+    );
+    assert!(channel.lease(&ping, None).is_none());
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "poll recovery after misses must clear peer-channel backoff immediately"
+    );
+
+    route.retire();
+    drop(server);
+    let _ = std::fs::remove_dir_all(&base);
+}
