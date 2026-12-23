@@ -276,7 +276,7 @@ pub(crate) fn reverse_forward_command(
             ),
         ));
     }
-    let mut command = crate::noninteractive_process::command("ssh");
+    let mut command = crate::platform::child_command("ssh");
     // A persistent multiplexing master exits successfully after forking, which
     // makes the gateway treat a live -R forward as a failed startup and remove
     // its local listener. Keep this dedicated forward in the foreground.
@@ -383,7 +383,7 @@ pub(crate) fn spawn_saved_reverse_forward(
             ),
         ));
     }
-    let mut command = crate::noninteractive_process::command("ssh");
+    let mut command = crate::platform::child_command("ssh");
     // A managed multiplexing master may return before the dedicated forward
     // closes. Keep this transport owned by the gateway for its entire lifetime.
     command
