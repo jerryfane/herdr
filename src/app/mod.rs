@@ -213,6 +213,8 @@ pub struct App {
     /// Account ids with a live-usage fetch currently in flight, so the sync
     /// handler kicks at most one background fetch per account at a time.
     pub(crate) usage_refresh_inflight: HashSet<String>,
+    /// Accounts whose last live-usage fetch failed, and when to try again.
+    pub(crate) usage_failures: HashMap<String, api::usage_fetch::UsageFailure>,
     pub(crate) pending_api_worktree_creates: HashMap<std::path::PathBuf, u64>,
     pub(crate) worktree_read_slots: std::sync::Arc<tokio::sync::Semaphore>,
     pub(crate) pending_api_worktree_removes: HashMap<String, u64>,
@@ -828,6 +830,7 @@ impl App {
             git_status_cache: HashMap::new(),
             usage_cache: HashMap::new(),
             usage_refresh_inflight: HashSet::new(),
+            usage_failures: HashMap::new(),
             pending_api_worktree_creates: HashMap::new(),
             worktree_read_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(8)),
             pending_api_worktree_removes: HashMap::new(),
