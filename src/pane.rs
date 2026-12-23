@@ -519,6 +519,21 @@ struct CachedForegroundCwd {
 }
 
 #[cfg(unix)]
+#[derive(Debug, Default)]
+struct ForegroundCwdCache {
+    entry: Option<CachedForegroundCwd>,
+    generation: u64,
+}
+
+#[cfg(unix)]
+impl ForegroundCwdCache {
+    fn invalidate(&mut self) {
+        self.entry = None;
+        self.generation = self.generation.wrapping_add(1);
+    }
+}
+
+#[cfg(unix)]
 fn compute_foreground_cwd(
     pid: u32,
     foreground_pgid_override: Option<u32>,
@@ -540,17 +555,20 @@ fn compute_foreground_cwd(
 
 #[cfg(unix)]
 fn refresh_foreground_cwd_cache(
-    cache: &Mutex<Option<CachedForegroundCwd>>,
+    cache: &Mutex<ForegroundCwdCache>,
     pid: u32,
     foreground_pgid: Option<u32>,
     now: std::time::Instant,
 ) {
+    let start_generation = cache.lock().ok().map(|guard| guard.generation);
     let cwd = compute_foreground_cwd(pid, foreground_pgid);
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some(CachedForegroundCwd {
-            cwd,
-            sampled_at: now,
-        });
+    if let (Some(start_generation), Ok(mut guard)) = (start_generation, cache.lock()) {
+        if guard.generation == start_generation {
+            guard.entry = Some(CachedForegroundCwd {
+                cwd,
+                sampled_at: now,
+            });
+        }
     }
 }
 
@@ -1076,7 +1094,7 @@ fn spawn_basic_detection_task(
     detection_content_seq: Arc<AtomicU64>,
     full_lifecycle_authority_active: Arc<AtomicBool>,
     self_reported_agent_active: Arc<AtomicBool>,
-    foreground_cwd_cache: Arc<Mutex<Option<CachedForegroundCwd>>>,
+    foreground_cwd_cache: Arc<Mutex<ForegroundCwdCache>>,
     state_events: crate::events::AppEventSender,
 ) -> (
     tokio::task::AbortHandle,
@@ -1711,7 +1729,7 @@ pub struct PaneRuntime {
     child_pid: Arc<AtomicU32>,
     reported_cwd: Arc<Mutex<Option<std::path::PathBuf>>>,
     #[cfg(unix)]
-    foreground_cwd_cache: Arc<Mutex<Option<CachedForegroundCwd>>>,
+    foreground_cwd_cache: Arc<Mutex<ForegroundCwdCache>>,
     persistence_cwd: Mutex<Option<std::path::PathBuf>>,
     cwd_process_exited: Arc<AtomicBool>,
     child_wait_completed: Option<Arc<AtomicBool>>,
@@ -2927,6 +2945,7 @@ fn publish_reported_cwd(
     pane_id: PaneId,
     cwd: std::path::PathBuf,
     reported_cwd: &Arc<Mutex<Option<std::path::PathBuf>>>,
+    #[cfg(unix)] foreground_cwd_cache: &Arc<Mutex<ForegroundCwdCache>>,
     events: &crate::events::AppEventSender,
 ) {
     let Some(cwd) = usable_reported_cwd(cwd) else {
@@ -2937,6 +2956,10 @@ fn publish_reported_cwd(
             return;
         }
         *current = Some(cwd.clone());
+    }
+    #[cfg(unix)]
+    if let Ok(mut cache) = foreground_cwd_cache.lock() {
+        cache.invalidate();
     }
     if let Err(err) = events.try_send(AppEvent::TerminalCwdReported { pane_id, cwd }) {
         warn!(
@@ -3316,6 +3339,7 @@ impl PaneRuntime {
         crate::fence::note_pane_process(child_pid);
         let child_pid = Arc::new(AtomicU32::new(child_pid));
         let reported_cwd = Arc::new(Mutex::new(None));
+        let foreground_cwd_cache = Arc::new(Mutex::new(ForegroundCwdCache::default()));
         let cwd_process_exited = Arc::new(AtomicBool::new(false));
         let kitty_keyboard_flags = Arc::new(AtomicU16::new(keyboard_protocol_flags));
         let content_seq = Arc::new(AtomicU64::new(0));
@@ -3334,6 +3358,7 @@ impl PaneRuntime {
             let child_pid = child_pid.clone();
             let read_events = events.clone();
             let reported_cwd = reported_cwd.clone();
+            let foreground_cwd_cache = foreground_cwd_cache.clone();
             let compression_wake = compression.notifier();
             let rt = tokio::runtime::Handle::current();
             let delay_rt = rt.clone();
@@ -3368,7 +3393,13 @@ impl PaneRuntime {
                     });
                 }
                 if let Some(cwd) = result.reported_cwd.clone() {
-                    publish_reported_cwd(pane_id, cwd, &reported_cwd, &read_events);
+                    publish_reported_cwd(
+                        pane_id,
+                        cwd,
+                        &reported_cwd,
+                        &foreground_cwd_cache,
+                        &read_events,
+                    );
                 }
                 for content in result.clipboard_writes {
                     if let Err(err) = read_events.try_send(AppEvent::ClipboardWrite { content }) {
@@ -3407,7 +3438,6 @@ impl PaneRuntime {
 
         let full_lifecycle_authority_active = Arc::new(AtomicBool::new(false));
         let self_reported_agent_active = Arc::new(AtomicBool::new(false));
-        let foreground_cwd_cache = Arc::new(Mutex::new(None));
         let (detect_handle, detect_reset_notify, pending_release) = spawn_basic_detection_task(
             pane_id,
             epoch,
@@ -3507,6 +3537,8 @@ impl PaneRuntime {
         // --- Child watcher task ---
         let child_pid = Arc::new(AtomicU32::new(0));
         let reported_cwd = Arc::new(Mutex::new(None));
+        #[cfg(unix)]
+        let foreground_cwd_cache = Arc::new(Mutex::new(ForegroundCwdCache::default()));
         let child_wait_completed = Arc::new(AtomicBool::new(false));
         let content_seq = Arc::new(AtomicU64::new(0));
         let detection_content_seq = Arc::new(AtomicU64::new(0));
@@ -3559,6 +3591,8 @@ impl PaneRuntime {
             let child_pid = child_pid.clone();
             let events = events.clone();
             let reported_cwd = reported_cwd.clone();
+            #[cfg(unix)]
+            let foreground_cwd_cache = foreground_cwd_cache.clone();
             let compression_wake = compression.notifier();
             let rt = tokio::runtime::Handle::current();
             let on_read = Box::new(move |bytes: &[u8]| {
@@ -3594,7 +3628,14 @@ impl PaneRuntime {
                     });
                 }
                 if let Some(cwd) = result.reported_cwd.clone() {
-                    publish_reported_cwd(pane_id, cwd, &reported_cwd, &events);
+                    publish_reported_cwd(
+                        pane_id,
+                        cwd,
+                        &reported_cwd,
+                        #[cfg(unix)]
+                        &foreground_cwd_cache,
+                        &events,
+                    );
                 }
                 for content in result.clipboard_writes {
                     if let Err(err) = events.try_send(AppEvent::ClipboardWrite { content }) {
@@ -3620,9 +3661,6 @@ impl PaneRuntime {
                 on_reader_exit: None,
             })?)
         };
-
-        #[cfg(unix)]
-        let foreground_cwd_cache = Arc::new(Mutex::new(None));
 
         // --- Detection task ---
         let (detect_handle, detect_reset_notify, pending_release) = if agent_detection
@@ -4932,19 +4970,26 @@ impl PaneRuntime {
         #[cfg(unix)]
         {
             let now = std::time::Instant::now();
-            if let Ok(cache) = self.foreground_cwd_cache.lock() {
-                if let Some(entry) = cache.as_ref() {
+            let start_generation = if let Ok(cache) = self.foreground_cwd_cache.lock() {
+                if let Some(entry) = cache.entry.as_ref() {
                     if now.saturating_duration_since(entry.sampled_at) < FOREGROUND_CWD_CACHE_TTL {
                         return entry.cwd.clone();
                     }
                 }
-            }
+                Some(cache.generation)
+            } else {
+                None
+            };
             let cwd = self.foreground_cwd();
-            if let Ok(mut cache) = self.foreground_cwd_cache.lock() {
-                *cache = Some(CachedForegroundCwd {
-                    cwd: cwd.clone(),
-                    sampled_at: now,
-                });
+            if let (Some(start_generation), Ok(mut cache)) =
+                (start_generation, self.foreground_cwd_cache.lock())
+            {
+                if cache.generation == start_generation {
+                    cache.entry = Some(CachedForegroundCwd {
+                        cwd: cwd.clone(),
+                        sampled_at: now,
+                    });
+                }
             }
             cwd
         }
@@ -5159,7 +5204,7 @@ impl PaneRuntime {
                 child_pid: Arc::new(AtomicU32::new(0)),
                 reported_cwd: Arc::new(Mutex::new(None)),
                 #[cfg(unix)]
-                foreground_cwd_cache: Arc::new(Mutex::new(None)),
+                foreground_cwd_cache: Arc::new(Mutex::new(ForegroundCwdCache::default())),
                 persistence_cwd: Mutex::new(None),
                 cwd_process_exited: Arc::new(AtomicBool::new(false)),
                 child_wait_completed: None,
@@ -5710,7 +5755,14 @@ mod tests {
 
         let (runtime, _rx) = PaneRuntime::test_with_channel(80, 24);
         let (events, _event_rx) = crate::events::app_event_channel(1);
-        publish_reported_cwd(runtime.pane_id, cwd.clone(), &runtime.reported_cwd, &events);
+        publish_reported_cwd(
+            runtime.pane_id,
+            cwd.clone(),
+            &runtime.reported_cwd,
+            #[cfg(unix)]
+            &runtime.foreground_cwd_cache,
+            &events,
+        );
         assert_eq!(
             runtime.reported_cwd.lock().unwrap().as_ref(),
             Some(&cwd),
@@ -6681,7 +6733,7 @@ mod tests {
             child_pid: Arc::new(AtomicU32::new(0)),
             reported_cwd: Arc::new(Mutex::new(None)),
             #[cfg(unix)]
-            foreground_cwd_cache: Arc::new(Mutex::new(None)),
+            foreground_cwd_cache: Arc::new(Mutex::new(ForegroundCwdCache::default())),
             child_wait_completed: None,
             kitty_keyboard_flags: Arc::new(AtomicU16::new(0)),
             content_seq: Arc::new(AtomicU64::new(0)),
@@ -6726,7 +6778,7 @@ mod tests {
             child_pid: Arc::new(AtomicU32::new(0)),
             reported_cwd: Arc::new(Mutex::new(None)),
             #[cfg(unix)]
-            foreground_cwd_cache: Arc::new(Mutex::new(None)),
+            foreground_cwd_cache: Arc::new(Mutex::new(ForegroundCwdCache::default())),
             child_wait_completed: None,
             kitty_keyboard_flags: Arc::new(AtomicU16::new(0)),
             content_seq: Arc::new(AtomicU64::new(0)),
@@ -8424,7 +8476,7 @@ mod tests {
         let sentinel = std::path::PathBuf::from("/tmp/herdr-cached-fg-cwd-sentinel");
         {
             let mut guard = runtime.foreground_cwd_cache.lock().unwrap();
-            *guard = Some(CachedForegroundCwd {
+            guard.entry = Some(CachedForegroundCwd {
                 cwd: Some(sentinel.clone()),
                 sampled_at: std::time::Instant::now(),
             });
@@ -8435,10 +8487,79 @@ mod tests {
         // Once expired past FOREGROUND_CWD_CACHE_TTL, it refreshes via direct read (None for pid 0).
         {
             let mut guard = runtime.foreground_cwd_cache.lock().unwrap();
-            guard.as_mut().unwrap().sampled_at = std::time::Instant::now()
+            guard.entry.as_mut().unwrap().sampled_at = std::time::Instant::now()
                 - FOREGROUND_CWD_CACHE_TTL
                 - std::time::Duration::from_secs(1);
         }
         assert_eq!(runtime.foreground_cwd_cached(), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn publish_reported_cwd_invalidates_foreground_cwd_cache() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock should be after unix epoch")
+            .as_nanos();
+        let new_dir = std::env::temp_dir().join(format!(
+            "herdr-osc7-fg-cwd-invalidate-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&new_dir).expect("create new reported cwd");
+
+        let (runtime, _rx) = PaneRuntime::test_with_channel(80, 24);
+        let (events, mut event_rx) = crate::events::app_event_channel(4);
+        let stale_sentinel = std::path::PathBuf::from("/tmp/herdr-stale-fg-cwd-sentinel");
+        {
+            let mut guard = runtime.foreground_cwd_cache.lock().unwrap();
+            guard.entry = Some(CachedForegroundCwd {
+                cwd: Some(stale_sentinel.clone()),
+                sampled_at: std::time::Instant::now(),
+            });
+        }
+        assert_eq!(runtime.foreground_cwd_cached(), Some(stale_sentinel));
+
+        // Reporting a new directory via OSC 7 must invalidate the cached foreground_cwd
+        // before the triggered render/snapshot reads it.
+        publish_reported_cwd(
+            runtime.pane_id,
+            new_dir.clone(),
+            &runtime.reported_cwd,
+            &runtime.foreground_cwd_cache,
+            &events,
+        );
+        assert!(
+            matches!(
+                event_rx.try_recv(),
+                Ok(crate::events::AppEvent::TerminalCwdReported { pane_id, ref cwd })
+                    if pane_id == runtime.pane_id && cwd == &new_dir
+            ),
+            "reporting a new cwd should emit TerminalCwdReported"
+        );
+        assert_eq!(
+            runtime.foreground_cwd_cached(),
+            None,
+            "fresh OSC 7 directory must invalidate stale foreground_cwd cache instead of returning it"
+        );
+
+        // Re-reporting the same directory must not churn a freshly populated cache.
+        let fresh_sentinel = std::path::PathBuf::from("/tmp/herdr-fresh-fg-cwd-sentinel");
+        {
+            let mut guard = runtime.foreground_cwd_cache.lock().unwrap();
+            guard.entry = Some(CachedForegroundCwd {
+                cwd: Some(fresh_sentinel.clone()),
+                sampled_at: std::time::Instant::now(),
+            });
+        }
+        publish_reported_cwd(
+            runtime.pane_id,
+            new_dir.clone(),
+            &runtime.reported_cwd,
+            &runtime.foreground_cwd_cache,
+            &events,
+        );
+        assert_eq!(runtime.foreground_cwd_cached(), Some(fresh_sentinel));
+
+        let _ = std::fs::remove_dir(&new_dir);
     }
 }

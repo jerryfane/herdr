@@ -1118,9 +1118,13 @@ fn poll_once_into_cache(
     let poll_started = Instant::now();
     match poll_peer_agent_list(client, running, expected_machine_id) {
         Ok(snapshot) => {
+            let recovered_from_misses = tracker.had_misses();
             if let Some(route) = route {
                 route.observe_remote_boot(snapshot.remote_boot_id.as_deref());
                 route.observe_capabilities(snapshot.observation.remote_capabilities.as_ref());
+                if recovered_from_misses {
+                    route.clear_peer_channel_backoff();
+                }
             }
             let mut rejected = 0usize;
             let presentation = presentation

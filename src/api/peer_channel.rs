@@ -134,6 +134,13 @@ impl PeerChannel {
             .is_some_and(|conn| conn.shared.framed.load(Ordering::Acquire))
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn seed_max_backoff_for_test(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.failures = 10;
+        state.retry_at = Some(Instant::now() + CHANNEL_RETRY_MAX);
+    }
+
     /// Record whether the peer's latest poll advertised `api_bridge_multi`.
     /// A peer that stops advertising it loses its open channel; a peer that
     /// starts advertising it again clears any prior retry backoff immediately.
@@ -142,10 +149,16 @@ impl PeerChannel {
         if was_advertised && !advertised {
             self.drop_connection();
         } else if !was_advertised && advertised {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.failures = 0;
-            state.retry_at = None;
+            self.clear_retry_backoff();
         }
+    }
+
+    /// Clear any retry backoff after the peer recovers from a reachability
+    /// outage, without disturbing an already-open connection.
+    pub(crate) fn clear_retry_backoff(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.failures = 0;
+        state.retry_at = None;
     }
 
     /// Stop the channel for good: the open connection's SSH process is killed
@@ -1378,6 +1391,14 @@ mod tests {
         channel.set_advertised(true);
         assert!(channel.lease(&ping, None).is_none());
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        // Explicit backoff clear (used on poll recovery after misses) also
+        // allows an immediate retry without requiring a boot or capability flip.
+        assert!(channel.lease(&ping, None).is_none());
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        channel.clear_retry_backoff();
+        assert!(channel.lease(&ping, None).is_none());
+        assert_eq!(attempts.load(Ordering::SeqCst), 4);
     }
 
     #[test]
