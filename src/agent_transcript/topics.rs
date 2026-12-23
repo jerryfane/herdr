@@ -122,11 +122,13 @@ impl<'a> ReadGuard<'a> {
     }
 
     fn try_now(session: &'a Path) -> Option<Self> {
-        READING
+        let free = READING
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(session.to_path_buf())
-            .then_some(Self(session))
+            .insert(session.to_path_buf());
+        // Never build the guard when the file is taken: dropping it would
+        // release the other reader's claim.
+        free.then(|| Self(session))
     }
 }
 
