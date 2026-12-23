@@ -6,6 +6,7 @@
 pub(crate) mod actions;
 mod agent_resume;
 pub(crate) use agent_resume::AgentResumeStart;
+pub(crate) use api::usage_fetch::UsageFetchError;
 #[cfg(test)]
 mod agent_suspend_tests;
 pub(crate) mod agent_view;

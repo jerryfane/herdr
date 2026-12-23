@@ -61,37 +61,55 @@ pub(crate) fn usage_ttl(kind: &str) -> Duration {
     }
 }
 
-/// The longest pause between two tries for an account whose fetch keeps failing.
+/// The longest pause between two tries with a login the provider rejects.
 const USAGE_RETRY_MAX: Duration = Duration::from_secs(60 * 60);
 
-/// An account whose last live fetch failed. Each try may ask the provider to renew the login, so
-/// a login that no longer works must not be tried on every `accounts.list`.
+/// Why a live fetch brought nothing.
+#[derive(Debug)]
+pub(crate) struct UsageFetchError {
+    /// The provider refused the login, not just this request (a rate limit, an outage).
+    login_rejected: bool,
+    /// When the credentials the fetch began with were written ...
+    credentials: Option<SystemTime>,
+    /// ... and the ones it left behind: a renewed login is saved.
+    credentials_after: Option<SystemTime>,
+}
+
+/// An account whose last live fetch failed. Each try with a rejected login asks the provider to
+/// renew it, so such a login must not be tried on every `accounts.list`.
 pub(crate) struct UsageFailure {
-    in_a_row: u32,
+    /// Fetches in a row that found the login rejected.
+    rejected_in_a_row: u32,
     at: Instant,
     credentials: Option<SystemTime>,
 }
 
 impl UsageFailure {
-    /// The failure after `previous`, with the credentials as they are now.
-    pub(crate) fn after(previous: Option<&Self>, kind: &str, config_dir: &str) -> Self {
+    pub(crate) fn after(previous: Option<&Self>, error: &UsageFetchError) -> Self {
+        let rejected_before = previous
+            .filter(|failure| failure.credentials == error.credentials)
+            .map_or(0, |failure| failure.rejected_in_a_row);
         Self {
-            in_a_row: previous.map_or(1, |failure| failure.in_a_row.saturating_add(1)),
+            rejected_in_a_row: if error.login_rejected {
+                rejected_before.saturating_add(1)
+            } else {
+                0
+            },
             at: Instant::now(),
-            credentials: credentials_changed_at(kind, config_dir),
+            credentials: error.credentials_after,
         }
     }
 
     /// Whether to try again: the pause is over, or someone logged in since.
     pub(crate) fn may_retry(&self, kind: &str, config_dir: &str) -> bool {
-        self.at.elapsed() >= retry_pause(kind, self.in_a_row)
+        self.at.elapsed() >= retry_pause(kind, self.rejected_in_a_row)
             || self.credentials != credentials_changed_at(kind, config_dir)
     }
 }
 
-/// The per-kind TTL, doubled with every further failure in a row.
-fn retry_pause(kind: &str, failures_in_a_row: u32) -> Duration {
-    let doublings = failures_in_a_row.saturating_sub(1).min(16);
+/// The per-kind TTL, doubled while the same login keeps being rejected.
+fn retry_pause(kind: &str, rejected_in_a_row: u32) -> Duration {
+    let doublings = rejected_in_a_row.saturating_sub(1).min(16);
     usage_ttl(kind)
         .saturating_mul(1 << doublings)
         .min(USAGE_RETRY_MAX)
@@ -114,20 +132,30 @@ pub(crate) fn kind_supports_live_usage(kind: &str) -> bool {
 }
 
 /// Synchronous entry, called ONLY from a background thread (it blocks on
-/// `curl`). Returns `(usage_with_source_live, active)` or `None` on any
-/// failure/timeout so the caller can fall back to the local read.
-pub(crate) fn fetch_live_usage(kind: &str, config_dir: &str) -> Option<(AccountUsage, bool)> {
-    match kind {
-        "codex" => fetch_codex_live(config_dir),
-        "claude" => fetch_claude_live(config_dir),
+/// `curl`). Returns `(usage_with_source_live, active)`, or on any
+/// failure/timeout what the next try depends on.
+pub(crate) fn fetch_live_usage(
+    kind: &str,
+    config_dir: &str,
+) -> Result<(AccountUsage, bool), UsageFetchError> {
+    let credentials = credentials_changed_at(kind, config_dir);
+    let mut error = UsageFetchError {
+        login_rejected: false,
+        credentials,
+        credentials_after: credentials,
+    };
+    let usage = match kind {
+        "codex" => fetch_codex_live(config_dir, &mut error),
+        "claude" => fetch_claude_live(config_dir, &mut error),
         // Kimi and any unknown kind: no live provider endpoint.
         _ => None,
-    }
+    };
+    usage.ok_or(error)
 }
 
 // --- Codex --------------------------------------------------------------------
 
-fn fetch_codex_live(config_dir: &str) -> Option<(AccountUsage, bool)> {
+fn fetch_codex_live(config_dir: &str, error: &mut UsageFetchError) -> Option<(AccountUsage, bool)> {
     let auth_path = Path::new(config_dir).join("auth.json");
     let auth: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&auth_path).ok()?).ok()?;
@@ -148,9 +176,10 @@ fn fetch_codex_live(config_dir: &str) -> Option<(AccountUsage, bool)> {
     }
 
     // An expired/invalid token (401/403): refresh once, persist, retry.
-    if !matches!(code, 401 | 403) {
+    if !is_login_rejected(code) {
         return None;
     }
+    error.login_rejected = true;
     let refresh_token = tokens.get("refresh_token").and_then(|v| v.as_str())?;
     let refreshed = codex_refresh_token(refresh_token)?;
     let new_access = refreshed
@@ -158,8 +187,10 @@ fn fetch_codex_live(config_dir: &str) -> Option<(AccountUsage, bool)> {
         .and_then(|v| v.as_str())?
         .to_string();
     persist_codex_tokens(&auth_path, &auth, &refreshed);
+    error.credentials_after = credentials_changed_at("codex", config_dir);
 
     let (code, body) = codex_usage_request(&new_access, &account_id)?;
+    error.login_rejected = is_login_rejected(code);
     if is_success(code) {
         return body.as_ref().and_then(parse_codex_usage);
     }
@@ -319,7 +350,10 @@ fn parse_codex_usage(body: &serde_json::Value) -> Option<(AccountUsage, bool)> {
 
 // --- Claude -------------------------------------------------------------------
 
-fn fetch_claude_live(config_dir: &str) -> Option<(AccountUsage, bool)> {
+fn fetch_claude_live(
+    config_dir: &str,
+    error: &mut UsageFetchError,
+) -> Option<(AccountUsage, bool)> {
     let creds_path = Path::new(config_dir).join(".credentials.json");
     let creds: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&creds_path).ok()?).ok()?;
@@ -336,7 +370,8 @@ fn fetch_claude_live(config_dir: &str) -> Option<(AccountUsage, bool)> {
     let (code, headers) = claude_probe(&access_token)?;
     let headers = if is_success(code) {
         headers
-    } else if matches!(code, 401 | 403) {
+    } else if is_login_rejected(code) {
+        error.login_rejected = true;
         let refresh_token = oauth.get("refreshToken").and_then(|v| v.as_str())?;
         let refreshed = claude_refresh_token(refresh_token)?;
         let new_access = refreshed
@@ -344,7 +379,9 @@ fn fetch_claude_live(config_dir: &str) -> Option<(AccountUsage, bool)> {
             .and_then(|v| v.as_str())?
             .to_string();
         persist_claude_tokens(&creds_path, &creds, &refreshed);
+        error.credentials_after = credentials_changed_at("claude", config_dir);
         let (code, headers) = claude_probe(&new_access)?;
+        error.login_rejected = is_login_rejected(code);
         if !is_success(code) {
             return None;
         }
@@ -622,6 +659,11 @@ fn window_status(used_percent: Option<f32>, reached: bool) -> String {
     }
 }
 
+/// An expired or revoked token.
+fn is_login_rejected(code: u16) -> bool {
+    matches!(code, 401 | 403)
+}
+
 fn is_success(code: u16) -> bool {
     (200..300).contains(&code)
 }
@@ -872,7 +914,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_pause_after_failures_doubles_up_to_an_hour() {
+    fn only_the_same_rejected_login_makes_the_pause_longer() {
+        let at = |secs| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs));
+        let error = |login_rejected, credentials, credentials_after| UsageFetchError {
+            login_rejected,
+            credentials,
+            credentials_after,
+        };
+        let mut last = None;
+        let mut fail = |error| {
+            let failure = UsageFailure::after(last.as_ref(), &error);
+            let minutes = retry_pause("claude", failure.rejected_in_a_row).as_secs() / 60;
+            last = Some(failure);
+            minutes
+        };
+
+        // A rate limit or an outage, however long.
+        assert_eq!([(); 4].map(|()| fail(error(false, at(1), at(1)))), [5; 4]);
+        // A login that is rejected each time, also when renewing it seems to work.
+        assert_eq!(fail(error(true, at(1), at(1))), 5);
+        assert_eq!(fail(error(true, at(1), at(2))), 10);
+        assert_eq!(fail(error(true, at(2), at(2))), 20);
+        // Someone logged in: the new login starts over.
+        assert_eq!(fail(error(true, at(3), at(3))), 5);
+    }
+
+    #[test]
+    fn a_login_saved_during_a_failing_fetch_is_tried_at_once() {
+        let dir =
+            std::env::temp_dir().join(format!("herdr-usage-login-race-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_dir = dir.to_string_lossy();
+        // No credentials yet, so the fetch stays offline.
+        let error = fetch_live_usage("codex", &config_dir).unwrap_err();
+        std::fs::write(dir.join("auth.json"), "{}").unwrap();
+        let failure = UsageFailure::after(None, &error);
+        assert!(failure.may_retry("codex", &config_dir));
+
+        let error = fetch_live_usage("codex", &config_dir).unwrap_err();
+        let failure = UsageFailure::after(None, &error);
+        assert!(!failure.may_retry("codex", &config_dir));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_pause_for_a_rejected_login_doubles_up_to_an_hour() {
         let minutes = |kind: &str, failures| retry_pause(kind, failures).as_secs() / 60;
         assert_eq!([1, 2, 3].map(|n| minutes("claude", n)), [5, 10, 20]);
         assert_eq!([1, 2, 3].map(|n| minutes("codex", n)), [1, 2, 4]);
@@ -1064,7 +1151,7 @@ mod tests {
 
     #[test]
     fn unknown_kind_has_no_live_fetch() {
-        assert!(fetch_live_usage("kimi", "/tmp/does-not-matter").is_none());
+        assert!(fetch_live_usage("kimi", "/tmp/does-not-matter").is_err());
         assert!(!kind_supports_live_usage("kimi"));
         assert!(kind_supports_live_usage("codex"));
         assert!(kind_supports_live_usage("claude"));

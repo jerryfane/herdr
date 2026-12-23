@@ -662,12 +662,11 @@ pub enum AppEvent {
         generation: u64,
         change: crate::agent_topics::control::TopicChange,
     },
-    /// A background live account-usage fetch finished. `usage` is `None` on any
-    /// failure/timeout: the handler then leaves the cache untouched and clears
-    /// the in-flight marker so a later `accounts.list` can retry.
+    /// A background live account-usage fetch finished. On any failure/timeout the
+    /// handler leaves the cache untouched; the error decides when to try again.
     UsageRefreshed {
         account_id: String,
-        usage: Option<(crate::api::schema::AccountUsage, bool)>,
+        usage: Result<(crate::api::schema::AccountUsage, bool), crate::app::UsageFetchError>,
     },
     /// The background work worker answered a batch of agents
     /// (`App::sync_background_work`): their counts, each for the session it

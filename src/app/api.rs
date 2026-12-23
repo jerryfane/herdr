@@ -257,35 +257,31 @@ impl App {
     }
 
     /// Apply a finished background live-usage fetch: clear the in-flight marker
-    /// and, on success, cache the result. A `None` result (failure/timeout) leaves any
-    /// existing cache untouched and makes the next try wait (`UsageFailure`).
+    /// and, on success, cache the result. A failure leaves any existing cache
+    /// untouched and makes the next try wait (`UsageFailure`).
     fn handle_usage_refreshed(
         &mut self,
         account_id: String,
-        usage: Option<(crate::api::schema::AccountUsage, bool)>,
+        usage: Result<(crate::api::schema::AccountUsage, bool), usage_fetch::UsageFetchError>,
     ) {
         self.usage_refresh_inflight.remove(&account_id);
-        if let Some((usage, active)) = usage {
-            self.usage_failures.remove(&account_id);
-            self.usage_cache.insert(
-                account_id,
-                usage_fetch::CachedUsage {
-                    fetched_at: Instant::now(),
-                    usage,
-                    active,
-                },
-            );
-        } else if let Some(account) = self
-            .loaded_accounts
-            .iter()
-            .find(|account| account.id == account_id)
-        {
-            let failure = usage_fetch::UsageFailure::after(
-                self.usage_failures.get(&account_id),
-                &account.kind,
-                &account.config_dir,
-            );
-            self.usage_failures.insert(account_id, failure);
+        match usage {
+            Ok((usage, active)) => {
+                self.usage_failures.remove(&account_id);
+                self.usage_cache.insert(
+                    account_id,
+                    usage_fetch::CachedUsage {
+                        fetched_at: Instant::now(),
+                        usage,
+                        active,
+                    },
+                );
+            }
+            Err(error) => {
+                let failure =
+                    usage_fetch::UsageFailure::after(self.usage_failures.get(&account_id), &error);
+                self.usage_failures.insert(account_id, failure);
+            }
         }
     }
 
