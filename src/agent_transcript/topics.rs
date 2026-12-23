@@ -796,23 +796,19 @@ mod tests {
     #[test]
     fn a_saved_scan_without_a_tail_hash_is_continued_once_and_gets_one() {
         let mut session = Fixture::new("topics-no-hash");
-        let header = json!({"type": "session", "id": "sess-old"});
-        session.push(header.clone());
+        session.push(json!({"type": "session", "id": "sess-old"}));
         session.push(spawn("Read", "Read", 1));
-        let scanned = std::fs::metadata(&session.path).unwrap().len();
+        let cache = Mutex::new(HashMap::new());
+        scan_with_capacity(&session.path, &cache, 8).unwrap();
+        {
+            let mut cache = cache.lock().unwrap();
+            let scan = cache.get_mut(&session.path).unwrap();
+            scan.tail_hash = None;
+            // Not what the file says, which shows whether it was read again.
+            scan.topics.clear();
+        }
         let saved = session.path.with_extension("old-scans.json");
-        // The saved topics differ from the file, which shows whether it was read again.
-        let old = json!({
-            "version": SAVED_VERSION,
-            "files": {
-                session.path.to_string_lossy().to_string(): {
-                    "header": header.to_string(),
-                    "scanned": scanned,
-                    "topics": [],
-                }
-            }
-        });
-        std::fs::write(&saved, serde_json::to_vec(&old).unwrap()).unwrap();
+        write_scans(&saved, &cache).unwrap();
         session.push(spawn("New", "New", 2));
 
         let restored = Mutex::new(load_scans(&saved).unwrap());
