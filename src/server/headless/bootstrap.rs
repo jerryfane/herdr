@@ -133,12 +133,8 @@ pub fn run_server() -> io::Result<()> {
         crate::server::supervision::notify_ready();
         #[cfg(unix)]
         server.start_guest_link();
-        crate::agent_transcript::topics::restore_scans(
-            crate::session::data_dir().join("topic-scans.json"),
-        );
-        server.app.run_plugin_startup_hooks();
 
-        server.run().await
+        finish_server_startup(server).await
     });
 
     rt.shutdown_timeout(Duration::from_millis(100));
@@ -308,11 +304,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         }
         info!("handoff import server started");
         print_ready_message(&api::socket_path(), &client_socket_path());
-        crate::agent_transcript::topics::restore_scans(
-            crate::session::data_dir().join("topic-scans.json"),
-        );
-        server.app.run_plugin_startup_hooks();
-        server.run().await
+        finish_server_startup(server).await
     });
 
     rt.shutdown_timeout(Duration::from_millis(100));
@@ -331,6 +323,12 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
 #[cfg(not(unix))]
 fn run_handoff_import_server(_socket_path: &Path, _token: &str) -> io::Result<()> {
     Err(io::Error::other("live handoff is only supported on Unix"))
+}
+
+async fn finish_server_startup(mut server: HeadlessServer) -> io::Result<()> {
+    crate::agent_transcript::topics::restore_scans();
+    server.app.run_plugin_startup_hooks();
+    server.run().await
 }
 
 fn print_ready_message(api_socket: &Path, client_socket: &Path) {

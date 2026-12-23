@@ -6,10 +6,12 @@
 //! titles. The listing never asks the agent, so it is the same whether or not
 //! the agent can be reached.
 //!
-//! A session file only grows (omp rewrites its padded title line in place),
-//! so each file's scan is remembered with the offset it reached and continued
-//! from there; a file that shrank or whose session header changed is scanned
-//! again from the start.
+//! A session file normally grows, but omp can also rewrite the whole file
+//! under the same session header (for example on `/shake`, pruning, or
+//! compaction). Each file's scan is therefore remembered with both the offset
+//! it reached and a hash of the bytes just before that offset; a file that
+//! shrank, whose session header changed, or whose tail hash no longer matches
+//! is scanned again from the start.
 //!
 //! A first scan reads the whole file, and a host's session files add up to
 //! gigabytes. So the main loop only asks [`known_topic_sessions`], which reads
@@ -39,8 +41,11 @@ const MAIN_LOOP_READ_BYTES: u64 = 256 * 1024;
 /// Saving again is worth it once this much was read since the last save.
 const SAVE_AFTER_BYTES: u64 = 8 * 1024 * 1024;
 const SAVE_INTERVAL: Duration = Duration::from_secs(10);
+/// Bytes just before `scanned` hashed to detect in-place rewrites under the
+/// same session header.
+const TAIL_ANCHOR_BYTES: u64 = 4096;
 /// Raised when scans saved by an older build must not be continued.
-const SAVED_VERSION: u32 = 1;
+const SAVED_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
@@ -81,6 +86,8 @@ struct Scan {
     header: Vec<u8>,
     /// Bytes of whole lines read so far.
     scanned: u64,
+    /// Hash of the up to `TAIL_ANCHOR_BYTES` bytes ending at `scanned`.
+    tail_hash: Option<u64>,
     /// Metadata stamp when the file was fully scanned up to EOF.
     stamp: Option<FileStamp>,
     /// Monotonic recency counter for single-entry LRU eviction.
@@ -275,7 +282,14 @@ fn scan_within(
         .get(session)
         .cloned();
     let mut scan = previous
-        .filter(|scan| scan.header == header && scan.scanned <= len)
+        .filter(|scan| {
+            scan.header == header
+                && scan.scanned <= len
+                && (scan.scanned == 0
+                    || scan.tail_hash.is_some_and(|expected| {
+                        tail_hash(&mut file, scan.scanned).ok() == Some(expected)
+                    }))
+        })
         .unwrap_or_else(|| Scan {
             header,
             ..Scan::default()
@@ -301,6 +315,10 @@ fn scan_within(
             apply(&mut scan.topics, &line);
         }
     }
+    let mut file = reader.into_inner();
+    if scan.scanned > 0 && (scan.scanned != started_at || scan.tail_hash.is_none()) {
+        scan.tail_hash = Some(tail_hash(&mut file, scan.scanned)?);
+    }
     UNSAVED_BYTES.fetch_add(scan.scanned - started_at, Ordering::Relaxed);
     scan.stamp = (scan.scanned == len).then_some(post_stamp);
     scan.last_used = next_use_tick();
@@ -319,6 +337,8 @@ fn scan_within(
 struct SavedScan {
     header: String,
     scanned: u64,
+    #[serde(default)]
+    tail_hash: Option<u64>,
     topics: Vec<Topic>,
 }
 
@@ -328,6 +348,8 @@ struct SavedScans {
     files: HashMap<PathBuf, SavedScan>,
 }
 
+const SAVED_SCANS_FILE: &str = "topic-scans.json";
+
 /// Where the server keeps its scans; unset outside a server, which then saves
 /// nothing.
 static SAVED_PATH: OnceLock<PathBuf> = OnceLock::new();
@@ -335,7 +357,8 @@ static UNSAVED_BYTES: AtomicU64 = AtomicU64::new(0);
 static LAST_SAVE: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Continue from the scans an earlier server saved, and save to the same file.
-pub(crate) fn restore_scans(path: PathBuf) {
+pub(crate) fn restore_scans() {
+    let path = crate::session::data_dir().join(SAVED_SCANS_FILE);
     if let Some(saved) = load_scans(&path) {
         SCANS
             .lock()
@@ -368,6 +391,7 @@ fn load_scans(path: &Path) -> Option<HashMap<PathBuf, Scan>> {
                 let scan = Scan {
                     header: saved.header.into_bytes(),
                     scanned: saved.scanned,
+                    tail_hash: saved.tail_hash,
                     topics: saved.topics,
                     ..Scan::default()
                 };
@@ -411,6 +435,7 @@ fn write_scans(path: &Path, cache: &Mutex<HashMap<PathBuf, Scan>>) -> std::io::R
             let saved = SavedScan {
                 header: String::from_utf8(scan.header.clone()).ok()?,
                 scanned: scan.scanned,
+                tail_hash: scan.tail_hash,
                 topics: scan.topics.clone(),
             };
             Some((session.clone(), saved))
@@ -427,6 +452,21 @@ fn write_scans(path: &Path, cache: &Mutex<HashMap<PathBuf, Scan>>) -> std::io::R
 #[cfg(all(test, unix))]
 pub(crate) fn hold_reading(session: &Path) -> impl Drop + '_ {
     ReadGuard::wait(session)
+}
+
+/// Hash of the up to `TAIL_ANCHOR_BYTES` bytes immediately before `offset`.
+fn tail_hash(file: &mut File, offset: u64) -> std::io::Result<u64> {
+    use sha2::{Digest as _, Sha256};
+
+    let window = offset.min(TAIL_ANCHOR_BYTES) as usize;
+    let start = offset - window as u64;
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = [0u8; TAIL_ANCHOR_BYTES as usize];
+    file.read_exact(&mut buf[..window])?;
+    let digest = Sha256::digest(&buf[..window]);
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest[..8]);
+    Ok(u64::from_le_bytes(bytes))
 }
 
 /// The `"type":"session"` header line in the file's first bytes; empty when
@@ -641,9 +681,15 @@ mod tests {
     fn saved_scans_continue_where_the_last_server_stopped() {
         let mut session = Fixture::new("topics-saved");
         let mut replaced = Fixture::new("topics-saved-replaced");
+        let padding = json!({"type": "message", "text": "p".repeat(1024)});
         for file in [&mut session, &mut replaced] {
             file.push(json!({"type": "session", "id": "first"}));
             file.push(spawn("One", "One", 1));
+            // Push past the tail anchor window so an earlier in-place edit
+            // proves the scan resumes from `scanned` rather than byte 0.
+            for _ in 0..=TAIL_ANCHOR_BYTES / 1024 {
+                file.push(padding.clone());
+            }
         }
         let cache = Mutex::new(HashMap::new());
         scan_with_capacity(&session.path, &cache, 8).unwrap();
@@ -652,8 +698,8 @@ mod tests {
         let saved = session.path.with_extension("scans.json");
         write_scans(&saved, &cache).unwrap();
 
-        // What was read before the save is not read again: a spawn line
-        // overwritten in place goes unnoticed.
+        // What was read before the tail anchor is not read again: an earlier
+        // spawn line overwritten in place goes unnoticed.
         let text = std::fs::read_to_string(&session.path).unwrap();
         std::fs::write(&session.path, text.replace("\"One\"", "\"Uno\"")).unwrap();
         session.push(spawn("Two", "Two", 2));
@@ -677,8 +723,127 @@ mod tests {
         assert_eq!(ids(&session.path), ["One", "Two"]);
         assert_eq!(ids(&replaced.path), ["Other", "More"]);
 
-        std::fs::write(&saved, b"{\"version\":1,").unwrap();
+        std::fs::write(&saved, b"{\"version\":2,").unwrap();
         assert!(load_scans(&saved).is_none());
+        let _ = std::fs::remove_file(&saved);
+    }
+
+    #[test]
+    fn rewritten_session_file_rescans_from_start_in_memory_and_after_restore() {
+        let mut session = Fixture::new("topics-rewrite");
+        let header = json!({"type": "session", "id": "same-header"});
+        session.push(header.clone());
+        session.push(spawn("Early", "Early", 1));
+        for i in 0..8 {
+            session
+                .push(json!({"type": "message", "text": format!("old-{i}-{}", "a".repeat(1024))}));
+        }
+
+        let cache = Mutex::new(HashMap::new());
+        let initial = scan_with_capacity(&session.path, &cache, 8).unwrap();
+        assert_eq!(
+            initial.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            ["Early"]
+        );
+        let old_scanned = cache.lock().unwrap()[&session.path].scanned;
+        let saved = session.path.with_extension("rewrite-scans.json");
+        write_scans(&saved, &cache).unwrap();
+
+        // Simulate omp rewriting the session file (e.g. /shake or compaction)
+        // under the same header, placing topic "Late" before the old offset,
+        // and regrowing past old_scanned.
+        let mut rewritten = String::new();
+        rewritten.push_str(&header.to_string());
+        rewritten.push('\n');
+        rewritten.push_str(&spawn("Early", "Early", 1).to_string());
+        rewritten.push('\n');
+        rewritten.push_str(&spawn("Late", "Late", 2).to_string());
+        rewritten.push('\n');
+        for i in 0..10 {
+            rewritten.push_str(
+                &json!({"type": "message", "text": format!("new-{i}-{}", "b".repeat(1024))})
+                    .to_string(),
+            );
+            rewritten.push('\n');
+        }
+        assert!(
+            rewritten.len() as u64 > old_scanned,
+            "rewritten file must exceed old_scanned to exercise offset survival"
+        );
+        std::fs::write(&session.path, &rewritten).unwrap();
+
+        // In-memory cache must detect the rewrite and rescan from byte 0.
+        let in_memory = scan_with_capacity(&session.path, &cache, 8).unwrap();
+        assert_eq!(
+            in_memory.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            ["Early", "Late"]
+        );
+
+        // Restored cache from before the rewrite must also detect it and rescan.
+        let restored = Mutex::new(load_scans(&saved).unwrap());
+        let after_restore = scan_with_capacity(&session.path, &restored, 8).unwrap();
+        assert_eq!(
+            after_restore
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["Early", "Late"]
+        );
+        let _ = std::fs::remove_file(&saved);
+    }
+
+    #[test]
+    fn untrusted_saved_scan_without_tail_hash_stays_off_the_main_loop() {
+        let mut session = Fixture::new("topics-untrusted");
+        let header = json!({"type": "session", "id": "sess-old"});
+        session.push(header.clone());
+        session.push(spawn("Hidden", "Hidden", 1));
+        for _ in 0..4 {
+            session.push(json!({"type": "message", "text": "x".repeat(1024)}));
+        }
+        let len = std::fs::metadata(&session.path).unwrap().len();
+        let saved = session.path.with_extension("old-scans.json");
+
+        // An older version 1 saved file is rejected on load.
+        let v1 = json!({
+            "version": 1,
+            "files": {
+                session.path.to_string_lossy().to_string(): {
+                    "header": header.to_string(),
+                    "scanned": len,
+                    "topics": [],
+                }
+            }
+        });
+        std::fs::write(&saved, serde_json::to_vec(&v1).unwrap()).unwrap();
+        assert!(load_scans(&saved).is_none());
+
+        // Even a current-version entry missing `tail_hash` is untrusted:
+        // a bounded main-loop check returns None instead of rescanning,
+        // while an unbounded worker scan rescans from byte 0.
+        let missing_hash = json!({
+            "version": SAVED_VERSION,
+            "files": {
+                session.path.to_string_lossy().to_string(): {
+                    "header": header.to_string(),
+                    "scanned": len,
+                    "topics": [],
+                }
+            }
+        });
+        std::fs::write(&saved, serde_json::to_vec(&missing_hash).unwrap()).unwrap();
+        let restored = Mutex::new(load_scans(&saved).unwrap());
+        assert_eq!(
+            scan_within(&session.path, &restored, 8, Some(1024)).unwrap(),
+            None
+        );
+        let rescanned = scan_within(&session.path, &restored, 8, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rescanned.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            ["Hidden"]
+        );
         let _ = std::fs::remove_file(&saved);
     }
 
