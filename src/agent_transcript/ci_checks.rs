@@ -3060,6 +3060,9 @@ struct CallBudget {
     total_tokens: f64,
     last_refill: Option<Instant>,
     in_flight: usize,
+    /// Tests of the cache itself load hundreds of checks at one instant.
+    #[cfg(test)]
+    unmetered: bool,
 }
 
 impl Default for CallBudget {
@@ -3072,6 +3075,8 @@ impl Default for CallBudget {
             total_tokens: TOTAL_BURST,
             last_refill: None,
             in_flight: 0,
+            #[cfg(test)]
+            unmetered: false,
         }
     }
 }
@@ -3115,6 +3120,10 @@ impl CallBudget {
     }
 
     fn can_start_request(&mut self, now: Instant) -> bool {
+        #[cfg(test)]
+        if self.unmetered {
+            return true;
+        }
         self.prune_and_refill(now);
         let inflight = self.in_flight;
         let inflight_f = inflight as f64;
@@ -6952,6 +6961,7 @@ mod tests {
             panic!("unexpected path: {path}");
         });
         let poller = Arc::new(CiPoller::new(client, clock, false));
+        lock(&poller.state).budget.unmetered = true;
         let mentions = pr_mentions(CACHED_CHECKS as u64 + 1);
         let read = || poller.select_tallied(mentions.clone(), Some(0), 1_765_000_001_000);
         let (_, mut tally) = read();
@@ -6996,6 +7006,7 @@ mod tests {
         });
         let poller = Arc::new(CiPoller::new(client, clock, false));
         // The newest turn names the completed PR; every older one still runs.
+        lock(&poller.state).budget.unmetered = true;
         let mentions = pr_mentions(completed);
         let read = || poller.select_tallied(mentions.clone(), Some(0), 1_765_000_001_000);
         let completed_id = format!("pr:o/r#{completed}");
