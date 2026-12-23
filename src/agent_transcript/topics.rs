@@ -422,7 +422,7 @@ fn write_scans(path: &Path, cache: &Mutex<HashMap<PathBuf, Scan>>) -> std::io::R
 }
 
 /// Holds `session` as another thread reading it would.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn hold_reading(session: &Path) -> impl Drop + '_ {
     ReadGuard::wait(session)
 }

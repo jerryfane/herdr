@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 
-use crate::api::schema::{AgentTopicSession, Method, Request, ResponseResult};
+use crate::api::schema::{Method, Request, ResponseResult};
 use crate::app::App;
 
 use super::responses::{encode_error, encode_success};
