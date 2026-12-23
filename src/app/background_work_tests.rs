@@ -1016,10 +1016,10 @@ async fn a_probe_due_while_a_worker_dies_goes_to_a_fresh_worker() {
 }
 
 #[tokio::test]
-async fn unresolved_background_work_blocks_hibernation_until_resolved() {
+async fn unresolved_background_work_holds_hibernation_back_for_a_while() {
     let session = session_with_a_running_subagent("bgwork-unresolved-hibernate");
     let mut config = Config::default();
-    config.hibernate.idle_minutes = 30;
+    config.hibernate.idle_minutes = 1;
     let (mut app, terminal_id) = app_with_omp_agent_configured(&session.path, &config);
     app.state
         .terminals
@@ -1032,15 +1032,15 @@ async fn unresolved_background_work_blocks_hibernation_until_resolved() {
     let public_pane = app.public_pane_id(0, pane_id).expect("public pane id");
 
     let start = Instant::now();
-    let quiet = start + Duration::from_secs(31 * 60);
+    let quiet = start + Duration::from_secs(2 * 60);
     let now_unix_ms = crate::app::actions::current_unix_ms() + 2 * 60 * 60 * 1000;
     assert!(app
         .hibernate_sweep_candidates(start, now_unix_ms)
         .is_empty());
 
     // A count of 0 running with `unresolved = true` (e.g. a CI check whose
-    // status is Unknown) must NEVER read as Clear for hibernation.
-    app.handle_internal_event(AppEvent::AgentBackgroundWorkRefreshed {
+    // status is Unknown) does not read as Clear at first.
+    let unresolved = || AppEvent::AgentBackgroundWorkRefreshed {
         results: vec![BackgroundWorkResult {
             terminal_id: terminal_id.clone(),
             session: BackgroundWorkSession {
@@ -1055,7 +1055,8 @@ async fn unresolved_background_work_blocks_hibernation_until_resolved() {
                 unresolved: true,
             },
         }],
-    });
+    };
+    app.handle_internal_event(unresolved());
     assert!(
         app.hibernate_sweep_candidates(quiet, now_unix_ms)
             .is_empty(),
@@ -1090,6 +1091,21 @@ async fn unresolved_background_work_blocks_hibernation_until_resolved() {
         app.hibernate_sweep_candidates(quiet + Duration::from_secs(60), now_unix_ms),
         vec![terminal_id.clone()],
         "resolved 0-running background work allows hibernation"
+    );
+
+    // A check that never resolves must not keep the agent awake for good, and
+    // counting it again must not start its time over.
+    app.handle_internal_event(unresolved());
+    assert!(app
+        .hibernate_sweep_candidates(quiet + Duration::from_secs(120), now_unix_ms)
+        .is_empty());
+    let held_until = Instant::now() + Duration::from_secs(5 * 60);
+    std::thread::sleep(Duration::from_millis(5));
+    app.handle_internal_event(unresolved());
+    assert_eq!(
+        app.hibernate_sweep_candidates(held_until, now_unix_ms),
+        vec![terminal_id.clone()],
+        "an unresolvable check holds hibernation back only for a while"
     );
     crate::app::api::test_support::shutdown_test_runtimes(&mut app);
 }

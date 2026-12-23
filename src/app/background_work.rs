@@ -29,9 +29,7 @@ use std::time::{Duration, Instant};
 
 use tracing::warn;
 
-use crate::agent_transcript::background_work::{
-    BackgroundCount, BackgroundWorkProbe, SessionSource,
-};
+use crate::agent_transcript::background_work::{BackgroundWorkProbe, SessionSource};
 use crate::api::schema::{AgentBackgroundWork, EventData, EventEnvelope, EventKind};
 use crate::detect::{Agent, AgentState};
 use crate::events::{AppEvent, AppEventSender};
@@ -174,7 +172,9 @@ struct StoredBackgroundWork {
     session: BackgroundWorkSession,
     conversation: Option<String>,
     work: AgentBackgroundWork,
-    unresolved: bool,
+    /// Since when every count of this session had a review or CI check of
+    /// unknown status; `None` when the newest count has none.
+    unresolved_since: Option<Instant>,
 }
 
 impl StoredBackgroundWork {
@@ -222,24 +222,21 @@ impl BackgroundWorkRefresher {
         terminal_id: &TerminalId,
         current: &BackgroundWorkSession,
     ) -> Option<AgentBackgroundWork> {
-        self.background_count_for(terminal_id, current)
-            .map(|count| count.work)
+        self.count_and_unresolved_since(terminal_id, current)
+            .map(|(work, _)| work)
     }
 
-    /// The count and unresolved flag stored for `terminal_id`, only while it
-    /// reports `current`, the session the terminal runs now.
-    pub(crate) fn background_count_for(
+    /// [`Self::count_for`], and since when the counts have had a check of
+    /// unknown status.
+    pub(crate) fn count_and_unresolved_since(
         &self,
         terminal_id: &TerminalId,
         current: &BackgroundWorkSession,
-    ) -> Option<BackgroundCount> {
+    ) -> Option<(AgentBackgroundWork, Option<Instant>)> {
         self.counts
             .get(terminal_id)
             .filter(|stored| stored.counts_for(current))
-            .map(|stored| BackgroundCount {
-                work: stored.work,
-                unresolved: stored.unresolved,
-            })
+            .map(|stored| (stored.work, stored.unresolved_since))
     }
 
     /// Whether the worker answered a probe of `terminal_id` under `current`
@@ -516,12 +513,17 @@ impl App {
                             ) =>
                         {
                             let conversation = result.counted.conversation;
-                            let unresolved = result.counted.unresolved;
+                            let unresolved_since = result.counted.unresolved.then(|| {
+                                self.background_work
+                                    .count_and_unresolved_since(terminal_id, &session)
+                                    .and_then(|(_, since)| since)
+                                    .unwrap_or_else(Instant::now)
+                            });
                             let stored = result.counted.work.map(|work| StoredBackgroundWork {
                                 session,
                                 conversation,
                                 work,
-                                unresolved,
+                                unresolved_since,
                             });
                             accepted.push((result.terminal_id, ws_idx, *pane_id, stored));
                         }
