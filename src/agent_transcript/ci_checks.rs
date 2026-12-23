@@ -2543,11 +2543,6 @@ impl CheckSlot {
             })
     }
 
-    #[cfg(test)]
-    fn due(&self, now: Instant) -> bool {
-        self.due_with_interval(now, STATUS_REFRESH)
-    }
-
     fn held(&mut self, now: Instant) -> Held {
         if self.finished {
             return Held::Finished;
@@ -6268,7 +6263,7 @@ impl Drop for SeededFinishedCheckGuard {
 
 /// Seeds a permanently finished `PullRequest` slot into `CI_POLLER` for
 /// deterministic offline tests: `select_and_build` renders the cached card
-/// immediately while `slot.due(now)` stays `false` (zero background threads,
+/// immediately while the slot is not due (zero background threads,
 /// zero GitHub API calls). Removed automatically when the guard drops.
 #[cfg(test)]
 pub(super) fn seed_finished_pr_for_test(
