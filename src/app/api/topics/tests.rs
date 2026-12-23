@@ -268,6 +268,51 @@ fn topic_sessions_are_read_from_disk_whether_or_not_the_socket_answers() {
     );
 }
 
+#[test]
+fn listings_leave_the_main_loop_while_a_session_file_is_being_read() {
+    let mut session = Fixture::new("topics-listing");
+    session.push(spawn_entry("Plan"));
+    let child = session.path.with_extension("").join("Plan.jsonl");
+    std::fs::create_dir_all(child.parent().unwrap()).unwrap();
+    std::fs::write(&child, "{\"type\":\"session\"}\n").unwrap();
+    let (mut app, pane, _) = omp_app(&session.path, std::process::id());
+
+    let reading = crate::agent_transcript::topics::hold_reading(&session.path);
+    let answers: Vec<_> = [
+        Method::AgentList(Default::default()),
+        Method::AgentGet(AgentTarget { target: pane }),
+    ]
+    .into_iter()
+    .map(|method| {
+        let (respond_to, answer) = std::sync::mpsc::channel();
+        // Returns although the file cannot be read yet.
+        assert!(app.handle_deferred_agent_listing(
+            Request {
+                id: "listing".into(),
+                method,
+            },
+            respond_to,
+        ));
+        assert!(answer.recv_timeout(Duration::from_millis(100)).is_err());
+        answer
+    })
+    .collect();
+    drop(reading);
+
+    for (answer, topics) in answers.iter().zip([
+        "/result/agents/0/topic_sessions",
+        "/result/agent/topic_sessions",
+    ]) {
+        let answer = answer.recv_timeout(Duration::from_secs(10)).unwrap();
+        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(
+            answer.pointer(topics).unwrap()[0]["path"],
+            child.display().to_string(),
+            "{answer}"
+        );
+    }
+}
+
 /// Contract with an external consumer: workspace-janitor reads `agent list --json`
 /// and protects `agent_session.value` plus every `topic_sessions[].path` from
 /// archive, quarantine and expiry, failing closed on any other shape. Changing

@@ -133,6 +133,9 @@ pub fn run_server() -> io::Result<()> {
         crate::server::supervision::notify_ready();
         #[cfg(unix)]
         server.start_guest_link();
+        crate::agent_transcript::topics::restore_scans(
+            crate::session::data_dir().join("topic-scans.json"),
+        );
         server.app.run_plugin_startup_hooks();
 
         server.run().await
@@ -305,6 +308,9 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         }
         info!("handoff import server started");
         print_ready_message(&api::socket_path(), &client_socket_path());
+        crate::agent_transcript::topics::restore_scans(
+            crate::session::data_dir().join("topic-scans.json"),
+        );
         server.app.run_plugin_startup_hooks();
         server.run().await
     });

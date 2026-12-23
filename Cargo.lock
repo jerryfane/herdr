@@ -1099,6 +1099,7 @@ dependencies = [
  "jpeg-encoder",
  "jsonc-parser",
  "libc",
+ "memchr",
  "minisign-verify",
  "p256",
  "png",

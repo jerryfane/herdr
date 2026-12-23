@@ -12,6 +12,7 @@ pub mod gram;
 pub mod gram_files;
 pub mod gram_thumbs;
 mod io;
+pub(crate) use io::write_private;
 pub mod machine;
 pub mod plugin_registry;
 pub mod prompt_log;

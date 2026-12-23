@@ -3566,7 +3566,18 @@ impl HeadlessServer {
             self.app.state.view.terminal_area =
                 Rect::new(0, 0, self.effective_size.0, self.effective_size.1);
         }
-        let mut response = if matches!(
+        // Listings read session files, so a worker thread answers them. The
+        // main loop only collects the agents, which may change panes: what
+        // follows still forwards those changes.
+        let is_listing = matches!(
+            &msg.request.method,
+            api::schema::Method::AgentList(_) | api::schema::Method::AgentGet(_)
+        );
+        let mut response = if is_listing {
+            self.app
+                .handle_deferred_agent_listing(msg.request, msg.respond_to.clone());
+            String::new()
+        } else if matches!(
             &msg.request.method,
             api::schema::Method::ServerReloadConfig(_)
         ) {
@@ -3624,7 +3635,9 @@ impl HeadlessServer {
                 }
             }
         }
-        let _ = msg.respond_to.send(response);
+        if !is_listing {
+            let _ = msg.respond_to.send(response);
+        }
 
         // Forward new toast state only when a client-local delivery mode is selected.
         // Herdr delivery renders the toast in-frame and must not ask clients to
