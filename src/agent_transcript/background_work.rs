@@ -274,16 +274,6 @@ impl BackgroundWorkProbe {
         &mut self,
         source: &SessionSource,
         force: bool,
-    ) -> Option<AgentBackgroundWork> {
-        self.refresh_count(source, force).map(|count| count.work)
-    }
-
-    /// Like [`Self::refresh`], also reporting whether any review or CI check
-    /// in the count is still `Unknown` (unresolved).
-    pub(crate) fn refresh_count(
-        &mut self,
-        source: &SessionSource,
-        force: bool,
     ) -> Option<BackgroundCount> {
         if self.source.as_ref() != Some(source) {
             *self = Self {

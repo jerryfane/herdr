@@ -657,7 +657,7 @@ pub(super) fn count_item(probe: &mut BackgroundWorkProbe, item: &ProbeItem) -> C
         }
         SessionSource::Omp(_) => None,
     };
-    let counted = probe.refresh_count(&source, item.force);
+    let counted = probe.refresh(&source, item.force);
     Counted {
         conversation,
         work: counted.map(|count| count.work),

@@ -1061,14 +1061,13 @@ async fn unresolved_background_work_blocks_hibernation_until_resolved() {
             .is_empty(),
         "unresolved background work must block idle hibernation even when count is 0"
     );
-    let response = app
-        .handle_api_request(Request {
-            id: "hibernate-unresolved".into(),
-            method: Method::PaneHibernate(PaneTarget {
-                pane_id: public_pane.clone(),
-            }),
-        })
-        .expect("pane.hibernate response");
+    let response = app.handle_api_request(Request {
+        id: "hibernate-unresolved".into(),
+        method: Method::PaneHibernate(PaneTarget {
+            pane_id: public_pane.clone(),
+        }),
+    });
+    let response: serde_json::Value = serde_json::from_str(&response).unwrap();
     assert_eq!(
         response["error"]["code"], "hibernate_refused",
         "explicit pane.hibernate must refuse while background work is unresolved: {response}"
