@@ -11,6 +11,8 @@ pub(super) const REMOTE_BRIDGE_CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
 
 use super::{ClipboardCommand, ClipboardImage, ForegroundJob, ForegroundProcess, Signal};
 
+#[cfg(target_env = "musl")]
+mod allocator;
 mod clipboard;
 
 pub(crate) use super::unix_common::{
