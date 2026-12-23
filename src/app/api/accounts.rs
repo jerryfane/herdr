@@ -928,7 +928,7 @@ mod tests {
         let fail = |app: &mut App| {
             app.handle_internal_event(crate::events::AppEvent::UsageRefreshed {
                 account_id: "work".to_string(),
-                usage: None,
+                usage: super::super::usage_fetch::fetch_live_usage("codex", &dir.to_string_lossy()),
             });
         };
 
@@ -1126,7 +1126,7 @@ mod tests {
 
         app.handle_internal_event(crate::events::AppEvent::UsageRefreshed {
             account_id: "work".to_string(),
-            usage: Some((usage, false)),
+            usage: Ok((usage, false)),
         });
 
         assert!(!app.usage_refresh_inflight.contains("work"));
@@ -1142,7 +1142,7 @@ mod tests {
 
         app.handle_internal_event(crate::events::AppEvent::UsageRefreshed {
             account_id: "work".to_string(),
-            usage: None,
+            usage: super::super::usage_fetch::fetch_live_usage("codex", "/tmp/x"),
         });
 
         assert!(!app.usage_refresh_inflight.contains("work"));
