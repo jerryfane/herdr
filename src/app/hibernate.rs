@@ -372,8 +372,12 @@ impl App {
         let Some(session) = self.background_work_session(ws_idx, pane_id, terminal) else {
             return BackgroundWorkCheck::Clear;
         };
-        match self.background_work.count_for(terminal_id, &session) {
-            Some(work) if work.total() > 0 => BackgroundWorkCheck::Running(work),
+        match self
+            .background_work
+            .background_count_for(terminal_id, &session)
+        {
+            Some(count) if count.work.total() > 0 => BackgroundWorkCheck::Running(count.work),
+            Some(count) if count.unresolved => BackgroundWorkCheck::Unknown,
             Some(_) => BackgroundWorkCheck::Clear,
             None if self
                 .background_work

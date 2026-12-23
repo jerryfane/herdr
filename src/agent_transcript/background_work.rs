@@ -274,7 +274,7 @@ impl BackgroundWorkProbe {
         &mut self,
         source: &SessionSource,
         force: bool,
-    ) -> Option<AgentBackgroundWork> {
+    ) -> Option<BackgroundCount> {
         if self.source.as_ref() != Some(source) {
             *self = Self {
                 source: Some(source.clone()),
@@ -306,7 +306,7 @@ impl BackgroundWorkProbe {
                     || !older_than(self.changed_at, SETTLE_WATCH);
                 let recount_due = watching && older_than(self.counted_at, RUNNING_RECOUNT);
                 if !force && unchanged && !recount_due {
-                    return self.work.map(|work| work.work);
+                    return self.work;
                 }
                 self.computations += 1;
                 let work = match source.count() {
@@ -326,7 +326,7 @@ impl BackgroundWorkProbe {
         self.signature = Some(signature);
         self.counted_at = Some(counted_at);
         self.work = work;
-        work.map(|work| work.work)
+        work
     }
 
     /// How many times this probe counted a session itself.

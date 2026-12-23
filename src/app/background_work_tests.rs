@@ -39,6 +39,7 @@ fn refreshed(
             counted: Counted {
                 conversation: None,
                 work,
+                unresolved: false,
             },
         }],
     }
@@ -636,6 +637,7 @@ fn agy_refreshed(
             counted: Counted {
                 conversation: Some(conversation.into()),
                 work: Some(work),
+                unresolved: false,
             },
         }],
     }
@@ -1011,4 +1013,83 @@ async fn a_probe_due_while_a_worker_dies_goes_to_a_fresh_worker() {
         deliver_next_refresh(&mut app).await,
         json!({"subagents": 1, "reviews": 0, "ci_checks": 0})
     );
+}
+
+#[tokio::test]
+async fn unresolved_background_work_blocks_hibernation_until_resolved() {
+    let session = session_with_a_running_subagent("bgwork-unresolved-hibernate");
+    let mut config = Config::default();
+    config.hibernate.idle_minutes = 30;
+    let (mut app, terminal_id) = app_with_omp_agent_configured(&session.path, &config);
+    app.state
+        .terminals
+        .get_mut(&terminal_id)
+        .expect("test terminal")
+        .reported_background_jobs = Some(0);
+    let (runtime, _input) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+    app.terminal_runtimes.insert(terminal_id.clone(), runtime);
+    let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+    let public_pane = app.public_pane_id(0, pane_id).expect("public pane id");
+
+    let start = Instant::now();
+    let quiet = start + Duration::from_secs(31 * 60);
+    let now_unix_ms = crate::app::actions::current_unix_ms() + 2 * 60 * 60 * 1000;
+    assert!(app
+        .hibernate_sweep_candidates(start, now_unix_ms)
+        .is_empty());
+
+    // A count of 0 running with `unresolved = true` (e.g. a CI check whose
+    // status is Unknown) must NEVER read as Clear for hibernation.
+    app.handle_internal_event(AppEvent::AgentBackgroundWorkRefreshed {
+        results: vec![BackgroundWorkResult {
+            terminal_id: terminal_id.clone(),
+            session: BackgroundWorkSession {
+                target: BackgroundWorkTarget::Omp {
+                    path: session.path.clone(),
+                },
+                accepted: None,
+            },
+            counted: Counted {
+                conversation: None,
+                work: Some(AgentBackgroundWork::default()),
+                unresolved: true,
+            },
+        }],
+    });
+    assert!(
+        app.hibernate_sweep_candidates(quiet, now_unix_ms)
+            .is_empty(),
+        "unresolved background work must block idle hibernation even when count is 0"
+    );
+    let response = app.handle_api_request(Request {
+        id: "hibernate-unresolved".into(),
+        method: Method::PaneHibernate(PaneTarget {
+            pane_id: public_pane.clone(),
+        }),
+    });
+    let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(
+        response["error"]["code"], "hibernate_refused",
+        "explicit pane.hibernate must refuse while background work is unresolved: {response}"
+    );
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("being counted")),
+        "expected counting/unknown message, got: {response}"
+    );
+
+    // Once the check resolves with 0 running (`unresolved = false`), idle
+    // hibernation may proceed.
+    app.handle_internal_event(refreshed(
+        &terminal_id,
+        &session.path,
+        Some(AgentBackgroundWork::default()),
+    ));
+    assert_eq!(
+        app.hibernate_sweep_candidates(quiet + Duration::from_secs(60), now_unix_ms),
+        vec![terminal_id.clone()],
+        "resolved 0-running background work allows hibernation"
+    );
+    crate::app::api::test_support::shutdown_test_runtimes(&mut app);
 }

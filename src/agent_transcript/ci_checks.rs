@@ -100,8 +100,13 @@ const STATUS_REFRESH: Duration = Duration::from_secs(25);
 /// `head_sha` (unless a newer transcript mention supplies one sooner).
 const PR_META_REFRESH: Duration = Duration::from_secs(60);
 /// How old an unfinished check's last positive confirmation (`200`/`304`) may
-/// get before its status degrades to `Unknown`.
+/// get before its status degrades to `Unknown` (floor; scaled slots stay valid
+/// for their chosen refresh interval plus `STALE_ANSWER_MARGIN`).
 const STALE_ANSWER: Duration = Duration::from_secs(90);
+/// Margin added on top of a slot's effective refresh interval before an
+/// unconfirmed answer degrades to `Unknown`, so a slot waiting for its own
+/// scheduled poll never turns `Unknown` mid-interval.
+const STALE_ANSWER_MARGIN: Duration = Duration::from_secs(45);
 /// Timeout for each GitHub REST request.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Timeout for `gh auth token`.
@@ -239,6 +244,13 @@ fn scaled_refresh_interval(active_wanted: usize) -> Duration {
     STATUS_REFRESH.max(Duration::from_secs(
         (active_wanted as u64).saturating_mul(SCALED_REFRESH_PER_SLOT_SECS),
     ))
+}
+
+/// Validity window for an unfinished check given the refresh interval the
+/// poller chose for that slot: at least `STALE_ANSWER`, and at least
+/// `effective_interval + STALE_ANSWER_MARGIN`.
+fn stale_after_for_interval(effective_interval: Duration) -> Duration {
+    STALE_ANSWER.max(effective_interval.saturating_add(STALE_ANSWER_MARGIN))
 }
 
 #[derive(Debug)]
@@ -1581,11 +1593,11 @@ impl<T> Default for CachedEndpoint<T> {
 }
 
 impl<T> CachedEndpoint<T> {
-    fn is_fresh(&self, now: Instant) -> bool {
+    fn is_fresh(&self, now: Instant, stale_after: Duration) -> bool {
         self.data.is_some()
             && self
                 .fetched_at
-                .is_some_and(|at| now.duration_since(at) < STALE_ANSWER)
+                .is_some_and(|at| now.duration_since(at) < stale_after)
     }
 
     fn clear(&mut self) {
@@ -1649,15 +1661,15 @@ impl<T> CommitEndpointCache<T> {
         }
     }
 
-    fn is_fresh_for(&self, sha: &str, now: Instant) -> bool {
+    fn is_fresh_for(&self, sha: &str, now: Instant, stale_after: Duration) -> bool {
         self.sha.as_deref() == Some(sha)
             && self
                 .confirmed_at
-                .is_some_and(|at| now.duration_since(at) < STALE_ANSWER)
+                .is_some_and(|at| now.duration_since(at) < stale_after)
     }
 
-    fn fresh_payload_for(&self, sha: &str, now: Instant) -> Option<&T> {
-        if !self.is_fresh_for(sha, now) {
+    fn fresh_payload_for(&self, sha: &str, now: Instant, stale_after: Duration) -> Option<&T> {
+        if !self.is_fresh_for(sha, now, stale_after) {
             return None;
         }
         match self.data.as_ref() {
@@ -1666,8 +1678,13 @@ impl<T> CommitEndpointCache<T> {
         }
     }
 
-    fn is_fresh_permission_denied_for(&self, sha: &str, now: Instant) -> bool {
-        self.is_fresh_for(sha, now)
+    fn is_fresh_permission_denied_for(
+        &self,
+        sha: &str,
+        now: Instant,
+        stale_after: Duration,
+    ) -> bool {
+        self.is_fresh_for(sha, now, stale_after)
             && matches!(self.data, Some(CommitEndpointData::PermissionDenied))
     }
 
@@ -1904,6 +1921,7 @@ impl PrSlotState {
         &mut self,
         finished: bool,
         now: Instant,
+        stale_after: Duration,
         force_rebuild: bool,
     ) -> Option<&JobsSnapshot> {
         let Some(sha) = self
@@ -1926,8 +1944,10 @@ impl PrSlotState {
             }
         }
 
-        let fresh_cr = self.check_runs.fresh_payload_for(&sha, now);
-        let fresh_cs = self.commit_statuses.fresh_payload_for(&sha, now);
+        let fresh_cr = self.check_runs.fresh_payload_for(&sha, now, stale_after);
+        let fresh_cs = self
+            .commit_statuses
+            .fresh_payload_for(&sha, now, stale_after);
         if fresh_cr.is_none() && fresh_cs.is_none() {
             self.combined = None;
             return None;
@@ -1951,12 +1971,20 @@ impl PrSlotState {
         self.combined.as_ref().map(|c| &c.snapshot)
     }
 
-    fn source_resolutions(&self, sha: &str, now: Instant) -> (SourceResolution, SourceResolution) {
-        let cr = if let Some(payload) = self.check_runs.fresh_payload_for(sha, now).filter(|_| {
-            self.combined
-                .as_ref()
-                .is_some_and(|c| c.sha == sha && c.includes_check_runs)
-        }) {
+    fn source_resolutions(
+        &self,
+        sha: &str,
+        now: Instant,
+        stale_after: Duration,
+    ) -> (SourceResolution, SourceResolution) {
+        let cr = if let Some(payload) = self
+            .check_runs
+            .fresh_payload_for(sha, now, stale_after)
+            .filter(|_| {
+                self.combined
+                    .as_ref()
+                    .is_some_and(|c| c.sha == sha && c.includes_check_runs)
+            }) {
             if payload.is_complete() {
                 SourceResolution::FreshComplete
             } else if payload.is_capped_valid() {
@@ -1964,7 +1992,9 @@ impl PrSlotState {
             } else {
                 SourceResolution::Incomplete
             }
-        } else if self.check_runs.is_fresh_permission_denied_for(sha, now)
+        } else if self
+            .check_runs
+            .is_fresh_permission_denied_for(sha, now, stale_after)
             && self
                 .combined
                 .as_ref()
@@ -1975,14 +2005,14 @@ impl PrSlotState {
             SourceResolution::Incomplete
         };
 
-        let cs = if let Some(payload) =
-            self.commit_statuses
-                .fresh_payload_for(sha, now)
-                .filter(|_| {
-                    self.combined
-                        .as_ref()
-                        .is_some_and(|c| c.sha == sha && c.includes_commit_statuses)
-                }) {
+        let cs = if let Some(payload) = self
+            .commit_statuses
+            .fresh_payload_for(sha, now, stale_after)
+            .filter(|_| {
+                self.combined
+                    .as_ref()
+                    .is_some_and(|c| c.sha == sha && c.includes_commit_statuses)
+            }) {
             if payload.is_complete() {
                 SourceResolution::FreshComplete
             } else if payload.is_all_passed_aggregate() {
@@ -1994,7 +2024,7 @@ impl PrSlotState {
             }
         } else if self
             .commit_statuses
-            .is_fresh_permission_denied_for(sha, now)
+            .is_fresh_permission_denied_for(sha, now, stale_after)
             && self
                 .combined
                 .as_ref()
@@ -2008,13 +2038,13 @@ impl PrSlotState {
         (cr, cs)
     }
 
-    fn sources_complete_for_open(&self, sha: &str, now: Instant) -> bool {
-        let (cr, cs) = self.source_resolutions(sha, now);
+    fn sources_complete_for_open(&self, sha: &str, now: Instant, stale_after: Duration) -> bool {
+        let (cr, cs) = self.source_resolutions(sha, now, stale_after);
         cr == SourceResolution::FreshComplete
             && cs == SourceResolution::FreshComplete
             && self
                 .check_runs
-                .fresh_payload_for(sha, now)
+                .fresh_payload_for(sha, now, stale_after)
                 .is_some_and(|p| !p.jobs.is_empty())
             && self.combined.as_ref().is_some_and(|c| {
                 c.sha == sha && c.settled_for.is_none() && c.snapshot.all_completed
@@ -2056,12 +2086,13 @@ impl PrSlotState {
         sha: &str,
         (cr, cs): (SourceResolution, SourceResolution),
         now: Instant,
+        stale_after: Duration,
     ) -> (Option<bool>, Option<bool>) {
         let cr_evidence = match cr {
             SourceResolution::FreshComplete | SourceResolution::FreshCapped => {
                 let failed = self
                     .check_runs
-                    .fresh_payload_for(sha, now)
+                    .fresh_payload_for(sha, now, stale_after)
                     .is_some_and(|p| {
                         p.jobs
                             .iter()
@@ -2076,7 +2107,7 @@ impl PrSlotState {
             | SourceResolution::FreshAggregatePassed
             | SourceResolution::FreshAggregateFailed => Some(
                 self.commit_statuses
-                    .fresh_payload_for(sha, now)
+                    .fresh_payload_for(sha, now, stale_after)
                     .is_some_and(CommitStatusesPayload::is_confirmed_failed),
             ),
             _ => None,
@@ -2091,15 +2122,16 @@ impl PrSlotState {
     /// conclusively (`FreshComplete`, `FreshAggregatePassed`, or `FreshDenied`,
     /// at least one readable) in a non-`Failed` rollup AND no proving source
     /// is left unread (denied) since it proved the failure.
-    fn reconcile_merged_failure(&mut self, sha: &str, now: Instant) {
+    fn reconcile_merged_failure(&mut self, sha: &str, now: Instant, stale_after: Duration) {
         let Some(rollup_failed) = self
             .merged_rollup_for(sha)
             .map(|rollup| rollup.status == TranscriptCiCheckStatus::Failed)
         else {
             return;
         };
-        let resolutions = self.source_resolutions(sha, now);
-        let (cr_failed, cs_failed) = self.source_failure_evidence(sha, resolutions, now);
+        let resolutions = self.source_resolutions(sha, now, stale_after);
+        let (cr_failed, cs_failed) =
+            self.source_failure_evidence(sha, resolutions, now, stale_after);
         let prior = self
             .confirmed_merged_failure
             .as_ref()
@@ -2131,7 +2163,13 @@ impl PrSlotState {
         }
     }
 
-    fn sources_complete_for_closure(&self, sha: &str, now: Instant, closure: PrState) -> bool {
+    fn sources_complete_for_closure(
+        &self,
+        sha: &str,
+        now: Instant,
+        stale_after: Duration,
+        closure: PrState,
+    ) -> bool {
         if !closure.is_closed_or_merged() {
             return false;
         }
@@ -2146,10 +2184,10 @@ impl PrSlotState {
         // Check Run is still active (`queued` / `in_progress`): unlike
         // abandoned merge-gate Commit Statuses, active Check Runs still run
         // and complete (potentially failing) after a PR merges or closes.
-        if self.has_fresh_active_check_run_for(sha, now) {
+        if self.has_fresh_active_check_run_for(sha, now, stale_after) {
             return false;
         }
-        let (cr, cs) = self.source_resolutions(sha, now);
+        let (cr, cs) = self.source_resolutions(sha, now, stale_after);
         if self
             .confirmed_merged_failure
             .as_ref()
@@ -2177,9 +2215,14 @@ impl PrSlotState {
         cr.is_readable() || cs.is_readable()
     }
 
-    fn has_fresh_active_check_run_for(&self, sha: &str, now: Instant) -> bool {
+    fn has_fresh_active_check_run_for(
+        &self,
+        sha: &str,
+        now: Instant,
+        stale_after: Duration,
+    ) -> bool {
         self.check_runs
-            .fresh_payload_for(sha, now)
+            .fresh_payload_for(sha, now, stale_after)
             .is_some_and(|cr| {
                 cr.jobs.iter().any(|job| {
                     matches!(
@@ -2190,11 +2233,11 @@ impl PrSlotState {
             })
     }
 
-    fn has_fresh_active_check_run(&self, now: Instant) -> bool {
+    fn has_fresh_active_check_run(&self, now: Instant, stale_after: Duration) -> bool {
         let Some(sha) = self.resolve_head_sha().and_then(PrHeadSha::observed) else {
             return false;
         };
-        self.has_fresh_active_check_run_for(sha, now)
+        self.has_fresh_active_check_run_for(sha, now, stale_after)
     }
 
     /// Single borrowed PR projection helper shared by `CheckSlot::wire_status`
@@ -2206,16 +2249,17 @@ impl PrSlotState {
         finished: bool,
         confirmed: Option<Instant>,
         now: Instant,
+        stale_after: Duration,
     ) -> PrProjectionRef<'_> {
         let confirmed_merged_failure = self.has_confirmed_merged_failure();
-        let stale = !finished && confirmed.is_none_or(|at| now.duration_since(at) >= STALE_ANSWER);
+        let stale = !finished && confirmed.is_none_or(|at| now.duration_since(at) >= stale_after);
         let combined = if stale {
             // Clear/omit expired unconfirmed detail counts rather than
             // pinning stale incomplete rows across cooldown expiry.
-            let _ = self.sync_combined(finished, now, false);
+            let _ = self.sync_combined(finished, now, stale_after, false);
             None
         } else {
-            self.sync_combined(finished, now, false)
+            self.sync_combined(finished, now, stale_after, false)
         };
         let status = if finished {
             combined.map_or(TranscriptCiCheckStatus::Unknown, |r| r.status)
@@ -2314,6 +2358,14 @@ struct CheckSlot {
     /// decoupled from the visible-card `wanted` lease so hidden revalidations
     /// never accumulate across rotations to exceed `MAX_HIDDEN_REVALIDATIONS`.
     hidden_revalidation_due: bool,
+    /// Refresh interval chosen by the poller the last time this slot was
+    /// scheduled, so answer freshness never drops below the interval the
+    /// poller itself chose for this slot.
+    poll_interval: Duration,
+    /// True when the last poll of this running workflow skipped `/jobs`
+    /// because no interactive page displayed it; triggers a prompt fetch once
+    /// a page opens it.
+    jobs_skipped_for_background: bool,
     consecutive_errors: u32,
     latest_mention_ms: u64,
     mention_generation: u64,
@@ -2348,6 +2400,8 @@ impl CheckSlot {
             opened_seq: 0,
             visible_wanted: true,
             hidden_revalidation_due: false,
+            poll_interval: STATUS_REFRESH,
+            jobs_skipped_for_background: false,
             consecutive_errors: 0,
             latest_mention_ms: mention.updated_ms,
             mention_generation: 0,
@@ -2374,7 +2428,11 @@ impl CheckSlot {
     /// not from an older `run_attempt` than `max_seen_attempt` / `run_meta`,
     /// and (unless `run_meta` is strictly superseded by a higher
     /// `max_seen_attempt`) confirmed at least as recently as `run_meta`.
-    fn active_workflow_jobs(&self, now: Instant) -> Option<&WorkflowJobsPayload> {
+    fn active_workflow_jobs(
+        &self,
+        now: Instant,
+        stale_after: Duration,
+    ) -> Option<&WorkflowJobsPayload> {
         let SlotKind::WorkflowRun {
             run_meta,
             run_jobs,
@@ -2387,7 +2445,7 @@ impl CheckSlot {
         if self.finished {
             return run_jobs.data.as_ref();
         }
-        if !run_jobs.is_fresh(now) {
+        if !run_jobs.is_fresh(now, stale_after) {
             return None;
         }
         let jobs = run_jobs.data.as_ref()?;
@@ -2431,7 +2489,7 @@ impl CheckSlot {
     /// - Otherwise uses the observed job rollup status, falling back to fresh
     ///   non-superseded `run_meta.status` only when `/jobs` is missing, empty,
     ///   or truncated without superseding `run_meta`.
-    fn workflow_wire_status(&self, now: Instant) -> TranscriptCiCheckStatus {
+    fn workflow_wire_status(&self, now: Instant, stale_after: Duration) -> TranscriptCiCheckStatus {
         let SlotKind::WorkflowRun {
             run_meta,
             max_seen_attempt,
@@ -2440,11 +2498,11 @@ impl CheckSlot {
         else {
             return TranscriptCiCheckStatus::Unknown;
         };
-        let meta = (self.finished || run_meta.is_fresh(now))
+        let meta = (self.finished || run_meta.is_fresh(now, stale_after))
             .then_some(run_meta.data.as_ref())
             .flatten()
             .filter(|m| !workflow_meta_superseded(m, *max_seen_attempt));
-        let jobs = self.active_workflow_jobs(now);
+        let jobs = self.active_workflow_jobs(now, stale_after);
         let jobs_supersede_meta = meta
             .zip(jobs)
             .is_some_and(|(m, j)| workflow_jobs_supersede_meta(m, j));
@@ -2483,19 +2541,21 @@ impl CheckSlot {
     /// The status a page shows: unknown once an unfinished answer no longer
     /// holds, except a merged PR with a durably confirmed failure whose
     /// authoritative detail is unavailable/expired.
-    fn wire_status(&mut self, now: Instant) -> TranscriptCiCheckStatus {
+    fn wire_status(&mut self, now: Instant, stale_after: Duration) -> TranscriptCiCheckStatus {
         let finished = self.finished;
         let confirmed = self.confirmed;
         match &mut self.kind {
-            SlotKind::PullRequest(pr) => pr.project_ref(finished, confirmed, now).status,
-            SlotKind::WorkflowRun { .. } => self.workflow_wire_status(now),
+            SlotKind::PullRequest(pr) => {
+                pr.project_ref(finished, confirmed, now, stale_after).status
+            }
+            SlotKind::WorkflowRun { .. } => self.workflow_wire_status(now, stale_after),
         }
     }
 
-    fn has_live_active_run_or_check(&self, now: Instant) -> bool {
+    fn has_live_active_run_or_check(&self, now: Instant, stale_after: Duration) -> bool {
         match &self.kind {
             SlotKind::WorkflowRun { .. } => true,
-            SlotKind::PullRequest(pr) => pr.has_fresh_active_check_run(now),
+            SlotKind::PullRequest(pr) => pr.has_fresh_active_check_run(now, stale_after),
         }
     }
 
@@ -2532,24 +2592,32 @@ impl CheckSlot {
         }
     }
 
+    fn needs_open_jobs(&self, now: Instant) -> bool {
+        !self.finished
+            && self.consecutive_errors == 0
+            && self.jobs_skipped_for_background
+            && self.has_recent_open(now)
+    }
+
     fn due_with_interval(&self, now: Instant, min_interval: Duration) -> bool {
         !self.fetching
             && !self.finished
-            && self.attempted.is_none_or(|at| {
-                let visible_due =
-                    self.visible_wanted && now.duration_since(self.wanted) < WANTED_FOR;
-                (visible_due || self.hidden_revalidation_due)
-                    && now.duration_since(at) >= self.refresh_interval().max(min_interval)
-            })
+            && (self.needs_open_jobs(now)
+                || self.attempted.is_none_or(|at| {
+                    let visible_due =
+                        self.visible_wanted && now.duration_since(self.wanted) < WANTED_FOR;
+                    (visible_due || self.hidden_revalidation_due)
+                        && now.duration_since(at) >= self.refresh_interval().max(min_interval)
+                }))
     }
 
-    fn held(&mut self, now: Instant) -> Held {
+    fn held(&mut self, now: Instant, stale_after: Duration) -> Held {
         if self.finished {
             return Held::Finished;
         }
-        match self.wire_status(now) {
+        match self.wire_status(now, stale_after) {
             TranscriptCiCheckStatus::Queued | TranscriptCiCheckStatus::Running => {
-                if self.has_live_active_run_or_check(now) {
+                if self.has_live_active_run_or_check(now, stale_after) {
                     Held::CurrentLive
                 } else {
                     Held::CurrentStatusOnly
@@ -2633,13 +2701,13 @@ impl CheckSlot {
     /// Snapshots only the projected/capped fields needed for transcript wire
     /// rendering, consuming the single `sync_combined` helper for both status
     /// and card projection.
-    fn project(&mut self, now: Instant) -> SlotProjection {
+    fn project(&mut self, now: Instant, stale_after: Duration) -> SlotProjection {
         let finished = self.finished;
         let confirmed = self.confirmed;
         let fetched_ms = self.fetched_ms;
         match &mut self.kind {
             SlotKind::PullRequest(pr) => {
-                let projected = pr.project_ref(finished, confirmed, now);
+                let projected = pr.project_ref(finished, confirmed, now, stale_after);
                 let status = projected.status;
                 let outcome_settled = projected.outcome_settled;
                 let combined = projected.combined.cloned();
@@ -2655,9 +2723,9 @@ impl CheckSlot {
                 }
             }
             SlotKind::WorkflowRun { .. } => {
-                let status = self.workflow_wire_status(now);
+                let status = self.workflow_wire_status(now, stale_after);
                 let jobs = self
-                    .active_workflow_jobs(now)
+                    .active_workflow_jobs(now, stale_after)
                     .map(|payload| payload.snapshot.clone());
                 let meta = match &self.kind {
                     SlotKind::WorkflowRun { run_meta, .. } => run_meta.data.clone(),
@@ -3191,10 +3259,44 @@ fn is_secondary_rate_limit_403(response: &HttpResponse) -> bool {
     lower.contains("secondary rate limit") || lower.contains("abuse")
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct ActiveWantedSummary {
+    active_wanted: usize,
+    /// Highest `opened_seq` among active wanted slots with a recent interactive
+    /// open. Every displayed check on the most recently opened page shares this
+    /// sequence and stays hot.
+    hottest_open_seq: Option<u64>,
+}
+
+impl ActiveWantedSummary {
+    fn is_hot(self, now: Instant, slot: &CheckSlot) -> bool {
+        self.hottest_open_seq
+            .is_some_and(|seq| seq > 0 && slot.has_recent_open(now) && slot.opened_seq == seq)
+    }
+
+    fn effective_min_interval(self, now: Instant, slot: &CheckSlot) -> Duration {
+        if self.is_hot(now, slot) {
+            STATUS_REFRESH
+        } else {
+            scaled_refresh_interval(self.active_wanted)
+        }
+    }
+
+    fn stale_after(self, now: Instant, slot: &CheckSlot) -> Duration {
+        let interval = self
+            .effective_min_interval(now, slot)
+            .max(slot.poll_interval);
+        stale_after_for_interval(interval)
+    }
+}
+
 impl CiState {
-    fn held_for(&mut self, mention: &Mention, now: Instant) -> Held {
+    fn held_for(&mut self, mention: &Mention, now: Instant, summary: ActiveWantedSummary) -> Held {
         let held = match self.slots.get_mut(&mention.key) {
-            Some(slot) => slot.held(now),
+            Some(slot) => {
+                let stale_after = summary.stale_after(now, slot);
+                slot.held(now, stale_after)
+            }
             None if self.known_finished.is_finished_for(mention) => Held::Finished,
             None => Held::Unknown,
         };
@@ -3248,33 +3350,34 @@ impl CiState {
 
     fn next_wanted_seq(&mut self) -> u64 {
         self.wanted_seq = self.wanted_seq.wrapping_add(1);
+        if self.wanted_seq == 0 {
+            self.wanted_seq = 1;
+        }
         self.wanted_seq
     }
 
-    fn active_wanted_summary(&self, now: Instant) -> (usize, Option<CheckKey>) {
-        let mut count = 0usize;
-        let mut hottest: Option<((bool, u64, u64), &CheckKey)> = None;
-        for (key, slot) in &self.slots {
+    fn reserve_wanted_seqs(&mut self, count: usize) -> u64 {
+        let base = self.wanted_seq;
+        self.wanted_seq = self.wanted_seq.wrapping_add((count as u64).max(1));
+        base
+    }
+
+    fn active_wanted_summary(&self, now: Instant) -> ActiveWantedSummary {
+        let mut active_wanted = 0usize;
+        let mut hottest_open_seq: Option<u64> = None;
+        for slot in self.slots.values() {
             if slot.is_active_wanted(now) {
-                count += 1;
-                let prio = slot.priority_key(now);
-                if hottest.is_none_or(|(best, _)| prio > best) {
-                    hottest = Some((prio, key));
+                active_wanted += 1;
+                if slot.has_recent_open(now) && slot.opened_seq > 0 {
+                    hottest_open_seq = Some(
+                        hottest_open_seq.map_or(slot.opened_seq, |best| best.max(slot.opened_seq)),
+                    );
                 }
             }
         }
-        (count, hottest.map(|(_, key)| key.clone()))
-    }
-
-    fn effective_min_interval(
-        active_wanted: usize,
-        hottest_key: Option<&CheckKey>,
-        key: &CheckKey,
-    ) -> Duration {
-        if hottest_key == Some(key) {
-            STATUS_REFRESH
-        } else {
-            scaled_refresh_interval(active_wanted)
+        ActiveWantedSummary {
+            active_wanted,
+            hottest_open_seq,
         }
     }
 
@@ -3632,7 +3735,7 @@ impl CiPoller {
         let now = self.clock.now();
         let mut state = lock(&self.state);
         let rate_limited = state.is_rate_limited(now);
-        let (active_wanted, hottest_key) = state.active_wanted_summary(now);
+        let summary = state.active_wanted_summary(now);
 
         // First collect PRs that will be kept so any known-duplicate workflow
         // runs can be skipped without consuming a `MAX_CI_CHECKS` slot.
@@ -3640,7 +3743,7 @@ impl CiPoller {
         let mut kept_shas: HashSet<(String, String)> = HashSet::new();
         for mention in candidates {
             if let CheckKey::PullRequest { repo, number } = &mention.key {
-                let held = state.held_for(mention, now);
+                let held = state.held_for(mention, now, summary);
                 if keep(mention, held) {
                     kept_prs.insert((repo.clone(), *number));
                     if let Some(sha) = state
@@ -3655,6 +3758,8 @@ impl CiPoller {
             }
         }
 
+        let batch_base = state.reserve_wanted_seqs(candidates.len());
+        let page_open_seq = (demand == Demand::Opened).then(|| state.next_wanted_seq());
         let mut kept = 0usize;
         let mut hidden_candidates: Vec<(Option<Instant>, usize, CheckKey)> = Vec::new();
         let mut listed = Vec::new();
@@ -3672,7 +3777,7 @@ impl CiPoller {
                     continue;
                 }
             }
-            let held = state.held_for(mention, now);
+            let held = state.held_for(mention, now, summary);
             if !keep(mention, held) {
                 if let Some(slot) = state.slots.get_mut(&mention.key) {
                     slot.visible_wanted = false;
@@ -3682,11 +3787,7 @@ impl CiPoller {
                             && revalidate(mention, held)
                             && !slot.has_settled_outcome()
                         {
-                            let min_interval = CiState::effective_min_interval(
-                                active_wanted,
-                                hottest_key.as_ref(),
-                                &mention.key,
-                            );
+                            let min_interval = summary.effective_min_interval(now, slot);
                             let ready = slot.attempted.is_none_or(|at| {
                                 now.duration_since(at) >= slot.refresh_interval().max(min_interval)
                             });
@@ -3702,7 +3803,7 @@ impl CiPoller {
                 }
                 continue;
             }
-            let seq = state.next_wanted_seq();
+            let seq = batch_base.wrapping_add((candidates.len() - index) as u64);
             let slot = state
                 .slots
                 .entry(mention.key.clone())
@@ -3710,23 +3811,28 @@ impl CiPoller {
             slot.used = now;
             slot.wanted = now;
             slot.wanted_seq = seq;
-            if demand == Demand::Opened {
-                slot.opened_at = Some(now);
-                slot.opened_seq = seq;
-            }
             slot.visible_wanted = true;
             slot.hidden_revalidation_due = false;
             if kept == MAX_CI_CHECKS {
                 if snapshot {
-                    beyond.note_ci_check(slot.wire_status(now), slot.has_settled_outcome());
+                    let stale_after = summary.stale_after(now, slot);
+                    beyond.note_ci_check(
+                        slot.wire_status(now, stale_after),
+                        slot.has_settled_outcome(),
+                    );
                 }
                 continue;
             }
+            if let Some(open_seq) = page_open_seq {
+                slot.opened_at = Some(now);
+                slot.opened_seq = open_seq;
+            }
             kept += 1;
             if snapshot {
+                let stale_after = summary.stale_after(now, slot);
                 listed.push(ListedCheck {
                     index,
-                    projection: slot.project(now),
+                    projection: slot.project(now, stale_after),
                     rate_limited,
                 });
             }
@@ -3789,13 +3895,12 @@ impl CiPoller {
             {
                 return;
             }
-            let (active_wanted, hottest_key) = state.active_wanted_summary(now);
+            let summary = state.active_wanted_summary(now);
             let due = state
                 .slots
-                .iter()
-                .filter(|(key, slot)| {
-                    let min_interval =
-                        CiState::effective_min_interval(active_wanted, hottest_key.as_ref(), key);
+                .values()
+                .filter(|slot| {
+                    let min_interval = summary.effective_min_interval(now, slot);
                     slot.due_with_interval(now, min_interval)
                 })
                 .count();
@@ -3828,24 +3933,24 @@ impl CiPoller {
                     }
                     return;
                 }
-                let (active_wanted, hottest_key) = state.active_wanted_summary(now);
-                // A check an open chat lists but nobody has asked about yet
-                // comes first, then the hottest one, then the longest unasked.
+                let summary = state.active_wanted_summary(now);
+                // A check an open chat lists that has not been asked yet (or
+                // only ran background polling and still needs `/jobs`) comes
+                // first, then the hot checks of the most recently opened page,
+                // then the longest unasked.
                 let picked_key = state
                     .slots
                     .iter()
-                    .filter(|(key, slot)| {
-                        let min_interval = CiState::effective_min_interval(
-                            active_wanted,
-                            hottest_key.as_ref(),
-                            key,
-                        );
+                    .filter(|(_, slot)| {
+                        let min_interval = summary.effective_min_interval(now, slot);
                         slot.due_with_interval(now, min_interval)
                     })
-                    .min_by_key(|(key, slot)| {
-                        let rank = if slot.attempted.is_none() && slot.has_recent_open(now) {
+                    .min_by_key(|(_, slot)| {
+                        let rank = if (slot.attempted.is_none() || slot.needs_open_jobs(now))
+                            && slot.has_recent_open(now)
+                        {
                             0
-                        } else if hottest_key.as_ref() == Some(*key) {
+                        } else if summary.is_hot(now, slot) {
                             1
                         } else {
                             2
@@ -3858,6 +3963,7 @@ impl CiPoller {
                     state.slots.get_mut(&key).map(|slot| {
                         slot.fetching = true;
                         slot.hidden_revalidation_due = false;
+                        slot.poll_interval = summary.effective_min_interval(now, slot);
                         (key, slot.clone())
                     })
                 });
@@ -3946,6 +4052,8 @@ impl CiPoller {
             slot.attempted = Some(settled_now);
             slot.confirmed = snapshot.confirmed;
             slot.fetched_ms = snapshot.fetched_ms;
+            slot.poll_interval = snapshot.poll_interval;
+            slot.jobs_skipped_for_background = snapshot.jobs_skipped_for_background;
             slot.consecutive_errors = snapshot.consecutive_errors;
             slot.fetching = false;
             if slot.finished {
@@ -4531,6 +4639,7 @@ impl CiPoller {
         };
 
         let start_now = self.clock.now();
+        let stale_after = stale_after_for_interval(slot.poll_interval);
         let need_pr_meta = pr.pr_meta.data.is_none()
             || slot.force_meta_refresh
             || pr.current_closure() == Some(PrState::Closed)
@@ -4640,7 +4749,7 @@ impl CiPoller {
                         // rollup owner before checking whether a closed/merged PR
                         // can legally become terminal or record a durable merged
                         // failure.
-                        let _ = pr.sync_combined(slot.finished, resp_now, false);
+                        let _ = pr.sync_combined(slot.finished, resp_now, stale_after, false);
                         if obs.global_paused && !meta_error && !slot.force_meta_refresh {
                             if let Some(closure) = pr.current_closure() {
                                 if closure == PrState::Merged {
@@ -4649,9 +4758,13 @@ impl CiPoller {
                                         .and_then(PrHeadSha::confirmed_meta)
                                         .map(str::to_owned)
                                     {
-                                        pr.reconcile_merged_failure(&sha, resp_now);
-                                        if pr.sources_complete_for_closure(&sha, resp_now, closure)
-                                        {
+                                        pr.reconcile_merged_failure(&sha, resp_now, stale_after);
+                                        if pr.sources_complete_for_closure(
+                                            &sha,
+                                            resp_now,
+                                            stale_after,
+                                            closure,
+                                        ) {
                                             slot.finished = true;
                                             if pr.combined.as_ref().is_none_or(|c| {
                                                 c.snapshot.status != TranscriptCiCheckStatus::Failed
@@ -4756,7 +4869,12 @@ impl CiPoller {
             // the single rollup owner (handling updates, expiry, and state
             // transitions including `Closed -> Open` reopen).
             let eval_now = self.clock.now();
-            let _ = pr.sync_combined(slot.finished, eval_now, cr_updated || cs_updated);
+            let _ = pr.sync_combined(
+                slot.finished,
+                eval_now,
+                stale_after,
+                cr_updated || cs_updated,
+            );
 
             let confirmed_any_source = cr_confirmed || cs_confirmed;
             let cr_retryable_err = cr_res.as_ref().is_some_and(|r| {
@@ -4817,7 +4935,7 @@ impl CiPoller {
                 && pr.current_closure().is_none()
                 && cr_confirmed
                 && cs_confirmed
-                && pr.sources_complete_for_open(sha, eval_now);
+                && pr.sources_complete_for_open(sha, eval_now, stale_after);
 
             // Record durable merged failure whenever PR metadata confirms
             // `Merged` on `sha` and at least one independently confirmed source
@@ -4825,7 +4943,7 @@ impl CiPoller {
             // `slot.finished = true` when either source is capped or incomplete;
             // clear it whenever both sources freshly resolve as non-`Failed`.
             if !meta_error && !slot.force_meta_refresh {
-                pr.reconcile_merged_failure(sha, eval_now);
+                pr.reconcile_merged_failure(sha, eval_now, stale_after);
             }
 
             // A closed or merged PR sets `slot.finished = true` strictly when
@@ -4858,7 +4976,8 @@ impl CiPoller {
                     PrState::Closed => cr_resolved_in_poll && cs_resolved_in_poll,
                     PrState::Open | PrState::Draft => false,
                 };
-                sources_fetched_in_poll && pr.sources_complete_for_closure(sha, eval_now, closure)
+                sources_fetched_in_poll
+                    && pr.sources_complete_for_closure(sha, eval_now, stale_after, closure)
             });
 
             slot.finished = !any_retryable_err
@@ -4915,6 +5034,7 @@ impl CiPoller {
         slot: &mut CheckSlot,
     ) -> PollOutcome {
         let has_recent_open = slot.has_recent_open(self.clock.now());
+        let stale_after = stale_after_for_interval(slot.poll_interval);
         let SlotKind::WorkflowRun {
             run_meta,
             run_jobs,
@@ -5023,6 +5143,7 @@ impl CiPoller {
                         slot.finished = true;
                         slot.last_confirmed_inactive = false;
                         slot.force_meta_refresh = false;
+                        slot.jobs_skipped_for_background = false;
                         slot.fetched_ms = Some(resp_unix_ms);
                         slot.consecutive_errors = 0;
                         return PollOutcome::default();
@@ -5042,7 +5163,7 @@ impl CiPoller {
                         0
                     };
                     if meta_confirmed_at.is_some() {
-                        let wf_status = slot.workflow_wire_status(self.clock.now());
+                        let wf_status = slot.workflow_wire_status(self.clock.now(), stale_after);
                         slot.note_fresh_status(wf_status);
                     }
                     return PollOutcome::default();
@@ -5081,8 +5202,9 @@ impl CiPoller {
                 slot.confirmed = Some(at);
                 slot.fetched_ms = Some(unix_ms);
             }
+            slot.jobs_skipped_for_background = true;
             slot.consecutive_errors = 0;
-            let wf_status = slot.workflow_wire_status(self.clock.now());
+            let wf_status = slot.workflow_wire_status(self.clock.now(), stale_after);
             slot.note_fresh_status(wf_status);
             return PollOutcome {
                 clean: !paused_during_run,
@@ -5090,6 +5212,7 @@ impl CiPoller {
             };
         }
 
+        slot.jobs_skipped_for_background = false;
         let jobs_path = format!("/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100");
         match self.budgeted_get(&jobs_path, run_jobs.etag.as_deref()) {
             BudgetedGet::BudgetExhausted => {
@@ -5330,7 +5453,7 @@ impl CiPoller {
             || jobs_confirmed_at.is_some()
             || meta_confirmed_at.is_some()
         {
-            let wf_status = slot.workflow_wire_status(self.clock.now());
+            let wf_status = slot.workflow_wire_status(self.clock.now(), stale_after);
             slot.note_fresh_status(wf_status);
         }
 
@@ -6353,6 +6476,8 @@ pub(super) fn seed_finished_pr_for_test(
         opened_seq: 0,
         visible_wanted: false,
         hidden_revalidation_due: false,
+        poll_interval: STATUS_REFRESH,
+        jobs_skipped_for_background: false,
         consecutive_errors: 0,
         latest_mention_ms: updated_ms,
         mention_generation: 0,
@@ -8143,14 +8268,16 @@ mod tests {
                     card.status,
                     TranscriptCiCheckStatus::Queued | TranscriptCiCheckStatus::Running
                 ) {
-                    // Must be positively confirmed within STALE_ANSWER!
+                    // Must be positively confirmed within the window of the
+                    // slowest interval the slot may be polled at.
+                    let scaled =
+                        scaled_refresh_interval(state.active_wanted_summary(now).active_wanted);
                     let matching_slot = state.slots.iter().find(|(k, _)| k.id() == card.id);
                     if let Some((_, slot)) = matching_slot {
                         assert!(
                             slot.finished
-                                || slot
-                                    .confirmed
-                                    .is_some_and(|at| now.duration_since(at) < STALE_ANSWER),
+                                || slot.confirmed.is_some_and(|at| now.duration_since(at)
+                                    < stale_after_for_interval(slot.poll_interval.max(scaled))),
                             "step {step}: card {} claimed {:?} without fresh confirmation",
                             card.id,
                             card.status
@@ -12116,7 +12243,7 @@ mod tests {
         assert!(!cached.includes_commit_statuses);
         let before_ptr = cached.snapshot.jobs.as_ptr();
         let after = pr
-            .sync_combined(slot.finished, now, false)
+            .sync_combined(slot.finished, now, STALE_ANSWER, false)
             .expect("cached surviving rollup");
         assert_eq!(
             after.jobs.as_ptr(),
@@ -12608,11 +12735,11 @@ mod tests {
                     let jobs_supersede_meta = run_meta
                         .data
                         .as_ref()
-                        .zip(slot.active_workflow_jobs(clock.now()))
+                        .zip(slot.active_workflow_jobs(clock.now(), STALE_ANSWER))
                         .is_some_and(|(m, j)| workflow_jobs_supersede_meta(m, j));
                     if wf_meta_status_this_step.load(Ordering::SeqCst) == 2
                         && !meta_superseded
-                        && (slot.finished || run_meta.is_fresh(clock.now()))
+                        && (slot.finished || run_meta.is_fresh(clock.now(), STALE_ANSWER))
                         && run_meta.data.as_ref().is_some_and(|m| {
                             m.completed && m.status == TranscriptCiCheckStatus::Failed
                         })
@@ -12642,7 +12769,7 @@ mod tests {
                         && !slot.finished
                         && !meta_superseded
                         && wf_meta_status_this_step.load(Ordering::SeqCst) == 2
-                        && run_meta.is_fresh(clock.now())
+                        && run_meta.is_fresh(clock.now(), STALE_ANSWER)
                         && run_jobs.fetched_at < run_meta.fetched_at
                     {
                         assert_eq!(
@@ -18530,5 +18657,365 @@ mod tests {
         assert_eq!(cards[0].status, TranscriptCiCheckStatus::Running);
         assert_eq!(cards[0].jobs.len(), 1);
         assert!(lock(&paths).iter().any(|(p, _)| p.contains("/jobs")));
+    }
+
+    #[test]
+    fn non_hot_running_checks_stay_running_and_counted_with_eight_plus_wanted() {
+        let t0 = 1_765_000_000_000u64;
+        let clock = FakeClock::new(t0);
+        let fail_all = Arc::new(AtomicUsize::new(0));
+        let fail_c = Arc::clone(&fail_all);
+        let (client, _, _, _) = MockGitHub::build(move |path, _, n| {
+            if fail_c.load(Ordering::SeqCst) != 0 {
+                return Ok(HttpResponse {
+                    status: 500,
+                    etag: None,
+                    rate_limit_limit: Some(5000),
+                    rate_limit_remaining: Some(4900),
+                    rate_limit_reset_secs: None,
+                    retry_after_secs: None,
+                    body: Vec::new(),
+                });
+            }
+            let etag = format!("\"e{n}\"");
+            if path.contains("/pulls/") {
+                return ok_json(
+                    &etag,
+                    4900,
+                    json!({
+                        "title": "PR",
+                        "state": "open",
+                        "draft": false,
+                        "merged": false,
+                        "head": { "ref": "feat", "sha": "deadbeef0001" },
+                        "html_url": "https://github.com/o/r/pull/1"
+                    }),
+                );
+            }
+            if path.contains("/check-runs") {
+                return ok_json(
+                    &etag,
+                    4900,
+                    json!({
+                        "total_count": 1,
+                        "check_runs": [{
+                            "id": 1,
+                            "name": "ci",
+                            "status": "in_progress",
+                            "conclusion": null,
+                            "html_url": "https://github.com/o/r/runs/1"
+                        }]
+                    }),
+                );
+            }
+            if path.contains("/status") {
+                return ok_json(
+                    &etag,
+                    4900,
+                    json!({ "state": "pending", "total_count": 0, "statuses": [] }),
+                );
+            }
+            if path.ends_with("/jobs?per_page=100") {
+                return ok_json(
+                    &etag,
+                    4900,
+                    json!({
+                        "total_count": 1,
+                        "jobs": [{
+                            "id": 1,
+                            "name": "build",
+                            "status": "in_progress",
+                            "run_attempt": 1
+                        }]
+                    }),
+                );
+            }
+            ok_json(
+                &etag,
+                4900,
+                json!({
+                    "name": "CI",
+                    "head_branch": "main",
+                    "head_sha": "aaaa1111",
+                    "run_attempt": 1,
+                    "status": "in_progress",
+                    "conclusion": null,
+                    "event": "push",
+                    "pull_requests": [],
+                    "html_url": "https://github.com/o/r/actions/runs/1",
+                    "updated_at": "2026-01-01T00:00:00Z"
+                }),
+            )
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+
+        // 10 active wanted checks: 5 workflow runs + 5 open PRs -> scaled
+        // refresh interval = 120s (> STALE_ANSWER = 90s).
+        let hot_mention = Mention {
+            key: CheckKey::WorkflowRun {
+                repo: "o/r".to_owned(),
+                run_id: 1,
+            },
+            head_sha: None,
+            updated_ms: t0,
+            position: 1,
+        };
+        let bg_runs: Vec<Mention> = (2..=5u64)
+            .map(|run_id| Mention {
+                key: CheckKey::WorkflowRun {
+                    repo: "o/r".to_owned(),
+                    run_id,
+                },
+                head_sha: None,
+                updated_ms: t0,
+                position: 1,
+            })
+            .collect();
+        let bg_prs: Vec<Mention> = (1..=5u64)
+            .map(|number| Mention {
+                key: CheckKey::PullRequest {
+                    repo: "o/r".to_owned(),
+                    number,
+                },
+                head_sha: Some("deadbeef0001".to_owned()),
+                updated_ms: t0,
+                position: 1,
+            })
+            .collect();
+
+        // Initial poll at t=0.
+        let _ = poller.select_and_build(vec![hot_mention.clone()], Some(0), clock.unix_ms());
+        for m in bg_runs.iter().chain(bg_prs.iter()) {
+            let (_, tally) =
+                poller.select_tallied_background(vec![m.clone()], Some(0), clock.unix_ms());
+            assert_eq!(tally.running, 1);
+            assert_eq!(tally.unresolved, 0);
+        }
+
+        // Advance in 15s ticks across STALE_ANSWER (90s) up to 105s (still
+        // inside the 120s scaled refresh interval): every non-hot running
+        // check (both workflow run and PR) must stay Running and counted.
+        for _ in 0..7 {
+            clock.advance(Duration::from_secs(15));
+            let now_ms = clock.unix_ms();
+            let hot_cards = poller.select_and_build(vec![hot_mention.clone()], Some(0), now_ms);
+            assert_eq!(hot_cards[0].status, TranscriptCiCheckStatus::Running);
+            for m in bg_runs.iter().chain(bg_prs.iter()) {
+                let (cards, tally) =
+                    poller.select_tallied_background(vec![m.clone()], Some(0), now_ms);
+                assert_eq!(
+                    cards[0].status,
+                    TranscriptCiCheckStatus::Running,
+                    "non-hot check {:?} must not turn Unknown inside its scaled interval",
+                    m.key
+                );
+                assert_eq!(
+                    tally.running, 1,
+                    "non-hot check {:?} must stay counted as running",
+                    m.key
+                );
+                assert_eq!(tally.unresolved, 0);
+            }
+        }
+
+        // Once GitHub actually starts failing past `scaled_interval + margin`
+        // (120s + 45s = 165s), the unconfirmed answer degrades honestly to
+        // Unknown with unresolved = 1.
+        fail_all.store(1, Ordering::SeqCst);
+        clock.advance(Duration::from_secs(75)); // t = 180s > 165s since t=0
+        let (cards, tally) =
+            poller.select_tallied_background(vec![bg_runs[0].clone()], Some(0), clock.unix_ms());
+        assert_eq!(cards[0].status, TranscriptCiCheckStatus::Unknown);
+        assert_eq!(tally.running, 0);
+        assert_eq!(tally.unresolved, 1);
+    }
+
+    #[test]
+    fn opened_page_keeps_displayed_checks_hot_not_oldest_beyond_cap() {
+        let t0 = 1_765_000_000_000u64;
+        let clock = FakeClock::new(t0);
+        let (client, _, _, paths) = MockGitHub::build(move |path, _, n| {
+            let etag = format!("\"e{n}\"");
+            if path.ends_with("/jobs?per_page=100") {
+                return ok_json(
+                    &etag,
+                    4900,
+                    json!({
+                        "total_count": 1,
+                        "jobs": [{
+                            "id": 1,
+                            "name": "build",
+                            "status": "in_progress",
+                            "run_attempt": 1
+                        }]
+                    }),
+                );
+            }
+            ok_json(
+                &etag,
+                4900,
+                json!({
+                    "name": "CI",
+                    "head_branch": "main",
+                    "head_sha": "aaaa1111",
+                    "run_attempt": 1,
+                    "status": "in_progress",
+                    "conclusion": null,
+                    "event": "push",
+                    "pull_requests": [],
+                    "html_url": "https://github.com/o/r/actions/runs/1",
+                    "updated_at": "2026-01-01T00:00:00Z"
+                }),
+            )
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+
+        // 7 running workflow runs on the opened page (run 7 newest .. run 1
+        // oldest; runs 7..=3 are the MAX_CI_CHECKS=5 displayed cards, runs 2
+        // and 1 are past the cap) plus 3 background runs (10 active total,
+        // scaled interval = 120s).
+        let page_mentions: Vec<Mention> = (1..=7u64)
+            .map(|run_id| Mention {
+                key: CheckKey::WorkflowRun {
+                    repo: "o/r".to_owned(),
+                    run_id,
+                },
+                head_sha: None,
+                updated_ms: t0 + run_id * 1000,
+                position: run_id as usize,
+            })
+            .collect();
+        let bg_mentions: Vec<Mention> = (8..=10u64)
+            .map(|run_id| Mention {
+                key: CheckKey::WorkflowRun {
+                    repo: "o/r".to_owned(),
+                    run_id,
+                },
+                head_sha: None,
+                updated_ms: t0,
+                position: 1,
+            })
+            .collect();
+
+        let (cards, tally) = poller.select_tallied(page_mentions.clone(), Some(0), t0 + 10_000);
+        assert_eq!(cards.len(), MAX_CI_CHECKS);
+        assert_eq!(tally.running, 7);
+        for m in &bg_mentions {
+            let _ = poller.select_tallied_background(vec![m.clone()], Some(0), t0 + 10_000);
+        }
+
+        // Checks past MAX_CI_CHECKS (runs 1 and 2) must NOT have fetched /jobs.
+        {
+            let recorded = lock(&paths);
+            for hidden_id in [1u64, 2] {
+                let jobs_path = format!("/repos/o/r/actions/runs/{hidden_id}/jobs");
+                assert!(
+                    !recorded.iter().any(|(p, _)| p.starts_with(&jobs_path)),
+                    "non-displayed check run {hidden_id} must not fetch /jobs: {recorded:?}"
+                );
+            }
+        }
+        lock(&paths).clear();
+
+        // After 30s (>= STATUS_REFRESH 25s, < scaled_refresh_interval(10) 120s):
+        // every displayed check (runs 7..=3) must refresh, while runs 1 and 2
+        // (past MAX_CI_CHECKS) must stay on the slow scaled interval.
+        clock.advance(Duration::from_secs(30));
+        let (cards2, tally2) = poller.select_tallied(page_mentions, Some(0), t0 + 40_000);
+        assert_eq!(cards2.len(), MAX_CI_CHECKS);
+        assert_eq!(tally2.running, 7);
+
+        let recorded = lock(&paths).clone();
+        for shown_id in 3..=7u64 {
+            let run_path = format!("/repos/o/r/actions/runs/{shown_id}");
+            assert!(
+                recorded.iter().any(|(p, _)| p == &run_path),
+                "displayed check run {shown_id} must stay hot at 30s: {recorded:?}"
+            );
+        }
+        for hidden_id in [1u64, 2] {
+            let run_path = format!("/repos/o/r/actions/runs/{hidden_id}");
+            assert!(
+                !recorded.iter().any(|(p, _)| p == &run_path),
+                "non-displayed check run {hidden_id} must not be hot at 30s: {recorded:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn background_followed_workflow_fetches_jobs_promptly_when_opened() {
+        let t0 = 1_765_000_000_000u64;
+        let clock = FakeClock::new(t0);
+        let (client, _, _, paths) = MockGitHub::build(move |path, _, n| {
+            let etag = format!("\"e{n}\"");
+            if path.ends_with("/jobs?per_page=100") {
+                return ok_json(
+                    &etag,
+                    4900,
+                    json!({
+                        "total_count": 1,
+                        "jobs": [{
+                            "id": 1,
+                            "name": "build",
+                            "status": "in_progress",
+                            "run_attempt": 1
+                        }]
+                    }),
+                );
+            }
+            ok_json(
+                &etag,
+                4900,
+                json!({
+                    "name": "CI",
+                    "head_branch": "main",
+                    "head_sha": "aaaa1111",
+                    "run_attempt": 1,
+                    "status": "in_progress",
+                    "conclusion": null,
+                    "event": "push",
+                    "pull_requests": [],
+                    "html_url": "https://github.com/o/r/actions/runs/88",
+                    "updated_at": "2026-01-01T00:00:00Z"
+                }),
+            )
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+
+        // 10 background-followed workflows (scaled interval = 120s).
+        let mentions: Vec<Mention> = (81..=90u64)
+            .map(|run_id| Mention {
+                key: CheckKey::WorkflowRun {
+                    repo: "o/r".to_owned(),
+                    run_id,
+                },
+                head_sha: None,
+                updated_ms: t0,
+                position: 1,
+            })
+            .collect();
+        for m in &mentions {
+            let (_, tally) =
+                poller.select_tallied_background(vec![m.clone()], Some(0), clock.unix_ms());
+            assert_eq!(tally.running, 1);
+        }
+        assert!(
+            !lock(&paths).iter().any(|(p, _)| p.contains("/jobs")),
+            "background-only polling must skip /jobs"
+        );
+
+        // Only 5s later (well below both STATUS_REFRESH=25s and scaled=120s),
+        // the user opens run 88's page: it must fetch /jobs immediately!
+        clock.advance(Duration::from_secs(5));
+        let cards = poller.select_and_build(vec![mentions[7].clone()], Some(0), clock.unix_ms());
+        assert_eq!(cards[0].status, TranscriptCiCheckStatus::Running);
+        assert_eq!(
+            cards[0].jobs.len(),
+            1,
+            "opening a background-followed workflow must fetch /jobs promptly"
+        );
+        assert!(lock(&paths)
+            .iter()
+            .any(|(p, _)| p.starts_with("/repos/o/r/actions/runs/88/jobs")));
     }
 }

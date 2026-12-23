@@ -29,7 +29,9 @@ use std::time::{Duration, Instant};
 
 use tracing::warn;
 
-use crate::agent_transcript::background_work::{BackgroundWorkProbe, SessionSource};
+use crate::agent_transcript::background_work::{
+    BackgroundCount, BackgroundWorkProbe, SessionSource,
+};
 use crate::api::schema::{AgentBackgroundWork, EventData, EventEnvelope, EventKind};
 use crate::detect::{Agent, AgentState};
 use crate::events::{AppEvent, AppEventSender};
@@ -93,6 +95,9 @@ pub(crate) struct Counted {
     /// The agy conversation the count was taken from.
     pub(super) conversation: Option<String>,
     pub(super) work: Option<AgentBackgroundWork>,
+    /// True when at least one review or CI check in the count is still
+    /// `Unknown`, so the count may rise once its poller answers.
+    pub(super) unresolved: bool,
 }
 
 /// One agent's count, the session it was asked for and the conversation it
@@ -169,6 +174,7 @@ struct StoredBackgroundWork {
     session: BackgroundWorkSession,
     conversation: Option<String>,
     work: AgentBackgroundWork,
+    unresolved: bool,
 }
 
 impl StoredBackgroundWork {
@@ -216,10 +222,24 @@ impl BackgroundWorkRefresher {
         terminal_id: &TerminalId,
         current: &BackgroundWorkSession,
     ) -> Option<AgentBackgroundWork> {
+        self.background_count_for(terminal_id, current)
+            .map(|count| count.work)
+    }
+
+    /// The count and unresolved flag stored for `terminal_id`, only while it
+    /// reports `current`, the session the terminal runs now.
+    pub(crate) fn background_count_for(
+        &self,
+        terminal_id: &TerminalId,
+        current: &BackgroundWorkSession,
+    ) -> Option<BackgroundCount> {
         self.counts
             .get(terminal_id)
             .filter(|stored| stored.counts_for(current))
-            .map(|stored| stored.work)
+            .map(|stored| BackgroundCount {
+                work: stored.work,
+                unresolved: stored.unresolved,
+            })
     }
 
     /// Whether the worker answered a probe of `terminal_id` under `current`
@@ -496,10 +516,12 @@ impl App {
                             ) =>
                         {
                             let conversation = result.counted.conversation;
+                            let unresolved = result.counted.unresolved;
                             let stored = result.counted.work.map(|work| StoredBackgroundWork {
                                 session,
                                 conversation,
                                 work,
+                                unresolved,
                             });
                             accepted.push((result.terminal_id, ws_idx, *pane_id, stored));
                         }
@@ -635,9 +657,11 @@ pub(super) fn count_item(probe: &mut BackgroundWorkProbe, item: &ProbeItem) -> C
         }
         SessionSource::Omp(_) => None,
     };
+    let counted = probe.refresh(&source, item.force);
     Counted {
         conversation,
-        work: probe.refresh(&source, item.force),
+        work: counted.map(|count| count.work),
+        unresolved: counted.is_some_and(|count| count.unresolved),
     }
 }
 

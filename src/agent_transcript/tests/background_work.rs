@@ -178,12 +178,18 @@ fn the_probe_keeps_recounting_while_some_status_is_unknown() {
     );
     let source = SessionSource::Omp(session.path.clone());
     let mut probe = BackgroundWorkProbe::default();
-    assert_eq!(probe.refresh(&source, false), Some(subagents(0)));
+    assert_eq!(
+        probe.refresh(&source, false).map(|count| count.work),
+        Some(subagents(0))
+    );
     assert_eq!(probe.computations(), 0, "the page counted it");
 
     // Long past the settle window, nothing runs, but a status is unknown.
     probe.forget_change();
-    assert_eq!(probe.refresh(&source, false), Some(subagents(0)));
+    assert_eq!(
+        probe.refresh(&source, false).map(|count| count.work),
+        Some(subagents(0))
+    );
     assert_eq!(probe.computations(), 1, "an unresolved count is recounted");
 }
 
@@ -195,7 +201,10 @@ fn a_newer_page_wins_over_a_settled_zero_count() {
     backdate(&session, Duration::from_secs(1_000));
     let source = SessionSource::Omp(session.path.clone());
     let mut probe = BackgroundWorkProbe::default();
-    assert_eq!(probe.refresh(&source, false), Some(subagents(0)));
+    assert_eq!(
+        probe.refresh(&source, false).map(|count| count.work),
+        Some(subagents(0))
+    );
     probe.forget_change();
 
     record_summary(
@@ -206,7 +215,10 @@ fn a_newer_page_wins_over_a_settled_zero_count() {
             unresolved: false,
         },
     );
-    assert_eq!(probe.refresh(&source, false), Some(subagents(1)));
+    assert_eq!(
+        probe.refresh(&source, false).map(|count| count.work),
+        Some(subagents(1))
+    );
     assert_eq!(probe.computations(), 1, "the page's count is taken as is");
 }
 
@@ -241,9 +253,15 @@ fn the_probe_recounts_only_when_the_session_changes_or_is_forced() {
     let source = SessionSource::Omp(session.path.clone());
     let mut probe = BackgroundWorkProbe::default();
 
-    assert_eq!(probe.refresh(&source, false), Some(subagents(2)));
+    assert_eq!(
+        probe.refresh(&source, false).map(|count| count.work),
+        Some(subagents(2))
+    );
     assert_eq!(probe.computations(), 1);
-    assert_eq!(probe.refresh(&source, false), Some(subagents(2)));
+    assert_eq!(
+        probe.refresh(&source, false).map(|count| count.work),
+        Some(subagents(2))
+    );
     assert_eq!(
         probe.computations(),
         1,
@@ -251,9 +269,15 @@ fn the_probe_recounts_only_when_the_session_changes_or_is_forced() {
     );
 
     task_settled(&mut session, "AppReview", "completed", 60_000);
-    assert_eq!(probe.refresh(&source, false), Some(subagents(1)));
+    assert_eq!(
+        probe.refresh(&source, false).map(|count| count.work),
+        Some(subagents(1))
+    );
     assert_eq!(probe.computations(), 2, "a grown session is recounted");
 
-    assert_eq!(probe.refresh(&source, true), Some(subagents(1)));
+    assert_eq!(
+        probe.refresh(&source, true).map(|count| count.work),
+        Some(subagents(1))
+    );
     assert_eq!(probe.computations(), 3, "a forced refresh recounts");
 }
