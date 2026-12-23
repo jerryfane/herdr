@@ -1088,6 +1088,11 @@ fn federation_poll_error_class(error: &ApiClientError) -> FederationPollErrorCla
         {
             FederationPollErrorClass::IdentityMismatch
         }
+        ApiClientError::ErrorResponse(response)
+            if response.error.code == crate::remote::API_BRIDGE_NOT_RUNNING =>
+        {
+            FederationPollErrorClass::Transport
+        }
         ApiClientError::Io(_) | ApiClientError::EmptyResponse => {
             FederationPollErrorClass::Transport
         }
@@ -2945,7 +2950,7 @@ fn proxy_federated_response(
             error_response_json(
                 request.id.clone(),
                 "peer_unreachable",
-                format!("could not reach federation peer: {err}"),
+                format!("could not reach the other machine: {err}"),
             )
         }
         Err(ProxyError::Read(err)) => {
@@ -2958,7 +2963,7 @@ fn proxy_federated_response(
                 request.id.clone(),
                 "delivery_unknown",
                 format!(
-                    "federation peer may have received the request but completion is unknown: {err}"
+                    "the other machine stopped answering; it may still have received this: {err}"
                 ),
             )
         }
@@ -3073,7 +3078,7 @@ fn proxy_federated_pane_stream_to(
             let response = error_response_json(
                 request_id,
                 "peer_unreachable",
-                format!("could not reach federation peer: {err}"),
+                format!("could not reach the other machine: {err}"),
             );
             return writer.write_text(&response).map(drop);
         }
