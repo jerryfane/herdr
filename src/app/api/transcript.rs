@@ -503,6 +503,7 @@ fn transcript_response(
         reply,
         guest: params.guest,
         compacting: is_root_scope.then(|| source.compacting.clone()).flatten(),
+        skip_ci_checks: false,
     };
     match source.read_page(&request) {
         Ok(page) => encode_success(
@@ -659,6 +660,7 @@ mod tests {
             reply: None,
             guest: false,
             compacting: None,
+            skip_ci_checks: false,
         };
         let bare = source.read_page(&request).unwrap();
         let mut full = bare.clone();

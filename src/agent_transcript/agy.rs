@@ -1155,7 +1155,7 @@ fn ci_checks_eligible(request: &PageRequest) -> bool {
     if TEST_SUPPRESS_CI_CHECKS.with(|flag| flag.get()) {
         return false;
     }
-    request.subagent.is_none() && request.review.is_none()
+    !request.skip_ci_checks && request.subagent.is_none() && request.review.is_none()
 }
 
 fn reviews_eligible(request: &PageRequest) -> bool {
@@ -1300,8 +1300,11 @@ fn background_work_with(
             review_ms,
         );
         let (mentions, newest_prompt, newest_record_ms) = conv.collect_ci_mentions();
-        let (_, ci_checks) =
-            super::ci_checks::current_agy_checks(mentions, newest_prompt, newest_record_ms);
+        let (_, ci_checks) = super::ci_checks::current_agy_checks_background(
+            mentions,
+            newest_prompt,
+            newest_record_ms,
+        );
         Ok(super::background_work::BackgroundCount::of(
             subagents, reviews, ci_checks,
         ))

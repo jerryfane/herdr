@@ -371,6 +371,7 @@ fn read_owner_prompts(source: &TranscriptSource, after_unix_ms: u64) -> Option<P
     let request = PageRequest {
         limit: Some(TEXT_LOOKUP_PAGE_ENTRIES),
         brokered_prompts: source.brokered_prompts.clone(),
+        skip_ci_checks: true,
         ..PageRequest::default()
     };
     let page = match source.read_page(&request) {
