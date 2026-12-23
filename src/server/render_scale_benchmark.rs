@@ -603,6 +603,102 @@ fn print_surface_reuse_profiles() {
     }
 }
 
+fn root_pane_runtimes(
+    app: &crate::app::App,
+) -> impl Iterator<Item = &crate::terminal::TerminalRuntime> {
+    app.state
+        .workspaces
+        .iter()
+        .enumerate()
+        .filter_map(|(ws_idx, ws)| {
+            app.state.runtime_for_pane_in_workspace(
+                &app.terminal_runtimes,
+                ws_idx,
+                ws.tabs[0].root_pane,
+            )
+        })
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "manual agent list and snapshot cost profile"]
+async fn snapshot_cost_profile() {
+    println!("populated agent list + snapshot profile (1 and 97 panes)");
+    println!(
+        "  panes  workload      agent_list_us  meta_snap_us  full_snap_us  cell_reads_per_iter"
+    );
+    for count in [1usize, 97usize] {
+        let mut pipeline = RenderPipeline::new(workspaces(count));
+        pipeline.app.state.ensure_test_terminals();
+        let prompt_screen =
+            b"\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\r\n\xe2\x9d\xaf \r\n\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\r\n";
+        for (index, ws) in pipeline.app.state.workspaces.iter().enumerate() {
+            let pane_id = ws.tabs[0].root_pane;
+            let terminal_id = ws.tabs[0].terminal_id(pane_id).unwrap().clone();
+            let terminal = pipeline.app.state.terminals.get_mut(&terminal_id).unwrap();
+            terminal.set_detected_state(
+                Some(crate::detect::Agent::Claude),
+                crate::detect::AgentState::Idle,
+            );
+            terminal.agent_name = Some(format!("agent-{index}"));
+            terminal.last_agent_state_change_seq = Some(1);
+            terminal.last_agent_completion_seq = Some(1);
+            if let Some(rt) = pipeline.app.state.runtime_for_pane_in_workspace(
+                &pipeline.app.terminal_runtimes,
+                index,
+                pane_id,
+            ) {
+                rt.test_process_pty_bytes(prompt_screen);
+            }
+        }
+        // Warm up caches
+        let _ = black_box(pipeline.app.collect_agent_infos());
+        let _ = black_box(pipeline.app.session_metadata_snapshot());
+        let _ = black_box(pipeline.app.session_snapshot());
+
+        for dirty_one in [false, true] {
+            let mut list_samples = Vec::with_capacity(SAMPLE_COUNT);
+            let mut meta_samples = Vec::with_capacity(SAMPLE_COUNT);
+            let mut full_samples = Vec::with_capacity(SAMPLE_COUNT);
+            for rt in root_pane_runtimes(&pipeline.app) {
+                rt.test_reset_composer_frame_reads();
+            }
+            for _ in 0..SAMPLE_COUNT {
+                if dirty_one {
+                    let pane_id = pipeline.app.state.workspaces[0].tabs[0].root_pane;
+                    let rt = pipeline
+                        .app
+                        .state
+                        .runtime_for_pane_in_workspace(&pipeline.app.terminal_runtimes, 0, pane_id)
+                        .unwrap();
+                    rt.test_process_pty_bytes(b"x");
+                }
+                let t0 = Instant::now();
+                let _ = black_box(pipeline.app.collect_agent_infos());
+                list_samples.push(t0.elapsed());
+
+                let t1 = Instant::now();
+                let _ = black_box(pipeline.app.session_metadata_snapshot());
+                meta_samples.push(t1.elapsed());
+
+                let t2 = Instant::now();
+                let _ = black_box(pipeline.app.session_snapshot());
+                full_samples.push(t2.elapsed());
+            }
+            let total_reads: usize = root_pane_runtimes(&pipeline.app)
+                .map(|rt| rt.test_composer_frame_reads())
+                .sum();
+            let workload = if dirty_one { "1-pane-dirty" } else { "idle" };
+            println!(
+                "  {count:>5}  {workload:<12}  {:>13}  {:>12}  {:>12}  {:>19}",
+                summarize(list_samples).median_us,
+                summarize(meta_samples).median_us,
+                summarize(full_samples).median_us,
+                total_reads / SAMPLE_COUNT
+            );
+        }
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "manual client-rendered pipeline scaling profile"]
 async fn render_scale_profile() {

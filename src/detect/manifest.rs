@@ -354,7 +354,12 @@ const SHARED_INPUT_MANIFEST: &str = include_str!("manifests/shared-input.toml");
 
 static MANIFEST_CACHE: OnceLock<RwLock<ManifestCache>> = OnceLock::new();
 static MANIFEST_RELOAD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static MANIFEST_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SHARED_INPUT_RULES: OnceLock<LoadedManifest> = OnceLock::new();
+
+pub(crate) fn manifest_generation() -> u64 {
+    MANIFEST_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
 
 const MAX_RULES_PER_MANIFEST: usize = 128;
 const MAX_GATE_DEPTH: usize = 8;
@@ -375,6 +380,7 @@ pub(crate) fn reload_manifests() -> Vec<AgentManifestSummary> {
         Ok(mut guard) => *guard = cache,
         Err(poisoned) => *poisoned.into_inner() = cache,
     }
+    MANIFEST_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
     summaries
 }
 
@@ -406,6 +412,7 @@ pub(crate) fn reload_manifests_for_agents(agents: &[Agent]) {
             *loaded = replacement;
         }
     }
+    MANIFEST_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 fn manifest_cache() -> &'static RwLock<ManifestCache> {

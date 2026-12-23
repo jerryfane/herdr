@@ -194,12 +194,72 @@ pub(crate) enum TerminalCompressionStep {
     Compressed(crate::ghostty::TerminalCompressionResult),
 }
 
+/// Wraps [`crate::ghostty::Terminal`] so every `&mut` access bumps `mutation_rev`
+/// under the [`GhosttyPaneCore`] mutex. Read-only (`&Terminal`) access goes through
+/// `Deref` without bumping, so caches keyed on `revision()` cannot miss a mutation.
+pub(crate) struct TrackedTerminal {
+    terminal: crate::ghostty::Terminal,
+    mutation_rev: u64,
+}
+
+impl TrackedTerminal {
+    pub(crate) fn new(terminal: crate::ghostty::Terminal) -> Self {
+        Self {
+            terminal,
+            mutation_rev: 0,
+        }
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.mutation_rev
+    }
+
+    pub(crate) fn as_ref(&self) -> &crate::ghostty::Terminal {
+        &self.terminal
+    }
+}
+
+impl std::ops::Deref for TrackedTerminal {
+    type Target = crate::ghostty::Terminal;
+
+    fn deref(&self) -> &Self::Target {
+        &self.terminal
+    }
+}
+
+impl std::ops::DerefMut for TrackedTerminal {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        &mut self.terminal
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CachedComposerObservation {
+    terminal_rev: u64,
+    content_seq: u64,
+    agent: crate::detect::Agent,
+    manifest_gen: u64,
+    observation: crate::terminal::ComposerVisualObservation,
+}
+
+pub(crate) enum CachedOrFreshComposer {
+    Cached(crate::terminal::ComposerVisualObservation),
+    Fresh {
+        frame: TerminalComposerFrame,
+        terminal_rev: u64,
+        cacheable: bool,
+    },
+}
+
 pub(crate) struct GhosttyPaneTerminal {
     pub core: Mutex<GhosttyPaneCore>,
     #[cfg(test)]
     pub(super) scroll_metrics_reads: std::sync::atomic::AtomicUsize,
     #[cfg(all(test, unix))]
     pub(super) detection_text_reads: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(super) composer_frame_reads: std::sync::atomic::AtomicUsize,
     key_encoder: Mutex<crate::ghostty::KeyEncoder>,
     pending_pty_responses: Arc<Mutex<Vec<Bytes>>>,
 }
@@ -207,7 +267,8 @@ pub(crate) struct GhosttyPaneTerminal {
 pub(crate) struct GhosttyPaneCore {
     #[cfg(test)]
     pub dirty_collection_hook: Option<Box<dyn FnOnce() + Send>>,
-    pub terminal: crate::ghostty::Terminal,
+    pub terminal: TrackedTerminal,
+    composer_observation_cache: Option<CachedComposerObservation>,
     synchronized_output_epoch: u64,
     #[cfg(windows)]
     recent_fallback: windows_recent_fallback::Cache,
@@ -570,6 +631,33 @@ impl PaneTerminal {
 
     pub(crate) fn composer_frame(&self) -> TerminalComposerFrame {
         self.ghostty.composer_frame()
+    }
+
+    pub(crate) fn cached_composer_observation_or_frame(
+        &self,
+        agent: crate::detect::Agent,
+        manifest_gen: u64,
+        content_seq: u64,
+    ) -> CachedOrFreshComposer {
+        self.ghostty
+            .cached_composer_observation_or_frame(agent, manifest_gen, content_seq)
+    }
+
+    pub(crate) fn store_composer_observation_cache(
+        &self,
+        terminal_rev: u64,
+        content_seq: u64,
+        agent: crate::detect::Agent,
+        manifest_gen: u64,
+        observation: crate::terminal::ComposerVisualObservation,
+    ) {
+        self.ghostty.store_composer_observation_cache(
+            terminal_rev,
+            content_seq,
+            agent,
+            manifest_gen,
+            observation,
+        );
     }
 
     pub(crate) fn try_compress_incremental_if_activity(
@@ -1241,10 +1329,13 @@ impl GhosttyPaneTerminal {
             scroll_metrics_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(all(test, unix))]
             detection_text_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            composer_frame_reads: std::sync::atomic::AtomicUsize::new(0),
             core: Mutex::new(GhosttyPaneCore {
                 #[cfg(test)]
                 dirty_collection_hook: None,
-                terminal,
+                terminal: TrackedTerminal::new(terminal),
+                composer_observation_cache: None,
                 synchronized_output_epoch: 0,
                 #[cfg(windows)]
                 recent_fallback: windows_recent_fallback::Cache::default(),
@@ -2411,6 +2502,9 @@ impl GhosttyPaneTerminal {
                 frame_stable: false,
             };
         };
+        #[cfg(test)]
+        self.composer_frame_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let synchronized_output_active = core
             .terminal
             .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
@@ -2422,6 +2516,84 @@ impl GhosttyPaneTerminal {
             screen,
             cursor,
             frame_stable: !synchronized_output_active,
+        }
+    }
+
+    pub(crate) fn cached_composer_observation_or_frame(
+        &self,
+        agent: crate::detect::Agent,
+        manifest_gen: u64,
+        content_seq: u64,
+    ) -> CachedOrFreshComposer {
+        let Ok(mut core) = self.core.lock() else {
+            return CachedOrFreshComposer::Fresh {
+                frame: TerminalComposerFrame {
+                    screen: String::new(),
+                    cursor: None,
+                    frame_stable: false,
+                },
+                terminal_rev: 0,
+                cacheable: false,
+            };
+        };
+        let terminal_rev = core.terminal.revision();
+        let cursor_settle_pending =
+            CURSOR_POSITION_SETTLE_ENABLED && core.cursor_settle_state.pending();
+        if !cursor_settle_pending {
+            if let Some(cached) = core.composer_observation_cache {
+                if cached.terminal_rev == terminal_rev
+                    && cached.content_seq == content_seq
+                    && cached.agent == agent
+                    && cached.manifest_gen == manifest_gen
+                {
+                    return CachedOrFreshComposer::Cached(cached.observation);
+                }
+            }
+        }
+        #[cfg(test)]
+        self.composer_frame_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let synchronized_output_active = core
+            .terminal
+            .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
+            .unwrap_or(false);
+        let (screen, reusable) = ghostty_detection_text_for_cache(&mut core).unwrap_or_default();
+        let current = current_cursor_state(&mut core);
+        let cursor = effective_cursor_state(&mut core, current);
+        let cursor_settle_pending =
+            CURSOR_POSITION_SETTLE_ENABLED && core.cursor_settle_state.pending();
+        CachedOrFreshComposer::Fresh {
+            frame: TerminalComposerFrame {
+                screen,
+                cursor,
+                frame_stable: !synchronized_output_active,
+            },
+            terminal_rev,
+            cacheable: reusable && !cursor_settle_pending,
+        }
+    }
+
+    pub(crate) fn store_composer_observation_cache(
+        &self,
+        terminal_rev: u64,
+        content_seq: u64,
+        agent: crate::detect::Agent,
+        manifest_gen: u64,
+        observation: crate::terminal::ComposerVisualObservation,
+    ) {
+        let Ok(mut core) = self.core.lock() else {
+            return;
+        };
+        if core.terminal.revision() == terminal_rev
+            && !(CURSOR_POSITION_SETTLE_ENABLED && core.cursor_settle_state.pending())
+        {
+            core.composer_observation_cache = Some(CachedComposerObservation {
+                terminal_rev,
+                content_seq,
+                agent,
+                manifest_gen,
+                observation,
+            });
         }
     }
 
@@ -2776,7 +2948,7 @@ fn current_cursor_state(core: &mut GhosttyPaneCore) -> Option<TerminalCursorStat
         decscusr_tracker,
         ..
     } = core;
-    render_state.update(terminal).ok()?;
+    render_state.update(terminal.as_ref()).ok()?;
     cursor_state_from_render_state(render_state, decscusr_tracker)
 }
 

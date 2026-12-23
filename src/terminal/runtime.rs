@@ -426,6 +426,30 @@ impl TerminalRuntime {
         self.0.composer_frame()
     }
 
+    pub(crate) fn composer_visual_observation(
+        &self,
+        agent: crate::detect::Agent,
+    ) -> crate::terminal::ComposerVisualObservation {
+        self.0.composer_visual_observation(agent)
+    }
+
+    pub(crate) fn cached_composer_visual_observation(
+        &self,
+        agent: crate::detect::Agent,
+    ) -> crate::terminal::ComposerVisualObservation {
+        self.0.cached_composer_visual_observation(agent)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_composer_frame_reads(&self) -> usize {
+        self.0.test_composer_frame_reads()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_reset_composer_frame_reads(&self) {
+        self.0.test_reset_composer_frame_reads();
+    }
+
     pub(crate) fn composer_frame_sampler(
         &self,
     ) -> Box<dyn Fn() -> (crate::pane::TerminalComposerFrame, u64) + Send + Sync> {
@@ -692,6 +716,10 @@ impl TerminalRuntime {
 
     pub fn foreground_cwd(&self) -> Option<std::path::PathBuf> {
         self.0.foreground_cwd()
+    }
+
+    pub fn foreground_cwd_cached(&self) -> Option<std::path::PathBuf> {
+        self.0.foreground_cwd_cached()
     }
 
     pub fn child_pid(&self) -> Option<u32> {

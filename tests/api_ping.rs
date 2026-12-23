@@ -1112,10 +1112,20 @@ fn pane_info_reports_foreground_cwd_without_changing_pane_cwd() {
         foreground.display().to_string()
     );
 
-    let panes = send_request(
-        &socket_path,
-        r#"{"id":"fg_panes","method":"pane.list","params":{}}"#,
-    );
+    // A listing may answer with a foreground directory that is up to 2 s old.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let panes = loop {
+        let panes = send_request(
+            &socket_path,
+            r#"{"id":"fg_panes","method":"pane.list","params":{}}"#,
+        );
+        if panes["result"]["panes"][0]["foreground_cwd"] == foreground.display().to_string()
+            || Instant::now() >= deadline
+        {
+            break panes;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
     assert_eq!(
         panes["result"]["panes"][0]["cwd"],
         base.display().to_string()
