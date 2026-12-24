@@ -2840,6 +2840,9 @@ pub(crate) fn registered_device(
     if platform.is_empty() {
         return Err("platform is empty");
     }
+    if !crate::push::is_supported_platform(platform) {
+        return Err("platform must be apns, ios, ipados, or android");
+    }
     let relay_capability = normalize_relay_capability(params.relay_capability)?;
     Ok(crate::persist::devices::RegisteredDevice {
         device_token: device_token.to_string(),

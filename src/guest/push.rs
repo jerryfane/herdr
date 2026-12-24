@@ -304,7 +304,11 @@ pub(crate) fn plan_for_session<'a>(
                 .map(|registered| &registered.device)
                 .filter(|device| crate::push::device_accepts(device, notification))
                 .map(|device| {
-                    let route = crate::push::route(cfg, device.relay_capability.as_deref());
+                    let route = crate::push::route_device(
+                        cfg,
+                        &device.platform,
+                        device.relay_capability.as_deref(),
+                    );
                     (route, device)
                 })
                 .filter(|(route, _)| *route != Route::Skip)
@@ -888,5 +892,60 @@ mod tests {
             "push must match sender terminal identity, not reusable name alone: {:?}",
             reused_plan.payloads
         );
+    }
+
+    #[test]
+    fn android_guest_device_routes_to_relay_even_when_direct_apns_is_enabled() {
+        let cfg = PushConfig {
+            enabled: true,
+            mode: crate::config::PushMode::Auto,
+            key_path: Some("/tmp/AuthKey.p8".into()),
+            key_id: Some("ABC123DEFG".into()),
+            team_id: Some("TEAM123456".into()),
+            topic: Some("com.jerryfane.herdr".into()),
+            relay_url: "https://push.herdrup.app".into(),
+            ..PushConfig::default()
+        };
+        let mut guest = folder_guest("g-android", "f1", "inc-1", false);
+        guest.grant = GuestGrantInfo {
+            terminal_id: "t1".into(),
+            agent_name: Some("builder".into()),
+            agent_kind: Some("omp".into()),
+            agent_session: None,
+            folder_id: None,
+            folder_name: None,
+            folder_members: None,
+            folder_deleted: None,
+        };
+        guest.folder_incarnation = None;
+        let mut android_dev = guest_device("g-android", &"a".repeat(64));
+        android_dev.device.platform = "android".into();
+        android_dev.device.relay_capability = Some("hpr1.androidGuestCap".into());
+        let mut unknown_dev = guest_device("g-android", &"b".repeat(64));
+        unknown_dev.device.platform = "windows".into();
+        unknown_dev.device.relay_capability = Some("hpr1.unknownGuestCap".into());
+        let notif = PushNotification {
+            title: "builder finished".into(),
+            body: "dev".into(),
+            pane_id: "w1:p1".into(),
+            workspace_id: "w1".into(),
+            kind: PushKind::Finished,
+            guest_scope: Some(GuestScope::Agent {
+                terminal_id: "t1".into(),
+                name: Some("builder".into()),
+                kind: "omp".into(),
+            }),
+            ask_source: None,
+            ask: None,
+            turn_origin: None,
+        };
+        let devices = [android_dev, unknown_dev];
+        let p = plan(&cfg, &[notif], &[guest], &devices, "host-1");
+        assert!(
+            p.direct.is_empty(),
+            "android and unknown guests must not route direct APNs"
+        );
+        assert_eq!(p.relayed.len(), 1);
+        assert_eq!(p.relayed[0].1.platform, "android");
     }
 }
