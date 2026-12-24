@@ -221,8 +221,17 @@ fn request_id(request_line: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Apps know the `transport_error` code and its text; `reason` tells a coordinator, whatever
+/// the OS and its wording, that no server received the request.
 fn transport_error_envelope(id: &str, err: &io::Error) -> String {
-    error_envelope(id, "transport_error", &format!("api-bridge: {err}"))
+    let mut error = serde_json::json!({
+        "code": "transport_error",
+        "message": format!("api-bridge: {err}"),
+    });
+    if nobody_listens(err) {
+        error["reason"] = super::API_BRIDGE_NOT_RUNNING.into();
+    }
+    serde_json::json!({ "id": id, "error": error }).to_string()
 }
 
 fn error_envelope(id: &str, code: &str, message: &str) -> String {

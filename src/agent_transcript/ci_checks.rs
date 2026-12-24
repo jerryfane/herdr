@@ -3329,7 +3329,10 @@ impl ActiveWantedSummary {
             && slot.has_recent_open(now)
         {
             (0, Duration::ZERO)
-        } else if let Some(rem) = remaining.filter(|&rem| is_hot && rem <= self.hot_urgent_window())
+        } else if let Some(rem) = is_hot
+            // Asked but never answered: the open page shows it without a status.
+            .then(|| remaining.unwrap_or_default())
+            .filter(|&rem| rem <= self.hot_urgent_window())
         {
             (1, rem)
         } else if let Some(rem) = remaining.filter(|&rem| {
@@ -19089,6 +19092,44 @@ mod tests {
         assert!(lock(&paths)
             .iter()
             .any(|(p, _)| p.starts_with("/repos/o/r/actions/runs/88/jobs")));
+    }
+
+    #[test]
+    fn an_open_check_that_was_never_answered_is_asked_before_the_background() {
+        let asked = Instant::now();
+        let now = asked + STALE_ANSWER;
+        let slot = |run_id| {
+            let mention = Mention {
+                key: CheckKey::WorkflowRun {
+                    repo: "o/r".to_owned(),
+                    run_id,
+                },
+                head_sha: None,
+                updated_ms: 0,
+                position: 0,
+            };
+            let mut slot = CheckSlot::new(&mention.key, &mention, now);
+            slot.attempted = Some(asked);
+            slot
+        };
+        // The first request for the open page's check failed.
+        let mut open = slot(1);
+        open.opened_at = Some(now);
+        open.opened_seq = 7;
+        // Its jobs are not what puts it first.
+        open.jobs_skipped_for_background = false;
+        let never_answered = slot(2);
+        let mut expired = slot(3);
+        expired.confirmed = Some(asked);
+
+        let summary = ActiveWantedSummary {
+            active_wanted: 3,
+            hottest_open_seq: Some(7),
+            hot_count: 1,
+        };
+        for background in [&never_answered, &expired] {
+            assert!(summary.pick_key(now, &open) < summary.pick_key(now, background));
+        }
     }
 
     #[test]

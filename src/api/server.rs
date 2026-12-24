@@ -2943,7 +2943,7 @@ fn proxy_federated_response(
         })
     };
     match result {
-        Ok(line) if route.is_current(stamp) => line,
+        Ok(line) if route.is_current(stamp) => not_running_as_unreachable(&request.id, line),
         Ok(_) => stale_peer_generation_response(request.id.clone(), stamp),
         Err(ProxyError::Connect(err)) => {
             warn!(id = %request.id, err = %err, "federation proxy could not reach peer");
@@ -2967,6 +2967,20 @@ fn proxy_federated_response(
                 ),
             )
         }
+    }
+}
+
+/// A peer without a Herdr server is `peer_unreachable` to clients, whichever way the request
+/// went; the bridge there answers with its own code. Any other reply passes unchanged.
+fn not_running_as_unreachable(id: &str, reply: String) -> String {
+    if !reply.contains(crate::remote::API_BRIDGE_NOT_RUNNING) {
+        return reply;
+    }
+    match serde_json::from_str::<crate::api::schema::ErrorResponse>(&reply) {
+        Ok(response) if response.error.code == crate::remote::API_BRIDGE_NOT_RUNNING => {
+            error_response_json(id.to_owned(), "peer_unreachable", response.error.message)
+        }
+        _ => reply,
     }
 }
 
@@ -3133,6 +3147,7 @@ fn proxy_federated_pane_stream_to(
     // Re-prefix a `stream_started` ack's pane_id back to `<alias>/…`; forward a peer
     // error verbatim. `keep_streaming` is false for anything but a real ack, so a
     // peer error ends the proxy after this single line.
+    let first = not_running_as_unreachable(&request_id, first);
     let (first_line, keep_streaming) = prepare_first_stream_line(&first, alias);
     match peer_route.with_current(&stamp, || writer.write_text(&first_line)) {
         Some(result) => {
@@ -9189,6 +9204,19 @@ mod federation_tests {
         let value: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(value["id"], "u1");
         assert_eq!(value["error"]["code"], "peer_unreachable");
+
+        // A bridge on a machine without a Herdr server answers so itself: the same code.
+        let line = not_running_as_unreachable(
+            "u1",
+            r#"{"id":"b","error":{"code":"server_not_running","message":"Herdr is not running on x"}}"#
+                .into(),
+        );
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["id"], "u1");
+        assert_eq!(value["error"]["code"], "peer_unreachable");
+        assert_eq!(value["error"]["message"], "Herdr is not running on x");
+        let quoted = r#"{"id":"b","result":{"text":"server_not_running"}}"#;
+        assert_eq!(not_running_as_unreachable("u1", quoted.into()), quoted);
 
         // Read failure AFTER a successful write (peer drops without answering) →
         // the peer may or may not have acted → `delivery_unknown`.

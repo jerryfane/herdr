@@ -173,7 +173,10 @@ fn the_probe_keeps_recounting_while_some_status_is_unknown() {
         modified + Duration::from_secs(100),
         BackgroundCount {
             work: AgentBackgroundWork::default(),
-            unresolved: 1,
+            unresolved: AgentBackgroundWork {
+                ci_checks: 1,
+                ..Default::default()
+            },
         },
     );
     let source = SessionSource::Omp(session.path.clone());
@@ -212,7 +215,7 @@ fn a_newer_page_wins_over_a_settled_zero_count() {
         SystemTime::now() + Duration::from_millis(1),
         BackgroundCount {
             work: subagents(1),
-            unresolved: 0,
+            unresolved: AgentBackgroundWork::default(),
         },
     );
     assert_eq!(

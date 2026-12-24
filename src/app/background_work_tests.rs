@@ -39,7 +39,7 @@ fn refreshed(
             counted: Counted {
                 conversation: None,
                 work,
-                unresolved: 0,
+                unresolved: AgentBackgroundWork::default(),
             },
         }],
     }
@@ -637,7 +637,7 @@ fn agy_refreshed(
             counted: Counted {
                 conversation: Some(conversation.into()),
                 work: Some(work),
-                unresolved: 0,
+                unresolved: AgentBackgroundWork::default(),
             },
         }],
     }
@@ -1052,7 +1052,10 @@ async fn unresolved_background_work_holds_hibernation_back_for_a_while() {
             counted: Counted {
                 conversation: None,
                 work: Some(AgentBackgroundWork::default()),
-                unresolved: 1,
+                unresolved: AgentBackgroundWork {
+                    ci_checks: 1,
+                    ..Default::default()
+                },
             },
         }],
     };
@@ -1074,9 +1077,9 @@ async fn unresolved_background_work_holds_hibernation_back_for_a_while() {
         "explicit pane.hibernate must refuse while background work is unresolved: {response}"
     );
     assert!(
-        response["error"]["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("being counted")),
+        response["error"]["message"].as_str().is_some_and(
+            |m| m.contains("does not know yet") && m.contains("in 5 min at the latest")
+        ),
         "expected counting/unknown message, got: {response}"
     );
 
@@ -1111,6 +1114,46 @@ async fn unresolved_background_work_holds_hibernation_back_for_a_while() {
 }
 
 #[test]
+fn only_work_that_ran_and_became_unknown_itself_gets_the_long_hold() {
+    let start = Instant::now();
+    let after = |minutes: u64| start + Duration::from_secs(60 * minutes);
+    let count = |subagents, reviews, ci_checks| AgentBackgroundWork {
+        subagents,
+        reviews,
+        ci_checks,
+    };
+    let nothing = count(0, 0, 0);
+    // One count a minute, each (running, unknown); the long hold counts from the last.
+    let lost = |counts: &[(AgentBackgroundWork, AgentBackgroundWork)]| {
+        let mut last = None;
+        for (minute, &(work, unknown)) in (0..).zip(counts) {
+            last = Some((work, UnknownWork::after(last, work, unknown, after(minute))));
+        }
+        let unknown = last.unwrap().1.expect("something is unknown");
+        let long = unknown.hold_left(after(30)).is_some();
+        assert_eq!(long, unknown.lost());
+        long
+    };
+    // #996: a subagent finishes in the count that first sees a new, unanswered check.
+    assert!(!lost(&[
+        (count(1, 0, 0), nothing),
+        (nothing, count(0, 0, 1))
+    ]));
+    // #997: a subagent starts in the count that loses the check, so the total stays the same.
+    assert!(lost(&[
+        (count(0, 0, 1), nothing),
+        (count(1, 0, 0), count(0, 0, 1)),
+        (nothing, count(0, 0, 1)),
+    ]));
+    // #997: beside the lost check a review that was never answered gets its answer.
+    assert!(lost(&[
+        (count(0, 0, 1), count(0, 1, 0)),
+        (nothing, count(0, 1, 1)),
+        (nothing, count(0, 0, 1)),
+    ]));
+}
+
+#[test]
 fn unknown_work_holds_hibernation_back_by_what_was_seen_of_it() {
     let start = Instant::now();
     let after = |minutes: u64| start + Duration::from_secs(60 * minutes);
@@ -1122,11 +1165,15 @@ fn unknown_work_holds_hibernation_back_by_what_was_seen_of_it() {
                 ci_checks,
                 ..Default::default()
             };
+            let unknown = AgentBackgroundWork {
+                ci_checks: unknown,
+                ..Default::default()
+            };
             last = Some((work, UnknownWork::after(last, work, unknown, after(minute))));
         }
         last.unwrap()
             .1
-            .is_some_and(|unknown| unknown.holds(after(at)))
+            .is_some_and(|unknown| unknown.hold_left(after(at)).is_some())
     };
 
     // Never answered: five minutes from the first count, however often counted.

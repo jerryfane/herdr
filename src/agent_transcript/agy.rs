@@ -9635,7 +9635,7 @@ mod tests {
         );
         let bg = background_work(&resolved_path).unwrap();
         assert_eq!(bg.work.reviews, 0);
-        assert_eq!(bg.unresolved, 0);
+        assert_eq!(bg.unresolved.total(), 0);
 
         let _ = std::fs::remove_dir_all(&root);
     }

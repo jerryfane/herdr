@@ -97,7 +97,7 @@ impl Tally {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct BackgroundCount {
     pub(crate) work: AgentBackgroundWork,
-    pub(crate) unresolved: u32,
+    pub(crate) unresolved: AgentBackgroundWork,
 }
 
 impl BackgroundCount {
@@ -108,16 +108,17 @@ impl BackgroundCount {
                 reviews: reviews.running,
                 ci_checks: ci_checks.running,
             },
-            unresolved: subagents
-                .unresolved
-                .saturating_add(reviews.unresolved)
-                .saturating_add(ci_checks.unresolved),
+            unresolved: AgentBackgroundWork {
+                subagents: subagents.unresolved,
+                reviews: reviews.unresolved,
+                ci_checks: ci_checks.unresolved,
+            },
         }
     }
 
     /// Keep recounting: work runs, or may once its status is known.
     fn watch(&self) -> bool {
-        self.unresolved > 0 || self.work.total() > 0
+        self.unresolved.total() > 0 || self.work.total() > 0
     }
 }
 

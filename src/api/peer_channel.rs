@@ -533,8 +533,8 @@ impl PendingReply {
                 "federation response line is too large",
             )));
         }
-        if let Some(message) = bridge_transport_error(&line) {
-            return Err(bridge_failure(message));
+        if let Some(error) = bridge_transport_error(&line) {
+            return Err(bridge_failure(error));
         }
         let original = serde_json::to_vec(original_id)
             .map_err(|error| ProxyError::Read(io::Error::new(io::ErrorKind::InvalidData, error)))?;
@@ -544,12 +544,16 @@ impl PendingReply {
     }
 }
 
-/// Older bridges name a missing server only by the OS error of their connect, which comes
-/// before any byte of the request is written: nobody received it.
-fn bridge_failure(message: String) -> ProxyError {
-    let nobody_listens = ["No such file or directory", "Connection refused"]
-        .iter()
-        .any(|error| message.contains(error));
+/// A bridge connects before it writes any byte of the request, so without a server nobody
+/// received it. Bridges before the `reason` field name that only by the OS error.
+fn bridge_failure(error: BridgeError) -> ProxyError {
+    let BridgeError {
+        message, reason, ..
+    } = error;
+    let nobody_listens = reason.as_deref() == Some(crate::remote::API_BRIDGE_NOT_RUNNING)
+        || ["No such file or directory", "Connection refused"]
+            .iter()
+            .any(|error| message.contains(error));
     if nobody_listens {
         return ProxyError::Connect(io::Error::new(
             io::ErrorKind::ConnectionRefused,
@@ -568,15 +572,17 @@ struct BridgeErrorProbe {
 struct BridgeError {
     code: String,
     message: String,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
-/// The message of an `api-bridge` `transport_error` envelope. The bridge
+/// The error of an `api-bridge` `transport_error` envelope. The bridge
 /// emits one when its own connection to the peer's API socket fails, before
 /// or after the request reached it, so whether the peer acted is unknown: it is
 /// reported as delivery-unknown. (The per-connection path passed this envelope
 /// through to the caller verbatim; the classification is deliberate.) The API
 /// server never uses this code.
-fn bridge_transport_error(line: &[u8]) -> Option<String> {
+fn bridge_transport_error(line: &[u8]) -> Option<BridgeError> {
     const CODE: &[u8] = b"\"transport_error\"";
     if !line.windows(CODE.len()).any(|window| window == CODE) {
         return None;
@@ -584,7 +590,7 @@ fn bridge_transport_error(line: &[u8]) -> Option<String> {
     let error = serde_json::from_slice::<BridgeErrorProbe>(line)
         .ok()?
         .error?;
-    (error.code == "transport_error").then_some(error.message)
+    (error.code == "transport_error").then_some(error)
 }
 
 /// One response line and the byte range of its top-level `id` value.
@@ -1503,17 +1509,28 @@ mod tests {
 
     #[test]
     fn a_bridge_without_a_server_did_not_deliver_the_request() {
-        for error in [
-            "api-bridge: No such file or directory (os error 2)",
-            "api-bridge: Connection refused (os error 111)",
-            "api-bridge: Connection refused (os error 61)",
+        let failure = |message: &str, reason: Option<&str>| {
+            bridge_failure(BridgeError {
+                code: "transport_error".into(),
+                message: message.into(),
+                reason: reason.map(str::to_owned),
+            })
+        };
+        for (message, reason) in [
+            ("api-bridge: No such file or directory (os error 2)", None),
+            ("api-bridge: Connection refused (os error 111)", None),
+            ("api-bridge: Connection refused (os error 61)", None),
+            (
+                "api-bridge: The system cannot find the file specified. (os error 2)",
+                Some("server_not_running"),
+            ),
         ] {
-            let failure = bridge_failure(error.into());
-            assert!(matches!(failure, ProxyError::Connect(_)), "{error}");
+            let failure = failure(message, reason);
+            assert!(matches!(failure, ProxyError::Connect(_)), "{message}");
             assert_eq!(failure.to_string(), "Herdr is not running there");
         }
-        let failure = bridge_failure("api-bridge: Connection reset by peer (os error 104)".into());
-        assert!(matches!(failure, ProxyError::Read(_)));
+        let reset = failure("api-bridge: Connection reset by peer (os error 104)", None);
+        assert!(matches!(reset, ProxyError::Read(_)));
     }
 
     #[test]
@@ -1522,8 +1539,8 @@ mod tests {
             bridge_transport_error(
                 br#"{"error":{"code":"transport_error","message":"api-bridge: refused"},"id":"x"}"#
             )
-            .as_deref(),
-            Some("api-bridge: refused")
+            .map(|error| error.message),
+            Some("api-bridge: refused".to_owned())
         );
         assert!(
             bridge_transport_error(br#"{"id":"x","result":{"type":"transport_error"}}"#).is_none()
