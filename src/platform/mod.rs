@@ -62,13 +62,51 @@ fn monitor_host_power(
 // systemd stubs for the other Unix targets. Their only caller,
 // `server::supervision`, is Unix-only, so Windows has neither.
 
+/// Why querying this process' systemd unit via `systemctl show` failed.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SystemdUnitQueryError {
+    pub(crate) reason: String,
+    pub(crate) transient: bool,
+}
+
+#[cfg(unix)]
+impl SystemdUnitQueryError {
+    pub(crate) fn permanent(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            transient: false,
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn transient(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            transient: true,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl std::fmt::Display for SystemdUnitQueryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+#[cfg(unix)]
+impl std::error::Error for SystemdUnitQueryError {}
+
 /// Only Linux runs under systemd: no unit to describe.
 #[cfg(all(unix, not(target_os = "linux")))]
 pub(crate) fn show_own_systemd_unit(
     _properties: &[&str],
     _deadline: std::time::Instant,
-) -> Option<String> {
-    None
+) -> Result<String, SystemdUnitQueryError> {
+    Err(SystemdUnitQueryError::permanent(
+        "systemd unit queries are only supported on Linux",
+    ))
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]

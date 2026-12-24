@@ -52,16 +52,9 @@ impl HeadlessServer {
         params: crate::api::schema::ServerLiveHandoffParams,
         supervision: crate::server::supervision::Supervision,
     ) -> io::Result<()> {
-        if supervision.forbids_process_handoff() {
-            warn!(
-                ?supervision,
-                pid = std::process::id(),
-                "refusing live handoff: exiting would deactivate the supervising unit and kill the panes"
-            );
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                crate::server::supervision::HANDOFF_REFUSAL,
-            ));
+        if let Some(refusal) = supervision.handoff_refusal() {
+            warn!(?supervision, pid = std::process::id(), "{refusal}");
+            return Err(io::Error::new(io::ErrorKind::Unsupported, refusal));
         }
         info!(?supervision, "live handoff allowed");
         // The replacement loads the prompt log from disk while it restores (the

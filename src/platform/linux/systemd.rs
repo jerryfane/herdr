@@ -6,6 +6,8 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
+use crate::platform::SystemdUnitQueryError;
+
 /// The unit named by this process' cgroup, and whether a user manager runs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CgroupUnit {
@@ -89,31 +91,87 @@ fn show_command(unit: &CgroupUnit, properties: &[&str]) -> std::process::Command
 }
 
 /// `systemctl show` output (`Key=Value` lines) for `properties` of the unit this
-/// process runs in, from the manager that runs it, or `None` by `deadline`.
-pub(crate) fn show_own_systemd_unit(properties: &[&str], deadline: Instant) -> Option<String> {
-    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let unit = unit_from_cgroup(&cgroup)?;
-    let mut command = show_command(&unit, properties);
+/// process runs in, from the manager that runs it, or why the query failed by `deadline`.
+pub(crate) fn show_own_systemd_unit(
+    properties: &[&str],
+    deadline: Instant,
+) -> Result<String, SystemdUnitQueryError> {
+    let unit = own_cgroup_unit(std::fs::read_to_string("/proc/self/cgroup"))?;
+    run_show_command(show_command(&unit, properties), deadline)
+}
+
+fn own_cgroup_unit(cgroup: io::Result<String>) -> Result<CgroupUnit, SystemdUnitQueryError> {
+    let cgroup = cgroup.map_err(|err| {
+        SystemdUnitQueryError::permanent(format!("could not read /proc/self/cgroup: {err}"))
+    })?;
+    unit_from_cgroup(&cgroup).ok_or_else(|| {
+        SystemdUnitQueryError::permanent(
+            "could not identify a systemd service unit in /proc/self/cgroup",
+        )
+    })
+}
+
+fn read_stderr(stderr: Option<std::process::ChildStderr>) -> Option<String> {
+    let mut stderr = stderr?;
+    let mut bytes = Vec::new();
+    let _ = io::Read::read_to_end(&mut io::Read::take(&mut stderr, 1024), &mut bytes);
+    let text = String::from_utf8_lossy(&bytes);
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn run_show_command(
+    mut command: std::process::Command,
+    deadline: Instant,
+) -> Result<String, SystemdUnitQueryError> {
+    if Instant::now() >= deadline {
+        return Err(SystemdUnitQueryError::transient("systemctl show timed out"));
+    }
     command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    let mut child = command.spawn().ok()?;
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().map_err(|err| {
+        SystemdUnitQueryError::transient(format!("could not spawn systemctl show: {err}"))
+    })?;
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => break,
-            Ok(Some(_)) | Err(_) => return None,
+            Ok(Some(status)) => {
+                let reason = match read_stderr(child.stderr.take()) {
+                    Some(stderr) => format!("systemctl show failed ({status}): {stderr}"),
+                    None => format!("systemctl show failed ({status})"),
+                };
+                return Err(SystemdUnitQueryError::transient(reason));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(SystemdUnitQueryError::transient(format!(
+                    "could not wait for systemctl show: {err}"
+                )));
+            }
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                return Err(SystemdUnitQueryError::transient("systemctl show timed out"));
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
         }
     }
+    let Some(mut stdout) = child.stdout.take() else {
+        return Err(SystemdUnitQueryError::permanent(
+            "systemctl show stdout was not captured",
+        ));
+    };
     let mut output = String::new();
-    io::Read::read_to_string(&mut child.stdout.take()?, &mut output).ok()?;
-    Some(output)
+    io::Read::read_to_string(&mut stdout, &mut output).map_err(|err| {
+        SystemdUnitQueryError::permanent(format!("could not read systemctl show output: {err}"))
+    })?;
+    Ok(output)
 }
 
 /// Send one `sd_notify` datagram to `socket` by `deadline`.
@@ -490,5 +548,107 @@ mod tests {
         assert_eq!(sent.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(barrier.is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cgroup_query_errors_explain_why_and_are_not_transient() {
+        let err = own_cgroup_unit(Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "permission denied",
+        )))
+        .unwrap_err();
+        assert!(!err.transient);
+        assert!(err.reason.contains("/proc/self/cgroup"), "{}", err.reason);
+        assert!(err.reason.contains("permission denied"), "{}", err.reason);
+
+        let err = own_cgroup_unit(Ok("0::/user.slice/user-0.slice/session-3.scope\n".into()))
+            .unwrap_err();
+        assert!(!err.transient);
+        assert!(err.reason.contains("/proc/self/cgroup"), "{}", err.reason);
+    }
+
+    #[test]
+    fn show_command_reports_reason_and_transient_classification() {
+        let deadline = || Instant::now() + Duration::from_secs(5);
+
+        let ok = run_show_command(
+            {
+                let mut cmd = std::process::Command::new("/bin/sh");
+                cmd.args(["-c", "printf 'Type=notify\\n'"]);
+                cmd
+            },
+            deadline(),
+        )
+        .unwrap();
+        assert_eq!(ok, "Type=notify\n");
+
+        let spawn_err = run_show_command(
+            std::process::Command::new("/nonexistent-herdr-systemctl"),
+            deadline(),
+        )
+        .unwrap_err();
+        assert!(spawn_err.transient);
+        assert!(
+            spawn_err.reason.contains("could not spawn systemctl show"),
+            "{}",
+            spawn_err.reason
+        );
+
+        let exit_err = run_show_command(
+            {
+                let mut cmd = std::process::Command::new("/bin/sh");
+                cmd.args(["-c", "echo 'Failed to connect to bus' >&2; exit 1"]);
+                cmd
+            },
+            deadline(),
+        )
+        .unwrap_err();
+        assert!(exit_err.transient);
+        assert!(
+            exit_err.reason.contains("systemctl show failed"),
+            "{}",
+            exit_err.reason
+        );
+        assert!(
+            exit_err.reason.contains("Failed to connect to bus"),
+            "{}",
+            exit_err.reason
+        );
+
+        let start = Instant::now();
+        let timeout_err = run_show_command(
+            {
+                let mut cmd = std::process::Command::new("/bin/sh");
+                cmd.args(["-c", "exec sleep 5"]);
+                cmd
+            },
+            Instant::now() + Duration::from_millis(60),
+        )
+        .unwrap_err();
+        assert!(timeout_err.transient);
+        assert!(
+            timeout_err.reason.contains("timed out"),
+            "{}",
+            timeout_err.reason
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        let bad_utf8 = run_show_command(
+            {
+                let mut cmd = std::process::Command::new("/bin/sh");
+                cmd.args(["-c", "printf '\\377'"]);
+                cmd
+            },
+            deadline(),
+        )
+        .unwrap_err();
+        assert!(!bad_utf8.transient);
+        assert!(
+            bad_utf8
+                .reason
+                .contains("could not read systemctl show output"),
+            "{}",
+            bad_utf8.reason
+        );
     }
 }
