@@ -992,16 +992,15 @@ impl HeadlessServer {
         // account. So the check must be here, before the first destructive step, and it
         // must fail closed.
         let supervision = crate::server::supervision::detect();
-        if supervision.forbids_process_handoff() {
+        if let Some(refusal) = supervision.handoff_refusal() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!(
-                    "{}. The staged manifest is left in place, but a RESTART ALONE WILL NOT \
+                    "{refusal}. The staged manifest is left in place, but a RESTART ALONE WILL NOT \
                      PICK IT UP: the live-path swap used to happen inside the handoff this \
                      refusal prevents, so deploying now means moving herdr.staged over the \
                      live binary (a rename, not a copy — the running image is busy) and then \
-                     restarting the service.",
-                    crate::server::supervision::HANDOFF_REFUSAL
+                     restarting the service."
                 ),
             ));
         }

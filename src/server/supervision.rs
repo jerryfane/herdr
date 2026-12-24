@@ -31,7 +31,7 @@
 //! platform's (`crate::platform::systemd_notify` and friends); this module decides.
 
 /// How this process is being supervised, as far as it can tell.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Supervision {
     /// Nothing is watching this process' lifetime; it may hand off and exit freely.
     None,
@@ -39,21 +39,39 @@ pub(crate) enum Supervision {
     /// about a replacement. Exiting deactivates the unit and takes the cgroup —
     /// replacement and panes included — down with it.
     SystemdMainProcess,
+    /// systemd is watching THIS process as the unit's main process, and it has a
+    /// notification socket, but the manager did not answer the unit query. Fail
+    /// closed so an unknown unit never gets torn down, while telling the caller why
+    /// and that trying again may succeed.
+    SystemdQueryFailed(String),
     /// systemd is watching THIS process as the main process of a `Type=notify` unit that
     /// accepts `MAINPID=` from it: a handoff that moves the main pid first is safe.
     SystemdFollowsMainPid,
 }
 
 impl Supervision {
-    /// Whether exiting after a handoff would take the replacement down too.
-    pub(crate) fn forbids_process_handoff(self) -> bool {
-        matches!(self, Self::SystemdMainProcess)
+    /// Whether exiting after a handoff would take the replacement down too (or
+    /// could not be ruled out because systemd did not answer).
+    pub(crate) fn forbids_process_handoff(&self) -> bool {
+        matches!(self, Self::SystemdMainProcess | Self::SystemdQueryFailed(_))
     }
 
     /// Whether the handoff must move the unit's main pid to the replacement before this
     /// process exits.
-    pub(crate) fn hands_over_main_pid(self) -> bool {
+    pub(crate) fn hands_over_main_pid(&self) -> bool {
         matches!(self, Self::SystemdFollowsMainPid)
+    }
+
+    /// Why a live handoff is refused, or `None` when it is allowed.
+    pub(crate) fn handoff_refusal(&self) -> Option<String> {
+        match self {
+            Self::None | Self::SystemdFollowsMainPid => None,
+            Self::SystemdMainProcess => Some(HANDOFF_REFUSAL.to_string()),
+            Self::SystemdQueryFailed(reason) => Some(format!(
+                "refusing a live handoff: systemd did not answer the unit query ({reason}); \
+                 try again"
+            )),
+        }
     }
 }
 
@@ -177,16 +195,23 @@ fn current_env<'a>(
 pub(crate) fn detect() -> Supervision {
     let invocation_id = std::env::var("INVOCATION_ID").ok();
     let exec_pid = std::env::var(EXEC_PID_ENV).ok();
-    detect_from(&current_env(&invocation_id, &exec_pid), || {
-        query_unit(std::time::Instant::now() + MANAGER_TIMEOUT)
-    })
+    let deadline = std::time::Instant::now() + MANAGER_TIMEOUT;
+    detect_from(
+        &current_env(&invocation_id, &exec_pid),
+        deadline,
+        query_unit,
+    )
 }
 
 /// The decision, split out from the environment and the manager so it can be tested
-/// without either. `query` is asked only when this is the unit's main process.
+/// without either. `query` is asked only when this is the unit's main process; a
+/// transient query failure is asked once more inside `deadline`.
 pub(crate) fn detect_from(
     env: &SystemdEnv<'_>,
-    query: impl FnOnce() -> Option<UnitProperties>,
+    deadline: std::time::Instant,
+    mut query: impl FnMut(
+        std::time::Instant,
+    ) -> Result<UnitProperties, crate::platform::SystemdUnitQueryError>,
 ) -> Supervision {
     let Some(invocation_id) = main_process_invocation(env) else {
         return Supervision::None;
@@ -196,8 +221,15 @@ pub(crate) fn detect_from(
         return Supervision::SystemdMainProcess;
     }
     // FAIL CLOSED from here: anything the manager does not confirm refuses.
-    let Some(unit) = query() else {
-        return Supervision::SystemdMainProcess;
+    let unit = match query(deadline) {
+        Ok(unit) => unit,
+        Err(err) if err.transient && std::time::Instant::now() < deadline => {
+            match query(deadline) {
+                Ok(unit) => unit,
+                Err(retry_err) => return Supervision::SystemdQueryFailed(retry_err.reason),
+            }
+        }
+        Err(err) => return Supervision::SystemdQueryFailed(err.reason),
     };
     let same_unit = unit.invocation_id == invocation_id;
     let we_are_main = unit.main_pid == Some(env.our_pid);
@@ -526,6 +558,7 @@ pub(crate) fn release_main_pid_before_exit_after_lost_commit(predecessor: Option
 fn invocation_main_pid(deadline: std::time::Instant) -> Option<u32> {
     let invocation_id = std::env::var("INVOCATION_ID").ok()?;
     query_unit(deadline)
+        .ok()
         .filter(|unit| unit.invocation_id == invocation_id)
         .and_then(|unit| unit.main_pid)
 }
@@ -560,16 +593,24 @@ pub(crate) fn parse_unit_properties(text: &str) -> Option<UnitProperties> {
 }
 
 /// Ask the manager that runs this process' unit for the properties the decision needs.
-fn query_unit(deadline: std::time::Instant) -> Option<UnitProperties> {
-    let output = crate::platform::show_own_systemd_unit(
+fn query_unit(
+    deadline: std::time::Instant,
+) -> Result<UnitProperties, crate::platform::SystemdUnitQueryError> {
+    let result = crate::platform::show_own_systemd_unit(
         &["InvocationID", "MainPID", "Type", "NotifyAccess"],
         deadline,
-    )?;
-    let properties = parse_unit_properties(&output);
-    if properties.is_none() {
-        tracing::warn!("systemd did not describe the server's unit");
+    )
+    .and_then(|output| {
+        parse_unit_properties(&output).ok_or_else(|| {
+            crate::platform::SystemdUnitQueryError::permanent(
+                "systemd did not describe the server's unit",
+            )
+        })
+    });
+    if let Err(err) = &result {
+        tracing::warn!(%err, "failed to query systemd unit");
     }
-    properties
+    result
 }
 
 #[cfg(test)]
@@ -598,18 +639,24 @@ mod tests {
         }
     }
 
-    fn never_asked() -> Option<UnitProperties> {
+    fn future_deadline() -> std::time::Instant {
+        std::time::Instant::now() + MANAGER_TIMEOUT
+    }
+
+    fn never_asked(
+        _: std::time::Instant,
+    ) -> Result<UnitProperties, crate::platform::SystemdUnitQueryError> {
         panic!("the manager must not be asked")
     }
 
     #[test]
     fn no_unit_means_unsupervised() {
         assert_eq!(
-            detect_from(&env(None, None, 42), never_asked),
+            detect_from(&env(None, None, 42), future_deadline(), never_asked),
             Supervision::None
         );
         assert_eq!(
-            detect_from(&env(Some(""), None, 42), never_asked),
+            detect_from(&env(Some(""), None, 42), future_deadline(), never_asked),
             Supervision::None
         );
     }
@@ -619,10 +666,15 @@ mod tests {
     /// the replacement and every pane with it.
     #[test]
     fn systemd_main_process_forbids_handoff() {
-        let s = detect_from(&env(Some("abc123"), Some("42"), 42), never_asked);
+        let s = detect_from(
+            &env(Some("abc123"), Some("42"), 42),
+            future_deadline(),
+            never_asked,
+        );
         assert_eq!(s, Supervision::SystemdMainProcess);
         assert!(s.forbids_process_handoff());
         assert!(!s.hands_over_main_pid());
+        assert_eq!(s.handoff_refusal().as_deref(), Some(HANDOFF_REFUSAL));
     }
 
     /// A CHILD inside a systemd unit inherits INVOCATION_ID but is not the main process.
@@ -635,11 +687,13 @@ mod tests {
                 notify_socket: true,
                 ..env(Some("abc123"), Some("42"), 99)
             },
+            future_deadline(),
             never_asked,
         );
         assert_eq!(s, Supervision::None);
         assert!(!s.forbids_process_handoff());
         assert!(!s.hands_over_main_pid());
+        assert_eq!(s.handoff_refusal(), None);
     }
 
     /// Unparsable or absent main pid under a unit: FAIL CLOSED. Refusing a safe handoff
@@ -647,11 +701,19 @@ mod tests {
     #[test]
     fn an_unknown_main_pid_under_a_unit_fails_closed() {
         assert_eq!(
-            detect_from(&env(Some("abc123"), None, 42), never_asked),
+            detect_from(
+                &env(Some("abc123"), None, 42),
+                future_deadline(),
+                never_asked
+            ),
             Supervision::SystemdMainProcess
         );
         assert_eq!(
-            detect_from(&env(Some("abc123"), Some("not-a-pid"), 42), never_asked),
+            detect_from(
+                &env(Some("abc123"), Some("not-a-pid"), 42),
+                future_deadline(),
+                never_asked
+            ),
             Supervision::SystemdMainProcess
         );
     }
@@ -666,7 +728,8 @@ mod tests {
                     notify_socket: true,
                     ..env(Some("abc123"), Some("42"), 42)
                 },
-                || Some(unit(42, "notify", access)),
+                future_deadline(),
+                |_| Ok(unit(42, "notify", access)),
             );
             assert_eq!(
                 s,
@@ -675,10 +738,11 @@ mod tests {
             );
             assert!(!s.forbids_process_handoff());
             assert!(s.hands_over_main_pid());
+            assert_eq!(s.handoff_refusal(), None);
         }
     }
 
-    /// Everything the manager does not confirm keeps today's refusal.
+    /// A unit that cannot follow a replacement keeps the existing refusal reason.
     #[test]
     fn a_unit_that_cannot_follow_keeps_the_refusal() {
         let main = SystemdEnv {
@@ -686,31 +750,131 @@ mod tests {
             ..env(Some("abc123"), Some("42"), 42)
         };
         let refused = [
-            ("manager unreachable", None),
-            ("Type=simple", Some(unit(42, "simple", "all"))),
-            ("Type=notify-reload", Some(unit(42, "notify-reload", "all"))),
-            ("NotifyAccess=none", Some(unit(42, "notify", "none"))),
-            ("another main pid", Some(unit(7, "notify", "all"))),
+            ("Type=simple", unit(42, "simple", "all")),
+            ("Type=notify-reload", unit(42, "notify-reload", "all")),
+            ("NotifyAccess=none", unit(42, "notify", "none")),
+            ("another main pid", unit(7, "notify", "all")),
             (
                 "another unit",
-                Some(UnitProperties {
+                UnitProperties {
                     invocation_id: "def456".into(),
                     ..unit(42, "notify", "all")
-                }),
+                },
             ),
         ];
         for (case, properties) in refused {
+            let s = detect_from(&main, future_deadline(), |_| Ok(properties.clone()));
+            assert_eq!(s, Supervision::SystemdMainProcess, "{case}");
+            assert!(s.forbids_process_handoff(), "{case}");
             assert_eq!(
-                detect_from(&main, || properties),
-                Supervision::SystemdMainProcess,
+                s.handoff_refusal().as_deref(),
+                Some(HANDOFF_REFUSAL),
                 "{case}"
             );
         }
         // No socket: the unit could never hear MAINPID=, so the manager isn't asked.
-        assert_eq!(
-            detect_from(&env(Some("abc123"), Some("42"), 42), never_asked),
-            Supervision::SystemdMainProcess
+        let s = detect_from(
+            &env(Some("abc123"), Some("42"), 42),
+            future_deadline(),
+            never_asked,
         );
+        assert_eq!(s, Supervision::SystemdMainProcess);
+        assert_eq!(s.handoff_refusal().as_deref(), Some(HANDOFF_REFUSAL));
+    }
+
+    /// When systemd does not answer, fail closed with the query failure reason and
+    /// tell the caller to try again instead of blaming the unit configuration.
+    #[test]
+    fn a_missing_manager_answer_refuses_with_the_query_reason() {
+        let main = SystemdEnv {
+            notify_socket: true,
+            ..env(Some("abc123"), Some("42"), 42)
+        };
+
+        let mut permanent_calls = 0;
+        let permanent = detect_from(&main, future_deadline(), |_| {
+            permanent_calls += 1;
+            Err(crate::platform::SystemdUnitQueryError::permanent(
+                "could not identify a systemd service unit in /proc/self/cgroup",
+            ))
+        });
+        assert_eq!(permanent_calls, 1, "permanent errors must not be retried");
+        assert!(permanent.forbids_process_handoff());
+        assert!(!permanent.hands_over_main_pid());
+        let refusal = permanent.handoff_refusal().unwrap();
+        assert_ne!(refusal, HANDOFF_REFUSAL);
+        assert!(refusal.contains("systemd did not answer"), "{refusal}");
+        assert!(
+            refusal.contains("could not identify a systemd service unit"),
+            "{refusal}"
+        );
+        assert!(refusal.contains("try again"), "{refusal}");
+
+        let mut transient_calls = 0;
+        let transient = detect_from(&main, future_deadline(), |_| {
+            transient_calls += 1;
+            Err(crate::platform::SystemdUnitQueryError::transient(format!(
+                "systemctl show failed (exit status: 1): bus busy #{transient_calls}"
+            )))
+        });
+        assert_eq!(transient_calls, 2, "transient errors retry at most once");
+        assert!(transient.forbids_process_handoff());
+        let refusal = transient.handoff_refusal().unwrap();
+        assert!(refusal.contains("systemd did not answer"), "{refusal}");
+        assert!(refusal.contains("bus busy #2"), "{refusal}");
+        assert!(refusal.contains("try again"), "{refusal}");
+    }
+
+    /// One transient query failure followed by a valid answer allows the handoff,
+    /// using the same deadline for both attempts.
+    #[test]
+    fn a_transient_query_failure_is_retried_once_inside_the_deadline() {
+        let main = SystemdEnv {
+            notify_socket: true,
+            ..env(Some("abc123"), Some("42"), 42)
+        };
+        let deadline = future_deadline();
+        let mut seen_deadlines = Vec::new();
+        let s = detect_from(&main, deadline, |attempt_deadline| {
+            seen_deadlines.push(attempt_deadline);
+            if seen_deadlines.len() == 1 {
+                Err(crate::platform::SystemdUnitQueryError::transient(
+                    "systemctl show failed (exit status: 1): Failed to connect to bus",
+                ))
+            } else {
+                Ok(unit(42, "notify", "main"))
+            }
+        });
+        assert_eq!(seen_deadlines, vec![deadline, deadline]);
+        assert_eq!(s, Supervision::SystemdFollowsMainPid);
+        assert!(!s.forbids_process_handoff());
+        assert!(s.hands_over_main_pid());
+        assert_eq!(s.handoff_refusal(), None);
+    }
+
+    /// A transient failure after the deadline has expired must not trigger a retry.
+    #[test]
+    fn a_transient_query_failure_does_not_retry_past_the_deadline() {
+        let main = SystemdEnv {
+            notify_socket: true,
+            ..env(Some("abc123"), Some("42"), 42)
+        };
+        let mut calls = 0;
+        let s = detect_from(&main, std::time::Instant::now(), |_| {
+            calls += 1;
+            Err(crate::platform::SystemdUnitQueryError::transient(
+                "systemctl show timed out",
+            ))
+        });
+        assert_eq!(calls, 1, "must not retry once the deadline has passed");
+        assert_eq!(
+            s,
+            Supervision::SystemdQueryFailed("systemctl show timed out".into())
+        );
+        assert!(s.forbids_process_handoff());
+        let refusal = s.handoff_refusal().unwrap();
+        assert!(refusal.contains("systemctl show timed out"), "{refusal}");
+        assert!(refusal.contains("try again"), "{refusal}");
     }
 
     /// A replacement that took over the main pid names itself in SYSTEMD_EXEC_PID, but
@@ -723,12 +887,16 @@ mod tests {
             ..env(Some("abc123"), Some("99"), 99)
         };
         assert_eq!(
-            detect_from(&replacement, || Some(unit(99, "notify", "main"))),
+            detect_from(&replacement, future_deadline(), |_| Ok(unit(
+                99, "notify", "main"
+            ))),
             Supervision::SystemdFollowsMainPid
         );
         // The predecessor could not move the main pid, so the manager still names it.
         assert_eq!(
-            detect_from(&replacement, || Some(unit(42, "notify", "main"))),
+            detect_from(&replacement, future_deadline(), |_| Ok(unit(
+                42, "notify", "main"
+            ))),
             Supervision::SystemdMainProcess
         );
     }
@@ -747,7 +915,11 @@ mod tests {
         );
         assert_eq!(envs.get(std::ffi::OsStr::new(EXEC_PID_ENV)), Some(&None));
         assert_eq!(
-            detect_from(&env(Some("abc123"), None, 99), never_asked),
+            detect_from(
+                &env(Some("abc123"), None, 99),
+                future_deadline(),
+                never_asked
+            ),
             Supervision::SystemdMainProcess
         );
     }
