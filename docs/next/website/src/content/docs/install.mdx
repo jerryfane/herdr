@@ -179,6 +179,8 @@ WantedBy=default.target
 
 Herdr checks the unit before every handoff. Under a unit that isn't `Type=notify`, or whose `NotifyAccess=` is `none`, it keeps refusing (`server.update_check` reports `mode: restart_required`, reason `systemd_main_process`). Install such a unit by replacing the binary and restarting the service instead. Restarting the service alone does not pick up a staged build: the swap that a handoff would have performed never happens, so the unit re-runs the same file. Move the staged binary over the live path first — a rename rather than a copy, since the running image is busy — and then restart the service.
 
+If systemd does not answer the check, `server.update_check` reports `mode: unsupported`, reason `systemd_query_failed`, with the cause in `reason_detail`. That says nothing about the unit: try again. `server.update_apply` with `restart_later: true` works regardless, since it only installs the build for the next restart.
+
 To move an existing `Type=simple` unit over:
 
 1. Update Herdr to a build that supports this, so the server sends systemd its readiness. An older server under `Type=notify` never reports ready, and systemd stops it when `TimeoutStartSec=` runs out.

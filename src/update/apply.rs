@@ -142,17 +142,20 @@ pub(super) fn preflight(
         )));
     }
     match checks.facts.mode(Some(manifest)) {
+        // `restart_later` never switches live, so it does not need systemd's answer.
         (UpdateMode::Unsupported, Some(UpdateModeReason::SystemdQueryFailed)) => {
-            return Err(ApplyError::PreflightFailed(
-                checks
-                    .facts
-                    .systemd_query_failure_message()
-                    .unwrap_or_else(|| {
-                        "could not ask systemd whether this unit can follow a live switch; \
-                         try again"
-                            .to_string()
-                    }),
-            ));
+            if !params.restart_later {
+                return Err(ApplyError::PreflightFailed(
+                    checks
+                        .facts
+                        .systemd_query_failure_message()
+                        .unwrap_or_else(|| {
+                            "could not ask systemd whether this unit can follow a live switch; \
+                             try again"
+                                .to_string()
+                        }),
+                ));
+            }
         }
         (UpdateMode::Unsupported, reason) => {
             return Err(ApplyError::UnsupportedInstall(
@@ -564,27 +567,46 @@ mod tests {
     }
 
     #[test]
-    fn preflight_refuses_failed_systemd_query_as_retryable_without_recommending_restart_later() {
+    fn preflight_refuses_only_the_live_switch_after_a_failed_systemd_query() {
         let facts = InstallFacts {
             systemd_query_failed: Some("systemctl show timed out".into()),
             ..live_facts()
         };
-        for restart_later in [false, true] {
-            let err = Case {
-                params: params(BUILD_ID, restart_later),
+        let err = Case {
+            facts: facts.clone(),
+            ..Case::passing()
+        }
+        .run()
+        .unwrap_err();
+        assert_eq!(err.code(), "update_preflight_failed", "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("could not ask systemd"), "{msg}");
+        assert!(msg.contains("systemctl show timed out"), "{msg}");
+        assert!(msg.contains("try again"), "{msg}");
+        assert!(!msg.contains("restart_later"), "{msg}");
+        assert!(!msg.contains("systemd_main_process"), "{msg}");
+
+        assert_eq!(
+            Case {
+                params: params(BUILD_ID, true),
                 facts: facts.clone(),
                 ..Case::passing()
             }
-            .run()
-            .unwrap_err();
-            assert_eq!(err.code(), "update_preflight_failed", "{err}");
-            let msg = err.to_string();
-            assert!(msg.contains("could not ask systemd"), "{msg}");
-            assert!(msg.contains("systemctl show timed out"), "{msg}");
-            assert!(msg.contains("try again"), "{msg}");
-            assert!(!msg.contains("restart_later"), "{msg}");
-            assert!(!msg.contains("systemd_main_process"), "{msg}");
+            .run(),
+            Ok(()),
+            "installing for the next restart does not need systemd's answer"
+        );
+        let err = Case {
+            params: params(BUILD_ID, true),
+            facts: InstallFacts {
+                install_dir_writable: false,
+                ..facts
+            },
+            ..Case::passing()
         }
+        .run()
+        .unwrap_err();
+        assert_eq!(err.code(), "update_unsupported_install", "{err}");
     }
 
     #[test]
