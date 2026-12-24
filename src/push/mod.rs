@@ -90,6 +90,28 @@ pub(crate) enum Route {
     Skip,
 }
 
+/// Apple platforms that can deliver over direct APNs or the push relay.
+/// Note: HerdrKit (`HerdrClient.swift`) registers iOS devices with `"apns"`,
+/// while older/test callers also use `"ios"` / `"ipados"`.
+pub(crate) fn is_apple_platform(platform: &str) -> bool {
+    matches!(
+        platform.trim().to_ascii_lowercase().as_str(),
+        "apns" | "ios" | "ipados"
+    )
+}
+
+/// Android devices cannot receive direct APNs pushes and must always deliver
+/// through the publisher push relay (FCM v1).
+pub(crate) fn is_android_platform(platform: &str) -> bool {
+    platform.trim().eq_ignore_ascii_case("android")
+}
+
+/// Supported device registration platforms. Unknown platforms are rejected at
+/// registration and skipped at delivery so they are never sent to Apple APNs.
+pub(crate) fn is_supported_platform(platform: &str) -> bool {
+    is_apple_platform(platform) || is_android_platform(platform)
+}
+
 /// Pick the delivery path for one registration under `push.mode`:
 /// `direct` needs the complete key config, `relay` needs a capability, `auto`
 /// prefers direct and falls back to the relay, and `off` sends nothing.
@@ -109,6 +131,34 @@ pub(crate) fn route(cfg: &PushConfig, relay_capability: Option<&str>) -> Route {
         PushMode::Auto if enabled(cfg) => Route::Direct,
         PushMode::Auto => via_relay(),
     }
+}
+
+/// Pick the delivery path for a registered device, respecting its platform.
+/// - Apple (`apns` / `ios` / `ipados`): unchanged [`route`] behavior.
+/// - Android (`android`): relay-only under `auto`/`relay` (never direct APNs),
+///   skipped under `direct`/`off`.
+/// - Unknown platform: always [`Route::Skip`] (never sent to Apple).
+pub(crate) fn route_device(
+    cfg: &PushConfig,
+    platform: &str,
+    relay_capability: Option<&str>,
+) -> Route {
+    if is_apple_platform(platform) {
+        return route(cfg, relay_capability);
+    }
+    if is_android_platform(platform) {
+        return match cfg.mode {
+            PushMode::Off | PushMode::Direct => Route::Skip,
+            PushMode::Relay | PushMode::Auto => {
+                if relay_capability.is_some() && relay_configured(cfg) {
+                    Route::Relay
+                } else {
+                    Route::Skip
+                }
+            }
+        };
+    }
+    Route::Skip
 }
 
 fn relay_configured(cfg: &PushConfig) -> bool {
@@ -148,15 +198,11 @@ pub(crate) fn status_state(
 }
 
 /// Partition registrations into direct and relay sends, dropping skipped ones.
-fn split_by_route<'a, T>(
-    cfg: &PushConfig,
-    items: &'a [T],
-    relay_capability: impl Fn(&T) -> Option<&str>,
-) -> (Vec<&'a T>, Vec<&'a T>) {
+fn split_by_route<T>(items: &[T], choose: impl Fn(&T) -> Route) -> (Vec<&T>, Vec<&T>) {
     let mut direct = Vec::new();
     let mut relayed = Vec::new();
     for item in items {
-        match route(cfg, relay_capability(item)) {
+        match choose(item) {
             Route::Direct => direct.push(item),
             Route::Relay => relayed.push(item),
             Route::Skip => {}
@@ -415,8 +461,9 @@ pub(crate) fn plan_alerts<'a>(
     notifications: &[PushNotification],
     devices: &'a [RegisteredDevice],
 ) -> AlertPlan<'a> {
-    let (direct, relayed) =
-        split_by_route(cfg, devices, |device| device.relay_capability.as_deref());
+    let (direct, relayed) = split_by_route(devices, |device| {
+        route_device(cfg, &device.platform, device.relay_capability.as_deref())
+    });
     let mut plan = AlertPlan {
         payloads: Vec::with_capacity(notifications.len()),
         direct: Vec::new(),
@@ -607,8 +654,8 @@ fn deliver_live_activity_payload(
     payload: &str,
     activities: &[RegisteredActivity],
 ) {
-    let (direct, relayed) = split_by_route(cfg, activities, |activity| {
-        activity.relay_capability.as_deref()
+    let (direct, relayed) = split_by_route(activities, |activity| {
+        route(cfg, activity.relay_capability.as_deref())
     });
     if !direct.is_empty() {
         deliver_live_activity_direct(cfg, payload, &direct);
@@ -885,18 +932,141 @@ mod tests {
             device.relay_capability.as_deref()
         }
 
-        let (direct, relay) = split_by_route(&cfg(true, true), &devices, capability);
+        let (direct, relay) = split_by_route(&devices, |d| route(&cfg(true, true), capability(d)));
         assert_eq!(
             (tokens(direct), tokens(relay)),
             (vec!["plain", "relayed"], vec![])
         );
 
-        let (direct, relay) = split_by_route(&cfg(false, false), &devices, capability);
+        let (direct, relay) =
+            split_by_route(&devices, |d| route(&cfg(false, false), capability(d)));
         assert_eq!((tokens(direct), tokens(relay)), (vec![], vec!["relayed"]));
 
         let off = with_mode(cfg(true, true), PushMode::Off);
-        let (direct, relay) = split_by_route(&off, &devices, capability);
+        let (direct, relay) = split_by_route(&devices, |d| route(&off, capability(d)));
         assert!(direct.is_empty() && relay.is_empty());
+    }
+
+    #[test]
+    fn route_device_handles_apple_android_and_refuses_unknown_platforms() {
+        let keyed = cfg(true, true);
+        let keyless = cfg(false, false);
+        let cases = [
+            // (mode, base, platform, capability, expected)
+            (PushMode::Auto, &keyed, "android", CAP, Route::Relay),
+            (PushMode::Auto, &keyed, "Android", CAP, Route::Relay),
+            (PushMode::Auto, &keyed, "android", None, Route::Skip),
+            (PushMode::Auto, &keyless, "android", CAP, Route::Relay),
+            (PushMode::Relay, &keyed, "android", CAP, Route::Relay),
+            (PushMode::Relay, &keyed, "android", None, Route::Skip),
+            (PushMode::Direct, &keyed, "android", CAP, Route::Skip),
+            (PushMode::Off, &keyed, "android", CAP, Route::Skip),
+            // Apple platforms (apns, ios, ipados) keep identical routing.
+            (PushMode::Auto, &keyed, "apns", CAP, Route::Direct),
+            (PushMode::Auto, &keyed, "ios", CAP, Route::Direct),
+            (PushMode::Auto, &keyed, "ipados", CAP, Route::Direct),
+            (PushMode::Auto, &keyless, "apns", CAP, Route::Relay),
+            (PushMode::Direct, &keyed, "ios", CAP, Route::Direct),
+            // Unknown platforms are NEVER routed to Apple or the relay.
+            (PushMode::Auto, &keyed, "windows", CAP, Route::Skip),
+            (PushMode::Auto, &keyed, "windows", None, Route::Skip),
+            (PushMode::Direct, &keyed, "unknown", CAP, Route::Skip),
+            (PushMode::Relay, &keyless, "linux", CAP, Route::Skip),
+            (PushMode::Auto, &keyed, "", CAP, Route::Skip),
+        ];
+        for (mode, base, platform, capability, expected) in cases {
+            let cfg = with_mode(base.clone(), mode);
+            assert_eq!(
+                route_device(&cfg, platform, capability),
+                expected,
+                "{mode:?} key={} platform={platform} cap={}",
+                enabled(&cfg),
+                capability.is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn plan_alerts_pins_ios_payload_and_splits_ios_android_and_unknown() {
+        let mut ios = device(true, true, true);
+        ios.device_token = "ios_tok".to_string();
+        ios.platform = "ios".to_string();
+        let mut apns_ios = device(true, true, true);
+        apns_ios.device_token = "apns_tok".to_string();
+        apns_ios.platform = "apns".to_string();
+        let mut android = device(true, true, true);
+        android.device_token = "android_tok".to_string();
+        android.platform = "android".to_string();
+        android.relay_capability = CAP.map(str::to_string);
+        let mut unknown = device(true, true, true);
+        unknown.device_token = "unknown_tok".to_string();
+        unknown.platform = "windows".to_string();
+        unknown.relay_capability = CAP.map(str::to_string);
+        let devices = [ios, apns_ios, android, unknown];
+        let alerts = [PushNotification {
+            title: "agent finished".to_string(),
+            body: "repo · 1".to_string(),
+            pane_id: "w1:p1".to_string(),
+            workspace_id: "w1".to_string(),
+            kind: PushKind::Finished,
+            #[cfg(unix)]
+            guest_scope: None,
+            ask_source: None,
+            ask: None,
+            turn_origin: None,
+        }];
+
+        let plan = plan_alerts(
+            &with_mode(cfg(true, true), PushMode::Auto),
+            &alerts,
+            &devices,
+        );
+        assert_eq!(plan.direct.len(), 2);
+        assert_eq!(plan.direct[0].1.device_token, "ios_tok");
+        assert_eq!(plan.direct[1].1.device_token, "apns_tok");
+        assert_eq!(plan.relayed.len(), 1);
+        assert_eq!(plan.relayed[0].1.device_token, "android_tok");
+        // iPhone APNs payload shape is pinned unchanged.
+        let body: serde_json::Value = serde_json::from_str(&plan.payloads[0]).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "aps": {
+                    "alert": {"title": "agent finished", "body": "repo · 1"},
+                    "sound": "default",
+                },
+                "pane_id": "w1:p1",
+                "workspace_id": "w1",
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registered_device_accepts_apple_and_android_and_refuses_unknown_platforms() {
+        let make = |platform: &str| crate::api::schema::NotificationsRegisterDeviceParams {
+            device_token: "a".repeat(64),
+            platform: platform.to_string(),
+            notify_needs_input: true,
+            notify_dies: true,
+            notify_finishes: true,
+            notify_finishes_mine_only: false,
+            notify_gram: true,
+            muted_panes: Vec::new(),
+            relay_capability: Some("hpr1.AbC-_09".to_string()),
+        };
+        for ok in ["apns", "ios", "ipados", "android", "Android"] {
+            assert!(
+                crate::app::registered_device(make(ok)).is_ok(),
+                "expected platform {ok} to be accepted"
+            );
+        }
+        for bad in ["", "  ", "windows", "linux", "web", "unknown"] {
+            assert!(
+                crate::app::registered_device(make(bad)).is_err(),
+                "expected platform {bad} to be rejected"
+            );
+        }
     }
 
     #[test]

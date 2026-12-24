@@ -122,6 +122,13 @@ const LOGGABLE_REASONS: &[&str] = &[
     "payload_too_large",
     "rate_limited",
     "not_configured",
+    "UNREGISTERED",
+    "INVALID_ARGUMENT",
+    "SENDER_ID_MISMATCH",
+    "QUOTA_EXCEEDED",
+    "UNAVAILABLE",
+    "INTERNAL",
+    "THIRD_PARTY_AUTH_ERROR",
 ];
 
 /// The allowlisted `reason` (APNs) or `error` (relay) code of a relay response,
