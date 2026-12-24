@@ -198,7 +198,7 @@ pub(crate) fn status_state(
 }
 
 /// Partition registrations into direct and relay sends, dropping skipped ones.
-fn split_by_route<'a, T>(items: &'a [T], choose: impl Fn(&T) -> Route) -> (Vec<&'a T>, Vec<&'a T>) {
+fn split_by_route<T>(items: &[T], choose: impl Fn(&T) -> Route) -> (Vec<&T>, Vec<&T>) {
     let mut direct = Vec::new();
     let mut relayed = Vec::new();
     for item in items {
@@ -1041,6 +1041,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn registered_device_accepts_apple_and_android_and_refuses_unknown_platforms() {
         let make = |platform: &str| crate::api::schema::NotificationsRegisterDeviceParams {
