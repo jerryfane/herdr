@@ -23439,6 +23439,13 @@
                   ],
                   "description": "Present when `mode` is not `live`."
                 },
+                "reason_detail": {
+                  "description": "Retryable or operator-facing detail when `reason` needs context\n(such as a failed systemd unit query).",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "running": {
                   "$ref": "#/schemas/success_response/$defs/UpdateRunningBuild"
                 },
@@ -25480,6 +25487,7 @@
           "enum": [
             "windows",
             "systemd_main_process",
+            "systemd_query_failed",
             "package_managed",
             "endpoint_generation_changed",
             "no_live_handoff",
