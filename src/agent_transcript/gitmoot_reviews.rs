@@ -7109,10 +7109,11 @@ mod tests {
         assert!(matches!(res, Err(TranscriptError::ReviewUnavailable(_))));
         assert_eq!(tracker.export_calls.load(Ordering::SeqCst), 3);
 
-        // Once backoff elapses and gitmoot recovers, the file is recreated and served.
+        // Once backoff elapses and gitmoot recovers, the same conversation is exported
+        // and served again.
         lock(&tracker.exports).insert(
             "run-removed".to_owned(),
-            vec![Reply::Out(message("recreated verdict"))],
+            vec![Reply::Out(message("initial verdict"))],
         );
         gm.age_export_for_test("run-removed", MAX_TRANSCRIPT_REFRESH);
         let p_ok = review_page_with(
@@ -7123,7 +7124,7 @@ mod tests {
             50,
         )
         .expect("recovery after backoff should succeed");
-        assert!(format!("{:?}", p_ok.entries).contains("recreated verdict"));
+        assert!(format!("{:?}", p_ok.entries).contains("initial verdict"));
         assert!(export_file.is_file());
         assert_eq!(tracker.export_calls.load(Ordering::SeqCst), 4);
         let _ = std::fs::remove_dir_all(&gm.dir);
