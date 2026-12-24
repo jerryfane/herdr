@@ -55,6 +55,7 @@ pub enum UpdateMode {
 pub enum UpdateModeReason {
     Windows,
     SystemdMainProcess,
+    SystemdQueryFailed,
     PackageManaged,
     EndpointGenerationChanged,
     NoLiveHandoff,

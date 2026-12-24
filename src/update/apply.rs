@@ -142,6 +142,18 @@ pub(super) fn preflight(
         )));
     }
     match checks.facts.mode(Some(manifest)) {
+        (UpdateMode::Unsupported, Some(UpdateModeReason::SystemdQueryFailed)) => {
+            return Err(ApplyError::PreflightFailed(
+                checks
+                    .facts
+                    .systemd_query_failure_message()
+                    .unwrap_or_else(|| {
+                        "could not ask systemd whether this unit can follow a live switch; \
+                         try again"
+                            .to_string()
+                    }),
+            ));
+        }
         (UpdateMode::Unsupported, reason) => {
             return Err(ApplyError::UnsupportedInstall(
                 reason.unwrap_or(UpdateModeReason::InstallDirNotWritable),
@@ -349,13 +361,16 @@ fn free_bytes(dir: &Path) -> io::Result<u64> {
 mod tests {
     use super::*;
 
-    const LIVE: InstallFacts = InstallFacts {
-        windows: false,
-        package_managed: false,
-        install_dir_writable: true,
-        live_handoff: true,
-        systemd_main_process: false,
-    };
+    fn live_facts() -> InstallFacts {
+        InstallFacts {
+            windows: false,
+            package_managed: false,
+            install_dir_writable: true,
+            live_handoff: true,
+            systemd_main_process: false,
+            systemd_query_failed: None,
+        }
+    }
     const BUILD_ID: &str = "2026-10-28-0123456789ab";
     const SIZE: u64 = 40_000_000;
 
@@ -412,7 +427,7 @@ mod tests {
                 params: params(BUILD_ID, false),
                 running: running(1_761_580_000),
                 state: UpdateState::default(),
-                facts: LIVE,
+                facts: live_facts(),
                 free_bytes: Ok(SIZE * 3),
                 with_asset: true,
             }
@@ -493,21 +508,21 @@ mod tests {
         for facts in [
             InstallFacts {
                 package_managed: true,
-                ..LIVE
+                ..live_facts()
             },
             InstallFacts {
                 install_dir_writable: false,
-                ..LIVE
+                ..live_facts()
             },
             InstallFacts {
                 windows: true,
-                ..LIVE
+                ..live_facts()
             },
         ] {
             // restart_later can't help an install the server can't replace.
             let err = Case {
                 params: params(BUILD_ID, true),
-                facts,
+                facts: facts.clone(),
                 ..Case::passing()
             }
             .run()
@@ -521,15 +536,15 @@ mod tests {
         for facts in [
             InstallFacts {
                 systemd_main_process: true,
-                ..LIVE
+                ..live_facts()
             },
             InstallFacts {
                 live_handoff: false,
-                ..LIVE
+                ..live_facts()
             },
         ] {
             let err = Case {
-                facts,
+                facts: facts.clone(),
                 ..Case::passing()
             }
             .run()
@@ -545,6 +560,30 @@ mod tests {
                 Ok(()),
                 "restart_later downloads for the next restart"
             );
+        }
+    }
+
+    #[test]
+    fn preflight_refuses_failed_systemd_query_as_retryable_without_recommending_restart_later() {
+        let facts = InstallFacts {
+            systemd_query_failed: Some("systemctl show timed out".into()),
+            ..live_facts()
+        };
+        for restart_later in [false, true] {
+            let err = Case {
+                params: params(BUILD_ID, restart_later),
+                facts: facts.clone(),
+                ..Case::passing()
+            }
+            .run()
+            .unwrap_err();
+            assert_eq!(err.code(), "update_preflight_failed", "{err}");
+            let msg = err.to_string();
+            assert!(msg.contains("could not ask systemd"), "{msg}");
+            assert!(msg.contains("systemctl show timed out"), "{msg}");
+            assert!(msg.contains("try again"), "{msg}");
+            assert!(!msg.contains("restart_later"), "{msg}");
+            assert!(!msg.contains("systemd_main_process"), "{msg}");
         }
     }
 

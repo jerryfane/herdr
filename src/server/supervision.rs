@@ -52,6 +52,7 @@ pub(crate) enum Supervision {
 impl Supervision {
     /// Whether exiting after a handoff would take the replacement down too (or
     /// could not be ruled out because systemd did not answer).
+    #[cfg(test)]
     pub(crate) fn forbids_process_handoff(&self) -> bool {
         matches!(self, Self::SystemdMainProcess | Self::SystemdQueryFailed(_))
     }
