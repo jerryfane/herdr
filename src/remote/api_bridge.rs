@@ -1431,6 +1431,7 @@ mod tests {
         let response: Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(response["id"], "one");
         assert_eq!(response["error"]["code"], "transport_error");
+        assert_eq!(response["error"]["reason"], "server_not_running");
         assert!(response["error"]["message"]
             .as_str()
             .unwrap()

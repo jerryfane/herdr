@@ -1091,6 +1091,8 @@ impl App {
                     );
                 }
                 BackgroundWorkCheck::Unanswered(left) => {
+                    // The hold is over only if its count is kept that long.
+                    self.follow_background_work_for(left, Instant::now());
                     return encode_error(
                         id,
                         "hibernate_refused",
