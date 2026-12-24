@@ -1082,6 +1082,14 @@ async fn unresolved_background_work_holds_hibernation_back_for_a_while() {
         ),
         "expected counting/unknown message, got: {response}"
     );
+    // Nobody else follows the agents: the count the wait is measured from is kept for it.
+    let refused = Instant::now();
+    app.set_hibernation_follows_background_work(false, refused);
+    app.sync_background_work(refused + Duration::from_secs(5 * 60));
+    assert!(app.background_work.has_count(&terminal_id));
+    app.sync_background_work(refused + Duration::from_secs(7 * 60));
+    assert!(!app.background_work.has_count(&terminal_id));
+    app.set_hibernation_follows_background_work(true, refused);
 
     // Once the check resolves with 0 running (none unresolved), idle
     // hibernation may proceed.

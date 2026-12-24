@@ -276,7 +276,8 @@ pub(crate) struct BackgroundWorkRefresher {
     /// An agent's status changed since the last probe.
     status_changed: bool,
     next_probe: Option<Instant>,
-    last_agent_list: Option<Instant>,
+    /// A client that asked for the work follows it until then.
+    followed_until: Option<Instant>,
     /// Idle hibernation is enabled and needs every agent's count.
     hibernation_follows: bool,
     /// Each followed terminal's newest count, with its session.
@@ -287,9 +288,7 @@ impl BackgroundWorkRefresher {
     fn interested(&self, now: Instant) -> bool {
         self.hibernation_follows
             || crate::api::background_work_subscribed()
-            || self
-                .last_agent_list
-                .is_some_and(|at| now.saturating_duration_since(at) < AGENT_LIST_INTEREST)
+            || self.followed_until.is_some_and(|until| now < until)
     }
 
     /// Whether `terminal_id` holds a count at all; cheap, before resolving
@@ -461,11 +460,19 @@ impl App {
 
     /// `agent.list` was answered: its client follows background work for a while.
     pub(crate) fn note_background_work_listed(&mut self, now: Instant) {
+        self.follow_background_work_for(Duration::ZERO, now);
+    }
+
+    /// Keeps the counts, and the holds measured from them, for `wait` and as
+    /// long after it as an `agent.list` does.
+    pub(crate) fn follow_background_work_for(&mut self, wait: Duration, now: Instant) {
         let refresher = &mut self.background_work;
         if !refresher.interested(now) {
             refresher.next_probe = None;
         }
-        refresher.last_agent_list = Some(now);
+        refresher.followed_until = refresher
+            .followed_until
+            .max(Some(now + wait + AGENT_LIST_INTEREST));
     }
 
     /// Idle hibernation was enabled or disabled: while enabled it follows
