@@ -62,8 +62,8 @@ const TRANSCRIPT_REFRESH: Duration = Duration::from_secs(5);
 /// Upper bound on the re-export interval for a watched running review whose
 /// exported conversation has not changed.
 const MAX_TRANSCRIPT_REFRESH: Duration = Duration::from_secs(30);
-/// Maximum empty-but-written exports (`messages == 0`) attempted for a
-/// finished review before stopping provisional retries.
+/// Empty-but-written exports (`messages == 0`) observed for a finished review
+/// before retries slow to `MAX_TRANSCRIPT_REFRESH`.
 const MAX_EMPTY_FINISHED_EXPORTS: u32 = 3;
 const SHOW_TIMEOUT: Duration = Duration::from_secs(30);
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -924,20 +924,17 @@ struct ExportSlot {
     /// (including failed re-exports that kept an earlier file or repeated failures).
     unchanged_streak: u32,
     /// Consecutive empty-but-written exports (`messages == 0`) observed after
-    /// the run had finished, used to bound provisional retries.
+    /// the run had finished, used to slow retries to `MAX_TRANSCRIPT_REFRESH`.
     finished_empty_attempts: u32,
 }
 
 impl ExportSlot {
-    /// Final: the run had finished, and its export held the conversation,
-    /// gitmoot confirmed it has none, or provisional empty retries were
-    /// exhausted.
+    /// Final: the run had finished, and either its export held the
+    /// conversation or gitmoot confirmed it has none.
     fn complete(&self) -> bool {
         self.run_finished
             && match self.exported {
-                Exported::Written { messages, .. } => {
-                    messages > 0 || self.finished_empty_attempts >= MAX_EMPTY_FINISHED_EXPORTS
-                }
+                Exported::Written { messages, .. } => messages > 0,
                 Exported::Absent => true,
                 Exported::Pending | Exported::Failed(_) => false,
             }
@@ -949,7 +946,8 @@ impl ExportSlot {
     }
 
     /// The run had finished, and its written export holds zero messages.
-    /// Provisional until retries are exhausted, and never hides the review card.
+    /// Provisional (retries slowly after `MAX_EMPTY_FINISHED_EXPORTS`, and
+    /// immediately on a new `updated_ms`), and never hides the review card.
     fn empty_finished(&self) -> bool {
         self.run_finished && matches!(self.exported, Exported::Written { messages: 0, .. })
     }
@@ -957,6 +955,9 @@ impl ExportSlot {
     /// Interval before re-exporting an actively watched running review,
     /// backing off up to `MAX_TRANSCRIPT_REFRESH` while the transcript is unchanged.
     fn refresh_interval(&self) -> Duration {
+        if self.finished_empty_attempts >= MAX_EMPTY_FINISHED_EXPORTS {
+            return MAX_TRANSCRIPT_REFRESH;
+        }
         let shift = self.unchanged_streak.min(3);
         TRANSCRIPT_REFRESH
             .saturating_mul(1u32 << shift)
@@ -1369,8 +1370,8 @@ impl Gitmoot {
                 continue;
             }
 
-            let needs_sync_export = match exports.slots.get(id) {
-                None => true,
+            let (needs_sync_export, file_missing) = match exports.slots.get(id) {
+                None => (true, false),
                 // Its file was removed underneath (a sweep, a person), or a
                 // prior failed or provisional empty export is due to retry now
                 // that a viewer asked.
@@ -1382,7 +1383,7 @@ impl Gitmoot {
                         || (finished
                             && matches!(slot.exported, Exported::Written { messages: 0, .. })))
                         && slot.refresh_due(now, finished, run_updated_ms);
-                    file_missing || retry_due
+                    (file_missing || retry_due, file_missing)
                 }
             };
             if !needs_sync_export {
@@ -1412,6 +1413,9 @@ impl Gitmoot {
 
             exports.in_flight = Some(id.to_owned());
             if let Some(slot) = exports.slots.get_mut(id) {
+                if file_missing {
+                    slot.exported = Exported::Pending;
+                }
                 slot.exporting = true;
                 slot.used = now;
             } else {
@@ -1451,6 +1455,9 @@ impl Gitmoot {
             Exported::Absent => Err("this review has no conversation".to_owned()),
             Exported::Written { .. } if slot.empty_finished() => {
                 Err("this review ended without a conversation".to_owned())
+            }
+            Exported::Written { .. } if !path.is_file() => {
+                Err("the review's conversation file is missing; try again".to_owned())
             }
             Exported::Written { .. } => Ok(path),
         };
@@ -1556,7 +1563,8 @@ impl Gitmoot {
             finished_empty_attempts: 0,
         });
         let keeps_file = matches!(exported, Exported::Failed(_))
-            && matches!(slot.exported, Exported::Written { .. });
+            && matches!(slot.exported, Exported::Written { .. })
+            && self.export_path(id).is_file();
         if keeps_file {
             slot.unchanged_streak = slot.unchanged_streak.saturating_add(1);
         } else {
@@ -6796,19 +6804,37 @@ mod tests {
     }
 
     #[test]
-    fn empty_exports_of_finished_review_have_bounded_retries_and_only_absent_hides() {
+    fn empty_exports_of_finished_review_slow_to_cap_recover_on_state_or_slow_retry_and_only_absent_hides(
+    ) {
         let mut session = Fixture::new("review-empty-bounded");
         session.user("review two");
         request(&mut session, "c1", "run-always-empty");
         request(&mut session, "c2", "run-becomes-absent");
-        let approved = show("succeeded", json!({"result": {"decision": "approved"}}));
+        let show_with_time = |updated_at: &str| {
+            json!({
+                "run": {
+                    "State": "succeeded",
+                    "UpdatedAt": updated_at,
+                    "Payload": json!({"result": {"decision": "approved"}}).to_string(),
+                }
+            })
+        };
         let tracker = TrackingRunner::new(
             &[
-                ("run-always-empty", approved.clone()),
-                ("run-becomes-absent", approved),
+                ("run-always-empty", show_with_time("2026-12-24 08:00:00")),
+                ("run-becomes-absent", show_with_time("2026-12-24 08:00:00")),
             ],
             &[
-                ("run-always-empty", vec![Reply::Out(String::new())]),
+                (
+                    "run-always-empty",
+                    vec![
+                        Reply::Out(String::new()),
+                        Reply::Out(String::new()),
+                        Reply::Out(String::new()),
+                        Reply::Out(String::new()),
+                        Reply::Out(message("delayed verdict")),
+                    ],
+                ),
                 (
                     "run-becomes-absent",
                     vec![Reply::Out(String::new()), Reply::Absent],
@@ -6821,9 +6847,8 @@ mod tests {
             "empty-bounded",
         );
 
-        // Repeatedly opening a perpetually empty finished review stops retrying
-        // after the bounded retry count, while staying listed (not confirmed absent).
-        for _ in 0..6 {
+        // First MAX_EMPTY_FINISHED_EXPORTS empty exports happen when due.
+        for _ in 0..MAX_EMPTY_FINISHED_EXPORTS {
             let res = review_page_with(
                 &gm,
                 &session.path,
@@ -6832,13 +6857,15 @@ mod tests {
                 50,
             );
             assert!(matches!(res, Err(TranscriptError::ReviewUnavailable(_))));
-            gm.age_export_for_test("run-always-empty", MAX_TRANSCRIPT_REFRESH * 2);
+            gm.age_export_for_test("run-always-empty", MAX_TRANSCRIPT_REFRESH);
         }
         assert_eq!(
             tracker.export_calls.load(Ordering::SeqCst),
             MAX_EMPTY_FINISHED_EXPORTS as usize
         );
-        assert!(lock(&gm.exports).slots["run-always-empty"].complete());
+        // Not final: an unconfirmed empty export must stay openable and never
+        // become permanently complete.
+        assert!(!lock(&gm.exports).slots["run-always-empty"].complete());
         let listed = reviews(&session, &gm);
         assert!(
             listed
@@ -6849,7 +6876,101 @@ mod tests {
             "unconfirmed empty export must not hide the review"
         );
 
-        // A gitmoot-confirmed absence on retry hides the review and marks it final.
+        // Reset age to now and verify tight-loop and sub-cap reopens do not export.
+        lock(&gm.exports)
+            .slots
+            .get_mut("run-always-empty")
+            .expect("slot")
+            .at = Instant::now();
+        for _ in 0..5 {
+            let res = review_page_with(
+                &gm,
+                &session.path,
+                "run-always-empty",
+                &PageRequest::default(),
+                50,
+            );
+            assert!(matches!(res, Err(TranscriptError::ReviewUnavailable(_))));
+        }
+        gm.age_export_for_test(
+            "run-always-empty",
+            MAX_TRANSCRIPT_REFRESH - Duration::from_secs(1),
+        );
+        let res = review_page_with(
+            &gm,
+            &session.path,
+            "run-always-empty",
+            &PageRequest::default(),
+            50,
+        );
+        assert!(matches!(res, Err(TranscriptError::ReviewUnavailable(_))));
+        assert_eq!(
+            tracker.export_calls.load(Ordering::SeqCst),
+            MAX_EMPTY_FINISHED_EXPORTS as usize,
+            "after MAX_EMPTY_FINISHED_EXPORTS, retries must wait for MAX_TRANSCRIPT_REFRESH"
+        );
+
+        // A genuine state change (new updated_ms) allows a further export right
+        // away without waiting for MAX_TRANSCRIPT_REFRESH.
+        lock(&tracker.shows).insert(
+            "run-always-empty".to_owned(),
+            show_with_time("2026-12-24 08:05:00"),
+        );
+        if let Some(slot) = lock(&gm.runs).slots.get_mut("run-always-empty") {
+            slot.attempted = Some(Instant::now() - STATUS_REFRESH);
+            // Force a fresh status read on the next open.
+            slot.answer = Answer::Pending;
+        }
+        let res_after_update = review_page_with(
+            &gm,
+            &session.path,
+            "run-always-empty",
+            &PageRequest::default(),
+            50,
+        );
+        assert!(matches!(
+            res_after_update,
+            Err(TranscriptError::ReviewUnavailable(_))
+        ));
+        assert_eq!(
+            tracker.export_calls.load(Ordering::SeqCst),
+            MAX_EMPTY_FINISHED_EXPORTS as usize + 1,
+            "new updated_ms must trigger a further export even after MAX_EMPTY_FINISHED_EXPORTS"
+        );
+
+        // Immediate reopen after that empty export does not spin; aging by
+        // MAX_TRANSCRIPT_REFRESH retries slowly and recovers when messages arrive.
+        let res_immediate = review_page_with(
+            &gm,
+            &session.path,
+            "run-always-empty",
+            &PageRequest::default(),
+            50,
+        );
+        assert!(matches!(
+            res_immediate,
+            Err(TranscriptError::ReviewUnavailable(_))
+        ));
+        assert_eq!(
+            tracker.export_calls.load(Ordering::SeqCst),
+            MAX_EMPTY_FINISHED_EXPORTS as usize + 1
+        );
+
+        gm.age_export_for_test("run-always-empty", MAX_TRANSCRIPT_REFRESH);
+        let recovered = review_page_with(
+            &gm,
+            &session.path,
+            "run-always-empty",
+            &PageRequest::default(),
+            50,
+        )
+        .expect("slow retry after MAX_TRANSCRIPT_REFRESH must recover once messages arrive");
+        assert!(format!("{:?}", recovered.entries).contains("delayed verdict"));
+        assert!(lock(&gm.exports).slots["run-always-empty"].complete());
+
+        // A gitmoot-confirmed absence on retry hides the review and stays final
+        // even after MAX_TRANSCRIPT_REFRESH * 2 and a new updated_ms.
+        let calls_before_absent = tracker.export_calls.load(Ordering::SeqCst);
         let r1 = review_page_with(
             &gm,
             &session.path,
@@ -6883,6 +7004,129 @@ mod tests {
                 .has_transcript,
             "gitmoot-confirmed absence must hide the review"
         );
+        gm.age_export_for_test("run-becomes-absent", MAX_TRANSCRIPT_REFRESH * 2);
+        lock(&tracker.shows).insert(
+            "run-becomes-absent".to_owned(),
+            show_with_time("2026-12-24 09:00:00"),
+        );
+        let r3 = review_page_with(
+            &gm,
+            &session.path,
+            "run-becomes-absent",
+            &PageRequest::default(),
+            50,
+        );
+        assert!(matches!(r3, Err(TranscriptError::ReviewUnavailable(_))));
+        assert_eq!(
+            tracker.export_calls.load(Ordering::SeqCst),
+            calls_before_absent + 2,
+            "confirmed Absent must stay final"
+        );
+        let _ = std::fs::remove_dir_all(&gm.dir);
+    }
+
+    #[test]
+    fn removed_export_file_with_failing_reexport_backs_off_and_never_returns_missing_path() {
+        let mut session = Fixture::new("review-removed-file-backoff");
+        session.user("review done");
+        request(&mut session, "c1", "run-removed");
+        let approved = show("succeeded", json!({"result": {"decision": "approved"}}));
+        let tracker = TrackingRunner::new(
+            &[("run-removed", approved)],
+            &[(
+                "run-removed",
+                vec![Reply::Out(message("initial verdict")), Reply::Fails],
+            )],
+            Duration::from_millis(20),
+        );
+        let gm = gitmoot(
+            Box::new(SharedRunner(Arc::clone(&tracker))),
+            "removed-file-backoff",
+        );
+
+        // Initial export writes the file and serves it.
+        let p1 = review_page_with(
+            &gm,
+            &session.path,
+            "run-removed",
+            &PageRequest::default(),
+            50,
+        )
+        .expect("initial export should succeed");
+        assert!(format!("{:?}", p1.entries).contains("initial verdict"));
+        let export_file = gm.export_path("run-removed");
+        assert!(export_file.is_file());
+        assert_eq!(tracker.export_calls.load(Ordering::SeqCst), 1);
+
+        // Remove the export file while subsequent exports fail.
+        std::fs::remove_file(&export_file).expect("remove export file");
+        assert!(!export_file.is_file());
+
+        // 10 immediate polls: first re-exports once and returns the failure
+        // (never Ok(missing_path)); the remaining 9 back off with 0 extra exports.
+        for poll in 0..10 {
+            let res = gm.session_file("run-removed", true, None);
+            assert!(
+                matches!(res, Err(TranscriptError::ReviewUnavailable(_))),
+                "poll {poll} must return export failure, never Ok(missing_path): {res:?}"
+            );
+        }
+        assert_eq!(
+            tracker.export_calls.load(Ordering::SeqCst),
+            2,
+            "missing file with failing re-export must run once then back off"
+        );
+
+        // After TRANSCRIPT_REFRESH, 5 concurrent viewers share one re-export
+        // attempt and all receive the failure (never Ok(missing_path)).
+        gm.age_export_for_test("run-removed", TRANSCRIPT_REFRESH);
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        let mut handles = Vec::new();
+        for _ in 0..5 {
+            let gm_clone = Arc::clone(&gm);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                gm_clone.session_file("run-removed", true, None)
+            }));
+        }
+        for (i, h) in handles.into_iter().enumerate() {
+            let res = h.join().expect("viewer thread");
+            assert!(
+                matches!(res, Err(TranscriptError::ReviewUnavailable(_))),
+                "concurrent viewer {i} must return failure, never Ok(missing_path): {res:?}"
+            );
+        }
+        assert_eq!(
+            tracker.export_calls.load(Ordering::SeqCst),
+            3,
+            "5 concurrent viewers must share a single re-export attempt"
+        );
+
+        // Repeated failure increased backoff beyond TRANSCRIPT_REFRESH.
+        gm.age_export_for_test("run-removed", TRANSCRIPT_REFRESH);
+        let res = gm.session_file("run-removed", true, None);
+        assert!(matches!(res, Err(TranscriptError::ReviewUnavailable(_))));
+        assert_eq!(tracker.export_calls.load(Ordering::SeqCst), 3);
+
+        // Once backoff elapses and gitmoot recovers, the same conversation is exported
+        // and served again.
+        lock(&tracker.exports).insert(
+            "run-removed".to_owned(),
+            vec![Reply::Out(message("initial verdict"))],
+        );
+        gm.age_export_for_test("run-removed", MAX_TRANSCRIPT_REFRESH);
+        let p_ok = review_page_with(
+            &gm,
+            &session.path,
+            "run-removed",
+            &PageRequest::default(),
+            50,
+        )
+        .expect("recovery after backoff should succeed");
+        assert!(format!("{:?}", p_ok.entries).contains("initial verdict"));
+        assert!(export_file.is_file());
+        assert_eq!(tracker.export_calls.load(Ordering::SeqCst), 4);
         let _ = std::fs::remove_dir_all(&gm.dir);
     }
 

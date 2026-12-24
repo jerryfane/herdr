@@ -22,31 +22,61 @@ pub(crate) fn update_check() -> Result<ResponseResult, VerifyError> {
 }
 
 /// What the switch to a new build depends on, apart from the manifest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct InstallFacts {
     pub(super) windows: bool,
     pub(super) package_managed: bool,
     pub(super) install_dir_writable: bool,
     pub(super) live_handoff: bool,
     pub(super) systemd_main_process: bool,
+    pub(super) systemd_query_failed: Option<String>,
 }
 
 impl InstallFacts {
+    #[cfg(unix)]
+    fn supervision_facts(
+        supervision: crate::server::supervision::Supervision,
+    ) -> (bool, Option<String>) {
+        match supervision {
+            crate::server::supervision::Supervision::SystemdMainProcess => (true, None),
+            crate::server::supervision::Supervision::SystemdQueryFailed(reason) => {
+                (false, Some(reason))
+            }
+            crate::server::supervision::Supervision::None
+            | crate::server::supervision::Supervision::SystemdFollowsMainPid => (false, None),
+        }
+    }
+
     pub(super) fn detect() -> Self {
+        #[cfg(unix)]
+        let (systemd_main_process, systemd_query_failed) =
+            Self::supervision_facts(crate::server::supervision::detect());
+        #[cfg(not(unix))]
+        let (systemd_main_process, systemd_query_failed) = (false, None);
         Self {
             windows: cfg!(windows),
             package_managed: super::is_package_manager_managed_install(),
             install_dir_writable: install_dir_writable(),
             live_handoff: crate::platform::capabilities().live_handoff,
-            #[cfg(unix)]
-            systemd_main_process: crate::server::supervision::detect().forbids_process_handoff(),
-            #[cfg(not(unix))]
-            systemd_main_process: false,
+            systemd_main_process,
+            systemd_query_failed,
         }
     }
 
+    /// Retryable explanation when systemd did not answer the unit query.
+    pub(super) fn systemd_query_failure_message(&self) -> Option<String> {
+        self.systemd_query_failed.as_deref().map(|reason| {
+            format!(
+                "could not ask systemd whether this unit can follow a live switch ({reason}); \
+                 try again"
+            )
+        })
+    }
+
     /// Unsupported reasons win over restart-required ones: there is nothing to
-    /// download into an install the server can't replace.
+    /// download into an install the server can't replace. A failed systemd
+    /// query also fails closed as unsupported (not `restart_required`) so
+    /// clients do not recommend `restart_later` when trying again may succeed.
     pub(super) fn mode(
         &self,
         manifest: Option<&PreviewManifest>,
@@ -63,22 +93,34 @@ impl InstallFacts {
         if let Some(reason) = unsupported {
             return (UpdateMode::Unsupported, Some(reason));
         }
-        let restart = if !self.live_handoff {
-            Some(UpdateModeReason::NoLiveHandoff)
-        } else if self.systemd_main_process {
-            Some(UpdateModeReason::SystemdMainProcess)
-        } else if manifest.is_some_and(|manifest| {
+        if !self.live_handoff {
+            return (
+                UpdateMode::RestartRequired,
+                Some(UpdateModeReason::NoLiveHandoff),
+            );
+        }
+        if self.systemd_main_process {
+            return (
+                UpdateMode::RestartRequired,
+                Some(UpdateModeReason::SystemdMainProcess),
+            );
+        }
+        if self.systemd_query_failed.is_some() {
+            return (
+                UpdateMode::Unsupported,
+                Some(UpdateModeReason::SystemdQueryFailed),
+            );
+        }
+        if manifest.is_some_and(|manifest| {
             manifest.endpoint_generation
                 != Some(crate::protocol::endpoint::ENDPOINT_PROTOCOL_GENERATION)
         }) {
-            Some(UpdateModeReason::EndpointGenerationChanged)
-        } else {
-            None
-        };
-        match restart {
-            Some(reason) => (UpdateMode::RestartRequired, Some(reason)),
-            None => (UpdateMode::Live, None),
+            return (
+                UpdateMode::RestartRequired,
+                Some(UpdateModeReason::EndpointGenerationChanged),
+            );
         }
+        (UpdateMode::Live, None)
     }
 }
 
@@ -128,6 +170,9 @@ pub(super) fn update_check_from(
         && running.is_older_than(manifest)
         && !state.has_rolled_back(&manifest.build_id);
     let (mode, reason) = facts.mode(latest.as_ref().map(|_| manifest));
+    let reason_detail = (reason == Some(UpdateModeReason::SystemdQueryFailed))
+        .then(|| facts.systemd_query_failure_message())
+        .flatten();
     Ok(ResponseResult::UpdateCheck {
         running: UpdateRunningBuild {
             version: crate::build_info::version(),
@@ -141,6 +186,7 @@ pub(super) fn update_check_from(
         update_available,
         mode,
         reason,
+        reason_detail,
     })
 }
 
@@ -148,13 +194,16 @@ pub(super) fn update_check_from(
 mod tests {
     use super::*;
 
-    const LIVE: InstallFacts = InstallFacts {
-        windows: false,
-        package_managed: false,
-        install_dir_writable: true,
-        live_handoff: true,
-        systemd_main_process: false,
-    };
+    fn live_facts() -> InstallFacts {
+        InstallFacts {
+            windows: false,
+            package_managed: false,
+            install_dir_writable: true,
+            live_handoff: true,
+            systemd_main_process: false,
+            systemd_query_failed: None,
+        }
+    }
 
     fn manifest(
         commit_time: i64,
@@ -218,8 +267,9 @@ mod tests {
             attempt: None,
             rolled_back: vec![newer.build_id.clone()],
         };
-        let result =
-            json(update_check_from(&newer, &running(1_761_580_000), &LIVE, &state).unwrap());
+        let result = json(
+            update_check_from(&newer, &running(1_761_580_000), &live_facts(), &state).unwrap(),
+        );
         assert_eq!(result["update_available"], false, "{result}");
         assert_eq!(result["latest"]["build_id"], newer.build_id);
     }
@@ -230,7 +280,7 @@ mod tests {
             check(
                 &manifest(1_761_638_400, Some(1), true),
                 &running(1_761_580_000),
-                &LIVE,
+                &live_facts(),
             )
             .unwrap(),
         );
@@ -239,6 +289,7 @@ mod tests {
         assert_eq!(result["update_available"], true);
         assert_eq!(result["mode"], "live");
         assert!(result.get("reason").is_none(), "{result}");
+        assert!(result.get("reason_detail").is_none(), "{result}");
         assert_eq!(result["running"]["commit"], "8a02b834abcd");
         assert_eq!(result["running"]["commit_time"], 1_761_580_000);
         assert_eq!(
@@ -257,7 +308,7 @@ mod tests {
                 check(
                     &manifest(commit_time, Some(1), true),
                     &running(1_761_580_000),
-                    &LIVE,
+                    &live_facts(),
                 )
                 .unwrap(),
             );
@@ -272,7 +323,7 @@ mod tests {
             check(
                 &manifest(1_761_638_400, Some(1), false),
                 &running(1_761_580_000),
-                &LIVE,
+                &live_facts(),
             )
             .unwrap(),
         );
@@ -287,7 +338,7 @@ mod tests {
             (
                 InstallFacts {
                     windows: true,
-                    ..LIVE
+                    ..live_facts()
                 },
                 "unsupported",
                 "windows",
@@ -295,7 +346,7 @@ mod tests {
             (
                 InstallFacts {
                     package_managed: true,
-                    ..LIVE
+                    ..live_facts()
                 },
                 "unsupported",
                 "package_managed",
@@ -303,7 +354,7 @@ mod tests {
             (
                 InstallFacts {
                     install_dir_writable: false,
-                    ..LIVE
+                    ..live_facts()
                 },
                 "unsupported",
                 "install_dir_not_writable",
@@ -311,7 +362,7 @@ mod tests {
             (
                 InstallFacts {
                     live_handoff: false,
-                    ..LIVE
+                    ..live_facts()
                 },
                 "restart_required",
                 "no_live_handoff",
@@ -319,7 +370,7 @@ mod tests {
             (
                 InstallFacts {
                     systemd_main_process: true,
-                    ..LIVE
+                    ..live_facts()
                 },
                 "restart_required",
                 "systemd_main_process",
@@ -329,10 +380,44 @@ mod tests {
             let result = json(check(&newer, &running(1_761_580_000), &facts).unwrap());
             assert_eq!(result["mode"], mode, "{facts:?}");
             assert_eq!(result["reason"], reason, "{facts:?}");
+            assert!(
+                result.get("reason_detail").is_none(),
+                "existing reasons must keep their exact JSON shape: {result}"
+            );
         }
         let next_generation = manifest(1_761_638_400, Some(2), true);
-        let result = json(check(&next_generation, &running(1_761_580_000), &LIVE).unwrap());
+        let result = json(check(&next_generation, &running(1_761_580_000), &live_facts()).unwrap());
         assert_eq!(result["mode"], "restart_required");
         assert_eq!(result["reason"], "endpoint_generation_changed");
+        assert!(result.get("reason_detail").is_none(), "{result}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_systemd_query_reports_retryable_reason_instead_of_restart_required() {
+        use crate::server::supervision::Supervision;
+
+        let (main_proc, query_failed) = InstallFacts::supervision_facts(
+            Supervision::SystemdQueryFailed("systemctl show timed out".into()),
+        );
+        assert!(!main_proc);
+        assert_eq!(query_failed.as_deref(), Some("systemctl show timed out"));
+
+        let facts = InstallFacts {
+            systemd_main_process: main_proc,
+            systemd_query_failed: query_failed,
+            ..live_facts()
+        };
+        let newer = manifest(1_761_638_400, Some(1), true);
+        let result = json(check(&newer, &running(1_761_580_000), &facts).unwrap());
+        assert_eq!(result["mode"], "unsupported", "{result}");
+        assert_eq!(result["reason"], "systemd_query_failed", "{result}");
+        let detail = result["reason_detail"]
+            .as_str()
+            .expect("systemd_query_failed must carry retryable detail");
+        assert!(detail.contains("could not ask systemd"), "{detail}");
+        assert!(detail.contains("systemctl show timed out"), "{detail}");
+        assert!(detail.contains("try again"), "{detail}");
+        assert!(!detail.contains("restart_later"), "{detail}");
     }
 }

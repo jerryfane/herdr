@@ -818,6 +818,10 @@ pub enum ResponseResult {
         /// Present when `mode` is not `live`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<UpdateModeReason>,
+        /// Retryable or operator-facing detail when `reason` needs context
+        /// (such as a failed systemd unit query).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason_detail: Option<String>,
     },
     /// `server.update_apply` — preflight passed and the update guard is
     /// running. Download, verification, the switch and the on-disk install
