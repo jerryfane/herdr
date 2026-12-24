@@ -95,7 +95,7 @@ pub(crate) struct Counted {
     pub(super) work: Option<AgentBackgroundWork>,
     /// Reviews and CI checks in the count that are still `Unknown`: it may
     /// rise once their poller answers.
-    pub(super) unresolved: u32,
+    pub(super) unresolved: AgentBackgroundWork,
 }
 
 /// One agent's count, the session it was asked for and the conversation it
@@ -184,56 +184,79 @@ const UNANSWERED_WORK_HOLD: Duration = Duration::from_secs(5 * 60);
 /// now. GitHub gives a used-up quota back within an hour.
 const LOST_WORK_HOLD: Duration = Duration::from_secs(90 * 60);
 
-/// Reviews and CI checks of unknown status, from count to count of one session.
+/// Work of unknown status, from count to count of one session. Each kind is followed for
+/// itself: a finished subagent says nothing about a CI check that cannot be asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct UnknownWork {
-    count: u32,
     /// Since when nothing ran and something was unknown.
     since: Instant,
+    reviews: UnknownKind,
+    ci_checks: UnknownKind,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct UnknownKind {
+    count: u32,
     /// Work that ran became unknown: more than this many are unknown until it
     /// is answered.
     lost_above: Option<u32>,
 }
 
+impl UnknownKind {
+    /// `count` are unknown and `runs` run, after `self` was unknown and `ran` ran.
+    fn next(self, ran: u32, runs: u32, count: u32) -> Self {
+        let still_lost = self.lost_above.filter(|above| count > *above);
+        let lost_above = if runs < ran && count > self.count {
+            Some(still_lost.unwrap_or(self.count))
+        } else {
+            still_lost
+        };
+        Self { count, lost_above }
+    }
+}
+
 impl UnknownWork {
-    /// What `count` unknown items beside `work` mean after `previous`, the
+    /// What the `unresolved` items beside `work` mean after `previous`, the
     /// last count of the same session.
     pub(super) fn after(
         previous: Option<(AgentBackgroundWork, Option<Self>)>,
         work: AgentBackgroundWork,
-        count: u32,
+        unresolved: AgentBackgroundWork,
         now: Instant,
     ) -> Option<Self> {
-        if count == 0 {
+        if unresolved.total() == 0 {
             return None;
         }
-        let (ran, unknown) = previous.map_or((0, None), |(work, unknown)| (work.total(), unknown));
-        let count_before = unknown.map_or(0, |unknown| unknown.count);
-        let still_lost = unknown
-            .and_then(|unknown| unknown.lost_above)
-            .filter(|above| count > *above);
-        let lost_above = if work.total() < ran && count > count_before {
-            Some(still_lost.unwrap_or(count_before))
-        } else {
-            still_lost
+        let (ran, unknown) = previous.unwrap_or_default();
+        let kinds = |unknown: &Self| (unknown.reviews, unknown.ci_checks);
+        let (reviews, ci_checks) = unknown.as_ref().map(kinds).unwrap_or_default();
+        let mut next = Self {
+            since: now,
+            reviews: reviews.next(ran.reviews, work.reviews, unresolved.reviews),
+            ci_checks: ci_checks.next(ran.ci_checks, work.ci_checks, unresolved.ci_checks),
         };
-        let since = unknown
-            .filter(|unknown| ran == 0 && unknown.lost_above.is_some() == lost_above.is_some())
-            .map_or(now, |unknown| unknown.since);
-        Some(Self {
-            count,
-            since,
-            lost_above,
-        })
+        if let Some(unknown) = unknown {
+            if ran.total() == 0 && unknown.lost() == next.lost() {
+                next.since = unknown.since;
+            }
+        }
+        Some(next)
     }
 
-    pub(crate) fn holds(&self, now: Instant) -> bool {
-        let hold = if self.lost_above.is_some() {
+    /// Something that ran became unknown and was not answered since.
+    pub(crate) fn lost(&self) -> bool {
+        self.reviews.lost_above.is_some() || self.ci_checks.lost_above.is_some()
+    }
+
+    /// How much longer this holds hibernation back.
+    pub(crate) fn hold_left(&self, now: Instant) -> Option<Duration> {
+        let hold = if self.lost() {
             LOST_WORK_HOLD
         } else {
             UNANSWERED_WORK_HOLD
         };
-        now.saturating_duration_since(self.since) < hold
+        hold.checked_sub(now.saturating_duration_since(self.since))
+            .filter(|left| !left.is_zero())
     }
 }
 
@@ -730,7 +753,7 @@ pub(super) fn count_item(probe: &mut BackgroundWorkProbe, item: &ProbeItem) -> C
     Counted {
         conversation,
         work: counted.map(|count| count.work),
-        unresolved: counted.map_or(0, |count| count.unresolved),
+        unresolved: counted.map_or_else(Default::default, |count| count.unresolved),
     }
 }
 

@@ -28,6 +28,8 @@ enum BackgroundWorkCheck {
     Running(AgentBackgroundWork),
     /// An omp/agy agent whose work has not been counted yet.
     Unknown,
+    /// Counted, but whether some of it still runs is not known; that holds for so much longer.
+    Unanswered(Duration),
 }
 
 mod helpers;
@@ -362,8 +364,8 @@ impl App {
     /// current while hibernation or a client follows it). An omp/agy agent
     /// whose count is not known yet is [`BackgroundWorkCheck::Unknown`], so
     /// nothing hibernates it before its work is counted. A check of unknown
-    /// status reads the same, but only as long as
-    /// [`UnknownWork::holds`](super::background_work::UnknownWork::holds).
+    /// status holds it back as well, but only for
+    /// [`UnknownWork::hold_left`](super::background_work::UnknownWork::hold_left).
     fn background_work_check(
         &self,
         now: Instant,
@@ -380,8 +382,9 @@ impl App {
             .count_and_unknown(terminal_id, &session)
         {
             Some((work, _)) if work.total() > 0 => BackgroundWorkCheck::Running(work),
-            Some((_, Some(unknown))) if unknown.holds(now) => BackgroundWorkCheck::Unknown,
-            Some(_) => BackgroundWorkCheck::Clear,
+            Some((_, unknown)) => unknown
+                .and_then(|unknown| unknown.hold_left(now))
+                .map_or(BackgroundWorkCheck::Clear, BackgroundWorkCheck::Unanswered),
             None if self
                 .background_work
                 .answered_without_count(terminal_id, &session) =>
@@ -1084,6 +1087,16 @@ impl App {
                         format!(
                             "the agent has background work running ({} subagents, {} reviews, {} CI checks); hibernate it once it finishes",
                             work.subagents, work.reviews, work.ci_checks
+                        ),
+                    );
+                }
+                BackgroundWorkCheck::Unanswered(left) => {
+                    return encode_error(
+                        id,
+                        "hibernate_refused",
+                        format!(
+                            "herdr does not know yet whether a review or CI check of the agent still runs; try again when it does, or in {} min at the latest",
+                            left.as_secs().div_ceil(60)
                         ),
                     );
                 }
