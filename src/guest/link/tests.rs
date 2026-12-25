@@ -155,6 +155,10 @@ impl GuestHost for FakeHost {
                 let _ = writeln!(writer, "bye {principal}");
                 break;
             }
+            if let Some(len) = line.strip_prefix("burst ") {
+                let _ = writeln!(writer, "{}", "x".repeat(len.parse().unwrap()));
+                continue;
+            }
             if writeln!(writer, "{principal}: {line}").is_err() {
                 break;
             }
@@ -897,6 +901,24 @@ fn shrink_receive_buffer(listener: &TcpListener) {
     assert_eq!(result, 0, "setsockopt SO_RCVBUF");
 }
 
+/// Gives sockets `listener` accepts an internet-sized segment. Loopback's 64 KiB
+/// segments let the link's send buffer start at megabytes and hold a whole reply.
+fn use_internet_segments(listener: &TcpListener) {
+    use std::os::fd::AsRawFd;
+    let size: libc::c_int = 1400;
+    // SAFETY: a valid socket fd and a c_int option of the size passed.
+    let result = unsafe {
+        libc::setsockopt(
+            listener.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_MAXSEG,
+            std::ptr::addr_of!(size).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(result, 0, "setsockopt TCP_MAXSEG");
+}
+
 /// Sends OPENs for fresh session ids, 1000 per flush, until `stop` is set or
 /// the link goes away.
 fn flood_opens(relay: &mut HostSocket, next: &mut u32, total: Option<u32>, stop: &AtomicBool) {
@@ -1140,4 +1162,28 @@ fn an_in_band_refresh_moves_the_deadline_and_a_bad_one_closes() {
         plain.recv(&mut relay),
         "plotarmordev: {\"t\":\"account.refresh\",\"account\":\"good\"}\n"
     );
+}
+
+#[test]
+fn a_reply_larger_than_the_socket_buffer_does_not_wait_for_the_next_ping() {
+    let stub = StubRelay::new();
+    use_internet_segments(&stub.listener);
+    // No ping within WAIT, so only the socket draining can move the queue.
+    let quiet = Timing {
+        ping_interval: Duration::from_secs(60),
+        pong_timeout: Duration::from_secs(120),
+        ..timing()
+    };
+    let (_link, host, _served) = start(&stub, quiet);
+    let mut relay = stub.accept();
+    host.wait_status(|(state, _)| *state == LinkState::Up);
+    let mut guest = admitted(&mut relay, 1);
+
+    let len = 20 * MAX_PLAINTEXT;
+    guest.send(&mut relay, &format!("burst {len}\n"));
+    // The whole reply is queued and the socket is full before the relay reads.
+    std::thread::sleep(Duration::from_millis(500));
+    let (line, messages) = guest.recv_line(&mut relay);
+    assert_eq!(line.len(), len + 1);
+    assert!(messages > 20, "the reply spans many frames: {messages}");
 }

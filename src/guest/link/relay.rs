@@ -449,6 +449,7 @@ impl Connection {
                 }
             }
             // Sends queued frames and any control replies reading queued.
+            let was_blocked = blocked;
             match self.flush() {
                 Ok(still_blocked) => blocked = still_blocked,
                 Err(ended) => return ended,
@@ -476,8 +477,11 @@ impl Connection {
                 }
                 continue;
             }
-            // More input or output may be waiting; take another turn first.
-            if read == READ_BATCH || moved == OUTBOUND_BATCH {
+            // More input or output may be waiting; take another turn first. A
+            // socket that just drained left frames in the queue whose wakeups
+            // earlier polls already consumed: waiting now would hold them
+            // back until the next ping.
+            if read == READ_BATCH || moved == OUTBOUND_BATCH || (was_blocked && !blocked) {
                 continue;
             }
 
