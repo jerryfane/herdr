@@ -903,6 +903,8 @@ fn shrink_receive_buffer(listener: &TcpListener) {
 
 /// Gives sockets `listener` accepts an internet-sized segment. Loopback's 64 KiB
 /// segments let the link's send buffer start at megabytes and hold a whole reply.
+/// Linux only: macOS refuses this on a socket that is not connected.
+#[cfg(target_os = "linux")]
 fn use_internet_segments(listener: &TcpListener) {
     use std::os::fd::AsRawFd;
     let size: libc::c_int = 1400;
@@ -1167,6 +1169,7 @@ fn an_in_band_refresh_moves_the_deadline_and_a_bad_one_closes() {
 #[test]
 fn a_reply_larger_than_the_socket_buffer_does_not_wait_for_the_next_ping() {
     let stub = StubRelay::new();
+    #[cfg(target_os = "linux")]
     use_internet_segments(&stub.listener);
     // No ping within WAIT, so only the socket draining can move the queue.
     let quiet = Timing {
