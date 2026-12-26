@@ -1790,17 +1790,18 @@ fn live_handoff_keeps_shell_pane_after_foreground_process_exits() {
     cleanup_test_base(&base);
 }
 
-/// An idle full-screen program draws again after a handoff although no client
-/// attaches, so its screen (and the agent state read from it) does not stay blank.
+/// The text of a pane with a recorded agent session does not cross a handoff. Its
+/// idle program draws again although no client attaches, so the screen (and the
+/// agent state read from it) does not stay blank.
 #[test]
-fn live_handoff_redraws_alternate_screen_without_a_client() {
+fn live_handoff_redraws_agent_with_saved_session_without_a_client() {
     let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
     let api_socket = runtime_dir.join("herdr.sock");
     fs::create_dir_all(&base).unwrap();
-    let script = base.join("fullscreen.py");
+    let script = base.join("agent.py");
     fs::write(
         &script,
         r#"import signal, sys
@@ -1808,7 +1809,6 @@ def draw(*_):
     sys.stdout.write("\x1b[H\x1b[2JWAITING" + "-FOR-YOU")
     sys.stdout.flush()
 signal.signal(signal.SIGWINCH, draw)
-sys.stdout.write("\x1b[?1049h")
 draw()
 while True:
     signal.pause()
@@ -1838,12 +1838,39 @@ while True:
             "method": "pane.send_input",
             "params": {
                 "pane_id": pane_id,
-                "text": format!("python3 {}", script.display()),
+                "text": format!("HERDR_AGENT=pi python3 {}", script.display()),
                 "keys": ["Enter"]
             }
         }),
     ));
     wait_for_output(&api_socket, &pane_id, "WAITING-FOR-YOU");
+    assert_ok(request(
+        &api_socket,
+        serde_json::json!({
+            "id": "test:agent:session",
+            "method": "pane.report_agent_session",
+            "params": {
+                "pane_id": pane_id,
+                "source": "herdr:pi",
+                "agent": "pi",
+                "seq": 1,
+                "agent_session_path": base.join("session.jsonl"),
+                "session_start_source": "startup"
+            }
+        }),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let pane = request(
+            &api_socket,
+            serde_json::json!({"id":"test:pane","method":"pane.get","params":{"pane_id":pane_id}}),
+        );
+        if pane["result"]["pane"]["agent_session"].is_object() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "session not recorded: {pane}");
+        thread::sleep(Duration::from_millis(50));
+    }
 
     assert_ok(request(
         &api_socket,

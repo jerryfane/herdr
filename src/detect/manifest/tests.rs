@@ -1965,13 +1965,21 @@ fn agy_manifest_marks_active_proactive_feedback_survey_as_overlay_without_matchi
 esc to cancel                                              accept-edits · Gemini 4 Neon · high
 ";
     let explain_live = explain(Agent::Antigravity, live_survey);
-    assert!(
-        explain_live.skip_state_update,
-        "active survey should skip state update: {explain_live:?}"
+    // The open question above the survey wins over the overlay.
+    assert_eq!(explain_live.state, AgentState::Blocked);
+    assert!(explain_live.visible_blocker);
+    let survey_only = live_survey.replace("? All 4 PRs are now green.\n", "");
+    let explain_survey = explain(
+        Agent::Antigravity,
+        survey_only.split("esc to cancel").next().unwrap(),
     );
-    assert_eq!(explain_live.state, AgentState::Unknown);
-    assert!(!explain_live.visible_blocker);
-    assert!(!explain_live.visible_working);
+    assert!(
+        explain_survey.skip_state_update,
+        "active survey should skip state update: {explain_survey:?}"
+    );
+    assert_eq!(explain_survey.state, AgentState::Unknown);
+    assert!(!explain_survey.visible_blocker);
+    assert!(!explain_survey.visible_working);
 
     // An earlier single-line quote starting directly with `How's ... [0] Skip`
     // MUST NOT veto a genuine active multi-line survey immediately below it (#776).
@@ -2039,10 +2047,10 @@ esc to cancel
     assert_eq!(explain_sb.state, AgentState::Idle);
 }
 
-/// The survey can stay up while turns run and end below it. Its footer decides,
-/// unless a dialog above it also explains an "esc to cancel" footer.
+/// The survey can stay up while turns run, questions open and turns end below it.
+/// Its footer decides, unless a dialog above it also explains "esc to cancel".
 #[test]
-fn agy_survey_footer_reports_working_and_idle_but_never_hides_a_dialog() {
+fn agy_survey_reports_footer_state_and_open_question_but_never_hides_a_dialog() {
     let screen = |above: &str, footer: &str| {
         format!(
             "{above}\n How's the CLI experience so far? Help us improve:\n \
@@ -2073,11 +2081,36 @@ fn agy_survey_footer_reports_working_and_idle_but_never_hides_a_dialog() {
     );
 
     let cancel = format!("esc to cancel      {meta}");
-    for dialog in [
+    for question in [
         "? All 4 PRs are now green.\n  Merge them?\n",
         "? for which branch?\n",
+        "Question 1/2: All 4 PRs are green. Merge?\n",
+        "? Merge all\nfour PRs now?\n  1\n  2\n  3\n  4\n  5\n  6\n  7\n  8\n  9\n  10\n",
+    ] {
+        let explained = explain(Agent::Antigravity, &screen(question, &cancel));
+        assert_eq!(
+            (explained.state, explained.visible_blocker),
+            (AgentState::Blocked, true),
+            "{question}"
+        );
+    }
+    // Once answered, the question no longer blocks.
+    let answered = "? Merge them?\n> Yes\n\n  Merging.\n";
+    assert_ne!(
+        state(&screen(answered, &cancel)).0,
+        AgentState::Blocked,
+        "{answered}"
+    );
+    // The agent's own prose is indented and stays a running turn.
+    assert_eq!(
+        state(&screen("  ? Which redesign should we build?\n", &cancel)),
+        (AgentState::Working, false)
+    );
+    for dialog in [
         "Requesting permission for: Bash\n",
         "Bash(ls)\nDo you want to proceed?\n",
+        "  ls -la\n\n↑/↓ Navigate · tab Amend · f full diff\n",
+        "Do you trust the contents of this project?\n  Yes, I trust this folder\n",
     ] {
         assert_eq!(
             state(&screen(dialog, &cancel)),

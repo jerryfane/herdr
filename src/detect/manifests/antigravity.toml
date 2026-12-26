@@ -1,5 +1,5 @@
 id = "agy"
-version = "2026.12.26.1"
+version = "2026.12.26.3"
 min_engine_version = 6
 updated_at = "2026-12-26T00:00:00Z"
 aliases = ["antigravity", "antigravity-cli"]
@@ -51,6 +51,19 @@ region = "whole_recent"
 skip_state_update = true
 builtin = "agy_proactive_feedback_survey"
 
+# A question can open right above the survey, which then hides its options (seen live
+# 2026-12-26: an agent waited two days while shown idle). agy's own question row
+# starts in the first column ("? ..." or "Question 1/2: ..."); answer text is
+# indented, and an answered question is followed by a "> answer" row.
+[[rules]]
+id = "proactive_feedback_survey_question"
+state = "blocked"
+priority = 312
+region = "bottom_non_empty_lines(30)"
+visible_blocker = true
+builtin = "agy_proactive_feedback_survey"
+regex = ['(?m)^(?:\?|Question \d+/\d+:) \S[^\n]*\n(?:(?:[ \t]+\S|[^>●○▸─\s])[^\n]*\n|[ \t\r]*\n){0,24}?[ \t]*How.s the CLI experience[^\n]*\n(?:[^\n]*\n)*[ \t]*esc to cancel\b[^\n]*\s*\z']
+
 # The survey can stay up for hours while turns and background tasks run below it
 # (seen live 2026-12-26), so preserving the state there froze a working agent at
 # idle. Its footer still tells: "esc to cancel" means working. An ask or permission
@@ -64,7 +77,8 @@ visible_working = true
 builtin = "agy_proactive_feedback_survey"
 regex = ['(?m)^\s*esc to cancel\b[^\n]*\s*\z']
 not = [
-  { line_regex = ['^\s*\?\s'] },
+  { line_regex = ['^(?:\?|Question \d+/\d+:)\s|^\s*↑/↓\s+Navigate\b'] },
+  { contains = ["do you trust the contents of this project?"] },
   { contains = ["requesting permission for:"] },
   { contains = ["do you want to proceed?"] },
 ]
