@@ -345,8 +345,11 @@ mod tests {
         assert_eq!(form_body(&form), "Two picks.");
         let mut notification = alert(PushKind::NeedsInput, None);
         notification.ask = Some(ask);
-        let payload: serde_json::Value =
-            serde_json::from_str(&super::super::apns::payload_body(&notification)).unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&super::super::apns::payload_body(
+            &notification,
+            "machine-1",
+        ))
+        .unwrap();
         assert_eq!(payload["aps"]["category"], FORM_CATEGORY);
         assert_eq!(payload["aps"]["alert"]["body"], "Two picks.");
         assert_eq!(payload["herdr_ask"]["form"]["accept_defaults"], true);
@@ -362,8 +365,11 @@ mod tests {
         assert_eq!(form_body(&form), "1 choice · recommended preselected");
         let mut notification = alert(PushKind::NeedsInput, None);
         notification.ask = Some(ask);
-        let payload: serde_json::Value =
-            serde_json::from_str(&super::super::apns::payload_body(&notification)).unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&super::super::apns::payload_body(
+            &notification,
+            "machine-1",
+        ))
+        .unwrap();
         assert_eq!(
             payload["aps"].get("category"),
             None,

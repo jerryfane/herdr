@@ -698,12 +698,12 @@ mod tests {
         let alerts = sync(&mut app, &capture);
 
         let muted = [device("muted", &[PANE], None)];
-        assert!(plan_alerts(&direct_push(), &alerts, &muted)
+        assert!(plan_alerts(&direct_push(), "machine-1", &alerts, &muted)
             .direct
             .is_empty());
         let other_pane_muted = [device("other", &["mac/w1:p9"], None)];
         assert_eq!(
-            plan_alerts(&direct_push(), &alerts, &other_pane_muted)
+            plan_alerts(&direct_push(), "machine-1", &alerts, &other_pane_muted)
                 .direct
                 .len(),
             1
@@ -830,7 +830,7 @@ mod tests {
             Some(crate::terminal::TurnOrigin::Other)
         );
         let devices = [mine_only("mine"), device("all", &[], None)];
-        let planned = plan_alerts(&direct_push(), &alerts, &devices).direct;
+        let planned = plan_alerts(&direct_push(), "machine-1", &alerts, &devices).direct;
         assert_eq!(planned.len(), 1, "only the device without mine-only");
     }
 
@@ -845,7 +845,7 @@ mod tests {
             Some(crate::terminal::TurnOrigin::Mine)
         );
         let devices = [mine_only("mine")];
-        let planned = plan_alerts(&direct_push(), &alerts, &devices).direct;
+        let planned = plan_alerts(&direct_push(), "machine-1", &alerts, &devices).direct;
         assert_eq!(planned.len(), 1);
     }
 
@@ -887,7 +887,9 @@ mod tests {
         assert_eq!(alerts[0].kind, PushKind::Finished);
         let devices = [mine_only("mine")];
         assert_eq!(
-            plan_alerts(&direct_push(), &alerts, &devices).direct.len(),
+            plan_alerts(&direct_push(), "machine-1", &alerts, &devices)
+                .direct
+                .len(),
             1
         );
     }
@@ -901,7 +903,7 @@ mod tests {
             Some(crate::terminal::TurnOrigin::Other)
         );
         let devices = [mine_only("mine")];
-        assert!(plan_alerts(&direct_push(), &alerts, &devices)
+        assert!(plan_alerts(&direct_push(), "machine-1", &alerts, &devices)
             .direct
             .is_empty());
     }
@@ -1160,8 +1162,8 @@ mod tests {
             device("cap", &[], Some("hpr1.AbC")),
             device("cap-muted", &[PANE], Some("hpr1.AbC")),
         ];
-        let direct_plan = plan_alerts(&direct_push(), &direct, &devices);
-        let relay_plan = plan_alerts(&relay_push(), &relayed, &devices);
+        let direct_plan = plan_alerts(&direct_push(), "machine-1", &direct, &devices);
+        let relay_plan = plan_alerts(&relay_push(), "machine-1", &relayed, &devices);
         let tokens = |sends: &[(usize, &RegisteredDevice)]| {
             sends
                 .iter()

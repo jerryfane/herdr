@@ -38,8 +38,10 @@ pub(super) enum DeliveryOutcome {
 }
 
 /// Map a Herdr agent transition to the APNs alert body. `pane_id`/`workspace_id`
-/// are the public API ids so the mobile client can deep-link.
-pub(super) fn payload_body(notification: &PushNotification) -> String {
+/// are the public API ids so the mobile client can deep-link. Every host reuses
+/// pane ids like `w1:p1`, so `machine_id` (this daemon's) tells a client that
+/// saved several hosts which one to open.
+pub(super) fn payload_body(notification: &PushNotification, machine_id: &str) -> String {
     let mut payload = serde_json::json!({
         "aps": {
             "alert": {
@@ -50,6 +52,7 @@ pub(super) fn payload_body(notification: &PushNotification) -> String {
         },
         "pane_id": notification.pane_id,
         "workspace_id": notification.workspace_id,
+        "machine_id": machine_id,
     });
     // A gram alert deep-links to the app's Gram page, not a pane. The `gram`
     // marker lets the client branch on tap; `pane_id`/`workspace_id` are empty
@@ -370,12 +373,13 @@ mod tests {
     #[test]
     fn payload_body_carries_alert_sound_and_public_ids() {
         let payload: serde_json::Value =
-            serde_json::from_str(&payload_body(&sample_notification())).unwrap();
+            serde_json::from_str(&payload_body(&sample_notification(), "machine-1")).unwrap();
         assert_eq!(payload["aps"]["alert"]["title"], "claude finished");
         assert_eq!(payload["aps"]["alert"]["body"], "herdr · 1");
         assert_eq!(payload["aps"]["sound"], "default");
         assert_eq!(payload["pane_id"], "w1-1");
         assert_eq!(payload["workspace_id"], "w_1");
+        assert_eq!(payload["machine_id"], "machine-1");
         // Agent-transition alerts carry no gram marker.
         assert!(payload.get("gram").is_none());
         // Nor, without a pending ask, any question.
@@ -391,7 +395,7 @@ mod tests {
         notification.pane_id = String::new();
         notification.workspace_id = String::new();
         let payload: serde_json::Value =
-            serde_json::from_str(&payload_body(&notification)).unwrap();
+            serde_json::from_str(&payload_body(&notification, "machine-1")).unwrap();
         assert_eq!(payload["gram"], serde_json::Value::Bool(true));
     }
 
@@ -409,7 +413,7 @@ mod tests {
             form: None,
         });
         let payload: serde_json::Value =
-            serde_json::from_str(&payload_body(&notification)).unwrap();
+            serde_json::from_str(&payload_body(&notification, "machine-1")).unwrap();
         assert_eq!(
             payload["aps"],
             serde_json::json!({
@@ -470,7 +474,7 @@ mod tests {
 
     #[test]
     fn curl_config_carries_secrets_and_argv_does_not() {
-        let payload = payload_body(&sample_notification());
+        let payload = payload_body(&sample_notification(), "machine-1");
         let url = device_url(false, "dev-token");
         let config = build_curl_config_typed(
             &url,
