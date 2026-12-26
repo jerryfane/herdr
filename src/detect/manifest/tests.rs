@@ -1978,8 +1978,8 @@ esc to cancel                                              accept-edits · Gemin
         "active survey should skip state update: {explain_survey:?}"
     );
     assert_eq!(explain_survey.state, AgentState::Unknown);
-    assert!(!explain_live.visible_blocker);
-    assert!(!explain_live.visible_working);
+    assert!(!explain_survey.visible_blocker);
+    assert!(!explain_survey.visible_working);
 
     // An earlier single-line quote starting directly with `How's ... [0] Skip`
     // MUST NOT veto a genuine active multi-line survey immediately below it (#776).
