@@ -627,6 +627,8 @@ export default function (pi) {
       return;
     }
     resetSessionState();
+    // After `/new` on a busy agent, the new session's agent_start can come before this event.
+    agentActive = ctx?.isIdle?.() === false;
     publishState(true);
   });
 

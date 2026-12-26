@@ -1059,6 +1059,34 @@ test("Oh My Pi reports each user prompt entering the run with the reply before i
   expect(isRecord(params[3]) ? params[3].text : undefined).toBe("😀".repeat(8192));
 });
 
+test("Oh My Pi keeps working when the new session's run starts before its switch event", async () => {
+  const requests = await startRecordingServer("omp-new-while-busy");
+  const { handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./omp/herdr-agent-state.ts");
+  install(pi);
+  let idle = true;
+  const context = {
+    hasUI: true,
+    isIdle: () => idle,
+    sessionManager: { getSessionFile: () => undefined, getSessionId: () => undefined },
+  };
+  const states = () =>
+    requests.flatMap((request) =>
+      isRecord(request) && request.method === "pane.report_agent" && isRecord(request.params)
+        ? [request.params.state]
+        : [],
+    );
+
+  handlers.get("session_start")?.({ reason: "startup" }, context);
+  await waitFor(() => states().length === 1);
+  idle = false;
+  handlers.get("agent_start")?.({}, context);
+  await waitFor(() => states().length === 2);
+  handlers.get("session_switch")?.({ reason: "new" }, context);
+  await waitFor(() => states().length === 3);
+  expect(states()).toEqual(["idle", "working", "working"]);
+});
+
 test("Oh My Pi forgets the last reply when a new run starts", async () => {
   const requests = await startRecordingServer("omp-prompt-run");
   const { handlers, pi } = createExtensionHarness();
