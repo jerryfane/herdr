@@ -64,7 +64,7 @@ MAX_MATCHER_CHARS = 512
 STAGED_PUBLISHED_MANIFESTS: dict[str, tuple[str, str, str]] = {
     # Keep engine-1 agy clients on the published manifest until engine-6 ships.
     "agy": (
-        "2026.12.09.1",
+        "2026.12.26.1",
         "2026.12.01.2",
         "b99c5e8520f6111473b37330fbb5a68d7dfbead44f1a60145be445504172f507",
     ),

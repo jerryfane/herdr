@@ -1,7 +1,7 @@
 id = "agy"
-version = "2026.12.09.1"
+version = "2026.12.26.1"
 min_engine_version = 6
-updated_at = "2026-12-09T00:00:00Z"
+updated_at = "2026-12-26T00:00:00Z"
 aliases = ["antigravity", "antigravity-cli"]
 
 [composer]
@@ -50,6 +50,34 @@ priority = 310
 region = "whole_recent"
 skip_state_update = true
 builtin = "agy_proactive_feedback_survey"
+
+# The survey can stay up for hours while turns and background tasks run below it
+# (seen live 2026-12-26), so preserving the state there froze a working agent at
+# idle. The footer under the survey still tells: "esc to cancel" or running tasks
+# mean working, a plain "? for shortcuts" means idle. An ask or permission dialog
+# under the survey has the "esc to cancel" footer too, so with one of those above
+# it the state stays preserved.
+[[rules]]
+id = "proactive_feedback_survey_working"
+state = "working"
+priority = 312
+region = "bottom_non_empty_lines(14)"
+visible_working = true
+builtin = "agy_proactive_feedback_survey"
+regex = ['(?m)^\s*(?:esc to cancel\b[^\n]*|\? for shortcuts\b[^\n]*·\s+[1-9]\d*\s+(?:task|subagent)\(s\)[^\n]*)\s*\z']
+not = [
+  { regex = ['(?m)^\s*\?\s+(?:[^f\s]|f(?:[^o]|o[^r]|or(?:[^ ]| (?:[^s]|s[^h]))))'] },
+  { contains = ["requesting permission for:"] },
+  { contains = ["do you want to proceed?"] },
+]
+
+[[rules]]
+id = "proactive_feedback_survey_idle"
+state = "idle"
+priority = 311
+region = "bottom_non_empty_lines(14)"
+builtin = "agy_proactive_feedback_survey"
+regex = ['(?m)^\s*\? for shortcuts\b[^\n]*\s*\z']
 
 [[rules]]
 id = "permission_prompt"

@@ -1983,8 +1983,9 @@ How's the CLI experience so far? [1] Good [2] Fine [3] Bad [0] Skip
 esc to cancel                                              accept-edits · Gemini 4 Neon · high
 ";
     let explain_quoted_above = explain(Agent::Antigravity, quote_above_live_survey);
-    assert!(
-        explain_quoted_above.skip_state_update,
+    assert_eq!(
+        explain_quoted_above.state,
+        AgentState::Working,
         "earlier How's-prefixed single-line quote must not veto a genuine active survey below it: {explain_quoted_above:?}"
     );
     assert!(
@@ -2001,7 +2002,6 @@ esc to cancel                                              accept-edits · Gemin
         "\
 ┃ How's the CLI experience so far? Help us improve: ┃
 ┃ [1] Good  [2] Fine  [3] Bad  [0] Skip             ┃
-esc to cancel
 ",
     ] {
         let explain_bordered = explain(Agent::Antigravity, bordered_survey);
@@ -2037,6 +2037,54 @@ esc to cancel
     let explain_sb = explain(Agent::Antigravity, scrollback_survey);
     assert!(!explain_sb.skip_state_update);
     assert_eq!(explain_sb.state, AgentState::Idle);
+}
+
+/// The survey can stay up while turns run and end below it. Its footer decides,
+/// unless a dialog above it also explains an "esc to cancel" footer.
+#[test]
+fn agy_survey_footer_reports_working_and_idle_but_never_hides_a_dialog() {
+    let screen = |above: &str, footer: &str| {
+        format!(
+            "{above}\n How's the CLI experience so far? Help us improve:\n \
+             [1] Good  [2] Fine  [3] Bad  [0] Skip\n\n{footer}\n"
+        )
+    };
+    let todo = "     ● PR, L3 review, merge, and batch build omp\n     ○ Install new omp";
+    let meta = "accept-edits · Gemini Neon · high";
+    let state = |screen: &str| {
+        let explained = explain(Agent::Antigravity, screen);
+        (explained.state, explained.skip_state_update)
+    };
+
+    for footer in [
+        format!("esc to cancel      {meta} · 2 task(s) · /tasks"),
+        format!("esc to cancel      {meta}"),
+        format!("? for shortcuts    {meta} · 1 subagent(s)"),
+    ] {
+        assert_eq!(
+            state(&screen(todo, &footer)),
+            (AgentState::Working, false),
+            "{footer}"
+        );
+    }
+    assert_eq!(
+        state(&screen(todo, &format!("? for shortcuts    {meta}"))),
+        (AgentState::Idle, false)
+    );
+
+    let cancel = format!("esc to cancel      {meta}");
+    for dialog in [
+        "? All 4 PRs are now green.\n  Merge them?\n",
+        "? for which branch?\n",
+        "Requesting permission for: Bash\n",
+        "Bash(ls)\nDo you want to proceed?\n",
+    ] {
+        assert_eq!(
+            state(&screen(dialog, &cancel)),
+            (AgentState::Unknown, true),
+            "{dialog}"
+        );
+    }
 }
 
 #[test]
@@ -2287,8 +2335,8 @@ fn agy_composer_and_survey_detector_seeded_fuzz_500_cases() {
                 );
                 let exp = explain(Agent::Antigravity, &screen);
                 assert!(
-                    exp.skip_state_update,
-                    "case {case}: active survey must skip_state_update: {exp:?}"
+                    exp.skip_state_update || (with_cancel && exp.state == AgentState::Working),
+                    "case {case}: active survey must skip_state_update or read its footer: {exp:?}"
                 );
             }
             // Mode 5: Modal blockers (permission / question / trust / write-in) -> Missing
