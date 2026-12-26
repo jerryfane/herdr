@@ -2,7 +2,7 @@
 // managed by herdr; reinstalling or updating the integration overwrites this file.
 // add custom hooks/plugins beside this file instead of editing it.
 // HERDR_INTEGRATION_ID=omp
-// HERDR_INTEGRATION_VERSION=18
+// HERDR_INTEGRATION_VERSION=19
 // @ts-nocheck
 
 import net from "node:net";
@@ -627,6 +627,8 @@ export default function (pi) {
       return;
     }
     resetSessionState();
+    // After `/new` on a busy agent, the new session's agent_start can come before this event.
+    agentActive = ctx?.isIdle?.() === false;
     publishState(true);
   });
 
