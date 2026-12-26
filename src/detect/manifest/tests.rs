@@ -1965,11 +1965,19 @@ fn agy_manifest_marks_active_proactive_feedback_survey_as_overlay_without_matchi
 esc to cancel                                              accept-edits · Gemini 4 Neon · high
 ";
     let explain_live = explain(Agent::Antigravity, live_survey);
-    assert!(
-        explain_live.skip_state_update,
-        "active survey should skip state update: {explain_live:?}"
+    // The open question above the survey wins over the overlay.
+    assert_eq!(explain_live.state, AgentState::Blocked);
+    assert!(explain_live.visible_blocker);
+    let survey_only = live_survey.replace("? All 4 PRs are now green.\n", "");
+    let explain_survey = explain(
+        Agent::Antigravity,
+        survey_only.split("esc to cancel").next().unwrap(),
     );
-    assert_eq!(explain_live.state, AgentState::Unknown);
+    assert!(
+        explain_survey.skip_state_update,
+        "active survey should skip state update: {explain_survey:?}"
+    );
+    assert_eq!(explain_survey.state, AgentState::Unknown);
     assert!(!explain_live.visible_blocker);
     assert!(!explain_live.visible_working);
 
