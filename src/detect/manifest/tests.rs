@@ -2085,6 +2085,7 @@ fn agy_survey_reports_footer_state_and_open_question_but_never_hides_a_dialog() 
         "? All 4 PRs are now green.\n  Merge them?\n",
         "? for which branch?\n",
         "Question 1/2: All 4 PRs are green. Merge?\n",
+        "Question 1/2: Merge?\n> 1. Yes\n  2. No\n",
         "? Merge all\nfour PRs now?\n  1\n  2\n  3\n  4\n  5\n  6\n  7\n  8\n  9\n  10\n",
     ] {
         let explained = explain(Agent::Antigravity, &screen(question, &cancel));
@@ -2094,13 +2095,17 @@ fn agy_survey_reports_footer_state_and_open_question_but_never_hides_a_dialog() 
             "{question}"
         );
     }
-    // Once answered, the question no longer blocks.
-    let answered = "? Merge them?\n> Yes\n\n  Merging.\n";
-    assert_ne!(
-        state(&screen(answered, &cancel)).0,
-        AgentState::Blocked,
-        "{answered}"
-    );
+    // Once answered, the turn goes on. An old footer row is not a question.
+    for running in [
+        "? Merge them?\n> Yes\n\n  Merging.\n",
+        "? for shortcuts    accept-edits\n\n  Merging.\n",
+    ] {
+        assert_eq!(
+            state(&screen(running, &cancel)),
+            (AgentState::Working, false),
+            "{running}"
+        );
+    }
     // The agent's own prose is indented and stays a running turn.
     assert_eq!(
         state(&screen("  ? Which redesign should we build?\n", &cancel)),
