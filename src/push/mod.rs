@@ -427,7 +427,12 @@ pub(crate) fn deliver(cfg: PushConfig, mut notifications: Vec<PushNotification>)
     }
     ask::attach(&mut notifications);
     let devices = crate::persist::devices::load();
-    let plan = plan_alerts(&cfg, &notifications, &devices);
+    let plan = plan_alerts(
+        &cfg,
+        &crate::persist::machine::get_or_create(),
+        &notifications,
+        &devices,
+    );
     prune_device_tokens(send_plan(&cfg, &plan));
     #[cfg(unix)]
     crate::guest::push::deliver(&cfg, &notifications);
@@ -458,6 +463,7 @@ pub(crate) struct AlertPlan<'a> {
 
 pub(crate) fn plan_alerts<'a>(
     cfg: &PushConfig,
+    machine_id: &str,
     notifications: &[PushNotification],
     devices: &'a [RegisteredDevice],
 ) -> AlertPlan<'a> {
@@ -470,7 +476,8 @@ pub(crate) fn plan_alerts<'a>(
         relayed: Vec::new(),
     };
     for (index, notification) in notifications.iter().enumerate() {
-        plan.payloads.push(apns::payload_body(notification));
+        plan.payloads
+            .push(apns::payload_body(notification, machine_id));
         let accepting = |devices: &[&'a RegisteredDevice]| {
             devices
                 .iter()
@@ -1018,6 +1025,7 @@ mod tests {
 
         let plan = plan_alerts(
             &with_mode(cfg(true, true), PushMode::Auto),
+            "machine-1",
             &alerts,
             &devices,
         );
@@ -1037,6 +1045,7 @@ mod tests {
                 },
                 "pane_id": "w1:p1",
                 "workspace_id": "w1",
+                "machine_id": "machine-1",
             })
         );
     }
