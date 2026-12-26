@@ -1790,6 +1790,76 @@ fn live_handoff_keeps_shell_pane_after_foreground_process_exits() {
     cleanup_test_base(&base);
 }
 
+/// An idle full-screen program draws again after a handoff although no client
+/// attaches, so its screen (and the agent state read from it) does not stay blank.
+#[test]
+fn live_handoff_redraws_alternate_screen_without_a_client() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let api_socket = runtime_dir.join("herdr.sock");
+    fs::create_dir_all(&base).unwrap();
+    let script = base.join("fullscreen.py");
+    fs::write(
+        &script,
+        r#"import signal, sys
+def draw(*_):
+    sys.stdout.write("\x1b[H\x1b[2JWAITING" + "-FOR-YOU")
+    sys.stdout.flush()
+signal.signal(signal.SIGWINCH, draw)
+sys.stdout.write("\x1b[?1049h")
+draw()
+while True:
+    signal.pause()
+"#,
+    )
+    .unwrap();
+
+    let spawned = spawn_server(&config_home, &runtime_dir, &api_socket);
+    wait_for_socket(&api_socket, Duration::from_secs(10));
+    register_runtime_dir(&runtime_dir);
+    let created = request(
+        &api_socket,
+        serde_json::json!({
+            "id": "test:workspace:create",
+            "method": "workspace.create",
+            "params": {"cwd": base, "focus": true}
+        }),
+    );
+    let pane_id = created["result"]["root_pane"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ok(request(
+        &api_socket,
+        serde_json::json!({
+            "id": "test:pane:run",
+            "method": "pane.send_input",
+            "params": {
+                "pane_id": pane_id,
+                "text": format!("python3 {}", script.display()),
+                "keys": ["Enter"]
+            }
+        }),
+    ));
+    wait_for_output(&api_socket, &pane_id, "WAITING-FOR-YOU");
+
+    assert_ok(request(
+        &api_socket,
+        serde_json::json!({"id":"test:handoff","method":"server.live_handoff","params":{}}),
+    ));
+    drop(spawned);
+    wait_for_api(&api_socket, Duration::from_secs(10));
+    wait_for_output(&api_socket, &pane_id, "WAITING-FOR-YOU");
+
+    let _ = request(
+        &api_socket,
+        serde_json::json!({"id":"test:stop","method":"server.stop","params":{}}),
+    );
+    cleanup_test_base(&base);
+}
+
 #[test]
 fn live_handoff_preserves_python_http_server() {
     let _lock = test_lock();
