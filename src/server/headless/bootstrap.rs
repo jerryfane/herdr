@@ -304,6 +304,10 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         // Only now: the old server stopped its link before handing off.
         server.start_guest_link();
         server.app.unpause_handoff_readers();
+        server
+            .app
+            .terminal_runtimes
+            .nudge_alternate_screens_after_handoff();
         server.pending_handoff_repaint_nudge = true;
         if let Err(err) = crate::server::handoff::report_owned(&mut received.stream) {
             warn!(err = %err, "failed to report handoff ownership; continuing as owner");

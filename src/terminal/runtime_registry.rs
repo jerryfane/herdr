@@ -66,6 +66,17 @@ impl TerminalRuntimeRegistry {
         }
     }
 
+    /// An alternate screen crosses a handoff empty: only its program can redraw
+    /// it, and agent detection reads that screen even with no client attached.
+    #[cfg(unix)]
+    pub(crate) fn nudge_alternate_screens_after_handoff(&self) {
+        for runtime in self.runtimes.values() {
+            if runtime.alternate_screen_active() {
+                runtime.nudge_child_redraw_after_handoff();
+            }
+        }
+    }
+
     #[cfg(unix)]
     pub(crate) fn drain_for_handoff(
         &mut self,
