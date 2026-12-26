@@ -307,8 +307,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         server
             .app
             .terminal_runtimes
-            .nudge_alternate_screens_after_handoff();
-        server.pending_handoff_repaint_nudge = true;
+            .nudge_child_redraw_after_handoff();
         if let Err(err) = crate::server::handoff::report_owned(&mut received.stream) {
             warn!(err = %err, "failed to report handoff ownership; continuing as owner");
         }

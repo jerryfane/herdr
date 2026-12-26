@@ -59,21 +59,13 @@ impl TerminalRuntimeRegistry {
         self.runtimes.len()
     }
 
+    /// Alternate screens and panes with a recorded agent session cross a handoff
+    /// empty. Only their program can redraw them, and agent detection reads those
+    /// screens even with no client attached.
     #[cfg(unix)]
     pub(crate) fn nudge_child_redraw_after_handoff(&self) {
         for runtime in self.runtimes.values() {
             runtime.nudge_child_redraw_after_handoff();
-        }
-    }
-
-    /// An alternate screen crosses a handoff empty: only its program can redraw
-    /// it, and agent detection reads that screen even with no client attached.
-    #[cfg(unix)]
-    pub(crate) fn nudge_alternate_screens_after_handoff(&self) {
-        for runtime in self.runtimes.values() {
-            if runtime.alternate_screen_active() {
-                runtime.nudge_child_redraw_after_handoff();
-            }
         }
     }
 

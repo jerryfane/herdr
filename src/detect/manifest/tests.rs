@@ -2039,10 +2039,10 @@ esc to cancel
     assert_eq!(explain_sb.state, AgentState::Idle);
 }
 
-/// The survey can stay up while turns run and end below it. Its footer decides,
-/// unless a dialog above it also explains an "esc to cancel" footer.
+/// The survey can stay up while turns run, questions open and turns end below it.
+/// Its footer decides, unless a dialog above it also explains "esc to cancel".
 #[test]
-fn agy_survey_footer_reports_working_and_idle_but_never_hides_a_dialog() {
+fn agy_survey_reports_footer_state_and_open_question_but_never_hides_a_dialog() {
     let screen = |above: &str, footer: &str| {
         format!(
             "{above}\n How's the CLI experience so far? Help us improve:\n \
@@ -2073,9 +2073,23 @@ fn agy_survey_footer_reports_working_and_idle_but_never_hides_a_dialog() {
     );
 
     let cancel = format!("esc to cancel      {meta}");
-    for dialog in [
+    for question in [
         "? All 4 PRs are now green.\n  Merge them?\n",
         "? for which branch?\n",
+    ] {
+        let explained = explain(Agent::Antigravity, &screen(question, &cancel));
+        assert_eq!(
+            (explained.state, explained.visible_blocker),
+            (AgentState::Blocked, true),
+            "{question}"
+        );
+    }
+    // The agent's own prose is indented and stays a running turn.
+    assert_eq!(
+        state(&screen("  ? Which redesign should we build?\n", &cancel)),
+        (AgentState::Working, false)
+    );
+    for dialog in [
         "Requesting permission for: Bash\n",
         "Bash(ls)\nDo you want to proceed?\n",
     ] {
