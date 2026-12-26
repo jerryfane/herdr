@@ -1,7 +1,7 @@
 id = "agy"
-version = "2026.12.09.1"
+version = "2026.12.26.1"
 min_engine_version = 6
-updated_at = "2026-12-09T00:00:00Z"
+updated_at = "2026-12-26T00:00:00Z"
 aliases = ["antigravity", "antigravity-cli"]
 
 [composer]
@@ -50,6 +50,34 @@ priority = 310
 region = "whole_recent"
 skip_state_update = true
 builtin = "agy_proactive_feedback_survey"
+
+# The survey can stay up for hours while turns and background tasks run below it
+# (seen live 2026-12-26), so preserving the state there froze a working agent at
+# idle. Its footer still tells: "esc to cancel" means working. An ask or permission
+# dialog has that footer too, so with one above the survey the state stays preserved.
+[[rules]]
+id = "proactive_feedback_survey_working"
+state = "working"
+priority = 311
+region = "bottom_non_empty_lines(14)"
+visible_working = true
+builtin = "agy_proactive_feedback_survey"
+regex = ['(?m)^\s*esc to cancel\b[^\n]*\s*\z']
+not = [
+  { line_regex = ['^\s*\?\s'] },
+  { contains = ["requesting permission for:"] },
+  { contains = ["do you want to proceed?"] },
+]
+
+# Back at the prompt with tasks still running. The builtin matcher rejects this
+# footer, so the choices row above it stands in for the tray's rules.
+[[rules]]
+id = "proactive_feedback_survey_background_tasks"
+state = "working"
+priority = 85
+region = "bottom_non_empty_lines(2)"
+visible_working = true
+regex = ['(?m)^\s*\[1\]\s+Good\b[^\n]*\n(?:[ \t\r]*\n)*[ \t]*\? for shortcuts\b[^\n]*·\s+[1-9]\d*\s+(?:task|subagent)\(s\)(?:\s|$)']
 
 [[rules]]
 id = "permission_prompt"
