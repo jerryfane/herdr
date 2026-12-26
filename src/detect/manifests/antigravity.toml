@@ -53,31 +53,31 @@ builtin = "agy_proactive_feedback_survey"
 
 # The survey can stay up for hours while turns and background tasks run below it
 # (seen live 2026-12-26), so preserving the state there froze a working agent at
-# idle. The footer under the survey still tells: "esc to cancel" or running tasks
-# mean working, a plain "? for shortcuts" means idle. An ask or permission dialog
-# under the survey has the "esc to cancel" footer too, so with one of those above
-# it the state stays preserved.
+# idle. Its footer still tells: "esc to cancel" means working. An ask or permission
+# dialog has that footer too, so with one above the survey the state stays preserved.
 [[rules]]
 id = "proactive_feedback_survey_working"
 state = "working"
-priority = 312
+priority = 311
 region = "bottom_non_empty_lines(14)"
 visible_working = true
 builtin = "agy_proactive_feedback_survey"
-regex = ['(?m)^\s*(?:esc to cancel\b[^\n]*|\? for shortcuts\b[^\n]*·\s+[1-9]\d*\s+(?:task|subagent)\(s\)[^\n]*)\s*\z']
+regex = ['(?m)^\s*esc to cancel\b[^\n]*\s*\z']
 not = [
-  { regex = ['(?m)^\s*\?\s+(?:[^f\s]|f(?:[^o]|o[^r]|or(?:[^ ]| (?:[^s]|s[^h]))))'] },
+  { line_regex = ['^\s*\?\s'] },
   { contains = ["requesting permission for:"] },
   { contains = ["do you want to proceed?"] },
 ]
 
+# Back at the prompt with tasks still running. The builtin matcher rejects this
+# footer, so the choices row above it stands in for the tray's rules.
 [[rules]]
-id = "proactive_feedback_survey_idle"
-state = "idle"
-priority = 311
-region = "bottom_non_empty_lines(14)"
-builtin = "agy_proactive_feedback_survey"
-regex = ['(?m)^\s*\? for shortcuts\b[^\n]*\s*\z']
+id = "proactive_feedback_survey_background_tasks"
+state = "working"
+priority = 85
+region = "bottom_non_empty_lines(2)"
+visible_working = true
+regex = ['(?m)^\s*\[1\]\s+Good\b[^\n]*\n(?:[ \t\r]*\n)*[ \t]*\? for shortcuts\b[^\n]*·\s+[1-9]\d*\s+(?:task|subagent)\(s\)(?:\s|$)']
 
 [[rules]]
 id = "permission_prompt"
