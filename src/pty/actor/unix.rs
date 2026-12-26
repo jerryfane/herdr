@@ -425,22 +425,14 @@ impl PtyIoActorHandle {
             .send(PtyIoControlCommand::RollbackHandoff(reply_tx))
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pty actor closed"))?;
         self.wake_actor();
-        let result = reply_rx.recv_timeout(Duration::from_secs(1)).map_err(|_| {
+        // The actor reopens the input queue itself, so a late rollback still
+        // takes effect after this wait gives up.
+        reply_rx.recv_timeout(Duration::from_secs(1)).map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "timed out waiting for PTY handoff rollback",
             )
-        })?;
-        if result.is_ok() {
-            let mut queue = self
-                .data_queue
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !queue.closed {
-                queue.accepting = true;
-            }
-        }
-        result
+        })?
     }
 
     pub(crate) fn release_after_commit(&self) -> std::io::Result<()> {
@@ -1027,6 +1019,13 @@ impl PtyIoActorRunner {
                     ))
                 } else {
                     self.state = ActorState::Running;
+                    let mut queue = self
+                        .data_queue
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if !queue.closed {
+                        queue.accepting = true;
+                    }
                     Ok(())
                 };
                 let _ = reply.send(result);
@@ -2171,6 +2170,38 @@ mod tests {
         let mut buf = [0u8; 5];
         peer.read_exact(&mut buf).expect("peer receives after");
         assert_eq!(&buf, b"after");
+        handle.shutdown();
+    }
+
+    #[test]
+    fn rollback_reopens_input_after_the_caller_stopped_waiting() {
+        let (handle, mut peer, _read_rx) = actor_with_socket_pair(false);
+        handle
+            .begin_handoff(Duration::from_secs(1))
+            .expect("handoff quiesced");
+
+        let (reply_tx, reply_rx) = std_mpsc::channel();
+        drop(reply_rx);
+        handle
+            .control_tx
+            .send(PtyIoControlCommand::RollbackHandoff(reply_tx))
+            .expect("actor alive");
+        handle.wake_actor();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while handle
+            .try_write_user_input(Bytes::from_static(b"after"))
+            .is_err()
+        {
+            assert!(Instant::now() < deadline, "input stays blocked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut buf = [0u8; 5];
+        peer.read_exact(&mut buf).expect("peer receives after");
+        assert_eq!(&buf, b"after");
+        handle
+            .begin_handoff(Duration::from_secs(1))
+            .expect("a later handoff can start");
         handle.shutdown();
     }
 
