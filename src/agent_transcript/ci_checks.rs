@@ -7550,13 +7550,14 @@ mod tests {
 
         // Naming it before every read costs one poll each and never keeps the
         // polling alive once the naming stops.
+        let calls_before = calls.load(Ordering::SeqCst);
         for _ in 0..4 {
             clock.advance(Duration::from_secs(25));
             mentions[0].updated_ms += 1000;
             assert_eq!(read(&mentions), TranscriptCiCheckStatus::Failed);
         }
         let settled_calls = calls.load(Ordering::SeqCst);
-        assert_eq!(settled_calls, 7 * 3);
+        assert_eq!(settled_calls, calls_before + 4 * 3);
         for _ in 0..4 {
             clock.advance(Duration::from_secs(25));
             assert_eq!(read(&mentions), TranscriptCiCheckStatus::Failed);
