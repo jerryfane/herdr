@@ -154,7 +154,7 @@ fi
 
     def _run(
         self,
-        *,
+        *args: str,
         include_install_dir_on_path: bool = False,
         **overrides: str,
     ) -> subprocess.CompletedProcess[str]:
@@ -175,7 +175,7 @@ fi
             **overrides,
         }
         return subprocess.run(
-            ["/bin/sh", str(INSTALLER)],
+            ["/bin/sh", str(INSTALLER), *args],
             env=env,
             capture_output=True,
             text=True,
@@ -256,6 +256,24 @@ fi
             {},
             f"committed manifest points at assets outside {release_root}",
         )
+
+    def test_help_prints_usage_and_installs_nothing(self) -> None:
+        for flag in ("-h", "--help"):
+            with self.subTest(flag=flag):
+                result = self._run(flag)
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("Usage:", result.stdout)
+                self.assertEqual(self._command_log(), "")
+                self.assertFalse(self._installed_binary().exists())
+
+    def test_unknown_argument_is_refused_before_download(self) -> None:
+        result = self._run("--version")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unknown argument '--version'", result.stderr)
+        self.assertEqual(self._command_log(), "")
+        self.assertFalse(self._installed_binary().exists())
 
     def test_archived_asset_is_not_selected_for_current_build(self) -> None:
         result = self._run()
