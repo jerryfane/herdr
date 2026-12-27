@@ -131,8 +131,8 @@ impl AgentControls {
             .is_some_and(|registered| registered.generation == generation)
     }
 
-    /// Whether the terminal's cached topic list currently has any topic in an
-    /// active worker state (`Starting` or `Running`).
+    /// Whether a topic of the terminal's agent may be in an active worker
+    /// state (see [`ListCache::has_active_topics`]).
     pub(crate) fn has_active_topics(&self, terminal_id: &str) -> bool {
         self.entries
             .get(terminal_id)
@@ -231,6 +231,11 @@ struct ListState {
     stored: u64,
     /// The ticket of the last change applied to `list`.
     changed: u64,
+    /// The last change started a topic, which `list` may not have yet.
+    started: bool,
+    /// Up to this ticket the agent's changes were not followed: what is kept
+    /// from before says nothing about its topics now.
+    unfollowed: u64,
     /// Refresh rounds ended so far.
     rounds: u64,
     /// Why the last round did not answer, if it did not.
@@ -289,6 +294,12 @@ impl TopicList {
     }
 }
 
+impl ListState {
+    fn is_behind(&self) -> bool {
+        self.stored <= self.unfollowed || self.stored < self.changed
+    }
+}
+
 impl ListCache {
     fn lock(&self) -> std::sync::MutexGuard<'_, ListState> {
         self.state
@@ -300,9 +311,23 @@ impl ListCache {
         self.lock().list.clone()
     }
 
-    /// Whether any cached topic worker is currently `Starting` or `Running`.
+    /// Whether a topic worker is, or may be, `Starting` or `Running`: also
+    /// while the agent is being asked for a list that [`Self::is_behind`].
+    /// Once that ask failed, what the agent last told decides, and nothing
+    /// told counts as no active topic, so nobody waits for an answer that
+    /// never comes.
     pub(crate) fn has_active_topics(&self) -> bool {
-        self.lock().list.as_ref().is_some_and(|list| {
+        let state = self.lock();
+        if state.is_behind() && state.refreshing {
+            return true;
+        }
+        if state.stored.max(state.changed) <= state.unfollowed {
+            return false;
+        }
+        if state.started && state.stored < state.changed {
+            return true;
+        }
+        state.list.as_ref().is_some_and(|list| {
             list.topics.iter().any(|topic| {
                 matches!(
                     topic.state,
@@ -310,6 +335,19 @@ impl ListCache {
                 )
             })
         })
+    }
+
+    /// Whether the agent has yet to answer with its topics as they are now:
+    /// it never did, something changed since, or its changes were missed.
+    pub(crate) fn is_behind(&self) -> bool {
+        self.lock().is_behind()
+    }
+
+    /// The agent's changes were not followed until now: only a later answer
+    /// or change tells which topics are active.
+    pub(crate) fn mark_unfollowed(&self) {
+        let mut state = self.lock();
+        state.unfollowed = state.seq;
     }
 
     /// Fill an empty cache with `list`; what the cache holds afterwards.
@@ -469,6 +507,15 @@ impl ListCache {
         let mut state = self.lock();
         state.seq += 1;
         state.changed = state.seq;
+        match reason {
+            AgentTopicChangeReason::Spawned | AgentTopicChangeReason::TurnStarted => {
+                state.started = true;
+            }
+            AgentTopicChangeReason::TurnSettled
+            | AgentTopicChangeReason::Closed
+            | AgentTopicChangeReason::StartFailed => state.started = false,
+            _ => {}
+        }
         let Some(list) = state.list.as_mut() else {
             return;
         };
@@ -859,5 +906,19 @@ mod tests {
         assert!(!cache.has_active_topics(), "all topics settled or closed");
         cache.apply_change("a", AgentTopicChangeReason::TurnStarted);
         assert!(cache.has_active_topics(), "topic a started running again");
+    }
+
+    #[test]
+    fn a_started_topic_the_kept_list_lacks_is_active_until_it_settles() {
+        let cache = ListCache::default();
+        keep(&cache, answer(vec![topic("a", AgentTopicState::Idle)], 1));
+        cache.apply_change("b", AgentTopicChangeReason::Spawned);
+        assert!(cache.begin_refresh());
+        assert!(cache.has_active_topics(), "the agent is being asked");
+        cache.refresh_failed(failure());
+        assert!(!cache.end_refresh());
+        assert!(cache.has_active_topics(), "topic b started");
+        cache.apply_change("b", AgentTopicChangeReason::TurnSettled);
+        assert!(!cache.has_active_topics());
     }
 }

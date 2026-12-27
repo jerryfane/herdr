@@ -1522,7 +1522,8 @@ impl App {
     /// (`[topics] omp_binary`, plus `--config <omp_config>`) or back on the stock
     /// omp, resuming the same session through `agent.restart`. The choice is
     /// recorded on the terminal and persisted, so every later relaunch keeps it.
-    /// With `when_idle`, a working or blocked agent keeps its turn: the choice
+    /// With `when_idle`, a working or blocked agent keeps its turn, and so do its
+    /// topics, also while the agent has yet to tell which ones run: the choice
     /// waits as `topics_switch_pending`; [`Self::arm_idle_topics_switches`] arms it
     /// at the agent's next idle transition and [`Self::apply_due_topics_switches`]
     /// relaunches it once that stays quiet. Every call replaces a
@@ -1559,9 +1560,6 @@ impl App {
         };
         let saved = terminal.agent_topics_enabled;
         let pending = terminal.topics_switch_pending;
-        // Mid-turn by the busy/idle signal agent status reports (working or blocked),
-        // a prompt still being submitted, or input typed since its turn began.
-        let busy = !self.topics_switch_quiet(terminal);
         let terminal_id = terminal.id.clone();
         if params.enabled == saved && params.enabled == running {
             // Already there: a pending switch away from it is cancelled.
@@ -1579,13 +1577,23 @@ impl App {
             self.set_topics_switch_pending(&terminal_id, None);
             return self.topics_switched(id, &params.target, true, true, false);
         }
-        if params.when_idle && busy {
-            // Never cut a running turn (Inbox or active topic worker): relaunch
-            // once the agent and its topics are idle and quiet.
-            self.set_topics_switch_pending(&terminal_id, Some(params.enabled));
+        if params.when_idle {
             #[cfg(unix)]
-            self.ensure_following_topic_changes(terminal_id.as_str());
-            return self.topics_switched(id, &params.target, true, running, true);
+            self.learn_topics_for_switch(terminal_id.as_str());
+            // Mid-turn by the busy/idle signal agent status reports (working or
+            // blocked), a prompt still being submitted, input typed since its turn
+            // began, or a topic that is or may be running.
+            let busy = self
+                .state
+                .terminals
+                .get(&terminal_id)
+                .is_some_and(|terminal| !self.topics_switch_quiet(terminal));
+            if busy {
+                // Never cut a running turn (Inbox or active topic worker): relaunch
+                // once the agent and its topics are idle and quiet.
+                self.set_topics_switch_pending(&terminal_id, Some(params.enabled));
+                return self.topics_switched(id, &params.target, true, running, true);
+            }
         }
         let restart = AgentRestartParams {
             target: params.target,
@@ -1667,8 +1675,8 @@ impl App {
             .map(crate::terminal::TerminalRuntime::user_input_mark)
     }
 
-    /// Whether any cached topic worker for `terminal_id` is currently starting
-    /// or running a turn.
+    /// Whether a topic worker for `terminal_id` is, or may be, starting or
+    /// running a turn.
     fn has_active_topic_workers(&self, terminal_id: &crate::terminal::TerminalId) -> bool {
         #[cfg(unix)]
         {
@@ -1683,7 +1691,7 @@ impl App {
 
     /// Whether a Topics relaunch would cut nothing now: the agent reports idle, no
     /// prompt submission is unresolved (an `agent.prompt` whose delayed Enter is
-    /// pending, or a brokered prompt), no cached topic worker is starting or
+    /// pending, or a brokered prompt), no topic worker is or may be starting or
     /// running, and nothing was written to its pane since it was last reported
     /// working or blocked. Such input may be a prompt the agent has not picked up
     /// yet, or text sitting unsent in its composer; either way the switch waits
@@ -10581,6 +10589,8 @@ How is Antigravity doing this session? (optional)
             },
         );
         let control = app.agent_controls.handle(terminal_id.as_str()).unwrap();
+        // Its topic changes are followed, so the kept list is current.
+        assert!(control.updates.claim());
         let make_topic = |id: &str, state: AgentTopicState| AgentTopicInfo {
             topic_id: id.into(),
             title: id.into(),
