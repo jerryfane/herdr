@@ -3,10 +3,12 @@
 pub mod support;
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::net::UnixStream;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread;
@@ -2139,6 +2141,158 @@ fn live_handoff_bad_expected_protocol_rolls_back_old_server() {
     );
     drop(spawned);
     cleanup_test_base(&base);
+}
+
+/// Plays the old server to a real import server that must refuse: sends a manifest with
+/// one pane next to an empty session and, once that is `validated`, a file descriptor
+/// for the pane. Returns all the import server answered, and its log.
+fn refused_import(pane: serde_json::Value) -> (String, String) {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    fs::create_dir_all(&config_home).unwrap();
+    fs::create_dir_all(&runtime_dir).unwrap();
+    let handoff_socket = base.join("handoff.sock");
+    let listener = UnixListener::bind(&handoff_socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let mut importer = Command::new(env!("CARGO_BIN_EXE_herdr"))
+        .args(["server", "--handoff-import"])
+        .arg(&handoff_socket)
+        .arg("token")
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("HERDR_SOCKET_PATH", runtime_dir.join("herdr.sock"))
+        .env(
+            "HERDR_CLIENT_SOCKET_PATH",
+            runtime_dir.join("herdr-client.sock"),
+        )
+        .env_remove("HERDR_SESSION")
+        .env_remove("HERDR_STARTUP_CWD")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    register_spawned_herdr_pid(Some(importer.id()));
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(err) if err.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => panic!("the import server did not connect: {err}"),
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut answers = BufReader::new(&stream);
+    let mut token = String::new();
+    answers.read_line(&mut token).unwrap();
+    assert_eq!(token, "token\n");
+
+    let manifest = serde_json::json!({
+        "version": 1,
+        "source_version": "test",
+        "source_protocol": 1,
+        "snapshot": {"workspaces": [], "active": null, "selected": 0},
+        "panes": [pane],
+    });
+    (&stream)
+        .write_all(format!("{manifest}\n").as_bytes())
+        .unwrap();
+    let mut answered = String::new();
+    answers.read_line(&mut answered).unwrap();
+    if answered == "validated\n" {
+        send_fd(&stream, &fs::File::open("/dev/null").unwrap());
+    }
+    answers.read_to_string(&mut answered).unwrap();
+
+    importer.wait().unwrap();
+    unregister_spawned_herdr_pid(Some(importer.id()));
+    let log = fs::read_to_string(config_home.join("herdr-dev/herdr-server.log")).unwrap();
+    cleanup_test_base(&base);
+    (answered, log)
+}
+
+fn send_fd(stream: &UnixStream, file: &fs::File) {
+    let fd = file.as_raw_fd();
+    let fd_bytes = std::mem::size_of_val(&fd);
+    let mut byte = b'F';
+    let mut iov = libc::iovec {
+        iov_base: (&raw mut byte).cast(),
+        iov_len: 1,
+    };
+    // SAFETY: `msg` points only at `iov` and `control`, which outlive the call, and
+    // `control` has room for one header with one descriptor.
+    let sent = unsafe {
+        let mut control = vec![0u8; libc::CMSG_SPACE(fd_bytes as u32) as usize];
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &raw mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = control.len() as _;
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(fd_bytes as u32) as _;
+        std::ptr::copy_nonoverlapping(
+            (&raw const fd).cast::<u8>(),
+            libc::CMSG_DATA(cmsg),
+            fd_bytes,
+        );
+        libc::sendmsg(stream.as_raw_fd(), &msg, 0)
+    };
+    assert_eq!(sent, 1, "{}", std::io::Error::last_os_error());
+}
+
+/// #1163: serde_json quotes the value it could not read, and the manifest holds what
+/// the panes show.
+#[test]
+fn live_handoff_refusal_of_an_unreadable_manifest_leaks_no_pane_text() {
+    let private = "text-from-a-private-pane";
+    let (answered, log) = refused_import(serde_json::json!({
+        "pane_id": 1,
+        "child_pid": 999_999_999,
+        "rows": 24,
+        "cols": 80,
+        "cell_width_px": 0,
+        "cell_height_px": 0,
+        "agent_state": private,
+    }));
+
+    let reason = "can't read the handoff manifest (data error at line 1 column ";
+    assert!(
+        answered.starts_with(&format!("rejected {reason}")),
+        "{answered}"
+    );
+    assert!(!answered.contains(private), "{answered}");
+    assert!(log.contains(reason), "{log}");
+    assert!(!log.contains(private), "{log}");
+}
+
+/// #1164: the session doesn't have the pane, so restoring fails after `validated`. The
+/// old server must get the reason, once, and not just the end of the stream.
+#[test]
+fn live_handoff_restore_failure_tells_the_old_server_why() {
+    let (answered, _) = refused_import(serde_json::json!({
+        "pane_id": 1,
+        "child_pid": 999_999_999,
+        "rows": 24,
+        "cols": 80,
+        "cell_width_px": 0,
+        "cell_height_px": 0,
+    }));
+
+    assert_eq!(
+        answered,
+        "validated\nrejected handoff import did not consume 1 pane runtime(s)\n"
+    );
 }
 
 fn live_handoff_import_failure_rolls_back_old_server_at(failure_point: &str) {
