@@ -852,6 +852,25 @@ pub use windows::*;
 #[cfg(not(windows))]
 pub(crate) use process_cwd as pane_process_cwd;
 
+/// Whether the processes of a pane can still be found once its shell has ended.
+#[cfg(not(windows))]
+pub const SESSION_OUTLIVES_SHELL: bool = true;
+
+/// Keeps process ids from being given to other processes. Only Windows can do that.
+#[cfg(not(windows))]
+#[derive(Debug)]
+pub struct ProcessHold;
+
+#[cfg(not(windows))]
+pub fn hold_processes(_pids: &[u32]) -> ProcessHold {
+    ProcessHold
+}
+
+#[cfg(not(windows))]
+pub fn hold_session(child_pid: u32) -> (Vec<u32>, ProcessHold) {
+    (session_processes(child_pid), ProcessHold)
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 mod fallback;
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
