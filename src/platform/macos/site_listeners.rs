@@ -316,8 +316,7 @@ fn read_procargs2(pid: u32) -> Option<Vec<u8>> {
             0,
         )
     } != 0
-        || size < 4
-        || size > 512 * 1024
+        || !(4..=512 * 1024).contains(&size)
     {
         return None;
     }
