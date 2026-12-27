@@ -5994,7 +5994,9 @@ fn claude_codex_and_antigravity_hooks_emit_reply_hint_only_when_hosted_and_enabl
     let _lock = integration_env_lock();
     let base = unique_base();
     fs::create_dir_all(&base).unwrap();
-    let sock_path = base.join("herdr.sock");
+    // A short fixed root: macOS's temp dir is too long for a socket path.
+    let sock_path = PathBuf::from(format!("/tmp/herdr-hint-{}.sock", std::process::id()));
+    let _ = fs::remove_file(&sock_path);
     let listener = UnixListener::bind(&sock_path).unwrap();
     listener.set_nonblocking(false).unwrap();
 
@@ -6200,5 +6202,6 @@ fn claude_codex_and_antigravity_hooks_emit_reply_hint_only_when_hosted_and_enabl
         let _ = client.write_all(b"{\"method\":\"shutdown\"}\n");
     }
     let _ = server.join();
+    let _ = fs::remove_file(&sock_path);
     let _ = fs::remove_dir_all(base);
 }
