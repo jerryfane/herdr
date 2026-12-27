@@ -6147,26 +6147,31 @@ fn omp_new_session_in_agent_with_prior_turns_returns_empty_page_and_relocation_k
 
     let mut terminal =
         TerminalState::new(crate::terminal::TerminalId::alloc(), parent.to_path_buf());
+    terminal.set_detected_state(Some(crate::detect::Agent::Omp), AgentState::Idle);
     let old_ref = AgentSessionRef::path(old_path.display().to_string()).unwrap();
 
     // Agent runs multiple turns on old_path: turn end marks old_path as having content.
-    terminal.set_hook_authority_with_session_ref(
-        "herdr:omp".into(),
-        "omp".into(),
-        AgentState::Working,
-        None,
-        Some(old_ref.clone()),
-        Some(1),
-    );
+    assert!(terminal
+        .set_hook_authority_with_session_ref(
+            "herdr:omp".into(),
+            "omp".into(),
+            AgentState::Working,
+            None,
+            Some(old_ref.clone()),
+            Some(1),
+        )
+        .is_some());
     assert!(!terminal.omp_session_known_to_have_content(&old_path));
-    terminal.set_hook_authority_with_session_ref(
-        "herdr:omp".into(),
-        "omp".into(),
-        AgentState::Idle,
-        None,
-        Some(old_ref.clone()),
-        Some(2),
-    );
+    assert!(terminal
+        .set_hook_authority_with_session_ref(
+            "herdr:omp".into(),
+            "omp".into(),
+            AgentState::Idle,
+            None,
+            Some(old_ref.clone()),
+            Some(2),
+        )
+        .is_some());
     assert!(terminal.omp_session_known_to_have_content(&old_path));
 
     // Relocating old_path -> moved_path keeps the known-content mark on moved_path.
