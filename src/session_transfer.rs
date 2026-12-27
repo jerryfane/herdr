@@ -1264,29 +1264,17 @@ fn codex_visible_user_event_texts_streamed(
             continue;
         }
         if let Ok(value) = serde_json::from_slice::<Value>(&raw) {
-            // Same predicate and normalisation as codex_visible_user_event_texts, so
-            // the streamed pass cannot drift from the buffered one.
-            if value.get("type").and_then(Value::as_str) == Some("event_msg")
-                && value
-                    .get("payload")
-                    .and_then(|payload| payload.get("type"))
-                    .and_then(Value::as_str)
-                    == Some("user_message")
+            // A malformed event is reported by the main pass.
+            if let Ok(Some(text)) =
+                codex_visible_user_event_text(line_number, &value, &mut OmissionSummary::default())
             {
-                if let Some(message) = value
-                    .get("payload")
-                    .and_then(|payload| payload.get("message"))
-                    .and_then(Value::as_str)
-                {
-                    let normalised = message.replace("\r\n", "\n");
-                    // RETAIN ONLY WHAT WE SENT. Round 6: inserting every distinct
-                    // external string let an untrusted file set the memory budget —
-                    // a destination for one expected message could carry arbitrarily
-                    // many unique sub-limit events and exhaust memory before the
-                    // guarded pass began. An event we never sent pairs with nothing.
-                    if expected_texts.contains(normalised.as_str()) {
-                        texts.insert(normalised);
-                    }
+                // RETAIN ONLY WHAT WE SENT. Round 6: inserting every distinct
+                // external string let an untrusted file set the memory budget —
+                // a destination for one expected message could carry arbitrarily
+                // many unique sub-limit events and exhaust memory before the
+                // guarded pass began. An event we never sent pairs with nothing.
+                if expected_texts.contains(text.as_str()) {
+                    texts.insert(text);
                 }
             }
         }
@@ -2245,7 +2233,7 @@ fn opens_user_turn(value: &Value, kind: HarnessKind) -> bool {
         // its own parser and never reaches this record-oriented window alignment.
         HarnessKind::Omp => return false,
         // An empty visible-event set is correct for a SINGLE record: a response_item
-        // that needs pairing with a user_message elsewhere is exactly the record we
+        // that needs pairing with a user event elsewhere is exactly the record we
         // must not resume from, so failing to pair it here is the right answer.
         HarnessKind::Codex => parse_codex_record(
             1,
@@ -2292,11 +2280,11 @@ fn parse_jsonl_snapshot(
     kind: HarnessKind,
 ) -> Result<CanonicalTranscript, TransferError> {
     let bytes = &snapshot.bytes;
-    // Codex persists hidden runtime context in role=user response items. The
-    // user_message events are the records its own UI exposes as submitted user
-    // turns, so collect their texts from this same immutable byte snapshot and
+    // Codex persists hidden runtime context in role=user response items. Its
+    // user events are the records its own UI exposes as submitted user turns,
+    // so collect their texts from this same immutable byte snapshot and
     // require every response-item user message to be either paired with one or
-    // a recognized runtime context envelope.
+    // recognized runtime context.
     let codex_visible_user_events = if kind == HarnessKind::Codex {
         codex_visible_user_event_texts(bytes)?
     } else {
@@ -2376,24 +2364,11 @@ fn codex_visible_user_event_texts(
                 line: line_number,
                 message: err.to_string(),
             })?;
-        if value.get("type").and_then(Value::as_str) != Some("event_msg")
-            || value
-                .get("payload")
-                .and_then(|payload| payload.get("type"))
-                .and_then(Value::as_str)
-                != Some("user_message")
-        {
-            continue;
-        }
-        let message = value
-            .get("payload")
-            .and_then(|payload| payload.get("message"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| TransferError::AmbiguousRecord {
-                line: line_number,
-                message: "Codex user_message event has no string message".to_string(),
-            })?;
-        messages.insert(message.replace("\r\n", "\n"));
+        messages.extend(codex_visible_user_event_text(
+            line_number,
+            &value,
+            &mut OmissionSummary::default(),
+        )?);
     }
     Ok(messages)
 }
@@ -2919,13 +2894,13 @@ fn parse_codex_response_item(
                         omissions.metadata_records += 1;
                         return Ok(());
                     }
-                    if codex_hidden_user_context(&text) {
+                    if codex_labelled_runtime_context(payload) || codex_hidden_user_context(&text) {
                         omissions.system_records += 1;
                         return Ok(());
                     }
                     return Err(TransferError::AmbiguousRecord {
                         line,
-                        message: "Codex role=user response item has no matching visible user_message event"
+                        message: "Codex role=user response item has no matching visible user event"
                             .to_string(),
                     });
                 }
@@ -2977,6 +2952,27 @@ fn parse_codex_event_message(
     messages: &mut Vec<VisibleMessage>,
     omissions: &mut OmissionSummary,
 ) -> Result<(), TransferError> {
+    match codex_visible_user_event_text(line, value, omissions)? {
+        Some(text) => push_visible_message(messages, VisibleRole::User, &text),
+        None => {
+            omissions.metadata_records += 1;
+            Ok(())
+        }
+    }
+}
+
+/// The text of a turn the user submitted, or `None` for any other record.
+///
+/// A Codex thread records these turns in one of two ways, never both: as `user_message`
+/// events, or, with `history_mode` "paginated", as completed `UserMessage` items.
+fn codex_visible_user_event_text(
+    line: usize,
+    value: &Value,
+    omissions: &mut OmissionSummary,
+) -> Result<Option<String>, TransferError> {
+    if value.get("type").and_then(Value::as_str) != Some("event_msg") {
+        return Ok(None);
+    }
     let payload = value
         .get("payload")
         .and_then(Value::as_object)
@@ -2984,31 +2980,55 @@ fn parse_codex_event_message(
             line,
             message: "Codex event message has no payload".to_string(),
         })?;
-    if payload.get("type").and_then(Value::as_str) != Some("user_message") {
-        omissions.metadata_records += 1;
-        return Ok(());
-    }
-    let message = payload
-        .get("message")
-        .and_then(Value::as_str)
-        .ok_or_else(|| TransferError::AmbiguousRecord {
-            line,
-            message: "Codex user_message event has no string message".to_string(),
-        })?;
-    for key in ["images", "local_images", "audio", "local_audio"] {
-        omissions.attachment_records += payload
-            .get(key)
+    let any_elements = |elements: Option<&Value>| {
+        elements
             .and_then(Value::as_array)
-            .map_or(0, Vec::len) as u64;
+            .is_some_and(|elements| !elements.is_empty())
+    };
+    match payload.get("type").and_then(Value::as_str) {
+        Some("user_message") => {
+            let message = payload
+                .get("message")
+                .and_then(Value::as_str)
+                .ok_or_else(|| TransferError::AmbiguousRecord {
+                    line,
+                    message: "Codex user_message event has no string message".to_string(),
+                })?;
+            for key in ["images", "local_images", "audio", "local_audio"] {
+                omissions.attachment_records += payload
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len) as u64;
+            }
+            if any_elements(payload.get("text_elements")) {
+                omissions.unsupported_blocks += 1;
+            }
+            Ok(Some(message.replace("\r\n", "\n")))
+        }
+        Some("item_completed") => {
+            let Some(item) = payload
+                .get("item")
+                .and_then(Value::as_object)
+                .filter(|item| item.get("type").and_then(Value::as_str) == Some("UserMessage"))
+            else {
+                return Ok(None);
+            };
+            let text = codex_message_text(line, item, omissions)?;
+            if item
+                .get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|blocks| {
+                    blocks
+                        .iter()
+                        .any(|block| any_elements(block.get("text_elements")))
+                })
+            {
+                omissions.unsupported_blocks += 1;
+            }
+            Ok(Some(text))
+        }
+        _ => Ok(None),
     }
-    if payload
-        .get("text_elements")
-        .and_then(Value::as_array)
-        .is_some_and(|elements| !elements.is_empty())
-    {
-        omissions.unsupported_blocks += 1;
-    }
-    push_visible_message(messages, VisibleRole::User, message)
 }
 
 fn codex_message_text(
@@ -3040,9 +3060,8 @@ fn codex_message_text(
                     }
                 })?)
             }
-            "input_image" | "output_image" | "image" | "input_file" => {
-                omissions.attachment_records += 1
-            }
+            "input_image" | "output_image" | "image" | "local_image" | "audio" | "local_audio"
+            | "input_file" => omissions.attachment_records += 1,
             _ if !contains_possible_visible_content(block) => omissions.unsupported_blocks += 1,
             _ => {
                 return Err(TransferError::AmbiguousRecord {
@@ -3053,6 +3072,27 @@ fn codex_message_text(
         }
     }
     Ok(text.replace("\r\n", "\n"))
+}
+
+/// Whether Codex itself labelled every content block of a role=user item as context it added.
+///
+/// Newer versions label each block they write: what the user sent is `user.*`, and `unknown`
+/// (or an empty label) says nothing about where the block came from.
+fn codex_labelled_runtime_context(payload: &serde_json::Map<String, Value>) -> bool {
+    let labels = payload
+        .get("internal_chat_message_metadata_passthrough")
+        .and_then(|metadata| metadata.get("content_item_kinds"))
+        .and_then(Value::as_array);
+    let blocks = payload.get("content").and_then(Value::as_array);
+    labels.zip(blocks).is_some_and(|(labels, blocks)| {
+        !labels.is_empty()
+            && labels.len() == blocks.len()
+            && labels.iter().all(|label| {
+                label.as_str().is_some_and(|label| {
+                    !matches!(label, "" | "unknown") && !label.starts_with("user.")
+                })
+            })
+    })
 }
 
 fn codex_hidden_user_context(text: &str) -> bool {
@@ -4659,22 +4699,69 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// A paginated Codex thread keeps the submitted turn as a completed item and labels the
+    /// context it adds itself. The same file is read as a source and as a destination.
     #[test]
-    fn codex_parser_rejects_an_unpaired_ordinary_role_user_record() {
-        let root = temp_root("codex-unpaired-user");
+    fn codex_parser_reads_user_turns_kept_as_completed_items() {
+        let root = temp_root("codex-completed-items");
         let path = root.join("rollout-thread.jsonl");
         write_fixture(
             &path,
             &[
-                json!({"type":"session_meta","payload":{"id":"thread"}}),
-                json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"possibly visible"}]}}),
+                json!({"type":"session_meta","payload":{"id":"thread","history_mode":"paginated"}}),
+                json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+                    {"type":"input_text","text":"<recommended_plugins>\nhidden\n</recommended_plugins>"},
+                    {"type":"input_text","text":"<environment_context>hidden</environment_context>"},
+                ],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["plugins.recommendations","environments.environment_context"]}}}),
+                json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"first\r\nsecond"}],
+                    "internal_chat_message_metadata_passthrough":{"content_item_kinds":["user.text"]}}}),
+                json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"item-1",
+                    "content":[{"type":"text","text":"first\r\nsecond","text_elements":[]}]}}}),
+                json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"item-2",
+                    "content":[{"type":"Text","text":"answer"}]}}}),
+                json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}}),
             ],
         );
+        let expected = vec![
+            VisibleMessage {
+                role: VisibleRole::User,
+                text: "first\nsecond".into(),
+            },
+            VisibleMessage {
+                role: VisibleRole::Assistant,
+                text: "answer".into(),
+            },
+        ];
 
-        assert!(matches!(
-            read_transcript(HarnessKind::Codex, &root, &path),
-            Err(TransferError::AmbiguousRecord { .. })
-        ));
+        let source = read_transcript(HarnessKind::Codex, &root, &path).unwrap();
+        assert_eq!(source.messages, expected);
+        assert_eq!(source.omissions.system_records, 1);
+        read_destination_transcript(HarnessKind::Codex, &root, &path, &expected).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn codex_parser_rejects_an_unpaired_ordinary_role_user_record() {
+        let root = temp_root("codex-unpaired-user");
+        let path = root.join("rollout-thread.jsonl");
+        for labels in [json!(null), json!(["user.text"]), json!(["unknown"])] {
+            write_fixture(
+                &path,
+                &[
+                    json!({"type":"session_meta","payload":{"id":"thread"}}),
+                    json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"possibly visible"}],
+                        "internal_chat_message_metadata_passthrough":{"content_item_kinds":labels}}}),
+                ],
+            );
+
+            assert!(
+                matches!(
+                    read_transcript(HarnessKind::Codex, &root, &path),
+                    Err(TransferError::AmbiguousRecord { .. })
+                ),
+                "{labels}"
+            );
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
