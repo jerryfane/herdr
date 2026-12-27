@@ -67,7 +67,6 @@ const LOCAL_CLAUDE_COMMANDS: &[&str] = &[
     "/help",
     "/hooks",
     "/ide",
-    "/init",
     "/install-github-app",
     "/login",
     "/logout",
