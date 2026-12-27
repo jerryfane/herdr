@@ -43,6 +43,10 @@ pub use priority::raise_server_priority;
 pub(crate) use priority::{configure_pty_command, prepare_server_thread, reset_child_priority};
 mod systemd;
 pub(crate) use systemd::{show_own_systemd_unit, systemd_notify, systemd_notify_barrier};
+mod site_listeners;
+pub(crate) use site_listeners::{
+    discover_pane_loopback_listeners, own_listening_ports, verify_loopback_listener,
+};
 
 const WSL_MARKER_ENV_VARS: &[&str] = &["WSL_DISTRO_NAME", "WSL_INTEROP"];
 const PROCESS_DETECTION_ENV_VAR: &str = "HERDR_PROCESS_DETECTION";

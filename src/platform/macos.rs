@@ -42,6 +42,10 @@ mod input_tests;
 
 mod input;
 pub(crate) use input::PtyInputGuard;
+mod site_listeners;
+pub(crate) use site_listeners::{
+    discover_pane_loopback_listeners, own_listening_ports, verify_loopback_listener,
+};
 
 pub(crate) fn config_file_link_count(path: &Path) -> std::io::Result<u64> {
     use std::os::unix::fs::MetadataExt;

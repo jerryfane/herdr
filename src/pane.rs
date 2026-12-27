@@ -214,7 +214,20 @@ impl PaneLaunchEnv {
     }
 }
 
-fn apply_pane_launch_env(cmd: &mut CommandBuilder, launch_env: &PaneLaunchEnv) {
+fn generate_pane_site_token() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(32);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn apply_pane_launch_env(cmd: &mut CommandBuilder, launch_env: &PaneLaunchEnv, site_token: &str) {
     #[cfg(unix)]
     crate::platform::ssh_agent::apply_pane_env(cmd);
     // A new pane is not a child agent of the process that started the server.
@@ -257,7 +270,11 @@ fn apply_pane_launch_env(cmd: &mut CommandBuilder, launch_env: &PaneLaunchEnv) {
     crate::integration::apply_pane_base_env(cmd);
     crate::platform::apply_pane_runtime_marker(cmd);
     match &launch_env.identity {
-        PaneLaunchIdentity::Inherit => {}
+        PaneLaunchIdentity::Inherit => {
+            if !site_token.is_empty() {
+                cmd.env(crate::integration::HERDR_PANE_SITE_TOKEN_ENV_VAR, site_token);
+            }
+        }
         PaneLaunchIdentity::Managed {
             workspace_id,
             tab_id,
@@ -266,9 +283,13 @@ fn apply_pane_launch_env(cmd: &mut CommandBuilder, launch_env: &PaneLaunchEnv) {
             cmd.env(crate::integration::HERDR_WORKSPACE_ID_ENV_VAR, workspace_id);
             cmd.env(crate::integration::HERDR_TAB_ID_ENV_VAR, tab_id);
             cmd.env(crate::integration::HERDR_PANE_ID_ENV_VAR, pane_id);
+            if !site_token.is_empty() {
+                cmd.env(crate::integration::HERDR_PANE_SITE_TOKEN_ENV_VAR, site_token);
+            }
         }
         PaneLaunchIdentity::OmitPane => {
             cmd.env_remove(crate::integration::HERDR_PANE_ID_ENV_VAR);
+            cmd.env_remove(crate::integration::HERDR_PANE_SITE_TOKEN_ENV_VAR);
         }
     }
 }
@@ -286,6 +307,8 @@ struct SpawnInitialState<'a> {
     windows_powershell_prompt_cwd_reporting: bool,
     /// Who the pane is fenced as.
     fence: &'a crate::fence::FenceIdentity,
+    /// Random per-pane-start token placed in `HERDR_PANE_SITE_TOKEN`.
+    site_token: &'a str,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1773,6 +1796,10 @@ pub struct PaneRuntime {
     /// Cleared in `Drop` (before `io.shutdown()`) so any direct-input handle
     /// stops immediately when the runtime is removed, replaced, or dropped.
     input_alive: Arc<AtomicBool>,
+    /// Random 128-bit per-pane-start token placed in `HERDR_PANE_SITE_TOKEN`
+    /// so detached child listeners can be matched to this pane together with
+    /// this server's `HERDR_SOCKET_PATH`.
+    site_token: String,
     // Task handles for deterministic shutdown
     compression: TerminalCompressionTask,
     detect_handle: Option<tokio::task::AbortHandle>,
@@ -3199,8 +3226,9 @@ impl PaneRuntime {
             uses_windows_powershell_pane_shell(shell_config);
         let mut cmd = pane_shell_command_builder(shell_config)?;
         cmd.cwd(crate::platform::normalize_cwd_for_launch(&cwd));
+        let site_token = generate_pane_site_token();
         apply_pane_terminal_env(&mut cmd);
-        apply_pane_launch_env(&mut cmd, launch_env);
+        apply_pane_launch_env(&mut cmd, launch_env, &site_token);
         Self::spawn_command_builder(
             pane_id,
             rows,
@@ -3218,6 +3246,7 @@ impl PaneRuntime {
                 history_ansi: initial_history_ansi,
                 windows_powershell_prompt_cwd_reporting,
                 fence: &launch_env.fence,
+                site_token: &site_token,
             },
             AgentDetection::Enabled,
         )
@@ -3242,8 +3271,9 @@ impl PaneRuntime {
     ) -> std::io::Result<Self> {
         let mut cmd = crate::platform::pane_custom_command_pty_builder(command);
         cmd.cwd(crate::platform::normalize_cwd_for_launch(&cwd));
+        let site_token = generate_pane_site_token();
         apply_pane_terminal_env(&mut cmd);
-        apply_pane_launch_env(&mut cmd, launch_env);
+        apply_pane_launch_env(&mut cmd, launch_env, &site_token);
         Self::spawn_command_builder(
             pane_id,
             rows,
@@ -3261,6 +3291,7 @@ impl PaneRuntime {
                 history_ansi: None,
                 windows_powershell_prompt_cwd_reporting: false,
                 fence: &launch_env.fence,
+                site_token: &site_token,
             },
             agent_detection,
         )
@@ -3294,8 +3325,9 @@ impl PaneRuntime {
             cmd.arg(arg);
         }
         cmd.cwd(crate::platform::normalize_cwd_for_launch(&cwd));
+        let site_token = generate_pane_site_token();
         apply_pane_terminal_env(&mut cmd);
-        apply_pane_launch_env(&mut cmd, launch_env);
+        apply_pane_launch_env(&mut cmd, launch_env, &site_token);
         Self::spawn_command_builder(
             pane_id,
             rows,
@@ -3313,6 +3345,7 @@ impl PaneRuntime {
                 history_ansi: None,
                 windows_powershell_prompt_cwd_reporting: false,
                 fence: &launch_env.fence,
+                site_token: &site_token,
             },
             agent_detection,
         )
@@ -3518,6 +3551,7 @@ impl PaneRuntime {
             epoch,
             user_input_seq: Arc::new(AtomicU64::new(0)),
             input_alive: Arc::new(AtomicBool::new(true)),
+            site_token: String::new(),
             detect_handle: Some(detect_handle),
         })
     }
@@ -4234,6 +4268,7 @@ impl PaneRuntime {
             epoch,
             user_input_seq: Arc::new(AtomicU64::new(0)),
             input_alive: Arc::new(AtomicBool::new(true)),
+            site_token: initial_state.site_token.to_string(),
             detect_handle,
         })
     }
@@ -4977,6 +5012,10 @@ impl PaneRuntime {
         (pid > 0).then_some(pid)
     }
 
+    pub fn site_token(&self) -> Option<&str> {
+        (!self.site_token.is_empty()).then_some(self.site_token.as_str())
+    }
+
     /// The process group controlling the pane PTY, read from the shell process. Asking the PTY
     /// actor instead costs two thread switches per pane, which the main loop spends waiting
     /// when the host is busy; it answers only once the shell is gone.
@@ -5273,6 +5312,7 @@ impl PaneRuntime {
                 epoch: next_pane_epoch(),
                 user_input_seq: Arc::new(AtomicU64::new(0)),
                 input_alive: Arc::new(AtomicBool::new(true)),
+                site_token: String::new(),
                 detect_handle: Some(tokio::spawn(async {}).abort_handle()),
             },
             rx,
@@ -5559,7 +5599,17 @@ mod tests {
             )],
             ..PaneLaunchEnv::default()
         };
-        apply_pane_launch_env(&mut cmd, &launch_env);
+        apply_pane_launch_env(&mut cmd, &launch_env, "test-site-token");
+        assert_eq!(
+            cmd.get_env(crate::integration::HERDR_PANE_SITE_TOKEN_ENV_VAR)
+                .and_then(std::ffi::OsStr::to_str),
+            Some("test-site-token"),
+            "every spawned pane must receive its random per-pane-start site token"
+        );
+        let gen1 = generate_pane_site_token();
+        let gen2 = generate_pane_site_token();
+        assert_eq!(gen1.len(), 32);
+        assert_ne!(gen1, gen2, "per-pane site tokens must be random");
 
         // The selected account reaches the child ...
         assert_eq!(
