@@ -233,7 +233,8 @@ pub struct GramListParams {
     pub caller_occupant: Option<super::OccupantIdentity>,
     /// Internal only: set by the owner-browser gate (`owner_gate`) so
     /// `gram.list` omits `reply_target` on relayed/remote rows that an owner
-    /// browser is forbidden from replying to. Never read from the wire.
+    /// browser is forbidden from replying to, and answers
+    /// `reply_allowed: false` on relayed rows. Never read from the wire.
     #[serde(skip)]
     #[schemars(skip)]
     pub local_only: bool,
@@ -488,6 +489,11 @@ pub struct GramMessageInfo {
     /// (for example a non-agent script or systemd unit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_target: Option<String>,
+    /// `false` when `gram.post` from this owner browser session refuses every
+    /// reply to this message (a Gram relayed from another machine), so the
+    /// client offers none. Absent otherwise, and from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_allowed: Option<bool>,
 }
 
 /// Where an effective Gram relay setting came from.
