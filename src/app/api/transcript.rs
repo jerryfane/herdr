@@ -49,6 +49,16 @@ impl Drop for InFlightImageGuard {
     }
 }
 
+fn external_format_for_agent(
+    agent: crate::detect::Agent,
+) -> Option<agent_transcript::external::ExternalFormat> {
+    match agent {
+        crate::detect::Agent::Claude => Some(agent_transcript::external::ExternalFormat::Claude),
+        crate::detect::Agent::Codex => Some(agent_transcript::external::ExternalFormat::Codex),
+        _ => None,
+    }
+}
+
 /// The session file the terminal's report of `session_ref` names, else the
 /// reference itself when it is a path.
 pub(crate) fn reported_session_path(
@@ -309,37 +319,26 @@ impl App {
                         .ok_or("the agent has not reported a session file")?;
                     return Ok(TranscriptKind::Omp { path });
                 }
-                Some(agent_kind @ (crate::detect::Agent::Claude | crate::detect::Agent::Codex)) => {
-                    let format = match agent_kind {
-                        crate::detect::Agent::Claude => {
-                            agent_transcript::external::ExternalFormat::Claude
+                Some(agent_kind) => {
+                    if let Some(format) = external_format_for_agent(agent_kind) {
+                        let reported_session_id = (session_ref.kind
+                            == crate::agent_resume::AgentSessionRefKind::Id)
+                            .then(|| session_ref.value.clone());
+                        let reported_session_path =
+                            reported_session_path(terminal, source, agent, session_ref);
+                        if reported_session_id.is_none() && reported_session_path.is_none() {
+                            return Err("the agent has not reported a session");
                         }
-                        crate::detect::Agent::Codex => {
-                            agent_transcript::external::ExternalFormat::Codex
-                        }
-                        _ => unreachable!(),
-                    };
-                    let reported_session_id = (session_ref.kind
-                        == crate::agent_resume::AgentSessionRefKind::Id)
-                        .then(|| session_ref.value.clone());
-                    let reported_session_path =
-                        reported_session_path(terminal, source, agent, session_ref);
-                    if reported_session_id.is_none() && reported_session_path.is_none() {
-                        return Err("the agent has not reported a session");
+                        let config_dirs = self.external_transcript_config_dirs(terminal, format);
+                        return Ok(TranscriptKind::External {
+                            format,
+                            reported_session_id,
+                            reported_session_path,
+                            config_dirs,
+                        });
                     }
-                    let config_dirs = self.external_transcript_config_dirs(
-                        terminal,
-                        format.harness_name(),
-                        format.default_config_subdir(),
-                    );
-                    return Ok(TranscriptKind::External {
-                        format,
-                        reported_session_id,
-                        reported_session_path,
-                        config_dirs,
-                    });
                 }
-                _ => {}
+                None => {}
             }
         }
 
@@ -385,9 +384,10 @@ impl App {
     fn external_transcript_config_dirs(
         &self,
         terminal: &crate::terminal::TerminalState,
-        account_kind: &str,
-        default_subdir: &str,
+        format: agent_transcript::external::ExternalFormat,
     ) -> Vec<PathBuf> {
+        let account_kind = format.harness_name();
+        let default_subdir = format.default_config_subdir();
         let mut dirs = Vec::new();
         let mut push_unique = |path: PathBuf| {
             if !path.as_os_str().is_empty() && !dirs.contains(&path) {

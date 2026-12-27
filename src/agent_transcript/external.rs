@@ -14,7 +14,6 @@ use std::fs::{self, File};
 use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::SystemTime;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -23,8 +22,7 @@ use crate::api::schema::{
     TranscriptEntry, TranscriptModel, TranscriptStepStatus, TranscriptTurnStatus, TranscriptWorking,
 };
 
-use super::file_identity::{ctime_of_metadata, FileIdentity, UnixTimestamp};
-use super::index::{CachedUserTurn, NO_PARENT};
+use super::index::{AppendScanTarget, AppendScanner, CachedUserTurn, NO_PARENT};
 use super::normalize::{self, DETAIL_MAX_CHARS, SUMMARY_TEXT, THINKING_LEVELS};
 use super::origin::{self, BrokeredPrompt};
 use super::origin_updates::{HeldOrigins, HeldUsers, OwedUpdates};
@@ -46,54 +44,6 @@ const HEADER_PROBE_LINES: usize = 32;
 /// Extra tool detail keys used by Claude Code / Codex in addition to
 /// [`normalize::DETAIL_KEYS`].
 const EXT_EXTRA_DETAIL_KEYS: &[&str] = &["cmd", "file_path", "prompt"];
-
-/// Local Claude Code slash commands that do not start a model turn.
-const LOCAL_CLAUDE_COMMANDS: &[&str] = &[
-    "/add-dir",
-    "/agents",
-    "/bashes",
-    "/bug",
-    "/clear",
-    "/compact",
-    "/config",
-    "/context",
-    "/copy",
-    "/cost",
-    "/doctor",
-    "/exit",
-    "/export",
-    "/extra-usage",
-    "/feedback",
-    "/help",
-    "/hooks",
-    "/ide",
-    "/install-github-app",
-    "/login",
-    "/logout",
-    "/mcp",
-    "/memory",
-    "/model",
-    "/output-style",
-    "/passes",
-    "/permissions",
-    "/privacy-settings",
-    "/quit",
-    "/release-notes",
-    "/rename",
-    "/resume",
-    "/rewind",
-    "/stats",
-    "/status",
-    "/statusline",
-    "/stickers",
-    "/tasks",
-    "/terminal-setup",
-    "/theme",
-    "/todos",
-    "/upgrade",
-    "/usage",
-    "/vim",
-];
 
 /// Injected XML wrapper tags hidden from rendered user turns.
 const HIDDEN_XML_TAGS: &[&str] = &[
@@ -556,13 +506,7 @@ struct ExtRecord {
 struct ExternalIndex {
     format: ExternalFormat,
     path: PathBuf,
-    has_refreshed: bool,
-    identity: Option<FileIdentity>,
-    last_meta_len: u64,
-    last_modified: Option<SystemTime>,
-    last_ctime: Option<UnixTimestamp>,
-    needs_reset: bool,
-    scanned: u64,
+    scanner: AppendScanner,
     session_id: Option<String>,
     model_provider: Option<String>,
     records: Vec<ExtRecord>,
@@ -581,6 +525,11 @@ struct ExternalIndex {
     message_ids: HashMap<u32, Box<str>>,
     /// Claude assistant record index -> its `tool_use` call ids.
     tool_calls: HashMap<u32, Vec<Box<str>>>,
+    /// Claude user records indexed as prompt commands (so a `<local-command-stdout>`
+    /// child can still mark them hidden).
+    claude_command_records: HashSet<u32>,
+    /// Claude hidden records holding `<local-command-stdout>` or `<local-command-stderr>`.
+    claude_local_cmd_outputs: HashSet<u32>,
     /// Forces a full Claude branch rebuild on the next `extend_branch`.
     needs_branch_rebuild: bool,
     /// Codex `thread_rolled_back` record index -> `num_turns` to drop.
@@ -647,18 +596,37 @@ fn with_index<T>(
     read(&view)
 }
 
+impl AppendScanTarget for ExternalIndex {
+    fn last_record_intact(&self, file: &mut File) -> std::io::Result<bool> {
+        Self::last_record_intact(self, file)
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new(self.format, &self.path);
+    }
+
+    fn index_line(&mut self, offset: u64, body: &[u8]) {
+        match self.format {
+            ExternalFormat::Claude => self.index_claude_line(offset, body),
+            ExternalFormat::Codex => self.index_codex_line(offset, body),
+        }
+    }
+
+    fn finish_scan(&mut self, before_records: usize) {
+        self.extend_branch(before_records);
+    }
+
+    fn record_count(&self) -> usize {
+        self.records.len()
+    }
+}
+
 impl ExternalIndex {
     fn new(format: ExternalFormat, path: &Path) -> Self {
         Self {
             format,
             path: path.to_path_buf(),
-            has_refreshed: false,
-            identity: None,
-            last_meta_len: 0,
-            last_modified: None,
-            last_ctime: None,
-            needs_reset: false,
-            scanned: 0,
+            scanner: AppendScanner::default(),
             session_id: None,
             model_provider: None,
             records: Vec::new(),
@@ -670,6 +638,8 @@ impl ExternalIndex {
             by_message_id: HashMap::new(),
             message_ids: HashMap::new(),
             tool_calls: HashMap::new(),
+            claude_command_records: HashSet::new(),
+            claude_local_cmd_outputs: HashSet::new(),
             needs_branch_rebuild: false,
             codex_rollbacks: HashMap::new(),
             results: HashMap::new(),
@@ -688,66 +658,11 @@ impl ExternalIndex {
     }
 
     fn refresh(&mut self) -> std::io::Result<File> {
-        let mut file = File::open(&self.path)?;
-        let pre_meta = file.metadata()?;
-        let pre_len = pre_meta.len();
-        let pre_modified = pre_meta.modified().ok();
-        let pre_ctime = ctime_of_metadata(&pre_meta);
-        let identity = FileIdentity::from_metadata_or_file(&pre_meta, &file);
-        let rewritten = if self.has_refreshed {
-            let identity_changed = match (self.identity, identity) {
-                (Some(known), Some(curr)) => known != curr,
-                (None, None) => false,
-                _ => true,
-            };
-            let shrunk = pre_len < self.scanned || pre_len < self.last_meta_len;
-            let ctime_changed = pre_ctime.is_some() && self.last_ctime != pre_ctime;
-            let same_len_modified = pre_len == self.last_meta_len
-                && (pre_modified.is_none() || self.last_modified != pre_modified || ctime_changed);
-            self.needs_reset
-                || identity_changed
-                || shrunk
-                || same_len_modified
-                || !self.last_record_intact(&mut file)?
-        } else {
-            false
-        };
-        if rewritten {
-            *self = Self::new(self.format, &self.path);
-        }
-        self.has_refreshed = true;
-        self.identity = identity;
-        if pre_len > self.scanned {
-            self.needs_reset = true;
-            let before = self.records.len();
-            self.scan(&mut file)?;
-            self.extend_branch(before);
-            let post_meta = file.metadata()?;
-            let post_len = post_meta.len();
-            let post_modified = post_meta.modified().ok();
-            let post_ctime = ctime_of_metadata(&post_meta);
-            if post_len == pre_len
-                && self.scanned <= pre_len
-                && post_modified.is_some()
-                && post_modified == pre_modified
-                && post_ctime == pre_ctime
-            {
-                self.last_meta_len = pre_len;
-                self.last_modified = pre_modified;
-                self.last_ctime = pre_ctime;
-                self.needs_reset = false;
-            } else {
-                self.last_meta_len = post_len;
-                self.last_modified = None;
-                self.last_ctime = None;
-            }
-        } else {
-            self.last_meta_len = pre_len;
-            self.last_modified = pre_modified;
-            self.last_ctime = pre_ctime;
-            self.needs_reset = pre_modified.is_none();
-        }
-        Ok(file)
+        let path = self.path.clone();
+        let mut scanner = std::mem::take(&mut self.scanner);
+        let result = scanner.refresh(&path, self, || {});
+        self.scanner = scanner;
+        result
     }
 
     fn last_record_intact(&self, file: &mut File) -> std::io::Result<bool> {
@@ -779,35 +694,6 @@ impl ExternalIndex {
                 .unwrap_or(false));
         }
         Ok(true)
-    }
-
-    fn scan(&mut self, file: &mut File) -> std::io::Result<()> {
-        file.seek(SeekFrom::Start(self.scanned))?;
-        let mut reader = BufReader::with_capacity(1 << 20, file);
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            let read = reader.read_until(b'\n', &mut line)?;
-            if read == 0 || line.last() != Some(&b'\n') {
-                // Partial last line still being written: leave `scanned` at
-                // the start of this line so the next refresh picks it up.
-                break;
-            }
-            let offset = self.scanned;
-            self.scanned += read as u64;
-            let mut body = &line[..line.len() - 1];
-            if body.last() == Some(&b'\r') {
-                body = &body[..body.len() - 1];
-            }
-            if body.iter().all(u8::is_ascii_whitespace) {
-                continue;
-            }
-            match self.format {
-                ExternalFormat::Claude => self.index_claude_line(offset, body),
-                ExternalFormat::Codex => self.index_codex_line(offset, body),
-            }
-        }
-        Ok(())
     }
 
     fn extend_branch(&mut self, first_new: usize) {
@@ -861,21 +747,74 @@ impl ExternalIndex {
             }
         }
         if remaining < num_turns {
-            while cut > 0 && self.records[self.branch[cut - 1] as usize].kind == ExtKind::TurnStart
-            {
-                cut -= 1;
+            // Walk back over prelude records of the rolled-back turn (such as
+            // `turn_context` / `Hidden`) to include its opening `TurnStart`,
+            // without crossing a prior turn's end, user prompt, or output.
+            let mut probe = cut;
+            while probe > 0 {
+                match self.records[self.branch[probe - 1] as usize].kind {
+                    ExtKind::TurnStart => {
+                        cut = probe - 1;
+                        probe -= 1;
+                    }
+                    ExtKind::ModelChange | ExtKind::Hidden => {
+                        probe -= 1;
+                    }
+                    _ => break,
+                }
             }
             self.branch.truncate(cut);
         }
     }
 
+    /// Returns the newest record index whose entire ancestor chain is resolved,
+    /// falling back to the newest record only if every record has an unresolved
+    /// ancestor.
+    fn newest_resolved_leaf(&self) -> Option<u32> {
+        let n = self.records.len();
+        if n == 0 {
+            return None;
+        }
+        if self.unresolved_parents.is_empty() {
+            return Some((n - 1) as u32);
+        }
+        // 0 = unknown, 1 = visiting, 2 = resolved, 3 = unresolved
+        let mut state = vec![0u8; n];
+        for &u in &self.unresolved_parents {
+            state[u as usize] = 3;
+        }
+        for start in (0..n).rev() {
+            let mut cur = start;
+            let mut path = Vec::new();
+            let outcome = loop {
+                match state[cur] {
+                    2 => break 2,
+                    3 => break 3,
+                    1 => break 2,
+                    _ => {
+                        state[cur] = 1;
+                        path.push(cur);
+                        let parent = self.records[cur].parent;
+                        if parent == NO_PARENT {
+                            break 2;
+                        }
+                        cur = parent as usize;
+                    }
+                }
+            };
+            for node in path {
+                state[node] = outcome;
+            }
+            if outcome == 2 {
+                return Some(start as u32);
+            }
+        }
+        Some((n - 1) as u32)
+    }
+
     fn rebuild_branch(&mut self) {
         self.branch.clear();
-        let Some(leaf) = (0..self.records.len())
-            .rev()
-            .find(|idx| !self.unresolved_parents.contains(&(*idx as u32)))
-            .map(|idx| idx as u32)
-        else {
+        let Some(leaf) = self.newest_resolved_leaf() else {
             return;
         };
 
@@ -897,8 +836,10 @@ impl ExternalIndex {
         // Walk the parent chain with a cycle guard (parents can appear on later
         // lines than their children).
         let mut in_branch = HashSet::new();
+        let mut in_branch_ids: HashSet<&str> = HashSet::new();
         let mut cursor = tip;
         while cursor != NO_PARENT && in_branch.insert(cursor) {
+            in_branch_ids.insert(&self.records[cursor as usize].id);
             cursor = self.records[cursor as usize].parent;
         }
 
@@ -915,7 +856,15 @@ impl ExternalIndex {
         for mid in active_message_ids {
             if let Some(siblings) = self.by_message_id.get(&mid) {
                 for &sib in siblings {
+                    let sib_id = &*self.records[sib as usize].id;
+                    if self.by_id.get(sib_id) != Some(&sib) {
+                        continue;
+                    }
+                    if !in_branch.contains(&sib) && !in_branch_ids.insert(sib_id) {
+                        continue;
+                    }
                     in_branch.insert(sib);
+                    hidden_queue.push_back(sib);
                     if let Some(calls) = self.tool_calls.get(&sib) {
                         for call_id in calls {
                             if let Some(&(res_idx, _)) = self.results.get(call_id) {
@@ -1032,6 +981,8 @@ impl ExternalIndex {
         };
         let index = self.records.len() as u32;
         let kind_name = head.kind.as_deref().unwrap_or_default();
+        let mut is_claude_command = false;
+        let mut is_local_cmd_output = false;
         let kind = if head.is_meta == Some(true) || head.is_compact_summary == Some(true) {
             ExtKind::Hidden
         } else {
@@ -1041,8 +992,16 @@ impl ExternalIndex {
                         if is_claude_interrupt_marker(text) {
                             ExtKind::TurnEnd
                         } else if clean_claude_user_text(text).is_empty() {
+                            if is_claude_local_command_output(text) {
+                                is_local_cmd_output = true;
+                            }
                             ExtKind::Hidden
                         } else {
+                            if strip_injected_wrappers(text).is_empty()
+                                && is_prompt_claude_command(text)
+                            {
+                                is_claude_command = true;
+                            }
                             ExtKind::User
                         }
                     }
@@ -1050,6 +1009,7 @@ impl ExternalIndex {
                         let mut saw_tool_result = false;
                         let mut saw_visible_text = false;
                         let mut saw_interrupt = false;
+                        let mut saw_local_cmd_output = false;
                         for block in blocks {
                             match block.kind.as_deref() {
                                 Some("tool_result") => {
@@ -1069,6 +1029,8 @@ impl ExternalIndex {
                                             saw_interrupt = true;
                                         } else if !clean_claude_user_text(text).is_empty() {
                                             saw_visible_text = true;
+                                        } else if is_claude_local_command_output(text) {
+                                            saw_local_cmd_output = true;
                                         }
                                     }
                                 }
@@ -1082,6 +1044,9 @@ impl ExternalIndex {
                         } else if saw_tool_result {
                             ExtKind::ToolResult
                         } else {
+                            if saw_local_cmd_output {
+                                is_local_cmd_output = true;
+                            }
                             ExtKind::Hidden
                         }
                     }
@@ -1133,16 +1098,19 @@ impl ExternalIndex {
         let parent_key = head
             .parent_uuid
             .as_deref()
-            .filter(|p| !p.is_empty())
+            .filter(|p| !p.is_empty() && *p != uuid.as_ref())
             .or_else(|| {
                 head.logical_parent_uuid
                     .as_deref()
-                    .filter(|p| !p.is_empty())
+                    .filter(|p| !p.is_empty() && *p != uuid.as_ref())
             });
         let parent = match parent_key {
             Some(p) => match self.by_id.get(p).copied() {
                 Some(parent_idx) => {
                     self.children.entry(parent_idx).or_default().push(index);
+                    if is_local_cmd_output && self.claude_command_records.contains(&parent_idx) {
+                        self.records[parent_idx as usize].kind = ExtKind::Hidden;
+                    }
                     parent_idx
                 }
                 None => {
@@ -1157,16 +1125,14 @@ impl ExternalIndex {
             },
             None => NO_PARENT,
         };
+        if is_claude_command {
+            self.claude_command_records.insert(index);
+        }
+        if is_local_cmd_output {
+            self.claude_local_cmd_outputs.insert(index);
+        }
         let id: Box<str> = uuid.as_ref().into();
         self.by_id.insert(id.clone(), index);
-        if let Some(waiting) = self.waiting_children.remove(&id) {
-            for child_idx in waiting {
-                self.records[child_idx as usize].parent = index;
-                self.unresolved_parents.remove(&child_idx);
-                self.children.entry(index).or_default().push(child_idx);
-            }
-            self.needs_branch_rebuild = true;
-        }
         self.last_record_prefix.clear();
         self.last_record_prefix
             .extend_from_slice(&body[..body.len().min(64)]);
@@ -1177,6 +1143,20 @@ impl ExternalIndex {
             kind,
             id,
         });
+        if let Some(waiting) = self
+            .waiting_children
+            .remove(&self.records[index as usize].id)
+        {
+            for child_idx in waiting {
+                self.records[child_idx as usize].parent = index;
+                self.unresolved_parents.remove(&child_idx);
+                self.children.entry(index).or_default().push(child_idx);
+                if is_claude_command && self.claude_local_cmd_outputs.contains(&child_idx) {
+                    self.records[index as usize].kind = ExtKind::Hidden;
+                }
+            }
+            self.needs_branch_rebuild = true;
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1946,13 +1926,7 @@ impl ExternalView<'_> {
                 let Some(line) = self.parse::<ClaudeAssistantLine>(record)? else {
                     return Ok(());
                 };
-                let is_api_error = line.is_api_error_message == Some(true)
-                    || line
-                        .error
-                        .as_ref()
-                        .and_then(extract_error_message)
-                        .is_some();
-                if !is_api_error {
+                if !line.is_api_error() {
                     return Ok(());
                 }
                 normalize::ts_ms(None, line.timestamp.as_deref())
@@ -2026,7 +2000,7 @@ impl ExternalView<'_> {
                 let Some(line) = self.parse::<ClaudeAssistantLine>(record)? else {
                     return Ok(None);
                 };
-                if line.is_api_error_message == Some(true) {
+                if line.is_api_error() {
                     return Ok(None);
                 }
                 Ok(claude_reply_text(&line.message.content))
@@ -2099,12 +2073,7 @@ impl ExternalView<'_> {
                 };
                 let ts_ms = normalize::ts_ms(None, line.timestamp.as_deref());
                 let resend_only = changed_since.is_some();
-                let is_api_error = line.is_api_error_message == Some(true)
-                    || line
-                        .error
-                        .as_ref()
-                        .and_then(extract_error_message)
-                        .is_some();
+                let is_api_error = line.is_api_error();
 
                 if !resend_only {
                     let thinking = line
@@ -2661,6 +2630,17 @@ struct ClaudeAssistantLine {
     message: ClaudeAssistantMessage,
 }
 
+impl ClaudeAssistantLine {
+    fn is_api_error(&self) -> bool {
+        self.is_api_error_message == Some(true)
+            || self
+                .error
+                .as_ref()
+                .and_then(extract_error_message)
+                .is_some()
+    }
+}
+
 #[derive(Deserialize)]
 struct ClaudeAssistantMessage {
     #[serde(default)]
@@ -2876,26 +2856,35 @@ fn extract_xml_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
     Some(text[start..start + end].trim())
 }
 
-fn is_local_claude_command(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
-    LOCAL_CLAUDE_COMMANDS.contains(&lower.as_str())
+fn is_claude_local_command_output(raw: &str) -> bool {
+    raw.contains("<local-command-stdout>") || raw.contains("<local-command-stderr>")
+}
+
+/// Prompt slash commands in Claude Code serialize `<command-message>` before
+/// `<command-name>`, whereas local built-in commands serialize `<command-name>`
+/// first (or without `<command-message>`).
+fn is_prompt_claude_command(raw: &str) -> bool {
+    let Some(msg_pos) = raw.find("<command-message>") else {
+        return false;
+    };
+    let Some(name_pos) = raw.find("<command-name>") else {
+        return false;
+    };
+    msg_pos < name_pos
 }
 
 /// Clean a Claude Code user prompt: strip injected XML wrappers, while keeping
-/// non-local slash commands (e.g. `/review PR 12`) as visible user turns.
+/// prompt slash commands (e.g. `/review PR 12`) as visible user turns.
 fn clean_claude_user_text(raw: &str) -> String {
     let stripped = strip_injected_wrappers(raw);
     if !stripped.is_empty() {
         return stripped;
     }
-    if raw.contains("<local-command-caveat>")
-        || raw.contains("<local-command-stdout>")
-        || raw.contains("<local-command-stderr>")
-    {
+    if raw.contains("<local-command-caveat>") || is_claude_local_command_output(raw) {
         return String::new();
     }
-    if let Some(cmd_name) = extract_xml_tag(raw, "command-name").filter(|s| !s.is_empty()) {
-        if !is_local_claude_command(cmd_name) {
+    if is_prompt_claude_command(raw) {
+        if let Some(cmd_name) = extract_xml_tag(raw, "command-name").filter(|s| !s.is_empty()) {
             let args = extract_xml_tag(raw, "command-args").unwrap_or_default();
             return if args.is_empty() {
                 cmd_name.to_owned()
@@ -4455,6 +4444,485 @@ mod tests {
         assert_eq!(client_entries, fresh.entries);
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn codex_rollback_real_order_multiple_all_and_incremental_matches_full() {
+        // Real Codex order: task_started -> turn_context -> user_message -> assistant -> task_complete.
+        let dir = temp_dir("codex-rollback-full");
+        let tid = "codex-rb-1";
+        let path = dir.join(format!("rollout-2026-12-27-{tid}.jsonl"));
+
+        let turn = |n: usize, model: &str, prompt: &str, reply: &str| -> Vec<Value> {
+            vec![
+                json!({"type": "event_msg", "timestamp": format!("2026-12-27T10:0{n}:00.000Z"), "payload": {"type": "task_started"}}),
+                json!({"type": "turn_context", "timestamp": format!("2026-12-27T10:0{n}:00.100Z"), "payload": {"model": model}}),
+                json!({"type": "event_msg", "timestamp": format!("2026-12-27T10:0{n}:01.000Z"), "payload": {"type": "user_message", "message": prompt}}),
+                json!({"type": "response_item", "timestamp": format!("2026-12-27T10:0{n}:02.000Z"), "payload": {"type": "message", "id": format!("a{n}"), "role": "assistant", "phase": "final_answer", "content": [{"type": "output_text", "text": reply}]}}),
+                json!({"type": "event_msg", "timestamp": format!("2026-12-27T10:0{n}:03.000Z"), "payload": {"type": "task_complete"}}),
+            ]
+        };
+
+        let mut lines = vec![
+            json!({"type": "session_meta", "timestamp": "2026-12-27T10:00:00.000Z", "payload": {"id": tid, "model_provider": "openai"}}),
+        ];
+        lines.extend(turn(1, "gpt-5.3-codex", "First prompt", "First reply"));
+        lines.extend(turn(2, "gpt-5.4", "Second prompt", "Second reply"));
+        lines.push(json!({"type": "event_msg", "timestamp": "2026-12-27T10:02:04.000Z", "payload": {"type": "thread_rolled_back", "num_turns": 1}}));
+
+        // 1. Single rollback leaves agent idle (working == None) and restores turn 1's model.
+        write_lines(&path, &lines);
+        let page = read_page(ExternalFormat::Codex, &path, Some(tid), &default_req()).unwrap();
+        assert!(
+            page.working.is_none(),
+            "idle Codex session after rollback must not report working, got {:?}",
+            page.working
+        );
+        assert_eq!(
+            page.model.as_ref().map(|m| m.id.as_str()),
+            Some("gpt-5.3-codex")
+        );
+        let texts: Vec<&str> = page
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                TranscriptEntry::User { text, .. } | TranscriptEntry::Reply { text, .. } => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["First prompt", "First reply"]);
+
+        // 2. Rollback of multiple turns (2 of 3 turns).
+        let tid_multi = "codex-rb-multi";
+        let path_multi = dir.join(format!("rollout-2026-12-27-{tid_multi}.jsonl"));
+        let mut multi_lines = vec![
+            json!({"type": "session_meta", "timestamp": "2026-12-27T10:00:00.000Z", "payload": {"id": tid_multi, "model_provider": "openai"}}),
+        ];
+        multi_lines.extend(turn(1, "gpt-5.3-codex", "Keep", "Kept"));
+        multi_lines.extend(turn(2, "gpt-5.4", "Drop A", "Dropped A"));
+        multi_lines.extend(turn(3, "gpt-5.4", "Drop B", "Dropped B"));
+        multi_lines.push(json!({"type": "event_msg", "timestamp": "2026-12-27T10:03:04.000Z", "payload": {"type": "thread_rolled_back", "num_turns": 2}}));
+        write_lines(&path_multi, &multi_lines);
+        let multi_page = read_page(
+            ExternalFormat::Codex,
+            &path_multi,
+            Some(tid_multi),
+            &default_req(),
+        )
+        .unwrap();
+        assert!(
+            multi_page.working.is_none(),
+            "expected idle after rolling back 2 turns, got {:?}",
+            multi_page.working
+        );
+        let multi_texts: Vec<&str> = multi_page
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                TranscriptEntry::User { text, .. } | TranscriptEntry::Reply { text, .. } => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(multi_texts, ["Keep", "Kept"]);
+
+        // 3. Rollback of all turns leaves empty conversation and working == None.
+        let tid_all = "codex-rb-all";
+        let path_all = dir.join(format!("rollout-2026-12-27-{tid_all}.jsonl"));
+        let mut all_lines = vec![
+            json!({"type": "session_meta", "timestamp": "2026-12-27T10:00:00.000Z", "payload": {"id": tid_all, "model_provider": "openai"}}),
+        ];
+        all_lines.extend(turn(1, "gpt-5.3-codex", "Only prompt", "Only reply"));
+        all_lines.push(json!({"type": "event_msg", "timestamp": "2026-12-27T10:01:04.000Z", "payload": {"type": "thread_rolled_back", "num_turns": 1}}));
+        write_lines(&path_all, &all_lines);
+        let all_page = read_page(
+            ExternalFormat::Codex,
+            &path_all,
+            Some(tid_all),
+            &default_req(),
+        )
+        .unwrap();
+        assert!(
+            all_page.entries.is_empty(),
+            "expected no entries after rolling back all turns, got {:?}",
+            all_page.entries
+        );
+        assert!(
+            all_page.working.is_none(),
+            "expected idle after rolling back all turns, got {:?}",
+            all_page.working
+        );
+
+        // 4. Incremental read in pieces produces the exact same result as a fresh full read.
+        let tid_inc = "codex-rb-inc";
+        let inc_path = dir.join(format!("rollout-2026-12-27-{tid_inc}-inc.jsonl"));
+        let full_path = dir.join(format!("rollout-2026-12-27-{tid_inc}-full.jsonl"));
+        let mut full_seq = vec![
+            json!({"type": "session_meta", "timestamp": "2026-12-27T10:00:00.000Z", "payload": {"id": tid_inc, "model_provider": "openai"}}),
+        ];
+        let t1 = turn(1, "gpt-5.3-codex", "Turn 1", "Reply 1");
+        let t2 = turn(2, "gpt-5.4", "Turn 2", "Reply 2");
+        let rb = vec![
+            json!({"type": "event_msg", "timestamp": "2026-12-27T10:02:04.000Z", "payload": {"type": "thread_rolled_back", "num_turns": 1}}),
+        ];
+        let t3 = turn(3, "gpt-5.3-codex", "Turn 3", "Reply 3");
+
+        write_lines(&inc_path, &full_seq);
+        let _ = read_page(
+            ExternalFormat::Codex,
+            &inc_path,
+            Some(tid_inc),
+            &default_req(),
+        )
+        .unwrap();
+        for chunk in [&t1, &t2, &rb, &t3] {
+            for line in chunk {
+                full_seq.push(line.clone());
+                append_raw(
+                    &inc_path,
+                    &format!("{}\n", serde_json::to_string(line).unwrap()),
+                );
+            }
+            let _ = read_page(
+                ExternalFormat::Codex,
+                &inc_path,
+                Some(tid_inc),
+                &default_req(),
+            )
+            .unwrap();
+        }
+        write_lines(&full_path, &full_seq);
+        let inc_final = read_page(
+            ExternalFormat::Codex,
+            &inc_path,
+            Some(tid_inc),
+            &default_req(),
+        )
+        .unwrap();
+        let full_final = read_page(
+            ExternalFormat::Codex,
+            &full_path,
+            Some(tid_inc),
+            &default_req(),
+        )
+        .unwrap();
+        assert_eq!(inc_final.entries, full_final.entries);
+        assert_eq!(inc_final.working, full_final.working);
+        assert_eq!(inc_final.model, full_final.model);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn claude_local_commands_hidden_without_fixed_list() {
+        let dir = temp_dir("claude-local-cmds");
+        let sid = "claude-local-1";
+        let path = dir.join(format!("{sid}.jsonl"));
+        write_lines(
+            &path,
+            &[
+                json!({
+                    "type": "user", "uuid": "u1", "parentUuid": null, "sessionId": sid,
+                    "timestamp": "2026-12-27T10:00:00.000Z",
+                    "message": {"role": "user", "content": "Real prompt"}
+                }),
+                json!({
+                    "type": "user", "uuid": "cmd-effort", "parentUuid": "u1", "sessionId": sid,
+                    "timestamp": "2026-12-27T10:00:01.000Z",
+                    "message": {"role": "user", "content": "<command-name>/effort</command-name>\n<command-message>effort</command-message>\n<command-args>auto</command-args>"}
+                }),
+                json!({
+                    "type": "user", "uuid": "cmd-effort-out", "parentUuid": "cmd-effort", "sessionId": sid,
+                    "timestamp": "2026-12-27T10:00:01.100Z",
+                    "message": {"role": "user", "content": "<local-command-stdout>Effort set to auto</local-command-stdout>"}
+                }),
+                json!({
+                    "type": "user", "uuid": "cmd-slashless", "parentUuid": "cmd-effort-out", "sessionId": sid,
+                    "timestamp": "2026-12-27T10:00:02.000Z",
+                    "message": {"role": "user", "content": "<command-name>clear</command-name>"}
+                }),
+                json!({
+                    "type": "user", "uuid": "cmd-fast", "parentUuid": "cmd-slashless", "sessionId": sid,
+                    "timestamp": "2026-12-27T10:00:03.000Z",
+                    "message": {"role": "user", "content": "<command-name>/fast</command-name><command-message>fast</command-message><command-args></command-args>"}
+                }),
+                json!({
+                    "type": "user", "uuid": "cmd-plugin", "parentUuid": "cmd-fast", "sessionId": sid,
+                    "timestamp": "2026-12-27T10:00:04.000Z",
+                    "message": {"role": "user", "content": "<command-name>/plugin</command-name><command-message>plugin</command-message><command-args>list</command-args>"}
+                }),
+                json!({
+                    "type": "user", "uuid": "cmd-local-reversed", "parentUuid": "cmd-plugin", "sessionId": sid,
+                    "timestamp": "2026-12-27T10:00:04.500Z",
+                    "message": {"role": "user", "content": "<command-message>color</command-message><command-name>/color</command-name><command-args>blue</command-args>"}
+                }),
+                json!({
+                    "type": "user", "uuid": "cmd-local-reversed-out", "parentUuid": "cmd-local-reversed", "sessionId": sid,
+                    "timestamp": "2026-12-27T10:00:04.600Z",
+                    "message": {"role": "user", "content": "<local-command-stdout>Color set to blue</local-command-stdout>"}
+                }),
+                json!({
+                    "type": "user", "uuid": "cmd-prompt", "parentUuid": "cmd-local-reversed-out", "sessionId": sid,
+                    "timestamp": "2026-12-27T10:00:05.000Z",
+                    "message": {"role": "user", "content": "<command-message>review</command-message><command-name>/review</command-name><command-args>PR 99</command-args>"}
+                }),
+                json!({
+                    "type": "assistant", "uuid": "a1", "parentUuid": "cmd-prompt", "sessionId": sid,
+                    "timestamp": "2026-12-27T10:00:06.000Z",
+                    "message": {"id": "m1", "role": "assistant", "model": "claude-sonnet-4-6", "stop_reason": "end_turn",
+                        "content": [{"type": "text", "text": "Done."}]}
+                }),
+            ],
+        );
+        let page = read_page(ExternalFormat::Claude, &path, Some(sid), &default_req()).unwrap();
+        let _ = fs::remove_dir_all(dir);
+        let users: Vec<&str> = page
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                TranscriptEntry::User { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users, ["Real prompt", "/review PR 99"]);
+    }
+
+    #[test]
+    fn claude_after_poll_survives_hidden_child_on_tool_call_line() {
+        let dir = temp_dir("claude-hidden-on-call");
+        let sid = "claude-hidden-call-1";
+        let path = dir.join(format!("{sid}.jsonl"));
+        write_lines(
+            &path,
+            &[
+                json!({
+                    "type": "user", "uuid": "u1", "parentUuid": null, "sessionId": sid,
+                    "timestamp": "2026-12-27T10:00:00.000Z",
+                    "message": {"role": "user", "content": "Check file"}
+                }),
+                json!({
+                    "type": "assistant", "uuid": "a1", "parentUuid": "u1", "sessionId": sid,
+                    "timestamp": "2026-12-27T10:00:01.000Z",
+                    "message": {"id": "m1", "role": "assistant", "model": "claude-sonnet-4-6", "stop_reason": "tool_use",
+                        "content": [{"type": "tool_use", "id": "c1", "name": "Read", "input": {"file_path": "/tmp/a.rs"}}]}
+                }),
+                json!({
+                    "type": "progress", "uuid": "p1", "parentUuid": "a1", "sessionId": sid,
+                    "timestamp": "2026-12-27T10:00:01.500Z"
+                }),
+            ],
+        );
+        let p1 = read_page(ExternalFormat::Claude, &path, Some(sid), &default_req()).unwrap();
+        append_raw(
+            &path,
+            &format!(
+                "{}\n",
+                json!({
+                    "type": "user", "uuid": "r1", "parentUuid": "a1", "sessionId": sid,
+                    "timestamp": "2026-12-27T10:00:02.000Z",
+                    "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "ok", "is_error": false}]}
+                })
+            ),
+        );
+        let p2 = read_page(
+            ExternalFormat::Claude,
+            &path,
+            Some(sid),
+            &PageRequest {
+                after: Some(p1.after),
+                ..default_req()
+            },
+        )
+        .expect("after poll must not expire when hidden progress child hangs off tool call line");
+        let _ = fs::remove_dir_all(dir);
+        assert!(p2.entries.iter().any(|e| matches!(
+            e,
+            TranscriptEntry::Step {
+                id,
+                status: TranscriptStepStatus::Ok,
+                ..
+            } if id == "a1:c1"
+        )));
+    }
+
+    #[test]
+    fn claude_waiting_child_with_own_child_preserves_earlier_history() {
+        let dir = temp_dir("claude-waiting-grandchild");
+        let sid = "claude-wait-gc-1";
+        let path = dir.join(format!("{sid}.jsonl"));
+        write_lines(
+            &path,
+            &[
+                json!({
+                    "type": "user", "uuid": "u1", "parentUuid": null, "sessionId": sid,
+                    "timestamp": "2026-12-27T10:00:00.000Z",
+                    "message": {"role": "user", "content": "Earlier prompt"}
+                }),
+                json!({
+                    "type": "assistant", "uuid": "a1", "parentUuid": "u1", "sessionId": sid,
+                    "timestamp": "2026-12-27T10:00:01.000Z",
+                    "message": {"id": "m1", "role": "assistant", "model": "claude-sonnet-4-6", "stop_reason": "end_turn",
+                        "content": [{"type": "text", "text": "Earlier reply"}]}
+                }),
+            ],
+        );
+        let p1 = read_page(ExternalFormat::Claude, &path, Some(sid), &default_req()).unwrap();
+
+        // Append h2 (waiting for missing h1) AND a3 (child of h2).
+        append_raw(
+            &path,
+            &format!(
+                "{}\n{}\n",
+                json!({
+                    "type": "attachment", "uuid": "h2", "parentUuid": "h1", "sessionId": sid,
+                    "timestamp": "2026-12-27T10:00:02.000Z"
+                }),
+                json!({
+                    "type": "assistant", "uuid": "a3", "parentUuid": "h2", "sessionId": sid,
+                    "timestamp": "2026-12-27T10:00:03.000Z",
+                    "message": {"id": "m3", "role": "assistant", "model": "claude-sonnet-4-6", "stop_reason": "end_turn",
+                        "content": [{"type": "text", "text": "Later reply"}]}
+                }),
+            ),
+        );
+        let p2 = read_page(
+            ExternalFormat::Claude,
+            &path,
+            Some(sid),
+            &PageRequest {
+                after: Some(p1.after),
+                ..default_req()
+            },
+        )
+        .expect("after poll must not expire while ancestor h1 is still missing");
+        let mid_fresh =
+            read_page(ExternalFormat::Claude, &path, Some(sid), &default_req()).unwrap();
+        assert!(
+            mid_fresh.entries.iter().any(
+                |e| matches!(e, TranscriptEntry::User { text, .. } if text == "Earlier prompt")
+            ),
+            "earlier history must stay visible while h1 is missing, got {:?}",
+            mid_fresh.entries
+        );
+
+        // Now h1 arrives under a1, connecting the whole chain.
+        append_raw(
+            &path,
+            &format!(
+                "{}\n",
+                json!({
+                    "type": "attachment", "uuid": "h1", "parentUuid": "a1", "sessionId": sid,
+                    "timestamp": "2026-12-27T10:00:01.500Z"
+                })
+            ),
+        );
+        let p3 = read_page(
+            ExternalFormat::Claude,
+            &path,
+            Some(sid),
+            &PageRequest {
+                after: Some(p2.after),
+                ..default_req()
+            },
+        )
+        .expect("after poll must succeed once h1 arrives");
+        assert!(
+            p3.entries
+                .iter()
+                .any(|e| matches!(e, TranscriptEntry::Reply { text, .. } if text == "Later reply")),
+            "later reply a3 must arrive once h1 connects it, got {:?}",
+            p3.entries
+        );
+
+        let final_fresh =
+            read_page(ExternalFormat::Claude, &path, Some(sid), &default_req()).unwrap();
+        let _ = fs::remove_dir_all(dir);
+        let texts: Vec<&str> = final_fresh
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                TranscriptEntry::User { text, .. } | TranscriptEntry::Reply { text, .. } => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["Earlier prompt", "Earlier reply", "Later reply"]);
+    }
+
+    #[test]
+    fn claude_self_parent_does_not_panic() {
+        let dir = temp_dir("claude-self-parent");
+        let sid = "claude-self-1";
+        let path = dir.join(format!("{sid}.jsonl"));
+        write_lines(
+            &path,
+            &[
+                json!({
+                    "type": "user", "uuid": "u1", "parentUuid": "u1", "sessionId": sid,
+                    "timestamp": "2026-12-27T10:00:00.000Z",
+                    "message": {"role": "user", "content": "Self-parented prompt"}
+                }),
+                json!({
+                    "type": "assistant", "uuid": "a1", "parentUuid": "u1", "sessionId": sid,
+                    "timestamp": "2026-12-27T10:00:01.000Z",
+                    "message": {"id": "m1", "role": "assistant", "model": "claude-sonnet-4-6", "stop_reason": "end_turn",
+                        "content": [{"type": "text", "text": "Reply after self-parent"}]}
+                }),
+            ],
+        );
+        let page = read_page(ExternalFormat::Claude, &path, Some(sid), &default_req()).unwrap();
+        let _ = fs::remove_dir_all(dir);
+        let texts: Vec<&str> = page
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                TranscriptEntry::User { text, .. } | TranscriptEntry::Reply { text, .. } => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["Self-parented prompt", "Reply after self-parent"]);
+    }
+
+    #[test]
+    fn claude_duplicate_assistant_uuid_not_shown_twice() {
+        let dir = temp_dir("claude-dup-uuid");
+        let sid = "claude-dup-1";
+        let path = dir.join(format!("{sid}.jsonl"));
+        let dup_assistant = json!({
+            "type": "assistant", "uuid": "a1", "parentUuid": "u1", "sessionId": sid,
+            "timestamp": "2026-12-27T10:00:01.000Z",
+            "message": {"id": "m1", "role": "assistant", "model": "claude-sonnet-4-6", "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "Hello once"}]}
+        });
+        write_lines(
+            &path,
+            &[
+                json!({
+                    "type": "user", "uuid": "u1", "parentUuid": null, "sessionId": sid,
+                    "timestamp": "2026-12-27T10:00:00.000Z",
+                    "message": {"role": "user", "content": "Hi"}
+                }),
+                dup_assistant.clone(),
+                dup_assistant,
+            ],
+        );
+        let page = read_page(ExternalFormat::Claude, &path, Some(sid), &default_req()).unwrap();
+        let _ = fs::remove_dir_all(dir);
+        let replies: Vec<&str> = page
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                TranscriptEntry::Reply { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(replies, ["a1:reply"]);
     }
 
     #[test]
