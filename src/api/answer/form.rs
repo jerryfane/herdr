@@ -2049,26 +2049,35 @@ impl<P: FormPane> Driver<'_, P> {
             || initial_rows
                 .iter()
                 .any(|row| row.contains(OMP19_TEXTAREA_CARET));
-        let empty = if omp19_editor {
-            empty_rows_omp19(&input.placeholder, width)
-        } else {
-            empty_rows(&input.placeholder, width, height)
-        };
-        let (want, want_min_visible) = if text.is_empty() {
-            (empty.clone(), 1)
-        } else if omp19_editor {
-            layout_rows_omp19(text, width)
-        } else {
-            let mut rows = layout_rows(text, width);
-            // More rows than the editor shows would scroll.
-            if rows.len() > height {
-                return Err(refused(&name, TOO_LONG));
+        // The rows empty and holding `text`, laid out for the width of the
+        // frame they are compared with: an omp 19.2+ panel that starts or
+        // stops scrolling during the edit takes or gives back a column for
+        // its scrollbar.
+        let empty_at = |width: usize| {
+            if omp19_editor {
+                empty_rows_omp19(&input.placeholder, width)
+            } else {
+                empty_rows(&input.placeholder, width, height)
             }
-            rows.resize(height, " ".repeat(width));
-            let len = rows.len();
-            (rows, len)
         };
-        if !text.is_empty() && want == empty {
+        let want_at = |width: usize| {
+            if text.is_empty() {
+                (empty_at(width), 1)
+            } else if omp19_editor {
+                layout_rows_omp19(text, width)
+            } else {
+                let mut rows = layout_rows(text, width);
+                let len = rows.len().max(height);
+                rows.resize(len, " ".repeat(width));
+                (rows, len)
+            }
+        };
+        let (want, _) = want_at(width);
+        // More rows than the omp 18.x editor shows would scroll.
+        if !omp19_editor && want.len() > height {
+            return Err(refused(&name, TOO_LONG));
+        }
+        if !text.is_empty() && want == empty_at(width) {
             return Err(refused(
                 &name,
                 "answer looks like the placeholder; answer in the terminal",
@@ -2099,8 +2108,8 @@ impl<P: FormPane> Driver<'_, P> {
         // In omp 19.2+, `styles/forms/html-form.ts:491` scrolls a textarea in
         // a short panel so `caretRow` is the bottom visible row, clipping any
         // trailing blank padding rows below the caret. Row 0 (`▏` + placeholder)
-        // when empty, and all `want_min_visible` content rows when non-empty,
-        // must still match cell-for-cell.
+        // when empty, and all `min_visible` content rows when non-empty, must
+        // still match cell-for-cell.
         let matches_rows = |shown: &[String], expected: &[String], min_visible: usize| {
             if omp19_editor {
                 shown.len() >= min_visible
@@ -2110,13 +2119,17 @@ impl<P: FormPane> Driver<'_, P> {
                 shown == expected
             }
         };
-        match self.editor_shows(field, height, |rows| matches_rows(rows, &empty, 1))? {
+        match self.editor_shows(field, height, |rows| {
+            matches_rows(rows, &empty_at(cells(&rows[0])), 1)
+        })? {
             ReadBack::Shows(_) => {}
             ReadBack::Differs(rows) => return Err(self.misread(stop, rows)),
         }
         self.type_text(text)?;
         match self.editor_shows(field, height, |rows| {
-            matches_rows(rows, &want, want_min_visible)
+            let width = cells(&rows[0]);
+            let (want, min_visible) = want_at(width);
+            (text.is_empty() || want != empty_at(width)) && matches_rows(rows, &want, min_visible)
         })? {
             ReadBack::Shows(_) => Ok(()),
             ReadBack::Differs(rows) => Err(self.misread(stop, rows)),

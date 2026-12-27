@@ -2050,6 +2050,8 @@ struct Omp19Dialog {
     countdown_secs: Option<usize>,
     redraw_lag: usize,
     stale: Option<(String, usize)>,
+    /// Byte of a pasted textarea answer that never arrives.
+    paste_loses: Option<usize>,
     wrap_width: usize,
     keys: Vec<String>,
     submitted: Option<Vec<(String, Option<FormValue>)>>,
@@ -2083,6 +2085,7 @@ impl Omp19Dialog {
             countdown_secs: None,
             redraw_lag: 0,
             stale: None,
+            paste_loses: None,
             wrap_width: 71,
             keys: Vec::new(),
             submitted: None,
@@ -2522,11 +2525,14 @@ impl Omp19Dialog {
         };
         match &self.form.fields[active].kind {
             FieldKind::Text(input) => {
-                let flat = if input.multiline {
+                let mut flat = if input.multiline {
                     text.replace("\r\n", "\n").replace('\r', "\n")
                 } else {
                     text.replace("\r\n", " ").replace(['\r', '\n'], " ")
                 };
+                if let Some(at) = self.paste_loses {
+                    flat.remove(at);
+                }
                 let c = self.text_cursor[active].min(self.text[active].len());
                 self.text[active].insert_str(c, &flat);
                 self.text_cursor[active] = c + flat.len();
@@ -3116,6 +3122,47 @@ fn omp19_every_control_type_including_disabled_unlabeled_select_and_textarea() {
     assert_eq!(value(&submitted, "pw"), txt("s3cr3t"));
     assert_eq!(value(&submitted, "bio"), txt("Alpha\nBeta"));
     assert_eq!(value(&submitted, "details"), txt("One\nTwo\nThree"));
+}
+
+/// A panel that starts scrolling under a long answer, or stops once a long
+/// draft is cleared, draws the editor one column narrower or wider than when
+/// the edit began. The answer is still sent, and one that lost a character on
+/// any of its lines is still not.
+#[test]
+fn omp19_a_textarea_answer_is_sent_when_the_panel_starts_or_stops_scrolling() {
+    // The first line fills the editor without a scrollbar and wraps with one.
+    let long = "Ship the new desk on Friday morning\nKeep the old one\nCall the office\n\
+                Book the van\nPack the lamp\nLabel the boxes\nSweep the floor\nLock the door";
+    let short = "Ship on Monday";
+    let dialog_with = |draft: &str| {
+        let mut dialog = Omp19Dialog::new(&format!(
+            r#"<form><label>Title <input name="title" value="v1"></label>
+<label>Notes <textarea name="notes" placeholder="Add notes">{draft}</textarea></label></form>"#
+        ));
+        dialog.width = 44;
+        dialog.terminal_rows = 21;
+        dialog
+    };
+    for (draft, answer) in [(short, long), (long, short)] {
+        let mut dialog = dialog_with(draft);
+        let submitted = answer_omp19(&mut dialog, values(&[("notes", text(answer))])).unwrap();
+        assert_eq!(value(&submitted, "notes"), txt(answer));
+    }
+
+    let line_starts = std::iter::once(0).chain(long.match_indices('\n').map(|(at, _)| at + 1));
+    for at in line_starts {
+        let mut dialog = dialog_with(short);
+        dialog.press("tab");
+        assert!(!dialog.render().contains('█'), "no scrollbar at first");
+        dialog.press("shift+tab");
+        dialog.paste_loses = Some(at);
+        let form = dialog.form.clone();
+        let planned = plan(&form, &values(&[("notes", text(long))])).unwrap();
+        let error = drive(&mut dialog, &form, &planned).unwrap_err().body;
+        assert_eq!(error.code, "ask_form_moved");
+        assert_eq!(dialog.submitted, None);
+        assert!(dialog.render().contains('█'), "the answer makes it scroll");
+    }
 }
 
 #[test]
