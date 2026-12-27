@@ -1201,15 +1201,119 @@ async fn a_switch_asked_for_while_a_refresh_waits_to_retry_goes_on() {
     topics(&mut app, list(&pane));
     eventually("the ask failed", || control.list.get().unwrap().stale);
     std::fs::rename(&away, &fake.path).unwrap();
-    fake.updates.send(Value::Null).unwrap();
-    eventually("the stream ended", || control.updates.claim());
-    control.updates.release();
+    fake.end_streams();
+    reader_ended(&control);
 
     assert!(switch_off_when_done(&mut app, &pane), "not known: it waits");
     eventually("the switch once the retried ask answered", || {
         switch_went_on(&mut app)
     });
     assert!(!app.state.terminals[&terminal_id].agent_topics_enabled);
+}
+
+/// Wait until nobody follows the agent's topic changes.
+fn reader_ended(control: &crate::agent_topics::ControlHandle) {
+    eventually("the reader ended", || control.updates.claim());
+    control.updates.release();
+}
+
+/// `app`'s agent is reported `state`.
+fn report_state(app: &mut App, state: AgentState) {
+    let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+    app.handle_internal_event(crate::events::AppEvent::StateChanged {
+        pane_id,
+        runtime_epoch: None,
+        agent: Some(Agent::Omp),
+        state,
+        visible_blocker: false,
+        visible_working: state == AgentState::Working,
+        process_exited: false,
+        observed_at: Instant::now(),
+    });
+}
+
+/// A switch that waits for the running topic Plan of an agent that then went
+/// out of reach: its stream of changes ended and its socket is moved `away`.
+struct OutOfReach {
+    agent: BusyAgent,
+    fake: FakeControl,
+    _session: Fixture,
+    app: App,
+    pane: String,
+    terminal_id: crate::terminal::TerminalId,
+    control: crate::agent_topics::ControlHandle,
+    away: std::path::PathBuf,
+}
+
+impl OutOfReach {
+    fn start(tag: &str) -> Self {
+        let (agent, fake) = BusyAgent::start(tag, json!([omp_topic("Plan", "Plan", "running")]));
+        let (session, mut app, pane) = offered(tag, &fake);
+        let terminal_id = runs_with_topics_on(&mut app);
+        let control = app.agent_controls.handle(terminal_id.as_str()).unwrap();
+        topics(&mut app, list(&pane));
+        settled(&app, &fake);
+        assert!(switch_off_when_done(&mut app, &pane), "Plan is running");
+        assert!(!switch_went_on(&mut app));
+
+        let away = fake.path.with_extension("away");
+        std::fs::rename(&fake.path, &away).unwrap();
+        fake.end_streams();
+        reader_ended(&control);
+        Self {
+            agent,
+            fake,
+            _session: session,
+            app,
+            pane,
+            terminal_id,
+            control,
+            away,
+        }
+    }
+
+    /// The agent ends one more turn of its own, the moment a waiting switch
+    /// goes on if it takes no topic for running.
+    fn switch_went_on_after_a_turn(&mut self) -> bool {
+        report_state(&mut self.app, AgentState::Working);
+        report_state(&mut self.app, AgentState::Idle);
+        switch_went_on(&mut self.app)
+    }
+}
+
+#[tokio::test]
+async fn a_waiting_switch_never_cuts_a_running_topic_when_a_list_request_gets_no_answer() {
+    let mut gone = OutOfReach::start("switch-list-gone");
+    topics(&mut gone.app, list(&gone.pane));
+    eventually("all asks failed", || !gone.control.list.is_refreshing());
+    assert!(!gone.switch_went_on_after_a_turn(), "Plan was running");
+}
+
+#[tokio::test]
+async fn a_waiting_switch_never_cuts_a_running_topic_when_a_rename_gets_no_answer() {
+    let mut gone = OutOfReach::start("switch-rename-gone");
+    let rename = wire(
+        "agent.topics.rename",
+        json!({"target": gone.pane, "topic_id": "Plan", "title": "Ship"}),
+    );
+    let refused = topics(&mut gone.app, rename);
+    assert_eq!(refused["error"]["code"], "topics_unreachable", "{refused}");
+    reader_ended(&gone.control);
+    assert!(!gone.switch_went_on_after_a_turn(), "Plan was running");
+}
+
+#[tokio::test]
+async fn a_waiting_switch_goes_on_once_the_agent_out_of_reach_answers_again() {
+    let mut gone = OutOfReach::start("switch-back");
+    // Plan settles while nobody follows the agent's changes.
+    *gone.agent.topics.lock().unwrap() = json!([omp_topic("Plan", "Plan", "idle")]);
+    std::fs::rename(&gone.away, &gone.fake.path).unwrap();
+    gone.app
+        .ask_topics_again(Instant::now() + super::control::TOPICS_ASK_AGAIN);
+    eventually("the switch once the agent answered", || {
+        switch_went_on(&mut gone.app)
+    });
+    assert!(!gone.app.state.terminals[&gone.terminal_id].agent_topics_enabled);
 }
 
 #[tokio::test]
@@ -1222,19 +1326,6 @@ async fn a_waiting_switch_asks_an_agent_that_offers_its_topics_later() {
     let omp = std::process::id();
     let (mut app, pane, _) = omp_app(&session.path, omp);
     let terminal_id = runs_with_topics_on(&mut app);
-    let report_state = |app: &mut App, state| {
-        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
-        app.handle_internal_event(crate::events::AppEvent::StateChanged {
-            pane_id,
-            runtime_epoch: None,
-            agent: Some(Agent::Omp),
-            state,
-            visible_blocker: false,
-            visible_working: state == AgentState::Working,
-            process_exited: false,
-            observed_at: Instant::now(),
-        });
-    };
     report_state(&mut app, AgentState::Working);
     assert!(switch_off_when_done(&mut app, &pane), "it is working");
 

@@ -591,6 +591,8 @@ impl HeadlessServer {
             // one place, after every mutation this tick could make.
             self.app.sync_prompt_log();
             self.app.sync_background_work(now);
+            #[cfg(unix)]
+            self.app.ask_topics_again(now);
             self.app.run_hibernate_sweep(now);
             self.app.progress_hibernation_wakes(now);
             self.deliver_held_wake_input();
