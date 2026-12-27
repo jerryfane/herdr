@@ -374,6 +374,9 @@ impl ActiveSubscription {
             Subscription::PaneToolRequested {} => {
                 Ok(event_subscription(EventKind::PaneToolRequested))
             }
+            Subscription::SiteListChanged { .. } => {
+                Ok(event_subscription(EventKind::SiteListChanged))
+            }
             Subscription::PaneOutputMatched {
                 pane_id,
                 source,

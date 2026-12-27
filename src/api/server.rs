@@ -509,6 +509,7 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         #[cfg(not(unix))]
         mcp_grants: false,
         gitmoot_message_show: true,
+        site_proxy: false,
     })
 }
 
@@ -5009,6 +5010,7 @@ mod tests {
                 guest_tools: false,
                 mcp_grants: false,
                 gitmoot_message_show: false,
+                site_proxy: false,
             }),
             None,
             None,

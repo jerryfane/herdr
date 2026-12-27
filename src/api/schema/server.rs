@@ -330,4 +330,9 @@ pub struct ServerCapabilities {
     /// browsers) to read a single gitmoot message by numeric ID.
     #[serde(default)]
     pub gitmoot_message_show: bool,
+    /// Serves `site.list`, `site.open_port`, `site.http`, `site.http.stream`,
+    /// `site.ws.open`, `site.close`, and `site.list_changed` for proxying
+    /// loopback sites owned by local agent panes.
+    #[serde(default)]
+    pub site_proxy: bool,
 }

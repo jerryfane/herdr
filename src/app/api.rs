@@ -2329,6 +2329,18 @@ impl App {
             Method::PaneShowTool(params) => {
                 return self.handle_pane_show_tool(request.id, params);
             }
+            Method::SiteList(_)
+            | Method::SiteOpenPort(_)
+            | Method::SiteHttp(_)
+            | Method::SiteHttpStream(_)
+            | Method::SiteWsOpen(_)
+            | Method::SiteClose(_) => {
+                return responses::encode_error(
+                    request.id,
+                    "site_proxy_unavailable",
+                    "site proxy requests are served by the API server",
+                );
+            }
             Method::IntegrationList(_) => {
                 return self.handle_integration_list(request.id);
             }

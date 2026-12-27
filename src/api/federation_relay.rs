@@ -782,6 +782,9 @@ pub(crate) fn qualify_remote_event(
                 qualify_id(alias, terminal_id)?;
             }
         }
+        EventData::SiteListChanged { pane_id, .. } => {
+            qualify_id(alias, pane_id)?;
+        }
         EventData::PaneMoved {
             previous_pane_id,
             previous_workspace_id,
@@ -967,6 +970,9 @@ mod tests {
             EventKind::PaneToolRequested => json!({
                 "type": "pane_tool_requested", "pane_id": "w1:p1", "tool": "terminal",
                 "terminal_id": "w1:p2", "requested_at_ms": 1,
+            }),
+            EventKind::SiteListChanged => json!({
+                "type": "site_list_changed", "pane_id": "w1:p1", "revision": 1,
             }),
         };
         EventEnvelope {
