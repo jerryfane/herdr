@@ -880,7 +880,7 @@ mod tests {
             "herdr:omp",
             "omp",
             "third",
-            "second done",
+            "second done, password=hunter2",
         );
         assert!(response.get("error").is_none(), "{response}");
         assert_eq!(
@@ -890,7 +890,10 @@ mod tests {
         app.handle_prompt_log_submission_settled(&third, true);
         assert_eq!(
             state_of(&app, &second),
-            Some((PromptLogState::Replied, Some("second done".into())))
+            Some((
+                PromptLogState::Replied,
+                Some("second done, password=[redacted]".into())
+            ))
         );
         assert_eq!(
             state_of(&app, &third),
