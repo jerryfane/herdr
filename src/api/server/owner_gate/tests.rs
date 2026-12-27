@@ -1360,10 +1360,15 @@ fn owner_browser_gram_post_blocks_relayed_reply_and_disables_gitmoot_for_local_r
         direct_remote["reply_target"], "studio/remote-worker",
         "direct local list should advertise reachable remote reply_target: {direct_remote}"
     );
+    assert!(
+        direct_remote.get("reply_allowed").is_none(),
+        "the owner's own clients may reply to a relayed Gram: {direct_remote}"
+    );
 
     for scope in [OwnerScope::Chat, OwnerScope::Terminal] {
         // (0) Owner-browser `gram.list` returns BOTH rows, keeps `reply_target`
-        // on the local row, and omits `reply_target` on the relayed remote row.
+        // on the local row, omits it on the relayed remote row and marks only
+        // that row `reply_allowed: false`.
         let (mut reader, handle) = open(
             &harness,
             owner(&harness, scope),
@@ -1388,6 +1393,14 @@ fn owner_browser_gram_post_blocks_relayed_reply_and_disables_gitmoot_for_local_r
         assert!(
             remote_row.get("reply_target").is_none(),
             "{scope:?}: owner browser gram.list must omit reply_target on relayed row: {remote_row}"
+        );
+        assert_eq!(
+            remote_row["reply_allowed"], false,
+            "{scope:?}: a relayed row must say that replies are refused: {remote_row}"
+        );
+        assert!(
+            local_row.get("reply_allowed").is_none(),
+            "{scope:?}: a local row stays replyable: {local_row}"
         );
 
         // (a) Replying to the relayed remote Gram is rejected with `owner_forbidden`

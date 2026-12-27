@@ -619,7 +619,8 @@ fn serve_request(
                 }
                 Method::GramList(params) => {
                     // Omit `reply_target` on relayed/remote rows that this
-                    // owner browser is forbidden from replying to.
+                    // owner browser is forbidden from replying to, and mark
+                    // relayed rows `reply_allowed: false`.
                     params.local_only = true;
                 }
                 _ => {}
