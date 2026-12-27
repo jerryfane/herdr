@@ -1699,6 +1699,111 @@ mod tests {
         );
     }
 
+    /// Random messages of keys, names that only look like keys, and separators: every
+    /// key is hidden and all other text survives, in `list`, in a reply preview and in
+    /// the `grab`/`send` echo, and an attachment is refused only when it holds a key.
+    /// refs #97
+    #[test]
+    fn hides_shaped_keys_and_keeps_lookalike_names_in_random_messages() {
+        // xorshift64*, so the test needs no dependency and replays the same cases.
+        struct Rng(u64);
+        impl Rng {
+            fn below(&mut self, n: usize) -> usize {
+                self.0 ^= self.0 >> 12;
+                self.0 ^= self.0 << 25;
+                self.0 ^= self.0 >> 27;
+                (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) % n as u64) as usize
+            }
+            fn body(&mut self, len: usize) -> String {
+                const ALNUM: &[u8] =
+                    b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+                (0..len)
+                    .map(|_| char::from(ALNUM[self.below(ALNUM.len())]))
+                    .collect()
+            }
+        }
+        // Prefix and the shortest unbroken body that makes it a key.
+        const KINDS: &[(&str, usize)] = &[
+            ("sk_live_", 20),
+            ("sk_test_", 20),
+            ("rk_live_", 20),
+            ("rk_test_", 20),
+            ("npm_", 36),
+            ("hf_", 34),
+            ("xapp-1-A0123ABCDEF-1234567890123-", 1),
+        ];
+        const NAMES: &[&str] = &[
+            "npm_config_user_agent",
+            "npm_package_devDependencies_typescript",
+            "hf_hub_download_timeout",
+            "hf_textGenerationInferenceServer",
+            "sk_test_helper_function_name",
+            "rk_live_migration_runner_config",
+            "xapp-notification-service-production",
+            "xapp-2-notification-service-rollout",
+            "npm_",
+            "hf_",
+        ];
+        const SEPARATORS: &[&str] = &[
+            " ", "\n", "=", ":", "\"", "'", "`", ",", ".", "/", "é", "🔑",
+        ];
+
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for case in 0..700 {
+            let (mut text, mut expected, mut holds_key) = (String::new(), String::new(), false);
+            for piece in 0..1 + rng.below(6) {
+                // The first piece walks through all kinds, so none depends on luck.
+                let (prefix, min) = KINDS[if piece == 0 {
+                    case % KINDS.len()
+                } else {
+                    rng.below(KINDS.len())
+                }];
+                let (token, is_key) = match rng.below(6) {
+                    0 => (format!("{prefix}{}", rng.body(min)), true),
+                    1 => {
+                        let len = min + rng.below(80);
+                        (format!("{prefix}{}", rng.body(len)), true)
+                    }
+                    // The whole run is hidden, also what follows the key.
+                    2 => (format!("{prefix}{}_old-", rng.body(min)), true),
+                    3 => (format!("{prefix}{}", rng.body(min - 1)), false),
+                    4 => (format!("{prefix}{}_{}", rng.body(min - 1), "name"), false),
+                    _ => (NAMES[rng.below(NAMES.len())].to_string(), false),
+                };
+                if is_key {
+                    holds_key = true;
+                    expected.push_str(&format!("[redacted credential, {} chars]", token.len()));
+                } else {
+                    expected.push_str(&token);
+                }
+                text.push_str(&token);
+                let separator = SEPARATORS[rng.below(SEPARATORS.len())];
+                text.push_str(separator);
+                expected.push_str(separator);
+            }
+
+            let message = serde_json::json!({
+                "text": text, "reply_preview": { "text_excerpt": text }
+            });
+            let mut list = serde_json::json!({ "result": { "messages": [message] } });
+            redact_gram_response(&mut list);
+            let mut echo = serde_json::json!({ "result": { "message": message } });
+            redact_message_info(&mut echo);
+            for shown in [&list["result"]["messages"][0], &echo["result"]["message"]] {
+                assert_eq!(shown["text"], expected, "case {case}");
+                assert_eq!(
+                    shown["reply_preview"]["text_excerpt"], expected,
+                    "case {case}"
+                );
+            }
+            assert_eq!(
+                attachment_is_credential_shaped("notes.txt", text.as_bytes()),
+                holds_key,
+                "case {case}: {text}"
+            );
+        }
+    }
+
     #[test]
     fn redacts_only_the_token_inside_prose() {
         let secret = format!("ghp_{}", filler());
