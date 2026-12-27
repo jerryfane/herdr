@@ -2889,7 +2889,10 @@ fn parse_codex_response_item(
                 Some("user") => {
                     let mut duplicate_omissions = OmissionSummary::default();
                     let text = codex_message_text(line, payload, &mut duplicate_omissions)?;
-                    if visible_user_events.contains(&text) {
+                    if visible_user_events.contains(&text)
+                        || visible_user_events
+                            .contains(&codex_text_without_local_image_labels(payload))
+                    {
                         // The paired event_msg is the UI-visible source of truth.
                         omissions.metadata_records += 1;
                         return Ok(());
@@ -3072,6 +3075,53 @@ fn codex_message_text(
         }
     }
     Ok(text.replace("\r\n", "\n"))
+}
+
+/// The text of a role=user item without the labels Codex puts around a local image.
+///
+/// Codex writes the image as three blocks: `<image name=[Image #1] path="...">`, the image
+/// and `</image>`. The visible user event has only what the user typed. Text that looks like
+/// a label but does not enclose an image is kept: the user can have typed it.
+fn codex_text_without_local_image_labels(payload: &serde_json::Map<String, Value>) -> String {
+    fn block_text(block: &Value) -> Option<&str> {
+        block.get("text").and_then(Value::as_str)
+    }
+    let mut blocks = payload
+        .get("content")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut text = String::new();
+    while let [block, rest @ ..] = blocks {
+        blocks = match rest {
+            [image, close, after @ ..]
+                if image.get("type").and_then(Value::as_str) == Some("input_image")
+                    && block_text(block).is_some_and(codex_opens_local_image)
+                    && block_text(close) == Some("</image>") =>
+            {
+                after
+            }
+            _ => {
+                text.push_str(block_text(block).unwrap_or_default());
+                rest
+            }
+        };
+    }
+    text.replace("\r\n", "\n")
+}
+
+/// Whether `text` is the label Codex writes before a local image. Versions before 0.138
+/// leave out the path; later ones write it without escapes.
+fn codex_opens_local_image(text: &str) -> bool {
+    text.strip_prefix("<image name=[Image #")
+        .and_then(|rest| rest.split_once(']'))
+        .is_some_and(|(number, rest)| {
+            number.parse::<usize>().is_ok()
+                && (rest == ">"
+                    || rest
+                        .strip_prefix(" path=\"")
+                        .is_some_and(|path| path.ends_with("\">")))
+        })
 }
 
 /// Whether Codex itself labelled every content block of a role=user item as context it added.
@@ -4737,6 +4787,77 @@ mod tests {
         assert_eq!(source.messages, expected);
         assert_eq!(source.omissions.system_records, 1);
         read_destination_transcript(HarnessKind::Codex, &root, &path, &expected).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Codex puts labels around a local image that the visible turn does not have. The turn
+    /// pairs without them, also in the window of a long conversation, and only without them.
+    #[test]
+    fn codex_parser_pairs_a_turn_with_a_local_image() {
+        let root = temp_root("codex-local-image");
+        let path = root.join("rollout-thread.jsonl");
+        let typed = "[Image #1] what is this?";
+        let write_turn = |content: Value, visible: &Value| {
+            write_fixture(
+                &path,
+                &[
+                    json!({"type":"session_meta","payload":{"id":"thread"}}),
+                    json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}),
+                    json!({"type":"event_msg","payload":{"type":"user_message","message":"hello"}}),
+                    json!({"type":"response_item","payload":{"type":"message","role":"user","content":content}}),
+                    json!({"type":"event_msg","payload":visible}),
+                ],
+            );
+        };
+        let image = json!({"type":"input_image","image_url":"data:image/png;base64,AAAA"});
+        let close = json!({"type":"input_text","text":"</image>"});
+        let with_path = json!({"type":"input_text","text":"<image name=[Image #1] path=\"/work/a \"b\">.png\">"});
+        let without_path = json!({"type":"input_text","text":"<image name=[Image #1]>"});
+        let item = json!({"type":"item_completed","item":{"type":"UserMessage","id":"item-1","content":[
+            {"type":"local_image","path":"/work/a \"b\">.png"},
+            {"type":"text","text":typed,"text_elements":[]},
+        ]}});
+        let event = json!({"type":"user_message","message":typed,"images":[],"local_images":["/work/a.png"]});
+        let expected = ["hello", typed].map(|text| VisibleMessage {
+            role: VisibleRole::User,
+            text: text.into(),
+        });
+
+        for (open, visible) in [(&with_path, &item), (&without_path, &event)] {
+            write_turn(
+                json!([open, image, close, {"type":"input_text","text":typed}]),
+                visible,
+            );
+            let (source, snapshot) =
+                read_transfer_source(HarnessKind::Codex, HarnessKind::Claude, &root, &path, None)
+                    .unwrap();
+            assert_eq!(source.messages, expected);
+            assert_eq!(source.omissions.attachment_records, 1);
+
+            let window = read_transcript_snapshot_with_budget(
+                &path,
+                snapshot.bytes.len() - 1,
+                HarnessKind::Codex,
+            )
+            .unwrap();
+            assert!(window.dropped_records > 0);
+            let windowed = parse_jsonl_snapshot(&window, HarnessKind::Codex).unwrap();
+            assert_eq!(windowed.messages, expected);
+        }
+
+        for content in [
+            json!([with_path, close, {"type":"input_text","text":typed}]),
+            json!([with_path, image, close, {"type":"input_text","text":"not shown"}]),
+        ] {
+            write_turn(content.clone(), &item);
+            assert!(
+                matches!(
+                    read_transcript(HarnessKind::Codex, &root, &path),
+                    Err(TransferError::AmbiguousRecord { .. })
+                ),
+                "{content}"
+            );
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
