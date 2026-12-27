@@ -7,9 +7,11 @@
 //! tool result (`details.jobs[]` with `type: "task"` and a terminal `status`)
 //! settles it. Its conversation is an ordinary omp session file at
 //! `<parent session path without .jsonl>/<id>.jsonl`, whose header names the
-//! parent in `parentSession`. omp persists no progress beyond the spawn, so
-//! the newest tool intent comes from that file's tail, which also settles a
-//! subagent when neither `async-result` nor `wait` settled it in the parent.
+//! parent in `parentSession`. A subagent's own subagent has the id
+//! `<parent id>.<name>` and lies in that subagent's directory the same way.
+//! omp persists no progress beyond the spawn, so the newest tool intent comes
+//! from that file's tail, which also settles a subagent when neither
+//! `async-result` nor `wait` settled it in the parent.
 //!
 //! A `task` op run from an `eval` cell records none of that in the parent. Its
 //! subagent is listed as running from what is certain alone: a file in that
@@ -88,10 +90,20 @@ fn is_plain_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
-/// The session file path of `parent`'s subagent `id`, when the id is a plain
-/// omp agent id (no separators, so the path stays in `parent`'s directory).
+/// `id` without the parent's own id, which omp puts before the names of a
+/// subagent's own subagents: `Rev.Scout` is `Scout` to the subagent `Rev`.
+fn name_in<'a>(parent: &Path, id: &'a str) -> &'a str {
+    parent
+        .file_stem()
+        .and_then(|stem| id.strip_prefix(stem.to_str()?)?.strip_prefix('.'))
+        .unwrap_or(id)
+}
+
+/// The session file path of `parent`'s own subagent `id`, when its name is a
+/// plain omp agent id (no separators, so the path stays in `parent`'s
+/// directory).
 pub(super) fn child_path(parent: &Path, id: &str) -> Option<PathBuf> {
-    if !is_plain_id(id) {
+    if !is_plain_id(name_in(parent, id)) {
         return None;
     }
     Some(child_dir(parent)?.join(format!("{id}.jsonl")))
@@ -135,7 +147,7 @@ fn child_starts(parent: &Path, since_ms: u64) -> Vec<(String, u64)> {
             let Some(id) = path
                 .file_stem()
                 .and_then(|stem| stem.to_str())
-                .filter(|id| is_plain_id(id))
+                .filter(|id| is_plain_id(name_in(parent, id)))
             else {
                 continue;
             };
@@ -182,11 +194,24 @@ fn child_starts(parent: &Path, since_ms: u64) -> Vec<(String, u64)> {
         .unwrap_or_default()
 }
 
-/// The session file of `parent`'s subagent `id`, when there is one that
-/// names `parent` as its parent session.
+/// The session file of `parent`'s subagent `id`, or of a subagent further
+/// down (`Rev.Scout`), when each file on the way names the one above it as its
+/// parent session.
 pub(super) fn child_session(parent: &Path, id: &str) -> Option<PathBuf> {
-    let path = child_path(parent, id)?;
-    (header_parent(&path)?.as_path() == parent).then_some(path)
+    let mut session = parent.to_path_buf();
+    let mut start = id.len() - name_in(parent, id).len();
+    loop {
+        let end = id[start..].find('.').map_or(id.len(), |dot| start + dot);
+        let path = child_path(&session, &id[..end])?;
+        if header_parent(&path)? != session {
+            return None;
+        }
+        if end == id.len() {
+            return Some(path);
+        }
+        session = path;
+        start = end + 1;
+    }
 }
 
 /// What `parent`'s subagent `id` says in its own file; `None` when it has no
