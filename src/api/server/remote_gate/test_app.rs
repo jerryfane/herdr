@@ -245,6 +245,12 @@ pub(in crate::api::server) fn start(tag: &str) -> Harness {
                                 message.respond_to,
                             );
                         }
+                        Method::AgentFiles(_) => {
+                            app.handle_deferred_agent_files_request(
+                                message.request,
+                                message.respond_to,
+                            );
+                        }
                         method if method.is_agent_topics() => {
                             app.handle_deferred_topics_request(message.request, message.respond_to);
                         }

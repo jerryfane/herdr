@@ -6,6 +6,7 @@
 //! chain of the newest entry, is shown. A per-file index (see `index`) keeps
 //! one small record per entry so a page reads only the lines it renders.
 
+pub(crate) mod agent_files;
 pub(crate) mod agy;
 pub(crate) mod ask_form;
 pub(crate) mod background_work;
@@ -457,6 +458,31 @@ pub(crate) fn contains_reply_image(
                 res => res,
             }
         }
+    }
+}
+
+/// Resolve `path` (or its `topic` child session) to the session JSONL file.
+pub(super) fn resolve_topic_session_path(
+    path: &Path,
+    topic: Option<&str>,
+) -> Result<PathBuf, TranscriptError> {
+    match topic {
+        Some(id) => topics::topic_session(path, id).ok_or(TranscriptError::TopicNotFound),
+        None => Ok(path.to_path_buf()),
+    }
+}
+
+/// Narrow seam for `agent_files`: return `(session_id, [(timestamp_ms, reply_text)])`
+/// for every assistant `reply` entry on the active visible branch, oldest first.
+pub(super) fn read_assistant_replies(
+    path: &Path,
+) -> Result<(String, Vec<(u64, String)>), TranscriptError> {
+    match with_index(path, |view| view.assistant_replies()) {
+        Err(TranscriptError::Unavailable(error)) if not_written_yet(path, &error) => Ok((
+            file_session_id(path).unwrap_or_default().to_owned(),
+            Vec::new(),
+        )),
+        res => res,
     }
 }
 
@@ -2279,6 +2305,27 @@ impl View<'_> {
             working,
             form_html,
         })
+    }
+
+    pub(super) fn assistant_replies(
+        &self,
+    ) -> Result<(String, Vec<(u64, String)>), TranscriptError> {
+        let session_id = self.session_id().to_owned();
+        let mut out = Vec::new();
+        for &record in self.branch {
+            if self.index.record(record).kind != Kind::Assistant {
+                continue;
+            }
+            let Some(line) = self.parse::<AssistantLine>(record)? else {
+                continue;
+            };
+            let Some(reply) = assistant_reply_text(&line.message) else {
+                continue;
+            };
+            let ts_ms = normalize::ts_ms(line.message.timestamp, line.timestamp.as_deref());
+            out.push((ts_ms, reply));
+        }
+        Ok((session_id, out))
     }
 
     /// Whether any assistant `reply` entry on the active visible branch

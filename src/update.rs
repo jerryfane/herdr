@@ -2714,6 +2714,7 @@ mod tests {
                 mcp_grants: false,
                 gitmoot_message_show: false,
                 site_proxy: false,
+                agent_files: false,
             }),
         };
         let missing_baseline = crate::api::RuntimeStatus {
@@ -2846,6 +2847,7 @@ mod tests {
                     mcp_grants: false,
                     gitmoot_message_show: false,
                     site_proxy: false,
+                    agent_files: false,
                 }),
             },
         };
@@ -3165,6 +3167,7 @@ mod tests {
                     mcp_grants: false,
                     gitmoot_message_show: false,
                     site_proxy: false,
+                    agent_files: false,
                 }),
             },
         };

@@ -339,4 +339,8 @@ pub struct ServerCapabilities {
     /// loopback sites owned by local agent panes.
     #[serde(default)]
     pub site_proxy: bool,
+    /// Serves `agent.files` and emits `agent.files_changed` for files the agent
+    /// named or sent in its conversation (omp, Claude Code, and Codex).
+    #[serde(default)]
+    pub agent_files: bool,
 }

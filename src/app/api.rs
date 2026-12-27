@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 pub(crate) mod accounts;
+pub(crate) mod agent_files;
 mod agent_view;
 pub(super) mod agents;
 mod env;
@@ -83,6 +84,10 @@ impl App {
             AppEvent::AgentBackgroundWorkRefreshed { results } => {
                 self.handle_agent_background_work_refreshed(results);
                 // Background work is API-only and never dirties a TUI render.
+                false
+            }
+            AppEvent::AgentFilesRefreshed { changed } => {
+                self.handle_agent_files_refreshed(changed);
                 false
             }
             AppEvent::UsageRefreshed { account_id, usage } => {
@@ -500,6 +505,11 @@ impl App {
 
         if let AppEvent::AgentBackgroundWorkRefreshed { results } = ev {
             self.handle_agent_background_work_refreshed(results);
+            return Vec::new();
+        }
+
+        if let AppEvent::AgentFilesRefreshed { changed } = ev {
+            self.handle_agent_files_refreshed(changed);
             return Vec::new();
         }
 
@@ -2132,6 +2142,13 @@ impl App {
                     request.id,
                     "invalid_request",
                     "agent.transcript is handled asynchronously by the app runtime",
+                );
+            }
+            Method::AgentFiles(_) => {
+                return responses::encode_error(
+                    request.id,
+                    "invalid_request",
+                    "agent.files is handled asynchronously by the app runtime",
                 );
             }
             Method::AgentWait(_) => {

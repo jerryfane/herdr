@@ -502,6 +502,26 @@ pub(crate) fn contains_reply_image(
     }
 }
 
+/// Narrow seam for `agent_files`: return `(session_id, [(timestamp_ms, reply_text)])`
+/// for every assistant `reply` entry on the active visible branch, oldest first.
+pub(super) fn read_assistant_replies(
+    format: ExternalFormat,
+    path: &Path,
+    reported_session_id: Option<&str>,
+) -> Result<(String, Vec<(u64, String)>), TranscriptError> {
+    let fallback_id = reported_session_id
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| fallback_session_id(path))
+        .unwrap_or_default();
+    match with_index(format, path, |view| view.assistant_replies(&fallback_id)) {
+        Err(TranscriptError::Unavailable(error)) if not_written_yet(path, &error) => {
+            Ok((fallback_id, Vec::new()))
+        }
+        res => res,
+    }
+}
+
 fn fallback_session_id(path: &Path) -> Option<String> {
     path.file_stem()
         .and_then(|s| s.to_str())
@@ -1998,6 +2018,64 @@ impl ExternalView<'_> {
         match self.index.format {
             ExternalFormat::Claude => self.claude_current_working(),
             ExternalFormat::Codex => self.codex_current_working(),
+        }
+    }
+
+    fn assistant_replies(
+        &self,
+        fallback_session_id: &str,
+    ) -> Result<(String, Vec<(u64, String)>), TranscriptError> {
+        let session_id = self
+            .index
+            .session_id
+            .as_deref()
+            .unwrap_or(fallback_session_id)
+            .to_owned();
+        let mut out = Vec::new();
+        for &record in self.branch {
+            if self.index.record(record).kind != ExtKind::Assistant {
+                continue;
+            }
+            let Some((ts_ms, reply)) = self.assistant_reply_with_timestamp(record)? else {
+                continue;
+            };
+            out.push((ts_ms, reply));
+        }
+        Ok((session_id, out))
+    }
+
+    fn assistant_reply_with_timestamp(
+        &self,
+        record: u32,
+    ) -> Result<Option<(u64, String)>, TranscriptError> {
+        match self.index.format {
+            ExternalFormat::Claude => {
+                let Some(line) = self.parse::<ClaudeAssistantLine>(record)? else {
+                    return Ok(None);
+                };
+                if line.is_api_error_message == Some(true) {
+                    return Ok(None);
+                }
+                let Some(reply) = claude_reply_text(&line.message.content) else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    normalize::ts_ms(None, line.timestamp.as_deref()),
+                    reply,
+                )))
+            }
+            ExternalFormat::Codex => {
+                let Some(line) = self.parse::<CodexResponseItemLine>(record)? else {
+                    return Ok(None);
+                };
+                let Some(reply) = codex_message_reply_text(&line.payload.content) else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    normalize::ts_ms(None, line.timestamp.as_deref()),
+                    reply,
+                )))
+            }
         }
     }
 

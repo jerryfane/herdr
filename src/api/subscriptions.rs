@@ -296,6 +296,8 @@ pub(super) struct ActiveEventSubscription {
     /// Held by a `site.list_changed` subscription so background listener
     /// scanning runs only while at least one client is watching.
     _site_interest: Option<crate::api::server::site_proxy::SiteWatchInterest>,
+    /// Held by an `agent.files_changed` subscription.
+    _files_interest: Option<crate::app::AgentFilesInterest>,
 }
 
 pub(super) enum ActiveSubscription {
@@ -324,6 +326,8 @@ impl ActiveSubscription {
                 _interest: (event_kind == EventKind::AgentBackgroundWorkChanged)
                     .then(BackgroundWorkInterest::new),
                 _site_interest: None,
+                _files_interest: (event_kind == EventKind::AgentFilesChanged)
+                    .then(crate::app::AgentFilesInterest::new),
             })
         };
 
@@ -387,7 +391,11 @@ impl ActiveSubscription {
                 pane_id_filter: pane_id,
                 _interest: None,
                 _site_interest: Some(crate::api::server::site_proxy::SiteWatchInterest::new()),
+                _files_interest: None,
             })),
+            Subscription::AgentFilesChanged {} => {
+                Ok(event_subscription(EventKind::AgentFilesChanged))
+            }
             Subscription::PaneOutputMatched {
                 pane_id,
                 source,

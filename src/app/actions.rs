@@ -1800,7 +1800,8 @@ impl AppState {
             #[cfg(unix)]
             AppEvent::AgentTopicsChanged { .. } | AppEvent::AgentTopicsAsked { .. } => Vec::new(),
             AppEvent::UsageRefreshed { .. } => Vec::new(),
-            AppEvent::AgentBackgroundWorkRefreshed { .. } => Vec::new(),
+            AppEvent::AgentBackgroundWorkRefreshed { .. }
+            | AppEvent::AgentFilesRefreshed { .. } => Vec::new(),
             AppEvent::PromptLogTextResolved { .. }
             | AppEvent::PromptLogSubmissionSettled { .. }
             | AppEvent::BrokeredPromptDelivered { .. } => Vec::new(),

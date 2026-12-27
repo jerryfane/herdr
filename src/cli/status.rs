@@ -484,6 +484,7 @@ mod tests {
                 mcp_grants: false,
                 gitmoot_message_show: false,
                 site_proxy: false,
+                agent_files: false,
             }),
         }
     }

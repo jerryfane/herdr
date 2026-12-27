@@ -181,6 +181,7 @@ operations::define_operations! {
     AgentRead(AgentReadParams) => "agent.read", false, false;
     AgentTranscript(AgentTranscriptParams) => "agent.transcript", false, false;
     AgentTranscriptImage(AgentTranscriptImageParams) => "agent.transcript.image", false, false;
+    AgentFiles(AgentFilesParams) => "agent.files", false, false;
     AgentExplain(AgentTarget) => "agent.explain", false, false;
     /// How the pane fence treats a pane and, optionally, one path. Local only.
     FenceExplain(FenceExplainParams) => "fence.explain", false, false;

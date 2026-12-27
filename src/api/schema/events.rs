@@ -138,6 +138,10 @@ pub enum Subscription {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pane_id: Option<String>,
     },
+    /// The list of files an agent named or sent in its conversation changed
+    /// (servers advertising `agent_files`).
+    #[serde(rename = "agent.files_changed")]
+    AgentFilesChanged {},
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -283,6 +287,7 @@ pub enum EventKind {
     PaneWakeFailed,
     PaneToolRequested,
     SiteListChanged,
+    AgentFilesChanged,
 }
 
 impl EventKind {
@@ -323,6 +328,7 @@ impl EventKind {
             EventKind::PaneWakeFailed => "pane.wake_failed",
             EventKind::PaneToolRequested => "pane.tool_requested",
             EventKind::SiteListChanged => "site.list_changed",
+            EventKind::AgentFilesChanged => "agent.files_changed",
         }
     }
 }
@@ -364,6 +370,7 @@ pub const KNOWN_EVENT_KINDS: &[EventKind] = &[
     EventKind::PaneWakeFailed,
     EventKind::PaneToolRequested,
     EventKind::SiteListChanged,
+    EventKind::AgentFilesChanged,
 ];
 
 pub const PLUGIN_HOOK_EVENT_KINDS: &[EventKind] = &[
@@ -823,6 +830,12 @@ pub enum EventData {
     /// The list of local loopback sites for `pane_id` changed
     /// (`site.list_changed`).
     SiteListChanged {
+        pane_id: String,
+        revision: u64,
+    },
+    /// The list of files the agent in `pane_id` named or sent changed
+    /// (`agent.files_changed`).
+    AgentFilesChanged {
         pane_id: String,
         revision: u64,
     },
