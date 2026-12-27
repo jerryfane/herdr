@@ -27,7 +27,7 @@ fn a_guest_never_reads_the_path_of_a_file_the_host_cannot_open() {
     );
     assert_eq!(
         read("gone.txt"),
-        json!({"code": "not_found", "message": "the requested item was not found"})
+        json!({"code": "not_found", "message": "file not found"})
     );
 }
 
