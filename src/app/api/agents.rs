@@ -11357,6 +11357,87 @@ How is Antigravity doing this session? (optional)
         super::super::test_support::shutdown_test_runtimes(&mut app);
     }
 
+    /// Issue #174: on Windows an unarchived agent must come back in a terminal that
+    /// takes input, and closing it must end its shell. The steps run on their own
+    /// thread, so one that blocks fails here by name instead of holding the test run
+    /// until the job is cancelled.
+    #[cfg(windows)]
+    #[test]
+    fn windows_unarchived_agent_comes_back_in_a_working_terminal() {
+        let (done, steps) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            // The server's kind of runtime, ended the way the server ends it.
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                for (fresh, typed) in [(true, true), (false, true), (true, false)] {
+                    let mut app = app_with_agent();
+                    let terminal_id = arm_resumable_claude(&mut app, "reviewer", AgentState::Idle);
+                    app.handle_agent_archive(
+                        "req".into(),
+                        AgentArchiveParams {
+                            target: "reviewer".into(),
+                            reason: None,
+                            by: Some("tester".into()),
+                            parked_work: Vec::new(),
+                            force: false,
+                        },
+                    );
+                    app.state.archived_agents[0].cwd = std::env::temp_dir();
+
+                    let response = app.handle_agent_unarchive(
+                        "req".into(),
+                        AgentUnarchiveParams {
+                            target: "reviewer".into(),
+                            fresh,
+                        },
+                    );
+                    serde_json::from_str::<SuccessResponse>(&response)
+                        .unwrap_or_else(|_| panic!("unarchive failed: {response}"));
+                    done.send((fresh, typed, "unarchive answered")).unwrap();
+
+                    let tid = crate::terminal::TerminalId::from_persisted(terminal_id);
+                    let runtime = app.terminal_runtimes.get(&tid).expect("live terminal");
+                    if typed {
+                        runtime
+                            .try_send_bytes(Bytes::from_static(b"echo ('unarch' + 'ived')\r"))
+                            .unwrap();
+                        while !runtime.recent_unwrapped_text(200).contains("unarchived") {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    }
+                    done.send((fresh, typed, "the shell ran a command"))
+                        .unwrap();
+
+                    let shell = runtime.child_pid().expect("shell process");
+                    super::super::test_support::shutdown_test_runtimes(&mut app);
+                    while crate::platform::process_exists(shell) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    done.send((fresh, typed, "the closed shell ended")).unwrap();
+                }
+            });
+            rt.shutdown_timeout(Duration::from_millis(100));
+        });
+
+        let mut last = None;
+        loop {
+            match steps.recv_timeout(Duration::from_secs(60)) {
+                Ok(step) => {
+                    println!("{step:?}");
+                    last = Some(step);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("blocked for 60 s; the last (fresh, typed, step) done: {last:?}")
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        worker.join().unwrap();
+    }
+
     /// The `--fresh` escape hatch arms no resume plan, so the resume launcher declines —
     /// and the pane must still get a shell. A pane you cannot open is not an escape
     /// hatch. Kept separate because `fresh` takes the other branch entirely, and a test
