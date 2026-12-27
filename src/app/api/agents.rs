@@ -11449,10 +11449,9 @@ How is Antigravity doing this session? (optional)
     // 345/3419 while everything that ran passed.
     //
     // They ran on Windows for the first time in this merge, because the fork's
-    // windows_check.ps1 ran a filtered list and upstream's runs everything. Whether
-    // the daemon's own unarchive path blocks the same way on Windows, or only this
-    // in-process harness does, is UNVERIFIED - it needs a Windows host to answer,
-    // and it is filed rather than assumed benign.
+    // windows_check.ps1 ran a filtered list and upstream's runs everything. The
+    // unarchive itself does not block there:
+    // `windows_unarchived_agent_comes_back_in_a_working_terminal` runs it (#174).
     #[cfg(unix)]
     #[tokio::test]
     async fn agent_unarchive_fresh_also_leaves_the_pane_with_a_live_runtime() {

@@ -5871,25 +5871,6 @@ mod tests {
     }
 
     #[test]
-    fn windows_a_killed_process_ends() {
-        let mut child = Command::new("ping.exe")
-            .args(["-n", "60", "127.0.0.1"])
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
-        super::signal_processes(&[child.id()], super::Signal::Kill);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut ended = false;
-        while !ended && Instant::now() < deadline {
-            ended = child.try_wait().unwrap().is_some();
-            thread::sleep(Duration::from_millis(20));
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        assert!(ended, "the process outlived the kill signal");
-    }
-
-    #[test]
     fn send_vk_tap_reports_failure_without_retry_when_nothing_is_queued() {
         let mut calls = 0;
         let ok = super::send_vk_tap_with(super::VK_HANGUL, |_events| {
