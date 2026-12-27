@@ -693,18 +693,106 @@ fn success_value(id: &str, result: serde_json::Value) -> String {
     serde_json::json!({"id": id, "result": result}).to_string()
 }
 
-/// What a guest is told about an app error. The codes below carry the host's
-/// own error text (paths, process ids, system errors): that goes to the log,
-/// and the guest gets a fixed message.
+/// What a guest is told about an app error. Only a code whose every message
+/// is fixed wording is passed on. Any other message, a new code's included,
+/// may carry the host's paths, process ids or system errors: that goes to
+/// the log, and the guest gets a fixed one.
 fn guest_error_message(code: &str, message: String) -> String {
     let public = match code {
+        // The guest gate and access.
+        "guest_forbidden"
+        | "guest_paused"
+        | "guest_revoked"
+        | "guest_no_stream"
+        | "forbidden"
+        // The request itself.
+        | "invalid_params"
+        | "invalid_request"
+        | "invalid_key"
+        | "timeout"
+        | "busy"
+        | "server_unavailable"
+        | "internal_error"
+        // Prompts and panes.
+        | "agent_blocked"
+        | "agent_input_pending"
+        | "agent_not_idle"
+        | "agent_not_ready"
+        | "agent_not_running"
+        | "agent_status_unobserved_after_submit"
+        | "empty_agent_prompt"
+        | "too_many_pending_prompts"
+        | "history_cursor_expired"
+        | "pane_not_found"
+        // Asks.
+        | "ask_form_invalid"
+        | "ask_form_moved"
+        | "ask_mismatch"
+        | "ask_ui_not_found"
+        | "ask_unsupported"
+        | "not_cancelled"
+        | "selection_mismatch"
+        // Transcripts, images and files.
+        | "avatar_not_found"
+        | "cursor_expired"
+        | "file_too_large"
+        | "image_not_referenced"
+        | "image_too_large"
+        | "invalid_image"
+        | "review_not_found"
+        | "review_unavailable"
+        | "subagent_not_found"
+        | "topic_not_found"
+        | "transcript_unsupported"
+        // Topics.
+        | "already_accepted"
+        | "invalid_message_ids"
+        | "organise_running"
+        | "seed_too_large"
+        | "suggestion_not_found"
+        | "topics_disabled"
+        | "topics_timeout"
+        | "topics_unsupported"
+        // Gram.
+        | "gram_file_busy"
+        | "gram_unavailable"
+        | "hash_mismatch"
+        | "idempotency_conflict"
+        | "no_file"
+        | "upload_in_progress" => return message,
+        "topics_unreachable" if message == crate::agent_topics::NOT_OFFERED => return message,
+        "topics_unreachable" => "the agent's topics cannot be reached right now; try again",
+        "topic_rejected" => "the topic request could not be carried out",
         "transcript_unavailable" => "the agent's conversation could not be loaded",
         "image_read_error" => "the image could not be loaded",
-        "topics_unreachable" => "the agent's topics cannot be reached right now; try again",
-        _ => return message,
+        "avatar_read_failed" => "the avatar could not be loaded",
+        "thumbnail_unavailable" => "this file has no preview",
+        "not_found" => "the requested item was not found",
+        "not_a_file" => "the requested path is not a regular file",
+        "not_a_directory" => "the requested path is not a directory",
+        "read_failed" => "the file could not be read",
+        "agent_not_found" => "the agent was not found",
+        "agent_prompt_failed" => "the prompt could not be sent to the agent",
+        "agent_prompt_unsubmitted" => {
+            "the prompt was written to the agent's terminal, but not submitted"
+        }
+        "ask_not_pending" => "the agent is not waiting on this ask",
+        "pane_send_failed" => "the keys could not be sent to the agent's terminal",
+        "gram_file_error" => "the file could not be read or saved",
+        "gram_relay_unavailable" => "the host's Gram cannot be reached right now; try again",
+        "gram_store_save_failed" | "guest_store_failed" | "device_registry_save_failed" => {
+            "the change could not be saved on the host"
+        }
+        _ => "the request failed on the host",
     };
     tracing::info!(code, error = %message, "guest request failed on this host");
     public.into()
+}
+
+/// An error reply whose message may be the host's own (see
+/// [`guest_error_message`]).
+fn guest_error_reply(id: &str, code: &str, message: String) -> String {
+    error_response_json(id.to_string(), code, guest_error_message(code, message))
 }
 
 /// Rebuild an app reply for a guest. Errors keep only their code and the
@@ -720,8 +808,7 @@ fn guest_reply(
             return success_value(id, result);
         }
     } else if let Ok(error) = serde_json::from_str::<ErrorResponse>(response) {
-        let message = guest_error_message(&error.error.code, error.error.message);
-        return error_response_json(id.to_string(), &error.error.code, message);
+        return guest_error_reply(id, &error.error.code, error.error.message);
     }
     error_response_json(
         id.to_string(),
@@ -3159,7 +3246,7 @@ fn serve_request(
             let reply =
                 match crate::guest::gram::mark_read(&guest.dir, &guest.guest_id, &ids, &visible) {
                     Ok(()) => success_value(&id, serde_json::json!({"type": "ok"})),
-                    Err(err) => error_response_json(id, "guest_store_failed", err.to_string()),
+                    Err(err) => guest_error_reply(&id, "guest_store_failed", err.to_string()),
                 };
             write_text_line_allow_disconnect(stream, &reply)
         }
@@ -3286,11 +3373,9 @@ fn serve_request(
                 Ok(device) => {
                     match crate::guest::push::register(&guest.dir, &guest.guest_id, device) {
                         Ok(()) => success_value(&id, serde_json::json!({"type": "ok"})),
-                        Err(err) => error_response_json(
-                            id.clone(),
-                            "device_registry_save_failed",
-                            err.to_string(),
-                        ),
+                        Err(err) => {
+                            guest_error_reply(&id, "device_registry_save_failed", err.to_string())
+                        }
                     }
                 }
             };
@@ -3311,7 +3396,7 @@ fn serve_request(
                 params.device_token.trim(),
             ) {
                 Ok(_) => success_value(&id, serde_json::json!({"type": "ok"})),
-                Err(err) => error_response_json(id, "device_registry_save_failed", err.to_string()),
+                Err(err) => guest_error_reply(&id, "device_registry_save_failed", err.to_string()),
             };
             write_text_line_allow_disconnect(stream, &reply)
         }
@@ -3521,8 +3606,8 @@ fn mirrored_file(
         match crate::guest::mirror::read_file_in(&guest.dir, partition, &item.id, start, len) {
             Ok(bytes) => bytes,
             Err(err) => {
-                return Some(error_response_json(
-                    id.to_string(),
+                return Some(guest_error_reply(
+                    id,
                     "gram_file_error",
                     format!("failed to read file: {err}"),
                 ))
@@ -3569,11 +3654,7 @@ fn mirrored_thumbnail(
     let load = || crate::guest::mirror::read_file_in(&guest.dir, partition, &item.id, 0, file.size);
     match crate::gram_thumbnail::file_thumbnail(&file, max_px, load, false) {
         Ok(result) => Some(success_value(id, serde_json::to_value(result).ok()?)),
-        Err(error) => Some(error_response_json(
-            id.to_string(),
-            &error.code,
-            error.message,
-        )),
+        Err(error) => Some(guest_error_reply(id, &error.code, error.message)),
     }
 }
 
@@ -11320,6 +11401,7 @@ pub(super) mod tests {
     }
 
     mod background_work;
+    mod error_texts;
     mod folder_share;
     mod mcp_grants;
     mod menu_keys;
