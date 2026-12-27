@@ -195,26 +195,28 @@ pub(crate) struct AgentManifest {
 }
 
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
 enum BuiltinRuleMatcher {
-    AgyProactiveFeedbackSurvey,
-    AgySurveyOpenQuestion,
-    AgySurveyRunning,
+    #[serde(rename = "agy_proactive_feedback_survey")]
+    Survey,
+    #[serde(rename = "agy_survey_open_question")]
+    SurveyOpenQuestion,
+    #[serde(rename = "agy_survey_running")]
+    SurveyRunning,
 }
 
 impl BuiltinRuleMatcher {
     const fn as_str(self) -> &'static str {
         match self {
-            Self::AgyProactiveFeedbackSurvey => "agy_proactive_feedback_survey",
-            Self::AgySurveyOpenQuestion => "agy_survey_open_question",
-            Self::AgySurveyRunning => "agy_survey_running",
+            Self::Survey => "agy_proactive_feedback_survey",
+            Self::SurveyOpenQuestion => "agy_survey_open_question",
+            Self::SurveyRunning => "agy_survey_running",
         }
     }
 
     const fn min_engine_version(self) -> u32 {
         match self {
-            Self::AgyProactiveFeedbackSurvey => 6,
-            Self::AgySurveyOpenQuestion | Self::AgySurveyRunning => 7,
+            Self::Survey => 6,
+            Self::SurveyOpenQuestion | Self::SurveyRunning => 7,
         }
     }
 
@@ -223,11 +225,11 @@ impl BuiltinRuleMatcher {
             screen_has_proactive_feedback_survey, survey_activity, SurveyActivity,
         };
         match self {
-            Self::AgyProactiveFeedbackSurvey => screen_has_proactive_feedback_survey(screen),
-            Self::AgySurveyOpenQuestion => {
+            Self::Survey => screen_has_proactive_feedback_survey(screen),
+            Self::SurveyOpenQuestion => {
                 survey_activity(screen) == Some(SurveyActivity::OpenQuestion)
             }
-            Self::AgySurveyRunning => survey_activity(screen) == Some(SurveyActivity::Running),
+            Self::SurveyRunning => survey_activity(screen) == Some(SurveyActivity::Running),
         }
     }
 }
