@@ -693,9 +693,23 @@ fn success_value(id: &str, result: serde_json::Value) -> String {
     serde_json::json!({"id": id, "result": result}).to_string()
 }
 
-/// Rebuild an app reply for a guest. Errors keep only their code and
-/// message; a success is rebuilt by `project`, and any other shape is
-/// dropped rather than forwarded.
+/// What a guest is told about an app error. The codes below carry the host's
+/// own error text (paths, process ids, system errors): that goes to the log,
+/// and the guest gets a fixed message.
+fn guest_error_message(code: &str, message: String) -> String {
+    let public = match code {
+        "transcript_unavailable" => "the agent's conversation could not be loaded",
+        "image_read_error" => "the image could not be loaded",
+        "topics_unreachable" => "the agent's topics cannot be reached right now; try again",
+        _ => return message,
+    };
+    tracing::info!(code, error = %message, "guest request failed on this host");
+    public.into()
+}
+
+/// Rebuild an app reply for a guest. Errors keep only their code and the
+/// message [`guest_error_message`] allows; a success is rebuilt by `project`,
+/// and any other shape is dropped rather than forwarded.
 fn guest_reply(
     id: &str,
     response: &str,
@@ -706,7 +720,8 @@ fn guest_reply(
             return success_value(id, result);
         }
     } else if let Ok(error) = serde_json::from_str::<ErrorResponse>(response) {
-        return error_response_json(id.to_string(), &error.error.code, error.error.message);
+        let message = guest_error_message(&error.error.code, error.error.message);
+        return error_response_json(id.to_string(), &error.error.code, message);
     }
     error_response_json(
         id.to_string(),
@@ -6274,6 +6289,118 @@ pub(super) mod tests {
             json!({"id": "s", "method": "agent.topics.send", "params": {"target": "someone-else", "topic_id": "T", "message": "hi"}}),
         );
         assert_eq!(code(&lines), "guest_forbidden");
+    }
+
+    /// Makes the granted agent a `kind` recording its session under `path`,
+    /// before the invite records its kind.
+    fn granted_records_to(
+        harness: &Harness,
+        kind: crate::detect::Agent,
+        path: &std::path::Path,
+        and: impl FnOnce(&mut App, crate::terminal::TerminalId) + Send + 'static,
+    ) {
+        let path = path.to_string_lossy().into_owned();
+        let (ready_tx, ready) = std_mpsc::channel();
+        harness
+            .control
+            .send(Box::new(move |app: &mut App| {
+                let pane = app.state.workspaces[0].tabs[0].root_pane;
+                let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane]
+                    .attached_terminal_id
+                    .clone();
+                let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+                terminal.set_detected_state(Some(kind), crate::detect::AgentState::Idle);
+                terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                    source: "herdr".into(),
+                    agent: crate::detect::agent_label(kind).into(),
+                    session_ref: crate::agent_resume::AgentSessionRef::path(path).unwrap(),
+                });
+                terminal.set_agent_name("llm-opt".into());
+                and(app, terminal_id);
+                let _ = ready_tx.send(());
+            }))
+            .unwrap();
+        ready.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+
+    /// The error object a guest got.
+    fn error(lines: &[Value]) -> Value {
+        lines[0]["error"].clone()
+    }
+
+    #[test]
+    fn a_guest_never_reads_the_hosts_path_of_an_unreadable_conversation() {
+        use crate::agent_topics::control::tests::FakeControl;
+
+        let dir = TempDir::new("gate-agy-error");
+        std::fs::create_dir_all(dir.0.join("conversations")).unwrap();
+        // A socket at the database's path: no user, root included, can open
+        // it as a file.
+        let socket = FakeControl::start("g-agy", |_| json!({"success": false}));
+        std::os::unix::fs::symlink(&socket.path, dir.0.join("conversations/c1.db")).unwrap();
+        let harness = start("transcript-error");
+        granted_records_to(
+            &harness,
+            crate::detect::Agent::Antigravity,
+            &dir.0.join("brain/c1/transcript.jsonl"),
+            |_, _| {},
+        );
+        let guest = harness.admit();
+        assert_eq!(
+            error(&harness.call(&guest, transcript("llm-opt"))),
+            json!({
+                "code": "transcript_unavailable",
+                "message": "the agent's conversation could not be loaded",
+            })
+        );
+    }
+
+    #[test]
+    fn a_guest_never_reads_the_hosts_own_image_and_topics_errors() {
+        use crate::agent_topics::control::tests::FakeControl;
+
+        let mut session = crate::agent_transcript::tests::Fixture::new("gate-error-text");
+        // A path below a file: the host cannot resolve it.
+        let image = session.path.join("shot.png");
+        session.assistant(
+            vec![crate::agent_transcript::tests::text(&format!(
+                "![Shot]({})",
+                image.display()
+            ))],
+            "stop",
+        );
+        let harness = start("image-topics-error");
+        // The agent offered its topics, then its socket went away.
+        let endpoint = FakeControl::start("g-error", |_| json!({"success": false}))
+            .endpoint(std::process::id());
+        granted_records_to(
+            &harness,
+            crate::detect::Agent::Omp,
+            &session.path,
+            move |app, terminal_id| {
+                app.agent_controls.inspected_pid_for_test = Some(Some(std::process::id()));
+                app.agent_controls.register(terminal_id, endpoint);
+            },
+        );
+        let guest = harness.admit();
+        assert_eq!(
+            error(&harness.call(
+                &guest,
+                json!({"id": "i", "method": "agent.transcript.image", "params": {
+                    "target": "llm-opt", "path": image.to_str().unwrap()}}),
+            )),
+            json!({"code": "image_read_error", "message": "the image could not be loaded"})
+        );
+        assert_eq!(
+            error(&harness.call(
+                &guest,
+                json!({"id": "t", "method": "agent.topics.organise", "params": {"target": "llm-opt"}}),
+            )),
+            json!({
+                "code": "topics_unreachable",
+                "message": "the agent's topics cannot be reached right now; try again",
+            })
+        );
     }
 
     #[test]
