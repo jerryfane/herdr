@@ -138,6 +138,10 @@ mod control {
     /// Shortest token omp accepts for its control socket.
     const MIN_TOKEN_LENGTH: usize = 32;
 
+    /// How often a waiting `when_idle` switch checks that the topics it waits
+    /// for are still followed.
+    pub(super) const TOPICS_ASK_AGAIN: Duration = Duration::from_secs(10);
+
     /// The agent an `agent.topics.*` request reaches, taken off the app thread.
     struct TopicsTarget {
         terminal_id: String,
@@ -288,7 +292,7 @@ mod control {
                 .get(&terminal_id)
                 .is_some_and(|terminal| terminal.topics_switch_pending.is_some());
             if switch_waits {
-                self.learn_topics_for_switch(terminal_id.as_str());
+                self.learn_topics_for_switch(&terminal_id);
             }
             encode_success(id, ResponseResult::Ok {})
         }
@@ -539,19 +543,58 @@ mod control {
         /// active, if it offers a control: follow their changes, and ask for
         /// the list unless the kept one is current. Until the agent answered
         /// or the retries failed, [`Self::topics_switch_quiet`] is false;
-        /// [`Self::handle_agent_topics_asked`] then lets the switch go on.
-        pub(in crate::app) fn learn_topics_for_switch(&self, terminal_id: &str) {
-            let Some(control) = self.agent_controls.handle(terminal_id) else {
+        /// [`Self::handle_agent_topics_asked`] then lets the switch go on,
+        /// unless a topic was last seen active: [`Self::ask_topics_again`]
+        /// then asks until the agent answers.
+        pub(in crate::app) fn learn_topics_for_switch(
+            &mut self,
+            terminal_id: &crate::terminal::TerminalId,
+        ) {
+            let Some(control) = self.agent_controls.handle(terminal_id.as_str()) else {
                 return;
             };
-            self.follow_topic_changes(terminal_id, &control);
+            self.topics_ask_again
+                .insert(terminal_id.clone(), Instant::now() + TOPICS_ASK_AGAIN);
+            self.follow_topic_changes(terminal_id.as_str(), &control);
             if control.list.is_behind() {
-                start_topic_list_refresh(terminal_id, &control, &self.event_tx);
+                start_topic_list_refresh(terminal_id.as_str(), &control, &self.event_tx);
+            }
+        }
+
+        /// Learn again, every [`TOPICS_ASK_AGAIN`], for each `when_idle`
+        /// switch that waits for a topic last seen active: the stream of its
+        /// changes may have ended, and nothing else would tell that the topic
+        /// settled. A switch no topic holds back is left alone, as asking
+        /// would hold it back.
+        pub(crate) fn ask_topics_again(&mut self, now: Instant) {
+            let due: Vec<_> = self
+                .topics_ask_again
+                .iter()
+                .filter(|(_, at)| now >= **at)
+                .map(|(terminal_id, _)| terminal_id.clone())
+                .collect();
+            for terminal_id in due {
+                let waits = self
+                    .state
+                    .terminals
+                    .get(&terminal_id)
+                    .is_some_and(|terminal| terminal.topics_switch_pending.is_some());
+                let control = self.agent_controls.handle(terminal_id.as_str());
+                let Some(control) = control.filter(|_| waits) else {
+                    self.topics_ask_again.remove(&terminal_id);
+                    continue;
+                };
+                if control.list.has_active_topics() && !control.list.is_refreshing() {
+                    self.learn_topics_for_switch(&terminal_id);
+                } else {
+                    self.topics_ask_again
+                        .insert(terminal_id, now + TOPICS_ASK_AGAIN);
+                }
             }
         }
 
         /// Start following the agent's topic changes unless a reader already
-        /// does. What was kept until now is no longer trusted: the new reader
+        /// does. What was kept until now may be out of date: the new reader
         /// asks for the list once it follows the changes, so none is lost
         /// between an earlier answer and its first update.
         fn follow_topic_changes(&self, terminal_id: &str, control: &ControlHandle) {

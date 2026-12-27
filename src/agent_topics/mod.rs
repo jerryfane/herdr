@@ -235,7 +235,7 @@ struct ListState {
     /// may not have them yet.
     started: HashSet<String>,
     /// Up to this ticket the agent's changes were not followed: what is kept
-    /// from before says nothing about its topics now.
+    /// from before may have missed some, so the agent must be asked.
     unfollowed: u64,
     /// Refresh rounds ended so far.
     rounds: u64,
@@ -314,16 +314,13 @@ impl ListCache {
 
     /// Whether a topic worker is, or may be, `Starting` or `Running`: also
     /// while the agent is being asked for a list that [`Self::is_behind`].
-    /// Once that ask failed, what the agent last told decides, and nothing
-    /// told counts as no active topic, so nobody waits for an answer that
-    /// never comes.
+    /// Once that ask failed, what the agent last told decides, however old:
+    /// a topic last seen active counts until the agent tells otherwise, and
+    /// nothing told counts as no active topic.
     pub(crate) fn has_active_topics(&self) -> bool {
         let state = self.lock();
         if state.is_behind() && state.refreshing {
             return true;
-        }
-        if state.stored.max(state.changed) <= state.unfollowed {
-            return false;
         }
         if !state.started.is_empty() {
             return true;
@@ -344,15 +341,14 @@ impl ListCache {
         self.lock().is_behind()
     }
 
-    /// The agent's changes were not followed until now: only a later answer
-    /// or change tells which topics are active.
+    /// The agent's changes were not followed until now: what is kept
+    /// [`Self::is_behind`] until the agent answers again.
     pub(crate) fn mark_unfollowed(&self) {
         let mut state = self.lock();
         state.unfollowed = state.seq;
-        state.started.clear();
     }
 
-    #[cfg(test)]
+    /// Whether a refresh is asking the agent, or waits to retry.
     pub(crate) fn is_refreshing(&self) -> bool {
         self.lock().refreshing
     }
