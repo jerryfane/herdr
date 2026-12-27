@@ -1,0 +1,213 @@
+// Beside the shared `../herdr-agent-state.test.ts` on purpose: Bun 1.3 caches a
+// test file over 50 KB and then breaks the named pipe tests in it.
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer, type Server } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const environmentNames = [
+  "HERDR_ENV",
+  "HERDR_OMP_IDLE_DEBOUNCE_MS",
+  "HERDR_OMP_RETRY_GRACE_MS",
+  "HERDR_OMP_STATUS_RESEND_MS",
+  "HERDR_PANE_ID",
+  "HERDR_SOCKET_PATH",
+  "OMPCODE",
+];
+const originalEnvironment = environmentNames.map((name) => [name, process.env[name]] as const);
+
+type Report = {
+  id: string;
+  method: string;
+  params: { state?: string; message?: string; seq: number; agent_session_path?: string };
+};
+type Loss = "close" | "server_unavailable";
+type Handler = (event: unknown, context: unknown) => unknown;
+
+let server: Server;
+let directory: string;
+let taken: Report[];
+let lost: Report[];
+let toLose: number;
+let loss: Loss;
+let importCounter = 0;
+
+// Herdr's socket. It takes each report except the next `count` after
+// `lose(count, how)`: their connection closes without an answer, or the
+// answer is that error.
+beforeEach(async () => {
+  taken = [];
+  lost = [];
+  toLose = 0;
+  directory = await mkdtemp(join(tmpdir(), "herdr-omp-"));
+  server = createServer((socket) => {
+    let input = "";
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk) => {
+      input += chunk;
+      if (!input.endsWith("\n")) {
+        return;
+      }
+      const report: Report = JSON.parse(input);
+      if (toLose === 0) {
+        taken.push(report);
+        socket.end(`${JSON.stringify({ id: report.id, result: { type: "ok" } })}\n`);
+        return;
+      }
+      toLose -= 1;
+      lost.push(report);
+      if (loss === "close") {
+        socket.end();
+      } else {
+        socket.end(`${JSON.stringify({ id: report.id, error: { code: loss, message: "" } })}\n`);
+      }
+    });
+  });
+  const socketPath = join(directory, "herdr.sock");
+  const listening = Promise.withResolvers<void>();
+  server.once("error", listening.reject);
+  server.listen(process.platform === "win32" ? `\\\\.\\pipe\\${socketPath}` : socketPath, listening.resolve);
+  await listening.promise;
+
+  // Tests may run inside an OMP shell, whose nested sessions do not report.
+  delete process.env.OMPCODE;
+  process.env.HERDR_ENV = "1";
+  process.env.HERDR_PANE_ID = "test:p1";
+  process.env.HERDR_SOCKET_PATH = socketPath;
+  process.env.HERDR_OMP_IDLE_DEBOUNCE_MS = "0";
+});
+
+afterEach(async () => {
+  const closed = Promise.withResolvers<void>();
+  server.close(() => closed.resolve());
+  await closed.promise;
+  await rm(directory, { recursive: true });
+  for (const [name, value] of originalEnvironment) {
+    if (value === undefined) {
+      delete process.env[name];
+    } else {
+      process.env[name] = value;
+    }
+  }
+});
+
+function lose(count: number, how: Loss) {
+  toLose = count;
+  loss = how;
+}
+
+async function installExtension() {
+  const handlers = new Map<string, Handler>();
+  importCounter += 1;
+  // A fresh module per test: it reads the environment as it loads.
+  const { default: install } = await import(`./herdr-agent-state.ts?test=${importCounter}`);
+  install({
+    on: (event: string, handler: Handler) => handlers.set(event, handler),
+    events: { on: () => () => {} },
+  });
+  return (event: string, data: unknown, context: unknown) => handlers.get(event)?.(data, context);
+}
+
+function agentContext(idle: boolean, sessionFile?: string) {
+  return {
+    hasUI: true,
+    isIdle: () => idle,
+    sessionManager: { getSessionFile: () => sessionFile, getSessionId: () => undefined },
+  };
+}
+
+// The reports cross a real socket, so real time passes here and below.
+async function waitFor(predicate: () => boolean): Promise<void> {
+  const deadline = Date.now() + 3_000;
+  while (!predicate() && Date.now() < deadline) {
+    await Bun.sleep(5);
+  }
+  expect(predicate()).toBe(true);
+}
+
+const states = (reports: Report[]) => reports.map(({ params }) => params.state);
+
+test("a run that failed at the provider is idle with its error; only an approval is blocked", async () => {
+  process.env.HERDR_OMP_RETRY_GRACE_MS = "20";
+  const emit = await installExtension();
+  const context = agentContext(false);
+
+  emit("session_start", {}, context);
+  await waitFor(() => taken.length === 1);
+  emit("tool_approval_requested", { toolName: "bash" }, context);
+  await waitFor(() => taken.length === 2);
+  emit("tool_approval_resolved", {}, context);
+  await waitFor(() => taken.length === 3);
+  const errorMessage = "529 Overloaded";
+  emit("agent_end", { messages: [{ role: "assistant", stopReason: "error", errorMessage }] }, context);
+  await waitFor(() => taken.length === 4);
+
+  expect(taken.map(({ params }) => [params.state, params.message])).toEqual([
+    ["working", undefined],
+    ["blocked", "bash approval"],
+    ["working", undefined],
+    ["idle", errorMessage],
+  ]);
+});
+
+for (const how of ["close", "server_unavailable"] satisfies Loss[]) {
+  test(`a lost idle is resent until Herdr takes it (${how})`, async () => {
+    process.env.HERDR_OMP_STATUS_RESEND_MS = "30";
+    const emit = await installExtension();
+    const context = agentContext(false);
+
+    emit("session_start", {}, context);
+    await waitFor(() => taken.length === 1);
+    // Two attempts for the report, two for its first resend.
+    lose(4, how);
+    emit("agent_end", { messages: [] }, context);
+    await waitFor(() => taken.length === 2);
+    expect(states(lost)).toEqual(["idle", "idle", "idle", "idle"]);
+    expect(states(taken)).toEqual(["working", "idle"]);
+
+    // Once taken, it is not sent again.
+    await Bun.sleep(120);
+    expect(taken).toHaveLength(2);
+  });
+}
+
+test("the newest state is resent, not the lost one", async () => {
+  process.env.HERDR_OMP_STATUS_RESEND_MS = "300";
+  const emit = await installExtension();
+  const context = agentContext(true);
+
+  emit("session_start", {}, context);
+  await waitFor(() => taken.length === 1);
+  lose(2, "close");
+  emit("agent_start", {}, context);
+  await waitFor(() => lost.length === 2);
+  emit("agent_end", { messages: [] }, context);
+  await waitFor(() => taken.length === 3);
+
+  expect(states(lost)).toEqual(["working", "working"]);
+  expect(states(taken)).toEqual(["idle", "idle", "idle"]);
+  const seqs = taken.map(({ params }) => params.seq);
+  expect(seqs).toEqual(seqs.toSorted((a, b) => a - b));
+});
+
+test("a lost session report is resent before the state that needs it", async () => {
+  process.env.HERDR_OMP_STATUS_RESEND_MS = "30";
+  const emit = await installExtension();
+
+  emit("session_start", {}, agentContext(true, "/tmp/omp-old.jsonl"));
+  await waitFor(() => taken.length === 2);
+  // Herdr misses the session report of `/new` and takes the state after it,
+  // but ignores that: it still knows only the old session.
+  lose(2, "close");
+  emit("session_switch", { reason: "new" }, agentContext(true, "/tmp/omp-new.jsonl"));
+  await waitFor(() => taken.length === 5);
+
+  const session = "pane.report_agent_session";
+  const state = "pane.report_agent";
+  expect(lost.map(({ method }) => method)).toEqual([session, session]);
+  expect(taken.slice(2).map(({ method }) => method)).toEqual([state, session, state]);
+  for (const report of taken.slice(2)) {
+    expect(report.params.agent_session_path).toBe("/tmp/omp-new.jsonl");
+  }
+});
