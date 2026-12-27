@@ -1,5 +1,9 @@
 name: CI
 
+# Names the base a pull request was tested against: the scope job reads it back later, when the
+# pull request itself may have moved to another base.
+run-name: ${{ github.event_name == 'pull_request' && format('{0} (into {1})', github.event.pull_request.title, github.base_ref) || '' }}
+
 on:
   pull_request:
     types: [opened, synchronize, reopened]
@@ -57,8 +61,12 @@ jobs:
   scope:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
     outputs:
       code: ${{ steps.scope.outputs.code }}
+      tested: ${{ steps.tested.outputs.run }}
     steps:
       - name: Checkout
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
@@ -72,6 +80,39 @@ jobs:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
           HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: python3 scripts/ci_scope.py "$BASE" "$HEAD" >> "$GITHUB_OUTPUT"
+
+      # A push to master whose exact tree this workflow already passed on does not run the Linux
+      # and macOS tests again; it still lints and compiles, because it writes the caches pull
+      # requests read. A docs-only run is green without tests, so its check jobs must have run. A pull
+      # request's run tested its head merged into its base. That is the head's own tree only when
+      # the base was master and the head already held all of it, so only then does it count. A
+      # failed lookup finds nothing, and everything runs.
+      - name: Look for a green run of this tree
+        id: tested
+        if: github.event_name == 'push' && github.ref_name == 'master'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TREE: ${{ github.event.head_commit.tree_id }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          # Read first, not piped into the loop: on an error gh prints the error's body.
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?status=success&per_page=100" \
+            --jq ".workflow_runs[] | select(.id != $GITHUB_RUN_ID and .head_commit.tree_id == \"$TREE\" and (.event != \"pull_request\" or (.display_title | endswith(\" (into master)\")))) | \"\(.event) \(.head_sha) \(.id) \(.html_url)\"") || runs=
+          run=
+          while read -r event sha id url; do
+            [ -n "$id" ] || continue
+            checked=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" \
+              --jq '[.jobs[] | select((.name | startswith("check")) and .conclusion == "success")] | length') || continue
+            [ "$checked" -gt 0 ] || continue
+            if [ "$event" = pull_request ]; then
+              status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BEFORE...$sha" --jq .status) || continue
+              [ "$status" = ahead ] || [ "$status" = identical ] || continue
+            fi
+            run=$url
+            break
+          done <<< "$runs"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "already tested by: ${run:-nothing, everything runs}"
 
   docs:
     needs: scope
@@ -118,6 +159,8 @@ jobs:
           - os: windows-2022
             kind: windows
     runs-on: ${{ matrix.os }}
+    env:
+      TESTED: ${{ needs.scope.outputs.tested }}
     # 15 was sized for the fork's Windows leg, which ran a FILTERED test list via
     # its own windows_check.ps1. The v0.9.0 merge adopted upstream's script, which
     # runs the whole suite there - roughly 3400 tests after a 3-minute build and a
@@ -241,12 +284,21 @@ jobs:
         if: runner.os == 'Linux'
         run: CARGO_INCREMENTAL=1 just lint
 
+      - name: Compile tests for the caches (this tree already passed)
+        if: matrix.kind == 'unix' && env.TESTED != ''
+        run: |
+          echo "tests already passed in $TESTED"
+          [ "$RUNNER_OS" = Linux ] || CARGO_INCREMENTAL=1 just lint
+          CARGO_INCREMENTAL=1 cargo nextest run --locked --no-run
+          # The variant "Check scalar libghostty" tests, for the Zig cache.
+          [ "$RUNNER_OS" != Linux ] || LIBGHOSTTY_VT_SIMD=false LIBGHOSTTY_VT_OPTIMIZE=ReleaseSafe CARGO_INCREMENTAL=1 cargo nextest run --locked --no-run
+
       - name: Run Linux tests
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && env.TESTED == ''
         run: CARGO_INCREMENTAL=1 just ci-tests '${{ matrix.nextest_filter }}'
 
       - name: Verify transcript metadata cases
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && env.TESTED == ''
         run: >-
           cargo nextest run --locked --color never --status-level pass --final-status-level pass
           -E 'test(current_model_tracks_selection_role_branch_and_clear)
@@ -268,17 +320,17 @@ jobs:
       # Docker container on this disposable runner, and compares the runner's mount table
       # before and after. Every blocked check has an unfenced positive control.
       - name: Pane fence end-to-end
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && env.TESTED == ''
         run: |
           CARGO_INCREMENTAL=1 cargo build --locked --bin herdr
           scripts/fence/run-in-container.sh target/debug/herdr
 
       - name: Run macOS checks
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && env.TESTED == ''
         run: CARGO_INCREMENTAL=1 just ci '${{ matrix.nextest_filter }}'
 
       - name: Check scalar libghostty with runtime safety
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && env.TESTED == ''
         env:
           LIBGHOSTTY_VT_SIMD: "false"
           LIBGHOSTTY_VT_OPTIMIZE: ReleaseSafe
