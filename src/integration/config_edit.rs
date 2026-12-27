@@ -1,9 +1,9 @@
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
-use super::command::{hook_command, legacy_bash_hook_command};
+use super::command::{hook_command, hook_command_script, legacy_bash_hook_command};
 #[cfg(windows)]
 use super::file_ops::legacy_bash_hook_path;
 use super::{
@@ -378,6 +378,23 @@ pub(crate) fn hook_command_variants(hook_path: &Path, action: Option<&str>) -> V
     }
 
     commands
+}
+
+/// The herdr scripts named `script_name` that nested hook groups run when a
+/// session starts, whichever config home each was installed from. Homes can
+/// share one file, so a script need not belong to the home it is read from. A
+/// script that no longer exists reports nothing and is left out.
+pub(crate) fn session_hook_scripts(config: &Value, script_name: &str) -> Vec<PathBuf> {
+    config["hooks"]["SessionStart"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry["hooks"].as_array())
+        .flatten()
+        .filter(|hook| hook["type"] == "command")
+        .filter_map(|hook| hook_command_script(hook["command"].as_str()?, "session"))
+        .filter(|script| script.ends_with(script_name) && script.is_file())
+        .collect()
 }
 
 pub(crate) fn push_unique_command(commands: &mut Vec<String>, command: String) {
