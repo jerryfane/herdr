@@ -11,7 +11,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::SystemTime;
 
@@ -132,11 +131,14 @@ impl ExtractionCache {
 
 static CACHE: LazyLock<Mutex<ExtractionCache>> =
     LazyLock::new(|| Mutex::new(ExtractionCache::new()));
-static TRANSCRIPT_READ_COUNT: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+thread_local! {
+    static TRANSCRIPT_READ_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 pub(crate) fn transcript_read_count_for_test() -> u64 {
-    TRANSCRIPT_READ_COUNT.load(Ordering::Relaxed)
+    TRANSCRIPT_READ_COUNT.get()
 }
 
 /// Resolve an omp session (or topic) and list its agent-named files.
@@ -201,7 +203,8 @@ where
         }
     }
 
-    TRANSCRIPT_READ_COUNT.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    TRANSCRIPT_READ_COUNT.set(TRANSCRIPT_READ_COUNT.get() + 1);
     let (session_id, replies) = read_replies()?;
     let mut mentions = Vec::new();
     let mut order: u64 = 0;
@@ -1447,11 +1450,17 @@ mod tests {
             "timestamp": "2026-12-27T10:00:00Z",
             "customType": "vibe-session-lifecycle",
             "data": {
+                "version": 1,
+                "ownerId": "owner",
+                "parentSessionId": "sess-1",
                 "scope": "topics",
                 "action": "spawn",
+                "cli": "good",
+                "agent": "task",
                 "id": "topic-1",
                 "title": "Launch",
-                "childSessionFile": topic_path.to_string_lossy(),
+                "createdAt": 1_500,
+                "childSessionFile": "topic-1.jsonl",
             }
         }));
 

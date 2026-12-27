@@ -9754,7 +9754,8 @@ pub(super) mod tests {
                 "fs_read_file": true,
                 "fs_read_range": true,
                 "guest_tools": true,
-                "pane_show_tool": true
+                "pane_show_tool": true,
+                "agent_files": true
             }),
             "only what the gate serves"
         );
@@ -12398,7 +12399,7 @@ pub(super) mod tests {
         let pane_id = harness.pane_ids[0].clone();
         crate::guest::store::update_share_sites(&harness.dir.0, &guest.guest_id, true).unwrap();
 
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::api::server::site_proxy::test_site_listener();
         let port = listener.local_addr().unwrap().port();
         let open_resp: Value =
             serde_json::from_str(&crate::api::server::site_proxy::handle_site_open_port(
@@ -12458,7 +12459,6 @@ pub(super) mod tests {
     #[test]
     fn attack_folder_guest_site_http_stream_closes_on_folder_removal() {
         use std::io::Write as _;
-        use std::net::TcpListener;
         use std::sync::atomic::Ordering;
 
         let harness = start("folder-site-stream-remove");
@@ -12514,7 +12514,7 @@ pub(super) mod tests {
         };
         crate::guest::store::update_share_sites(&harness.dir.0, &guest.guest_id, true).unwrap();
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::api::server::site_proxy::test_site_listener();
         let port = listener.local_addr().unwrap().port();
         let stop_site = Arc::new(AtomicBool::new(false));
         let stop_site_bg = Arc::clone(&stop_site);
@@ -12621,7 +12621,6 @@ pub(super) mod tests {
     fn attack_single_guest_site_ws_closes_on_agent_pause() {
         use base64::Engine as _;
         use std::io::Write as _;
-        use std::net::TcpListener;
         use std::sync::atomic::Ordering;
 
         fn test_sha1(data: &[u8]) -> [u8; 20] {
@@ -12684,7 +12683,7 @@ pub(super) mod tests {
         let pane_id = harness.pane_ids[0].clone();
         crate::guest::store::update_share_sites(&harness.dir.0, &guest.guest_id, true).unwrap();
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::api::server::site_proxy::test_site_listener();
         let port = listener.local_addr().unwrap().port();
         let stop_ws = Arc::new(AtomicBool::new(false));
         let stop_ws_bg = Arc::clone(&stop_ws);

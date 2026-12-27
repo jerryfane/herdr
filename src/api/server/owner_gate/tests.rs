@@ -227,6 +227,13 @@ const TABLE: &[(&str, &str)] = &[
     ("agent.topics.organise", "chat"),
     ("prompt_log.list", "chat"),
     ("prompt_log.mark_read", "chat"),
+    ("site.list", "chat"),
+    ("site.http", "chat"),
+    ("site.http.stream", "chat"),
+    ("site.ws.open", "chat"),
+    ("site.close", "chat"),
+    ("site.open_port", "terminal"),
+    ("site.pane_query", "-"),
 ];
 
 #[test]
@@ -1485,14 +1492,13 @@ fn attack_chat_owner_site_methods_denied_when_agent_exited() {
 #[test]
 fn attack_chat_owner_site_http_stream_closes_when_agent_exits() {
     use std::io::Write as _;
-    use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let harness = start("owner-site-stream-exit");
     let pane_id = harness.pane_ids[0].clone();
 
     // Real local HTTP streaming server on 127.0.0.1.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = crate::api::server::site_proxy::test_site_listener();
     let port = listener.local_addr().unwrap().port();
     let stop_site = Arc::new(AtomicBool::new(false));
     let stop_site_bg = Arc::clone(&stop_site);

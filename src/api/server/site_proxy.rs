@@ -153,6 +153,28 @@ pub(crate) struct SiteRegistry {
     max_inflight_body_bytes: usize,
 }
 
+/// Ports herdr itself listens on. No site may ever be one of them.
+fn herdr_ports() -> std::collections::HashSet<u16> {
+    let ports = platform::own_listening_ports();
+    #[cfg(test)]
+    let ports = &ports - &TEST_SITE_PORTS.lock().unwrap();
+    ports
+}
+
+/// Ports of the pretend sites tests serve from herdr's own process.
+#[cfg(test)]
+static TEST_SITE_PORTS: LazyLock<Mutex<std::collections::HashSet<u16>>> =
+    LazyLock::new(Default::default);
+
+/// A listener that stands for a site of another process.
+#[cfg(test)]
+pub(crate) fn test_site_listener() -> TcpListener {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a pretend site");
+    let port = listener.local_addr().unwrap().port();
+    TEST_SITE_PORTS.lock().unwrap().insert(port);
+    listener
+}
+
 static GLOBAL_REGISTRY: LazyLock<SiteRegistry> = LazyLock::new(SiteRegistry::new);
 
 pub(crate) fn global_registry() -> &'static SiteRegistry {
@@ -284,7 +306,7 @@ impl SiteRegistry {
         if port == 0 {
             return Err(("site_port_forbidden", "port 0 is not allowed".into()));
         }
-        if platform::own_listening_ports().contains(&port) {
+        if herdr_ports().contains(&port) {
             return Err((
                 "site_port_forbidden",
                 format!("port {port} belongs to herdr itself and cannot be opened"),
@@ -1022,7 +1044,7 @@ where
         registry.invalidate_site(site_id);
         return Err(("site_not_found", "site target is not loopback".into()));
     }
-    if platform::own_listening_ports().contains(&record.port) {
+    if herdr_ports().contains(&record.port) {
         registry.invalidate_site(site_id);
         return Err((
             "site_port_forbidden",
@@ -2843,7 +2865,7 @@ mod tests {
 
     /// Helper: start a one-shot HTTP server on loopback returning `raw_response`.
     fn spawn_raw_http_server(raw_response: Vec<u8>) -> (u16, std::thread::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let listener = test_site_listener();
         let port = listener.local_addr().unwrap().port();
         let handle = std::thread::spawn(move || {
             if let Ok((mut conn, _)) = listener.accept() {
@@ -2860,6 +2882,7 @@ mod tests {
     fn attack_6_unrelated_listener_and_own_port_refused() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind own port");
         let own_port = listener.local_addr().unwrap().port();
+        TEST_SITE_PORTS.lock().unwrap().remove(&own_port);
         let registry = SiteRegistry::new();
 
         // Herdr's own listening port must be refused even by `site.open_port` (§8.4).
@@ -3107,7 +3130,7 @@ mod tests {
 
     #[test]
     fn attack_8_end_to_end_redirect_does_not_hit_sink() {
-        let sink_listener = TcpListener::bind("127.0.0.1:0").expect("bind sink");
+        let sink_listener = test_site_listener();
         let sink_port = sink_listener.local_addr().unwrap().port();
         sink_listener.set_nonblocking(true).unwrap();
         let sink_hits = Arc::new(AtomicUsize::new(0));
@@ -3279,7 +3302,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn attack_9_ws_live_revocation_drops_socket_mid_stream() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ws");
+        let listener = test_site_listener();
         let port = listener.local_addr().unwrap().port();
         let ws_server = std::thread::spawn(move || {
             if let Ok((mut conn, _)) = listener.accept() {
@@ -3500,7 +3523,7 @@ mod tests {
     #[test]
     fn attack_f3_site_http_respects_cancellation_and_deadlines() {
         // 3a. Stalled body hits total body deadline and releases leases.
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stalling server");
+        let listener = test_site_listener();
         let port = listener.local_addr().unwrap().port();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
@@ -3558,7 +3581,7 @@ mod tests {
         let _ = server.join();
 
         // 3b. Stalled body is cancelled immediately by `close_site` even with long deadline.
-        let listener2 = TcpListener::bind("127.0.0.1:0").expect("bind stalling server 2");
+        let listener2 = test_site_listener();
         let port2 = listener2.local_addr().unwrap().port();
         let stop2 = Arc::new(AtomicBool::new(false));
         let stop2_bg = stop2.clone();
@@ -3667,7 +3690,7 @@ mod tests {
         assert_eq!(err.error.code, "site_not_found");
 
         // 5b. stream_body chunk exceeding aggregate memory cap must be rejected immediately.
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind dummy");
+        let listener = test_site_listener();
         let port = listener.local_addr().unwrap().port();
         let (site, _) = registry.open_owner_port("w1:p1", port).expect("open port");
 
@@ -3725,7 +3748,7 @@ mod tests {
     #[test]
     fn attack_f6_pane_close_cleans_owner_port_and_reverify_closes_owner_port_ws() {
         let registry = SiteRegistry::new();
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ws");
+        let listener = test_site_listener();
         let port = listener.local_addr().unwrap().port();
         let (site, _) = registry.open_owner_port("w1:p2", port).expect("open port");
         let lease = registry
@@ -3943,7 +3966,7 @@ mod tests {
         );
 
         // 12b-i. WS frame exceeding SiteRegistry aggregate memory budget is rejected.
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ws mem");
+        let listener = test_site_listener();
         let port = listener.local_addr().unwrap().port();
         let ws_server = std::thread::spawn(move || {
             if let Ok((mut conn, _)) = listener.accept() {
@@ -4026,7 +4049,7 @@ mod tests {
         let _ = ws_server.join();
 
         // 12b-ii. WS idle timeout fires when only Ping control frames arrive (no data frames).
-        let listener2 = TcpListener::bind("127.0.0.1:0").expect("bind ws idle");
+        let listener2 = test_site_listener();
         let port2 = listener2.local_addr().unwrap().port();
         let stop_ping = Arc::new(AtomicBool::new(false));
         let stop_ping_bg = stop_ping.clone();
@@ -4126,7 +4149,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn attack_f15_ws_upgrade_strips_content_length_and_transfer_encoding() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ws hdr");
+        let listener = test_site_listener();
         let port = listener.local_addr().unwrap().port();
         let captured = Arc::new(Mutex::new(String::new()));
         let captured_bg = captured.clone();

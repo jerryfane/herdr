@@ -6783,6 +6783,13 @@ mod federation_tests {
             ("fs.read_file", Denied),
             ("fs.stat_file", Denied),
             ("fs.read_range", Denied),
+            ("site.list", Denied),
+            ("site.open_port", Denied),
+            ("site.http", Denied),
+            ("site.http.stream", Denied),
+            ("site.ws.open", Denied),
+            ("site.close", Denied),
+            ("site.pane_query", Denied),
             ("agent.prompt", AllowedAt(Interact)),
             ("agent.prompt_pinned", AllowedAt(Interact)),
             ("agent.wait", AllowedAt(Observe)),
@@ -12789,7 +12796,7 @@ mod federation_tests {
             r#"{"id":"s1","method":"events.subscribe","params":{"subscriptions":[{"type":"site.list_changed"}]}}"#,
         );
         assert_eq!(
-            sub_site["error"]["code"], "federation_forbidden",
+            sub_site["error"]["code"], "forbidden",
             "federation peer must be denied site.list_changed: {sub_site}"
         );
 
