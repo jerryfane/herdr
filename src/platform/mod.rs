@@ -21,7 +21,10 @@ pub(crate) struct LoopbackListener {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PaneSiteQuery<'a> {
     pub(crate) pane_root_pid: Option<u32>,
+    // Windows does not read another process's environment.
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) site_token: Option<&'a str>,
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) socket_path: Option<&'a str>,
 }
 

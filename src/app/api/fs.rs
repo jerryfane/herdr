@@ -1136,6 +1136,7 @@ mod tests {
         }
 
         let mut app = test_app();
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut cases: Vec<(&str, String, Option<String>)> = vec![
             ("empty", "".into(), None),
             ("nul", "bad\0path".into(), None),

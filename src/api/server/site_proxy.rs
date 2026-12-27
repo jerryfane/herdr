@@ -3104,6 +3104,8 @@ mod tests {
         );
     }
 
+    // `owner_gate` exists on Unix only.
+    #[cfg(unix)]
     #[test]
     fn section_9_10_site_open_port_only_terminal_never_chat() {
         use crate::api::schema::OwnerScope;
