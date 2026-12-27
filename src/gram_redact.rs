@@ -58,19 +58,31 @@ static URL_USERINFO_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"://(?:\[redacted [^\]]*\]|[^\s/@])+@").expect("static URL userinfo regex is valid")
 });
 
-/// The value behind a label that names a secret (`password=…`, `"api_key": "…"`,
-/// `API key provided: …`), of any length and form.
-static LABELLED_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
+/// The value on the same line behind a label that always names a secret
+/// (`password=…`, `"api_key": "…"`, `API key provided: …`), of any length and form.
+/// A scheme in front of the value (`X-Api-Key: Basic …`) stays readable.
+static SECRET_LABEL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)((?:key|token|secret|password)(?:\s+provided)?[\\"']*\s*[:=][\\"'\s]*)(?:\[redacted [^\]]*\]|[^\s"'&,])+"#,
+        r#"(?i)((?:api[ _-]?key|access[ _-]?(?:key|token)|secret|password)(?:[ \t]+provided)?[\\"']*[ \t]*[:=][\\"' \t]*(?:(?:bearer|basic)[ \t]+)?)(?:\[redacted [^\]]*\]|[^\s"'&,])+"#,
     )
-    .expect("static labelled secret regex is valid")
+    .expect("static secret label regex is valid")
+});
+
+/// The value behind any label that ends in "key", "token", "secret" or "password".
+/// These also label ordinary text (`Duplicate key: email`), so
+/// [`redact_agent_message`] hides only a value that [`looks_like_key`].
+static KEY_LABEL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)((?:key|token|secret|password)(?:\s+provided)?[\\"']*\s*[:=][\\"'\s]*(?:(?:bearer|basic)\s+)?)((?:\[redacted [^\]]*\]|[^\s"'&,])+)"#,
+    )
+    .expect("static key label regex is valid")
 });
 
 /// `Bearer …` and `Basic …` values. "basic" and "bearer" are also ordinary words, so
-/// the value needs a capital, digit or base64 sign inside it.
+/// [`redact_agent_message`] hides only a value with a digit, a base64 sign or a
+/// capital past its first letter.
 static AUTH_SCHEME_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"((?i:\b(?:bearer|basic))\s["'\s]*)[^\s"'&,]{7,}[A-Z0-9+/=_][^\s"'&,]*"#)
+    Regex::new(r#"((?i:\b(?:bearer|basic))\s["'\s]*)([^\s"'&,]{8,})"#)
         .expect("static auth scheme regex is valid")
 });
 
@@ -121,29 +133,60 @@ pub(crate) fn redact_credentials(text: &str) -> String {
 /// Redact the message an agent reports with its state. It can be a provider's error,
 /// which quotes the key or URL it refused in no known form, so this hides more than
 /// [`redact_credentials`]: values a label marks as secret, URL logins, and long runs
-/// that mix capitals, small letters and digits. Not for Gram: there it would hide
-/// parts of ordinary messages and refuse source files as attachments.
+/// that mix letters and digits. Not for Gram: there it would hide parts of ordinary
+/// messages and refuse source files as attachments.
 ///
 /// Hex runs, UUIDs and paths stay readable without a label. A commit hash looks the
 /// same as a hex key, and these messages name commits far more often.
 pub(crate) fn redact_agent_message(text: &str) -> String {
     let text = redact_credentials(text);
     let text = URL_USERINFO_RE.replace_all(&text, "://[redacted]@");
-    let text = LABELLED_SECRET_RE.replace_all(&text, "${1}[redacted]");
-    let text = AUTH_SCHEME_RE.replace_all(&text, "${1}[redacted]");
+    let text = SECRET_LABEL_RE.replace_all(&text, "${1}[redacted]");
+    let text = hide_values(&KEY_LABEL_RE, &text, looks_like_key);
+    let text = hide_values(&AUTH_SCHEME_RE, &text, |value| {
+        value.contains(|c: char| c.is_ascii_digit() || matches!(c, '+' | '=' | '_'))
+            || value.chars().skip(1).any(|c| c.is_ascii_uppercase())
+    });
     UNLABELLED_KEY_RE
         .replace_all(&text, |found: &Captures| {
             let run = &found[0];
-            let mixed = run.contains(|c: char| c.is_ascii_uppercase())
-                && run.contains(|c: char| c.is_ascii_lowercase())
-                && run.contains(|c: char| c.is_ascii_digit());
-            if mixed || run.starts_with("eyJ") {
+            if run.starts_with("eyJ") || (mixes_letters_and_digits(run) && !is_plain_hex(run)) {
                 "[redacted]".to_owned()
             } else {
                 run.to_owned()
             }
         })
         .into_owned()
+}
+
+/// Hides the second group of each match of `labelled` for which `is_secret` holds.
+fn hide_values(labelled: &Regex, text: &str, is_secret: impl Fn(&str) -> bool) -> String {
+    labelled
+        .replace_all(text, |found: &Captures| {
+            if is_secret(&found[2]) {
+                format!("{}[redacted]", &found[1])
+            } else {
+                found[0].to_owned()
+            }
+        })
+        .into_owned()
+}
+
+/// Whether a value behind "key" or "token" is a key and not a word or a field name:
+/// it has a digit, or is a run longer than field names are.
+fn looks_like_key(value: &str) -> bool {
+    (value.len() >= 8 && value.contains(|c: char| c.is_ascii_digit()))
+        || (value.len() >= 32 && value.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
+fn mixes_letters_and_digits(run: &str) -> bool {
+    run.contains(|c: char| c.is_ascii_alphabetic()) && run.contains(|c: char| c.is_ascii_digit())
+}
+
+/// Hex in one case, as hashes are written.
+fn is_plain_hex(run: &str) -> bool {
+    run.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+        || run.chars().all(|c| matches!(c, '0'..='9' | 'A'..='F'))
 }
 
 fn push_token(token: &str, out: &mut String) {
