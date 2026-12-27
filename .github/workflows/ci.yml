@@ -81,8 +81,9 @@ jobs:
           HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: python3 scripts/ci_scope.py "$BASE" "$HEAD" >> "$GITHUB_OUTPUT"
 
-      # A push to master whose exact tree this workflow already passed on does not run the tests
-      # again; it still lints and compiles, because it writes the caches pull requests read. A pull
+      # A push to master whose exact tree this workflow already passed on does not run the Linux
+      # and macOS tests again; it still lints and compiles, because it writes the caches pull
+      # requests read. A docs-only run is green without tests, so its check jobs must have run. A pull
       # request's run tested its head merged into its base. That is the head's own tree only when
       # the base was master and the head already held all of it, so only then does it count. A
       # failed lookup finds nothing, and everything runs.
@@ -94,16 +95,22 @@ jobs:
           TREE: ${{ github.event.head_commit.tree_id }}
           BEFORE: ${{ github.event.before }}
         run: |
+          # Read first, not piped into the loop: on an error gh prints the error's body.
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?status=success&per_page=100" \
+            --jq ".workflow_runs[] | select(.id != $GITHUB_RUN_ID and .head_commit.tree_id == \"$TREE\" and (.event != \"pull_request\" or (.display_title | endswith(\" (into master)\")))) | \"\(.event) \(.head_sha) \(.id) \(.html_url)\"") || runs=
           run=
-          while read -r event sha url; do
+          while read -r event sha id url; do
+            [ -n "$id" ] || continue
+            checked=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" \
+              --jq '[.jobs[] | select((.name | startswith("check")) and .conclusion == "success")] | length') || continue
+            [ "$checked" -gt 0 ] || continue
             if [ "$event" = pull_request ]; then
               status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BEFORE...$sha" --jq .status) || continue
               [ "$status" = ahead ] || [ "$status" = identical ] || continue
             fi
             run=$url
             break
-          done < <(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?status=success&per_page=100" \
-            --jq ".workflow_runs[] | select(.id != $GITHUB_RUN_ID and .head_commit.tree_id == \"$TREE\" and (.event != \"pull_request\" or (.display_title | endswith(\" (into master)\")))) | \"\(.event) \(.head_sha) \(.html_url)\"")
+          done <<< "$runs"
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "already tested by: ${run:-nothing, everything runs}"
 
@@ -283,6 +290,8 @@ jobs:
           echo "tests already passed in $TESTED"
           [ "$RUNNER_OS" = Linux ] || CARGO_INCREMENTAL=1 just lint
           CARGO_INCREMENTAL=1 cargo nextest run --locked --no-run
+          # The variant "Check scalar libghostty" tests, for the Zig cache.
+          [ "$RUNNER_OS" != Linux ] || LIBGHOSTTY_VT_SIMD=false LIBGHOSTTY_VT_OPTIMIZE=ReleaseSafe CARGO_INCREMENTAL=1 cargo nextest run --locked --no-run
 
       - name: Run Linux tests
         if: runner.os == 'Linux' && env.TESTED == ''
