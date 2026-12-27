@@ -103,7 +103,8 @@ fn agent_explain(params: bindings::Explain) -> std::io::Result<i32> {
             return Ok(2);
         };
         let content = match std::fs::read_to_string(&path) {
-            Ok(content) => content,
+            // Detection counts one byte per line ending, as on a live screen.
+            Ok(content) => content.replace("\r\n", "\n"),
             Err(err) => {
                 let response = ErrorResponse {
                     id: "cli:agent:explain".into(),
