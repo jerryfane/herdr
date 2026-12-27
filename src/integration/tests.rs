@@ -5317,6 +5317,8 @@ fn antigravity_cli_hook_resume_command_keeps_agy_session_flags() {
     use std::os::unix::net::UnixListener;
     use std::process::Command;
 
+    // Other tests change PATH, which finds the shell started here.
+    let _lock = integration_env_lock();
     let base = unique_base_without_clearing_env();
     fs::create_dir_all(&base).unwrap();
     let hook = base.join(ANTIGRAVITY_CLI_HOOK_INSTALL_NAME);
@@ -5459,6 +5461,8 @@ fn antigravity_cli_hook_reports_only_the_root_conversation() {
     use std::os::unix::net::UnixListener;
     use std::process::Command;
 
+    // Other tests change PATH, which finds the shell started here.
+    let _lock = integration_env_lock();
     let base = unique_base_without_clearing_env();
     fs::create_dir_all(&base).unwrap();
     let hook = base.join(ANTIGRAVITY_CLI_HOOK_INSTALL_NAME);
@@ -5642,6 +5646,8 @@ fn antigravity_cli_windows_hook_resume_command_follows_the_validator() {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
+    // Other tests change PATH, which finds the shell started here.
+    let _lock = integration_env_lock();
     let base = unique_base_without_clearing_env();
     fs::create_dir_all(&base).unwrap();
     let hook = base.join(ANTIGRAVITY_CLI_HOOK_INSTALL_NAME);
