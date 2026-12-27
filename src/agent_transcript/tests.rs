@@ -6088,3 +6088,175 @@ fn bench_omp_warm_and_incremental_transcript() {
         path.display()
     );
 }
+
+#[test]
+fn omp_moved_session_file_is_found_in_sibling_folder() {
+    let mut session = Fixture::in_agent_dir("omp-moved");
+    session.user("hello before move");
+    session.assistant(vec![text("reply before move")], "stop");
+
+    let old_path = session.path.clone();
+    let sessions_root = old_path.parent().unwrap().parent().unwrap();
+    let new_dir = sessions_root.join("--tmp-other-project--");
+    std::fs::create_dir_all(&new_dir).unwrap();
+    let new_path = new_dir.join(old_path.file_name().unwrap());
+    std::fs::rename(&old_path, &new_path).unwrap();
+
+    let page = read_page(&old_path, &PageRequest::default()).expect("moved session should be read");
+    assert_eq!(user_texts(&page.entries), vec!["hello before move"]);
+}
+
+#[test]
+fn omp_gone_session_file_returns_unavailable_error() {
+    let mut session = Fixture::in_agent_dir("omp-gone");
+    session.user("hello");
+    session.assistant(vec![text("reply")], "stop");
+
+    let old_path = session.path.clone();
+    // Read once so the session is known to have had content in this process.
+    let first = read_page(&old_path, &PageRequest::default()).expect("initial read");
+    assert_eq!(user_texts(&first.entries), vec!["hello"]);
+
+    // Delete everywhere: must now return transcript_unavailable ("could not be found").
+    std::fs::remove_file(&old_path).unwrap();
+
+    let err = read_page(&old_path, &PageRequest::default()).expect_err("gone file must error");
+    assert_eq!(err.code(), "transcript_unavailable");
+    assert!(
+        err.message().contains("could not be found"),
+        "unexpected error message: {}",
+        err.message()
+    );
+}
+
+#[test]
+fn omp_new_session_in_agent_with_prior_turns_returns_empty_page_and_relocation_keeps_mark() {
+    use crate::agent_resume::AgentSessionRef;
+    use crate::detect::AgentState;
+    use crate::terminal::TerminalState;
+
+    let session_dir = Fixture::in_agent_dir("omp-new-after-turns");
+    let old_path = session_dir.path.clone();
+    let parent = old_path.parent().unwrap();
+    let new_path = parent.join("2026-10-23T11-00-00-000Z_sess-new.jsonl");
+    let moved_path = parent
+        .parent()
+        .unwrap()
+        .join("--tmp-relocated--")
+        .join(old_path.file_name().unwrap());
+
+    let mut terminal =
+        TerminalState::new(crate::terminal::TerminalId::alloc(), parent.to_path_buf());
+    terminal.set_detected_state(Some(crate::detect::Agent::Omp), AgentState::Idle);
+    let old_ref = AgentSessionRef::path(old_path.display().to_string()).unwrap();
+
+    // The server takes work reports only for a session the agent has named.
+    terminal.set_agent_session_ref_for_session_start(
+        "herdr:omp".into(),
+        "omp".into(),
+        Some(old_ref.clone()),
+        Some(1),
+        Some("startup".into()),
+    );
+
+    // Agent runs multiple turns on old_path: turn end marks old_path as having content.
+    assert!(terminal
+        .set_hook_authority_with_session_ref(
+            "herdr:omp".into(),
+            "omp".into(),
+            AgentState::Working,
+            None,
+            Some(old_ref.clone()),
+            Some(2),
+        )
+        .is_some());
+    assert!(!terminal.omp_session_known_to_have_content(&old_path));
+    assert!(terminal
+        .set_hook_authority_with_session_ref(
+            "herdr:omp".into(),
+            "omp".into(),
+            AgentState::Idle,
+            None,
+            Some(old_ref.clone()),
+            Some(3),
+        )
+        .is_some());
+    assert!(terminal.omp_session_known_to_have_content(&old_path));
+
+    // Relocating old_path -> moved_path keeps the known-content mark on moved_path.
+    assert!(terminal.update_relocated_omp_session_path(&old_path, &moved_path));
+    assert!(terminal.omp_session_known_to_have_content(&moved_path));
+    assert!(!terminal.omp_session_known_to_have_content(&old_path));
+
+    // `/new` switches the same agent to a brand-new session path whose file does not exist yet:
+    // the mark resets and reading the new path returns an empty page (no error).
+    let new_ref = AgentSessionRef::path(new_path.display().to_string()).unwrap();
+    terminal.set_agent_session_ref_for_session_start(
+        "herdr:omp".into(),
+        "omp".into(),
+        Some(new_ref),
+        Some(4),
+        Some("new".into()),
+    );
+    assert!(!terminal.omp_session_known_to_have_content(&new_path));
+    assert!(!terminal.omp_session_known_to_have_content(&moved_path));
+
+    let page = read_page(
+        &new_path,
+        &PageRequest {
+            known_written: terminal.omp_session_known_to_have_content(&new_path),
+            ..PageRequest::default()
+        },
+    )
+    .expect("/new session before first turn must be an empty page");
+    assert!(page.entries.is_empty());
+    assert_eq!(page.session_id, "sess-new");
+}
+
+#[test]
+fn omp_live_after_cursor_continues_across_move() {
+    let mut session = Fixture::in_agent_dir("omp-live-move");
+    session.user("turn one");
+    session.assistant(vec![text("reply one")], "stop");
+
+    let old_path = session.path.clone();
+    let before_move =
+        read_page(&old_path, &PageRequest::default()).expect("initial page before move");
+    assert_eq!(user_texts(&before_move.entries), vec!["turn one"]);
+
+    // Simulate omp's `/move`: relocate to sibling folder and rewrite header cwd.
+    let sessions_root = old_path.parent().unwrap().parent().unwrap();
+    let new_dir = sessions_root.join("--tmp-moved-project--");
+    std::fs::create_dir_all(&new_dir).unwrap();
+    let new_path = new_dir.join(old_path.file_name().unwrap());
+    let rewritten = std::fs::read_to_string(&old_path)
+        .unwrap()
+        .replace("/tmp/project", "/tmp/moved-project");
+    std::fs::remove_file(&old_path).unwrap();
+    std::fs::write(&new_path, rewritten).unwrap();
+    session.path = new_path.clone();
+
+    // Live poll using the old reported path and pre-move `after` cursor succeeds.
+    let after_move = read_page(
+        &old_path,
+        &PageRequest {
+            after: Some(before_move.after.clone()),
+            ..PageRequest::default()
+        },
+    )
+    .expect("live poll right after move should continue");
+    assert!(after_move.entries.is_empty());
+
+    // Subsequent turn written to the new path appears on the next poll via old_path.
+    session.user("turn two");
+    session.assistant(vec![text("reply two")], "stop");
+    let next = read_page(
+        &old_path,
+        &PageRequest {
+            after: Some(after_move.after.clone()),
+            ..PageRequest::default()
+        },
+    )
+    .expect("live poll after new turn should deliver new entries");
+    assert_eq!(user_texts(&next.entries), vec!["turn two"]);
+}

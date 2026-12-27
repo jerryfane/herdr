@@ -170,7 +170,8 @@ fn evict_lru_if_full(scans: &mut HashMap<PathBuf, Scan>, cap: usize, incoming: &
 /// topic the session file records whose own session file exists. May read the
 /// whole session file, so never call it from the main loop.
 pub(crate) fn topic_sessions(session: &Path) -> std::io::Result<Vec<AgentTopicSession>> {
-    Ok(with_files(session, scan(session)?))
+    let resolved = super::omp_path::resolve_omp_session_path_or_original(session);
+    Ok(with_files(&resolved, scan(&resolved)?))
 }
 
 /// [`topic_sessions`] for the main loop: `None` when answering would take
@@ -180,8 +181,10 @@ pub(crate) fn topic_sessions(session: &Path) -> std::io::Result<Vec<AgentTopicSe
 pub(crate) fn known_topic_sessions(
     session: &Path,
 ) -> std::io::Result<Option<Vec<AgentTopicSession>>> {
-    let topics = scan_within(session, &SCANS, CACHED_SCANS, Some(MAIN_LOOP_READ_BYTES))?;
-    Ok(topics.map(|topics| with_files(session, topics)))
+    let cached = super::omp_path::cached_relocated_omp_session_path(session);
+    let effective = cached.as_deref().unwrap_or(session);
+    let topics = scan_within(effective, &SCANS, CACHED_SCANS, Some(MAIN_LOOP_READ_BYTES))?;
+    Ok(topics.map(|topics| with_files(effective, topics)))
 }
 
 fn with_files(session: &Path, topics: Vec<Topic>) -> Vec<AgentTopicSession> {
@@ -202,11 +205,12 @@ fn with_files(session: &Path, topics: Vec<Topic>) -> Vec<AgentTopicSession> {
 /// The session file of `session`'s topic `id`, when the session file records
 /// that topic.
 pub(super) fn topic_session(session: &Path, id: &str) -> Option<PathBuf> {
-    scan(session)
+    let resolved = super::omp_path::resolve_omp_session_path_or_original(session);
+    scan(&resolved)
         .ok()?
         .iter()
         .any(|topic| topic.id == id)
-        .then(|| super::subagents::child_path(session, id))
+        .then(|| super::subagents::child_path(&resolved, id))
         .flatten()
 }
 

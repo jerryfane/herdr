@@ -8,6 +8,7 @@ mod file_ops;
 mod opencode_config;
 mod registry;
 mod reply_hint;
+mod shared_hook;
 mod targets;
 mod types;
 mod version;

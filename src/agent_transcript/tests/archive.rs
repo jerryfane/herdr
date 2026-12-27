@@ -338,6 +338,26 @@ fn history_ends_at_a_part_that_cannot_be_read() {
 
 #[cfg(unix)]
 #[test]
+fn a_part_that_was_unreadable_for_a_moment_comes_back() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let session = archived_twice("archive-unreadable").session;
+    let part = part_path(&session.path, 2);
+    let allow = |mode| {
+        std::fs::set_permissions(&part, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let users = || user_texts(&walk(&session, &turns(1))).len();
+    allow(0o000);
+    if std::fs::File::open(&part).is_ok() {
+        return; // root reads it anyway
+    }
+    assert_eq!(users(), 1);
+    allow(0o644);
+    assert_eq!(users(), 4);
+}
+
+#[cfg(unix)]
+#[test]
 fn links_out_of_the_archive_folder_are_refused() {
     let read = |session: &Fixture| walk(session, &turns(50));
     for linked in ["archive/part-0002.jsonl", "archive", ""] {

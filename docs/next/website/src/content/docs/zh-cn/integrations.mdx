@@ -117,7 +117,7 @@ Claude 集成 v10 仅匹配文档列出的 `SessionStart` 来源: `startup`、`r
 
 Herdr 默认使用 `~/.claude`,设置了 `CLAUDE_CONFIG_DIR` 时使用后者。Claude 配置目录必须已经存在。安装会写入 `hooks/herdr-agent-state.sh`,并向 `settings.json` 添加 Herdr 钩子条目。卸载会移除匹配的钩子条目并删除钩子脚本。
 
-每个 Claude 账户都有自己的配置目录，需要在其中安装集成。添加账户时，Herdr 会自动安装。对于已有账户，请运行 `CLAUDE_CONFIG_DIR=<config_dir> herdr integration install claude`，然后重新启动其智能体；没有集成时，无法从 Herdr 重启这些智能体。共用同一个 `settings.json` 的账户只需安装一次：从另一个账户再次安装时，钩子会移到该账户，而不会再添加第二个。
+每个 Claude 账户都有自己的配置目录，需要在其中安装集成。添加账户时，Herdr 会自动安装。对于已有账户，请运行 `CLAUDE_CONFIG_DIR=<config_dir> herdr integration install claude`，然后重新启动其智能体；没有集成时，无法从 Herdr 重启这些智能体。共用同一个 `settings.json` 的账户只需安装一次：从另一个账户再次安装时，钩子会移到该账户，而不会再添加第二个。从该账户卸载时，钩子会交还给仍安装了集成的另一个账户。
 
 ## Codex
 

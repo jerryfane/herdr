@@ -141,9 +141,7 @@ pub(super) struct ActiveOutputMatchedSubscription {
 pub(super) struct ActiveAgentStatusChangedSubscription {
     pane_id: String,
     status_filter: Option<AgentStatus>,
-    last_status: Option<AgentStatus>,
-    last_presentation: Option<PanePresentationSnapshot>,
-    last_input: Option<(bool, Option<crate::detect::InputPromptKind>)>,
+    last_snapshot: Option<PaneStatusSnapshot>,
     last_sequence: u64,
     initial_event: Option<PaneAgentStatusChangedEvent>,
     request_prefix: String,
@@ -212,6 +210,7 @@ struct PaneStatusSnapshot {
     status: AgentStatus,
     presentation: PanePresentationSnapshot,
     input: (bool, Option<crate::detect::InputPromptKind>),
+    stop_reason: Option<crate::api::schema::AgentStopReason>,
 }
 
 impl PaneStatusSnapshot {
@@ -220,6 +219,7 @@ impl PaneStatusSnapshot {
             status: pane.agent_status,
             presentation: PanePresentationSnapshot::from(pane),
             input: (pane.input_pending, pane.input_prompt_kind),
+            stop_reason: pane.stop_reason,
         }
     }
 
@@ -232,6 +232,7 @@ impl PaneStatusSnapshot {
                 &event.state_labels,
             ),
             input: (event.input_pending, event.input_prompt_kind),
+            stop_reason: event.stop_reason,
         }
     }
 }
@@ -460,7 +461,7 @@ impl ActiveSubscription {
                 let last_sequence = event_hub.current_sequence();
                 let probe =
                     probe_pane(format!("{request_id}:sub:{index}:probe"), &pane_id, api_tx)?;
-                let last = PaneStatusSnapshot::from_event(&probe.event);
+                let last_snapshot = Some(PaneStatusSnapshot::from_event(&probe.event));
                 let pane_id = probe.event.pane_id.clone();
                 let initial_event = agent_status
                     .is_some_and(|wanted| wanted == probe.event.agent_status)
@@ -470,9 +471,7 @@ impl ActiveSubscription {
                     ActiveAgentStatusChangedSubscription {
                         pane_id,
                         status_filter: agent_status,
-                        last_status: Some(last.status),
-                        last_presentation: Some(last.presentation),
-                        last_input: Some(last.input),
+                        last_snapshot,
                         last_sequence,
                         initial_event,
                         request_prefix: format!("{request_id}:sub:{index}"),
@@ -676,10 +675,7 @@ impl ActiveAgentStatusChangedSubscription {
             }
             saw_status_event = true;
 
-            let snapshot = PaneStatusSnapshot::from_event(&event);
-            self.last_status = Some(snapshot.status);
-            self.last_presentation = Some(snapshot.presentation);
-            self.last_input = Some(snapshot.input);
+            self.last_snapshot = Some(PaneStatusSnapshot::from_event(&event));
             if self
                 .status_filter
                 .is_some_and(|wanted| wanted != event.agent_status)
@@ -730,20 +726,17 @@ impl ActiveAgentStatusChangedSubscription {
 
     fn event_from_snapshot(&mut self, pane: PaneInfo) -> Option<SubscriptionEventEnvelope> {
         let current = PaneStatusSnapshot::from_pane(&pane);
-        let previous_status = self.last_status.replace(current.status);
-        let previous_presentation = self.last_presentation.replace(current.presentation.clone());
-        let previous_input = self.last_input.replace(current.input);
-        let presentation_changed = previous_presentation
+        let changed = self
+            .last_snapshot
             .as_ref()
-            .is_some_and(|previous| previous != &current.presentation);
-        let status_changed = previous_status.is_some_and(|previous| previous != current.status);
-        let input_changed = previous_input.is_some_and(|previous| previous != current.input);
-        if !(status_changed || presentation_changed || input_changed) {
+            .is_some_and(|previous| *previous != current);
+        self.last_snapshot = Some(current);
+        if !changed {
             return None;
         }
         if self
             .status_filter
-            .is_some_and(|wanted| wanted != current.status)
+            .is_some_and(|wanted| wanted != pane.agent_status)
         {
             return None;
         }
@@ -1325,9 +1318,7 @@ mod tests {
                 ActiveAgentStatusChangedSubscription {
                     pane_id: "pane_1".into(),
                     status_filter: filtered.then_some(AgentStatus::Working),
-                    last_status: Some(AgentStatus::Working),
-                    last_presentation: None,
-                    last_input: None,
+                    last_snapshot: None,
                     last_sequence: event_hub.current_sequence(),
                     initial_event: Some(PaneAgentStatusChangedEvent {
                         pane_id: "pane_1".into(),
@@ -1461,13 +1452,10 @@ mod tests {
         let mut subscription = ActiveAgentStatusChangedSubscription {
             pane_id: "pane_1".into(),
             status_filter: None,
-            last_status: Some(AgentStatus::Working),
-            last_presentation: Some(PanePresentationSnapshot {
-                title: None,
-                display_agent: None,
-                state_labels: HashMap::new(),
-            }),
-            last_input: Some((false, None)),
+            last_snapshot: Some(PaneStatusSnapshot::from_pane(&pane_status(
+                "pane_1",
+                AgentStatus::Working,
+            ))),
             last_sequence: event_hub.current_sequence(),
             initial_event: None,
             request_prefix: "test".into(),
@@ -1490,6 +1478,19 @@ mod tests {
         };
         assert_eq!(expiry_data.title, None);
         assert!(status_tick(&mut subscription, &api_tx, &event_hub).is_empty());
+
+        // A change without a hub event is found by comparing pane snapshots.
+        let usage_limit = Some(crate::api::schema::AgentStopReason::UsageLimit);
+        let event = subscription
+            .event_from_snapshot(PaneInfo {
+                stop_reason: usage_limit,
+                ..pane_status("pane_1", AgentStatus::Working)
+            })
+            .expect("an event when only the stop reason changed");
+        let SubscriptionEventData::PaneAgentStatusChanged(data) = event.data else {
+            panic!("wrong event data");
+        };
+        assert_eq!(data.stop_reason, usage_limit);
     }
 
     #[test]
@@ -1498,13 +1499,10 @@ mod tests {
         let mut subscription = ActiveAgentStatusChangedSubscription {
             pane_id: "pane_1".into(),
             status_filter: Some(AgentStatus::Working),
-            last_status: Some(AgentStatus::Working),
-            last_presentation: Some(PanePresentationSnapshot {
-                title: None,
-                display_agent: None,
-                state_labels: HashMap::new(),
-            }),
-            last_input: Some((false, None)),
+            last_snapshot: Some(PaneStatusSnapshot::from_pane(&pane_status(
+                "pane_1",
+                AgentStatus::Working,
+            ))),
             last_sequence: event_hub.current_sequence(),
             initial_event: Some(PaneAgentStatusChangedEvent {
                 pane_id: "pane_1".into(),
@@ -1548,13 +1546,11 @@ mod tests {
         let mut subscription = ActiveAgentStatusChangedSubscription {
             pane_id: "pane_1".into(),
             status_filter: Some(AgentStatus::Working),
-            last_status: Some(AgentStatus::Working),
-            last_presentation: Some(PanePresentationSnapshot {
-                title: None,
-                display_agent: None,
-                state_labels: HashMap::new(),
-            }),
-            last_input: Some((true, Some(crate::detect::InputPromptKind::Select))),
+            last_snapshot: Some(PaneStatusSnapshot::from_pane(&PaneInfo {
+                input_pending: true,
+                input_prompt_kind: Some(crate::detect::InputPromptKind::Select),
+                ..pane_status("pane_1", AgentStatus::Working)
+            })),
             last_sequence: event_hub.current_sequence(),
             initial_event: Some(PaneAgentStatusChangedEvent {
                 pane_id: "pane_1".into(),
@@ -1605,13 +1601,10 @@ mod tests {
         let mut subscription = ActiveAgentStatusChangedSubscription {
             pane_id: "pane_1".into(),
             status_filter: Some(AgentStatus::Working),
-            last_status: Some(AgentStatus::Working),
-            last_presentation: Some(PanePresentationSnapshot {
+            last_snapshot: Some(PaneStatusSnapshot::from_pane(&PaneInfo {
                 title: Some("short lived".into()),
-                display_agent: None,
-                state_labels: HashMap::new(),
-            }),
-            last_input: Some((false, None)),
+                ..pane_status("pane_1", AgentStatus::Working)
+            })),
             last_sequence: event_hub.current_sequence(),
             initial_event: Some(PaneAgentStatusChangedEvent {
                 pane_id: "pane_1".into(),

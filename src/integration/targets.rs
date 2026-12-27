@@ -34,6 +34,7 @@ use super::opencode_config::{
     add_cli_plugin, add_tui_plugin, remove_cli_plugin, remove_tui_plugin,
     validate_tui_plugin_config,
 };
+use super::shared_hook::{hook_to_hand_back, runs_script, write_session_hook};
 use super::types::{
     AntigravityCliInstallPaths, AntigravityCliUninstallResult, ClaudeInstallPaths,
     ClaudeUninstallResult, CodexInstallPaths, CodexUninstallResult, CopilotInstallPaths,
@@ -150,22 +151,20 @@ pub(crate) fn install_claude_in(dir: &Path) -> io::Result<ClaudeInstallPaths> {
     fs::create_dir_all(&hooks_dir)?;
 
     let hook_path = hooks_dir.join(CLAUDE_HOOK_INSTALL_NAME);
-    fs::write(&hook_path, rendered_claude_hook_asset())?;
-    make_executable(&hook_path)?;
-
     let settings_path = dir.join("settings.json");
     let existing_settings = if settings_path.is_file() {
         fs::read_to_string(&settings_path)?
     } else {
         "{}".to_string()
     };
+    let session_hooks = claude_session_hooks(&existing_settings);
+    write_session_hook(&hook_path, rendered_claude_hook_asset(), &session_hooks)?;
     // Homes that share these settings must not each add a hook: every session
     // would be reported once per hook.
     let mut updated_settings = existing_settings.clone();
-    for other in claude_session_hooks(&existing_settings) {
-        if other != hook_path {
-            updated_settings =
-                uninstall_claude_settings(&updated_settings, &settings_path, &other)?;
+    for other in &session_hooks {
+        if *other != hook_path {
+            updated_settings = uninstall_claude_settings(&updated_settings, &settings_path, other)?;
         }
     }
     let updated_settings = install_claude_settings(&updated_settings, &settings_path, &hook_path)?;
@@ -192,9 +191,6 @@ pub(crate) fn install_codex() -> io::Result<CodexInstallPaths> {
     }
 
     let hook_path = dir.join(CODEX_HOOK_INSTALL_NAME);
-    fs::write(&hook_path, rendered_codex_hook_asset())?;
-    make_executable(&hook_path)?;
-
     let hooks_path = dir.join("hooks.json");
     let mut hooks_file = if hooks_path.is_file() {
         serde_json::from_str::<Value>(&fs::read_to_string(&hooks_path)?).map_err(|err| {
@@ -206,6 +202,7 @@ pub(crate) fn install_codex() -> io::Result<CodexInstallPaths> {
 
     // As for Claude: homes that share this file must not each add a hook.
     let session_hooks = session_hook_scripts(&hooks_file, CODEX_HOOK_INSTALL_NAME);
+    write_session_hook(&hook_path, rendered_codex_hook_asset(), &session_hooks)?;
     let hooks = ensure_hooks_object(
         &mut hooks_file,
         &hooks_path,
@@ -607,19 +604,26 @@ pub(crate) fn uninstall_claude() -> io::Result<ClaudeUninstallResult> {
     let hook_path = dir.join("hooks").join(CLAUDE_HOOK_INSTALL_NAME);
     let settings_path = dir.join("settings.json");
     let mut updated_settings = false;
+    let mut script_in_use = false;
 
     if settings_path.is_file() {
         let existing_settings = fs::read_to_string(&settings_path)?;
-        let new_settings =
+        let mut new_settings =
             uninstall_claude_settings(&existing_settings, &settings_path, &hook_path)?;
         updated_settings = new_settings != existing_settings;
         if updated_settings {
-            write_config(&settings_path, new_settings)?;
+            if claude_session_hooks(&new_settings).is_empty() {
+                if let Some(other) = hook_to_hand_back(&dir, &hook_path, "settings.json") {
+                    new_settings = install_claude_settings(&new_settings, &settings_path, &other)?;
+                }
+            }
+            write_config(&settings_path, &new_settings)?;
         }
+        script_in_use = runs_script(&claude_session_hooks(&new_settings), &hook_path);
     }
 
-    let removed_hook_file =
-        remove_file_if_exists(&hook_path)? | remove_legacy_bash_hook_file(&hook_path)?;
+    let removed_hook_file = !script_in_use
+        && (remove_file_if_exists(&hook_path)? | remove_legacy_bash_hook_file(&hook_path)?);
 
     Ok(ClaudeUninstallResult {
         hook_path,
@@ -636,6 +640,7 @@ pub(crate) fn uninstall_codex() -> io::Result<CodexUninstallResult> {
     let hooks_path = codex_dir.join("hooks.json");
     let config_path = codex_dir.join("config.toml");
     let mut updated_hooks = false;
+    let mut script_in_use = false;
 
     if hooks_path.is_file() {
         let mut hooks_file = serde_json::from_str::<Value>(&fs::read_to_string(&hooks_path)?)
@@ -663,12 +668,33 @@ pub(crate) fn uninstall_codex() -> io::Result<CodexUninstallResult> {
         }
 
         if updated_hooks {
+            if session_hook_scripts(&hooks_file, CODEX_HOOK_INSTALL_NAME).is_empty() {
+                if let Some(other) = hook_to_hand_back(&codex_dir, &hook_path, "hooks.json") {
+                    let hooks = ensure_hooks_object(
+                        &mut hooks_file,
+                        &hooks_path,
+                        "codex hooks file",
+                        "codex hooks file hooks",
+                    )?;
+                    ensure_command_hook(
+                        hooks,
+                        "SessionStart",
+                        hook_command(&other, Some("session")),
+                        10,
+                        None,
+                    )?;
+                }
+            }
             write_config(&hooks_path, serde_json::to_string_pretty(&hooks_file)?)?;
         }
+        script_in_use = runs_script(
+            &session_hook_scripts(&hooks_file, CODEX_HOOK_INSTALL_NAME),
+            &hook_path,
+        );
     }
 
-    let removed_hook_file =
-        remove_file_if_exists(&hook_path)? | remove_legacy_bash_hook_file(&hook_path)?;
+    let removed_hook_file = !script_in_use
+        && (remove_file_if_exists(&hook_path)? | remove_legacy_bash_hook_file(&hook_path)?);
 
     Ok(CodexUninstallResult {
         hook_path,

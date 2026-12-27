@@ -92,6 +92,104 @@ fn a_guest_is_told_what_an_agent_without_topics_needs() {
 }
 
 #[test]
+fn a_guest_never_reads_how_the_agents_omp_words_a_topics_refusal() {
+    use crate::agent_topics::control::tests::FakeControl;
+
+    const OMP_TEXT: &str = "cannot read /home/owner/.omp/config.yml: Permission denied";
+    let fake = FakeControl::start(
+        "g-refusals",
+        |frame| json!({"success": false, "error": OMP_TEXT, "code": frame["suggestionId"]}),
+    );
+    let endpoint = fake.endpoint(std::process::id());
+    let session = crate::agent_transcript::tests::Fixture::new("gate-refusals");
+    let harness = start("topics-refusals");
+    granted_records_to(
+        &harness,
+        crate::detect::Agent::Omp,
+        &session.path,
+        move |app, terminal_id| {
+            app.agent_controls.inspected_pid_for_test = Some(Some(std::process::id()));
+            app.agent_controls.register(terminal_id, endpoint);
+        },
+    );
+    let guest = harness.admit();
+
+    for (code, text) in [
+        (
+            "already_accepted",
+            "the topic suggestion was already accepted",
+        ),
+        (
+            "invalid_message_ids",
+            "the conversation no longer has the suggestion's messages",
+        ),
+        (
+            "organise_running",
+            "the agent is already organising its topics",
+        ),
+        (
+            "seed_too_large",
+            "the suggestion's messages are too large for the topic's model; no topic was started",
+        ),
+        (
+            "suggestion_not_found",
+            "the agent has no such topic suggestion",
+        ),
+        ("topics_disabled", "topics are off for this agent"),
+    ] {
+        // The fake agent refuses with the code the suggestion is named after.
+        let accept = json!({"id": "a", "method": "agent.topics.accept_suggestion", "params": {
+            "target": "llm-opt", "suggestion_id": code}});
+        assert_eq!(
+            error(&harness.call(&guest, accept.clone())),
+            json!({"code": code, "message": text})
+        );
+        assert_eq!(
+            owner(&harness, accept)["error"],
+            json!({"code": code, "message": OMP_TEXT})
+        );
+    }
+}
+
+#[test]
+fn a_guest_is_told_that_a_hibernated_agent_is_still_waking() {
+    let harness = start("still-waking");
+    harness.with_granted_terminal(|terminal| {
+        let session = crate::agent_resume::AgentSessionRef::id("session-0").unwrap();
+        terminal.hibernation = Some(crate::terminal::Hibernation::new(
+            1_797_660_686_821,
+            None,
+            crate::agent_resume::plan("herdr:pi", "pi", &session).unwrap(),
+            crate::terminal::HibernationPhase::RetryWait {
+                next_attempt: 2,
+                at: std::time::Instant::now() + Duration::from_secs(600),
+            },
+        ));
+    });
+    // Asked of the app itself: the socket repeats a wake for 30 seconds
+    // before it passes this answer on.
+    let wake: Request = serde_json::from_value(json!({
+        "id": "w", "method": "pane.wake", "params": {"pane_id": harness.pane_ids[0]}}))
+    .unwrap();
+    let (answer_tx, answer) = std_mpsc::channel();
+    harness
+        .control
+        .send(Box::new(move |app: &mut App| {
+            let _ = answer_tx.send(app.handle_api_request(wake));
+        }))
+        .unwrap();
+    let answer = answer.recv_timeout(Duration::from_secs(10)).unwrap();
+    let reply: Value = serde_json::from_str(&guest_reply("w", &answer, project_pane_wake)).unwrap();
+    assert_eq!(
+        reply["error"],
+        json!({
+            "code": "pane_waking",
+            "message": "the pane's agent is waking from hibernation; retry",
+        })
+    );
+}
+
+#[test]
 fn an_error_code_the_gate_does_not_know_reaches_a_guest_without_its_text() {
     let response = json!({"id": "x", "error": {
         "code": "added_later",

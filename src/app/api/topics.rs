@@ -26,7 +26,14 @@ pub(super) struct AgentListing {
 }
 
 impl AgentListing {
-    pub(super) fn finish(mut self) -> String {
+    pub(super) fn finish(self) -> String {
+        self.finish_with_events(None)
+    }
+
+    pub(super) fn finish_with_events(
+        mut self,
+        event_tx: Option<&crate::events::AppEventSender>,
+    ) -> String {
         let agents = match &mut self.result {
             ResponseResult::AgentList { agents, .. } => agents.as_mut_slice(),
             ResponseResult::AgentInfo { agent } => std::slice::from_mut(agent),
@@ -34,7 +41,27 @@ impl AgentListing {
         };
         for (agent, session) in agents.iter_mut().zip(&self.session_files) {
             let Some(session) = session else { continue };
-            match crate::agent_transcript::topics::topic_sessions(session) {
+            let resolved =
+                match crate::agent_transcript::omp_path::resolve_omp_session_path(session) {
+                    crate::agent_transcript::omp_path::OmpSessionPathResolution::Relocated(
+                        new_path,
+                    ) => {
+                        if let Some(event_tx) = event_tx {
+                            let _ = event_tx.try_send(
+                                crate::events::AppEvent::OmpSessionPathRelocated {
+                                    terminal_id: crate::terminal::TerminalId::from_persisted(
+                                        agent.terminal_id.clone(),
+                                    ),
+                                    old_path: session.clone(),
+                                    new_path: new_path.clone(),
+                                },
+                            );
+                        }
+                        new_path
+                    }
+                    other => other.into_path_or_original(session),
+                };
+            match crate::agent_transcript::topics::topic_sessions(&resolved) {
                 Ok(topics) => agent.topic_sessions = Some(topics),
                 Err(error) => {
                     tracing::debug!(%error, "omp session file unreadable for topic sessions");
@@ -95,8 +122,9 @@ impl App {
         };
         let id = listing.id.clone();
         let reply = respond_to.clone();
+        let event_tx = self.event_tx.clone();
         if let Err(err) = crate::thread_spawn::spawn_named("herdr-agent-list", move || {
-            let _ = reply.send(listing.finish());
+            let _ = reply.send(listing.finish_with_events(Some(&event_tx)));
         }) {
             tracing::warn!(err = %err, "failed to spawn agent listing worker");
             let _ = respond_to.send(encode_error(

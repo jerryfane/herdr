@@ -736,7 +736,9 @@ impl App {
 /// This scans the agy process's open files, so it runs here, on the worker.
 fn session_source(target: &BackgroundWorkTarget) -> Option<SessionSource> {
     match target {
-        BackgroundWorkTarget::Omp { path } => Some(SessionSource::Omp(path.clone())),
+        BackgroundWorkTarget::Omp { path } => Some(SessionSource::Omp(
+            crate::agent_transcript::omp_path::resolve_omp_session_path_or_original(path),
+        )),
         BackgroundWorkTarget::Agy { shell_pid } => {
             crate::agent_transcript::agy::resolve_live_db_path(*shell_pid).map(SessionSource::Agy)
         }

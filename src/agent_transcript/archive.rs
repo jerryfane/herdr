@@ -88,6 +88,8 @@ struct Part {
     stamp: Option<Stamp>,
     /// Empty for a part that could not be read.
     index: SessionIndex,
+    /// Whether it could be read.
+    readable: bool,
     /// The archive's number of the part's first record.
     base: u32,
 }
@@ -122,8 +124,11 @@ impl Archive {
         }
     }
 
-    /// Forgets the parts when one of them is not the file it was.
+    /// Forgets the parts when one of them is not the file it was, and one that
+    /// could not be read: that may have been for a moment only.
     fn revalidate(&mut self) {
+        // It holds no records, so the numbers of the other parts stay.
+        self.parts.retain(|part| part.readable);
         let changed = self.parts.iter().any(|part| {
             part_file(&self.session, part.number).map(|(_, stamp)| stamp) != part.stamp
         });
@@ -140,18 +145,20 @@ impl Archive {
             Err(at) => at,
         };
         let stamp = part_file(&self.session, number).map(|(_, stamp)| stamp);
-        let index = open_part(&self.session, number, stamp)
-            .and_then(|file| SessionIndex::of_part(&self.session, file))
-            .unwrap_or_else(|error| {
-                tracing::warn!(part = number, error = %error, "agent transcript: archive part unreadable");
-                SessionIndex::new(&self.session)
-            });
+        let read = open_part(&self.session, number, stamp)
+            .and_then(|file| SessionIndex::of_part(&self.session, file));
+        let readable = read.is_ok();
+        let index = read.unwrap_or_else(|error| {
+            tracing::warn!(part = number, error = %error, "agent transcript: archive part unreadable");
+            SessionIndex::new(&self.session)
+        });
         self.parts.insert(
             at,
             Part {
                 number,
                 stamp,
                 index,
+                readable,
                 base: 0,
             },
         );
