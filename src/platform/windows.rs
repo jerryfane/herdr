@@ -634,7 +634,8 @@ use windows_sys::{
                 OpenProcess, OpenThread, QueryFullProcessImageNameW, ResumeThread,
                 TerminateProcess, CREATE_NO_WINDOW, CREATE_SUSPENDED, DETACHED_PROCESS,
                 PROCESS_BASIC_INFORMATION, PROCESS_QUERY_INFORMATION,
-                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ, THREAD_SUSPEND_RESUME,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_READ,
+                THREAD_SUSPEND_RESUME,
             },
         },
         UI::{
@@ -2872,30 +2873,89 @@ pub fn session_processes(child_pid: u32) -> Vec<u32> {
 }
 
 fn session_processes_from_snapshot(child_pid: u32, snapshot: &ProcessSnapshot) -> Vec<u32> {
-    if snapshot.entry(child_pid).is_none() {
+    let Some(shell) = snapshot.entry(child_pid) else {
         return Vec::new();
-    }
+    };
 
-    let mut pids = vec![child_pid];
-    pids.extend(
-        descendant_entries(child_pid, snapshot)
+    let mut session = vec![shell];
+    let mut seen = HashSet::from([child_pid]);
+    let mut next = 0;
+    while let Some(&parent) = session.get(next) {
+        next += 1;
+        for &index in snapshot
+            .children_by_parent
+            .get(&parent.pid)
             .into_iter()
-            .map(|entry| entry.pid),
-    );
-    pids
+            .flatten()
+        {
+            let child = &snapshot.entries[index];
+            if started_after_parent(parent, child) && seen.insert(child.pid) {
+                session.push(child);
+            }
+        }
+    }
+    session.into_iter().map(|entry| entry.pid).collect()
 }
 
+/// A process keeps the id of its parent after the parent has ended, and Windows gives
+/// that id to a later process. A child older than its parent is such a stranger; so is,
+/// to be safe, one whose age cannot be read.
+fn started_after_parent(parent: &WindowsProcessEntry, child: &WindowsProcessEntry) -> bool {
+    parent
+        .command()
+        .creation_time
+        .zip(child.command().creation_time)
+        .is_some_and(|(parent, child)| child >= parent)
+}
+
+/// Processes are found through the pane's shell here: once it has ended, its id says
+/// nothing about the pane.
+pub const SESSION_OUTLIVES_SHELL: bool = false;
+
+/// Open handles to processes. Windows gives the id of a process to another one only when
+/// the first has ended and its last handle is closed, so while this lives the ids mean
+/// the same processes.
+#[derive(Debug)]
+pub struct ProcessHold {
+    _processes: Vec<ProcessIdentity>,
+}
+
+pub fn hold_processes(pids: &[u32]) -> ProcessHold {
+    ProcessHold {
+        _processes: pids
+            .iter()
+            .filter_map(|&pid| ProcessIdentity::open(pid))
+            .collect(),
+    }
+}
+
+/// [`session_processes`], with the ids held for as long as the caller signals them.
+pub fn hold_session(child_pid: u32) -> (Vec<u32>, ProcessHold) {
+    let mut pids = session_processes(child_pid);
+    let hold = hold_processes(&pids);
+    // An id can have changed hands before it was held; from here on it cannot.
+    let held = session_processes(child_pid);
+    pids.retain(|pid| held.contains(pid));
+    (pids, hold)
+}
+
+/// Only [`Signal::Kill`] acts. Windows has no signal that asks a process to end: closing
+/// the pane's terminal does that, and `Hangup` and `Terminate` give it time to react.
 pub fn signal_processes(pids: &[u32], signal: Signal) {
-    if signal == Signal::Hangup {
+    if signal != Signal::Kill {
         return;
     }
 
     for &pid in pids {
-        let Some(process) = ProcessHandle::open(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
-            continue;
+        let killed = match ProcessHandle::open(pid, PROCESS_TERMINATE) {
+            Some(process) if unsafe { TerminateProcess(process.0, 1) } != 0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
         };
-        unsafe {
-            TerminateProcess(process.0, 1);
+        if let Err(error) = killed {
+            // One that has already ended cannot be killed, and need not be.
+            if process_exists(pid) {
+                tracing::warn!(pid, %error, "failed to kill process");
+            }
         }
     }
 }
@@ -3205,7 +3265,7 @@ impl ProcessHandle {
         #[cfg(test)]
         PROCESS_INSPECTION_COUNTS.with_borrow_mut(|counts| counts.opens += 1);
         let handle = unsafe { OpenProcess(access, 0, pid) };
-        (!handle.is_null()).then_some(Self(handle))
+        (!handle.is_null()).then(|| Self(handle))
     }
 }
 
@@ -5607,10 +5667,10 @@ mod tests {
     #[test]
     fn windows_session_processes_collects_shell_and_descendants() {
         let entries = vec![
-            test_entry(10, 1, "powershell.exe", &["powershell.exe"]),
-            test_entry(20, 10, "cmd.exe", &["cmd.exe"]),
-            test_entry(30, 20, "node.exe", &["node.exe"]),
-            test_entry(40, 1, "unrelated.exe", &["unrelated.exe"]),
+            test_entry_without_cmdline(10, 1, "powershell.exe", 100),
+            test_entry_without_cmdline(20, 10, "cmd.exe", 100),
+            test_entry_without_cmdline(30, 20, "node.exe", 200),
+            test_entry_without_cmdline(40, 1, "unrelated.exe", 200),
         ];
 
         let snapshot = super::ProcessSnapshot::new(entries);
@@ -5618,6 +5678,42 @@ mod tests {
         pids.sort_unstable();
 
         assert_eq!(pids, vec![10, 20, 30]);
+    }
+
+    #[test]
+    fn windows_session_processes_skips_children_of_an_earlier_process_with_the_same_id() {
+        let snapshot = super::ProcessSnapshot::new(vec![
+            test_entry_without_cmdline(10, 1, "powershell.exe", 100),
+            test_entry_without_cmdline(20, 10, "cmd.exe", 200),
+            // Started by processes that had the ids 10 and 20 before.
+            test_entry_without_cmdline(30, 10, "stranger.exe", 50),
+            test_entry_without_cmdline(40, 30, "stranger-child.exe", 300),
+            test_entry_without_cmdline(50, 20, "stranger.exe", 150),
+        ]);
+
+        assert_eq!(
+            super::session_processes_from_snapshot(10, &snapshot),
+            vec![10, 20]
+        );
+    }
+
+    #[test]
+    fn windows_a_killed_process_ends() {
+        let mut child = Command::new("ping.exe")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        super::signal_processes(&[child.id()], super::Signal::Kill);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ended = false;
+        while !ended && Instant::now() < deadline {
+            ended = child.try_wait().unwrap().is_some();
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(ended, "the process outlived the kill signal");
     }
 
     #[test]

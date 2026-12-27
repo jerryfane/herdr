@@ -2534,7 +2534,12 @@ fn shutdown_pane_processes(
         return;
     }
 
-    let mut pids = crate::platform::session_processes(child_pid);
+    let (mut pids, _hold) = crate::platform::hold_session(child_pid);
+    if !crate::platform::SESSION_OUTLIVES_SHELL
+        && child_wait_completed.is_some_and(|flag| flag.load(Ordering::Acquire))
+    {
+        return;
+    }
     if pids.is_empty() {
         pids.push(child_pid);
     }

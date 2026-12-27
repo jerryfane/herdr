@@ -73,11 +73,13 @@ pub(crate) struct HibernateSweep {
     draining: HashMap<TerminalId, DrainWatch>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct DrainWatch {
     deadline: Instant,
     shell_pid: Option<u32>,
     agent_pid: Option<u32>,
+    /// Keeps the two ids theirs until the deadline.
+    _hold: crate::platform::ProcessHold,
 }
 
 /// One `Waking` phase, as [`App::check_wake_attempt`] reads it.
@@ -486,12 +488,14 @@ impl App {
         self.hibernate_sweep.input_marks.remove(terminal_id);
         let grace = Duration::from_secs(u64::from(self.hibernate_config.stop_grace_seconds));
         let now = Instant::now();
+        let watched: Vec<u32> = shell_pid.into_iter().chain(agent_pid).collect();
         self.hibernate_sweep.draining.insert(
             terminal_id.clone(),
             DrainWatch {
                 deadline: now.checked_add(drain_timeout(grace)).unwrap_or(now),
                 shell_pid,
                 agent_pid,
+                _hold: crate::platform::hold_processes(&watched),
             },
         );
         self.stop_terminal_runtime_gracefully(terminal_id, agent_pid.into_iter().collect(), grace);
@@ -775,10 +779,9 @@ impl App {
                 terminal = %terminal_id,
                 "hibernating terminal did not exit in time; killing it"
             );
-            let mut pids = watch
-                .shell_pid
-                .map(crate::platform::session_processes)
-                .unwrap_or_default();
+            let session = watch.shell_pid.map(crate::platform::hold_session);
+            let (pids, _hold) = session.unzip();
+            let mut pids = pids.unwrap_or_default();
             pids.extend(watch.shell_pid);
             pids.extend(watch.agent_pid);
             pids.sort_unstable();
