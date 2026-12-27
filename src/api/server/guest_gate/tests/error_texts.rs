@@ -5,7 +5,10 @@ use super::*;
 
 #[test]
 fn a_guest_never_reads_the_path_of_a_file_the_host_cannot_open() {
-    let dir = TempDir::new("gate-file-error");
+    // Not under `std::env::temp_dir()`: on macOS that is too long for a
+    // socket path (`SUN_LEN`). `TempDir` removes the parent of its path, so
+    // the path needs a folder of its own above it.
+    let dir = TempDir(format!("/tmp/hge-{}/guest", std::process::id()).into());
     std::fs::create_dir_all(&dir.0).unwrap();
     // A socket in the shared project: no user, root included, can open it as
     // a file.
