@@ -1,6 +1,10 @@
 //! Pure credential-redaction helpers shared by server-side Gram reply previews
 //! and CLI display paths.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
+
 /// Credential-looking token prefixes redacted from gram bodies on display and
 /// persisted reply previews (issue #95). `sk-` covers OpenAI / OpenRouter
 /// (`sk-or-`) / Anthropic (`sk-ant-`) / project keys. PEM private-key blocks
@@ -19,15 +23,28 @@ pub(crate) const CREDENTIAL_PREFIXES: &[&str] = &[
     "AIza",
 ];
 
-/// A contiguous `[A-Za-z0-9_-]` run counts as a credential when it starts with a
-/// known prefix AND is long enough to be a real key (short words like a bare
-/// "sk-" in prose never trip it). 20 is the AWS access-key-id length (the shortest
+/// Keys whose prefix also starts ordinary names of 20 characters and more
+/// (`npm_config_user_agent`, `hf_hub_download_timeout`, `sk_test_helper_function`),
+/// so the start of the key's body must have the issued form too: Stripe secret and
+/// restricted keys, npm and Hugging Face access tokens, Slack app-level tokens.
+/// refs #97
+static SHAPED_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:[sr]k_(?:live|test)_[A-Za-z0-9]{20}|npm_[A-Za-z0-9]{36}|hf_[A-Za-z0-9]{34}|xapp-[0-9]+-A[A-Z0-9]+-[0-9]+-[A-Za-z0-9])",
+    )
+    .expect("static key shape regex is valid")
+});
+
+/// A contiguous `[A-Za-z0-9_-]` run counts as a credential when it is long enough to
+/// be a real key (short words like a bare "sk-" in prose never trip it) AND starts
+/// with a known prefix or key shape. 20 is the AWS access-key-id length (the shortest
 /// of the set).
 fn is_credential_token(token: &str) -> bool {
     token.len() >= 20
-        && CREDENTIAL_PREFIXES
+        && (CREDENTIAL_PREFIXES
             .iter()
             .any(|prefix| token.starts_with(prefix))
+            || SHAPED_KEY_RE.is_match(token))
 }
 
 /// Redact credential-looking spans from `text` for DISPLAY or persisted reply
