@@ -950,6 +950,9 @@ struct FakeAgy {
     survey_dismisses: bool,
     submitted: bool,
     keys: Vec<String>,
+    /// Reads after a key that still show the screen from before it.
+    redraw_lag: usize,
+    stale: Option<(String, usize)>,
 }
 
 impl FakeAgy {
@@ -991,6 +994,18 @@ impl FakeAgy {
             survey_dismisses: true,
             submitted: false,
             keys: Vec::new(),
+            redraw_lag: 0,
+            stale: None,
+        }
+    }
+
+    fn read(&mut self) -> String {
+        match self.stale.take() {
+            Some((screen, reads)) if reads > 0 => {
+                self.stale = Some((screen.clone(), reads - 1));
+                screen
+            }
+            _ => self.screen(),
         }
     }
 
@@ -1098,6 +1113,9 @@ impl FakeAgy {
 
     fn press(&mut self, key: &str) {
         self.keys.push(key.to_owned());
+        if self.redraw_lag > 0 {
+            self.stale = Some((self.screen(), self.redraw_lag));
+        }
         if self.submitted {
             return;
         }
@@ -1259,7 +1277,7 @@ fn run_agy_app<F: FnOnce(&ApiRequestSender) -> String>(harness: &AgyHarness, cal
                     "tab_id": "w9:t1",
                     "source": "visible",
                     "format": "text",
-                    "text": fake.lock().unwrap().screen(),
+                    "text": fake.lock().unwrap().read(),
                     "revision": 1,
                     "truncated": false,
                 }}),
@@ -1638,6 +1656,79 @@ fn agy_answer_form_multi_question_stepper_and_recommended_default() {
             {"name": "q3", "question": "Release note?", "answer": "Ship agy ChatView upgrades"}
         ])
     );
+}
+
+#[test]
+fn agy_multi_question_form_and_dismiss_wait_for_the_next_question_to_be_drawn() {
+    let run = |redraw_lag: usize, dismiss: bool| {
+        let h = agy_harness(json!([
+            {
+                "question": "First?",
+                "is_multi_select": false,
+                "options": ["One", "Two"]
+            },
+            {
+                "question": "Second?",
+                "is_multi_select": true,
+                "options": ["Alpha", "Beta"]
+            },
+            {
+                "question": "Third?",
+                "is_multi_select": false,
+                "options": ["Red", "Blue"]
+            }
+        ]));
+        h.fake.lock().unwrap().redraw_lag = redraw_lag;
+        let res = if dismiss {
+            let params = AgentDismissAskParams {
+                target: h.pane_id.clone(),
+                ask_id: h.ask_id.clone(),
+            };
+            run_agy_app(&h, |tx| dismiss_response("rl1".into(), &params, tx, FAST))
+        } else {
+            let params = AgentAnswerFormParams {
+                target: h.pane_id.clone(),
+                ask_id: h.ask_id.clone(),
+                values: serde_json::from_value(json!({
+                    "q1": { "options": ["One"] },
+                    "q2": { "other": "Gamma" },
+                    "q3": { "options": ["Red"] }
+                }))
+                .unwrap(),
+            };
+            run_agy_app(&h, |tx| {
+                answer_form_response("rl2".into(), &params, tx, FAST)
+            })
+        };
+        let keys = h.fake.lock().unwrap().keys.clone();
+        (res, keys)
+    };
+
+    let (dismissed, keys) = run(3, true);
+    assert_eq!(dismissed["result"]["dismissed"], true, "{dismissed}");
+    assert_eq!(keys, ["escape", "escape", "escape"]);
+
+    let (answered, keys) = run(3, false);
+    assert_eq!(answered["result"]["status"], "answered", "{answered}");
+    assert_eq!(
+        keys,
+        [
+            "enter",
+            "down",
+            "down",
+            "enter",
+            "text:Gamma",
+            "enter",
+            "enter"
+        ]
+    );
+
+    // The next question never shows: stop, and press nothing on the old one.
+    for (dismiss, key) in [(true, "escape"), (false, "enter")] {
+        let (stuck, keys) = run(usize::MAX, dismiss);
+        assert_eq!(error_code(&stuck), "ask_ui_not_found");
+        assert_eq!(keys, [key]);
+    }
 }
 
 #[test]

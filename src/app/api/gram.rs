@@ -2943,6 +2943,8 @@ fn gram_item_to_info(
 ) -> GramMessageInfo {
     let machine_label = sender_machine_label(&item, labels).map(str::to_owned);
     let reply_target = reply_ctx.and_then(|ctx| ctx.reply_target(&item, local_only));
+    // `store_gram_post` refuses these whatever recipient the reply names.
+    let reply_allowed = (local_only && is_relayed_gram(&item)).then_some(false);
     GramMessageInfo {
         id: item.id,
         direction: match item.direction {
@@ -2974,6 +2976,7 @@ fn gram_item_to_info(
         reply_preview: item.reply_preview.map(stored_reply_preview_to_wire),
         notification: item.notification.map(stored_notification_to_wire),
         reply_target,
+        reply_allowed,
     }
 }
 

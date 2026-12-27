@@ -24,8 +24,8 @@
 //!   `MAX_FETCHES = 2` concurrent workers, scales refresh intervals with the
 //!   number of wanted checks while keeping the most recently opened session
 //!   hot, skips `/jobs` on background-only running workflows, and stops
-//!   permanently once a PR is merged/closed, all commit check-runs complete,
-//!   or a workflow run completes.
+//!   permanently once a PR is merged/closed, all commit check-runs completed
+//!   at least `LATE_CHECK_GRACE_MS` ago, or a workflow run completes.
 //! - Cache slots are classified into `Held::{Finished, Inactive, Current, Unknown}` using
 //!   the transcript record clock (not wall clock) so evicted ancient PRs never
 //!   resurrect as pending, confirmed non-active checks unpin on earlier turns,
@@ -96,6 +96,9 @@ const SCALED_REFRESH_PER_SLOT_SECS: u64 = 12;
 const WANTED_FOR: Duration = Duration::from_secs(60);
 /// Minimum interval between polls for an unfinished check.
 const STATUS_REFRESH: Duration = Duration::from_secs(25);
+/// How long after its last check ended an open PR is still polled: GitHub
+/// lists a job behind `needs:` only once the job before it has ended.
+const LATE_CHECK_GRACE_MS: u64 = 60 * 1000;
 /// How often an open PR with active checks re-checks `/pulls/{n}` for a new
 /// `head_sha` (unless a newer transcript mention supplies one sooner).
 const PR_META_REFRESH: Duration = Duration::from_secs(60);
@@ -547,7 +550,9 @@ fn drain_limited(
     Ok(rx)
 }
 
-/// Parses `curl -i` output (headers + body), skipping any `1xx` interim blocks.
+/// Parses `curl -i` output (headers + body), skipping any `1xx` interim blocks
+/// and an HTTPS proxy's own reply to `CONNECT`: another status line follows
+/// that one, while GitHub's JSON body never starts like a status line.
 fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, HttpError> {
     let mut cursor = raw;
     loop {
@@ -563,7 +568,7 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, HttpError> {
         };
         let status = parse_status_code(status_line)
             .ok_or_else(|| HttpError::Transient(format!("invalid HTTP status: {status_line}")))?;
-        if (100..200).contains(&status) {
+        if (100..200).contains(&status) || rest.starts_with(b"HTTP/") {
             cursor = rest;
             continue;
         }
@@ -2038,14 +2043,26 @@ impl PrSlotState {
         (cr, cs)
     }
 
-    fn sources_complete_for_open(&self, sha: &str, now: Instant, stale_after: Duration) -> bool {
+    fn sources_complete_for_open(
+        &self,
+        sha: &str,
+        now: Instant,
+        unix_ms: u64,
+        stale_after: Duration,
+    ) -> bool {
         let (cr, cs) = self.source_resolutions(sha, now, stale_after);
         cr == SourceResolution::FreshComplete
             && cs == SourceResolution::FreshComplete
             && self
                 .check_runs
                 .fresh_payload_for(sha, now, stale_after)
-                .is_some_and(|p| !p.jobs.is_empty())
+                .is_some_and(|p| {
+                    !p.jobs.is_empty()
+                        && p.jobs
+                            .iter()
+                            .filter_map(|job| job.completed_ms)
+                            .all(|ended| ended + LATE_CHECK_GRACE_MS <= unix_ms)
+                })
             && self.combined.as_ref().is_some_and(|c| {
                 c.sha == sha && c.settled_for.is_none() && c.snapshot.all_completed
             })
@@ -5005,12 +5022,13 @@ impl CiPoller {
 
             // An open PR settles only when BOTH Check Runs (non-empty,
             // complete) and Commit Statuses (complete) were confirmed on this
-            // poll and are currently fresh in `combined` with all jobs done.
+            // poll and are currently fresh in `combined` with all jobs done
+            // for at least `LATE_CHECK_GRACE_MS`.
             let open_pr_done = pr.pr_meta.data.is_some()
                 && pr.current_closure().is_none()
                 && cr_confirmed
                 && cs_confirmed
-                && pr.sources_complete_for_open(sha, eval_now, stale_after);
+                && pr.sources_complete_for_open(sha, eval_now, self.clock.unix_ms(), stale_after);
 
             // Record durable merged failure whenever PR metadata confirms
             // `Merged` on `sha` and at least one independently confirmed source
@@ -7035,7 +7053,7 @@ mod tests {
                 return ok_json(
                     "\"ok\"",
                     4900,
-                    json!({"check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}]}),
+                    json!({"check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success", "completed_at": "2025-12-06T05:40:00Z"}]}),
                 );
             }
             if path.starts_with("/repos/o/r/commits/cccc3333/status")
@@ -7077,6 +7095,39 @@ mod tests {
         let second = poller.select_and_build(mentions, Some(0), 1_765_000_001_000);
         assert_eq!(second.len(), 2);
         assert_eq!(calls.load(Ordering::SeqCst), initial_calls);
+    }
+
+    #[test]
+    fn an_open_prs_check_added_after_the_others_ended_is_shown() {
+        let clock = FakeClock::new(1_765_000_000_000);
+        let later = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started = later.clone();
+        let (client, _, _, _) = MockGitHub::build(move |path, _, _| {
+            if path == "/repos/o/r/pulls/1" {
+                return ok_json("\"p\"", 4900, pr_body("Open PR", "open", false, "aaaa1111"));
+            }
+            if path.starts_with("/repos/o/r/commits/aaaa1111/check-runs") {
+                // Ended ten seconds before the first poll.
+                let scope = json!({"id": 1, "name": "scope", "status": "completed", "conclusion": "success", "completed_at": "2025-12-06T05:46:30Z"});
+                let build = json!({"id": 2, "name": "build", "status": "in_progress"});
+                return if started.load(Ordering::SeqCst) {
+                    ok_json("\"c2\"", 4900, json!({"check_runs": [scope, build]}))
+                } else {
+                    ok_json("\"c1\"", 4900, json!({"check_runs": [scope]}))
+                };
+            }
+            if path.starts_with("/repos/o/r/commits/aaaa1111/status") {
+                return ok_json("\"s\"", 4900, json!({"state": "success", "statuses": []}));
+            }
+            panic!("unexpected path: {path}");
+        });
+        let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+        let read = || poller.select_and_build(pr_mentions(1), Some(0), 1_765_000_001_000);
+        assert_eq!(read()[0].status, TranscriptCiCheckStatus::Passed);
+
+        later.store(true, Ordering::SeqCst);
+        clock.advance(Duration::from_secs(60));
+        assert_eq!(read()[0].status, TranscriptCiCheckStatus::Running);
     }
 
     fn pr_mentions(count: u64) -> Vec<Mention> {
@@ -7664,6 +7715,16 @@ mod tests {
         assert!(cfg.contains("header = \"If-None-Match: W/\\\"abc\\\"\"\n"));
         let bad_cfg = build_curl_config("ghp_tok", Some("\"bad\nheader\""));
         assert!(!bad_cfg.contains("If-None-Match"));
+    }
+
+    #[test]
+    fn a_proxys_connect_reply_is_not_read_as_githubs_answer() {
+        let raw = b"HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 304 \r\netag: \"xyz\"\r\nx-ratelimit-remaining: 4512\r\n\r\n";
+        let parsed = parse_http_response(raw).unwrap();
+        assert_eq!(parsed.status, 304);
+        assert_eq!(parsed.etag.as_deref(), Some("\"xyz\""));
+        assert_eq!(parsed.rate_limit_remaining, Some(4512));
+        assert!(parsed.body.is_empty());
     }
 
     #[test]

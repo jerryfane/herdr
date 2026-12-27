@@ -7,6 +7,27 @@ pub(crate) fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
+/// The command a person runs to install the Claude integration into the config
+/// home `dir`.
+pub(crate) fn claude_install_command(dir: &Path) -> String {
+    let dir = dir.display().to_string();
+    #[cfg(windows)]
+    {
+        format!(
+            "$env:CLAUDE_CONFIG_DIR='{}'; herdr integration install claude",
+            dir.replace('\'', "''")
+        )
+    }
+
+    #[cfg(not(windows))]
+    {
+        format!(
+            "CLAUDE_CONFIG_DIR={} herdr integration install claude",
+            shell_single_quote(&dir)
+        )
+    }
+}
+
 pub(crate) fn hook_command(hook_path: &Path, action: Option<&str>) -> String {
     let path = hook_path.display().to_string();
     #[cfg(windows)]

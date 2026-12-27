@@ -123,6 +123,9 @@ pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
     // and after any blank/whitespace-only line.
     let mut prev_line_blank = true;
     let mut in_indented_code = false;
+    // Content columns of the open list items, outermost first. Indented code
+    // is measured from the innermost item a line belongs to (CommonMark §5.2).
+    let mut items: Vec<usize> = Vec::new();
     // Inline scan memoization to guarantee O(N) worst-case on adversarial inputs.
     // Bit `k` (1..=63) set means no closing run of `k` backticks exists in the
     // current paragraph; reset on every blank line.
@@ -135,9 +138,17 @@ pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
         let at_line_start = i == 0 || bytes[i - 1] == b'\n';
         if at_line_start {
             let line_end = next_line_end(bytes, i);
-            let raw_line = &bytes[i..line_end];
+            let line = strip_trailing_cr(&bytes[i..line_end]);
+            let mut text = line.trim_ascii_start();
+            let indent = text_column(line, 0);
+            if !text.is_empty() && items.last().is_some_and(|&col| indent < col) {
+                // Text left of an item ends it, and a fenced block inside it.
+                items.retain(|&col| col <= indent);
+                fence = None;
+            }
+            let code_indent = indent >= items.last().copied().unwrap_or(0) + 4;
             if let Some((fch, flen)) = fence {
-                if is_closing_fence(raw_line, fch, flen) {
+                if !code_indent && is_closing_fence(text, fch, flen) {
                     fence = None;
                     prev_line_blank = false;
                     in_indented_code = false;
@@ -147,15 +158,14 @@ pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
                 i = advance_past_newline(bytes, line_end);
                 continue;
             }
-            let line = strip_trailing_cr(raw_line);
-            if line.iter().all(|&b| b == b' ' || b == b'\t') {
+            if text.is_empty() {
                 prev_line_blank = true;
                 missing_tick_runs = 0;
                 missing_long_ticks.clear();
                 i = advance_past_newline(bytes, line_end);
                 continue;
             }
-            if (prev_line_blank || in_indented_code) && leading_indent_cols(line) >= 4 {
+            if (prev_line_blank || in_indented_code) && code_indent {
                 in_indented_code = true;
                 prev_line_blank = false;
                 i = advance_past_newline(bytes, line_end);
@@ -163,10 +173,25 @@ pub(crate) fn extract_local_image_paths(markdown: &str) -> Vec<PathBuf> {
             }
             in_indented_code = false;
             prev_line_blank = false;
-            if let Some(opened) = opening_fence(raw_line) {
-                fence = Some(opened);
-                i = advance_past_newline(bytes, line_end);
-                continue;
+            if !code_indent {
+                let mut col = indent;
+                while let Some(marker_len) = list_marker_len(text) {
+                    let after = &text[marker_len..];
+                    let marker_end = col + marker_len;
+                    col = text_column(after, marker_end);
+                    text = after.trim_ascii_start();
+                    if text.is_empty() || col > marker_end + 4 {
+                        // An empty item, or one that starts with indented code.
+                        col = marker_end + 1;
+                        text = &[];
+                    }
+                    items.push(col);
+                }
+                if let Some(opened) = opening_fence(text) {
+                    fence = Some(opened);
+                    i = advance_past_newline(bytes, line_end);
+                    continue;
+                }
             }
         }
 
@@ -664,19 +689,28 @@ fn strip_trailing_cr(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\r").unwrap_or(line)
 }
 
-fn leading_indent_cols(line: &[u8]) -> usize {
-    let mut cols = 0usize;
+/// The column where the text of `line` starts when `line` itself starts at
+/// column `col`.
+fn text_column(line: &[u8], mut col: usize) -> usize {
     for &b in line {
         match b {
-            b' ' => cols += 1,
-            b'\t' => cols += 4 - (cols % 4),
+            b' ' => col += 1,
+            b'\t' => col += 4 - (col % 4),
             _ => break,
         }
-        if cols >= 4 {
-            break;
-        }
     }
-    cols
+    col
+}
+
+/// The length of the list marker (`-`, `1.`) that `text` starts with.
+fn list_marker_len(text: &[u8]) -> Option<usize> {
+    let digits = text.iter().take_while(|b| b.is_ascii_digit()).count();
+    let len = match (digits, text.get(digits)?) {
+        (0, b'-' | b'+' | b'*') => 1,
+        (1..=9, b'.' | b')') => digits + 1,
+        _ => return None,
+    };
+    matches!(text.get(len), None | Some(b' ' | b'\t')).then_some(len)
 }
 
 /// Whether `bytes[newline_pos]` (`b'\n'`) is followed by a blank line
@@ -1289,6 +1323,36 @@ Must ignore everything below:
         let got_crlf =
             extract_local_image_paths("`unclosed\r\n   \r\n![real2](/tmp/real2.png)\r\n\r\n`");
         assert_eq!(got_crlf, vec![PathBuf::from("/tmp/real2.png")]);
+    }
+
+    #[test]
+    fn images_in_list_items_are_found_and_code_in_them_is_not() {
+        let found = [
+            "1. Step one:\n\n    ![shot](/tmp/a.png)",
+            "- item\n\n    ![shot](/tmp/a.png)",
+            "-\titem\r\n\r\n\t![shot](/tmp/a.png)\r\n",
+            "- outer\n  - inner\n\n      ![shot](/tmp/a.png)",
+            "1. Run:\n\n    ```\n    ![code](/tmp/b.png)\n    ```\n\n    ![shot](/tmp/a.png)",
+        ];
+        for markdown in found {
+            assert_eq!(
+                extract_local_image_paths(markdown),
+                vec![PathBuf::from("/tmp/a.png")],
+                "{markdown:?}"
+            );
+        }
+        let code = [
+            "- item\n\n      ![code](/tmp/b.png)",
+            "- outer\n  - inner\n\n  back\n\n      ![code](/tmp/b.png)",
+            "- item\n\nafter the list\n\n    ![code](/tmp/b.png)",
+            "- ```\n\n    ![code](/tmp/b.png)\n  ```",
+        ];
+        for markdown in code {
+            assert!(
+                extract_local_image_paths(markdown).is_empty(),
+                "{markdown:?}"
+            );
+        }
     }
 
     #[test]

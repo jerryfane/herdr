@@ -13,18 +13,21 @@ mod types;
 mod version;
 
 pub(crate) use actions::{
-    install_experimental_letta, install_target, uninstall_experimental_letta, uninstall_target,
+    ensure_claude_session_hook, install_experimental_letta, install_target,
+    uninstall_experimental_letta, uninstall_target,
 };
+pub(crate) use command::claude_install_command;
 #[cfg(test)]
 pub(crate) use env::integration_env_lock;
 pub(crate) use env::{
-    apply_pane_base_env, set_agent_reply_hint_enabled, HERDR_PANE_ID_ENV_VAR, HERDR_TAB_ID_ENV_VAR,
-    HERDR_WORKSPACE_ID_ENV_VAR,
+    apply_pane_base_env, claude_dir, set_agent_reply_hint_enabled, HERDR_PANE_ID_ENV_VAR,
+    HERDR_TAB_ID_ENV_VAR, HERDR_WORKSPACE_ID_ENV_VAR,
 };
 pub(crate) use registry::{
     experimental_letta_integration_status, installed_integration_statuses,
     integration_recommendations, integration_target_label, print_outdated_update_notice,
 };
+pub(crate) use targets::claude_session_hook_installed;
 pub(crate) use types::{
     ExperimentalIntegrationStatus, IntegrationRecommendation, IntegrationStatus,
     IntegrationStatusKind,

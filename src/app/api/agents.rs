@@ -1306,6 +1306,36 @@ impl App {
         );
     }
 
+    /// Why a Claude agent has no session, when the cause is a config home without
+    /// herdr's integration: nothing there reports the session. `None` otherwise.
+    fn missing_claude_integration_message(
+        &self,
+        terminal_id: &crate::terminal::TerminalId,
+    ) -> Option<String> {
+        let terminal = self.state.terminals.get(terminal_id)?;
+        if terminal.effective_known_agent() != Some(crate::detect::Agent::Claude) {
+            return None;
+        }
+        let dir = match terminal.agent_account.as_deref() {
+            Some(account_id) => std::path::PathBuf::from(
+                &self
+                    .loaded_accounts
+                    .iter()
+                    .find(|account| account.id == account_id)?
+                    .config_dir,
+            ),
+            None => crate::integration::claude_dir().ok()?,
+        };
+        if crate::integration::claude_session_hook_installed(&dir) {
+            return None;
+        }
+        Some(format!(
+            "the Claude integration is not installed in {}, so this agent never reported its session. Install it with `{}`, then start the agent again",
+            dir.display(),
+            crate::integration::claude_install_command(&dir)
+        ))
+    }
+
     /// Restart an agent in place: kill its harness process and reopen the same
     /// session with `--resume`, keeping the pane. The resume plan is built from
     /// the LIVE session identity already resident on the terminal (no
@@ -1365,7 +1395,10 @@ impl App {
             return Err(encode_error(
                 id,
                 "no_resumable_session",
-                "agent has no resumable session — not a herdr-launched agent, or no session was reported",
+                self.missing_claude_integration_message(&terminal_id)
+                    .unwrap_or_else(|| {
+                        "agent has no resumable session — not a herdr-launched agent, or no session was reported".to_string()
+                    }),
             ));
         };
         // FAIL LOUD before tearing anything down (#477): the agent resumes in its
@@ -1522,7 +1555,8 @@ impl App {
     /// (`[topics] omp_binary`, plus `--config <omp_config>`) or back on the stock
     /// omp, resuming the same session through `agent.restart`. The choice is
     /// recorded on the terminal and persisted, so every later relaunch keeps it.
-    /// With `when_idle`, a working or blocked agent keeps its turn: the choice
+    /// With `when_idle`, a working or blocked agent keeps its turn, and so do its
+    /// topics, also while the agent has yet to tell which ones run: the choice
     /// waits as `topics_switch_pending`; [`Self::arm_idle_topics_switches`] arms it
     /// at the agent's next idle transition and [`Self::apply_due_topics_switches`]
     /// relaunches it once that stays quiet. Every call replaces a
@@ -1559,9 +1593,6 @@ impl App {
         };
         let saved = terminal.agent_topics_enabled;
         let pending = terminal.topics_switch_pending;
-        // Mid-turn by the busy/idle signal agent status reports (working or blocked),
-        // a prompt still being submitted, or input typed since its turn began.
-        let busy = !self.topics_switch_quiet(terminal);
         let terminal_id = terminal.id.clone();
         if params.enabled == saved && params.enabled == running {
             // Already there: a pending switch away from it is cancelled.
@@ -1579,13 +1610,23 @@ impl App {
             self.set_topics_switch_pending(&terminal_id, None);
             return self.topics_switched(id, &params.target, true, true, false);
         }
-        if params.when_idle && busy {
-            // Never cut a running turn (Inbox or active topic worker): relaunch
-            // once the agent and its topics are idle and quiet.
-            self.set_topics_switch_pending(&terminal_id, Some(params.enabled));
+        if params.when_idle {
             #[cfg(unix)]
-            self.ensure_following_topic_changes(terminal_id.as_str());
-            return self.topics_switched(id, &params.target, true, running, true);
+            self.learn_topics_for_switch(terminal_id.as_str());
+            // Mid-turn by the busy/idle signal agent status reports (working or
+            // blocked), a prompt still being submitted, input typed since its turn
+            // began, or a topic that is or may be running.
+            let busy = self
+                .state
+                .terminals
+                .get(&terminal_id)
+                .is_some_and(|terminal| !self.topics_switch_quiet(terminal));
+            if busy {
+                // Never cut a running turn (Inbox or active topic worker): relaunch
+                // once the agent and its topics are idle and quiet.
+                self.set_topics_switch_pending(&terminal_id, Some(params.enabled));
+                return self.topics_switched(id, &params.target, true, running, true);
+            }
         }
         let restart = AgentRestartParams {
             target: params.target,
@@ -1667,8 +1708,8 @@ impl App {
             .map(crate::terminal::TerminalRuntime::user_input_mark)
     }
 
-    /// Whether any cached topic worker for `terminal_id` is currently starting
-    /// or running a turn.
+    /// Whether a topic worker for `terminal_id` is, or may be, starting or
+    /// running a turn.
     fn has_active_topic_workers(&self, terminal_id: &crate::terminal::TerminalId) -> bool {
         #[cfg(unix)]
         {
@@ -1683,7 +1724,7 @@ impl App {
 
     /// Whether a Topics relaunch would cut nothing now: the agent reports idle, no
     /// prompt submission is unresolved (an `agent.prompt` whose delayed Enter is
-    /// pending, or a brokered prompt), no cached topic worker is starting or
+    /// pending, or a brokered prompt), no topic worker is or may be starting or
     /// running, and nothing was written to its pane since it was last reported
     /// working or blocked. Such input may be a prompt the agent has not picked up
     /// yet, or text sitting unsent in its composer; either way the switch waits
@@ -10581,6 +10622,8 @@ How is Antigravity doing this session? (optional)
             },
         );
         let control = app.agent_controls.handle(terminal_id.as_str()).unwrap();
+        // Its topic changes are followed, so the kept list is current.
+        assert!(control.updates.claim());
         let make_topic = |id: &str, state: AgentTopicState| AgentTopicInfo {
             topic_id: id.into(),
             title: id.into(),
@@ -10787,6 +10830,67 @@ How is Antigravity doing this session? (optional)
             .pending_agent_resume_plan
             .is_none());
         super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_restart_names_a_missing_claude_integration_and_its_repair() {
+        let dir = swap_temp_root("no-integration");
+        let mut app = app_with_agent();
+        app.loaded_accounts = vec![swap_account("work", &dir)];
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        {
+            let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+            terminal.set_agent_name("noresume".into());
+            terminal.set_detected_state(Some(Agent::Claude), AgentState::Working);
+            terminal.agent_account = Some("work".into());
+        }
+        let restart_error = |app: &mut App| {
+            let response = app.handle_agent_restart(
+                "req".into(),
+                AgentRestartParams {
+                    target: "noresume".into(),
+                    account: None,
+                },
+            );
+            serde_json::from_str::<crate::api::schema::ErrorResponse>(&response)
+                .unwrap()
+                .error
+        };
+
+        let error = restart_error(&mut app);
+        assert_eq!(error.code, "no_resumable_session");
+        let repair = format!(
+            "CLAUDE_CONFIG_DIR='{}' herdr integration install claude",
+            dir.display()
+        );
+        assert!(error.message.contains(&repair), "{}", error.message);
+
+        // With the integration in place the session is missing for another reason, so
+        // the error must not send the user to install it.
+        let hook = dir.join("hooks/herdr-agent-state.sh");
+        std::fs::create_dir_all(dir.join("hooks")).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\n").unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::json!({"hooks": {"SessionStart": [{"hooks": [{
+                "type": "command",
+                "command": format!("bash '{}' session", hook.display()),
+            }]}]}})
+            .to_string(),
+        )
+        .unwrap();
+        let error = restart_error(&mut app);
+        assert_eq!(error.code, "no_resumable_session");
+        assert!(
+            !error.message.contains("integration install"),
+            "{}",
+            error.message
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn arm_codex_agent(app: &mut App, name: &str) -> crate::terminal::TerminalId {

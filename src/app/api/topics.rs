@@ -275,13 +275,21 @@ mod control {
                 );
             }
             self.agent_controls.register(
-                terminal_id,
+                terminal_id.clone(),
                 ControlEndpoint {
                     socket_path,
                     token,
                     pid: omp,
                 },
             );
+            let switch_waits = self
+                .state
+                .terminals
+                .get(&terminal_id)
+                .is_some_and(|terminal| terminal.topics_switch_pending.is_some());
+            if switch_waits {
+                self.learn_topics_for_switch(terminal_id.as_str());
+            }
             encode_success(id, ResponseResult::Ok {})
         }
 
@@ -530,34 +538,50 @@ mod control {
         /// Start following the agent's topic changes unless a reader already
         /// does.
         fn follow_topic_changes(&self, target: &TopicsTarget) {
-            self.follow_topic_changes_for(&target.terminal_id, &target.control);
+            self.follow_topic_changes_for(&target.terminal_id, &target.control, false);
         }
 
-        /// Ensure a `topic_update` reader is running for `terminal_id` if it has
-        /// a registered control socket (so a pending `when_idle` switch hears
-        /// when active topics settle).
-        pub(in crate::app) fn ensure_following_topic_changes(&self, terminal_id: &str) {
+        /// Learn for a `when_idle` switch which topics of `terminal_id` are
+        /// active, if it offers a control: follow their changes, and ask for
+        /// the list unless the kept one is current. Until the agent answered
+        /// or the retries failed, [`Self::topics_switch_quiet`] is false;
+        /// [`Self::handle_agent_topics_asked`] then lets the switch go on.
+        pub(in crate::app) fn learn_topics_for_switch(&self, terminal_id: &str) {
             let Some(control) = self.agent_controls.handle(terminal_id) else {
                 return;
             };
-            self.follow_topic_changes_for(terminal_id, &control);
+            if self.follow_topic_changes_for(terminal_id, &control, true) {
+                control.list.mark_unfollowed();
+            }
+            if control.list.is_behind() {
+                start_topic_list_refresh(terminal_id, &control, &self.event_tx);
+            }
         }
 
-        fn follow_topic_changes_for(&self, terminal_id: &str, control: &ControlHandle) {
+        /// False when a reader already follows the changes. With `then_list`,
+        /// a new reader asks for the list once it follows them, so a change
+        /// between an earlier answer and its first update is not lost.
+        fn follow_topic_changes_for(
+            &self,
+            terminal_id: &str,
+            control: &ControlHandle,
+            then_list: bool,
+        ) -> bool {
             if !control.updates.claim() {
-                return;
+                return false;
             }
             let cloned_control = control.clone();
             let terminal_id = terminal_id.to_owned();
             let event_tx = self.event_tx.clone();
             let spawned =
                 crate::thread_spawn::spawn_named("herdr-agent-topic-updates", move || {
-                    read_topic_changes(&terminal_id, &cloned_control, &event_tx);
+                    read_topic_changes(&terminal_id, &cloned_control, then_list, &event_tx);
                     cloned_control.updates.release();
                 });
             if spawned.is_err() {
                 control.updates.release();
             }
+            true
         }
 
         /// The topic list kept for the agent's endpoint; before the agent
@@ -613,11 +637,30 @@ mod control {
             });
             self.sync_topics_switch_for_topic_change(terminal_id, reason);
         }
+
+        /// The agent behind endpoint `generation` answered with topics Herdr
+        /// did not know, or failed to: arm a waiting `when_idle` switch
+        /// unless a topic is active.
+        pub(crate) fn handle_agent_topics_asked(&mut self, terminal_id: &str, generation: u64) {
+            if !self.agent_controls.is_current(terminal_id, generation) {
+                return;
+            }
+            let Some(terminal_id) = self
+                .state
+                .terminals
+                .get(terminal_id)
+                .map(|terminal| terminal.id.clone())
+            else {
+                return;
+            };
+            self.arm_pending_topics_switch_if_quiet(&terminal_id);
+        }
     }
 
     fn read_topic_changes(
         terminal_id: &str,
         control: &ControlHandle,
+        then_list: bool,
         event_tx: &crate::events::AppEventSender,
     ) {
         let connection = match ControlConnection::open(&control.endpoint) {
@@ -640,6 +683,9 @@ mod control {
                 return;
             }
         };
+        if then_list {
+            start_topic_list_refresh(terminal_id, control, event_tx);
+        }
         while let Some(change) = updates.next_change() {
             // The kept list takes what the change says for sure at once and
             // is refreshed from the agent behind it.
@@ -757,13 +803,16 @@ mod control {
     /// `agent.topics.changed` (`listed`) when the list changed. Each round
     /// retries a failed ask after each of [`TOPIC_LIST_RETRIES`], and only
     /// a round whose retries all failed counts as failed, so a list request
-    /// waiting for the round gets the retry's answer.
+    /// waiting for the round gets the retry's answer. A refresh of a list
+    /// that was behind ends with [`AppEvent::AgentTopicsAsked`].
     fn refresh_topic_list(
         terminal_id: &str,
         control: &ControlHandle,
         event_tx: &crate::events::AppEventSender,
     ) {
+        let mut was_behind = false;
         loop {
+            was_behind |= control.list.is_behind();
             let mut retries = TOPIC_LIST_RETRIES.iter();
             loop {
                 let ticket = control.list.ticket();
@@ -799,6 +848,12 @@ mod control {
                 }
             }
             if !control.list.end_refresh() {
+                if was_behind {
+                    let _ = event_tx.blocking_send(AppEvent::AgentTopicsAsked {
+                        terminal_id: terminal_id.to_owned(),
+                        generation: control.generation,
+                    });
+                }
                 return;
             }
         }

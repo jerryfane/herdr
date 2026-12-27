@@ -1039,6 +1039,184 @@ fn an_omp_without_suggestions_answers_topics_unsupported() {
     );
 }
 
+/// `app`'s idle agent runs with topics on, in a pane that takes input.
+fn runs_with_topics_on(app: &mut App) -> crate::terminal::TerminalId {
+    let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+    let terminal_id = app.state.terminal_id_for_pane(0, pane_id).unwrap();
+    app.state
+        .terminals
+        .get_mut(&terminal_id)
+        .unwrap()
+        .agent_topics_enabled = true;
+    let (runtime, _input) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+    app.state.insert_test_runtime(pane_id, runtime);
+    terminal_id
+}
+
+/// Switch topics off "when the agent is done"; whether that was scheduled.
+fn switch_off_when_done(app: &mut App, pane: &str) -> bool {
+    let response = send(
+        app,
+        Method::AgentTopicsSetEnabled(crate::api::schema::AgentTopicsSetEnabledParams {
+            target: pane.to_owned(),
+            enabled: false,
+            when_idle: true,
+        }),
+    );
+    response["result"]["scheduled"]
+        .as_bool()
+        .unwrap_or_else(|| panic!("{response}"))
+}
+
+/// Handle what the app's worker threads queued, then relaunch the agent if a
+/// waiting switch is armed, as if its quiet window had passed.
+fn switch_went_on(app: &mut App) -> bool {
+    while let Ok(event) = app.event_rx.try_recv() {
+        app.handle_internal_event_with_render_impact(event);
+    }
+    app.apply_due_topics_switches(Instant::now() + Duration::from_secs(10))
+}
+
+/// Wait until the agent's own answer is kept and all it caused was handled.
+fn wait_for_topics(app: &mut App, terminal_id: &crate::terminal::TerminalId) {
+    let kept = app
+        .agent_controls
+        .handle(terminal_id.as_str())
+        .unwrap()
+        .list;
+    eventually("the agent's topics are known", || {
+        assert!(!switch_went_on(app), "a topic is running");
+        kept.get().is_some_and(|list| !list.stale)
+    });
+    assert!(!switch_went_on(app), "a topic is running");
+}
+
+#[tokio::test]
+async fn a_switch_when_done_waits_for_a_topic_herdr_has_not_heard_of() {
+    let (agent, fake) = BusyAgent::start(
+        "switch-unheard",
+        json!([omp_topic("Plan", "Plan", "running")]),
+    );
+    agent.set_busy(true);
+    let (_session, mut app, pane) = offered("switch-unheard", &fake);
+    let terminal_id = runs_with_topics_on(&mut app);
+
+    assert!(switch_off_when_done(&mut app, &pane), "not known: it waits");
+    assert!(!switch_went_on(&mut app));
+    agent.set_busy(false);
+    wait_for_topics(&mut app, &terminal_id);
+
+    received(&fake, "subscribe");
+    *agent.topics.lock().unwrap() = json!([omp_topic("Plan", "Plan", "idle")]);
+    fake.updates
+        .send(json!({"id": "Plan", "ownerId": "o", "parentSessionId": "p",
+            "reason": "turn-settled"}))
+        .unwrap();
+    eventually("the switch once the topic settled", || {
+        switch_went_on(&mut app)
+    });
+    assert!(!app.state.terminals[&terminal_id].agent_topics_enabled);
+}
+
+#[tokio::test]
+async fn a_switch_when_done_does_not_trust_a_list_kept_while_changes_were_missed() {
+    let (_agent, fake) = BusyAgent::start(
+        "switch-missed",
+        json!([omp_topic("Plan", "Plan", "running")]),
+    );
+    let (_session, mut app, pane) = offered("switch-missed", &fake);
+    let terminal_id = runs_with_topics_on(&mut app);
+    // The agent once told it has no topics, and nobody followed its changes.
+    let kept = app
+        .agent_controls
+        .handle(terminal_id.as_str())
+        .unwrap()
+        .list;
+    kept.store(
+        kept.ticket(),
+        crate::agent_topics::TopicList::from_sessions(Vec::new(), 1),
+    );
+
+    assert!(switch_off_when_done(&mut app, &pane), "not known: it waits");
+    wait_for_topics(&mut app, &terminal_id);
+}
+
+#[tokio::test]
+async fn a_waiting_switch_asks_an_agent_that_offers_its_topics_later() {
+    let (_agent, fake) = BusyAgent::start(
+        "switch-later",
+        json!([omp_topic("Plan", "Plan", "running")]),
+    );
+    let session = Fixture::new("switch-later");
+    let omp = std::process::id();
+    let (mut app, pane, _) = omp_app(&session.path, omp);
+    let terminal_id = runs_with_topics_on(&mut app);
+    let report_state = |app: &mut App, state| {
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        app.handle_internal_event(crate::events::AppEvent::StateChanged {
+            pane_id,
+            runtime_epoch: None,
+            agent: Some(Agent::Omp),
+            state,
+            visible_blocker: false,
+            visible_working: state == AgentState::Working,
+            process_exited: false,
+            observed_at: Instant::now(),
+        });
+    };
+    report_state(&mut app, AgentState::Working);
+    assert!(switch_off_when_done(&mut app, &pane), "it is working");
+
+    send(
+        &mut app,
+        Method::PaneReportAgentControl(report(&pane, Some(&fake.path), omp, Some(omp))),
+    );
+    report_state(&mut app, AgentState::Idle);
+    wait_for_topics(&mut app, &terminal_id);
+}
+
+#[tokio::test]
+async fn a_switch_when_done_goes_on_when_the_agent_cannot_list_its_topics() {
+    let answers = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let refusing = std::sync::Arc::clone(&answers);
+    let fake = FakeControl::start("switch-refused", move |_| {
+        let deadline = Instant::now() + WAIT;
+        while !refusing.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        json!({"success": false, "error": "Topics are broken."})
+    });
+    let (_session, mut app, pane) = offered("switch-refused", &fake);
+    let terminal_id = runs_with_topics_on(&mut app);
+
+    assert!(switch_off_when_done(&mut app, &pane), "not known: it waits");
+    assert!(!switch_went_on(&mut app));
+    answers.store(true, std::sync::atomic::Ordering::SeqCst);
+    eventually("the switch once the ask failed", || {
+        switch_went_on(&mut app)
+    });
+    assert!(!app.state.terminals[&terminal_id].agent_topics_enabled);
+}
+
+#[tokio::test]
+async fn a_switch_when_done_goes_on_when_the_agent_withdraws_its_topics() {
+    let (agent, fake) = BusyAgent::start("switch-gone", json!([]));
+    agent.set_busy(true);
+    let (_session, mut app, pane) = offered("switch-gone", &fake);
+    let terminal_id = runs_with_topics_on(&mut app);
+
+    assert!(switch_off_when_done(&mut app, &pane), "not known: it waits");
+    assert!(!switch_went_on(&mut app));
+    let omp = std::process::id();
+    send(
+        &mut app,
+        Method::PaneReportAgentControl(report(&pane, None, omp, Some(omp))),
+    );
+    assert!(switch_went_on(&mut app));
+    assert!(!app.state.terminals[&terminal_id].agent_topics_enabled);
+    agent.set_busy(false);
+}
+
 /// Poll `done` until it holds, failing after `WAIT`.
 fn eventually(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + WAIT;

@@ -312,6 +312,50 @@ fn integration_commands_run_locally_when_server_is_missing() {
 }
 
 #[test]
+fn accounts_prepare_installs_the_claude_integration_in_the_accounts_own_home() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = unique_test_dir();
+    let home_dir = base.join("home");
+    let account_dir = base.join("claude-work");
+    let bin_dir = base.join("bin");
+    for dir in [&home_dir, &account_dir, &bin_dir] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(account_dir.join(".credentials.json"), "{\"token\":\"x\"}").unwrap();
+    let claude = bin_dir.join("claude");
+    fs::write(&claude, "#!/bin/sh\necho '2.1.251 (Claude Code)'\n").unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+    let config_path = base.join("config.toml");
+    fs::write(
+        &config_path,
+        format!(
+            "[[accounts]]\nid = \"work\"\nkind = \"claude\"\nlabel = \"Work\"\nconfig_dir = \"{}\"\n",
+            account_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let prepare = Command::new(env!("CARGO_BIN_EXE_herdr"))
+        .args(["accounts", "prepare", "work"])
+        .env("HERDR_CONFIG_PATH", &config_path)
+        .env("HOME", &home_dir)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .output()
+        .unwrap();
+    assert_eq!(prepare.status.code(), Some(0), "{prepare:?}");
+    let settings = fs::read_to_string(account_dir.join("settings.json")).unwrap_or_default();
+    assert!(
+        settings.contains("claude-work/hooks/herdr-agent-state.sh"),
+        "prepare must install the integration in the account's home: {settings:?}"
+    );
+    assert!(!home_dir.join(".claude").exists());
+
+    cleanup_test_base(&base);
+}
+
+#[test]
 fn integration_status_outdated_only_prints_action_for_legacy_install() {
     let base = unique_test_dir();
     let home_dir = base.join("home");

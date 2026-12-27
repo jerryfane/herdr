@@ -3731,6 +3731,79 @@ fn the_subagent_param_pages_only_a_real_child_of_the_session() {
 }
 
 #[test]
+fn a_subagents_own_subagents_are_shown_and_paged_by_their_dotted_ids() {
+    let mut session = Fixture::new("nested-subagents");
+    session.user("Review it");
+    let main = session.path.to_string_lossy().into_owned();
+    let rev = child_file(&session.path, "Rev", &main);
+    append(
+        &rev,
+        &[json!({
+            "type": "message", "id": "r1", "parentId": null, "timestamp": "2026-10-23T10:01:00.000Z",
+            "message": {
+                "role": "toolResult", "toolCallId": "t1", "toolName": "task", "isError": false,
+                "content": [], "details": spawn_details(&[("Rev.Scout", "Look around", None)]),
+            },
+        })],
+    );
+    let scout = child_file(&rev, "Rev.Scout", &rev.to_string_lossy());
+    append(
+        &scout,
+        &[json!({
+            "type": "custom", "customType": "tool_execution_start", "id": "s1", "parentId": null,
+            "timestamp": "2026-10-23T10:02:00.000Z",
+            "data": {"toolCallId": "c1", "toolName": "read", "intent": "Reading the parser"},
+        })],
+    );
+    child_file(&scout, "Rev.Scout.Deep", &scout.to_string_lossy());
+    // One no `task` record lists, as an `eval` cell spawns it.
+    child_file(&rev, "Rev.Cell", &rev.to_string_lossy());
+
+    let page = |id: &str| {
+        let request = PageRequest {
+            subagent: Some(id.into()),
+            ..PageRequest::default()
+        };
+        read_page(&session.path, &request)
+    };
+    let mut listed = page("Rev").unwrap().subagents.unwrap();
+    listed.sort_by(|a, b| a.id.cmp(&b.id));
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert_eq!(listed[0].id, "Rev.Cell");
+    assert_eq!(listed[1].id, "Rev.Scout");
+    assert!(listed[1].has_transcript);
+    assert_eq!(listed[1].last_intent.as_deref(), Some("Reading the parser"));
+    for id in ["Rev.Scout", "Rev.Scout.Deep", "Rev.Cell"] {
+        assert_eq!(page(id).unwrap().session_id, format!("child-{id}"));
+    }
+
+    // Real files whose own header, or one on the way to them, names another
+    // session; and ids that are no chain of names.
+    child_file(&rev, "Rev.Stray", &main);
+    let other = child_file(&session.path, "Other", "/elsewhere/session.jsonl");
+    child_file(&other, "Other.Scout", &other.to_string_lossy());
+    child_file(&rev, "../Escape", &rev.to_string_lossy());
+    for id in [
+        "Rev.Stray",
+        "Other.Scout",
+        "Rev.Missing",
+        "Scout",
+        "Rev.",
+        ".Rev",
+        "Rev..Scout",
+        "Rev.Scout.",
+        "Rev/Rev.Scout",
+        "Rev.../Escape",
+        "Rev./../Escape",
+        "Rev.\\Scout",
+        "..",
+    ] {
+        let error = page(id).err().map(|error| error.code());
+        assert_eq!(error, Some("subagent_not_found"), "{id:?}");
+    }
+}
+
+#[test]
 fn task_step_details_and_results_name_the_subagents() {
     let names = |arguments: Value| normalize::step_detail("task", Some(&arguments));
     assert_eq!(

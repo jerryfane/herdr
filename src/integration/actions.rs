@@ -1,14 +1,16 @@
 use std::io;
+use std::path::Path;
 
 use super::registry::{integration_target_label, integration_target_supported};
 use super::targets::{
-    install_antigravity_cli, install_claude, install_codex, install_copilot, install_cursor,
-    install_devin, install_droid, install_grok, install_hermes, install_kilo, install_kimi,
-    install_letta, install_mastracode, install_omp, install_opencode, install_pi, install_qodercli,
-    install_qwen, uninstall_antigravity_cli, uninstall_claude, uninstall_codex, uninstall_copilot,
-    uninstall_cursor, uninstall_devin, uninstall_droid, uninstall_grok, uninstall_hermes,
-    uninstall_kilo, uninstall_kimi, uninstall_letta, uninstall_mastracode, uninstall_omp,
-    uninstall_opencode, uninstall_pi, uninstall_qodercli, uninstall_qwen,
+    claude_session_hook_installed, install_antigravity_cli, install_claude, install_claude_in,
+    install_codex, install_copilot, install_cursor, install_devin, install_droid, install_grok,
+    install_hermes, install_kilo, install_kimi, install_letta, install_mastracode, install_omp,
+    install_opencode, install_pi, install_qodercli, install_qwen, uninstall_antigravity_cli,
+    uninstall_claude, uninstall_codex, uninstall_copilot, uninstall_cursor, uninstall_devin,
+    uninstall_droid, uninstall_grok, uninstall_hermes, uninstall_kilo, uninstall_kimi,
+    uninstall_letta, uninstall_mastracode, uninstall_omp, uninstall_opencode, uninstall_pi,
+    uninstall_qodercli, uninstall_qwen,
 };
 use super::version::{agent_version_requirement, enforce_agent_version};
 use super::{KIMI_MIN_VERSION, PI_EXTENSION_INSTALL_NAME};
@@ -19,6 +21,18 @@ pub(crate) fn install_target(
     let result = install_target_inner(target);
     let outcome = if result.is_ok() { "ok" } else { "error" };
     crate::logging::integration_action("install", integration_target_label(target), outcome);
+    result
+}
+
+/// Make Claude agents that run in the config home `dir` report their session.
+/// Leaves a home alone whose settings already run herdr's hook.
+pub(crate) fn ensure_claude_session_hook(dir: &Path) -> io::Result<()> {
+    if claude_session_hook_installed(dir) {
+        return Ok(());
+    }
+    let result = install_claude_in(dir).map(|_| ());
+    let outcome = if result.is_ok() { "ok" } else { "error" };
+    crate::logging::integration_action("install", "claude", outcome);
     result
 }
 

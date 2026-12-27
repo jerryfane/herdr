@@ -662,6 +662,13 @@ pub enum AppEvent {
         generation: u64,
         change: crate::agent_topics::control::TopicChange,
     },
+    /// An omp agent was asked for topics Herdr did not know, and answered or
+    /// failed to: a `when_idle` Topics switch waiting for them can go on.
+    #[cfg(unix)]
+    AgentTopicsAsked {
+        terminal_id: String,
+        generation: u64,
+    },
     /// A background live account-usage fetch finished. On any failure/timeout the
     /// handler leaves the cache untouched; the error decides when to try again.
     UsageRefreshed {

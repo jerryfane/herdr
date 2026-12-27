@@ -17346,6 +17346,13 @@
               "default": false,
               "type": "boolean"
             },
+            "reply_allowed": {
+              "description": "`false` when `gram.post` from this owner browser session refuses every\nreply to this message (a Gram relayed from another machine), so the\nclient offers none. Absent otherwise, and from older daemons.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "reply_preview": {
               "anyOf": [
                 {
