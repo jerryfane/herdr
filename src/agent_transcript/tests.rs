@@ -1610,6 +1610,90 @@ fn after_returns_appended_entries_and_resends_changed_ones() {
         .is_empty());
 }
 
+/// omp retries a refused or failed attempt by itself. A chat that polled
+/// before the retry holds the attempt's failed end, which a fresh page no
+/// longer has: the next poll must take it back.
+#[test]
+fn after_takes_back_the_failed_end_of_an_attempt_omp_retried() {
+    let refusal = json!({"type": "custom", "customType": "provider_refusal", "data": {
+        "stopType": "refusal", "category": "cyber", "explanation": "Flagged.",
+    }});
+    let ends = |entries: &[TranscriptEntry]| -> Vec<(String, u64, TranscriptTurnStatus)> {
+        entries
+            .iter()
+            .filter_map(|entry| match entry {
+                TranscriptEntry::TurnEnd {
+                    id, ts_ms, status, ..
+                } => Some((id.clone(), *ts_ms, *status)),
+                _ => None,
+            })
+            .collect()
+    };
+    for (tag, sent) in [
+        ("refusal", TranscriptTurnStatus::Error),
+        ("error", TranscriptTurnStatus::Error),
+        ("aborted", TranscriptTurnStatus::Aborted),
+    ] {
+        let mut session = Fixture::new(&format!("after-retried-{tag}"));
+        session.user("go");
+        let attempt = |session: &mut Fixture| match tag {
+            "refusal" => session.push(refusal.clone()),
+            stop => session.failed(stop, "overloaded"),
+        };
+        let first = format!("{}:end", attempt(&mut session));
+        let shown = session.newest();
+        let first_end = ends(&shown.entries)[0].clone();
+        assert_eq!((&first_end.0, first_end.2), (&first, sent), "{tag}");
+        let idle = session.page(None, Some(&shown.after), None);
+        assert!(idle.entries.is_empty(), "{tag}: no retry yet");
+
+        // The retry fails too: only its own end still stands.
+        let second = format!("{}:end", attempt(&mut session));
+        let again = session.page(None, Some(&shown.after), None);
+        let again_ends = ends(&again.entries);
+        assert_eq!(again_ends.len(), 2, "{tag}");
+        assert_eq!(
+            again_ends[0],
+            (first.clone(), first_end.1, TranscriptTurnStatus::Done),
+            "{tag}"
+        );
+        assert_eq!(
+            (&again_ends[1].0, again_ends[1].2),
+            (&second, sent),
+            "{tag}"
+        );
+        assert_eq!(again.resent, Some(vec![first]), "{tag}");
+
+        // The next one answers.
+        session.assistant(vec![text("Here it is.")], "stop");
+        let answered = session.page(None, Some(&again.after), None);
+        assert_eq!(
+            kinds(&answered.entries),
+            vec!["turn_end", "reply", "turn_end"],
+            "{tag}"
+        );
+        assert_eq!(
+            ends(&answered.entries)[0],
+            (second.clone(), again_ends[1].1, TranscriptTurnStatus::Done),
+            "{tag}"
+        );
+        assert_eq!(answered.resent, Some(vec![second]), "{tag}");
+        let settled = session.page(None, Some(&answered.after), None);
+        assert!(settled.entries.is_empty(), "{tag}: taken back once");
+    }
+
+    // The user goes on instead: the failure stands.
+    let mut session = Fixture::new("after-not-retried");
+    session.user("go");
+    session.push(refusal);
+    let shown = session.newest();
+    session.user("try something else");
+    session.assistant(vec![text("Done.")], "stop");
+    let next = session.page(None, Some(&shown.after), None);
+    assert_eq!(kinds(&next.entries), vec!["user", "reply", "turn_end"]);
+    assert_eq!(next.resent, Some(vec![]));
+}
+
 #[test]
 fn an_after_page_over_budget_continues_from_where_it_stopped() {
     let mut session = Fixture::new("after-budget");

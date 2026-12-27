@@ -2055,9 +2055,48 @@ impl View<'_> {
         Ok(None)
     }
 
+    /// The end an earlier page sent for the newest attempt before `start` when
+    /// it had failed or was aborted, if omp has gone on with the turn since (a
+    /// retry). Clients merge by id and cannot drop an entry, so it is `done`
+    /// now, which they do not draw; a fresh page has no end there at all.
+    fn continued_end(&self, start: usize) -> Result<Option<TranscriptEntry>, TranscriptError> {
+        let Some(position) = (0..start)
+            .rev()
+            .find(|&position| matches!(self.kind(position), Kind::Assistant | Kind::Refusal))
+            .filter(|&position| self.continues_after(position))
+        else {
+            return Ok(None);
+        };
+        let record = self.branch[position];
+        let ts_ms = if self.kind(position) == Kind::Refusal {
+            self.parse::<RefusalLine>(record)?
+                .map(|line| normalize::ts_ms(None, line.timestamp.as_deref()))
+        } else {
+            self.parse::<AssistantLine>(record)?
+                .filter(|line| {
+                    matches!(
+                        normalize::turn_status(line.message.stop_reason.as_deref()),
+                        Some(TranscriptTurnStatus::Error | TranscriptTurnStatus::Aborted)
+                    )
+                })
+                .map(|line| {
+                    line.message.completed_at.unwrap_or_else(|| {
+                        normalize::ts_ms(line.message.timestamp, line.timestamp.as_deref())
+                    })
+                })
+        };
+        Ok(ts_ms.map(|ts_ms| TranscriptEntry::TurnEnd {
+            id: format!("{}:end", self.index.record(record).id),
+            ts_ms,
+            status: TranscriptTurnStatus::Done,
+            error: None,
+        }))
+    }
+
     /// Entries emitted before the client's `after` cursor whose state moved
     /// since: the steps and asks of the newest earlier model message (its
-    /// results land after it), and the topic suggestions from `floor` on
+    /// results land after it), the failed end of an attempt omp has retried
+    /// (`continued_end`), and the topic suggestions from `floor` on
     /// whose state the new range (`start..end`) changes. A changed plan needs
     /// nothing here: its new todo result is in the range and re-renders the
     /// plan under the turn's id.
@@ -2075,6 +2114,7 @@ impl View<'_> {
         {
             self.render_assistant(position, Some(seen), entries)?;
         }
+        entries.extend(self.continued_end(start)?);
         let mut resent = HashSet::new();
         for position in start..end {
             if self.kind(position) != Kind::SuggestionState {
