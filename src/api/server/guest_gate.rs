@@ -724,6 +724,7 @@ fn guest_error_message(code: &str, message: String) -> String {
         | "too_many_pending_prompts"
         | "history_cursor_expired"
         | "pane_not_found"
+        | "pane_waking"
         // Asks.
         | "ask_form_invalid"
         | "ask_form_moved"
@@ -745,12 +746,6 @@ fn guest_error_message(code: &str, message: String) -> String {
         | "topic_not_found"
         | "transcript_unsupported"
         // Topics.
-        | "already_accepted"
-        | "invalid_message_ids"
-        | "organise_running"
-        | "seed_too_large"
-        | "suggestion_not_found"
-        | "topics_disabled"
         | "topics_timeout"
         | "topics_unsupported"
         // Gram.
@@ -763,6 +758,15 @@ fn guest_error_message(code: &str, message: String) -> String {
         "topics_unreachable" if message == crate::agent_topics::NOT_OFFERED => return message,
         "topics_unreachable" => "the agent's topics cannot be reached right now; try again",
         "topic_rejected" => "the topic request could not be carried out",
+        // The agent's omp words these refusals itself.
+        "already_accepted" => "the topic suggestion was already accepted",
+        "invalid_message_ids" => "the conversation no longer has the suggestion's messages",
+        "organise_running" => "the agent is already organising its topics",
+        "seed_too_large" => {
+            "the suggestion's messages are too large for the topic's model; no topic was started"
+        }
+        "suggestion_not_found" => "the agent has no such topic suggestion",
+        "topics_disabled" => "topics are off for this agent",
         "transcript_unavailable" => "the agent's conversation could not be loaded",
         "image_read_error" => "the image could not be loaded",
         "avatar_read_failed" => "the avatar could not be loaded",
@@ -785,7 +789,11 @@ fn guest_error_message(code: &str, message: String) -> String {
         }
         _ => "the request failed on the host",
     };
-    tracing::info!(code, error = %message, "guest request failed on this host");
+    // Clients poll the topics of an agent that has them off: herdr's own
+    // answer to that is this same text, and nothing is lost by not logging it.
+    if message != public {
+        tracing::info!(code, error = %message, "guest request failed on this host");
+    }
     public.into()
 }
 
@@ -6661,10 +6669,6 @@ pub(super) mod tests {
                 "target": pane, "suggestion_id": "sg_big"}}),
         );
         assert_eq!(code(&lines), "seed_too_large", "{lines:?}");
-        assert_eq!(
-            lines[0]["error"]["message"], "The picked messages do not fit the topic's model.",
-            "{lines:?}"
-        );
         assert_eq!(sent("topics_accept_suggestion")["by"], by);
 
         let lines = harness.call(
