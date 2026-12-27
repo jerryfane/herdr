@@ -1728,6 +1728,8 @@ mod tests {
             ("sk_test_", 20),
             ("rk_live_", 20),
             ("rk_test_", 20),
+            ("sk_org_live_", 20),
+            ("sk_org_test_", 20),
             ("npm_", 36),
             ("hf_", 34),
             ("xapp-1-A0123ABCDEF-1234567890123-", 1),
@@ -1737,7 +1739,9 @@ mod tests {
             "npm_package_devDependencies_typescript",
             "hf_hub_download_timeout",
             "hf_textGenerationInferenceServer",
+            "hf_oauth_token_refresh_handler",
             "sk_test_helper_function_name",
+            "sk_org_test_helper_function_name",
             "rk_live_migration_runner_config",
             "xapp-notification-service-production",
             "xapp-2-notification-service-rollout",
@@ -1800,6 +1804,21 @@ mod tests {
                 attachment_is_credential_shaped("notes.txt", text.as_bytes()),
                 holds_key,
                 "case {case}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn hides_every_part_of_a_token_with_dots() {
+        let part = filler();
+        for token in [
+            format!("hf_oauth_eyJ{part}.eyJ{part}.{part}"),
+            format!("ya29.{part}"),
+            format!("ya29.c.{part}"),
+        ] {
+            assert_eq!(
+                redact_credentials(&format!("use {token}. Thanks")),
+                format!("use [redacted credential, {} chars]. Thanks", token.len())
             );
         }
     }

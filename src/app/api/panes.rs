@@ -2338,7 +2338,10 @@ impl App {
             source: params.source.clone(),
             agent_label: agent_label.clone(),
             state: detect_state_from_api(params.state),
-            message: params.message,
+            message: params
+                .message
+                .as_deref()
+                .map(crate::gram_redact::redact_agent_message),
             seq: params.seq,
             background_jobs: params.background_jobs,
             compacting: params.compacting,
@@ -3492,6 +3495,90 @@ mod tests {
         let response = app.handle_pane_report_agent("uncounted".into(), report(11, None));
         let _: SuccessResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(jobs(&app), None);
+    }
+
+    #[test]
+    fn a_reported_message_keeps_its_reason_and_hides_its_secrets() {
+        let (mut app, public_pane_id) = app_with_test_workspace();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.terminal_id_for_pane(0, pane_id).unwrap();
+
+        // Invented, and built here so that no key-like literal is in the source.
+        let secret = "Zx9".repeat(12);
+        let letters = "QaZwSxEdCr".repeat(4)[..34].to_owned();
+        let pem = |edge: &str| format!("-----{edge} {} KEY-----", "PRIVATE");
+        let key_file = format!("{}\nabc/def+ghi/jkl\n{}", pem("BEGIN"), pem("END"));
+        let uuid = "1b4e28ba-2fa1-11d2-883f-0016d3cca427";
+        let commit = "6fda7166".repeat(5);
+        let hidden = [
+            (
+                format!("401 Incorrect API key provided: sk-proj-{secret}"),
+                "401 Incorrect API key provided: [redacted]".to_owned(),
+            ),
+            (
+                format!("403 for https://me:{secret}@proxy.test/v1?key={secret}&alt=sse"),
+                "403 for https://[redacted]@proxy.test/v1?key=[redacted]&alt=sse".to_owned(),
+            ),
+            (
+                "401 Authorization: Bearer abc-def-123".to_owned(),
+                "401 Authorization: Bearer [redacted]".to_owned(),
+            ),
+            (
+                format!("400 unknown account {secret}"),
+                "400 unknown account [redacted]".to_owned(),
+            ),
+            (
+                format!("400 bad key hf_{letters}"),
+                "400 bad key [redacted credential, 37 chars]".to_owned(),
+            ),
+            (
+                format!("400 bad key ya29.a0Af-{secret}"),
+                "400 bad key [redacted credential, 46 chars]".to_owned(),
+            ),
+            (
+                "login failed: password=hunter2, retry".to_owned(),
+                "login failed: password=[redacted], retry".to_owned(),
+            ),
+            (
+                r#"refused {"secret_access_key": "abc/DEF+ghi/jkl"}"#.to_owned(),
+                r#"refused {"secret_access_key": "[redacted]"}"#.to_owned(),
+            ),
+            (
+                format!("invalid api key: {uuid}"),
+                "invalid api key: [redacted]".to_owned(),
+            ),
+            (
+                format!("cannot load {key_file} here"),
+                format!(
+                    "cannot load [redacted private key, {} chars] here",
+                    key_file.len()
+                ),
+            ),
+        ];
+        let kept = [
+            "401 invalid x-api-key".to_owned(),
+            "Basic authentication needs the basic subscription".to_owned(),
+            format!("pushed {commit} with src/app/api/panes.rs, run {uuid}"),
+        ];
+        let kept = kept.map(|message| (message.clone(), message));
+
+        for (seq, (message, shown)) in hidden.into_iter().chain(kept).enumerate() {
+            let params = serde_json::from_value(serde_json::json!({
+                "pane_id": public_pane_id,
+                "source": "custom:docs",
+                "agent": "docs-bot",
+                "state": "idle",
+                "message": message,
+                "seq": seq + 1,
+            }))
+            .unwrap();
+            let response = app.handle_pane_report_agent("report".into(), params);
+            let _: SuccessResponse = serde_json::from_str(&response).unwrap();
+            let kept = app.state.terminals[&terminal_id]
+                .turn_completion_context()
+                .message;
+            assert_eq!(kept, Some(shown));
+        }
     }
 
     #[test]
