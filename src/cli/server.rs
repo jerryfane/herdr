@@ -44,6 +44,10 @@ pub(super) fn run_server_command(args: &[String]) -> std::io::Result<Option<i32>
         crate::platform::allow_unelevated_clients();
         return Ok(None);
     }
+    #[cfg(windows)]
+    if args == &crate::platform::SERVER_DAEMON_ARGS[1..] {
+        return Ok(None);
+    }
     let Some(subcommand) = args.first().map(|arg| arg.as_str()) else {
         return Ok(None);
     };
@@ -452,6 +456,17 @@ mod tests {
         );
         assert_eq!(params.expected_protocol, Some(9));
         assert_eq!(params.expected_version.as_deref(), Some("0.6.2"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_background_server_arguments_start_the_server() {
+        let args = crate::platform::SERVER_DAEMON_ARGS[1..]
+            .iter()
+            .map(|arg| (*arg).to_string())
+            .collect::<Vec<_>>();
+
+        assert_eq!(run_server_command(&args).unwrap(), None);
     }
 
     #[test]

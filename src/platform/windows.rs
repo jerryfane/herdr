@@ -2109,6 +2109,15 @@ pub(crate) fn current_process_descends_from(ancestor_pid: u32) -> Option<bool> {
 }
 
 fn descendant_entries(root_pid: u32, snapshot: &ProcessSnapshot) -> Vec<&WindowsProcessEntry> {
+    descendant_entries_where(root_pid, snapshot, |_| true)
+}
+
+/// A process that `follow` refuses is left out together with its descendants.
+fn descendant_entries_where(
+    root_pid: u32,
+    snapshot: &ProcessSnapshot,
+    follow: impl Fn(&WindowsProcessEntry) -> bool,
+) -> Vec<&WindowsProcessEntry> {
     let mut output = Vec::new();
     let mut queue = VecDeque::new();
     let mut visited = HashSet::new();
@@ -2116,7 +2125,7 @@ fn descendant_entries(root_pid: u32, snapshot: &ProcessSnapshot) -> Vec<&Windows
     if let Some(root_children) = snapshot.children_by_parent.get(&root_pid) {
         for &index in root_children {
             let entry = &snapshot.entries[index];
-            if visited.insert(entry.pid) {
+            if visited.insert(entry.pid) && follow(entry) {
                 queue.push_back(entry);
             }
         }
@@ -2126,7 +2135,7 @@ fn descendant_entries(root_pid: u32, snapshot: &ProcessSnapshot) -> Vec<&Windows
         if let Some(next) = snapshot.children_by_parent.get(&entry.pid) {
             for &index in next {
                 let child = &snapshot.entries[index];
-                if visited.insert(child.pid) {
+                if visited.insert(child.pid) && follow(child) {
                     queue.push_back(child);
                 }
             }
@@ -2863,6 +2872,19 @@ pub fn session_process_commands(_child_pid: u32) -> Option<Vec<super::SessionPro
     None
 }
 
+/// The arguments a background server is started with. The second one marks it as detached:
+/// it is a child of the client that started it, but must outlive that client's pane.
+pub(crate) const SERVER_DAEMON_ARGS: &[&str] = &["server", "--herdr-detached"];
+
+fn is_detached_server(entry: &WindowsProcessEntry) -> bool {
+    entry
+        .command()
+        .argv
+        .as_ref()
+        .and_then(|argv| argv.get(1..))
+        .is_some_and(|args| args == SERVER_DAEMON_ARGS)
+}
+
 pub fn session_processes(child_pid: u32) -> Vec<u32> {
     if child_pid == 0 {
         return Vec::new();
@@ -2872,29 +2894,43 @@ pub fn session_processes(child_pid: u32) -> Vec<u32> {
     session_processes_from_snapshot(child_pid, &snapshot)
 }
 
-fn session_processes_from_snapshot(child_pid: u32, snapshot: &ProcessSnapshot) -> Vec<u32> {
-    let Some(shell) = snapshot.entry(child_pid) else {
-        return Vec::new();
-    };
+/// What is left of the pane's processes once their ids are held: `listed` is from before
+/// that, `held` from after. A process that has ended by then still leads to the ones it
+/// started; an id that another process has taken leads nowhere.
+fn held_session(child_pid: u32, listed: &ProcessSnapshot, held: &ProcessSnapshot) -> Vec<u32> {
+    let mut pids = session_processes_where(child_pid, listed, |entry| {
+        held.entry(entry.pid).is_none_or(|now| {
+            now.parent_pid == entry.parent_pid
+                && now.command().creation_time == entry.command().creation_time
+        })
+    });
+    pids.retain(|&pid| held.entry(pid).is_some());
+    pids
+}
 
-    let mut session = vec![shell];
-    let mut seen = HashSet::from([child_pid]);
-    let mut next = 0;
-    while let Some(&parent) = session.get(next) {
-        next += 1;
-        for &index in snapshot
-            .children_by_parent
-            .get(&parent.pid)
-            .into_iter()
-            .flatten()
-        {
-            let child = &snapshot.entries[index];
-            if started_after_parent(parent, child) && seen.insert(child.pid) {
-                session.push(child);
-            }
-        }
+fn session_processes_from_snapshot(child_pid: u32, snapshot: &ProcessSnapshot) -> Vec<u32> {
+    session_processes_where(child_pid, snapshot, |_| true)
+}
+
+fn session_processes_where(
+    child_pid: u32,
+    snapshot: &ProcessSnapshot,
+    follow: impl Fn(&WindowsProcessEntry) -> bool,
+) -> Vec<u32> {
+    if !snapshot.entry(child_pid).is_some_and(&follow) {
+        return Vec::new();
     }
-    session.into_iter().map(|entry| entry.pid).collect()
+
+    let descendants = descendant_entries_where(child_pid, snapshot, |entry| {
+        snapshot
+            .entry(entry.parent_pid)
+            .is_some_and(|parent| started_after_parent(parent, entry))
+            && !is_detached_server(entry)
+            && follow(entry)
+    });
+    std::iter::once(child_pid)
+        .chain(descendants.into_iter().map(|entry| entry.pid))
+        .collect()
 }
 
 /// A process keeps the id of its parent after the parent has ended, and Windows gives
@@ -2931,12 +2967,15 @@ pub fn hold_processes(pids: &[u32]) -> ProcessHold {
 
 /// [`session_processes`], with the ids held for as long as the caller signals them.
 pub fn hold_session(child_pid: u32) -> (Vec<u32>, ProcessHold) {
-    let mut pids = session_processes(child_pid);
-    let hold = hold_processes(&pids);
+    if child_pid == 0 {
+        return (Vec::new(), hold_processes(&[]));
+    }
+
+    let listed = ProcessSnapshot::new(snapshot_processes());
+    let hold = hold_processes(&session_processes_from_snapshot(child_pid, &listed));
     // An id can have changed hands before it was held; from here on it cannot.
-    let held = session_processes(child_pid);
-    pids.retain(|pid| held.contains(pid));
-    (pids, hold)
+    let held = ProcessSnapshot::new(snapshot_processes());
+    (held_session(child_pid, &listed, &held), hold)
 }
 
 /// Only [`Signal::Kill`] acts. Windows has no signal that asks a process to end: closing
@@ -5695,6 +5734,47 @@ mod tests {
             super::session_processes_from_snapshot(10, &snapshot),
             vec![10, 20]
         );
+    }
+
+    #[test]
+    fn windows_session_processes_leave_out_a_detached_server_and_its_panes() {
+        let mut detached_server = vec!["herdr.exe"];
+        detached_server.extend(super::SERVER_DAEMON_ARGS);
+        let entry = |pid, parent_pid, name, argv: &[&str]| {
+            test_entry_with_creation_time(pid, parent_pid, name, argv, Some(100))
+        };
+        let snapshot = super::ProcessSnapshot::new(vec![
+            entry(10, 1, "powershell.exe", &["powershell.exe"]),
+            entry(20, 10, "herdr.exe", &["herdr.exe", "--session", "work"]),
+            entry(30, 20, "herdr.exe", &detached_server),
+            entry(40, 30, "cmd.exe", &["cmd.exe"]),
+            // A server run in the pane itself belongs to it.
+            entry(50, 20, "herdr.exe", &["herdr.exe", "server"]),
+        ]);
+
+        assert_eq!(
+            super::session_processes_from_snapshot(10, &snapshot),
+            vec![10, 20, 50]
+        );
+    }
+
+    #[test]
+    fn windows_held_session_keeps_programs_whose_shell_ended_meanwhile() {
+        let listed = super::ProcessSnapshot::new(vec![
+            test_entry_without_cmdline(10, 1, "powershell.exe", 100),
+            test_entry_without_cmdline(20, 10, "cmd.exe", 200),
+            test_entry_without_cmdline(30, 20, "node.exe", 300),
+            test_entry_without_cmdline(40, 10, "git.exe", 200),
+            test_entry_without_cmdline(50, 40, "less.exe", 300),
+        ]);
+        // The shell and cmd.exe have ended, and the id of git.exe is now a stranger's.
+        let held = super::ProcessSnapshot::new(vec![
+            test_entry_without_cmdline(30, 20, "node.exe", 300),
+            test_entry_without_cmdline(40, 1, "stranger.exe", 400),
+            test_entry_without_cmdline(50, 40, "less.exe", 300),
+        ]);
+
+        assert_eq!(super::held_session(10, &listed, &held), vec![30]);
     }
 
     #[test]

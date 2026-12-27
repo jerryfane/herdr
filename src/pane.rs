@@ -2475,13 +2475,10 @@ impl Drop for PaneRuntime {
             handle.abort();
         }
         self.compression.abort();
-        self.io.shutdown();
-        if !self.preserve_processes_on_drop {
-            shutdown_pane_processes(
-                self.pane_id,
-                self.child_pid.load(Ordering::Acquire),
-                self.child_wait_completed.as_deref(),
-            );
+        if self.preserve_processes_on_drop {
+            self.io.shutdown();
+        } else {
+            self.close_terminal_and_processes();
         }
     }
 }
@@ -2528,18 +2525,9 @@ fn wait_for_processes_to_exit(
 fn shutdown_pane_processes(
     pane_id: PaneId,
     child_pid: u32,
+    mut pids: Vec<u32>,
     child_wait_completed: Option<&AtomicBool>,
 ) {
-    if child_pid == 0 {
-        return;
-    }
-
-    let (mut pids, _hold) = crate::platform::hold_session(child_pid);
-    if !crate::platform::SESSION_OUTLIVES_SHELL
-        && child_wait_completed.is_some_and(|flag| flag.load(Ordering::Acquire))
-    {
-        return;
-    }
     if pids.is_empty() {
         pids.push(child_pid);
     }
@@ -3043,13 +3031,26 @@ impl PaneRuntime {
             handle.abort();
         }
         self.compression.abort();
-        self.io.shutdown();
-        shutdown_pane_processes(
-            self.pane_id,
-            self.child_pid.load(Ordering::Acquire),
-            self.child_wait_completed.as_deref(),
-        );
+        self.close_terminal_and_processes();
         self.preserve_processes_on_drop = true;
+    }
+
+    fn close_terminal_and_processes(&self) {
+        let child_pid = self.child_pid.load(Ordering::Acquire);
+        if child_pid == 0 {
+            self.io.shutdown();
+            return;
+        }
+        let child_wait_completed = self.child_wait_completed.as_deref();
+        // Closing the terminal can end the shell at once, and the pane's processes may
+        // only be found through it, so they are listed first.
+        let (pids, _hold) = crate::platform::hold_session(child_pid);
+        let shell_unknown = !crate::platform::SESSION_OUTLIVES_SHELL
+            && child_wait_completed.is_some_and(|flag| flag.load(Ordering::Acquire));
+        self.io.shutdown();
+        if !shell_unknown {
+            shutdown_pane_processes(self.pane_id, child_pid, pids, child_wait_completed);
+        }
     }
 
     #[cfg(unix)]
