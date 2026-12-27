@@ -1765,19 +1765,27 @@ fn foreign_garbled_or_rewritten_cursors_expire() {
 
 #[test]
 fn a_fresh_session_is_an_empty_page_whose_cursor_returns_the_first_turn() {
-    // omp reports the session file before its first turn creates it (#399).
+    // A missing omp session file is an explicit error (#1130), not an empty page.
+    // Once omp creates the file (even empty or header-only), polling its `after`
+    // cursor returns the first turn.
     let mut session = Fixture::new("fresh");
     let header = std::fs::read_to_string(&session.path).unwrap();
     std::fs::remove_file(&session.path).unwrap();
 
+    assert_eq!(
+        read_err(&session.path, None, None),
+        "transcript_unavailable"
+    );
+    assert!(pending_ask(&session.path).is_err());
+
+    // omp creates the file, header first.
+    std::fs::write(&session.path, "").unwrap();
     let fresh = session.newest();
     assert!(fresh.entries.is_empty());
     assert_eq!(fresh.session_id, "sess-1", "the id in omp's file name");
     assert_eq!(fresh.before, None);
     assert_eq!(fresh.pending_ask, None);
     assert_eq!(fresh.working, None);
-    // Nothing can be pending without a file; askers already treat this as no ask.
-    assert!(pending_ask(&session.path).is_err());
     let idle = session.page(None, Some(&fresh.after), None);
     assert!(idle.entries.is_empty());
     assert_eq!(
@@ -1788,12 +1796,6 @@ fn a_fresh_session_is_an_empty_page_whose_cursor_returns_the_first_turn() {
         read_err(&session.path, Some(&fresh.after), None),
         "cursor_expired"
     );
-
-    // omp creates the file, header first.
-    std::fs::write(&session.path, "").unwrap();
-    let created = session.page(None, Some(&fresh.after), None);
-    assert!(created.entries.is_empty());
-    assert_eq!(created.after, fresh.after);
     session.raw(&header);
     let headed = session.page(None, Some(&fresh.after), None);
     assert!(headed.entries.is_empty());
@@ -6068,4 +6070,87 @@ fn bench_omp_warm_and_incremental_transcript() {
         "OMP REAL JSONL ({}): fresh_uncached={fresh_ms:.2}ms cold={cold_ms:.2}ms warm_after={warm_ms:.2}ms",
         path.display()
     );
+}
+
+#[test]
+fn omp_moved_session_file_is_found_in_sibling_folder() {
+    let mut session = Fixture::in_agent_dir("omp-moved");
+    session.user("hello before move");
+    session.assistant(vec![text("reply before move")], "stop");
+
+    let old_path = session.path.clone();
+    let sessions_root = old_path.parent().unwrap().parent().unwrap();
+    let new_dir = sessions_root.join("--tmp-other-project--");
+    std::fs::create_dir_all(&new_dir).unwrap();
+    let new_path = new_dir.join(old_path.file_name().unwrap());
+    std::fs::rename(&old_path, &new_path).unwrap();
+
+    let page = read_page(&old_path, &PageRequest::default()).expect("moved session should be read");
+    assert_eq!(user_texts(&page.entries), vec!["hello before move"]);
+}
+
+#[test]
+fn omp_gone_session_file_returns_unavailable_error() {
+    let mut session = Fixture::in_agent_dir("omp-gone");
+    session.user("hello");
+    session.assistant(vec![text("reply")], "stop");
+
+    let old_path = session.path.clone();
+    std::fs::remove_file(&old_path).unwrap();
+
+    let err = read_page(&old_path, &PageRequest::default()).expect_err("gone file must error");
+    assert_eq!(err.code(), "transcript_unavailable");
+    assert!(
+        err.message().contains("could not be found"),
+        "unexpected error message: {}",
+        err.message()
+    );
+}
+
+#[test]
+fn omp_live_after_cursor_continues_across_move() {
+    let mut session = Fixture::in_agent_dir("omp-live-move");
+    session.user("turn one");
+    session.assistant(vec![text("reply one")], "stop");
+
+    let old_path = session.path.clone();
+    let before_move =
+        read_page(&old_path, &PageRequest::default()).expect("initial page before move");
+    assert_eq!(user_texts(&before_move.entries), vec!["turn one"]);
+
+    // Simulate omp's `/move`: relocate to sibling folder and rewrite header cwd.
+    let sessions_root = old_path.parent().unwrap().parent().unwrap();
+    let new_dir = sessions_root.join("--tmp-moved-project--");
+    std::fs::create_dir_all(&new_dir).unwrap();
+    let new_path = new_dir.join(old_path.file_name().unwrap());
+    let rewritten = std::fs::read_to_string(&old_path)
+        .unwrap()
+        .replace("/tmp/project", "/tmp/moved-project");
+    std::fs::remove_file(&old_path).unwrap();
+    std::fs::write(&new_path, rewritten).unwrap();
+    session.path = new_path.clone();
+
+    // Live poll using the old reported path and pre-move `after` cursor succeeds.
+    let after_move = read_page(
+        &old_path,
+        &PageRequest {
+            after: Some(before_move.after.clone()),
+            ..PageRequest::default()
+        },
+    )
+    .expect("live poll right after move should continue");
+    assert!(after_move.entries.is_empty());
+
+    // Subsequent turn written to the new path appears on the next poll via old_path.
+    session.user("turn two");
+    session.assistant(vec![text("reply two")], "stop");
+    let next = read_page(
+        &old_path,
+        &PageRequest {
+            after: Some(after_move.after.clone()),
+            ..PageRequest::default()
+        },
+    )
+    .expect("live poll after new turn should deliver new entries");
+    assert_eq!(user_texts(&next.entries), vec!["turn two"]);
 }

@@ -112,6 +112,15 @@ impl App {
                 .or_else(|| {
                     (session_ref.kind == crate::agent_resume::AgentSessionRefKind::Path)
                         .then(|| PathBuf::from(&session_ref.value))
+                })
+                .map(|path| {
+                    if crate::detect::parse_agent_label(&agent) == Some(crate::detect::Agent::Omp) {
+                        crate::agent_transcript::omp_path::resolve_omp_session_path_or_original(
+                            &path,
+                        )
+                    } else {
+                        path
+                    }
                 });
             let source_runtime =
                 terminal.reported_agent_session_runtime_for(&source, &agent, &session_ref);

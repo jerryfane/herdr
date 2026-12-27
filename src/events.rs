@@ -547,6 +547,14 @@ pub enum AppEvent {
         process_pid: Option<u32>,
         session_start_source: Option<String>,
     },
+    /// A worker thread found a relocated omp session file in a sibling folder
+    /// after `/move`; update the terminal's remembered path if it still points
+    /// at `old_path`.
+    OmpSessionPathRelocated {
+        terminal_id: crate::terminal::TerminalId,
+        old_path: std::path::PathBuf,
+        new_path: std::path::PathBuf,
+    },
     /// Background transcript staging and destination-file verification finished.
     AgentSessionTransferPrepared {
         terminal_id: crate::terminal::TerminalId,

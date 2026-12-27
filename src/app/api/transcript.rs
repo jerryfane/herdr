@@ -429,6 +429,15 @@ impl App {
         dirs
     }
 
+    fn terminal_id_for_target(&self, target: &str) -> Option<crate::terminal::TerminalId> {
+        let resolved = self.resolve_agent_target(target).ok()?;
+        self.state
+            .workspaces
+            .get(resolved.ws_idx)
+            .and_then(|workspace| workspace.terminal_id(resolved.pane_id))
+            .cloned()
+    }
+
     /// Answers `agent.transcript` and `agent.transcript.image` through
     /// `respond_to` from a worker thread. Returns false for any other method.
     pub(crate) fn handle_deferred_transcript_request(
@@ -439,7 +448,8 @@ impl App {
         match request.method {
             Method::AgentTranscript(params) => {
                 let id = request.id;
-                let source = match self.agent_transcript_source(&params.target) {
+                let terminal_id = self.terminal_id_for_target(&params.target);
+                let mut source = match self.agent_transcript_source(&params.target) {
                     Ok(source) => source,
                     Err(error) => {
                         let _ = respond_to.send(encode_error_body(id, error));
@@ -448,8 +458,10 @@ impl App {
                 };
                 let reply = respond_to.clone();
                 let reply_id = id.clone();
+                let event_tx = self.event_tx.clone();
                 let spawned =
                     crate::thread_spawn::spawn_named("herdr-agent-transcript", move || {
+                        notify_omp_relocation(&mut source, terminal_id.as_ref(), &event_tx);
                         let _ = reply.send(transcript_response(reply_id, &source, params));
                     });
                 if let Err(err) = spawned {
@@ -474,7 +486,8 @@ impl App {
                     ));
                     return true;
                 };
-                let source = match self.agent_transcript_source(&params.target) {
+                let terminal_id = self.terminal_id_for_target(&params.target);
+                let mut source = match self.agent_transcript_source(&params.target) {
                     Ok(source) => source,
                     Err(error) => {
                         let _ = respond_to.send(encode_error_body(id, error));
@@ -491,9 +504,11 @@ impl App {
                 };
                 let reply = respond_to.clone();
                 let reply_id = id.clone();
+                let event_tx = self.event_tx.clone();
                 let spawned =
                     crate::thread_spawn::spawn_named("herdr-transcript-image", move || {
                         let _guard = guard;
+                        notify_omp_relocation(&mut source, terminal_id.as_ref(), &event_tx);
                         let _ = reply.send(transcript_image_response(
                             reply_id,
                             &source,
@@ -513,6 +528,28 @@ impl App {
             }
             _ => false,
         }
+    }
+}
+
+fn notify_omp_relocation(
+    source: &mut TranscriptSource,
+    terminal_id: Option<&crate::terminal::TerminalId>,
+    event_tx: &crate::events::AppEventSender,
+) {
+    let TranscriptKind::Omp { path } = &mut source.kind else {
+        return;
+    };
+    if let agent_transcript::omp_path::OmpSessionPathResolution::Relocated(new_path) =
+        agent_transcript::omp_path::resolve_omp_session_path(path)
+    {
+        if let Some(terminal_id) = terminal_id {
+            let _ = event_tx.try_send(crate::events::AppEvent::OmpSessionPathRelocated {
+                terminal_id: terminal_id.clone(),
+                old_path: path.clone(),
+                new_path: new_path.clone(),
+            });
+        }
+        *path = new_path;
     }
 }
 

@@ -2339,6 +2339,65 @@ impl TerminalState {
             .map(|reported| reported.path.as_str())
     }
 
+    /// Updates this terminal's remembered omp session path when a worker thread
+    /// finds the file relocated to a sibling folder after `/move`. Only applies
+    /// when the terminal's stored path still matches `old_path` so a stale
+    /// worker never overwrites a newer session.
+    pub(crate) fn update_relocated_omp_session_path(
+        &mut self,
+        old_path: &std::path::Path,
+        new_path: &std::path::Path,
+    ) -> bool {
+        let Some(new_str) = new_path.to_str() else {
+            return false;
+        };
+        let Some(new_ref) = crate::agent_resume::AgentSessionRef::path(new_str) else {
+            return false;
+        };
+        let mut changed = false;
+        if let Some(authority) = self.hook_authority.as_mut() {
+            if crate::detect::parse_agent_label(&authority.agent_label)
+                == Some(crate::detect::Agent::Omp)
+            {
+                if let Some(session_ref) = authority.session_ref.as_mut() {
+                    if session_ref.kind == crate::agent_resume::AgentSessionRefKind::Path
+                        && std::path::Path::new(&session_ref.value) == old_path
+                    {
+                        *session_ref = new_ref.clone();
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if let Some(persisted) = self.persisted_agent_session.as_mut() {
+            if crate::detect::parse_agent_label(&persisted.agent) == Some(crate::detect::Agent::Omp)
+                && persisted.session_ref.kind == crate::agent_resume::AgentSessionRefKind::Path
+                && std::path::Path::new(&persisted.session_ref.value) == old_path
+            {
+                persisted.session_ref = new_ref.clone();
+                changed = true;
+            }
+        }
+        if let Some(reported) = self.reported_agent_session_path.as_mut() {
+            if crate::detect::parse_agent_label(&reported.agent) == Some(crate::detect::Agent::Omp)
+                && std::path::Path::new(&reported.path) == old_path
+            {
+                reported.path = new_str.to_owned();
+                changed = true;
+            }
+        }
+        if let Some(runtime) = self.reported_agent_session_runtime.as_mut() {
+            if crate::detect::parse_agent_label(&runtime.agent) == Some(crate::detect::Agent::Omp)
+                && runtime.session_ref.kind == crate::agent_resume::AgentSessionRefKind::Path
+                && std::path::Path::new(&runtime.session_ref.value) == old_path
+            {
+                runtime.session_ref = new_ref;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub(crate) fn set_reported_agent_session_runtime(
         &mut self,
         source: &str,

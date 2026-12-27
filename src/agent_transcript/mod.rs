@@ -22,6 +22,7 @@ mod history;
 mod index;
 pub(crate) mod inline_images;
 mod normalize;
+pub(crate) mod omp_path;
 mod origin;
 mod origin_updates;
 mod sqlite_cache;
@@ -207,9 +208,11 @@ pub(crate) struct Page {
 
 #[derive(Debug)]
 pub(crate) enum TranscriptError {
-    /// The session file is unreadable, or missing along with its directory
-    /// (a missing file in an existing directory is a new, empty session).
+    /// The session file is unreadable, or missing along with its directory.
     Unavailable(std::io::Error),
+    /// The reported session file is missing and could not be located in a
+    /// sibling folder of the same sessions root.
+    SessionNotFound,
     /// The cursor no longer names this file's active branch.
     CursorExpired,
     InvalidRequest(&'static str),
@@ -227,7 +230,7 @@ pub(crate) enum TranscriptError {
 impl TranscriptError {
     pub(crate) fn code(&self) -> &'static str {
         match self {
-            Self::Unavailable(_) => "transcript_unavailable",
+            Self::Unavailable(_) | Self::SessionNotFound => "transcript_unavailable",
             Self::CursorExpired => "cursor_expired",
             Self::InvalidRequest(_) => "invalid_request",
             Self::SubagentNotFound => "subagent_not_found",
@@ -240,6 +243,7 @@ impl TranscriptError {
     pub(crate) fn message(&self) -> String {
         match self {
             Self::Unavailable(error) => format!("the agent's session file is unreadable: {error}"),
+            Self::SessionNotFound => "the agent's session file could not be found".into(),
             Self::CursorExpired => {
                 "the transcript changed under this cursor; reload the newest page".into()
             }
@@ -376,8 +380,15 @@ fn topic_titles(session: &Path) -> Option<HashMap<String, String>> {
 /// `request.topic`'s, or of the subagent `request.subagent` or the gitmoot
 /// review `request.review` of either.
 pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptError> {
-    let page = read_page_uncounted(path, request)?;
-    background_work::record_page(path, request, &page);
+    let resolved = match omp_path::resolve_omp_session_path(path) {
+        omp_path::OmpSessionPathResolution::Existing(p)
+        | omp_path::OmpSessionPathResolution::Relocated(p) => p,
+        omp_path::OmpSessionPathResolution::Missing => {
+            return Err(TranscriptError::SessionNotFound)
+        }
+    };
+    let page = read_page_uncounted(&resolved, request)?;
+    background_work::record_page(&resolved, request, &page);
     Ok(page)
 }
 
@@ -437,8 +448,15 @@ pub(crate) fn contains_reply_image(
     scope: &ImageScope,
     target_path: &Path,
 ) -> Result<bool, TranscriptError> {
+    let resolved = match omp_path::resolve_omp_session_path(path) {
+        omp_path::OmpSessionPathResolution::Existing(p)
+        | omp_path::OmpSessionPathResolution::Relocated(p) => p,
+        omp_path::OmpSessionPathResolution::Missing => {
+            return Err(TranscriptError::SessionNotFound)
+        }
+    };
     match resolve_scope(
-        path,
+        &resolved,
         scope.topic.as_deref(),
         scope.subagent.as_deref(),
         scope.review.as_deref(),
@@ -451,8 +469,10 @@ pub(crate) fn contains_reply_image(
         }),
         ResolvedScope::Session { session, .. } => {
             match with_index(&session, |view| view.contains_reply_image(target_path)) {
-                Err(TranscriptError::Unavailable(error)) if not_written_yet(&session, &error) => {
-                    Ok(false)
+                Err(TranscriptError::Unavailable(error))
+                    if error.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    Err(TranscriptError::SessionNotFound)
                 }
                 res => res,
             }
@@ -498,8 +518,10 @@ fn read_page_uncounted(path: &Path, request: &PageRequest) -> Result<Page, Trans
             match with_index_relaying(&session, relays, |view| {
                 view.page(request, limit, brokered_prompts)
             }) {
-                Err(TranscriptError::Unavailable(error)) if not_written_yet(&session, &error) => {
-                    unwritten_page(&session, request)
+                Err(TranscriptError::Unavailable(error))
+                    if error.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    Err(TranscriptError::SessionNotFound)
                 }
                 read => read,
             }
@@ -579,14 +601,6 @@ pub(crate) fn json_len(value: &impl serde::Serialize) -> usize {
     count.0
 }
 
-/// The page of a session whose file omp has not written yet: an empty
-/// conversation whose `after` cursor is the one the file accepts once omp
-/// writes it, so the next poll returns the first turn.
-fn unwritten_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptError> {
-    let session_id = file_session_id(path).unwrap_or_default().to_owned();
-    unwritten_page_with_id(session_id, request)
-}
-
 fn unwritten_page_with_id(
     session_id: String,
     request: &PageRequest,
@@ -653,7 +667,8 @@ fn file_session_id(path: &Path) -> Option<&str> {
     )
 )]
 pub(crate) fn pending_ask(session_path: &Path) -> std::io::Result<Option<PendingAsk>> {
-    match with_index(session_path, |view| Ok(view.live_state()?.ask)) {
+    let resolved = omp_path::resolve_omp_session_path_or_original(session_path);
+    match with_index(&resolved, |view| Ok(view.live_state()?.ask)) {
         Ok(ask) => Ok(ask),
         Err(TranscriptError::Unavailable(error)) => Err(error),
         Err(other) => Err(std::io::Error::other(other.message())),
@@ -665,7 +680,8 @@ pub(crate) fn pending_ask(session_path: &Path) -> std::io::Result<Option<Pending
 pub(crate) fn pending_ask_with_form(
     session_path: &Path,
 ) -> std::io::Result<Option<(PendingAsk, Option<String>)>> {
-    let read = with_index(session_path, |view| {
+    let resolved = omp_path::resolve_omp_session_path_or_original(session_path);
+    let read = with_index(&resolved, |view| {
         let state = view.live_state()?;
         Ok(state.ask.map(|ask| (ask, state.form_html)))
     });
@@ -692,7 +708,8 @@ pub(crate) fn form_ask_outcome(
     session_path: &Path,
     ask_id: &str,
 ) -> std::io::Result<Option<FormAskOutcome>> {
-    let read = with_index(session_path, |view| {
+    let resolved = omp_path::resolve_omp_session_path_or_original(session_path);
+    let read = with_index(&resolved, |view| {
         let Some(result) = view.index.result_for(ask_id) else {
             return Ok(None);
         };
@@ -728,7 +745,8 @@ pub(crate) fn ask_result(
     session_path: &Path,
     ask_id: &str,
 ) -> std::io::Result<Option<Vec<String>>> {
-    let read = with_index(session_path, |view| {
+    let resolved = omp_path::resolve_omp_session_path_or_original(session_path);
+    let read = with_index(&resolved, |view| {
         let Some(result) = view.index.result_for(ask_id) else {
             return Ok(None);
         };
@@ -747,7 +765,8 @@ pub(crate) fn ask_result(
 /// Esc as an error result; a result without any selection or form answer
 /// counts as cancelled too, as the apps show it.
 pub(crate) fn ask_cancelled(session_path: &Path, ask_id: &str) -> std::io::Result<Option<bool>> {
-    let read = with_index(session_path, |view| {
+    let resolved = omp_path::resolve_omp_session_path_or_original(session_path);
+    let read = with_index(&resolved, |view| {
         let Some(result) = view.index.result_for(ask_id) else {
             return Ok(None);
         };

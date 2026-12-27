@@ -108,6 +108,19 @@ impl App {
                 // Only the saved snapshot changes; nothing on screen does.
                 false
             }
+            AppEvent::OmpSessionPathRelocated {
+                terminal_id,
+                old_path,
+                new_path,
+            } => {
+                if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
+                    if terminal.update_relocated_omp_session_path(&old_path, &new_path) {
+                        self.state.session_dirty = true;
+                    }
+                }
+                // Only the remembered session path changes; nothing on screen does.
+                false
+            }
             AppEvent::AgentSessionTransferPrepared {
                 terminal_id,
                 transfer_id,
