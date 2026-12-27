@@ -36,6 +36,9 @@ const MAX_HTTP_PER_PANE: usize = 16;
 const MAX_HTTP_PER_SERVER: usize = 64;
 const MAX_WS_PER_PANE: usize = 4;
 const MAX_WS_PER_SERVER: usize = 16;
+/// Server-wide aggregate cap on buffered in-flight request/response bodies
+/// across all concurrent `site.http` / `site.http.stream` calls (audit #5).
+const MAX_INFLIGHT_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 const MAX_REQUEST_BODY_BYTES: usize = 10 * 1024 * 1024;
 const DEFAULT_HTTP_MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -112,6 +115,7 @@ struct RegistryState {
     http_total: usize,
     ws_per_pane: HashMap<String, usize>,
     ws_total: usize,
+    inflight_body_bytes: usize,
 }
 
 pub(crate) struct SiteRegistry {
@@ -377,6 +381,36 @@ impl SiteRegistry {
             is_ws,
             cancel,
         })
+    }
+
+    fn reserve_body_bytes(
+        &self,
+        bytes: usize,
+    ) -> Result<BodyMemoryLease<'_>, (&'static str, String)> {
+        let mut guard = self.lock();
+        if guard.inflight_body_bytes.saturating_add(bytes) > MAX_INFLIGHT_BODY_BYTES {
+            return Err((
+                "site_limit_exceeded",
+                "aggregate in-flight site proxy memory cap reached".into(),
+            ));
+        }
+        guard.inflight_body_bytes += bytes;
+        Ok(BodyMemoryLease {
+            registry: self,
+            bytes,
+        })
+    }
+}
+
+struct BodyMemoryLease<'a> {
+    registry: &'a SiteRegistry,
+    bytes: usize,
+}
+
+impl Drop for BodyMemoryLease<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.registry.lock();
+        guard.inflight_body_bytes = guard.inflight_body_bytes.saturating_sub(self.bytes);
     }
 }
 
@@ -867,12 +901,38 @@ fn is_hop_by_hop_or_forbidden_req_header(name_lower: &str) -> bool {
     )
 }
 
+fn is_http_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// Validates RFC 7230 header names (strict token bytes) and values (no CR, LF,
+/// NUL, or other ASCII control bytes except HTAB) in both request and response
+/// directions before any strip-list check.
 fn header_safe(name: &str, value: &str) -> bool {
     !name.is_empty()
         && name.len() <= 256
         && value.len() <= 16 * 1024
-        && !name.bytes().any(|b| b <= 0x20 || b == b':' || b >= 0x7f)
-        && !value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+        && name.bytes().all(is_http_token_byte)
+        && value
+            .bytes()
+            .all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f))
 }
 
 fn write_http_request(
@@ -975,6 +1035,8 @@ fn read_http_response_head(
 
     let mut headers = Vec::new();
     let mut content_length = None;
+    let mut saw_content_length = false;
+    let mut saw_transfer_encoding = false;
     let mut chunked = false;
     let mut external_redirect = None;
 
@@ -1014,14 +1076,44 @@ fn read_http_response_head(
         };
         let name_trimmed = name.trim();
         let val_trimmed = val.trim();
+        // Validate header name & value strictly BEFORE strip/framing checks (audit #3).
+        if !header_safe(name_trimmed, val_trimmed) {
+            return Err((
+                "site_upstream_failed",
+                "upstream sent invalid HTTP header name or value".into(),
+            ));
+        }
         let lower = name_trimmed.to_ascii_lowercase();
         if lower == "content-length" {
-            if let Ok(len) = val_trimmed.parse::<u64>() {
-                content_length = Some(len);
+            if saw_content_length {
+                return Err((
+                    "site_upstream_failed",
+                    "upstream sent duplicate Content-Length headers".into(),
+                ));
             }
+            saw_content_length = true;
+            let len = val_trimmed.parse::<u64>().map_err(|_| {
+                (
+                    "site_upstream_failed",
+                    "upstream sent invalid Content-Length header".into(),
+                )
+            })?;
+            content_length = Some(len);
         } else if lower == "transfer-encoding" {
-            if val_trimmed.to_ascii_lowercase().contains("chunked") {
+            if saw_transfer_encoding {
+                return Err((
+                    "site_upstream_failed",
+                    "upstream sent duplicate Transfer-Encoding headers".into(),
+                ));
+            }
+            saw_transfer_encoding = true;
+            if val_trimmed.eq_ignore_ascii_case("chunked") {
                 chunked = true;
+            } else {
+                return Err((
+                    "site_upstream_failed",
+                    "upstream sent unsupported Transfer-Encoding header".into(),
+                ));
             }
             continue;
         } else if matches!(lower.as_str(), "connection" | "keep-alive") {
@@ -1039,6 +1131,9 @@ fn read_http_response_head(
                 RedirectOutcome::External(ext) => {
                     external_redirect = Some(ext);
                 }
+                RedirectOutcome::Blocked => {
+                    // Non-http(s) scheme (e.g. herdr://, javascript:, file://) is dropped.
+                }
             }
             continue;
         }
@@ -1047,6 +1142,13 @@ fn read_http_response_head(
             name: name_trimmed.to_string(),
             value: val_trimmed.to_string(),
         });
+    }
+
+    if saw_content_length && saw_transfer_encoding {
+        return Err((
+            "site_upstream_failed",
+            "upstream sent conflicting Content-Length and Transfer-Encoding headers".into(),
+        ));
     }
 
     Ok(ParsedResponseHead {
@@ -1061,14 +1163,19 @@ fn read_http_response_head(
 enum RedirectOutcome {
     SameSite(String),
     External(String),
+    Blocked,
 }
 
 /// Never follow 3xx redirects. Same-site redirects to `localhost:<port>`,
 /// `127.0.0.1:<port>`, or `[::1]:<port>` are rewritten to a relative path;
-/// everything else (different port, different host, non-http scheme, protocol-
-/// relative `//evil`) is returned as an external redirect and never proxied.
+/// cross-origin `http://` / `https://` URLs are returned as `External`; any
+/// other scheme (`herdr://`, `javascript:`, `file://`, `tel:`, `//evil`) is
+/// blocked so clients never open custom URL schemes (audit #4).
 fn rewrite_redirect_location(location: &str, port: u16) -> RedirectOutcome {
     let trimmed = location.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return RedirectOutcome::Blocked;
+    }
     if trimmed.starts_with('/') && !trimmed.starts_with("//") {
         return RedirectOutcome::SameSite(trimmed.to_string());
     }
@@ -1094,7 +1201,11 @@ fn rewrite_redirect_location(location: &str, port: u16) -> RedirectOutcome {
             }
         }
     }
-    RedirectOutcome::External(trimmed.to_string())
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        RedirectOutcome::External(trimmed.to_string())
+    } else {
+        RedirectOutcome::Blocked
+    }
 }
 
 fn response_has_no_body(method: &str, status: u16) -> bool {
@@ -1132,6 +1243,7 @@ where
         .unwrap_or(DEFAULT_HTTP_MAX_BODY_BYTES)
         .min(HARD_HTTP_MAX_BODY_BYTES);
 
+    let _mem_lease = registry.reserve_body_bytes(req_body.len().saturating_add(max_body))?;
     let _lease = registry.acquire_tunnel(&params.pane_id, &params.site_id, false)?;
     let (record, mut upstream) =
         reverify_and_connect(registry, &params.pane_id, &params.site_id, &pane_lookup)?;
@@ -1313,6 +1425,12 @@ where
         }
     }
 
+    let _mem_lease = match registry.reserve_body_bytes(req_body.len()) {
+        Ok(m) => m,
+        Err((code, msg)) => {
+            return write_json_line(stream, &site_error_resp(request_id, code, msg));
+        }
+    };
     let lease = match registry.acquire_tunnel(&params.pane_id, &params.site_id, false) {
         Ok(l) => l,
         Err((code, msg)) => {
@@ -2354,24 +2472,128 @@ mod tests {
             RedirectOutcome::External(url) => {
                 assert_eq!(url, "http://169.254.169.254/latest/meta-data");
             }
-            RedirectOutcome::SameSite(_) => panic!("metadata IP must be external"),
+            RedirectOutcome::SameSite(_) | RedirectOutcome::Blocked => {
+                panic!("metadata IP must be external")
+            }
         }
         match rewrite_redirect_location("http://127.0.0.1:6379/secret", 5173) {
             RedirectOutcome::External(url) => {
                 assert_eq!(url, "http://127.0.0.1:6379/secret");
             }
-            RedirectOutcome::SameSite(_) => panic!("other localhost port must be external"),
+            RedirectOutcome::SameSite(_) | RedirectOutcome::Blocked => {
+                panic!("other localhost port must be external")
+            }
         }
         match rewrite_redirect_location("http://localhost:5173/dashboard?tab=1", 5173) {
             RedirectOutcome::SameSite(path) => {
                 assert_eq!(path, "/dashboard?tab=1");
             }
-            RedirectOutcome::External(_) => panic!("same-site localhost redirect must rewrite"),
+            RedirectOutcome::External(_) | RedirectOutcome::Blocked => {
+                panic!("same-site localhost redirect must rewrite")
+            }
         }
         match rewrite_redirect_location("http://127.0.0.1:5173/login", 5173) {
             RedirectOutcome::SameSite(path) => assert_eq!(path, "/login"),
-            RedirectOutcome::External(_) => panic!("same-site 127.0.0.1 redirect must rewrite"),
+            RedirectOutcome::External(_) | RedirectOutcome::Blocked => {
+                panic!("same-site 127.0.0.1 redirect must rewrite")
+            }
         }
+        // Audit #4: non-http(s) schemes must NEVER become external_redirect.
+        for bad in [
+            "herdr://mcp-connect?token=evil",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "tel:+1234567890",
+            "//evil.example/path",
+        ] {
+            assert!(
+                matches!(
+                    rewrite_redirect_location(bad, 5173),
+                    RedirectOutcome::Blocked
+                ),
+                "non-http(s) redirect {bad} must be blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_3_7_rejects_invalid_headers_and_smuggling_framing() {
+        // Invalid header name / control char in upstream response must be rejected.
+        assert!(!header_safe("Transfer-Encoding\r", "chunked"));
+        assert!(!header_safe("Bad Name", "val"));
+        assert!(!header_safe("X-Test", "line1\r\nInjected: 1"));
+        assert!(header_safe("X-Custom-Header", "ok\tvalue"));
+
+        let registry = SiteRegistry::new();
+        for (label, raw) in [
+            (
+                "duplicate Content-Length",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\nabcd".to_vec(),
+            ),
+            (
+                "CL + TE conflict",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n".to_vec(),
+            ),
+            (
+                "invalid header name with space",
+                b"HTTP/1.1 200 OK\r\nBad Header: 1\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+            ),
+        ] {
+            let (port, handle) = spawn_raw_http_server(raw);
+            let (site, _) = registry.open_owner_port("w1:p1", port).expect("open port");
+            let err = execute_site_http(
+                &registry,
+                &SiteHttpParams {
+                    pane_id: "w1:p1".into(),
+                    site_id: site.id,
+                    method: "GET".into(),
+                    path: "/".into(),
+                    headers: vec![],
+                    body_base64: None,
+                    max_body_bytes: None,
+                },
+                |_| {
+                    Ok(SitePaneTarget {
+                        pane_id: "w1:p1".into(),
+                        shell_pid: None,
+                        site_token: None,
+                    })
+                },
+            )
+            .expect_err(&format!("{label} must be rejected"));
+            assert_eq!(err.0, "site_upstream_failed", "{label}: {err:?}");
+            let _ = handle.join();
+        }
+    }
+
+    #[test]
+    fn audit_5_enforces_aggregate_memory_and_connection_caps() {
+        let registry = SiteRegistry::new();
+        // Exhaust aggregate body memory cap.
+        let lease1 = registry
+            .reserve_body_bytes(MAX_INFLIGHT_BODY_BYTES)
+            .expect("reserve full budget");
+        let err = registry
+            .reserve_body_bytes(1)
+            .expect_err("exceeding aggregate memory cap must fail");
+        assert_eq!(err.0, "site_limit_exceeded");
+        drop(lease1);
+        assert!(registry.reserve_body_bytes(1024).is_ok());
+
+        // Exhaust per-pane HTTP connection cap (16).
+        let mut leases = Vec::new();
+        for _ in 0..MAX_HTTP_PER_PANE {
+            leases.push(
+                registry
+                    .acquire_tunnel("w1:p1", "site_cap", false)
+                    .expect("within per-pane HTTP cap"),
+            );
+        }
+        let err = registry
+            .acquire_tunnel("w1:p1", "site_cap", false)
+            .expect_err("exceeding per-pane HTTP cap must fail");
+        assert_eq!(err.0, "site_limit_exceeded");
+        drop(leases);
     }
 
     #[test]
