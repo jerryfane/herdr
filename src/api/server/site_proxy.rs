@@ -1880,18 +1880,6 @@ where
             if !running.load(Ordering::Relaxed) || lease.is_cancelled() {
                 return Err(("site_closed", "site closed".into()));
             }
-            if let Some(check) = guard.as_mut() {
-                if let Some((code, msg)) = check(false) {
-                    return Err((
-                        if code == "guest_revoked" {
-                            "guest_revoked"
-                        } else {
-                            "site_closed"
-                        },
-                        msg,
-                    ));
-                }
-            }
             let slice = if let Some(cap) = max_bytes {
                 let rem = cap.saturating_sub(bytes_sent) as usize;
                 if chunk.len() > rem {
@@ -2122,7 +2110,11 @@ fn read_polling(
             }
         }
         match reader.read(buf) {
-            Ok(n) => return Ok(n),
+            Ok(n) => {
+                // A guest revoked while this waited must not get these bytes.
+                check_stream_alive(cancel, running, guard)?;
+                return Ok(n);
+            }
             Err(e)
                 if matches!(
                     e.kind(),

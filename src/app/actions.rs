@@ -711,7 +711,7 @@ impl AppState {
     }
 
     pub(crate) fn close_pane_sites(&self, public_pane_ids: impl IntoIterator<Item = String>) {
-        let registry = crate::api::server::site_proxy::global_registry();
+        let registry = crate::api::site_registry();
         for pane_id in public_pane_ids {
             registry.close_pane(&pane_id);
         }

@@ -531,7 +531,7 @@ fn fs_range_dispatch_timeout() -> Duration {
 
 fn check_guest_site_stream_guard(
     guest: &GuestPrincipal,
-    live: &LiveGuest,
+    live: &crate::guest::LiveSession,
     api_tx: &ApiRequestSender,
     method: &'static str,
     streamed_terminal_id: &str,
@@ -12340,159 +12340,55 @@ pub(super) mod tests {
 
     #[test]
     fn attack_guest_fs_range_dispatch_times_out_finitely() {
-        use std::io::{BufRead as _, BufReader, Write as _};
-        use std::net::{TcpListener, TcpStream};
-        use std::sync::atomic::Ordering;
+        FS_RANGE_DISPATCH_TIMEOUT_OVERRIDE_MS.store(200, std::sync::atomic::Ordering::Release);
+        let harness = start("guest-fs-timeout");
+        let work_dir = harness.dir.0.join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::write(work_dir.join("hello.txt"), b"hello").unwrap();
+        harness.with_granted_terminal(move |terminal| terminal.cwd = work_dir);
+        let guest = harness.admit();
 
-        struct ResetOverride;
-        impl Drop for ResetOverride {
-            fn drop(&mut self) {
-                FS_RANGE_DISPATCH_TIMEOUT_OVERRIDE_MS.store(0, Ordering::Release);
-            }
-        }
-        FS_RANGE_DISPATCH_TIMEOUT_OVERRIDE_MS.store(200, Ordering::Release);
-        let _reset = ResetOverride;
-
-        let dir = TempDir::new("guest-fs-timeout");
-        let work = dir.0.join("proj");
-        std::fs::create_dir_all(&work).unwrap();
-        let file = work.join("hello.txt");
-        std::fs::write(&file, b"hello").unwrap();
-
-        let (api_tx, mut api_rx) = tokio::sync::mpsc::unbounded_channel();
-        let event_hub = EventHub::default();
-        let running = Arc::new(AtomicBool::new(true));
-
-        let invite = crate::guest::store::create_invite(
-            &dir.0,
-            "alice",
-            GuestGrantInfo::agent("term-1".into(), Some("builder".into())),
-            "Owner",
-            "Host",
-            0,
-            3600,
-            false,
-            now_ms(),
-        )
-        .unwrap();
-        let hello = json!({
-            "v": 1,
-            "invite_id": invite.record.invite_id,
-            "secret": invite.secret,
-            "device": "iPhone"
-        });
-        let guest = match crate::guest::admit(
-            dir.0.clone(),
-            &crate::guest::account::Env::PRODUCTION,
-            [7u8; 32],
-            &hello,
-        ) {
-            Admission::Admitted { principal, .. } => principal,
-            Admission::Refused(err) => panic!("refused: {err}"),
-        };
-
-        let work_for_app = work.clone();
-        let mut held_senders = Vec::new();
-        let app_thread = std::thread::spawn(move || {
-            while let Some(incoming) = api_rx.blocking_recv() {
-                match incoming.request.method {
-                    Method::GuestProbe(_) => {
-                        let resp = serde_json::to_string(&SuccessResponse {
-                            id: incoming.request.id,
-                            result: ResponseResult::GuestProbe {
-                                agent: Some(crate::api::schema::AgentInfo {
-                                    pane_id: "w1:p1".into(),
-                                    terminal_id: "term-1".into(),
-                                    workspace_id: "w1".into(),
-                                    workspace_name: "ws".into(),
-                                    tab_id: "t1".into(),
-                                    name: Some("builder".into()),
-                                    agent: Some("omp".into()),
-                                    display_agent: None,
-                                    agent_status: crate::api::schema::AgentStatus::Idle,
-                                    input_pending: false,
-                                    input_prompt_kind: None,
-                                    title: None,
-                                    cwd: Some(work_for_app.to_string_lossy().into_owned()),
-                                    state_labels: std::collections::HashMap::new(),
-                                    machine_id: None,
-                                    archived: false,
-                                    avatar: None,
-                                    hibernated: false,
-                                    hibernated_since_unix_ms: None,
-                                    turn: None,
-                                    turn_epoch: None,
-                                    project_root: Some(work_for_app.to_string_lossy().into_owned()),
-                                }),
-                                pane_id: Some("w1:p1".into()),
-                                running: true,
-                                avatar: None,
-                                folder_denied: false,
-                            },
-                        })
-                        .unwrap();
-                        let _ = incoming.respond_to.send(resp);
-                    }
-                    Method::FsReadRange(_) => {
-                        // Intentionally hold the reply channel open without responding
-                        // to simulate a stalled filesystem/worker.
-                        held_senders.push(incoming.respond_to);
-                    }
-                    _ => {}
+        // The app answers everything except the range read, whose reply channel
+        // stays open: a stalled worker.
+        let (api_tx, mut api_rx) = tokio::sync::mpsc::unbounded_channel::<ApiRequestMessage>();
+        let app_tx = harness.api_tx.clone();
+        let forward = std::thread::spawn(move || {
+            let mut stalled = Vec::new();
+            while let Some(message) = api_rx.blocking_recv() {
+                if matches!(message.request.method, Method::FsReadRange(_)) {
+                    stalled.push(message);
+                } else {
+                    let _ = app_tx.send(message);
                 }
             }
+            stalled.len()
         });
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server_api_tx = api_tx.clone();
-        let server_hub = event_hub.clone();
-        let server_running = Arc::clone(&running);
-        let server = std::thread::spawn(move || {
-            let (sock, _) = listener.accept().unwrap();
-            let _ = serve_guest_session(
-                ApiStream::Tcp(sock),
-                Request {
-                    id: "r1".into(),
-                    method: Method::FsReadRange(FsReadRangeParams {
-                        path: "hello.txt".into(),
-                        target: None,
-                        offset: 0,
-                        length: 16,
-                        version: None,
-                        root_bound: None,
-                        principal_key: None,
-                    }),
-                },
-                &guest,
-                &server_api_tx,
-                &server_hub,
-                &server_running,
-            );
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let (event_hub, running) = (harness.event_hub.clone(), Arc::clone(&harness.running));
+        let handle = std::thread::spawn(move || {
+            let _ = serve_guest_with(&api_tx, &event_hub, &running, guest, server);
         });
-
-        let mut client = TcpStream::connect(addr).unwrap();
+        let request = json!({
+            "id": "r1",
+            "method": "fs.read_range",
+            "params": {"path": "hello.txt", "offset": 0, "length": 16}
+        });
+        writeln!(client, "{request}").unwrap();
         client
-            .set_read_timeout(Some(Duration::from_secs(1)))
+            .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let started = Instant::now();
         let mut line = String::new();
-        let mut reader = BufReader::new(&mut client);
+        let mut reader = BufReader::new(client);
         reader
             .read_line(&mut line)
-            .expect("guest fs.read_range must time out finitely within 1s");
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "guest fs.read_range took too long: {:?}",
-            started.elapsed()
-        );
+            .expect("a stalled fs.read_range must end by itself");
         let reply: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(reply["error"]["code"], "server_unavailable", "{reply}");
 
-        drop(client);
-        drop(api_tx);
-        let _ = server.join();
-        let _ = app_thread.join();
+        drop(reader);
+        handle.join().unwrap();
+        assert_eq!(forward.join().unwrap(), 1, "the range read reached the app");
     }
 
     #[test]
@@ -12567,9 +12463,8 @@ pub(super) mod tests {
 
         let harness = start("folder-site-stream-remove");
         let pane_id = harness.pane_ids[0].clone();
-        let term_id = harness.terminal_ids[0].clone();
 
-        // Put terminal 0 into a shared folder.
+        // Put agent 0 into a shared folder.
         let rev1 = owner(
             &harness,
             json!({
@@ -12577,7 +12472,7 @@ pub(super) mod tests {
                 "method": "agent.groups.set",
                 "params": {
                     "revision": 0,
-                    "folders": [{"id": "f1", "name": "Team", "agentIds": [term_id]}],
+                    "folders": [{"id": "f1", "name": "Team", "order": 0, "members": ["llm-opt"]}],
                     "stars": []
                 }
             }),

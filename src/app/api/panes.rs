@@ -2102,7 +2102,7 @@ impl App {
                 data: EventData::TabCreated { tab: tab.clone() },
             });
         }
-        if previous_pane_id != pane.id {
+        if previous_pane_id != pane.pane_id {
             self.state.close_pane_sites([previous_pane_id.clone()]);
         }
         self.emit_event(EventEnvelope {
