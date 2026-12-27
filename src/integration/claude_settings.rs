@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use jsonc_parser::ast::{Array as AstArray, Object as AstObject, Value as AstValue};
 use jsonc_parser::common::Ranged;
@@ -11,8 +11,9 @@ use serde_json::{json as serde_json_value, Map, Value};
 use super::command::hook_command;
 use super::config_edit::{
     ensure_command_hook, ensure_hooks_object, hook_command_variants, hooks_object_if_present,
-    is_matching_command_hook,
+    is_matching_command_hook, session_hook_scripts,
 };
+use super::CLAUDE_HOOK_INSTALL_NAME;
 
 // Claude's documented SessionStart sources. Grok imports Claude hooks but uses
 // `new`/`load`; filter before it starts an unnecessary hook process.
@@ -94,23 +95,12 @@ pub(crate) fn install(content: &str, settings_path: &Path, hook_path: &Path) -> 
     )
 }
 
-/// Whether these settings run the hook at `hook_path` when a session starts.
-pub(crate) fn runs_session_hook(content: &str, hook_path: &Path) -> bool {
-    let Ok(settings) = serde_json::from_str::<Value>(content) else {
-        return false;
-    };
-    let commands = hook_command_variants(hook_path, Some("session"));
-    settings["hooks"]["SessionStart"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| entry["hooks"].as_array())
-        .flatten()
-        .any(|hook| {
-            commands
-                .iter()
-                .any(|command| is_matching_command_hook(hook, command))
-        })
+/// The working herdr hooks these settings run when a session starts. Settings
+/// that do not parse run none.
+pub(crate) fn session_hooks(content: &str) -> Vec<PathBuf> {
+    serde_json::from_str::<Value>(content)
+        .map(|settings| session_hook_scripts(&settings, CLAUDE_HOOK_INSTALL_NAME))
+        .unwrap_or_default()
 }
 
 pub(crate) fn uninstall(

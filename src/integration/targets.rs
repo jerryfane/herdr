@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Map, Value};
 
 use super::claude_settings::{
-    install as install_claude_settings, runs_session_hook, uninstall as uninstall_claude_settings,
+    install as install_claude_settings, session_hooks as claude_session_hooks,
+    uninstall as uninstall_claude_settings,
 };
 use super::command::hook_command;
 #[cfg(windows)]
@@ -18,6 +19,7 @@ use super::config_edit::{
     ensure_hooks_object, ensure_simple_command_hook, hooks_object_if_present,
     remove_direct_hook_commands, remove_flat_command_hook, remove_hermes_plugin_enabled,
     remove_hook_commands, remove_kimi_config_block, remove_simple_command_hook,
+    session_hook_scripts,
 };
 use super::config_file::{check_config_targets, write_config};
 use super::env::{
@@ -128,20 +130,11 @@ pub(crate) fn install_claude() -> io::Result<ClaudeInstallPaths> {
 }
 
 /// Whether a Claude started in the config home `dir` reports its session: its
-/// settings run herdr's hook, its own copy or, when the settings are shared
-/// with the default home, that home's copy.
+/// settings run a working herdr hook, its own copy or, when homes share the
+/// settings, another home's.
 pub(crate) fn claude_session_hook_installed(dir: &Path) -> bool {
-    let Ok(settings) = fs::read_to_string(dir.join("settings.json")) else {
-        return false;
-    };
-    [
-        Some(dir.to_path_buf()),
-        crate::config::default_config_dir("claude"),
-    ]
-    .into_iter()
-    .flatten()
-    .map(|home| home.join("hooks").join(CLAUDE_HOOK_INSTALL_NAME))
-    .any(|hook_path| hook_path.is_file() && runs_session_hook(&settings, &hook_path))
+    fs::read_to_string(dir.join("settings.json"))
+        .is_ok_and(|settings| !claude_session_hooks(&settings).is_empty())
 }
 
 pub(crate) fn install_claude_in(dir: &Path) -> io::Result<ClaudeInstallPaths> {
@@ -166,7 +159,16 @@ pub(crate) fn install_claude_in(dir: &Path) -> io::Result<ClaudeInstallPaths> {
     } else {
         "{}".to_string()
     };
-    let updated_settings = install_claude_settings(&existing_settings, &settings_path, &hook_path)?;
+    // Homes that share these settings must not each add a hook: every session
+    // would be reported once per hook.
+    let mut updated_settings = existing_settings.clone();
+    for other in claude_session_hooks(&existing_settings) {
+        if other != hook_path {
+            updated_settings =
+                uninstall_claude_settings(&updated_settings, &settings_path, &other)?;
+        }
+    }
+    let updated_settings = install_claude_settings(&updated_settings, &settings_path, &hook_path)?;
     remove_legacy_bash_hook_file(&hook_path)?;
 
     if updated_settings != existing_settings {
@@ -202,12 +204,17 @@ pub(crate) fn install_codex() -> io::Result<CodexInstallPaths> {
         json!({})
     };
 
+    // As for Claude: homes that share this file must not each add a hook.
+    let session_hooks = session_hook_scripts(&hooks_file, CODEX_HOOK_INSTALL_NAME);
     let hooks = ensure_hooks_object(
         &mut hooks_file,
         &hooks_path,
         "codex hooks file",
         "codex hooks file hooks",
     )?;
+    for script in &session_hooks {
+        remove_hook_commands(hooks, "SessionStart", script, Some("session"))?;
+    }
     remove_hook_commands(hooks, "PermissionRequest", &hook_path, Some("blocked"))?;
     remove_hook_commands(hooks, "SessionStart", &hook_path, Some("idle"))?;
     remove_hook_commands(hooks, "UserPromptSubmit", &hook_path, Some("working"))?;
