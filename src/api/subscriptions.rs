@@ -20,16 +20,24 @@ use crate::api::{ApiRequestSender, EventHub};
 const ALL_PANES_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
 
 /// True for an `events.subscribe` naming an owner-only event stream:
-/// `prompt_log.changed` follows the owner's prompt log, which only the owner
-/// may read (`prompt_log.list`), so fenced and federation callers are refused.
+/// - `prompt_log.changed` follows the owner's prompt log, which only the owner
+///   may read (`prompt_log.list`),
+/// - `site.list_changed` drives local loopback port discovery and announces
+///   local dev sites, which federation peers and fenced callers may not use.
+///
+/// `agent.files_changed` is intentionally NOT owner-only: federation peers
+/// (`Observe`) and fenced agents (`Read`) may already read `agent.transcript`
+/// and `agent.files` for any local agent.
 pub(crate) fn owner_only_subscription(method: &Method) -> bool {
     let Method::EventsSubscribe(params) = method else {
         return false;
     };
-    params
-        .subscriptions
-        .iter()
-        .any(|subscription| matches!(subscription, Subscription::PromptLogChanged {}))
+    params.subscriptions.iter().any(|subscription| {
+        matches!(
+            subscription,
+            Subscription::PromptLogChanged {} | Subscription::SiteListChanged { .. }
+        )
+    })
 }
 
 /// Open `agent.background_work_changed` subscriptions. While any is open the
@@ -1777,6 +1785,30 @@ mod tests {
         assert!(
             tick().is_empty(),
             "the snapshot must not repeat a hub event"
+        );
+    }
+
+    #[test]
+    fn attack_owner_only_subscription_blocks_site_list_changed_and_allows_agent_files_changed() {
+        let req = |json: &str| {
+            serde_json::from_str::<Request>(json)
+                .unwrap_or_else(|err| panic!("{json}: {err}"))
+                .method
+        };
+        assert!(owner_only_subscription(&req(
+            r#"{"id":"1","method":"events.subscribe","params":{"subscriptions":[{"type":"site.list_changed"}]}}"#
+        )));
+        assert!(owner_only_subscription(&req(
+            r#"{"id":"2","method":"events.subscribe","params":{"subscriptions":[{"type":"site.list_changed","pane_id":"w1:p1"}]}}"#
+        )));
+        assert!(owner_only_subscription(&req(
+            r#"{"id":"3","method":"events.subscribe","params":{"subscriptions":[{"type":"prompt_log.changed"}]}}"#
+        )));
+        assert!(
+            !owner_only_subscription(&req(
+                r#"{"id":"4","method":"events.subscribe","params":{"subscriptions":[{"type":"agent.files_changed"}]}}"#
+            )),
+            "agent.files_changed matches agent.transcript and stays allowed for federation/fenced callers"
         );
     }
 }

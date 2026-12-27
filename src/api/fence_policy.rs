@@ -74,7 +74,8 @@ pub(crate) fn fenced_access(method: &Method) -> FencedAccess {
         // The internal open handshake of a fenced input stream is checked as an
         // own-pane request (it validates the pane without writing to it).
         Method::PaneInputStreamOpen(p) => Own(Pane(Some(p.pane_id.clone()))),
-        // The prompt log is owner-only; so is the event announcing it.
+        // Owner-only event streams (`prompt_log.changed`, `site.list_changed`)
+        // are denied to fenced callers.
         other if super::subscriptions::owner_only_subscription(other) => FencedAccess::Denied,
         other => access_by_name(other.operation().name),
     }
@@ -352,6 +353,28 @@ mod topic_tests {
         assert_eq!(
             access(
                 r#"{"id":"4","method":"events.subscribe","params":{"subscriptions":[{"type":"workspace.created"}]}}"#
+            ),
+            FencedAccess::Read
+        );
+    }
+
+    #[test]
+    fn attack_fenced_caller_denied_site_list_changed_and_allowed_agent_files_changed() {
+        assert_eq!(
+            access(
+                r#"{"id":"1","method":"events.subscribe","params":{"subscriptions":[{"type":"site.list_changed"}]}}"#
+            ),
+            FencedAccess::Denied
+        );
+        assert_eq!(
+            access(
+                r#"{"id":"2","method":"events.subscribe","params":{"subscriptions":[{"type":"site.list_changed","pane_id":"w1:p1"}]}}"#
+            ),
+            FencedAccess::Denied
+        );
+        assert_eq!(
+            access(
+                r#"{"id":"3","method":"events.subscribe","params":{"subscriptions":[{"type":"agent.files_changed"}]}}"#
             ),
             FencedAccess::Read
         );

@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Mutex, OnceLock};
 
 use base64::Engine as _;
 
@@ -18,36 +19,64 @@ pub(crate) const MAX_RANGE_BYTES: u64 = 1024 * 1024;
 /// Maximum prefix bytes read by `fs.stat_file` to sniff MIME type.
 const MIME_SNIFF_BYTES: usize = 4096;
 
-/// Maximum concurrent deferred `fs.stat_file` / `fs.read_range` worker threads.
+/// Maximum concurrent deferred `fs.stat_file` / `fs.read_range` worker threads
+/// across the whole server process.
 const MAX_IN_FLIGHT_FS_RANGE: usize = 16;
 
-static IN_FLIGHT_FS_RANGE: AtomicUsize = AtomicUsize::new(0);
+/// Maximum concurrent deferred `fs.stat_file` / `fs.read_range` worker threads
+/// held by any single guest or owner-browser principal at once.
+const MAX_IN_FLIGHT_FS_RANGE_PER_PRINCIPAL: usize = 4;
 
-struct InFlightFsRangeGuard;
+#[derive(Default)]
+struct FsRangeSlots {
+    total: usize,
+    by_principal: HashMap<String, usize>,
+}
+
+fn fs_range_slots() -> &'static Mutex<FsRangeSlots> {
+    static SLOTS: OnceLock<Mutex<FsRangeSlots>> = OnceLock::new();
+    SLOTS.get_or_init(|| Mutex::new(FsRangeSlots::default()))
+}
+
+struct InFlightFsRangeGuard {
+    principal: Option<String>,
+}
 
 impl InFlightFsRangeGuard {
-    fn try_acquire() -> Option<Self> {
-        let mut current = IN_FLIGHT_FS_RANGE.load(Ordering::Acquire);
-        loop {
-            if current >= MAX_IN_FLIGHT_FS_RANGE {
+    fn try_acquire(principal: Option<String>) -> Option<Self> {
+        let mut slots = fs_range_slots()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slots.total >= MAX_IN_FLIGHT_FS_RANGE {
+            return None;
+        }
+        if let Some(ref key) = principal {
+            let count = slots.by_principal.get(key).copied().unwrap_or(0);
+            if count >= MAX_IN_FLIGHT_FS_RANGE_PER_PRINCIPAL {
                 return None;
             }
-            match IN_FLIGHT_FS_RANGE.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Some(Self),
-                Err(next) => current = next,
-            }
+            *slots.by_principal.entry(key.clone()).or_insert(0) += 1;
         }
+        slots.total += 1;
+        Some(Self { principal })
     }
 }
 
 impl Drop for InFlightFsRangeGuard {
     fn drop(&mut self) {
-        IN_FLIGHT_FS_RANGE.fetch_sub(1, Ordering::AcqRel);
+        let mut slots = fs_range_slots()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        slots.total = slots.total.saturating_sub(1);
+        if let Some(ref key) = self.principal {
+            if let Some(count) = slots.by_principal.get_mut(key) {
+                if *count <= 1 {
+                    slots.by_principal.remove(key);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
     }
 }
 
@@ -116,7 +145,7 @@ impl App {
                             return true;
                         }
                     };
-                let Some(guard) = InFlightFsRangeGuard::try_acquire() else {
+                let Some(guard) = InFlightFsRangeGuard::try_acquire(params.principal_key) else {
                     let _ = respond_to.send(encode_error(
                         id,
                         "busy",
@@ -155,7 +184,8 @@ impl App {
                             return true;
                         }
                     };
-                let Some(guard) = InFlightFsRangeGuard::try_acquire() else {
+                let Some(guard) = InFlightFsRangeGuard::try_acquire(params.principal_key.clone())
+                else {
                     let _ = respond_to.send(encode_error(
                         id,
                         "busy",
@@ -358,10 +388,12 @@ fn open_canonical_file(canonical: &Path) -> std::io::Result<File> {
 
     // `canonical` is already canonicalized, so the final component must not be
     // a symlink. `O_NOFOLLOW` fails closed if the leaf was swapped to a symlink
-    // between `canonicalize` and `open`.
+    // between `canonicalize` and `open`, and `O_NONBLOCK` ensures opening a
+    // FIFO (with no writer) or blocking special file never hangs a worker
+    // thread before `fstat` rejects `!metadata.is_file()`.
     std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(canonical)
 }
 
@@ -881,6 +913,7 @@ mod tests {
                 path: path_str.clone(),
                 target: None,
                 root_bound: None,
+                principal_key: None,
             }),
         );
         assert_eq!(stat["result"]["type"], "file_stat", "{stat}");
@@ -900,6 +933,7 @@ mod tests {
                 length: 5 * 1024 * 1024,
                 version: Some(version.clone()),
                 root_bound: None,
+                principal_key: None,
             }),
         );
         assert_eq!(piece_head["result"]["type"], "file_range", "{piece_head}");
@@ -925,6 +959,7 @@ mod tests {
                 length: split as u64,
                 version: Some(version.clone()),
                 root_bound: None,
+                principal_key: None,
             }),
         );
         let p2 = call(
@@ -936,6 +971,7 @@ mod tests {
                 length: (mid_sentinel.len() - split) as u64,
                 version: Some(version.clone()),
                 root_bound: None,
+                principal_key: None,
             }),
         );
         let mut joined = base64::engine::general_purpose::STANDARD
@@ -960,6 +996,7 @@ mod tests {
                 length: 1024,
                 version: Some(version.clone()),
                 root_bound: None,
+                principal_key: None,
             }),
         );
         let tail_bytes = base64::engine::general_purpose::STANDARD
@@ -979,6 +1016,7 @@ mod tests {
                     length: 64,
                     version: Some(version.clone()),
                     root_bound: None,
+                    principal_key: None,
                 }),
             );
             assert_eq!(at_end["result"]["offset"], past);
@@ -1005,6 +1043,7 @@ mod tests {
                 path: path_str.clone(),
                 target: None,
                 root_bound: None,
+                principal_key: None,
             }),
         );
         assert_eq!(stat["result"]["mime"], "application/pdf");
@@ -1020,6 +1059,7 @@ mod tests {
                 length: 9,
                 version: Some(v1.clone()),
                 root_bound: None,
+                principal_key: None,
             }),
         );
         assert_eq!(p1["result"]["type"], "file_range", "{p1}");
@@ -1035,6 +1075,7 @@ mod tests {
                 length: 16,
                 version: Some(v1.clone()),
                 root_bound: None,
+                principal_key: None,
             }),
         );
         assert_eq!(err_mod["error"]["code"], "file_changed", "{err_mod}");
@@ -1046,6 +1087,7 @@ mod tests {
                 path: path_str.clone(),
                 target: None,
                 root_bound: None,
+                principal_key: None,
             }),
         );
         let v2 = stat2["result"]["version"].as_str().unwrap().to_string();
@@ -1068,6 +1110,7 @@ mod tests {
                 length: 16,
                 version: Some(v2),
                 root_bound: None,
+                principal_key: None,
             }),
         );
         assert_eq!(err_swap["error"]["code"], "file_changed", "{err_swap}");
@@ -1158,6 +1201,7 @@ mod tests {
                     path: path.clone(),
                     target: target.clone(),
                     root_bound: None,
+                    principal_key: None,
                 }),
             );
             let range_res = call(
@@ -1169,6 +1213,7 @@ mod tests {
                     length: 64,
                     version: None,
                     root_bound: None,
+                    principal_key: None,
                 }),
             );
 
@@ -1293,6 +1338,7 @@ mod tests {
                 length: 64,
                 version: None,
                 root_bound: Some(canon_root.clone()),
+                principal_key: None,
             },
         ))
         .unwrap();
@@ -1315,6 +1361,7 @@ mod tests {
                 length: 64,
                 version: None,
                 root_bound: Some(canon_root.clone()),
+                principal_key: None,
             },
         ))
         .unwrap();
@@ -1333,16 +1380,134 @@ mod tests {
         let inside_handle = File::open(&safe_file).unwrap();
         assert!(verify_opened_handle_in_root(&inside_handle, &canon_root).is_ok());
 
-        // 4. Wire deserialization cannot inject or override `root_bound`.
+        // 4. Wire deserialization cannot inject or override `root_bound` or `principal_key`.
         let wire: FsReadRangeParams = serde_json::from_value(serde_json::json!({
             "path": "ok.txt",
             "offset": 0,
             "length": 16,
-            "root_bound": "/tmp"
+            "root_bound": "/tmp",
+            "principal_key": "guest:forged"
         }))
         .unwrap();
         assert!(wire.root_bound.is_none());
+        assert!(wire.principal_key.is_none());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attack_fifo_does_not_block_fs_stat_or_read_range() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::time::Duration;
+
+        let dir = temp_dir("fifo-nonblock");
+        let fifo = dir.join("hang.fifo");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+        let app = test_app();
+        let fifo_str = fifo.to_string_lossy().into_owned();
+
+        let (stat_tx, stat_rx) = std::sync::mpsc::channel();
+        assert!(app.handle_deferred_fs_range_request(
+            Request {
+                id: "fifo-stat".into(),
+                method: Method::FsStatFile(FsStatFileParams {
+                    path: fifo_str.clone(),
+                    target: None,
+                    root_bound: None,
+                    principal_key: Some("guest:fifo-test".into()),
+                }),
+            },
+            stat_tx,
+        ));
+        let stat_raw = stat_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("fs.stat_file must not block on a FIFO without a writer");
+        let stat: Value = serde_json::from_str(&stat_raw).unwrap();
+        assert_eq!(stat["error"]["code"], "not_a_file", "{stat}");
+
+        let (range_tx, range_rx) = std::sync::mpsc::channel();
+        assert!(app.handle_deferred_fs_range_request(
+            Request {
+                id: "fifo-range".into(),
+                method: Method::FsReadRange(FsReadRangeParams {
+                    path: fifo_str,
+                    target: None,
+                    offset: 0,
+                    length: 64,
+                    version: None,
+                    root_bound: None,
+                    principal_key: Some("guest:fifo-test".into()),
+                }),
+            },
+            range_tx,
+        ));
+        let range_raw = range_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("fs.read_range must not block on a FIFO without a writer");
+        let range: Value = serde_json::from_str(&range_raw).unwrap();
+        assert_eq!(range["error"]["code"], "not_a_file", "{range}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attack_fs_range_per_principal_cap_is_four_while_other_principals_proceed() {
+        let dir = temp_dir("principal-cap");
+        let file = dir.join("sample.txt");
+        std::fs::write(&file, b"hello").unwrap();
+
+        let principal_a = format!("guest:cap-a-{}", std::process::id());
+        let principal_b = format!("owner:cap-b-{}", std::process::id());
+
+        let mut held_a = Vec::new();
+        for _ in 0..MAX_IN_FLIGHT_FS_RANGE_PER_PRINCIPAL {
+            held_a.push(
+                InFlightFsRangeGuard::try_acquire(Some(principal_a.clone()))
+                    .expect("principal A should acquire up to 4 slots"),
+            );
+        }
+
+        // 5th concurrent request from principal A is refused with `busy`.
+        assert!(
+            InFlightFsRangeGuard::try_acquire(Some(principal_a.clone())).is_none(),
+            "principal A must be capped at 4 concurrent slots"
+        );
+        let app = test_app();
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(app.handle_deferred_fs_range_request(
+            Request {
+                id: "cap-busy".into(),
+                method: Method::FsStatFile(FsStatFileParams {
+                    path: file.to_string_lossy().into_owned(),
+                    target: None,
+                    root_bound: None,
+                    principal_key: Some(principal_a.clone()),
+                }),
+            },
+            tx,
+        ));
+        let busy: Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
+        assert_eq!(busy["error"]["code"], "busy", "{busy}");
+
+        // Another principal and a direct owner caller can still acquire slots.
+        let other = InFlightFsRangeGuard::try_acquire(Some(principal_b))
+            .expect("another principal must not be blocked by principal A");
+        let direct = InFlightFsRangeGuard::try_acquire(None)
+            .expect("direct owner caller must not be blocked by principal A");
+        drop(other);
+        drop(direct);
+
+        // Dropping one of principal A's guards frees a slot for principal A.
+        held_a.pop();
+        let freed = InFlightFsRangeGuard::try_acquire(Some(principal_a))
+            .expect("dropping a guard must free a slot for principal A");
+        drop(freed);
+        drop(held_a);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
