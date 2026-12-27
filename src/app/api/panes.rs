@@ -3574,10 +3574,8 @@ mod tests {
             .unwrap();
             let response = app.handle_pane_report_agent("report".into(), params);
             let _: SuccessResponse = serde_json::from_str(&response).unwrap();
-            let kept = app.state.terminals[&terminal_id]
-                .turn_completion_context()
-                .message;
-            assert_eq!(kept, Some(shown));
+            let authority = app.state.terminals[&terminal_id].hook_authority.as_ref();
+            assert_eq!(authority.unwrap().message, Some(shown));
         }
     }
 
