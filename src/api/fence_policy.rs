@@ -205,6 +205,12 @@ mod tests {
             "guest.invite.create",
             "workspace.close",
             "tab.close",
+            "site.list",
+            "site.open_port",
+            "site.http",
+            "site.http.stream",
+            "site.ws.open",
+            "site.close",
         ] {
             assert_eq!(access_by_name(name), FencedAccess::Denied, "{name}");
         }

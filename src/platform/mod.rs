@@ -6,6 +6,25 @@
 #[cfg(unix)]
 pub(crate) mod ssh_agent;
 
+/// One live loopback TCP listener discovered for a pane (`site.list`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LoopbackListener {
+    pub(crate) pid: u32,
+    pub(crate) start_time_token: u64,
+    pub(crate) addr: std::net::IpAddr,
+    pub(crate) port: u16,
+    pub(crate) process_name: Option<String>,
+    pub(crate) source: crate::api::schema::SiteSource,
+}
+
+/// Inputs used to match loopback listeners to one pane.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PaneSiteQuery<'a> {
+    pub(crate) pane_root_pid: Option<u32>,
+    pub(crate) site_token: Option<&'a str>,
+    pub(crate) socket_path: Option<&'a str>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 // Native adapters construct only the event classifications their OS can report.
 #[allow(dead_code)]

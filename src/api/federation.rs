@@ -350,6 +350,22 @@ mod tests {
     }
 
     #[test]
+    fn site_methods_are_denied_to_every_peer() {
+        for method in [
+            "site.list",
+            "site.open_port",
+            "site.http",
+            "site.http.stream",
+            "site.ws.open",
+            "site.close",
+        ] {
+            let policy = federation_method_policy(method);
+            assert_eq!(policy.access, FederationAccess::Denied, "{method}");
+            assert!(!policy.outbound_routable, "{method}");
+        }
+    }
+
+    #[test]
     fn hello_round_trips_to_the_exact_wire_shape() {
         let line = FederationHello::new("s3cret").to_line().unwrap();
         assert_eq!(

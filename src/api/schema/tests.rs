@@ -1346,6 +1346,7 @@ fn success_response_round_trips() {
                 guest_tools: false,
                 mcp_grants: false,
                 gitmoot_message_show: false,
+                site_proxy: false,
             }),
         },
     };
@@ -2374,6 +2375,124 @@ fn pane_show_tool_and_capability_round_trip() {
                 "tool": "terminal",
                 "terminal_id": "w1:p2",
                 "requested_at_ms": 1_700_000_000_000u64,
+            }
+        })
+    );
+    assert_eq!(serde_json::from_value::<EventEnvelope>(json).unwrap(), env);
+}
+
+#[test]
+fn site_proxy_schema_and_capability_round_trip() {
+    let mut caps =
+        serde_json::to_value(crate::api::server::default_capabilities().unwrap()).unwrap();
+    assert!(caps.get("site_proxy").is_some());
+    caps.as_object_mut().unwrap().remove("site_proxy");
+    let parsed: ServerCapabilities = serde_json::from_value(caps).unwrap();
+    assert!(!parsed.site_proxy);
+
+    let list_req: Request = serde_json::from_value(serde_json::json!({
+        "id": "s1",
+        "method": "site.list",
+        "params": { "target": "w1:p1" }
+    }))
+    .unwrap();
+    assert_eq!(
+        list_req.method,
+        Method::SiteList(SiteListParams {
+            target: Some("w1:p1".into()),
+        })
+    );
+
+    let open_port_req: Request = serde_json::from_value(serde_json::json!({
+        "id": "s2",
+        "method": "site.open_port",
+        "params": { "pane_id": "w1:p1", "port": 5173 }
+    }))
+    .unwrap();
+    assert_eq!(
+        open_port_req.method,
+        Method::SiteOpenPort(SiteOpenPortParams {
+            pane_id: "w1:p1".into(),
+            port: 5173,
+        })
+    );
+
+    let http_req: Request = serde_json::from_value(serde_json::json!({
+        "id": "s3",
+        "method": "site.http",
+        "params": {
+            "pane_id": "w1:p1",
+            "site_id": "site_1",
+            "method": "GET",
+            "path": "/index.html"
+        }
+    }))
+    .unwrap();
+    assert!(matches!(http_req.method, Method::SiteHttp(_)));
+
+    let stream_req: Request = serde_json::from_value(serde_json::json!({
+        "id": "s4",
+        "method": "site.http.stream",
+        "params": {
+            "pane_id": "w1:p1",
+            "site_id": "site_1",
+            "method": "GET",
+            "path": "/events",
+            "download": true
+        }
+    }))
+    .unwrap();
+    assert!(matches!(stream_req.method, Method::SiteHttpStream(_)));
+
+    let ws_req: Request = serde_json::from_value(serde_json::json!({
+        "id": "s5",
+        "method": "site.ws.open",
+        "params": {
+            "pane_id": "w1:p1",
+            "site_id": "site_1",
+            "path": "/ws",
+            "subprotocols": ["vite-hmr"]
+        }
+    }))
+    .unwrap();
+    assert!(matches!(ws_req.method, Method::SiteWsOpen(_)));
+
+    let close_req: Request = serde_json::from_value(serde_json::json!({
+        "id": "s6",
+        "method": "site.close",
+        "params": { "pane_id": "w1:p1", "site_id": "site_1" }
+    }))
+    .unwrap();
+    assert!(matches!(close_req.method, Method::SiteClose(_)));
+
+    let sub: Subscription = serde_json::from_value(serde_json::json!({
+        "type": "site.list_changed",
+        "pane_id": "w1:p1"
+    }))
+    .unwrap();
+    assert_eq!(
+        sub,
+        Subscription::SiteListChanged {
+            pane_id: Some("w1:p1".into())
+        }
+    );
+
+    let env = EventEnvelope {
+        event: EventKind::SiteListChanged,
+        data: EventData::SiteListChanged {
+            pane_id: "w1:p1".into(),
+            revision: 3,
+        },
+    };
+    let json = serde_json::to_value(&env).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "event": "site_list_changed",
+            "data": {
+                "type": "site_list_changed",
+                "pane_id": "w1:p1",
+                "revision": 3,
             }
         })
     );

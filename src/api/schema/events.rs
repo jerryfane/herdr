@@ -131,6 +131,13 @@ pub enum Subscription {
     /// (servers advertising `pane_show_tool`).
     #[serde(rename = "pane.tool_requested")]
     PaneToolRequested {},
+    /// The list of local loopback sites for a pane changed (servers advertising
+    /// `site_proxy`). Omitting `pane_id` watches all local panes.
+    #[serde(rename = "site.list_changed")]
+    SiteListChanged {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pane_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -275,6 +282,7 @@ pub enum EventKind {
     PaneWoke,
     PaneWakeFailed,
     PaneToolRequested,
+    SiteListChanged,
 }
 
 impl EventKind {
@@ -314,6 +322,7 @@ impl EventKind {
             EventKind::PaneWoke => "pane.woke",
             EventKind::PaneWakeFailed => "pane.wake_failed",
             EventKind::PaneToolRequested => "pane.tool_requested",
+            EventKind::SiteListChanged => "site.list_changed",
         }
     }
 }
@@ -354,6 +363,7 @@ pub const KNOWN_EVENT_KINDS: &[EventKind] = &[
     EventKind::PaneWoke,
     EventKind::PaneWakeFailed,
     EventKind::PaneToolRequested,
+    EventKind::SiteListChanged,
 ];
 
 pub const PLUGIN_HOOK_EVENT_KINDS: &[EventKind] = &[
@@ -809,5 +819,11 @@ pub enum EventData {
         terminal_id: Option<String>,
         /// Unix timestamp in milliseconds when the request was emitted.
         requested_at_ms: u64,
+    },
+    /// The list of local loopback sites for `pane_id` changed
+    /// (`site.list_changed`).
+    SiteListChanged {
+        pane_id: String,
+        revision: u64,
     },
 }

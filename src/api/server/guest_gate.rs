@@ -805,7 +805,33 @@ fn guest_allows_tool_requested_payload(
             .as_deref()
             .is_some_and(|tid| matches!(resolve_target(guest, tid, api_tx), TargetState::Live(_)));
     }
+    if *tool == crate::api::schema::PaneToolKind::Browser {
+        return guest.shares_sites();
+    }
     true
+}
+
+/// Filter subscription events for a guest: `pane.tool_requested` (with
+/// `browser` gated on `share_sites`) and `site.list_changed` (gated on
+/// `share_sites` and strictly scoped to a live granted pane).
+fn guest_allows_subscription_payload(
+    guest: &GuestPrincipal,
+    api_tx: &ApiRequestSender,
+    payload: &crate::api::schema::SubscriptionStreamPayload,
+) -> bool {
+    let crate::api::schema::SubscriptionStreamPayload::Event(envelope) = payload else {
+        return false;
+    };
+    match &envelope.data {
+        crate::api::schema::EventData::PaneToolRequested { .. } => {
+            guest_allows_tool_requested_payload(guest, api_tx, payload)
+        }
+        crate::api::schema::EventData::SiteListChanged { pane_id, .. } => {
+            guest.shares_sites()
+                && matches!(resolve_target(guest, pane_id, api_tx), TargetState::Live(_))
+        }
+        _ => false,
+    }
 }
 
 /// A guest's `agent.topics.*` reply: the agent's topics or the outcome of
@@ -1877,7 +1903,19 @@ fn serve_request(
                 None,
                 None,
             );
-            write_text_line_allow_disconnect(stream, &guest_reply(&id, &response, project_pong))
+            let shares_sites = guest.shares_sites();
+            write_text_line_allow_disconnect(
+                stream,
+                &guest_reply(&id, &response, |res| {
+                    let mut val = project_pong(res)?;
+                    if shares_sites {
+                        if let Some(caps) = val.get_mut("capabilities").and_then(|c| c.as_object_mut()) {
+                            caps.insert("site_proxy".into(), serde_json::Value::Bool(true));
+                        }
+                    }
+                    Some(val)
+                }),
+            )
         }
         Method::AgentList(_) => {
             if let Some(folder_id) = guest.grant.folder_id() {
@@ -2701,15 +2739,24 @@ fn serve_request(
             )
         }
         Method::EventsSubscribe(mut params) => {
+            let allow_sites = guest.shares_sites();
             if params.subscriptions.is_empty()
-                || !params.subscriptions.iter().all(|subscription| {
-                    matches!(
-                        subscription,
-                        crate::api::schema::Subscription::PaneToolRequested {}
-                    )
+                || !params.subscriptions.iter().all(|subscription| match subscription {
+                    crate::api::schema::Subscription::PaneToolRequested {} => true,
+                    crate::api::schema::Subscription::SiteListChanged { .. } => allow_sites,
+                    _ => false,
                 })
             {
                 return forbidden(stream);
+            }
+            if params.subscriptions.iter().any(|s| {
+                matches!(s, crate::api::schema::Subscription::SiteListChanged { .. })
+            }) {
+                super::site_proxy::ensure_site_watcher_started(
+                    api_tx.clone(),
+                    event_hub.clone(),
+                    running.clone(),
+                );
             }
             ends.set(true);
             params.local_only = true;
@@ -2726,7 +2773,7 @@ fn serve_request(
             };
             let mut event_filter =
                 |payload: &crate::api::schema::SubscriptionStreamPayload| -> bool {
-                    guest_allows_tool_requested_payload(guest, api_tx, payload)
+                    guest_allows_subscription_payload(guest, api_tx, payload)
                 };
             super::stream_subscriptions_watched_filtered(
                 stream,
@@ -3253,6 +3300,145 @@ fn serve_request(
             write_text_line_allow_disconnect(
                 stream,
                 &guest_reply(&id, &response, project_gram_sent),
+            )
+        }
+        // `site.open_port` is strictly owner-only (direct owner & TERMINAL scope),
+        // never callable by guests even when `share_sites` is true (spec §8.4, §9.10).
+        Method::SiteOpenPort(_) => return forbidden(stream),
+        Method::SiteList(params) if guest.shares_sites() => {
+            let target_str = match params.target.as_deref() {
+                Some(target) => target.to_string(),
+                None => {
+                    if guest.grant.is_folder() {
+                        return forbidden(stream);
+                    }
+                    guest.grant.terminal_id.clone()
+                }
+            };
+            let agent = match resolve_target(guest, &target_str, api_tx) {
+                TargetState::Forbidden => return forbidden(stream),
+                TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
+                TargetState::Live(agent) => agent,
+            };
+            if is_revoked(guest, live) {
+                return revoked(stream);
+            }
+            if !guest.shares_sites() {
+                return forbidden(stream);
+            }
+            let response = super::site_proxy::handle_site_list(
+                id,
+                crate::api::schema::SiteListParams {
+                    target: Some(agent.pane_id),
+                },
+                api_tx,
+            );
+            write_text_line_allow_disconnect(stream, &response)
+        }
+        Method::SiteHttp(mut params) if guest.shares_sites() => {
+            let agent = match resolve_target(guest, &params.pane_id, api_tx) {
+                TargetState::Forbidden => return forbidden(stream),
+                TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
+                TargetState::Live(agent) => agent,
+            };
+            if is_revoked(guest, live) {
+                return revoked(stream);
+            }
+            if !guest.shares_sites() {
+                return forbidden(stream);
+            }
+            params.pane_id = agent.pane_id;
+            let response = super::site_proxy::handle_site_http(id, params, api_tx);
+            write_text_line_allow_disconnect(stream, &response)
+        }
+        Method::SiteClose(mut params) if guest.shares_sites() => {
+            let agent = match resolve_target(guest, &params.pane_id, api_tx) {
+                TargetState::Forbidden => return forbidden(stream),
+                TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
+                TargetState::Live(agent) => agent,
+            };
+            if is_revoked(guest, live) {
+                return revoked(stream);
+            }
+            if !guest.shares_sites() {
+                return forbidden(stream);
+            }
+            params.pane_id = agent.pane_id;
+            let response = super::site_proxy::handle_site_close(id, params, event_hub);
+            write_text_line_allow_disconnect(stream, &response)
+        }
+        Method::SiteHttpStream(mut params) if guest.shares_sites() => {
+            let agent = match resolve_target(guest, &params.pane_id, api_tx) {
+                TargetState::Forbidden => return forbidden(stream),
+                TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
+                TargetState::Live(agent) => agent,
+            };
+            if is_revoked(guest, live) {
+                return revoked(stream);
+            }
+            if !guest.shares_sites() {
+                return forbidden(stream);
+            }
+            ends.set(true);
+            params.pane_id = agent.pane_id;
+            let mut last_check = Instant::now();
+            let mut stream_guard = |now: bool| -> Option<(String, String)> {
+                let due = now || last_check.elapsed() >= WATCH_INTERVAL;
+                if due {
+                    last_check = Instant::now();
+                }
+                if live.revoked() || (due && is_revoked(guest, live)) {
+                    return Some(("guest_revoked".into(), "guest access revoked".into()));
+                }
+                if due && !guest.shares_sites() {
+                    return Some(("guest_forbidden".into(), "site sharing disabled".into()));
+                }
+                None
+            };
+            super::site_proxy::serve_site_http_stream_ref(
+                stream,
+                id,
+                params,
+                api_tx,
+                running,
+                Some(&mut stream_guard),
+            )
+        }
+        Method::SiteWsOpen(mut params) if guest.shares_sites() => {
+            let agent = match resolve_target(guest, &params.pane_id, api_tx) {
+                TargetState::Forbidden => return forbidden(stream),
+                TargetState::Paused { .. } | TargetState::Gone => return paused(stream),
+                TargetState::Live(agent) => agent,
+            };
+            if is_revoked(guest, live) {
+                return revoked(stream);
+            }
+            if !guest.shares_sites() {
+                return forbidden(stream);
+            }
+            ends.set(true);
+            params.pane_id = agent.pane_id;
+            let mut last_check = Instant::now();
+            let mut stream_guard = |now: bool| -> Option<(String, String)> {
+                let due = now || last_check.elapsed() >= WATCH_INTERVAL;
+                if due {
+                    last_check = Instant::now();
+                }
+                if live.revoked() || (due && is_revoked(guest, live)) {
+                    return Some(("guest_revoked".into(), "guest access revoked".into()));
+                }
+                if due && !guest.shares_sites() {
+                    return Some(("guest_forbidden".into(), "site sharing disabled".into()));
+                }
+                None
+            };
+            super::site_proxy::serve_site_ws_ref(
+                stream,
+                id,
+                params,
+                api_tx,
+                running,
+                Some(&mut stream_guard),
             )
         }
         Method::GramList(params) if guest.shares_gram() => {
@@ -7144,6 +7330,122 @@ pub(super) mod tests {
 
         drop(reader);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn attack_9_and_section_9_10_guest_site_gates() {
+        let harness = start("site-gates");
+        let guest = harness.admit();
+        let granted_pane = harness.pane_ids[0].clone();
+
+        // 1. Default share_sites=false: every site.* method and site.list_changed is guest_forbidden.
+        for req in [
+            json!({"id": "s1", "method": "site.list", "params": {"target": granted_pane}}),
+            json!({"id": "s2", "method": "site.open_port", "params": {"pane_id": granted_pane, "port": 5173}}),
+            json!({"id": "s3", "method": "site.http", "params": {"pane_id": granted_pane, "site_id": "site_x", "method": "GET", "path": "/"}}),
+            json!({"id": "s4", "method": "site.ws.open", "params": {"pane_id": granted_pane, "site_id": "site_x", "path": "/ws"}}),
+            json!({"id": "s5", "method": "events.subscribe", "params": {"subscriptions": [{"type": "site.list_changed"}]}}),
+        ] {
+            let lines = harness.call(&guest, req.clone());
+            assert_eq!(code(&lines), "guest_forbidden", "{req} -> {lines:?}");
+        }
+
+        // 2. With share_sites=false, `pane.tool_requested { tool: "browser" }` must be dropped,
+        // while `files` is still delivered.
+        let (mut reader, handle) = harness.open(
+            &guest,
+            json!({
+                "id": "sub_browser_denied",
+                "method": "events.subscribe",
+                "params": {"subscriptions": [{"type": "pane.tool_requested"}]}
+            }),
+        );
+        let mut ack_line = String::new();
+        reader.read_line(&mut ack_line).unwrap();
+        harness.event_hub.push(crate::api::schema::EventEnvelope {
+            event: crate::api::schema::EventKind::PaneToolRequested,
+            data: crate::api::schema::EventData::PaneToolRequested {
+                pane_id: granted_pane.clone(),
+                tool: crate::api::schema::PaneToolKind::Browser,
+                path: None,
+                terminal_id: None,
+                requested_at_ms: 2001,
+            },
+        });
+        harness.event_hub.push(crate::api::schema::EventEnvelope {
+            event: crate::api::schema::EventKind::PaneToolRequested,
+            data: crate::api::schema::EventData::PaneToolRequested {
+                pane_id: granted_pane.clone(),
+                tool: crate::api::schema::PaneToolKind::Files,
+                path: None,
+                terminal_id: None,
+                requested_at_ms: 2002,
+            },
+        });
+        let mut ev_line = String::new();
+        reader.read_line(&mut ev_line).unwrap();
+        let ev: Value = serde_json::from_str(&ev_line).unwrap();
+        assert_eq!(
+            ev["data"]["tool"], "files",
+            "browser tool_requested must be dropped when share_sites=false: {ev}"
+        );
+        drop(reader);
+        handle.join().unwrap();
+
+        // 3. Enable share_sites=true: `site.open_port` is STILL guest_forbidden (spec §9.10),
+        // while `site.list_changed` and `browser` tool_requested are now delivered.
+        crate::guest::store::update_share_sites(&harness.dir.0, &guest.guest_id, true).unwrap();
+        let open_port_lines = harness.call(
+            &guest,
+            json!({"id": "s6", "method": "site.open_port", "params": {"pane_id": granted_pane, "port": 5173}}),
+        );
+        assert_eq!(
+            code(&open_port_lines),
+            "guest_forbidden",
+            "site.open_port must stay forbidden even with share_sites=true"
+        );
+
+        let (mut reader2, handle2) = harness.open(
+            &guest,
+            json!({
+                "id": "sub_browser_allowed",
+                "method": "events.subscribe",
+                "params": {"subscriptions": [
+                    {"type": "pane.tool_requested"},
+                    {"type": "site.list_changed"}
+                ]}
+            }),
+        );
+        let mut ack2 = String::new();
+        reader2.read_line(&mut ack2).unwrap();
+        harness.event_hub.push(crate::api::schema::EventEnvelope {
+            event: crate::api::schema::EventKind::PaneToolRequested,
+            data: crate::api::schema::EventData::PaneToolRequested {
+                pane_id: granted_pane.clone(),
+                tool: crate::api::schema::PaneToolKind::Browser,
+                path: None,
+                terminal_id: None,
+                requested_at_ms: 2003,
+            },
+        });
+        harness.event_hub.push(crate::api::schema::EventEnvelope {
+            event: crate::api::schema::EventKind::SiteListChanged,
+            data: crate::api::schema::EventData::SiteListChanged {
+                pane_id: granted_pane.clone(),
+                revision: 7,
+            },
+        });
+        let mut b_line = String::new();
+        reader2.read_line(&mut b_line).unwrap();
+        let bev: Value = serde_json::from_str(&b_line).unwrap();
+        assert_eq!(bev["data"]["tool"], "browser", "{bev}");
+        let mut sl_line = String::new();
+        reader2.read_line(&mut sl_line).unwrap();
+        let slev: Value = serde_json::from_str(&sl_line).unwrap();
+        assert_eq!(slev["event"], "site_list_changed", "{slev}");
+        assert_eq!(slev["data"]["pane_id"], granted_pane, "{slev}");
+        drop(reader2);
+        handle2.join().unwrap();
     }
 
     #[test]

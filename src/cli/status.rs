@@ -483,6 +483,7 @@ mod tests {
                 guest_tools: false,
                 mcp_grants: false,
                 gitmoot_message_show: false,
+                site_proxy: false,
             }),
         }
     }

@@ -163,6 +163,7 @@ fn invite_params(args: &[String]) -> Result<GuestInviteCreateParams, String> {
         machine_label_rev: None,
         ttl_secs,
         share_gram: parsed.flag("share-gram"),
+        share_sites: parsed.flag("share-sites"),
         machine,
     })
 }

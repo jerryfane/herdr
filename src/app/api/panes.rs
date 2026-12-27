@@ -639,7 +639,7 @@ impl App {
                 };
                 (None, Some(target_public_id))
             }
-            PaneToolKind::Files | PaneToolKind::Prompts => (None, None),
+            PaneToolKind::Files | PaneToolKind::Prompts | PaneToolKind::Browser => (None, None),
         };
 
         self.emit_event(EventEnvelope {
@@ -670,6 +670,58 @@ impl App {
         };
 
         encode_success(id, ResponseResult::PaneLayout { layout })
+    }
+
+    pub(super) fn handle_site_pane_query(
+        &self,
+        id: String,
+        params: crate::api::schema::SitePaneQueryParams,
+    ) -> String {
+        let mut panes = Vec::new();
+        if let Some(target) = params.target.as_deref() {
+            let resolved = self.parse_pane_id(target).or_else(|| {
+                self.state.workspaces.iter().enumerate().find_map(|(ws_idx, ws)| {
+                    ws.tabs.iter().find_map(|tab| {
+                        tab.layout.pane_ids().into_iter().find_map(|pid| {
+                            let pane = ws.panes.get(&pid)?;
+                            let term_match = pane.attached_terminal_id.as_str() == target;
+                            let id_match =
+                                self.public_pane_id(ws_idx, pid).as_deref() == Some(target);
+                            (term_match || id_match).then_some((ws_idx, pid))
+                        })
+                    })
+                })
+            });
+            let Some((ws_idx, pane_id)) = resolved else {
+                return encode_error(id, "pane_not_found", "pane not found");
+            };
+            let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
+                return encode_error(id, "pane_not_found", "pane not found");
+            };
+            let runtime = self.lookup_runtime(ws_idx, pane_id).map(|(r, _)| r);
+            panes.push(crate::api::schema::SitePaneTarget {
+                pane_id: public_pane_id,
+                shell_pid: runtime.and_then(|r| r.child_pid()),
+                site_token: runtime.and_then(|r| r.site_token().map(str::to_string)),
+            });
+        } else {
+            for (ws_idx, ws) in self.state.workspaces.iter().enumerate() {
+                for tab in &ws.tabs {
+                    for pane_id in tab.layout.pane_ids() {
+                        let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
+                            continue;
+                        };
+                        let runtime = self.lookup_runtime(ws_idx, pane_id).map(|(r, _)| r);
+                        panes.push(crate::api::schema::SitePaneTarget {
+                            pane_id: public_pane_id,
+                            shell_pid: runtime.and_then(|r| r.child_pid()),
+                            site_token: runtime.and_then(|r| r.site_token().map(str::to_string)),
+                        });
+                    }
+                }
+            }
+        }
+        encode_success(id, ResponseResult::SitePaneTargets { panes })
     }
 
     pub(super) fn handle_pane_process_info(

@@ -70,6 +70,10 @@ pub struct GuestInviteCreateParams {
     /// Default: false.
     #[serde(default)]
     pub share_gram: bool,
+    /// Allow the guest to browse local loopback sites owned by the granted
+    /// agent (`site.*` and `browser` tool requests). Default: false.
+    #[serde(default)]
+    pub share_sites: bool,
     /// Saved SSH machine alias to route this call to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
@@ -100,6 +104,9 @@ pub struct GuestUpdateParams {
     /// Share the agent's Gram with this guest (see `guest.invite.create`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_gram: Option<bool>,
+    /// Allow this guest to access the granted agent's local loopback sites.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_sites: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_label: Option<String>,
     /// Revision of `machine_label`, for example the unix-ms it was chosen.
@@ -356,6 +363,9 @@ pub struct GuestInviteInfo {
     /// The guest will see the agent's Gram (see `guest.invite.create`).
     #[serde(default)]
     pub share_gram: bool,
+    /// The guest may browse the granted agent's local loopback sites.
+    #[serde(default)]
+    pub share_sites: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -374,6 +384,9 @@ pub struct GuestInfo {
     /// `created_ms` on, with its files and push notifications.
     #[serde(default)]
     pub share_gram: bool,
+    /// The guest may browse the granted agent's local loopback sites.
+    #[serde(default)]
+    pub share_sites: bool,
     /// The guest bound this share to their HerdrUp account, so each of their
     /// devices may use it ("on all my devices").
     #[serde(default)]

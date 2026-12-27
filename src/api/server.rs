@@ -52,6 +52,7 @@ use crate::ipc::{
 use crate::server::shutdown::{ServerStop, ShutdownReason};
 
 mod gram_upload_stream;
+pub(crate) mod site_proxy;
 #[cfg(unix)]
 mod guest_gate;
 mod guest_owner;
@@ -510,6 +511,7 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         #[cfg(not(unix))]
         mcp_grants: false,
         gitmoot_message_show: true,
+        site_proxy: true,
     })
 }
 
@@ -2274,7 +2276,75 @@ fn handle_principal_connection_with_input(
             }
             result
         }
+        Method::SiteHttpStream(params) => {
+            let result = site_proxy::serve_site_http_stream(
+                stream,
+                request_id.clone(),
+                params,
+                api_tx,
+                running,
+                None,
+            );
+            match &result {
+                Ok(()) => crate::logging::api_request_completed(
+                    &request_id,
+                    method,
+                    "stream_closed",
+                    changes_ui,
+                ),
+                Err(err) => {
+                    crate::logging::api_request_failed(&request_id, method, &err.to_string())
+                }
+            }
+            result
+        }
+        Method::SiteWsOpen(params) => {
+            let result = site_proxy::serve_site_ws(
+                stream,
+                request_id.clone(),
+                params,
+                api_tx,
+                running,
+                None,
+            );
+            match &result {
+                Ok(()) => crate::logging::api_request_completed(
+                    &request_id,
+                    method,
+                    "stream_closed",
+                    changes_ui,
+                ),
+                Err(err) => {
+                    crate::logging::api_request_failed(&request_id, method, &err.to_string())
+                }
+            }
+            result
+        }
+        Method::SiteOpenPort(params) => {
+            let response = site_proxy::handle_site_open_port(
+                request_id.clone(),
+                params,
+                api_tx,
+                event_hub,
+            );
+            write_text_line(&mut stream, &response)
+        }
+        Method::SiteClose(params) => {
+            let response = site_proxy::handle_site_close(request_id.clone(), params, event_hub);
+            write_text_line(&mut stream, &response)
+        }
         Method::EventsSubscribe(params) => {
+            if params
+                .subscriptions
+                .iter()
+                .any(|s| matches!(s, crate::api::schema::Subscription::SiteListChanged { .. }))
+            {
+                site_proxy::ensure_site_watcher_started(
+                    api_tx.clone(),
+                    event_hub.clone(),
+                    running.clone(),
+                );
+            }
             let result = stream_subscriptions(
                 stream,
                 request_id.clone(),
@@ -3397,6 +3467,14 @@ fn handle_request_with_input_guarded(
             .unwrap_or_else(|_| "{}".to_string()),
             Err(err) => error_response_json(request.id, err.code(), err.to_string()),
         };
+    }
+
+    if let Method::SiteList(params) = request.method {
+        return site_proxy::handle_site_list(request.id, params, api_tx);
+    }
+
+    if let Method::SiteHttp(params) = request.method {
+        return site_proxy::handle_site_http(request.id, params, api_tx);
     }
 
     if matches!(&request.method, Method::ClientShellSurfaceSet(_)) {
@@ -5011,6 +5089,7 @@ mod tests {
                 guest_tools: false,
                 mcp_grants: false,
                 gitmoot_message_show: false,
+                site_proxy: false,
             }),
             None,
             None,
@@ -7011,6 +7090,7 @@ mod federation_tests {
                 machine_label_rev: None,
                 ttl_secs: None,
                 share_gram: true,
+                share_sites: false,
                 machine: None,
             }),
             Method::GuestList(GuestListParams::default()),

@@ -21,6 +21,7 @@ pub(crate) use command::claude_install_command;
 pub(crate) use env::integration_env_lock;
 pub(crate) use env::{
     apply_pane_base_env, claude_dir, set_agent_reply_hint_enabled, HERDR_PANE_ID_ENV_VAR,
+    HERDR_PANE_SITE_TOKEN_ENV_VAR,
     HERDR_TAB_ID_ENV_VAR, HERDR_WORKSPACE_ID_ENV_VAR,
 };
 pub(crate) use registry::{

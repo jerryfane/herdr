@@ -166,6 +166,10 @@ impl GuestPrincipal {
         store::shares_gram(&self.dir, &self.guest_id)
     }
 
+    pub(crate) fn shares_sites(&self) -> bool {
+        store::shares_sites(&self.dir, &self.guest_id)
+    }
+
     /// `<name> (via HerdrUp): `, prefixed to every prompt.
     pub(crate) fn label(&self) -> String {
         store::guest_label(&self.name)

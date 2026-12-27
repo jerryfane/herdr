@@ -828,6 +828,7 @@ pub enum PaneToolKind {
     Terminal,
     Files,
     Prompts,
+    Browser,
 }
 
 /// `pane.show_tool`: ask connected clients to open the tools panel for `pane_id`
