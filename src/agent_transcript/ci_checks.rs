@@ -24,8 +24,8 @@
 //!   `MAX_FETCHES = 2` concurrent workers, scales refresh intervals with the
 //!   number of wanted checks while keeping the most recently opened session
 //!   hot, skips `/jobs` on background-only running workflows, and stops
-//!   permanently once a PR is merged/closed, all commit check-runs have been
-//!   seen completed for `LATE_CHECK_GRACE`, or a workflow run completes.
+//!   permanently once a PR is merged/closed, all its commit's checks have been
+//!   completed for `LATE_CHECK_GRACE`, or a workflow run completes.
 //! - Cache slots are classified into `Held::{Finished, Inactive, Current, Unknown}` using
 //!   the transcript record clock (not wall clock) so evicted ancient PRs never
 //!   resurrect as pending, confirmed non-active checks unpin on earlier turns,
@@ -96,9 +96,8 @@ const SCALED_REFRESH_PER_SLOT_SECS: u64 = 12;
 const WANTED_FOR: Duration = Duration::from_secs(60);
 /// Minimum interval between polls for an unfinished check.
 const STATUS_REFRESH: Duration = Duration::from_secs(25);
-/// How long an open PR is still polled after herdr first saw its last check
-/// ended: GitHub lists a job behind `needs:` only once the job before it has
-/// ended.
+/// How long an open PR is still polled after its last check ended: GitHub lists
+/// a job behind `needs:` only once the job before it has ended.
 const LATE_CHECK_GRACE: Duration = Duration::from_secs(60);
 /// How often an open PR with active checks re-checks `/pulls/{n}` for a new
 /// `head_sha` (unless a newer transcript mention supplies one sooner).
@@ -233,6 +232,8 @@ struct HttpResponse {
     rate_limit_remaining: Option<u32>,
     rate_limit_reset_secs: Option<u64>,
     retry_after_secs: Option<u64>,
+    /// GitHub's own time of the response.
+    date_ms: Option<u64>,
     body: Vec<u8>,
 }
 
@@ -578,6 +579,7 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, HttpError> {
         let mut rate_limit_remaining = None;
         let mut rate_limit_reset_secs = None;
         let mut retry_after_secs = None;
+        let mut date_ms = None;
         for line in lines {
             let Some((name, value)) = line.split_once(':') else {
                 continue;
@@ -593,6 +595,8 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, HttpError> {
                 rate_limit_reset_secs = value.parse::<u64>().ok();
             } else if name.eq_ignore_ascii_case("retry-after") {
                 retry_after_secs = value.parse::<u64>().ok();
+            } else if name.eq_ignore_ascii_case("date") {
+                date_ms = parse_http_date_ms(value);
             }
         }
         return Ok(HttpResponse {
@@ -602,9 +606,24 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, HttpError> {
             rate_limit_remaining,
             rate_limit_reset_secs,
             retry_after_secs,
+            date_ms,
             body: rest.to_vec(),
         });
     }
+}
+
+/// `Sat, 06 Dec 2025 05:46:40 GMT` to epoch milliseconds.
+fn parse_http_date_ms(value: &str) -> Option<u64> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mut parts = value.split_whitespace().skip(1);
+    let day = parts.next()?;
+    let month = parts.next()?;
+    let month = MONTHS.iter().position(|name| *name == month)? + 1;
+    let year = parts.next()?;
+    let time = parts.next()?;
+    normalize::parse_iso8601_ms(&format!("{year}-{month:02}-{day}T{time}Z"))
 }
 
 fn split_http_headers(raw: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -1864,20 +1883,15 @@ impl ConfirmedMergedFailure {
     }
 }
 
-/// When herdr first saw every check of an open PR's head ended, see
-/// `PrSlotState::note_checks_ended`.
-#[derive(Debug, Clone, Copy)]
+/// The `LATE_CHECK_GRACE` window of an open PR's head whose checks have all
+/// ended, see `PrSlotState::note_checks_ended`.
+#[derive(Debug, Clone)]
 struct ChecksEnded {
+    sha: String,
     /// GitHub's end time of the newest check. Only ever compared with another
-    /// of GitHub's times, to notice a check that ended later.
+    /// of GitHub's times, never with the local clock, which can be wrong.
     newest_ms: Option<u64>,
-    seen_at: Instant,
-}
-
-impl ChecksEnded {
-    fn grace_over(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.seen_at) >= LATE_CHECK_GRACE
-    }
+    grace_ends: Instant,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2062,26 +2076,35 @@ impl PrSlotState {
     }
 
     /// Starts the `LATE_CHECK_GRACE` window when every check on `sha` has
-    /// ended, restarts it when a later check ended since, and drops it while
-    /// any check is open or unread.
-    fn note_checks_ended(&mut self, sha: &str, now: Instant, stale_after: Duration) {
+    /// ended, restarts it when the head moved or a later check ended since, and
+    /// drops it while any check is open or unread. `github_ms` is GitHub's own
+    /// time, so checks that ended long ago need no further wait.
+    fn note_checks_ended(
+        &mut self,
+        sha: &str,
+        now: Instant,
+        github_ms: Option<u64>,
+        stale_after: Duration,
+    ) {
         if self.current_closure().is_some()
             || !self.sources_complete_for_open(sha, now, stale_after)
         {
             self.checks_ended = None;
             return;
         }
-        let newest_ms = self
-            .check_runs
-            .fresh_payload_for(sha, now, stale_after)
-            .and_then(|p| p.jobs.iter().filter_map(|job| job.completed_ms).max());
+        let newest_ms = self.combined.as_ref().and_then(|c| c.snapshot.updated_ms);
         if self
             .checks_ended
-            .is_none_or(|ended| ended.newest_ms != newest_ms)
+            .as_ref()
+            .is_none_or(|ended| ended.sha != sha || ended.newest_ms != newest_ms)
         {
+            let age_ms = github_ms
+                .zip(newest_ms)
+                .map_or(0, |(github, newest)| github.saturating_sub(newest));
             self.checks_ended = Some(ChecksEnded {
+                sha: sha.to_owned(),
                 newest_ms,
-                seen_at: now,
+                grace_ends: now + LATE_CHECK_GRACE.saturating_sub(Duration::from_millis(age_ms)),
             });
         }
     }
@@ -3297,6 +3320,8 @@ struct CiState {
     primary_rate_limit_generation: u64,
     secondary: SecondaryRateLimitState,
     auth_disabled_until: Option<Instant>,
+    /// GitHub's own time of the latest response.
+    github_ms: Option<u64>,
 }
 
 /// Detects GitHub's documented secondary rate-limit HTTP 403 responses
@@ -3528,6 +3553,7 @@ impl CiState {
         now: Instant,
         now_unix_ms: u64,
     ) -> RateLimitObservation {
+        self.github_ms = response.date_ms;
         let reserve = rate_limit_reserve(response.rate_limit_limit);
         let low_remaining = response
             .rate_limit_remaining
@@ -4769,7 +4795,8 @@ impl CiPoller {
             || slot.force_meta_refresh
             || pr
                 .checks_ended
-                .is_some_and(|ended| ended.grace_over(start_now))
+                .as_ref()
+                .is_some_and(|ended| ended.grace_ends <= start_now)
             || pr.current_closure() == Some(PrState::Closed)
             || pr
                 .pr_meta
@@ -4822,7 +4849,6 @@ impl CiPoller {
                                     pr.check_runs.clear();
                                     pr.commit_statuses.clear();
                                     pr.combined = None;
-                                    pr.checks_ended = None;
                                     pr.confirmed_merged_failure = None;
                                     slot.confirmed = None;
                                     slot.fetched_ms = None;
@@ -5059,16 +5085,17 @@ impl CiPoller {
 
             // An open PR settles only when BOTH Check Runs (non-empty,
             // complete) and Commit Statuses (complete) were confirmed on this
-            // poll and are currently fresh in `combined` with all jobs seen
-            // done for `LATE_CHECK_GRACE`. Measured at `start_now`, like
-            // `need_pr_meta`, so the head was read in this poll too.
-            pr.note_checks_ended(sha, eval_now, stale_after);
-            let open_pr_done = pr.pr_meta.data.is_some()
+            // poll and are currently fresh in `combined` with all jobs done for
+            // `LATE_CHECK_GRACE`, and the head was read in this poll too.
+            let github_ms = lock(&self.state).github_ms;
+            pr.note_checks_ended(sha, eval_now, github_ms, stale_after);
+            let open_pr_done = need_pr_meta
                 && cr_confirmed
                 && cs_confirmed
                 && pr
                     .checks_ended
-                    .is_some_and(|ended| ended.grace_over(start_now));
+                    .as_ref()
+                    .is_some_and(|ended| ended.grace_ends <= eval_now);
 
             // Record durable merged failure whenever PR metadata confirms
             // `Merged` on `sha` and at least one independently confirmed source
@@ -6722,6 +6749,7 @@ mod tests {
             rate_limit_remaining: Some(remaining),
             rate_limit_reset_secs: Some(2_000_000_000),
             retry_after_secs: None,
+            date_ms: None,
             body: body.to_string().into_bytes(),
         })
     }
@@ -6734,6 +6762,7 @@ mod tests {
             rate_limit_remaining: Some(remaining),
             rate_limit_reset_secs: Some(2_000_000_000),
             retry_after_secs: None,
+            date_ms: None,
             body: Vec::new(),
         })
     }
@@ -6958,6 +6987,7 @@ mod tests {
                     rate_limit_remaining: Some(420),
                     rate_limit_reset_secs: Some(reset_secs),
                     retry_after_secs: None,
+                    date_ms: None,
                     body: pr_body("Low quota", "open", false, "bbbb2222")
                         .to_string()
                         .into_bytes(),
@@ -6971,6 +7001,7 @@ mod tests {
                     rate_limit_remaining: Some(0),
                     rate_limit_reset_secs: Some(reset_secs + 60),
                     retry_after_secs: Some(60),
+                    date_ms: None,
                     body: b"{}".to_vec(),
                 });
             }
@@ -7272,6 +7303,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_reopened_chat_still_shows_checks_that_ended_long_ago_by_githubs_clock() {
+        const GITHUB_MS: u64 = 1_765_000_000_000;
+        const HOUR_MS: u64 = 3_600_000;
+        // The chat is closed after one answer and reopened ten minutes later,
+        // while GitHub does not answer. The local clock is an hour wrong.
+        for (local_ms, ended_at, reopened) in [
+            (
+                GITHUB_MS - HOUR_MS,
+                "2025-12-06T05:36:40Z",
+                TranscriptCiCheckStatus::Passed,
+            ),
+            // Ten seconds after the end a late check may still come.
+            (
+                GITHUB_MS + HOUR_MS,
+                "2025-12-06T05:46:30Z",
+                TranscriptCiCheckStatus::Unknown,
+            ),
+        ] {
+            let clock = FakeClock::new(local_ms);
+            let github = clock.clone();
+            let (client, _, _, _) = MockGitHub::build(move |path, _, _| {
+                if github.unix_ms() > local_ms {
+                    return Err(HttpError::Transient("offline".into()));
+                }
+                let body = if path == "/repos/o/r/pulls/1" {
+                    pr_body("Open PR", "open", false, "aaaa1111")
+                } else if path.ends_with("/check-runs?per_page=100") {
+                    json!({"check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success", "completed_at": ended_at}]})
+                } else {
+                    json!({"state": "success", "statuses": []})
+                };
+                parse_http_response(
+                    format!("HTTP/2 200\r\ndate: Sat, 06 Dec 2025 05:46:40 GMT\r\n\r\n{body}")
+                        .as_bytes(),
+                )
+            });
+            let poller = Arc::new(CiPoller::new(client, clock.clone(), false));
+            let read =
+                || poller.select_and_build(pr_mentions(1), Some(0), GITHUB_MS + 1000)[0].status;
+            assert_eq!(read(), TranscriptCiCheckStatus::Passed);
+            clock.advance(Duration::from_secs(600));
+            assert_eq!(read(), reopened, "ended at {ended_at}");
+        }
+    }
+
     fn pr_mentions(count: u64) -> Vec<Mention> {
         (1..=count)
             .map(|number| Mention {
@@ -7430,6 +7507,7 @@ mod tests {
                 rate_limit_remaining: Some(0),
                 rate_limit_reset_secs: Some(1_765_000_000 + 180),
                 retry_after_secs: Some(60),
+                date_ms: None,
                 body: b"{}".to_vec(),
             })
         });
@@ -8420,6 +8498,7 @@ mod tests {
                     rate_limit_remaining: Some(4500),
                     rate_limit_reset_secs: Some(now_secs + 60),
                     retry_after_secs: None,
+                    date_ms: None,
                     body: b"{}".to_vec(),
                 }),
                 3 => Ok(HttpResponse {
@@ -8429,6 +8508,7 @@ mod tests {
                     rate_limit_remaining: Some(0),
                     rate_limit_reset_secs: Some(now_secs + 30),
                     retry_after_secs: Some(30),
+                    date_ms: None,
                     body: b"{}".to_vec(),
                 }),
                 4 => Ok(HttpResponse {
@@ -8438,6 +8518,7 @@ mod tests {
                     rate_limit_remaining: Some(300),
                     rate_limit_reset_secs: Some(now_secs + 40),
                     retry_after_secs: None,
+                    date_ms: None,
                     body: pr_body("Low", "open", false, "cccc3333")
                         .to_string()
                         .into_bytes(),
@@ -8450,6 +8531,7 @@ mod tests {
                     rate_limit_remaining: Some(4500),
                     rate_limit_reset_secs: Some(now_secs + 60),
                     retry_after_secs: None,
+                    date_ms: None,
                     body: b"{}".to_vec(),
                 }),
             }
@@ -9113,6 +9195,7 @@ mod tests {
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: None,
+                    date_ms: None,
                     body: b"{\"message\":\"Not Found\"}".to_vec(),
                 });
             }
@@ -9371,6 +9454,7 @@ mod tests {
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: None,
+                    date_ms: None,
                     body: b"{\"message\":\"Resource not accessible by integration\"}".to_vec(),
                 });
             }
@@ -9793,6 +9877,7 @@ mod tests {
                         rate_limit_remaining: Some(0),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: Some(60),
+                        date_ms: None,
                         body: b"{\"message\":\"API rate limit exceeded\"}".to_vec(),
                     });
                 }
@@ -9848,6 +9933,7 @@ mod tests {
                         rate_limit_remaining: Some(4900),
                         rate_limit_reset_secs: Some(1_765_003_500),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: body_owned.clone(),
                     });
                 }
@@ -9897,6 +9983,7 @@ mod tests {
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: None,
+                    date_ms: None,
                     body: b"{\"message\":\"Not Found\"}".to_vec(),
                 });
             }
@@ -10181,6 +10268,7 @@ mod tests {
                         rate_limit_remaining: Some(4900),
                         rate_limit_reset_secs: Some(2_000_000_000),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: b"{\"message\":\"Resource not accessible by integration\"}".to_vec(),
                     }),
                     _ => ok_json(
@@ -10294,6 +10382,7 @@ mod tests {
                         rate_limit_remaining: Some(4900),
                         rate_limit_reset_secs: Some(2_000_000_000),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: if deny_status == 403 {
                             b"{\"message\":\"Resource not accessible by integration\"}".to_vec()
                         } else {
@@ -10384,6 +10473,7 @@ mod tests {
                             rate_limit_remaining: Some(4900),
                             rate_limit_reset_secs: Some(1_765_003_500),
                             retry_after_secs: None,
+                            date_ms: None,
                             body: body_bytes.clone(),
                         });
                     }
@@ -11263,6 +11353,7 @@ mod tests {
                         rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_300),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: serde_json::to_vec(&json!({
                             "jobs": [{"name": "build", "status": "completed", "conclusion": "success"}]
                         }))
@@ -11338,6 +11429,7 @@ mod tests {
                         rate_limit_remaining: Some(if call == 6 { 2499 } else { 2500 }),
                         rate_limit_reset_secs: Some(1_765_000_300),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: serde_json::to_vec(
                             &json!({"state": "success", "total_count": 0, "statuses": []}),
                         )
@@ -11668,6 +11760,7 @@ mod tests {
                         rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_125),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: serde_json::to_vec(&pr_body("Matrix PR", "closed", true, "aaaa1111"))
                             .unwrap(),
                     });
@@ -11701,6 +11794,7 @@ mod tests {
                         rate_limit_remaining: Some(4900),
                         rate_limit_reset_secs: Some(2_000_000_000),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: b"{\"message\":\"Internal Server Error\"}".to_vec(),
                     });
                 }
@@ -11800,6 +11894,7 @@ mod tests {
                         rate_limit_remaining: Some(4900),
                         rate_limit_reset_secs: Some(1_765_003_500),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: b"{\"message\":\"You have exceeded a secondary rate limit\"}"
                             .to_vec(),
                     });
@@ -11953,6 +12048,7 @@ mod tests {
                         rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_300),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: b"{\"message\":\"Resource not accessible by integration\"}".to_vec(),
                     });
                 }
@@ -12016,6 +12112,7 @@ mod tests {
                         rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_300),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: b"{\"message\":\"Resource not accessible by integration\"}".to_vec(),
                     });
                 }
@@ -12275,6 +12372,7 @@ mod tests {
                         rate_limit_remaining: Some(4900),
                         rate_limit_reset_secs: Some(2_000_000_000),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: b"{\"message\":\"Internal Server Error\"}".to_vec(),
                     });
                 }
@@ -12611,6 +12709,7 @@ mod tests {
                         rate_limit_remaining: Some(rem),
                         rate_limit_reset_secs: Some(reset_secs),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: serde_json::to_vec(&pr_body("Prop PR", state_str, merged, sha))
                             .unwrap(),
                     });
@@ -12628,6 +12727,7 @@ mod tests {
                                 rate_limit_remaining: Some(rem),
                                 rate_limit_reset_secs: Some(reset_secs),
                                 retry_after_secs: None,
+                                date_ms: None,
                                 body: b"{\"message\":\"Resource not accessible by integration\"}"
                                     .to_vec(),
                             });
@@ -12677,6 +12777,7 @@ mod tests {
                                 rate_limit_remaining: Some(rem),
                                 rate_limit_reset_secs: Some(reset_secs),
                                 retry_after_secs: None,
+                                date_ms: None,
                                 body: b"{}".to_vec(),
                             });
                         }
@@ -12689,6 +12790,7 @@ mod tests {
                                 rate_limit_remaining: Some(rem),
                                 rate_limit_reset_secs: Some(reset_secs),
                                 retry_after_secs: None,
+                                date_ms: None,
                                 body: serde_json::to_vec(&json!({
                                     "total_count": 1,
                                     "check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}]
@@ -12737,6 +12839,7 @@ mod tests {
                                 rate_limit_remaining: Some(rem),
                                 rate_limit_reset_secs: Some(reset_secs),
                                 retry_after_secs: None,
+                                date_ms: None,
                                 body: serde_json::to_vec(&json!({
                                     "total_count": 1,
                                     "check_runs": [{"id": 1, "name": "ci", "status": "in_progress"}]
@@ -12759,6 +12862,7 @@ mod tests {
                                 rate_limit_remaining: Some(rem),
                                 rate_limit_reset_secs: Some(reset_secs),
                                 retry_after_secs: None,
+                                date_ms: None,
                                 body: b"{\"message\":\"Resource not accessible by integration\"}"
                                     .to_vec(),
                             });
@@ -12771,6 +12875,7 @@ mod tests {
                                 rate_limit_remaining: Some(4900),
                                 rate_limit_reset_secs: Some(reset_secs + 3000),
                                 retry_after_secs: None,
+                                date_ms: None,
                                 body: b"{\"message\":\"You have exceeded a secondary rate limit\"}"
                                     .to_vec(),
                             });
@@ -12783,6 +12888,7 @@ mod tests {
                                 rate_limit_remaining: Some(rem),
                                 rate_limit_reset_secs: Some(reset_secs),
                                 retry_after_secs: None,
+                                date_ms: None,
                                 body: serde_json::to_vec(&json!({
                                     "state": "failure",
                                     "total_count": 1,
@@ -12799,6 +12905,7 @@ mod tests {
                                 rate_limit_remaining: Some(rem),
                                 rate_limit_reset_secs: Some(reset_secs),
                                 retry_after_secs: None,
+                                date_ms: None,
                                 body: serde_json::to_vec(&json!({
                                     "state": "pending",
                                     "total_count": 1,
@@ -12815,6 +12922,7 @@ mod tests {
                                 rate_limit_remaining: Some(rem),
                                 rate_limit_reset_secs: Some(reset_secs),
                                 retry_after_secs: None,
+                                date_ms: None,
                                 body: serde_json::to_vec(&json!({
                                     "state": "success",
                                     "total_count": 0,
@@ -12843,6 +12951,7 @@ mod tests {
                         rate_limit_remaining: Some(rem),
                         rate_limit_reset_secs: Some(reset_secs),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: serde_json::to_vec(&json!({
                             "name": "WF",
                             "display_title": "WF",
@@ -12871,6 +12980,7 @@ mod tests {
                                 rate_limit_remaining: Some(rem),
                                 rate_limit_reset_secs: Some(reset_secs),
                                 retry_after_secs: None,
+                                date_ms: None,
                                 body: b"{\"message\":\"Resource not accessible by integration\"}"
                                     .to_vec(),
                             });
@@ -12898,6 +13008,7 @@ mod tests {
                                 rate_limit_remaining: Some(rem),
                                 rate_limit_reset_secs: Some(reset_secs),
                                 retry_after_secs: None,
+                                date_ms: None,
                                 body: serde_json::to_vec(&body).unwrap(),
                             });
                         }
@@ -13108,6 +13219,7 @@ mod tests {
                         rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_140),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: serde_json::to_vec(&pr_body(
                             "Stale Source PR",
                             "closed",
@@ -13128,6 +13240,7 @@ mod tests {
                         rate_limit_remaining: Some(4900),
                         rate_limit_reset_secs: Some(2_000_000_000),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: b"{\"message\":\"Internal Server Error\"}".to_vec(),
                     });
                 }
@@ -13249,6 +13362,7 @@ mod tests {
                     rate_limit_remaining: Some(2499),
                     rate_limit_reset_secs: Some(1_765_000_300),
                     retry_after_secs: None,
+                    date_ms: None,
                     body: serde_json::to_vec(&json!({
                         "total_count": 101,
                         "jobs": jobs
@@ -13345,6 +13459,7 @@ mod tests {
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: None,
+                    date_ms: None,
                     body: b"{\"message\":\"Service Unavailable\"}".to_vec(),
                 });
             }
@@ -13424,6 +13539,7 @@ mod tests {
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: None,
+                    date_ms: None,
                     body: b"{\"message\":\"Resource not accessible by integration\"}".to_vec(),
                 });
             }
@@ -13435,6 +13551,7 @@ mod tests {
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: Some(120),
+                    date_ms: None,
                     body: b"{\"message\":\"You have exceeded a secondary rate limit\"}".to_vec(),
                 });
             }
@@ -13549,6 +13666,7 @@ mod tests {
                         rate_limit_remaining: Some(4900),
                         rate_limit_reset_secs: Some(2_000_000_000),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: b"{\"message\":\"Internal Server Error\"}".to_vec(),
                     });
                 }
@@ -13971,6 +14089,7 @@ mod tests {
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: None,
+                    date_ms: None,
                     body: b"{\"message\":\"You have exceeded a secondary rate limit\"}".to_vec(),
                 });
             }
@@ -14068,6 +14187,7 @@ mod tests {
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: Some(120),
+                    date_ms: None,
                     body: b"{\"message\":\"You have exceeded a secondary rate limit\"}".to_vec(),
                 });
             }
@@ -14182,6 +14302,7 @@ mod tests {
                         rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: serde_json::to_vec(&json!({
                             "total_count": 1,
                             "jobs": [{
@@ -14457,6 +14578,7 @@ mod tests {
                         rate_limit_remaining: Some(4900),
                         rate_limit_reset_secs: Some(2_000_000_000),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: b"{\"message\":\"Resource not accessible by integration\"}".to_vec(),
                     });
                 }
@@ -14483,6 +14605,7 @@ mod tests {
                         rate_limit_remaining: Some(4900),
                         rate_limit_reset_secs: Some(2_000_000_000),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: b"{\"message\":\"Resource not accessible by integration\"}".to_vec(),
                     });
                 }
@@ -14618,6 +14741,7 @@ mod tests {
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: Some(120),
+                    date_ms: None,
                     body: b"{\"message\":\"You have exceeded a secondary rate limit\"}".to_vec(),
                 });
             }
@@ -14765,6 +14889,7 @@ mod tests {
                         rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: serde_json::to_vec(&json!({
                             "total_count": 0,
                             "jobs": []
@@ -14939,6 +15064,7 @@ mod tests {
                         rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_150),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: serde_json::to_vec(&json!({
                             "name": "CI",
                             "display_title": "CI",
@@ -15266,6 +15392,7 @@ mod tests {
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: None,
+                    date_ms: None,
                     body: b"{\"message\":\"Service Unavailable\"}".to_vec(),
                 });
             }
@@ -15459,6 +15586,7 @@ mod tests {
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: Some(120),
+                    date_ms: None,
                     body: b"{\"message\":\"You have exceeded a secondary rate limit\"}".to_vec(),
                 });
             }
@@ -15624,6 +15752,7 @@ mod tests {
                         rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: serde_json::to_vec(&json!({
                             "total_count": 0,
                             "jobs": []
@@ -15639,6 +15768,7 @@ mod tests {
                         rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_125),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: serde_json::to_vec(&json!({
                             "total_count": 0,
                             "jobs": []
@@ -15766,6 +15896,7 @@ mod tests {
                     rate_limit_remaining: Some(2499),
                     rate_limit_reset_secs: Some(1_765_000_060),
                     retry_after_secs: None,
+                    date_ms: None,
                     body: serde_json::to_vec(&json!({
                         "total_count": 1,
                         "check_runs": [{
@@ -15967,6 +16098,7 @@ mod tests {
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: Some(120),
+                    date_ms: None,
                     body: b"{\"message\":\"You have exceeded a secondary rate limit\"}".to_vec(),
                 });
             }
@@ -16253,6 +16385,7 @@ mod tests {
                     rate_limit_remaining: Some(2499),
                     rate_limit_reset_secs: Some(1_765_000_120),
                     retry_after_secs: None,
+                    date_ms: None,
                     body: serde_json::to_vec(&json!({
                         "total_count": 1,
                         "check_runs": [{
@@ -16410,6 +16543,7 @@ mod tests {
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: Some(120),
+                    date_ms: None,
                     body: b"{\"message\":\"You have exceeded a secondary rate limit\"}".to_vec(),
                 });
             }
@@ -16698,6 +16832,7 @@ mod tests {
                         rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: serde_json::to_vec(&json!({
                             "state": "success",
                             "total_count": 1,
@@ -16999,6 +17134,7 @@ mod tests {
                         rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: serde_json::to_vec(&json!({
                             "state": "success",
                             "total_count": 1,
@@ -17114,6 +17250,7 @@ mod tests {
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: Some(120),
+                    date_ms: None,
                     body: b"{\"message\":\"You have exceeded a secondary rate limit\"}".to_vec(),
                 });
             }
@@ -17132,6 +17269,7 @@ mod tests {
                         rate_limit_remaining: Some(4900),
                         rate_limit_reset_secs: Some(2_000_000_000),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: b"{\"message\":\"Service Unavailable\"}".to_vec(),
                     });
                 }
@@ -17182,6 +17320,7 @@ mod tests {
                         rate_limit_remaining: Some(4900),
                         rate_limit_reset_secs: Some(2_000_000_000),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: b"{\"message\":\"Service Unavailable\"}".to_vec(),
                     });
                 }
@@ -17427,6 +17566,7 @@ mod tests {
                         rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: serde_json::to_vec(&json!({
                             "state": "success",
                             "total_count": 1,
@@ -17575,6 +17715,7 @@ mod tests {
                             rate_limit_remaining: Some(4900),
                             rate_limit_reset_secs: Some(2_000_000_000),
                             retry_after_secs: None,
+                            date_ms: None,
                             body: b"{\"message\":\"Service Unavailable\"}".to_vec(),
                         });
                     }
@@ -17637,6 +17778,7 @@ mod tests {
                         rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: serde_json::to_vec(&json!({
                             "state": "failure",
                             "total_count": 1,
@@ -17826,6 +17968,7 @@ mod tests {
                         rate_limit_remaining: Some(4900),
                         rate_limit_reset_secs: Some(2_000_000_000),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: b"{\"message\":\"Service Unavailable\"}".to_vec(),
                     });
                 }
@@ -17852,6 +17995,7 @@ mod tests {
                         rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: serde_json::to_vec(&json!({
                             "state": "failure",
                             "total_count": 1,
@@ -17978,6 +18122,7 @@ mod tests {
                         rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: serde_json::to_vec(&json!({
                             "state": "failure",
                             "total_count": 101,
@@ -18135,6 +18280,7 @@ mod tests {
                         rate_limit_remaining: Some(2499),
                         rate_limit_reset_secs: Some(1_765_000_060),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: serde_json::to_vec(&json!({
                             "state": "success",
                             "total_count": 1,
@@ -18274,6 +18420,7 @@ mod tests {
                         rate_limit_remaining: Some(remaining),
                         rate_limit_reset_secs: Some(1_765_001_000),
                         retry_after_secs: None,
+                        date_ms: None,
                         body: serde_json::to_vec(&json!({
                             "total_count": 1,
                             "jobs": [{
@@ -18435,6 +18582,7 @@ mod tests {
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: None,
+                    date_ms: None,
                     body: b"{\"message\":\"Resource not accessible by integration\"}".to_vec(),
                 });
             }
@@ -18446,6 +18594,7 @@ mod tests {
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: Some(2_000_000_000),
                     retry_after_secs: None,
+                    date_ms: None,
                     body: b"{\"message\":\"Service Unavailable\"}".to_vec(),
                 });
             }
@@ -18767,6 +18916,7 @@ mod tests {
                 rate_limit_remaining: Some(rem),
                 rate_limit_reset_secs: Some(reset_secs),
                 retry_after_secs: None,
+                date_ms: None,
                 body: body.to_string().into_bytes(),
             })
         });
@@ -18970,6 +19120,7 @@ mod tests {
                     rate_limit_remaining: Some(4900),
                     rate_limit_reset_secs: None,
                     retry_after_secs: None,
+                    date_ms: None,
                     body: Vec::new(),
                 });
             }
